@@ -1,0 +1,581 @@
+//! MCP prompts: six workflow guides that say which core tools to call with which arguments.
+//!
+//! `prompts/get` only renders text. It runs no tool, reads no file and is answered on the
+//! reader thread without entering the worker queue. A step may end with one example call;
+//! the prompt arguments go into its JSON template as string values before the template is
+//! serialized, so quotes and backslashes in paths stay escaped. doctor is a command-line
+//! check, not an MCP tool, so it only appears as a shell command.
+use serde_json::{json, Map, Value};
+
+/// A prompt argument. MCP passes every prompt argument as a string.
+struct Arg {
+    name: &'static str,
+    description: &'static str,
+    required: bool,
+}
+
+/// A numbered step and its optional example call: a tool name and a JSON object template in
+/// which a `"<name>"` value stands for the prompt argument `name`.
+struct Step {
+    text: &'static str,
+    call: Option<(&'static str, &'static str)>,
+}
+
+struct Prompt {
+    name: &'static str,
+    description: &'static str,
+    args: &'static [Arg],
+    steps: &'static [Step],
+}
+
+const FILE: Arg = Arg {
+    name: "file",
+    description: "Path of the .dwg or .dxf drawing",
+    required: true,
+};
+
+const PROMPTS: [Prompt; 6] = [
+    Prompt {
+        name: "read-drawing",
+        description: "Read one drawing: compact overview first, then targeted retrieval.",
+        args: &[FILE],
+        steps: &[
+            Step {
+                text: "Get a compact overview first.",
+                call: Some(("cad_inspect", r#"{"file":"<file>","budget_tokens":4000}"#)),
+            },
+            Step {
+                text: "Use retrieval_hints from the overview to fetch exact items in a region instead of re-reading everything.",
+                call: Some((
+                    "cad_query",
+                    r#"{"file":"<file>","types":"ANY_TEXT","bbox":"<xmin,ymin,xmax,ymax>","limit":200}"#,
+                )),
+            },
+            Step {
+                text: "Only if you must see geometry, render that region to a new image file.",
+                call: Some((
+                    "cad_render",
+                    r#"{"file":"<file>","out":"<new image path>.png","bbox":"<xmin,ymin,xmax,ymax>"}"#,
+                )),
+            },
+            Step {
+                text: "Before trusting counts or text, read degraded_hints in every result.",
+                call: None,
+            },
+        ],
+    },
+    Prompt {
+        name: "check-project",
+        description: "Review a folder of drawings or a .dst sheet set and confirm each finding with evidence.",
+        args: &[Arg {
+            name: "path",
+            description: "Path of the folder of drawings or of the .dst sheet set",
+            required: true,
+        }],
+        steps: &[
+            Step {
+                text: "Audit the whole project. This call is read-only.",
+                call: Some(("cad_audit", r#"{"file":"<path>"}"#)),
+            },
+            Step {
+                text: "For each finding, open the drawing it names and fetch the cited items.",
+                call: Some((
+                    "cad_query",
+                    r#"{"file":"<drawing named in the finding>","text":"<label from the finding>","limit":50}"#,
+                )),
+            },
+            Step {
+                text: "If an item has a source_ref, render only that item.",
+                call: Some((
+                    "cad_render",
+                    r#"{"file":"<drawing>","source":"<source_ref>","out":"<new image path>.png"}"#,
+                )),
+            },
+            Step {
+                text: "Report each finding with the evidence you checked, and list the findings you could not confirm.",
+                call: None,
+            },
+        ],
+    },
+    Prompt {
+        name: "edit-and-verify",
+        description: "Make a small edit in a new copy of a drawing and verify it.",
+        args: &[
+            Arg {
+                name: "file",
+                description: "Path of the source .dwg or .dxf drawing",
+                required: true,
+            },
+            Arg {
+                name: "intent",
+                description: "The change to make, in plain words",
+                required: true,
+            },
+        ],
+        steps: &[
+            Step {
+                text: "Find the entities to change and note doc_id (query also reports it as snapshot_version).",
+                call: Some(("cad_query", r#"{"file":"<file>","instances":true,"layout":"Model"}"#)),
+            },
+            Step {
+                text: "Write the edit to a new file. The source drawing is never modified.",
+                call: Some((
+                    "cad_annotate",
+                    r#"{"file":"<file>","edit":{"snapshot_version":"<snapshot_version from step 1>","operations":[]},"out":"<new path with the same extension>"}"#,
+                )),
+            },
+            Step {
+                text: "Check executed in the result: true means the new file exists; false means nothing was written.",
+                call: None,
+            },
+            Step {
+                text: "Compare the source with the new file and confirm that only the intended entities changed.",
+                call: Some(("cad_diff", r#"{"file_a":"<file>","file_b":"<new path from step 2>"}"#)),
+            },
+        ],
+    },
+    Prompt {
+        name: "measure-quantities",
+        description: "Measure areas or lengths and cross-check them.",
+        args: &[
+            FILE,
+            Arg {
+                name: "layout",
+                description: "Layout to measure, such as Model; leave it out to let the tools choose",
+                required: false,
+            },
+        ],
+        steps: &[
+            Step {
+                text: r#"Measure areas (the default); to measure lengths or count blocks instead, add "only":"lengths" or "only":"blocks"."#,
+                call: Some(("cad_measure", r#"{"file":"<file>","layout":"<layout>"}"#)),
+            },
+            Step {
+                text: "Cross-check against the audit of the same layout.",
+                call: Some(("cad_audit", r#"{"file":"<file>","layout":"<layout>"}"#)),
+            },
+            Step {
+                text: "Report units and degraded_hints, and mark key quantities that need independent confirmation.",
+                call: None,
+            },
+        ],
+    },
+    Prompt {
+        name: "triage-degraded",
+        description: "Explain degraded results and recover where a narrower call exists.",
+        args: &[FILE],
+        steps: &[
+            Step {
+                text: "Read degraded_reasons and degraded_hints.",
+                call: Some((
+                    "cad_inspect",
+                    r#"{"file":"<file>","fields":"degraded_reasons,degraded_hints"}"#,
+                )),
+            },
+            Step {
+                text: "For each hint with a non-null suggested_call, run exactly that call.",
+                call: None,
+            },
+            Step {
+                text: "For hints whose suggested_call is null, report reason_code and message; they need an environment or setup change.",
+                call: None,
+            },
+            Step {
+                text: "Report what is still degraded after the retries.",
+                call: None,
+            },
+        ],
+    },
+    Prompt {
+        name: "diagnose-setup",
+        description: "Check that the server and its environment are ready.",
+        args: &[],
+        steps: &[
+            Step {
+                text: "List tools; the seven core tools should be present.",
+                call: None,
+            },
+            Step {
+                text: "In a terminal run maiyulao-cad doctor --json (doctor is a command-line check, not an MCP tool) and read version, runtime and cjk_font_detected.",
+                call: None,
+            },
+            Step {
+                text: "If cjk_font_detected is false, some scripts may render as boxes; report it.",
+                call: None,
+            },
+        ],
+    },
+];
+
+/// The `prompts/list` result.
+pub(super) fn prompts_list() -> Value {
+    let prompts: Vec<Value> = PROMPTS
+        .iter()
+        .map(|prompt| {
+            let args: Vec<Value> = prompt
+                .args
+                .iter()
+                .map(|arg| {
+                    json!({"name": arg.name, "description": arg.description, "required": arg.required})
+                })
+                .collect();
+            json!({"name": prompt.name, "description": prompt.description, "arguments": args})
+        })
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+/// The `prompts/get` result; `Err` carries the message of a -32602 error. Arguments the
+/// prompt does not declare are ignored.
+pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, String> {
+    let name = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .ok_or("Invalid params: missing prompt 'name'")?;
+    let prompt = PROMPTS
+        .iter()
+        .find(|prompt| prompt.name == name)
+        .ok_or_else(|| format!("Unknown prompt: {name}"))?;
+    let given = match params.and_then(|p| p.get("arguments")) {
+        None => None,
+        Some(Value::Object(given)) if given.values().all(Value::is_string) => Some(given),
+        Some(_) => return Err("InvalidArgs: prompt arguments must be strings".to_owned()),
+    };
+    let mut values = Vec::new();
+    for arg in prompt.args {
+        match given
+            .and_then(|given| given.get(arg.name))
+            .and_then(Value::as_str)
+        {
+            Some(value) => values.push((arg.name, value)),
+            None if arg.required => return Err(format!("Missing required argument: {}", arg.name)),
+            None => {}
+        }
+    }
+    Ok(json!({
+        "description": prompt.description,
+        "messages": [{"role": "user", "content": {"type": "text", "text": render(prompt, &values)}}],
+    }))
+}
+
+/// The description, a `Goal:` line when the prompt takes an intent, then one numbered line
+/// per step that ends with the step's example call.
+fn render(prompt: &Prompt, values: &[(&str, &str)]) -> String {
+    let mut lines = vec![prompt.description.to_owned()];
+    if let Some((_, intent)) = values.iter().find(|(name, _)| *name == "intent") {
+        lines.push(format!("Goal: {intent}"));
+    }
+    for (number, step) in (1..).zip(prompt.steps) {
+        lines.push(match step.call {
+            Some((tool, template)) => format!(
+                "{number}. {} Call {tool} with {}",
+                step.text,
+                fill(template, prompt.args, values)
+            ),
+            None => format!("{number}. {}", step.text),
+        });
+    }
+    lines.join("\n")
+}
+
+/// The example call as compact JSON: a value that is exactly `"<name>"` for a declared
+/// argument becomes that argument as a JSON string, or its key is dropped when the optional
+/// argument was not given. Other `<...>` values stay for the agent to fill in from earlier
+/// results.
+fn fill(template: &str, args: &[Arg], values: &[(&str, &str)]) -> String {
+    let Ok(mut call) = serde_json::from_str::<Map<String, Value>>(template) else {
+        // Not reached: the unit tests parse every template as a JSON object.
+        return template.to_owned();
+    };
+    for arg in args {
+        let placeholder = Value::String(format!("<{}>", arg.name));
+        let keys: Vec<String> = call
+            .iter()
+            .filter(|(_, value)| **value == placeholder)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let given = values.iter().find(|(name, _)| *name == arg.name);
+        for key in keys {
+            match given {
+                // Replacing the value of an existing key keeps its position.
+                Some((_, value)) => {
+                    call.insert(key, Value::String((*value).to_owned()));
+                }
+                // shift_remove keeps the order of the other keys; remove would not.
+                None => {
+                    call.shift_remove(&key);
+                }
+            }
+        }
+    }
+    Value::Object(call).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The message text of a successful `prompts/get`.
+    fn rendered(params: Value) -> String {
+        let result =
+            prompts_get(Some(&params)).unwrap_or_else(|e| panic!("prompts/get {params}: {e}"));
+        result
+            .pointer("/messages/0/content/text")
+            .and_then(Value::as_str)
+            .expect("messages[0].content.text is a string")
+            .to_owned()
+    }
+
+    /// The example calls of a text, in order: the tool name and the JSON after `with`.
+    fn example_calls(text: &str) -> Vec<(&str, &str)> {
+        text.lines()
+            .filter_map(|line| line.split_once(" Call ")?.1.split_once(" with "))
+            .collect()
+    }
+
+    /// Every declared argument of the prompt set to `value`.
+    fn all_arguments(prompt: &Prompt, value: &str) -> Value {
+        let arguments: Map<String, Value> = prompt
+            .args
+            .iter()
+            .map(|arg| (arg.name.to_owned(), json!(value)))
+            .collect();
+        json!({"name": prompt.name, "arguments": arguments})
+    }
+
+    #[test]
+    fn list_has_six_prompts_in_order() {
+        let list = prompts_list();
+        let prompts = list
+            .get("prompts")
+            .and_then(Value::as_array)
+            .expect("prompts is an array");
+        let catalogue: Vec<(&str, Vec<(&str, bool)>)> = prompts
+            .iter()
+            .map(|prompt| {
+                let args = prompt
+                    .get("arguments")
+                    .and_then(Value::as_array)
+                    .expect("arguments is an array")
+                    .iter()
+                    .map(|arg| {
+                        let name = arg.get("name").and_then(Value::as_str);
+                        let required = arg.get("required").and_then(Value::as_bool);
+                        (
+                            name.expect("argument name"),
+                            required.expect("required flag"),
+                        )
+                    })
+                    .collect();
+                (
+                    prompt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .expect("prompt name"),
+                    args,
+                )
+            })
+            .collect();
+        assert_eq!(
+            catalogue,
+            [
+                ("read-drawing", vec![("file", true)]),
+                ("check-project", vec![("path", true)]),
+                ("edit-and-verify", vec![("file", true), ("intent", true)]),
+                (
+                    "measure-quantities",
+                    vec![("file", true), ("layout", false)]
+                ),
+                ("triage-degraded", vec![("file", true)]),
+                ("diagnose-setup", vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn get_substitutes_arguments_as_json_strings() {
+        let file = r#"a"b.dwg"#;
+        let text = rendered(json!({"name": "read-drawing", "arguments": {"file": file}}));
+        assert!(text.contains(r#""file":"a\"b.dwg""#), "{text}");
+        let calls = example_calls(&text);
+        assert_eq!(calls.len(), 3, "{text}");
+        for (tool, raw) in calls {
+            let call: Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{tool}: {e}: {raw}"));
+            assert_eq!(call.get("file"), Some(&json!(file)), "{tool}");
+        }
+
+        // In every prompt, each call parses and no declared argument is left as a placeholder.
+        for prompt in &PROMPTS {
+            let text = rendered(all_arguments(prompt, file));
+            for (tool, raw) in example_calls(&text) {
+                let call: Map<String, Value> =
+                    serde_json::from_str(raw).unwrap_or_else(|e| panic!("{tool}: {e}: {raw}"));
+                for arg in prompt.args {
+                    let placeholder = json!(format!("<{}>", arg.name));
+                    assert!(
+                        call.values().all(|value| *value != placeholder),
+                        "{}: {tool} keeps <{}>",
+                        prompt.name,
+                        arg.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_layout_is_dropped() {
+        let without =
+            rendered(json!({"name": "measure-quantities", "arguments": {"file": "a.dwg"}}));
+        let with = rendered(json!({
+            "name": "measure-quantities",
+            "arguments": {"file": "a.dwg", "layout": "A1"}
+        }));
+        let tools = |text: &str| {
+            example_calls(text)
+                .into_iter()
+                .map(|(tool, _)| tool.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tools(&without), ["cad_measure", "cad_audit"]);
+        assert_eq!(tools(&with), ["cad_measure", "cad_audit"]);
+        for (tool, raw) in example_calls(&without) {
+            assert_eq!(raw, r#"{"file":"a.dwg"}"#, "{tool}");
+        }
+        for (tool, raw) in example_calls(&with) {
+            assert_eq!(raw, r#"{"file":"a.dwg","layout":"A1"}"#, "{tool}");
+        }
+    }
+
+    #[test]
+    fn missing_required_argument_is_error() {
+        let get = |params: Value| prompts_get(Some(&params));
+        let missing = |name: &str| Err(format!("Missing required argument: {name}"));
+        assert_eq!(get(json!({"name": "read-drawing"})), missing("file"));
+        assert_eq!(
+            get(json!({"name": "read-drawing", "arguments": {}})),
+            missing("file")
+        );
+        assert_eq!(
+            get(json!({"name": "check-project", "arguments": {"file": "a"}})),
+            missing("path")
+        );
+        assert_eq!(
+            get(json!({"name": "edit-and-verify", "arguments": {"file": "a.dwg"}})),
+            missing("intent")
+        );
+        // An optional argument may be left out, and diagnose-setup takes none.
+        assert!(get(json!({"name": "measure-quantities", "arguments": {"file": "a.dwg"}})).is_ok());
+        assert!(get(json!({"name": "diagnose-setup"})).is_ok());
+    }
+
+    #[test]
+    fn unknown_prompt_is_error() {
+        assert_eq!(
+            prompts_get(Some(&json!({"name": "no-such-prompt"}))),
+            Err("Unknown prompt: no-such-prompt".to_owned())
+        );
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({"name": 5})),
+            Some(json!("read-drawing")),
+        ] {
+            assert_eq!(
+                prompts_get(params.as_ref()),
+                Err("Invalid params: missing prompt 'name'".to_owned()),
+                "{params:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arguments_must_be_strings() {
+        for arguments in [
+            json!({"file": 7}),
+            json!({"file": "a.dwg", "extra": null}),
+            json!(["a.dwg"]),
+            json!("a.dwg"),
+            Value::Null,
+        ] {
+            assert_eq!(
+                prompts_get(Some(
+                    &json!({"name": "read-drawing", "arguments": arguments})
+                )),
+                Err("InvalidArgs: prompt arguments must be strings".to_owned()),
+                "{arguments}"
+            );
+        }
+        // String arguments the prompt does not declare are ignored.
+        let plain = rendered(json!({"name": "read-drawing", "arguments": {"file": "a.dwg"}}));
+        let extra = rendered(json!({
+            "name": "read-drawing",
+            "arguments": {"file": "a.dwg", "intent": "x", "layout": "A1"}
+        }));
+        assert_eq!(extra, plain);
+    }
+
+    #[test]
+    fn edit_and_verify_states_the_goal() {
+        let text = rendered(json!({
+            "name": "edit-and-verify",
+            "arguments": {"file": "a.dwg", "intent": "Move the red circle 10 units right"}
+        }));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6, "{text}");
+        assert_eq!(
+            lines[..3],
+            [
+                "Make a small edit in a new copy of a drawing and verify it.",
+                "Goal: Move the red circle 10 units right",
+                r#"1. Find the entities to change and note doc_id (query also reports it as snapshot_version). Call cad_query with {"file":"a.dwg","instances":true,"layout":"Model"}"#,
+            ]
+        );
+        for (number, line) in (2..).zip(&lines[3..]) {
+            assert!(line.starts_with(&format!("{number}. ")), "{line}");
+        }
+    }
+
+    #[test]
+    fn call_templates_are_json_objects() {
+        for prompt in &PROMPTS {
+            for (tool, template) in prompt.steps.iter().filter_map(|step| step.call) {
+                assert!(tool.starts_with("cad_"), "{}: {tool}", prompt.name);
+                assert!(
+                    serde_json::from_str::<Map<String, Value>>(template).is_ok(),
+                    "{}: the {tool} template is not a JSON object",
+                    prompt.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_text_is_ascii() {
+        for prompt in &PROMPTS {
+            let mut texts = vec![prompt.name, prompt.description];
+            texts.extend(
+                prompt
+                    .args
+                    .iter()
+                    .flat_map(|arg| [arg.name, arg.description]),
+            );
+            for step in prompt.steps {
+                texts.push(step.text);
+                texts.extend(
+                    step.call
+                        .into_iter()
+                        .flat_map(|(tool, template)| [tool, template]),
+                );
+            }
+            for text in texts {
+                assert!(
+                    !text.is_empty() && text.is_ascii(),
+                    "{}: {text}",
+                    prompt.name
+                );
+            }
+        }
+    }
+}

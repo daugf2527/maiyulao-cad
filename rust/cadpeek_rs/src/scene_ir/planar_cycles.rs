@@ -194,7 +194,11 @@ pub(super) fn node_open_segments_local_with_limits(
         .collect();
     let tree = RTree::bulk_load(items);
     let mut splits: Vec<Vec<f64>> = vec![Vec::new(); n];
-    let t_eps = if strict_split || precision.is_some() { 64. * f64::EPSILON } else { 1e-6 };
+    let t_eps = if strict_split || precision.is_some() {
+        64. * f64::EPSILON
+    } else {
+        super::tol::PARAM_ENDPOINT_EPS
+    };
     let margin = snap_tol.max(eps_len);
     let margin = if strict_split { local_roundoff(margin) } else { margin };
     let min_seg = if strict_split {
@@ -318,7 +322,9 @@ pub(super) fn node_open_segments_local_with_limits(
             if !hit_proj {
                 let denom = o3 - o4;
                 let denom_u = o1 - o2;
-                if denom.abs() > 1e-12 * l1 * l2 && denom_u.abs() > 1e-12 * l1 * l2 {
+                if denom.abs() > super::tol::NUM_ZERO_EPS * l1 * l2
+                    && denom_u.abs() > super::tol::NUM_ZERO_EPS * l1 * l2
+                {
                     let t = o3 / denom;
                     let u = o1 / denom_u;
                     let tol_t = margin / l1;
@@ -2003,7 +2009,7 @@ pub(crate) fn extract_minimal_faces_with_tag_checked(
     }
     ox /= cnt as f64;
     oy /= cnt as f64;
-    let eps_len = min_seg_len.max(1e-9);
+    let eps_len = min_seg_len.max(super::tol::FALLBACK_EMPTY_TEXT_H_EPS);
     let eps_area = eps_len * eps_len;
     let wrapped: Vec<OpenSeg> = segs_world
         .iter()
@@ -2155,8 +2161,7 @@ pub(crate) fn bounds_components(
     let expanded: Vec<[f64; 4]> = (0..n)
         .map(|i| {
             let b = bbox(i);
-            let diag = (b[2] - b[0]).hypot(b[3] - b[1]);
-            let pad = (diag * pad_rel).max(1e-9);
+            let pad = super::tol::bbox_pad_rel(b, pad_rel);
             [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
         })
         .collect();

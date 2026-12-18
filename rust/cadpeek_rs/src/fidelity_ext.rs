@@ -166,6 +166,17 @@ pub enum XrefSandboxPolicy {
     AllowLocal,
 }
 
+/// Only the policy class enters `doc_id`, never the directory of a strict policy.
+impl From<&XrefSandboxPolicy> for crate::doc_identity::PolicyKind {
+    fn from(policy: &XrefSandboxPolicy) -> Self {
+        match policy {
+            XrefSandboxPolicy::Disabled => Self::Disabled,
+            XrefSandboxPolicy::AllowLocal => Self::AllowLocal,
+            XrefSandboxPolicy::StrictDir(_) => Self::StrictDir,
+        }
+    }
+}
+
 fn is_allowed_xref_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -489,27 +500,115 @@ pub(crate) struct XrefDependencies {
 
 impl XrefDependencies {
     pub(crate) fn is_current(&self, policy: &XrefSandboxPolicy) -> bool {
-        self.paths.iter().all(|(parent, raw, old)| {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::XrefReplays, 1);
+        // Child hashes are timed inside FileVersion::read; time only the path replay here.
+        let timer = crate::cad_trace::identity_timer();
+        let paths_current = self.paths.iter().all(|(parent, raw, old)| {
             !crate::mcp_stdio::request_cancelled()
                 && resolve_xref_path_with_policy(raw, parent, policy)
                     .map(|p| canonicalize_best_effort(&p)) == *old
-        }) && self.versions.iter().all(|(path, version)| version.unchanged(path))
+        });
+        crate::cad_trace::add_identity_elapsed(timer);
+        paths_current && {
+            let _child = crate::cad_trace::child_read_scope();
+            self.versions.iter().all(|(path, version)| version.unchanged(path))
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }
 
+    /// Document identity (see `doc_identity`): the host token when nothing was recorded,
+    /// otherwise the `v2:` digest of the closure with every path relative to the host
+    /// directory. Each call counts one `identity_computes`.
+    ///
+    /// `host_path` must be the same `PathBuf` that was passed to `resolve_xrefs_tracked`, in
+    /// `scene_host_path` form: the parent directory canonicalized by `std::fs::canonicalize`
+    /// with the file name appended. Child targets are canonicalized by
+    /// `canonicalize_best_effort`, the same fs::canonicalize source, so host and child keys
+    /// share one root. When canonicalization falls back to the raw path,
+    /// `normalize_closure_key` may record an edge as `<outside>` (roots compare
+    /// case-sensitively and a `..` after the root is not collapsed): the value stays
+    /// deterministic but is no longer invariant under relocation.
+    pub(crate) fn doc_id(
+        &self,
+        host: crate::cache_version::FileVersion,
+        policy: &XrefSandboxPolicy,
+        host_path: &Path,
+    ) -> String {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::IdentityComputes, 1);
+        let timer = crate::cad_trace::identity_timer();
+        if self.paths.is_empty() && self.versions.is_empty() {
+            crate::cad_trace::add_identity_elapsed(timer);
+            return host.token();
+        }
+        let host_dir = host_path
+            .parent()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let key = |p: &Path| {
+            if p == host_path {
+                crate::doc_identity::HOST_KEY.to_owned()
+            } else {
+                crate::doc_identity::normalize_closure_key(&host_dir, &p.to_string_lossy())
+            }
+        };
+        let edges: Vec<crate::doc_identity::ClosureEdge> = self
+            .paths
+            .iter()
+            .map(|(parent, raw, resolved)| crate::doc_identity::ClosureEdge {
+                parent_key: key(parent),
+                raw: raw.clone(),
+                resolved_key: resolved
+                    .as_deref()
+                    .map_or_else(|| crate::doc_identity::MISSING_KEY.to_owned(), &key),
+                child_token: resolved
+                    .as_ref()
+                    .and_then(|p| self.versions.get(p))
+                    .map(|version| version.token()),
+            })
+            .collect();
+        let doc_id = crate::doc_identity::derive_doc_id(
+            &host.token(),
+            crate::doc_identity::PolicyKind::from(policy),
+            &edges,
+            self.incomplete,
+            false,
+        );
+        crate::cad_trace::add_identity_elapsed(timer);
+        doc_id
+    }
+
+    /// `doc_id` together with the legacy v1 token (only when XREFs were recorded) from a
+    /// single derivation; the legacy token is not counted on its own.
+    pub(crate) fn identity(
+        &self,
+        host: crate::cache_version::FileVersion,
+        policy: &XrefSandboxPolicy,
+        host_path: &Path,
+    ) -> (String, Option<String>) {
+        (
+            self.doc_id(host, policy, host_path),
+            (!self.is_empty()).then(|| self.legacy_v1_token(host, policy)),
+        )
+    }
+
     /// Compute a unified content-and-dependency snapshot token covering the host drawing,
     /// all recursively resolved XREF file contents, unresolved/missing XREF entries, and
     /// the active XREF sandbox policy.
-    pub(crate) fn snapshot_token(
+    ///
+    /// Legacy v1 form over absolute paths: used only to accept cursors issued before
+    /// `doc_id` v2, never reported.
+    fn legacy_v1_token(
         &self,
         main_version: crate::cache_version::FileVersion,
         policy: &XrefSandboxPolicy,
     ) -> String {
+        let timer = crate::cad_trace::identity_timer();
         let main_tok = main_version.token();
         if self.paths.is_empty() && self.versions.is_empty() {
+            crate::cad_trace::add_identity_elapsed(timer);
             return main_tok;
         }
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -559,7 +658,9 @@ impl XrefDependencies {
             hasher.update(b"|incomplete=1");
         }
         let main_bytes = main_tok.rsplit('-').next().unwrap_or("0");
-        format!("{:032x}-{main_bytes}", hasher.digest128())
+        let token = format!("{:032x}-{main_bytes}", hasher.digest128());
+        crate::cad_trace::add_identity_elapsed(timer);
+        token
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -692,11 +793,13 @@ fn resolve_xrefs_inner(
             hit.clone()
         } else {
             if let Some(deps) = dependencies.as_deref_mut() {
+                let _child = crate::cad_trace::child_read_scope();
                 match crate::cache_version::FileVersion::read(&canon, None) {
                     Ok(version) => { deps.versions.insert(canon.clone(), version); }
                     Err(_) => deps.incomplete = true,
                 }
             }
+            crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::ChildParses, 1);
             let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
                 record("load_failed");
                 if let Some(deps) = dependencies.as_deref_mut() {
@@ -1744,6 +1847,8 @@ mod tests {
     use acadrust::objects::ProxyPayload;
     use acadrust::tables::BlockRecord;
     use acadrust::DxfWriter;
+    use crate::cache_version::FileVersion;
+    use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(tag: &str) -> PathBuf {
@@ -2135,5 +2240,304 @@ mod tests {
         assert_eq!(fb2.polylines.len(), 1);
         assert_eq!(fb2.polylines[0].len(), 5);
         assert_eq!(fb2.texts[0].3, "[PROXY: TDbWall]");
+    }
+
+    /// `host.dxf` attaching an empty `child.dxf` by relative path; returns the host path.
+    fn write_closure(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        DxfWriter::new(&CadDocument::new()).write_to_file(dir.join("child.dxf")).unwrap();
+        let host = dir.join("host.dxf");
+        write_dxf_with_xref(&host, "Child", "child.dxf");
+        host
+    }
+
+    /// Dependencies recorded while resolving the XREFs of `host_path`.
+    fn tracked_deps(host_path: &Path, policy: &XrefSandboxPolicy) -> XrefDependencies {
+        let (doc, _) = load_cad_doc(host_path).unwrap();
+        let mut deps = XrefDependencies::default();
+        resolve_xrefs_tracked(&doc, host_path, DEFAULT_XREF_MAX_DEPTH, policy, Some(&mut deps), None);
+        deps
+    }
+
+    /// `(doc_id, legacy_v1)` of the closure hosted at `host`, derived directly.
+    fn closure_identity(host: &Path) -> (String, String) {
+        let host_path = crate::scene_ir::scene_host_path(host);
+        let policy = current_xref_sandbox_policy(&host_path);
+        let deps = tracked_deps(&host_path, &policy);
+        let version = FileVersion::read(&host_path, None).unwrap();
+        (deps.doc_id(version, &policy, &host_path), deps.legacy_v1_token(version, &policy))
+    }
+
+    #[test]
+    fn doc_id_is_relocation_invariant() {
+        let root = fs::canonicalize(make_temp_dir("relocation")).unwrap();
+        let near = root.join("a");
+        let far = root.join("b").join("deeper");
+        write_closure(&near);
+        fs::create_dir_all(&far).unwrap();
+        for name in ["host.dxf", "child.dxf"] {
+            fs::copy(near.join(name), far.join(name)).unwrap();
+        }
+        let (near_id, near_v1) = closure_identity(&near.join("host.dxf"));
+        let (far_id, far_v1) = closure_identity(&far.join("host.dxf"));
+        assert!(near_id.starts_with("v2:"), "{near_id}");
+        assert_eq!(near_id, far_id);
+        // The v1 token hashes absolute paths, so moving the closure changes it.
+        assert_ne!(near_v1, far_v1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc_id_changes_when_child_changes() {
+        let dir = fs::canonicalize(make_temp_dir("child_change")).unwrap();
+        let host = write_closure(&dir);
+        let child = dir.join("child.dxf");
+        let original_bytes = fs::read(&child).unwrap();
+        let (original, _) = closure_identity(&host);
+        let mut edited = CadDocument::new();
+        let line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+        edited.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&edited).write_to_file(&child).unwrap();
+        let (changed, _) = closure_identity(&host);
+        assert!(changed.starts_with("v2:"), "{changed}");
+        assert_ne!(changed, original);
+        fs::write(&child, &original_bytes).unwrap();
+        assert_eq!(closure_identity(&host).0, original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_id_equals_host_token_without_closure() {
+        let dir = fs::canonicalize(make_temp_dir("no_closure")).unwrap();
+        let plain = dir.join("plain.dxf");
+        DxfWriter::new(&CadDocument::new()).write_to_file(&plain).unwrap();
+        // A closure the sandbox refuses to resolve records nothing either.
+        let host = write_closure(&dir.join("disabled"));
+        for (path, policy) in [
+            (&plain, current_xref_sandbox_policy(&plain)),
+            (&host, XrefSandboxPolicy::Disabled),
+        ] {
+            let deps = tracked_deps(path, &policy);
+            assert!(deps.is_empty());
+            let bytes = fs::read(path).unwrap();
+            let token = format!("{:032x}-{}", xxhash_rust::xxh3::xxh3_128(&bytes), bytes.len());
+            let version = FileVersion::read(path, None).unwrap();
+            assert_eq!(deps.doc_id(version, &policy, path), token);
+            assert_eq!(deps.identity(version, &policy, path), (token, None));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_accepted_within_window() {
+        let dir = fs::canonicalize(make_temp_dir("legacy_window")).unwrap();
+        let (doc_id, legacy) = closure_identity(&write_closure(&dir));
+        assert!(doc_id.starts_with("v2:"), "{doc_id}");
+        assert!(crate::doc_identity::doc_id_accepts(&legacy, &doc_id, Some(&legacy)));
+        let tampered = format!("v2:{}", "0".repeat(32));
+        assert!(!crate::doc_identity::doc_id_accepts(&tampered, &doc_id, Some(&legacy)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_id_counts_each_derivation_once() {
+        let dir = fs::canonicalize(make_temp_dir("count_once")).unwrap();
+        let host_path = crate::scene_ir::scene_host_path(&write_closure(&dir));
+        let policy = current_xref_sandbox_policy(&host_path);
+        let deps = tracked_deps(&host_path, &policy);
+        let version = FileVersion::read(&host_path, None).unwrap();
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let first = deps.doc_id(version, &policy, &host_path);
+        assert_eq!(deps.doc_id(version, &policy, &host_path), first);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+        let (doc_id, legacy) = deps.identity(version, &policy, &host_path);
+        assert_eq!(doc_id, first);
+        assert_eq!(legacy, Some(deps.legacy_v1_token(version, &policy)));
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 3);
+        drop(scope);
+        let stats = Arc::new(IdentityStats::default());
+        let _scope = enter_identity_stats(Some(stats.clone()));
+        let empty = XrefDependencies::default();
+        assert_eq!(empty.doc_id(version, &policy, &host_path), version.token());
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_id_same_for_noncanonical_host_spelling() {
+        let dir = fs::canonicalize(make_temp_dir("noncanonical_host")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        DxfWriter::new(&CadDocument::new()).write_to_file(dir.join("child.dxf")).unwrap();
+        write_dxf_with_xref(&dir.join("host.dxf"), "Child", "child.dxf");
+        let canonical = dir.join("host.dxf");
+        let spelled = dir.join("sub").join("..").join("host.dxf");
+        let verified = crate::cache_version::verify_file_snapshot_version(&spelled, None).unwrap();
+        assert!(verified.starts_with("v2:"), "{verified}");
+        assert_eq!(crate::cache_version::verify_file_snapshot_version(&canonical, None), Ok(verified.clone()));
+        let derived: Vec<String> = [&spelled, &canonical]
+            .iter()
+            .map(|path| {
+                let host_path = crate::scene_ir::scene_host_path(path);
+                let policy = current_xref_sandbox_policy(&host_path);
+                let version = FileVersion::read(&host_path, None).unwrap();
+                tracked_deps(&host_path, &policy).doc_id(version, &policy, &host_path)
+            })
+            .collect();
+        assert_eq!(derived, [verified.clone(), verified]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_accepts_legacy_v1_cursor_for_xref_host() {
+        use crate::cache_version::{verify_file_snapshot_version, verify_request_snapshot_version};
+        let dir = fs::canonicalize(make_temp_dir("legacy_cursor")).unwrap();
+        let host = write_closure(&dir);
+        let host_str = host.to_str().unwrap().to_owned();
+        let host_path = crate::scene_ir::scene_host_path(&host);
+        let policy = current_xref_sandbox_policy(&host_path);
+        let deps = tracked_deps(&host_path, &policy);
+        assert!(!deps.is_empty());
+        let version = FileVersion::read(&host_path, None).unwrap();
+        let legacy = deps.legacy_v1_token(version, &policy);
+        let doc_id = deps.doc_id(version, &policy, &host_path);
+        assert!(doc_id.starts_with("v2:"), "{doc_id}");
+        assert_ne!(legacy, doc_id);
+        // Cold path: no cached scene for this drawing yet.
+        assert_eq!(verify_file_snapshot_version(&host, Some(&legacy)), Ok(doc_id.clone()));
+        // Scene cache hint path.
+        crate::scene_ir::load_or_build_scene_with_rotate(&host_str, "Model", false).unwrap();
+        assert_eq!(verify_file_snapshot_version(&host, Some(&legacy)), Ok(doc_id.clone()));
+        // Request slot recorded by the scene load.
+        let tampered = format!("v2:{}", "0".repeat(32));
+        let (accepted, rejected) = crate::doc_loader::with_request_snapshot(&host_str, || {
+            crate::scene_ir::load_or_build_scene_with_rotate(&host_str, "Model", false).unwrap();
+            (
+                verify_request_snapshot_version(&host, Some(&legacy)),
+                verify_request_snapshot_version(&host, Some(&tampered)),
+            )
+        });
+        assert_eq!(accepted, Ok(doc_id));
+        let rejected = rejected.unwrap_err();
+        assert!(rejected.starts_with("InputChanged:"), "{rejected}");
+        let rejected = verify_file_snapshot_version(&host, Some(&tampered)).unwrap_err();
+        assert!(rejected.starts_with("InputChanged:"), "{rejected}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_load_records_and_checks_request_identity() {
+        // Parallel tests clear and evict the global scene cache. Keep the real loader and
+        // cache, but run this test in its own process so every cache hit and miss is exact.
+        const CHILD: &str = "CADPEEK_TEST_ISOLATED_SCENE_IDENTITY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "fidelity_ext::tests::scene_load_records_and_checks_request_identity"])
+                .env(CHILD, "1")
+                .env("CADPEEK_SCENE_CACHE_MB", "128")
+                .env_remove("CADPEEK_XREF_CACHE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use crate::doc_loader::{record_request_identity, request_doc_id, with_request_snapshot};
+        use crate::scene_ir::{clear_scene_cache, load_or_build_scene_with_rotate};
+        let dir = fs::canonicalize(make_temp_dir("scene_identity")).unwrap();
+        let host = write_closure(&dir).to_str().unwrap().to_owned();
+        let load = || load_or_build_scene_with_rotate(&host, "Model", false);
+        let loaded = || load().unwrap_or_else(|e| panic!("scene load failed: {e}"));
+        let other = format!("v2:{}", "0".repeat(32));
+
+        // Building derives the identity once and records it for the request.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (built, recorded) = with_request_snapshot(&host, || (loaded(), request_doc_id(&host)));
+        drop(scope);
+        let doc_id = built.doc_id().unwrap().to_owned();
+        assert!(doc_id.starts_with("v2:"), "{doc_id}");
+        assert_eq!(recorded.as_deref(), Some(doc_id.as_str()));
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+
+        // A cache hit under another recorded identity is rejected instead of mixed in.
+        let err = with_request_snapshot(&host, || {
+            record_request_identity(&host, &other, None).unwrap();
+            load()
+        })
+        .err()
+        .expect("the cached scene belongs to another identity");
+        assert!(err.starts_with("InputChanged"), "{err}");
+
+        // A cache hit under the same identity is compared, not derived again.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let hit = with_request_snapshot(&host, || {
+            record_request_identity(&host, &doc_id, None).unwrap();
+            loaded()
+        });
+        drop(scope);
+        assert!(Arc::ptr_eq(&hit, &built));
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+
+        // An empty slot derives once from the cached dependencies; the next hit reuses it.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (first, second, recorded) =
+            with_request_snapshot(&host, || (loaded(), loaded(), request_doc_id(&host)));
+        drop(scope);
+        assert!(Arc::ptr_eq(&first, &built) && Arc::ptr_eq(&second, &built));
+        assert_eq!(recorded.as_deref(), Some(doc_id.as_str()));
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+
+        // A rebuild derives from its own snapshot and also rejects another identity.
+        clear_scene_cache();
+        let err = with_request_snapshot(&host, || {
+            record_request_identity(&host, &other, None).unwrap();
+            load()
+        })
+        .err()
+        .expect("the rebuilt scene belongs to another identity");
+        assert!(err.starts_with("InputChanged"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_layout_tracks_only_in_request_scope() {
+        use crate::rich_ir::PreparedLayout;
+        let dir = fs::canonicalize(make_temp_dir("prepared_layout")).unwrap();
+        let host = write_closure(&dir);
+        let host_str = host.to_string_lossy().into_owned();
+        let (expected, _) = closure_identity(&host);
+        assert!(expected.starts_with("v2:"), "{expected}");
+
+        // Outside a request the XREF still resolves, but nothing is hashed or derived.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (doc, _) = load_cad_doc(&host).unwrap();
+        let prepared = PreparedLayout::prepare(&doc, &host, "Model", false, false).unwrap();
+        drop(scope);
+        assert_eq!(prepared.resolved_xrefs.len(), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildHashes), 0);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+
+        // Inside the request that loaded the host the identity is derived once and recorded;
+        // a second preparation in the same request reuses the recorded identity.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (resolved, recorded) = crate::doc_loader::with_request_snapshot(&host_str, || {
+            let cached = crate::doc_loader::load_cad_doc_cached(&host_str).unwrap();
+            let first = PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false).unwrap();
+            assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+            PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false).unwrap();
+            (first.resolved_xrefs.len(), crate::doc_loader::request_doc_id(&host_str))
+        });
+        drop(scope);
+        assert_eq!(resolved, 1);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        assert_eq!(recorded, Some(expected));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

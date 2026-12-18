@@ -6,7 +6,7 @@ use kurbo::common::solve_quadratic;
 
 // Only switches numerical coordinates, never whether an arc exists.
 pub(crate) fn use_chord(sweep: f64) -> bool {
-    sweep != 0. && sweep.abs() < 1e-3
+    sweep != 0. && sweep.abs() < super::tol::MIN_SHALLOW_SWEEP_RAD
 }
 
 pub(super) fn segment_area(det: f64, sweep: f64) -> f64 {

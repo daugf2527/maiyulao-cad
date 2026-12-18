@@ -12,6 +12,14 @@ The [apartment](apartment.json) has a 10,000 × 7,200 mm exterior outline. Its A
 
 Use a new path ending in `.dwg` or `.dxf`. Use `--create -` to read JSON from stdin. To revise a plan, change the input and choose a new output path. For review notes on existing files use the separate `annotate <source> -o <copy> --note ...` mode.
 
+A native CAD point uses `{"type":"point","at":[12.5,-3.25]}` (Model XY, Z=0).
+To set its marker style for CAD viewers, specify optional drawing-level
+`point_display_mode` (`$PDMODE`) and `point_display_size` (`$PDSIZE`) values in
+the create specification. The settings apply to all POINT entities in the file
+and do not change this tool's render preview. You can also add a point in an
+edit operation with `{"op":"add","type":"point","at":[12.5,-3.25]}`, which
+keeps the existing drawing's point display settings.
+
 ## MCP and Python
 
 Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.

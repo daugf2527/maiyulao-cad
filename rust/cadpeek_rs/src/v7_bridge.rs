@@ -2052,6 +2052,281 @@ pub fn attach_query_instances_dynamic_blocks(obj: &mut Map<String, Value>, doc: 
     }
 }
 
+/// Export structured block definitions (base_point, ATTDEF templates, local-space entities)
+/// referenced by `query --instances` in dependency order (child blocks before parents) for
+/// lossless block-level rebuild without exploding INSERTs into loose geometry (#69).
+pub fn attach_query_instances_blocks(
+    obj: &mut Map<String, Value>,
+    doc: &CadDocument,
+    referenced_names: &[String],
+) {
+    let blocks = extract_referenced_block_definitions(doc, referenced_names);
+    obj.insert("blocks".into(), Value::Array(blocks));
+}
+
+pub fn extract_referenced_block_definitions(
+    doc: &CadDocument,
+    referenced_names: &[String],
+) -> Vec<Value> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::with_capacity(crate::MAX_BLOCK_DEPTH + 1);
+    let mut out: Vec<Value> = Vec::new();
+    for raw_name in referenced_names {
+        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
+    }
+    out
+}
+
+fn collect_block_def_postorder(
+    doc: &CadDocument,
+    raw_name: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+    stack: &mut Vec<String>,
+    out: &mut Vec<Value>,
+) {
+    if cad_kernel::check_block_expand(depth, raw_name, stack)
+        != cad_kernel::BlockExpandGuard::Allow
+    {
+        return;
+    }
+    let Some(br) = crate::expander::resolve_block_record(doc, raw_name) else {
+        return;
+    };
+    let upper = br.name.to_ascii_uppercase();
+    if upper == "*MODEL_SPACE"
+        || upper.starts_with("*PAPER_SPACE")
+        || visited.contains(&upper)
+    {
+        return;
+    }
+    stack.push(br.name.clone());
+
+    // First recurse into nested INSERTs so child definitions precede parents in `blocks[]`.
+    for &h in &br.entity_handles {
+        if let Some(ent) = doc.get_entity(h) {
+            if let Some(ins) = crate::expander::as_insert(ent) {
+                collect_block_def_postorder(
+                    doc,
+                    &ins.block_name,
+                    depth + 1,
+                    visited,
+                    stack,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut attdefs: Vec<Value> = Vec::new();
+    let mut entities: Vec<Value> = Vec::new();
+    let mut skipped_types: BTreeMap<String, usize> = BTreeMap::new();
+
+    for &h in &br.entity_handles {
+        let Some(ent) = doc.get_entity(h) else {
+            continue;
+        };
+        let handle_hex = format!("{:X}", h.value());
+        let layer = ent.common().layer.clone();
+        match ent {
+            EntityType::AttributeDefinition(a) => {
+                attdefs.push(json!({
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "tag": a.tag,
+                    "prompt": a.prompt,
+                    "default": a.default_value,
+                    "at": [a.insertion_point.x, a.insertion_point.y],
+                    "height": a.height,
+                    "rotation_deg": a.rotation.to_degrees().rem_euclid(360.0),
+                    "invisible": a.common.invisible || a.flags.invisible,
+                }));
+            }
+            EntityType::Line(l) => {
+                entities.push(json!({
+                    "type": "line",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "from": [l.start.x, l.start.y],
+                    "to": [l.end.x, l.end.y],
+                }));
+            }
+            EntityType::LwPolyline(p) => {
+                let pts: Vec<[f64; 2]> = p
+                    .vertices
+                    .iter()
+                    .map(|v| [v.location.x, v.location.y])
+                    .collect();
+                let mut item = json!({
+                    "type": "polyline",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "points": pts,
+                    "closed": p.is_closed,
+                });
+                if p.vertices.iter().any(|v| v.bulge.abs() > 1e-12) {
+                    let bulges: Vec<f64> = p.vertices.iter().map(|v| v.bulge).collect();
+                    item["bulges"] = json!(bulges);
+                }
+                entities.push(item);
+            }
+            EntityType::Polyline2D(p) => {
+                let pts: Vec<[f64; 2]> = p
+                    .vertices
+                    .iter()
+                    .map(|v| [v.location.x, v.location.y])
+                    .collect();
+                let mut item = json!({
+                    "type": "polyline",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "points": pts,
+                    "closed": p.flags.is_closed(),
+                });
+                if p.vertices.iter().any(|v| v.bulge.abs() > 1e-12) {
+                    let bulges: Vec<f64> = p.vertices.iter().map(|v| v.bulge).collect();
+                    item["bulges"] = json!(bulges);
+                }
+                entities.push(item);
+            }
+            EntityType::Circle(c) => {
+                entities.push(json!({
+                    "type": "circle",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "center": [c.center.x, c.center.y],
+                    "radius": c.radius,
+                }));
+            }
+            EntityType::Arc(a) => {
+                entities.push(json!({
+                    "type": "arc",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "center": [a.center.x, a.center.y],
+                    "radius": a.radius,
+                    "start_deg": a.start_angle.to_degrees().rem_euclid(360.0),
+                    "end_deg": a.end_angle.to_degrees().rem_euclid(360.0),
+                }));
+            }
+            EntityType::Point(p) => {
+                entities.push(json!({
+                    "type": "point",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "at": [p.location.x, p.location.y],
+                }));
+            }
+            EntityType::Text(t) => {
+                entities.push(json!({
+                    "type": "text",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "at": [t.insertion_point.x, t.insertion_point.y],
+                    "value": t.value,
+                    "height": t.height,
+                    "rotation_deg": t.rotation.to_degrees().rem_euclid(360.0),
+                }));
+            }
+            EntityType::MText(m) => {
+                entities.push(json!({
+                    "type": "mtext",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "at": [m.insertion_point.x, m.insertion_point.y],
+                    "value": m.value,
+                    "height": m.height,
+                    "width": m.rectangle_width,
+                    "rotation_deg": m.rotation.to_degrees().rem_euclid(360.0),
+                }));
+            }
+            EntityType::Ellipse(el) => {
+                entities.push(json!({
+                    "type": "ellipse",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "center": [el.center.x, el.center.y],
+                    "major_axis": [el.major_axis.x, el.major_axis.y],
+                    "ratio": el.minor_axis_ratio,
+                }));
+            }
+            EntityType::Spline(sp) => {
+                let cps: Vec<[f64; 2]> = sp
+                    .control_points
+                    .iter()
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                entities.push(json!({
+                    "type": "spline",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "degree": sp.degree,
+                    "control_points": cps,
+                }));
+            }
+            EntityType::Wipeout(w) => {
+                let mut pts: Vec<[f64; 2]> = w
+                    .world_boundary_vertices()
+                    .into_iter()
+                    .map(|v| [v.x, v.y])
+                    .collect();
+                if pts.len() >= 2 {
+                    let first = pts[0];
+                    let last = *pts.last().unwrap();
+                    if (first[0] - last[0]).abs() <= 1e-9 && (first[1] - last[1]).abs() <= 1e-9 {
+                        pts.pop();
+                    }
+                }
+                entities.push(json!({
+                    "type": "wipeout",
+                    "handle_hex": handle_hex,
+                    "layer": layer,
+                    "points": pts,
+                }));
+            }
+            other => {
+                if let Some(ins) = crate::expander::as_insert(other) {
+                    let mut attribs = BTreeMap::new();
+                    for a in &ins.attributes {
+                        attribs.insert(a.tag.clone(), a.value.clone());
+                    }
+                    entities.push(json!({
+                        "type": "insert",
+                        "handle_hex": handle_hex,
+                        "layer": layer,
+                        "block": ins.block_name,
+                        "at": [ins.insert_point.x, ins.insert_point.y],
+                        "rotation_deg": ins.rotation.to_degrees().rem_euclid(360.0),
+                        "scale_x": ins.x_scale(),
+                        "scale_y": ins.y_scale(),
+                        "attributes": attribs,
+                    }));
+                } else {
+                    let name = other.as_entity().entity_type().to_string();
+                    *skipped_types.entry(name).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let skipped_entity_types: Vec<String> = skipped_types.into_keys().collect();
+    out.push(json!({
+        "name": br.name,
+        "handle": br.handle.value(),
+        "handle_hex": format!("{:X}", br.handle.value()),
+        "base_point": [br.base_point.x, br.base_point.y],
+        "is_anonymous": br.is_anonymous(),
+        "is_dynamic_block": doc.is_dynamic_block(br.handle),
+        "entity_count": br.entity_handles.len(),
+        "attdefs": attdefs,
+        "entities": entities,
+        "skipped_entity_types": skipped_entity_types,
+    }));
+
+    stack.pop();
+    visited.insert(upper);
+}
+
 /// Attach `dynamic_bom_variants` (when non-empty) and `overlapping_block_duplicates_count`
 /// onto a `measure` JSON payload (automatically scoping smart block count to `region_bbox`
 /// via `cad_enablers::run_smart_block_count_in_area` when `--bbox` was supplied).

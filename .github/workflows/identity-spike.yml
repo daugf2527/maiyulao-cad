@@ -1,0 +1,96 @@
+name: identity-spike
+
+# Document identity spike: native timings for synthetic XREF closures (cold CLI and hot MCP
+# query), Windows Defender state and the relocation check. Manual dispatch only.
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Comma-separated synthetic closure sizes in MiB"
+        required: false
+        default: "8,32,64,128"
+      runs:
+        description: "Measured requests per configuration (after 3 warmup requests)"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    name: Identity spike (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    env:
+      BIN: rust/cadpeek_rs/target/release/${{ matrix.os == 'windows-latest' && 'maiyulao-cad.exe' || 'maiyulao-cad' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Debug doc_identity unit tests
+        if: runner.os == 'Windows'
+        working-directory: rust/cadpeek_rs
+        run: cargo +1.98.0 test --no-default-features --features cli --lib doc_identity
+      - name: Debug doc_id acceptance tests
+        if: runner.os == 'Windows'
+        working-directory: rust/cadpeek_rs
+        run: cargo +1.98.0 test --no-default-features --features cli --test cli_doc_id_acceptance --test cli_doc_id_compat
+      - name: Build release CLI
+        working-directory: rust/cadpeek_rs
+        run: cargo +1.98.0 build --locked --release --no-default-features --features cli --bin maiyulao-cad
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record Windows Defender real-time protection state
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path spike-out | Out-Null
+          Get-MpComputerStatus | Select-Object AMServiceEnabled,RealTimeProtectionEnabled | ConvertTo-Json | Out-File spike-out/defender.json
+      - name: Time synthetic closures (cold CLI and hot MCP query)
+        shell: bash
+        env:
+          SIZES: ${{ inputs.sizes }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          mkdir -p spike-out spike-closures
+          for size in ${SIZES//,/ }; do
+            python scripts/eval/identity_spike.py generate --out "spike-closures/$size" --total-mib "$size"
+            for mode in cli mcp; do
+              python scripts/eval/identity_spike.py run --bin "$BIN" --closure "spike-closures/$size" \
+                --mode "$mode" --verb query --runs "$RUNS" --warmup 3 \
+                --out "spike-out/$RUNNER_OS-$mode-$size.json"
+              if [ "$RUNNER_OS" = "Linux" ]; then
+                python scripts/eval/identity_spike.py run --bin "$BIN" --closure "spike-closures/$size" \
+                  --mode "$mode" --verb query --runs "$RUNS" --warmup 3 --verify-content \
+                  --out "spike-out/$RUNNER_OS-$mode-$size-verify-content.json"
+              fi
+            done
+          done
+      - name: Relocation check on the xref_office copy
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python scripts/eval/identity_spike.py relocate-check --bin "$BIN" \
+              --source tests/fixtures/public_dwgs/xref_office \
+              --dest-a 'C:\spike_a' --dest-b '${{ runner.temp }}\spike_b' \
+              --out "spike-out/$RUNNER_OS-relocate.json"
+          else
+            python scripts/eval/identity_spike.py relocate-check --bin "$BIN" \
+              --source tests/fixtures/public_dwgs/xref_office \
+              --out "spike-out/$RUNNER_OS-relocate.json"
+          fi
+      - name: Upload spike results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: identity-spike-${{ matrix.os }}
+          path: spike-out/**
+          if-no-files-found: warn

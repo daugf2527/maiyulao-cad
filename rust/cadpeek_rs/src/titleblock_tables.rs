@@ -117,7 +117,7 @@ pub(crate) fn extract_grid_tables_rs(
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
         out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
+        if out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
             return;
         }
         let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
@@ -1791,6 +1791,23 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
+        // 6. Multi-row column-header rejection (#117): an unmerged cell sitting directly above
+        //    >= 2 aligned data rows in the same column (e.g. drawing-index / schedule table
+        //    headers such as `图纸规格`, `备注`, `SHEET SIZE`) is a column header, never a
+        //    sheet drawing title.
+        if rs == 1
+            && cs == 1
+            && crate::cad_protocol::grid_col_has_multi_data_rows(
+                tb_grid,
+                r,
+                c,
+                crate::cad_protocol::exact_grid_tb_label,
+            )
+        {
+            score -= 4.5;
+            reasons.push("penalize_column_header_above_data_rows".to_string());
+        }
+
         // Clean whitespace inside candidate text while preserving meaningful spaces;
         // any domain label prefix stripping is delegated to the registered domain hook
         // so pure-kernel scoring stays lexicon-free under ablation.
@@ -2000,6 +2017,15 @@ pub(crate) fn extract_title_block_rs(
                         if is_any_key_label(v) {
                             break;
                         }
+                        if crate::cad_protocol::grid_is_header_row_pair(
+                            &gt.grid,
+                            r_idx,
+                            c,
+                            nc,
+                            exact_key_label,
+                        ) {
+                            break;
+                        }
                         if is_date_key && !is_valid_date_field(v) {
                             break;
                         }
@@ -2009,11 +2035,18 @@ pub(crate) fn extract_title_block_rs(
                         break;
                     }
                     // Only canonical labels may borrow a value vertically. A grid-only
-                    // alias at a row end is not evidence of a stacked form.
+                    // alias at a row end is not evidence of a stacked form, and a multi-row
+                    // list column header (>= 2 data rows beneath it) must not steal row 1 (#117).
                     if !filled_left
                         && r_idx + 1 < gt.grid.len()
                         && c < gt.grid[r_idx + 1].len()
                         && cad_protocol::exact_tb_label(cell_txt).is_some()
+                        && !crate::cad_protocol::grid_col_has_multi_data_rows(
+                            &gt.grid,
+                            r_idx,
+                            c,
+                            exact_key_label,
+                        )
                         && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
                     {
                         let below = gt.grid[r_idx + 1][c].trim();

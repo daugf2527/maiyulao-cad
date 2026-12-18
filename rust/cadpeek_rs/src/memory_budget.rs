@@ -205,12 +205,18 @@ fn available(configured: usize, already_reserved: usize) -> usize {
     headroom_cap(configured, already_reserved, os_headroom)
 }
 
-fn effective_limit() -> usize {
+/// Configured working-set budget in bytes: `CADPEEK_WORKING_SET_MB` in whole MiB (default 2048).
+pub(crate) fn configured_limit() -> usize {
+    crate::parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048)
+}
+
+/// The configured budget, tightened on Linux by RLIMIT_AS, the cgroup limit and MemAvailable.
+pub(crate) fn effective_limit() -> usize {
     #[cfg(test)]
     if let Some(override_limit) = TEST_LIMIT_OVERRIDE.with(|c| c.get()) {
         return override_limit;
     }
-    let limit = crate::parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048);
+    let limit = configured_limit();
     #[cfg(target_os = "linux")]
     let limit = available(limit, TOTAL_RESERVED.load(Relaxed));
     limit

@@ -40,6 +40,22 @@ pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
         Some(TarchEntityKind::Column)
     } else if up.contains("ELEV") || up.contains("LEVEL") {
         Some(TarchEntityKind::Elevation)
+    } else if up.contains("PIPEFITTING") || up.contains("PIPEVALVE") {
+        Some(TarchEntityKind::PipeFitting)
+    } else if up.contains("PIPE") {
+        Some(TarchEntityKind::Pipe)
+    } else if up.contains("EQUIPMENT") {
+        Some(TarchEntityKind::Equipment)
+    } else if up.contains("TEXT") || up.contains("DRAWINGNAME") || up.contains("MULTILEADER") {
+        Some(TarchEntityKind::Text)
+    } else if up.contains("DIMENSION") || up.contains("COORD") {
+        Some(TarchEntityKind::Dimension)
+    } else if up.contains("NORTHTHUMB")
+        || up.contains("DRAWINGINDEX")
+        || up.contains("INDEXPOINTER")
+        || up.contains("ARROW")
+    {
+        Some(TarchEntityKind::Symbol)
     } else {
         Some(TarchEntityKind::Other)
     }
@@ -207,6 +223,361 @@ fn scan_binary_payload_heuristics(
     (p0, p1, thickness, label)
 }
 
+fn normalize_tarch_label_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut superscript = false;
+    while let Some(c) = chars.next() {
+        if c == '^' && chars.peek() == Some(&'U') {
+            chars.next();
+            superscript = !superscript;
+            continue;
+        }
+        if superscript {
+            let mapped = match c {
+                '0' => '⁰',
+                '1' => '¹',
+                '2' => '²',
+                '3' => '³',
+                '4' => '⁴',
+                '5' => '⁵',
+                '6' => '⁶',
+                '7' => '⁷',
+                '8' => '⁸',
+                '9' => '⁹',
+                '+' => '⁺',
+                '-' => '⁻',
+                other => other,
+            };
+            out.push(mapped);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn choose_binary_label(kind: TarchEntityKind, text_items: &[String]) -> Option<String> {
+    if text_items.is_empty() {
+        return None;
+    }
+    match kind {
+        TarchEntityKind::Elevation => text_items
+            .iter()
+            .find(|s| s.chars().any(|c| c.is_ascii_digit()))
+            .cloned()
+            .or_else(|| text_items.first().cloned()),
+        TarchEntityKind::Text => text_items
+            .iter()
+            .fold(None::<&String>, |best, item| {
+                let item_is_scale = item
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ':' || c == '%')
+                    && item.contains(':');
+                let rank = (!item_is_scale, item.chars().count());
+                if best.is_none_or(|b| {
+                    let best_is_scale = b
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == ':' || c == '%')
+                        && b.contains(':');
+                    rank > (!best_is_scale, b.chars().count())
+                }) {
+                    Some(item)
+                } else {
+                    best
+                }
+            })
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn binary_points(
+    payload: &crate::domains::tarch_binary::TchBinaryPayload,
+    stream_start: Option<i64>,
+    kind: TarchEntityKind,
+) -> Vec<crate::domains::tarch_binary::TchPoint> {
+    let mut points =
+        crate::domains::tarch_binary::points_from_triples(&payload.point_triples, None, 0.0);
+    // The first supported annotation classes write positions in X/Y/Z order. The
+    // alternate Y/Z/X interpretation is retained by the low-level scanner for pipe
+    // layout work, but accepting it here turns overlapping bit windows into false
+    // anchors (for example tiny X plus a huge Y). Restricting these classes to the
+    // observed native order is what makes the anchor deterministic.
+    let _ = kind;
+    points.retain(|p| p.order == "xyz");
+    if let Some(stream_start) = stream_start {
+        points.retain(|p| p.start_bit < stream_start);
+    }
+    // Inline parameter triples often contain small local values before the real
+    // world-coordinate anchor. Keep the dominant magnitude cluster rather than
+    // blindly taking the first triple: this rejects local `(2, 5)` style parameter
+    // triples in drawing names while preserving genuinely small drawings when no
+    // larger world-coordinate cluster exists.
+    if let Some(max_mag) = points
+        .iter()
+        .map(|p| p.x.abs().max(p.y.abs()))
+        .reduce(f64::max)
+    {
+        if max_mag > 1.0e4 {
+            let floor = max_mag * 1.0e-3;
+            points.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
+        }
+    }
+    points.sort_by_key(|p| p.start_bit);
+    points
+}
+
+fn read_bit_double_at(raw: &[u8], bit: i64) -> Option<f64> {
+    crate::domains::tarch_binary::TchBitReader::new(raw, bit).read_bit_double()
+}
+
+fn find_annotation_scale(raw: &[u8], position_start: i64) -> Option<f64> {
+    const COMMON_SCALES: &[f64] = &[
+        5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0,
+    ];
+    // Optional fields before the insertion point make the scale offset vary by a
+    // few dozen bits across otherwise identical T8 objects. Search the small inline
+    // field window backwards from the point and accept only exact standard drawing
+    // scales; this avoids treating arbitrary packed flags or text-width values as a
+    // scale while still handling sparse field omission.
+    for bit in (position_start - 224..position_start).rev() {
+        let Some(scale) = read_bit_double_at(raw, bit) else {
+            continue;
+        };
+        if let Some(scale) = COMMON_SCALES
+            .iter()
+            .find(|s| (scale - **s).abs() < 1e-9)
+            .copied()
+        {
+            return Some(scale);
+        }
+    }
+    None
+}
+
+fn decode_text_height(
+    raw: &[u8],
+    class_name: &str,
+    entity_mode: Option<u8>,
+    point: crate::domains::tarch_binary::TchPoint,
+    stream_start: Option<i64>,
+) -> Option<f64> {
+    let up = class_name.to_ascii_uppercase();
+    if !(up == "TCH_TEXT" || up == "TCH_MTEXT") {
+        return None;
+    }
+    if let Some(stream_start) = stream_start {
+        if point.end_bit + 2 >= stream_start {
+            return None;
+        }
+    }
+    let scaled = read_bit_double_at(raw, point.end_bit)?;
+    if !scaled.is_finite() || scaled <= 0.0 || scaled > 1000.0 {
+        return None;
+    }
+    // A sparse Tianzheng object omits default-valued fields. In the measured T8
+    // layout paper-space entities (entity_mode=1) store their final paper height,
+    // while model/block-owned entities (2/0) use the drawing annotation scale; the
+    // common omitted default for these T8 objects is 1:100. Keep paper entities at
+    // scale 1 so paper-space sheet text is not inflated by the model annotation scale.
+    let default_scale = match entity_mode {
+        Some(1) => 1.0,
+        Some(0) | Some(2) => 100.0,
+        _ => 1.0,
+    };
+    let scale = find_annotation_scale(raw, point.start_bit).unwrap_or(default_scale);
+    let height = scaled * scale;
+    (height.is_finite() && height > 0.0 && height < 1.0e7).then_some(height)
+}
+
+/// Decode the deterministic portions of a raw binary Tianzheng object: its string
+/// stream, sparse property map and readable annotation text. Position recovery uses
+/// the reverse-engineered compressed point triple shape and is therefore marked as
+/// experimental until every class layout is mapped field-by-field.
+pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    let EntityType::Unknown(u) = ent else {
+        return None;
+    };
+    let kind = classify_tarch_class(&u.dxf_name)?;
+    let raw = u.raw_dwg_data.as_ref()?;
+    let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
+    let stream_start = payload.stream.as_ref().map(|s| s.start_bit);
+    if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
+    {
+        return None;
+    }
+    let points = binary_points(&payload, stream_start, kind);
+    let raw_elevation_point = if points.is_empty() && matches!(kind, TarchEntityKind::Elevation) {
+        crate::domains::tarch_binary::scan_raw_xy_positions_before(
+            raw,
+            stream_start.unwrap_or(raw.len() as i64 * 8),
+        )
+        .first()
+        .copied()
+    } else {
+        None
+    };
+    let first = points
+        .first()
+        .map(|p| [p.x, p.y])
+        .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
+    let second = points.get(1).map(|p| [p.x, p.y]);
+    let label =
+        choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s));
+    let height = points
+        .first()
+        .and_then(|p| decode_text_height(raw, &u.dxf_name, u.common.entity_mode, *p, stream_start))
+        .or_else(|| raw_elevation_point.and_then(|p| p.height_after));
+    let mut polyline: Vec<[f64; 2]> = Vec::new();
+    let (start, end, center) = match kind {
+        TarchEntityKind::Pipe => {
+            // T20 v9.0 pipe vertex order validated against network connectivity: vertex
+            // candidates 2/3 coincide with other pipes' endpoints in 84%/65% of cases,
+            // and 81% of pipe fittings land exactly on shared vertices, while the final
+            // point is never shared (label anchor). The start vertex carries an exactly
+            // zero Z while later vertices store their real elevation, so pipes scan with
+            // the elevation-aware triple shape instead of the exact-zero mandate.
+            let scan_limit = stream_start.unwrap_or(raw.len() as i64 * 8);
+            let triples = crate::domains::tarch_binary::scan_pipe_vertex_triples_before(raw, scan_limit);
+            let mut pts = crate::domains::tarch_binary::points_from_triples(&triples, None, 0.0);
+            pts.retain(|p| p.order == "xyz");
+            pts.sort_by_key(|p| p.start_bit);
+            if let Some(max_mag) = pts.iter().map(|p| p.x.abs().max(p.y.abs())).reduce(f64::max) {
+                if max_mag > 1.0e4 {
+                    let floor = max_mag * 1.0e-3;
+                    pts.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
+                }
+            }
+            // The same vertex is stored in several copies (plan z=0, elevation-carrying,
+            // repeated references). Collapse exact (x,y) duplicates keeping the first in
+            // bit order so the polyline sequence is not corrupted.
+            let mut uniq: Vec<crate::domains::tarch_binary::TchPoint> = Vec::new();
+            for p in pts {
+                if uniq.iter().any(|q| (q.x - p.x).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6) {
+                    continue;
+                }
+                uniq.push(p);
+            }
+            let points = uniq;
+            // Artifact rejection is delegated to the ordinate-sharing filter below:
+            // overlap-misread windows re-decode a real vertex's ordinates in swapped
+            // positions (artifact X equals real Y), so they never share a same-axis
+            // ordinate with any real vertex. Scan-order-dependent bit-overlap rejection
+            // is deliberately not used here: it could discard a real corner read after
+            // its overlapping artifact, and exact ordinate coincidences in grid-aligned
+            // drawings are legal in independent (non-overlapping) vertices.
+            let mut verts: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+            verts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+            // The label anchor is stored after the vertices and offset only slightly from
+            // the run, while a real end vertex extends it. Count-based dropping is wrong
+            // when the scan misses the anchor (deletes a real end) or keeps only one
+            // vertex plus the anchor (draws a fake segment), so decide by proximity:
+            // a trailing point lying inside the run's own extent is the label anchor.
+            if verts.len() >= 2 {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for v in &verts {
+                    x0 = x0.min(v[0]); y0 = y0.min(v[1]);
+                    x1 = x1.max(v[0]); y1 = y1.max(v[1]);
+                }
+                let extent = (x1 - x0).hypot(y1 - y0);
+                if extent > 1e-9 {
+                    let last = *verts.last().unwrap();
+                    // The label anchor lies on or near the polyline the real vertices
+                    // already form (often mid-segment on straight runs), while a real end
+                    // vertex extends the run beyond it. Distance-to-polyline separates the
+                    // two where vertex proximity cannot: a coaxial anchor midway along a
+                    // straight pipe is far from both endpoints yet still on the run.
+                    let seg_dist = |p: &[f64; 2], a: &[f64; 2], b: &[f64; 2]| {
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let len2 = dx * dx + dy * dy;
+                        if len2 < 1e-12 {
+                            return (p[0] - a[0]).hypot(p[1] - a[1]);
+                        }
+                        let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                        (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+                    };
+                    let head = &verts[..verts.len() - 1];
+                    let on_run = if head.len() >= 2 {
+                        head.windows(2)
+                            .map(|w| seg_dist(&last, &w[0], &w[1]))
+                            .fold(f64::INFINITY, f64::min)
+                    } else {
+                        (head[0][0] - last[0]).hypot(head[0][1] - last[1])
+                    };
+                    if on_run < extent * 0.15 {
+                        verts.pop();
+                    }
+                }
+            }
+            // Scan noise occasionally injects far-outlier vertices (bit-misaligned windows
+            // can pass every shape check). Real pipe runs are axis-aligned polylines whose
+            // vertices share an X or Y ordinate with a neighbor; isolated vertices that
+            // share no ordinate with any sibling are noise and would otherwise draw
+            // multi-megametre garbage lines across the sheet. This same-axis comparison is
+            // also what rejects overlap artifacts without ever touching real corners.
+            if verts.len() >= 2 {
+                let share = |i: usize, verts: &[[f64; 2]]| {
+                    verts.iter().enumerate().any(|(j, o)| {
+                        j != i && ((verts[i][0] - o[0]).abs() < 1e-6 || (verts[i][1] - o[1]).abs() < 1e-6)
+                    })
+                };
+                let mut i = 0;
+                while i < verts.len() && verts.len() >= 2 {
+                    if share(i, &verts) {
+                        i += 1;
+                    } else {
+                        verts.remove(i);
+                    }
+                }
+            }
+            // A lone pair with no corroborating structure is only credible when it is
+            // axis-aligned (the dominant real case); two unrelated noise points otherwise
+            // draw a garbage diagonal across the sheet.
+            if verts.len() == 2 {
+                let axis = (verts[0][0] - verts[1][0]).abs() < 1e-6
+                    || (verts[0][1] - verts[1][1]).abs() < 1e-6;
+                if !axis {
+                    verts.clear();
+                }
+            }
+            if verts.len() >= 2 {
+                polyline = verts.clone();
+                (verts.first().copied(), verts.last().copied(), first)
+            } else {
+                (None, None, first)
+            }
+        }
+        TarchEntityKind::Text
+        | TarchEntityKind::Elevation
+        | TarchEntityKind::Equipment
+        | TarchEntityKind::PipeFitting
+        | TarchEntityKind::Dimension
+        | TarchEntityKind::Symbol => (None, None, first),
+        _ => (first, second, first),
+    };
+    Some(TarchDecodedEntity {
+        handle: format!("{:X}", u.common.handle.value()),
+        dxf_class: u.dxf_name.clone(),
+        kind,
+        layer: u.common.layer.clone(),
+        has_proxy_graphics: false,
+        decoded_from: "dwg_binary_payload",
+        experimental_heuristic: first.is_some(),
+        start,
+        end,
+        center,
+        width: None,
+        height,
+        thickness: None,
+        rotation_deg: None,
+        label,
+        properties: payload.properties,
+        text_items: payload.text_items,
+        points: polyline,
+    })
+}
+
 /// Scan a `CadDocument` for TianZheng (`TCH_*` / `TDb*`) custom entities and decode
 /// their core geometric & semantic records (especially when `PROXYGRAPHICS=0`).
 pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
@@ -234,7 +605,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                     TarchEntityKind::Column => columns += 1,
                     TarchEntityKind::Axis => axes += 1,
                     TarchEntityKind::Elevation => elevations += 1,
-                    TarchEntityKind::Other => others += 1,
+                    _ => others += 1,
                 }
                 if let Some(ref codes) = u.raw_dxf_codes {
                     if let Some(dec) = decode_from_dxf_codes(
@@ -250,11 +621,9 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                // NOTE: Binary DWG custom object streams (`u.raw_dwg_data`) are non-byte-aligned
-                // DWG bit-streams, so we deliberately do NOT run 8-byte aligned float blind scanning
-                // here (which produces false 0.5mm ghost walls). Only deterministic DXF group codes
-                // are decoded; `proxy_graphics_missing` accurately flags ODA/T3 fallback need.
-                let _ = &u.raw_dwg_data;
+                if let Some(dec) = decode_binary_tarch_entity(ent) {
+                    entities.push(dec);
+                }
             }
             EntityType::Extended(ext) => {
                 let ExtendedEntityData::Proxy(p) = &ext.data else {
@@ -275,7 +644,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                     TarchEntityKind::Column => columns += 1,
                     TarchEntityKind::Axis => axes += 1,
                     TarchEntityKind::Elevation => elevations += 1,
-                    TarchEntityKind::Other => others += 1,
+                    _ => others += 1,
                 }
                 if !p.dxf_data.is_empty() {
                     if let Some(dec) = decode_from_dxf_codes(
@@ -333,6 +702,9 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         thickness: None,
                         rotation_deg: None,
                         label: clean_label,
+                        properties: Default::default(),
+                        text_items: Vec::new(),
+                        points: Vec::new(),
                     });
                 }
                 let _ = &p.payload;
@@ -390,7 +762,19 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
             let h = e.height.filter(positive)?;
             (vec![[x,y],[x-h*0.6,y+h],[x+h*0.6,y+h]], true, 0.9)
         }
-        TarchEntityKind::Other => return None,
+        TarchEntityKind::Pipe => {
+            if e.points.len() >= 2 {
+                (e.points.clone(), false, 1.0)
+            } else {
+                (vec![e.start?, e.end?], false, 1.0)
+            }
+        }
+        TarchEntityKind::Text
+        | TarchEntityKind::PipeFitting
+        | TarchEntityKind::Equipment
+        | TarchEntityKind::Dimension
+        | TarchEntityKind::Symbol
+        | TarchEntityKind::Other => return None,
     };
     points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
 }
@@ -412,6 +796,12 @@ pub fn synthesize_tarch_primitives(
             TarchEntityKind::Opening => 3,   // green door/window
             TarchEntityKind::Column => 4,    // cyan column
             TarchEntityKind::Elevation => 2, // yellow elevation
+            TarchEntityKind::Text => 7,
+            TarchEntityKind::Pipe => 5,
+            TarchEntityKind::PipeFitting => 3,
+            TarchEntityKind::Equipment => 4,
+            TarchEntityKind::Dimension => 2,
+            TarchEntityKind::Symbol => 6,
             TarchEntityKind::Other => 8,
         };
         let sid = styles.intern(StyleEntry {
@@ -534,4 +924,220 @@ mod tests {
         assert_eq!(p0, Some([1200.0, 3400.0]));
         assert_eq!(lbl.as_deref(), Some("FM1221"));
     }
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bits: 0,
+            }
+        }
+
+        fn bit(&mut self, bit: bool) {
+            if self.bits % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if bit {
+                let idx = self.bytes.len() - 1;
+                self.bytes[idx] |= 0x80 >> (self.bits % 8);
+            }
+            self.bits += 1;
+        }
+
+        fn bits(&mut self, value: u64, count: usize) {
+            for shift in (0..count).rev() {
+                self.bit(((value >> shift) & 1) != 0);
+            }
+        }
+
+        fn bit_short(&mut self, value: usize) {
+            if value < 256 {
+                self.bits(0b01, 2);
+                self.bits(value as u64, 8);
+            } else {
+                self.bits(0b00, 2);
+                self.bits((value & 0xff) as u64, 8);
+                self.bits((value >> 8) as u64, 8);
+            }
+        }
+
+        fn utf16_text(&mut self, text: &str) {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            self.bit_short(units.len());
+            for unit in units {
+                self.bits((unit & 0xff) as u64, 8);
+                self.bits((unit >> 8) as u64, 8);
+            }
+        }
+
+        fn bit_double(&mut self, value: f64) {
+            if value == 0.0 {
+                self.bits(0b10, 2);
+            } else if value == 1.0 {
+                self.bits(0b01, 2);
+            } else {
+                self.bits(0b00, 2);
+                for byte in value.to_le_bytes() {
+                    self.bits(byte as u64, 8);
+                }
+            }
+        }
+
+        fn append(&mut self, other: &Self) {
+            for bit in 0..other.bits {
+                let byte = other.bytes[bit / 8];
+                self.bit((byte & (0x80 >> (bit % 8))) != 0);
+            }
+        }
+
+        fn u16_le(&mut self, value: usize) {
+            self.bits((value & 0xff) as u64, 8);
+            self.bits((value >> 8) as u64, 8);
+        }
+    }
+
+    fn append_tarch_string_stream(out: &mut TestBitWriter, strings: &[&str]) {
+        let mut stream = TestBitWriter::new();
+        for text in strings {
+            stream.utf16_text(text);
+        }
+        let size_bits = stream.bits;
+        out.append(&stream);
+        out.u16_le(size_bits);
+        out.bit(true);
+    }
+
+    #[test]
+    fn test_binary_bitpacked_text_entity_decode() {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        raw.bit_double(100.0);
+        raw.bits(0, 20);
+        raw.bit_double(12345.25);
+        raw.bit_double(6789.5);
+        raw.bit_double(0.0);
+        raw.bit_double(3.5);
+        append_tarch_string_stream(
+            &mut raw,
+            &[
+                "TDBXDATAMAP_BLOCK_BEGIN_",
+                "PIPE_SYSTEM_NAME",
+                "消防",
+                "TDBXDATAMAP_BLOCK_END_",
+                "测试AB",
+            ],
+        );
+
+        let mut ent = UnknownEntity::new("TCH_TEXT");
+        ent.common.layer = "TEXT".to_string();
+        ent.raw_dwg_data = Some(raw.bytes);
+        let dec = decode_binary_tarch_entity(&EntityType::Unknown(ent))
+            .expect("binary TCH_TEXT should decode");
+        assert_eq!(dec.kind, TarchEntityKind::Text);
+        assert_eq!(dec.label.as_deref(), Some("测试AB"));
+        assert_eq!(dec.center, Some([12345.25, 6789.5]));
+        assert_eq!(dec.height, Some(350.0));
+        assert_eq!(
+            dec.properties
+                .get("PIPE_SYSTEM_NAME")
+                .and_then(|v| v.as_deref()),
+            Some("消防")
+        );
+    }
+
+    #[test]
+    fn test_binary_pipe_vertex_extraction_rejects_artifacts() {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        // vertices: A(1000,2000) -> B(1000,5000) -> C(3000,5000), axis-aligned L run
+        raw.bit_double(1000.0);
+        raw.bit_double(2000.0);
+        raw.bit_double(0.0);
+        raw.bits(0, 40);
+        raw.bit_double(1000.0);
+        raw.bit_double(5000.0);
+        raw.bit_double(0.0);
+        raw.bits(0, 40);
+        // overlap artifact: candidate X equals vertex A's Y (swapped-ordinate signature)
+        raw.bit_double(2000.0);
+        raw.bit_double(999.0);
+        raw.bit_double(0.0);
+        raw.bits(0, 40);
+        raw.bit_double(3000.0);
+        raw.bit_double(5000.0);
+        raw.bit_double(0.0);
+        raw.bits(0, 40);
+        // trailing isolated label anchor, never a network vertex
+        raw.bit_double(1500.0);
+        raw.bit_double(4500.0);
+        raw.bit_double(0.0);
+        append_tarch_string_stream(
+            &mut raw,
+            &[
+                "TDBXDATAMAP_BLOCK_BEGIN_",
+                "PIPE_SYSTEM_NAME",
+                "喷淋",
+                "TDBXDATAMAP_BLOCK_END_",
+            ],
+        );
+
+        let mut ent = UnknownEntity::new("TCH_PIPE");
+        ent.common.layer = "PIPE".to_string();
+        ent.raw_dwg_data = Some(raw.bytes);
+        let dec = decode_binary_tarch_entity(&EntityType::Unknown(ent))
+            .expect("binary TCH_PIPE should decode");
+        assert_eq!(dec.kind, TarchEntityKind::Pipe);
+        assert_eq!(
+            dec.points,
+            vec![[1000.0, 2000.0], [1000.0, 5000.0], [3000.0, 5000.0]],
+            "vertices keep bit order, artifact and label anchor are rejected"
+        );
+        assert_eq!(dec.start, Some([1000.0, 2000.0]));
+        assert_eq!(dec.end, Some([3000.0, 5000.0]));
+    }
+
+    #[test]
+    fn test_tarch_superscript_label_normalization() {
+        assert_eq!(normalize_tarch_label_text("413.07m^U2^U"), "413.07m²");
+    }
+
+    #[test]
+    fn test_binary_label_prefers_title_over_scale() {
+        let items = vec!["总平面图".to_string(), "1:250".to_string()];
+        assert_eq!(
+            choose_binary_label(TarchEntityKind::Text, &items).as_deref(),
+            Some("总平面图")
+        );
+    }
+
+    #[test]
+    fn test_sparse_text_height_uses_entity_mode_annotation_default() {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        let point_start = raw.bits as i64;
+        raw.bit_double(12345.25);
+        raw.bit_double(6789.5);
+        raw.bit_double(0.0);
+        let point_end = raw.bits as i64;
+        raw.bit_double(3.5);
+        let point = crate::domains::tarch_binary::TchPoint {
+            x: 12345.25,
+            y: 6789.5,
+            z: 0.0,
+            start_bit: point_start,
+            end_bit: point_end,
+            order: "xyz",
+        };
+        for (mode, expected) in [(Some(0), 350.0), (Some(2), 350.0), (Some(1), 3.5)] {
+            assert_eq!(
+                decode_text_height(&raw.bytes, "TCH_TEXT", mode, point, None),
+                Some(expected)
+            );
+        }
+    }
+
 }

@@ -11,7 +11,7 @@ acadrust = { workspace = true }
 encoding_rs = "0.8"
 regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }

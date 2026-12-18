@@ -94,7 +94,7 @@ impl<'a> PreparedLayout<'a> {
         let layer_states = build_layer_states(doc);
         let (raw_layout, br_h, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
-        Ok(Self::prepare_for_block(
+        Self::prepare_for_block(
             doc,
             path,
             raw_layout,
@@ -103,10 +103,15 @@ impl<'a> PreparedLayout<'a> {
             layer_states,
             auto_rotate,
             need_bbox,
-        ))
+        )
     }
 
     /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
+    ///
+    /// When the current request has loaded this host (same path string), XREF dependencies
+    /// are tracked from the `scene_host_path` form, as in scene construction, and the request
+    /// identity is recorded (an identity already recorded for the request wins). Otherwise
+    /// XREFs resolve from `path` without tracking, so no child file is hashed.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_for_block(
         doc: &'a CadDocument,
@@ -117,7 +122,7 @@ impl<'a> PreparedLayout<'a> {
         layer_states: HashMap<String, LayerState>,
         auto_rotate: bool,
         need_bbox: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let sort_index = SortOrderIndex::build(doc);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -130,7 +135,24 @@ impl<'a> PreparedLayout<'a> {
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
-        let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
+        let key = path.to_string_lossy();
+        let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
+            let host = crate::scene_ir::scene_host_path(path);
+            let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+            let mut deps = crate::fidelity_ext::XrefDependencies::default();
+            let resolved = crate::fidelity_ext::resolve_xrefs_tracked(
+                doc,
+                &host,
+                crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+                &policy,
+                Some(&mut deps),
+                None,
+            );
+            crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+            resolved
+        } else {
+            resolve_xrefs_rs(doc, path, 4)
+        };
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
             PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs)
         } else {
@@ -253,7 +275,7 @@ impl<'a> PreparedLayout<'a> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
         let decoded_layout = decode_ctx.decode_text(&raw_layout, "");
 
-        Self {
+        Ok(Self {
             raw_layout,
             decoded_layout,
             block_record_handle,
@@ -270,7 +292,7 @@ impl<'a> PreparedLayout<'a> {
             has_image,
             has_underlay,
             smart_bbox,
-        }
+        })
     }
 
     /// Return the framed target bbox matching `render_file_with_options` (2.5% padding or explicit override).
@@ -1825,6 +1847,45 @@ impl<'a> RichBuildCtx<'a> {
         let Some(dec) = decode_single_tarch_dxf_entity(e) else {
             return false;
         };
+        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+            let Some(center) = dec.center else {
+                self.skip_entity(e, "missing_custom_text_anchor");
+                return false;
+            };
+            let Some(text) = dec.label.as_ref().filter(|s| !s.trim().is_empty()) else {
+                self.skip_entity(e, "missing_custom_text_value");
+                return false;
+            };
+            let base_h = dec.height.filter(|v| v.is_finite() && *v > 0.0);
+            let Some(base_h) = base_h else {
+                self.skip_entity(e, "missing_custom_text_height");
+                return false;
+            };
+            let (wx, wy) = mat.apply(center[0], center[1]);
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                crate::rich_ir::PositionedTextData {
+                    text: text.clone(),
+                    anchor_world: [wx, wy],
+                    height_world: base_h * mat.scale_est(),
+                    width_factor: 0.85,
+                    rotation_rad: 0.0,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "TEXT",
+                    handle: Some(dec.handle.clone()),
+                    is_label: true,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: style_id,
+                    clip_id,
+                },
+            )));
+            return true;
+        }
         let Some(shape) = dec.outline() else {
             self.skip_entity(e, "missing_custom_geometry");
             return false;

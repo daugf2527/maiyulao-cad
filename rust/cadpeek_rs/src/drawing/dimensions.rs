@@ -53,6 +53,7 @@ pub(super) fn resolve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dimension(
     doc: &mut CadDocument,
     mode: DimensionMode,
@@ -60,6 +61,10 @@ pub(super) fn dimension(
     from: Point,
     to: Point,
     axis: Option<Axis>,
+    rotation_deg: Option<f64>,
+    dim_line_point: Option<Point>,
+    text_middle_point: Option<Point>,
+    ext_line_rotation_deg: Option<f64>,
     offset: f64,
     index: usize,
     layer: &str,
@@ -76,8 +81,40 @@ pub(super) fn dimension(
     if a == b {
         return Err("coincident dimension points".into());
     }
-    let mut dim = match (mode, axis) {
-        (DimensionMode::Angular, None) => {
+    if axis.is_some() && rotation_deg.is_some() {
+        return Err("use either axis or rotation_deg for linear dimensions, not both".into());
+    }
+    if let Some(deg) = rotation_deg {
+        if !deg.is_finite() {
+            return Err("rotation_deg must be finite".into());
+        }
+        if !matches!(mode, DimensionMode::Linear) {
+            return Err("rotation_deg is only supported for linear dimensions".into());
+        }
+    }
+    if let Some(ext_deg) = ext_line_rotation_deg {
+        if !ext_deg.is_finite() {
+            return Err("ext_line_rotation_deg must be finite".into());
+        }
+        if !matches!(mode, DimensionMode::Linear) {
+            return Err("ext_line_rotation_deg is only supported for linear dimensions".into());
+        }
+    }
+    if let Some(dlp) = dim_line_point {
+        if !dlp[0].is_finite() || !dlp[1].is_finite() {
+            return Err("dim_line_point must be finite".into());
+        }
+        if !matches!(mode, DimensionMode::Linear | DimensionMode::Aligned) {
+            return Err("dim_line_point is only supported for linear and aligned dimensions".into());
+        }
+    }
+    if let Some(tmp) = text_middle_point {
+        if !tmp[0].is_finite() || !tmp[1].is_finite() {
+            return Err("text_middle_point must be finite".into());
+        }
+    }
+    let mut dim = match (mode, axis, rotation_deg) {
+        (DimensionMode::Angular, None, None) => {
             let v = point(vertex.ok_or("missing angle vertex")?);
             if a == v || b == v || offset <= 0. {
                 return Err("angular requires nonzero rays and positive arc radius offset".into());
@@ -103,18 +140,51 @@ pub(super) fn dimension(
             }
             Dimension::Angular3Pt(d)
         }
-        (DimensionMode::Linear, Some(axis)) => linear(from, to, axis, offset, height)?,
-        (DimensionMode::Aligned, None) => {
-            if offset == 0. {
-                return Err("aligned requires nonzero offset".into());
+        (DimensionMode::Linear, Some(axis), None) => {
+            let mut d = if let Some(dlp) = dim_line_point {
+                let deg = match axis {
+                    Axis::X => 0.0,
+                    Axis::Y => 90.0,
+                };
+                linear_rotated(from, to, deg, offset, Some(dlp), ext_line_rotation_deg, height)?
+            } else {
+                let mut base_dim = linear(from, to, axis, offset, height)?;
+                if let (Dimension::Linear(lin), Some(ext_deg)) = (&mut base_dim, ext_line_rotation_deg) {
+                    lin.ext_line_rotation = ext_deg.rem_euclid(360.0).to_radians();
+                }
+                base_dim
+            };
+            if let Dimension::Linear(lin) = &mut d {
+                lin.refresh_measurement();
             }
+            d
+        }
+        (DimensionMode::Linear, None, Some(deg)) => {
+            linear_rotated(from, to, deg, offset, dim_line_point, ext_line_rotation_deg, height)?
+        }
+        (DimensionMode::Aligned, None, None) => {
             let mut d = DimensionAligned::new(a, b);
-            d.set_offset(offset);
-            let normal = (d.definition_point - b).normalize();
-            d.base.text_middle_point = (a + b) * 0.5 + normal * (offset.abs() + height);
+            if let Some(dlp) = dim_line_point {
+                let p = point(dlp);
+                let ab = (b - a).normalize();
+                let perp = (p - b) - ab * (p - b).dot(&ab);
+                if perp.length() <= super::path::EPS {
+                    return Err("aligned dim_line_point must not lie on the witness line".into());
+                }
+                d.definition_point = p;
+                let normal = perp.normalize();
+                d.base.text_middle_point = (a + b) * 0.5 + normal * (perp.length() + height);
+            } else {
+                if offset == 0. {
+                    return Err("aligned requires nonzero offset or dim_line_point".into());
+                }
+                d.set_offset(offset);
+                let normal = (d.definition_point - b).normalize();
+                d.base.text_middle_point = (a + b) * 0.5 + normal * (offset.abs() + height);
+            }
             Dimension::Aligned(d)
         }
-        (DimensionMode::Radius | DimensionMode::Diameter, None) => {
+        (DimensionMode::Radius | DimensionMode::Diameter, None, None) => {
             if offset < 0. {
                 return Err("negative radial offset".into());
             }
@@ -135,9 +205,17 @@ pub(super) fn dimension(
             } + Vector3::new(-dir.y, dir.x, 0.) * height;
             radial
         }
-        _ => return Err("axis is required only for linear dimensions".into()),
+        _ => {
+            return Err(
+                "linear dimensions require axis or rotation_deg; axis is only valid for linear"
+                    .into(),
+            )
+        }
     };
     let base = dim.base_mut();
+    if let Some(tmp) = text_middle_point {
+        base.text_middle_point = point(tmp);
+    }
     base.text_user_positioned = true;
     base.style_name = style.name.clone();
     base.common.layer = layer.into();
@@ -193,6 +271,59 @@ fn linear(
             Axis::Y => 2.0,
         };
     dim.base.text_middle_point = point(end);
+    Ok(Dimension::Linear(dim))
+}
+
+fn linear_rotated(
+    from: Point,
+    to: Point,
+    rotation_deg: f64,
+    offset: f64,
+    dim_line_point: Option<Point>,
+    ext_line_rotation_deg: Option<f64>,
+    height: f64,
+) -> Result<Dimension, String> {
+    let (a, b) = (point(from), point(to));
+    let theta = rotation_deg.rem_euclid(360.0).to_radians();
+    let u = Vector3::new(theta.cos(), theta.sin(), 0.0);
+    let n = Vector3::new(-theta.sin(), theta.cos(), 0.0);
+    let proj = (b - a).dot(&u);
+    if !proj.is_finite() || proj.abs() <= super::path::EPS {
+        return Err("rotated linear dimension needs a nonzero projection along rotation_deg".into());
+    }
+    let a_n = a.dot(&n);
+    let b_n = b.dot(&n);
+    let (def_pt, line_n, sign) = if let Some(dlp) = dim_line_point {
+        let p = point(dlp);
+        let p_n = p.dot(&n);
+        if (p_n - a_n).abs() <= super::path::EPS && (p_n - b_n).abs() <= super::path::EPS {
+            return Err("dim_line_point must be separated from the witness points".into());
+        }
+        let s = if p_n >= 0.5 * (a_n + b_n) { 1.0 } else { -1.0 };
+        (p, p_n, s)
+    } else {
+        if !offset.is_finite() || offset == 0.0 {
+            return Err(
+                "rotated linear dimension requires nonzero offset or dim_line_point".into(),
+            );
+        }
+        let target_n = a_n + offset;
+        if (target_n - a_n).abs() <= super::path::EPS || (target_n - b_n).abs() <= super::path::EPS
+        {
+            return Err("dimension needs a separate dimension line".into());
+        }
+        let b_u = b.dot(&u);
+        (u * b_u + n * target_n, target_n, offset.signum())
+    };
+    let mut dim = DimensionLinear::new(a, b);
+    dim.rotation = theta;
+    if let Some(ext_deg) = ext_line_rotation_deg {
+        dim.ext_line_rotation = ext_deg.rem_euclid(360.0).to_radians();
+    }
+    dim.definition_point = def_pt;
+    let mid_u = 0.5 * (a.dot(&u) + b.dot(&u));
+    dim.base.text_middle_point = u * mid_u + n * (line_n + sign * height * 1.2);
+    dim.refresh_measurement();
     Ok(Dimension::Linear(dim))
 }
 

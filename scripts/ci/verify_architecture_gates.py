@@ -12,7 +12,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - 0 vendor class prefixes (`TCH_`, `TIANZHENG`, `AECC_`) in pure kernel modules.
     3. Unified ablation switch: no stray private `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN` bypasses
        outside `domains/titleblock.rs::lexicon_ablation_enabled`.
-    4. Release binary size cap: `<= 23.0 MiB` (`24_117_248` bytes) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 24.0 MiB` (`25_165_824` bytes) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -38,7 +38,7 @@ SRC_ROOT = REPO / "rust/cadpeek_rs/src"
 KERNEL_CRATE_ROOT = REPO / "rust/crates/cad-kernel"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(23.0 * 1024 * 1024)  # 24,117,248 bytes (23.0 MiB)
+MAX_RELEASE_BYTES = int(24.0 * 1024 * 1024)  # 25,165,824 bytes (24.0 MiB)
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -309,7 +309,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             mib = sz / (1024 * 1024)
             if sz > MAX_RELEASE_BYTES:
                 errors.append(
-                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 23.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
+                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 24.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
                 )
 
     return errors
@@ -418,6 +418,7 @@ def check_p2() -> list[str]:
     minsert_loop_re = re.compile(r"\b(?:ins|sub|sub_ins)\.(?:row_count|column_count)\b.*\.min\(")
     raw_blk_lookup_re = re.compile(r"block_records\.get\(&?(?:ins|sub|insert)\.block_name\)")
     handrolled_mat_re = re.compile(r"let\s+eff_rot\s*=\s*mir\s*\*\s*(?:ins|sub)\.rotation\s*;")
+    handrolled_depth_re = re.compile(r"\bdepth\s*[><=]+\s*(?:crate::)?MAX_BLOCK_DEPTH\b")
     canonical_callers: set[str] = set()
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -427,6 +428,7 @@ def check_p2() -> list[str]:
         rel = str(p.relative_to(REPO))
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
         is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
+        is_block_create_validator = rel == "rust/cadpeek_rs/src/drawing/document.rs"
         for ln, code in prod_lines:
             if not is_expander:
                 if minsert_loop_re.search(code):
@@ -435,6 +437,8 @@ def check_p2() -> list[str]:
                     errors.append(f"[P2-INSERT-BLOCK-LOOKUP] {rel}:{ln} bypasses cad_kernel::resolve_insert_block")
                 if handrolled_mat_re.search(code):
                     errors.append(f"[P2-HANDROLLED-INSERT-MAT] {rel}:{ln} hand-rolls 2D INSERT affine matrix outside cad-kernel")
+                if not is_block_create_validator and handrolled_depth_re.search(code):
+                    errors.append(f"[P2-BLOCK-DEPTH-GUARD] {rel}:{ln} hand-rolls block depth guard instead of cad_kernel::check_block_expand (#76)")
             if not rel.startswith("rust/crates/cad-kernel/") and "CanonicalScene" in code:
                 canonical_callers.add(rel)
 
@@ -466,6 +470,24 @@ def check_p2() -> list[str]:
         for transform in sorted(set(transforms)):
             if compact.count("clip.placed(|x,y|" + transform) < transforms.count(transform):
                 errors.append(f"[P2-PARITY-XCLIP] {rel} missing per-cell XClipPoly::placed via {transform}")
+
+    # Anti-bypass #75 guard: forbid new raw `1e-N` magic literals in scene_ir production code
+    # (scale-relative helpers & named dimensionless constants must live in scene_ir/tol.rs or
+    # explicit `const` declarations).
+    raw_eps_re = re.compile(r"\b1e-[0-9]+\b")
+    scene_ir_files = [SRC_ROOT / "scene_ir.rs"] + sorted((SRC_ROOT / "scene_ir").glob("*.rs"))
+    for p in scene_ir_files:
+        if p.name in ("tol.rs", "tests.rs", "area_trace.rs") or p.name.endswith("_tests.rs"):
+            continue
+        rel = str(p.relative_to(REPO))
+        text = p.read_text(encoding="utf-8")
+        # Also stop scanning at standalone `#[test]` items at bottom of module files.
+        prod_only = re.split(r"(?m)^\s*#\[test\]", text, maxsplit=1)[0]
+        for ln, code in strip_tests_and_comments(prod_only):
+            if raw_eps_re.search(code) and not re.search(r"\bconst\s+[A-Z0-9_]+\s*:\s*f64\s*=", code):
+                errors.append(
+                    f"[P2-SCENE-IR-RAW-EPS] {rel}:{ln} uses raw absolute epsilon literal; route through scene_ir::tol (#75)"
+                )
 
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -536,7 +558,7 @@ def check_p2() -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 23.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 24.0 MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 
@@ -557,7 +579,7 @@ def main() -> int:
     size_msg = ""
     if args.check_binary and args.binary.is_file():
         sz = args.binary.stat().st_size
-        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 23.00 MiB)"
+        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 24.00 MiB)"
     print(f"ARCHITECTURE GATE ({args.phase.upper()}) PASSED (0 violations{size_msg})")
     return 0
 

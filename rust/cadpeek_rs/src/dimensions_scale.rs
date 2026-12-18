@@ -2456,7 +2456,7 @@ pub fn detect_unit_mismatch_for_doc(
         stack: &mut Vec<String>,
         out: &mut Vec<String>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
+        if out.len() >= 2000 {
             return;
         }
         let eff_ly =
@@ -2577,6 +2577,8 @@ pub struct PaperLayoutSummary {
 #[derive(Serialize, Clone)]
 pub struct InspectOutput {
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
     pub probe: ProbeInfo,
     pub active_layout: String,
     pub raw_layout: String,
@@ -2625,6 +2627,8 @@ pub struct InspectOutput {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_hints: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_scale: Option<CalibratedScale>,
     pub warning_counts: BTreeMap<String, usize>,

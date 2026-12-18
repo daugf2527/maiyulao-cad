@@ -402,7 +402,25 @@ impl ProcessTreeGuard {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
-            let child = cmd.spawn()?;
+            // Retry briefly on ETXTBSY (ExecutableFileBusy): under parallel multi-threaded
+            // execution (e.g. concurrent tests or rapid script staging), a sibling thread's
+            // fork() can momentarily inherit a writable fd to a freshly staged script.
+            let mut attempts = 0u32;
+            let child = loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e)
+                        if (e.kind() == io::ErrorKind::ExecutableFileBusy
+                            || e.raw_os_error() == Some(26))
+                            && attempts < 10 =>
+                    {
+                        attempts += 1;
+                        let left = deadline.remaining()?;
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             Ok(Self {
                 child: Some(child),
                 deadline,

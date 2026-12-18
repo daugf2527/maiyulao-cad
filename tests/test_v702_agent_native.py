@@ -103,8 +103,11 @@ def test_fix1_inspect_summary_mode_and_projection(tmp_path: Path):
     )
     ins_fields = json.loads(res_fields.stdout)["inspect"]
     assert {"bbox", "needs_oda_fallback"}.issubset(ins_fields.keys())
+    # --fields always keeps the document identity, right after ok
+    keys = list(ins_fields)
+    assert "doc_id" in ins_fields and keys.index("doc_id") == keys.index("ok") + 1
     assert all(
-        k in {"bbox", "needs_oda_fallback", "ok"} or k.endswith(("_total", "_truncated"))
+        k in {"bbox", "needs_oda_fallback", "ok", "doc_id"} or k.endswith(("_total", "_truncated"))
         for k in ins_fields.keys()
     )
     assert "texts" not in ins_fields and "entity_rows" not in ins_fields

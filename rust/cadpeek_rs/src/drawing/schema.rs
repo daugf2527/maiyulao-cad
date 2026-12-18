@@ -26,6 +26,9 @@ pub(super) struct Drawing {
     #[serde(default)]
     pub(super) layouts: Vec<Sheet>,
     pub(super) dimension_height: Option<f64>,
+    pub(super) point_display_mode: Option<i16>,
+    pub(super) point_display_size: Option<f64>,
+    pub(super) wipeout_frame: Option<i16>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +64,8 @@ pub(super) struct LineTypeSpec {
 #[serde(deny_unknown_fields)]
 pub(super) struct Block {
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) base_point: Option<Point>,
     pub(super) entities: Vec<Item>,
 }
 
@@ -77,6 +82,14 @@ pub(super) struct Item {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Shape {
+    Point {
+        at: Point,
+    },
+    Wipeout {
+        points: Vec<Point>,
+        #[serde(default)]
+        show_frame: Option<bool>,
+    },
     Line {
         from: Point,
         to: Point,
@@ -130,6 +143,10 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
         scale: Option<f64>,
+        #[serde(default)]
+        scale_x: Option<f64>,
+        #[serde(default)]
+        scale_y: Option<f64>,
     },
     Ellipse {
         center: Point,
@@ -183,7 +200,16 @@ pub(super) enum Shape {
         to: Point,
         axis: Option<Axis>,
         #[serde(default)]
+        rotation_deg: Option<f64>,
+        #[serde(default)]
+        dim_line_point: Option<Point>,
+        #[serde(default)]
+        text_middle_point: Option<Point>,
+        #[serde(default)]
+        ext_line_rotation_deg: Option<f64>,
+        #[serde(default)]
         mode: DimensionMode,
+        #[serde(default)]
         offset: f64,
     },
 }

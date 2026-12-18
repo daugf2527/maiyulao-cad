@@ -3,6 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,19 +16,30 @@ pub(super) struct Entry {
     snapshot: String,
 }
 
+fn base_dir() -> Option<OsString> {
+    let base = std::env::var_os("CADPEEK_MEASURE_CACHE_DIR").filter(|s| !s.is_empty())?;
+    if std::env::var_os("CADPEEK_XREF_CACHE").is_some_and(|s| s == "0") {
+        return None;
+    }
+    Some(base)
+}
+
+/// Whether the cache is configured; callers then load the scene that supplies the snapshot.
+pub(super) fn enabled() -> bool {
+    base_dir().is_some()
+}
+
 impl Entry {
+    /// `snapshot` is the `doc_id` this request recorded for `path`.
     pub(super) fn new(
         path: &str,
         args: &[String],
         pack: &impl Serialize,
         source: Option<&Path>,
+        snapshot: &str,
     ) -> Option<Self> {
-        let base = std::env::var_os("CADPEEK_MEASURE_CACHE_DIR").filter(|s| !s.is_empty())?;
-        if std::env::var_os("CADPEEK_XREF_CACHE").is_some_and(|s| s == "0") {
-            return None;
-        }
+        let base = base_dir()?;
         let drawing = PathBuf::from(path);
-        let snapshot = _rust_core::verify_file_snapshot_version(&drawing, None).ok()?;
         let policy = _rust_core::fidelity_ext::current_xref_sandbox_policy(&drawing);
         let mut settings: Vec<_> = std::env::vars_os()
             .filter(|(k, _)| {
@@ -40,14 +52,14 @@ impl Entry {
             .collect();
         settings.sort();
         let input = serde_json::to_vec(&(
-            "measure-v1",
+            "measure-v2",
             _rust_core::BUILD_SRC_HASH,
             _rust_core::BUILD_ID,
             std::env::consts::ARCH,
             cfg!(debug_assertions),
             std::env::current_dir().ok()?,
             drawing.canonicalize().ok()?,
-            &snapshot,
+            snapshot,
             &args[1..],
             pack,
             source,
@@ -57,6 +69,8 @@ impl Entry {
         .ok()?;
         let key: [u8; 32] = Sha256::digest(input).into();
         // A collision only replaces a slot. The complete key participates in verification.
+        // Slot files are checked against the complete key, so entries stored under an older
+        // key label simply miss and get overwritten; the directory name does not change.
         let dir = PathBuf::from(base).join("measure-v1");
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -82,7 +96,7 @@ impl Entry {
             path,
             key,
             drawing,
-            snapshot,
+            snapshot: snapshot.to_owned(),
         })
     }
 
@@ -116,7 +130,9 @@ impl Entry {
         if bytes.len() > MAX_BYTES {
             return None;
         }
-        _rust_core::verify_file_snapshot_version(&self.drawing, Some(&self.snapshot)).ok()?;
+        if _rust_core::request_doc_id(&self.drawing.to_string_lossy()).as_deref() != Some(self.snapshot.as_str()) {
+            return None;
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent()?).ok()?;
         tmp.write_all(&self.checksum(bytes)).ok()?;
         tmp.write_all(bytes).ok()?;

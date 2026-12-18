@@ -27,3 +27,7 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # dtolnay/rust-toolchain tags select rustc toolchain versions (e.g. @1.98.0),
+      # not action semver releases; Dependabot otherwise proposes nonexistent rustc tags.
+      - dependency-name: "dtolnay/rust-toolchain"

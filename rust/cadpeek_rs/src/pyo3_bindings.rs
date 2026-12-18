@@ -23,31 +23,44 @@ fn check_process() -> Result<(), String> {
     }
 }
 
+fn python_pool() -> Result<&'static rayon::ThreadPool, String> {
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    // Serialize builders, not CAD work. A failed attempt leaves POOL empty for retry.
+    let _guard = INIT.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
+        Ok(raw) => raw.trim().parse::<usize>().ok()
+            .filter(|n| (1..=rayon::max_num_threads()).contains(n))
+            .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,
+        Err(std::env::VarError::NotPresent) =>
+            std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4),
+        Err(_) => return Err("Invalid CADPEEK_PYTHON_THREADS".into()),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|i| format!("cadpeek-py-{i}"))
+        .build()
+        .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
+    crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
+    Ok(POOL.get_or_init(|| pool))
+}
+
 fn compute(
     py: Python<'_>,
     run: impl FnOnce() -> Result<String, String> + Send,
 ) -> Result<String, String> {
-    static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
     py.allow_threads(move || {
         check_process()?;
-        let pool = POOL.get_or_init(|| {
-            let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
-                Ok(raw) => raw.trim().parse::<usize>().ok()
-                    .filter(|n| (1..=rayon::max_num_threads()).contains(n))
-                    .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,
-                Err(std::env::VarError::NotPresent) =>
-                    std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4),
-                Err(_) => return Err("Invalid CADPEEK_PYTHON_THREADS".into()),
-            };
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .stack_size(8 * 1024 * 1024)
-                .thread_name(|i| format!("cadpeek-py-{i}"))
-                .build()
-                .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
-            crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
-            Ok(pool)
-        }).as_ref().map_err(Clone::clone)?;
+        let pool = python_pool()?;
         let context = crate::mcp_stdio::RequestContext::capture();
         pool.install(move || context.run(run))
     })
@@ -909,7 +922,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None, include_blocks=false))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -929,6 +942,7 @@ fn query_file(
     group_by: Option<String>,
     suggest_links: Option<String>,
     dependencies: Option<String>,
+    include_blocks: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -951,6 +965,7 @@ fn query_file(
                     || block_name.is_some()
                     || include_points
                     || include_occluded
+                    || include_blocks
                     || count_only
                     || group_by.is_some()
                     || source.is_some()
@@ -962,7 +977,7 @@ fn query_file(
             }
             if let Some(selector) = source {
                 if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
-                    || block_name.is_some() || include_points || include_occluded || count_only || group_by.is_some()
+                    || block_name.is_some() || include_points || include_occluded || include_blocks || count_only || group_by.is_some()
                 {
                     return Err("InvalidArgs: source conflicts with query filters".into());
                 }
@@ -971,6 +986,9 @@ fn query_file(
                 return serde_json::to_string(&value).map_err(|e| e.to_string());
             }
             let instances = scene_ir::instance_mode(&type_vec,false,group_by.as_deref())?;
+            if include_blocks && (!instances || count_only || group_by.is_some()) {
+                return Err("InvalidArgs: include_blocks requires INSERT instance mode".into());
+            }
             if count_only || group_by.is_some() {
                 if offset != 0 { return Err("InvalidArgs: counts do not accept offset".into()); }
                 return scene_ir::QueryPage::counts(&path,&layout_owned,auto_rotate,bb,&layer_vec,&type_vec,
@@ -979,7 +997,28 @@ fn query_file(
             let query = scene_ir::QueryPage::load(&path, &layout_owned, auto_rotate, bb,
                 &layer_vec, if instances { &[] } else { &type_vec }, block_name.as_deref(), None, instances, offset, limit)?;
             if instances {
-                return serde_json::to_string(&query.instances()?).map_err(|e|e.to_string());
+                let res = query.instances()?;
+                if include_blocks {
+                    let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                    let ref_names: Vec<String> = res
+                        .instances
+                        .iter()
+                        .map(|r| {
+                            if !r.raw_block_name.is_empty() {
+                                r.raw_block_name.clone()
+                            } else {
+                                r.block_name.clone()
+                            }
+                        })
+                        .collect();
+                    if let Ok(cached) = doc_loader::load_cad_doc_cached(&path) {
+                        if let Some(obj) = val.as_object_mut() {
+                            v7_bridge::attach_query_instances_blocks(obj, &cached.doc, &ref_names);
+                        }
+                    }
+                    return serde_json::to_string(&val).map_err(|e| e.to_string());
+                }
+                return serde_json::to_string(&res).map_err(|e|e.to_string());
             }
             let page = query.entities(include_points, include_occluded)?;
             serde_json::to_string(&page).map_err(|e| e.to_string())

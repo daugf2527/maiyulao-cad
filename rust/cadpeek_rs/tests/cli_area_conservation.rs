@@ -473,3 +473,44 @@ fn bbox_loop_filter_uses_containment() {
     );
     assert_outer_absent("A+B window", &ab, area_tol);
 }
+
+#[test]
+fn bbox_clips_both_legs_of_closed_two_vertex_polylines() {
+    let tmp = hermetic_tempdir();
+    let classic = |flags: u8, vertex_flags: u8| {
+        format!(
+            "0\nPOLYLINE\n8\n0\n66\n1\n70\n{flags}\n\
+             0\nVERTEX\n8\n0\n10\n0\n20\n0\n30\n0\n70\n{vertex_flags}\n\
+             0\nVERTEX\n8\n0\n10\n100\n20\n0\n30\n0\n70\n{vertex_flags}\n0\nSEQEND\n"
+        )
+    };
+    for (closed, legs) in [(0, 1.0), (1, 2.0)] {
+        let lw = format!(
+            "0\nLWPOLYLINE\n8\n0\n90\n2\n70\n{closed}\n10\n0\n20\n0\n10\n100\n20\n0\n"
+        );
+        for (kind, entity) in [
+            ("lw", lw),
+            ("2d", classic(closed, 0)),
+            ("3d", classic(closed | 8, 32)),
+        ] {
+            let name = format!("{kind}-{closed}.dxf");
+            let path = write_dxf(tmp.path(), &name, &entity);
+            let args = ["measure", path_str(&path), "--layout", "Model"];
+            let whole = run_json(&[&args[..], &["--json"]].concat());
+            assert_eq!(whole["total_linear_length"], 100.0 * legs, "{name}");
+            let bbox = "10,-10,90,10";
+            let clipped = parse_json(&args, &run_with_bbox(&args, bbox));
+            assert_eq!(clipped["total_net_area"], 0.0, "{name}");
+            let fast_args = [&args[..], &["--only", "lengths"]].concat();
+            let fast = parse_json(&fast_args, &run_with_bbox(&fast_args, bbox));
+            for result in [&clipped, &fast] {
+                assert_eq!(result["total_linear_length"], 80.0 * legs, "{name}");
+                assert_eq!(
+                    result["length_basis"]["by_reason"]["linear"]["length"],
+                    80.0 * legs,
+                    "{name}"
+                );
+            }
+        }
+    }
+}

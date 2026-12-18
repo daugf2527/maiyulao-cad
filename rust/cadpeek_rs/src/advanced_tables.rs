@@ -390,7 +390,7 @@ fn collect_segments_in_bbox(
     clip: (f64, f64, f64, f64),
     out: &mut Vec<((f64, f64), (f64, f64))>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH || out.len() >= 16_384 {
+    if out.len() >= 16_384 {
         return;
     }
     let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
@@ -924,9 +924,6 @@ fn collect_ole_tables_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<OleTableItem>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH {
-        return;
-    }
     let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
     if e.common().invisible
         || !layer_states

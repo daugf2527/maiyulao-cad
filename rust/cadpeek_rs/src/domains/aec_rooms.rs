@@ -16,7 +16,7 @@ use crate::render::load_cached_doc;
 use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
-    resolve_active_layout, rot_xy, DrawingScaleContext, MAX_BLOCK_DEPTH,
+    resolve_active_layout, rot_xy, DrawingScaleContext,
 };
 use acadrust::{CadDocument, EntityType};
 use i_overlay::core::fill_rule::FillRule;
@@ -641,9 +641,6 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         room_texts: &mut Vec<RoomText>,
         island_polys: &mut Vec<(Vec<[f64; 2]>, bool)>,
     ) {
-        if depth > MAX_BLOCK_DEPTH {
-            return;
-        }
         let raw_ly = e.common().layer.as_str();
         let vis_ly = cad_kernel::effective_child_layer(raw_ly, parent_layer, depth);
         if e.common().invisible

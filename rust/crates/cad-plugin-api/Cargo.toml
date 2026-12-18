@@ -10,7 +10,7 @@ description = "Dual plugin trait bus, MCP/CLI bidirectional epistemic elicitatio
 regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-toml = "0.8"
+toml = "1.2"
 
 [lints.rust]
 warnings = "deny"

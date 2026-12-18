@@ -163,9 +163,10 @@ pub(crate) fn ring_edge_crosses(
     Some(straddles && ((turn > 0.) == (dy > 0.)) != left)
 }
 
-/// Boundary-inclusive query with the existing display tolerance.
+/// Boundary-inclusive query using a scale-relative tolerance derived from `poly`'s extent (#75).
 pub fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
-    point_in_or_on_polygon([px, py], poly, 1e-6)
+    let eps = super::tol::polygon_boundary_eps(poly);
+    point_in_or_on_polygon([px, py], poly, eps)
 }
 
 /// Includes segments contained in the rectangle and closed-ring boundary contacts.
@@ -219,12 +220,14 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
     for (rank, ent) in entities.iter().enumerate() {
         if ent.etype == "WIPEOUT" && ent.points.len() >= 3 {
             let area = contour_signed_area(&ent.points).abs();
-            if area > 1e-12 {
+            let area_floor = super::tol::area_zero_eps(ent.bbox);
+            if area > area_floor {
                 let is_convex = ring_buffer.strict_orientation(&ent.points).is_some();
                 let bbox_a = (ent.bbox[2] - ent.bbox[0]).max(0.0)
                     * (ent.bbox[3] - ent.bbox[1]).max(0.0);
-                let is_axis_aligned_rect =
-                    is_convex && bbox_a > 1e-12 && (area - bbox_a).abs() <= bbox_a * 1e-6;
+                let is_axis_aligned_rect = is_convex
+                    && bbox_a > area_floor
+                    && (area - bbox_a).abs() <= bbox_a * super::tol::REL_LOOP_CONTAINMENT_FRAC;
                 masks.push(WipeoutMask {
                     rank,
                     space: &ent.space,
@@ -261,7 +264,7 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         if ent.closed && ent.points.len() >= 3 && ent.text.is_none() {
             // Dense 5x5 interior grid clipped to the closed polygon (with vertex+midpoint fallback for thin shapes)
             let fracs = [0.1, 0.3, 0.5, 0.7, 0.9];
-            let poly_eps = (bw.max(bh) * 1e-5).max(1e-6);
+            let poly_eps = super::tol::relative_span_eps(bw.max(bh), super::tol::REL_MASK_BOUNDARY_FRAC);
             let mut total_pts = 0usize;
             let mut inside_pts = 0usize;
             for &fx in &fracs {
@@ -343,7 +346,7 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         }
         if ent.closed && ent.points.len() >= 3 {
             let total_area = contour_signed_area(&ent.points).abs();
-            if total_area <= 1e-12 {
+            if total_area <= super::tol::area_zero_eps(ent.bbox) {
                 return None;
             }
             // Exact i64 boolean intersection of entity polygon with union of higher-rank WIPEOUT masks
@@ -353,7 +356,8 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         }
         if ent.points.len() >= 2 {
             let total_len = polyline_perimeter(&ent.points, false);
-            if total_len <= 1e-12 {
+            let span = (ent.bbox[2] - ent.bbox[0]).abs().max((ent.bbox[3] - ent.bbox[1]).abs());
+            if total_len <= super::tol::relative_span_eps(span, super::tol::NUM_ZERO_EPS) {
                 return None;
             }
             let covered_chains = clip_open_polyline_by_contours(&ent.points, clips);
@@ -390,7 +394,10 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                 continue;
             }
             higher_cands.push(cand.data);
-            let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
+            let eps = super::tol::relative_span_eps(
+                (m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]),
+                super::tol::REL_MASK_BOUNDARY_FRAC,
+            );
             if !bbox_contained_in(bb, m.bbox, eps) {
                 continue;
             }
@@ -437,7 +444,7 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                 .sum();
             let area_guard_ok = if ent_area > 0.0 {
                 overlap_area_ub >= ent_area * 0.85
-            } else if ent.text.is_some() && bbox_area > 1e-12 {
+            } else if ent.text.is_some() && bbox_area > super::tol::area_zero_eps(bb) {
                 overlap_area_ub >= bbox_area * 0.75
             } else {
                 true
@@ -453,8 +460,10 @@ pub(crate) fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                     let pt_in_union = |p: [f64; 2]| -> bool {
                         higher_cands.iter().any(|&mi| {
                             let m = &masks[mi];
-                            let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5)
-                                .max(1e-6);
+                            let eps = super::tol::relative_span_eps(
+                                (m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]),
+                                super::tol::REL_MASK_BOUNDARY_FRAC,
+                            );
                             p[0] >= m.bbox[0] - eps
                                 && p[0] <= m.bbox[2] + eps
                                 && p[1] >= m.bbox[1] - eps

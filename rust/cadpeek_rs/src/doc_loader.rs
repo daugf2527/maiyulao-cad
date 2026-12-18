@@ -329,18 +329,20 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         stack: &mut Vec<String>,
         steps: &mut usize,
     ) -> (u64, usize, Option<usize>) {
-        if name.is_empty() {
-            return (0, 0, None);
-        }
-        if depth >= MAX_BLOCK_DEPTH {
-            // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
-            // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
-            return (1, 0, None);
+        match cad_kernel::check_block_expand(depth, name, stack) {
+            cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
+            cad_kernel::BlockExpandGuard::DepthExceeded => {
+                // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
+                // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
+                return (1, 0, None);
+            }
+            cad_kernel::BlockExpandGuard::CycleDetected => {
+                let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(name));
+                return (1, 0, cycle_idx);
+            }
+            cad_kernel::BlockExpandGuard::Allow => {}
         }
         let key = name.to_ascii_lowercase();
-        if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
-            return (1, 0, Some(cycle_idx));
-        }
         let rem = MAX_BLOCK_DEPTH - depth;
         if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
             return (v, c, None);
@@ -1286,6 +1288,11 @@ pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usiz
     mb.saturating_mul(1024 * 1024)
 }
 
+/// Document cache budget in bytes: `CADPEEK_DOC_CACHE_MB` in whole MiB (default 192).
+pub(crate) fn doc_cache_budget_bytes() -> usize {
+    parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB)
+}
+
 /// Structural resident-memory estimate for a loaded `CadDocument`.
 /// Accounts for tables, entities, text/attribute strings, dense hatches, polyline vertices,
 /// proxy/raw payloads, objects, and handle/stream indices without inflating large low-density DWGs by 20x.
@@ -1297,7 +1304,7 @@ pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument
     let mut structural = doc
         .entities()
         .count()
-        .saturating_mul(std::mem::size_of::<EntityType>() + 448)
+        .saturating_mul(std::mem::size_of::<EntityType>() + 192)
         .saturating_add(doc.objects.len().saturating_mul(768))
         .saturating_add(doc.object_xdata.len().saturating_mul(160))
         .saturating_add(doc.block_records.len().saturating_mul(256))
@@ -1453,6 +1460,14 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
 struct RequestSnapshot {
     path: String,
     loaded: Option<(Arc<CachedCadDoc>, FileVersion)>,
+    /// Host version given by a caller that parses the drawing itself, bypassing the cache.
+    version: Option<FileVersion>,
+    identity: Option<RequestIdentity>,
+}
+
+struct RequestIdentity {
+    doc_id: Box<str>,
+    legacy_v1: Option<Box<str>>,
 }
 
 thread_local! {
@@ -1462,6 +1477,16 @@ thread_local! {
 /// Reuse one host document during synchronous layout selection, query, measurement and
 /// result enrichment. XREFs and other requests retain normal LRU semantics.
 pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
+    with_request_scope(path, None, run)
+}
+
+/// Request scope for a drawing the caller parsed itself without the document cache:
+/// `version` is the host version read before and re-checked after that parse.
+pub(crate) fn with_request_version<T>(path: &str, version: FileVersion, run: impl FnOnce() -> T) -> T {
+    with_request_scope(path, Some(version), run)
+}
+
+fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<RequestSnapshot>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1471,8 +1496,89 @@ pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
     let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
         path: path.to_owned(),
         loaded: None,
+        version,
+        identity: None,
     })));
     run()
+}
+
+/// Record the document identity derived for `path_str` in the current request. The slot
+/// matches the caller's original path string exactly, like `load_versioned_doc`. Outside a
+/// request, for another path string, or for the value already recorded this is a no-op;
+/// a different value means the drawing changed mid-request.
+pub(crate) fn record_request_identity(
+    path_str: &str,
+    doc_id: &str,
+    legacy_v1: Option<&str>,
+) -> Result<(), String> {
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) else {
+            return Ok(());
+        };
+        match &snapshot.identity {
+            Some(known) if &*known.doc_id != doc_id => {
+                Err("InputChanged: drawing changed during request".into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                snapshot.identity = Some(RequestIdentity {
+                    doc_id: doc_id.into(),
+                    legacy_v1: legacy_v1.map(Into::into),
+                });
+                Ok(())
+            }
+        }
+    })
+}
+
+/// The `(doc_id, legacy_v1)` recorded for `path_str` in the current request, if any.
+pub(crate) fn request_identity(path_str: &str) -> Option<(String, Option<String>)> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        let identity = slot.as_ref().filter(|s| s.path == path_str)?.identity.as_ref()?;
+        Some((identity.doc_id.to_string(), identity.legacy_v1.as_deref().map(str::to_owned)))
+    })
+}
+
+/// The `doc_id` recorded for `path_str` in the current request, if any.
+pub fn request_doc_id(path_str: &str) -> Option<String> {
+    request_identity(path_str).map(|(doc_id, _)| doc_id)
+}
+
+/// `(doc_id, legacy_v1)` for `path_str`, preferring the identity already recorded in the
+/// current request; only an empty slot derives it from `deps` (once) and records it.
+pub(crate) fn derive_request_identity(
+    path_str: &str,
+    host: FileVersion,
+    deps: &crate::fidelity_ext::XrefDependencies,
+    policy: &crate::fidelity_ext::XrefSandboxPolicy,
+    host_path: &Path,
+) -> Result<(String, Option<String>), String> {
+    if let Some(recorded) = request_identity(path_str) {
+        return Ok(recorded);
+    }
+    let (doc_id, legacy) = deps.identity(host, policy, host_path);
+    record_request_identity(path_str, &doc_id, legacy.as_deref())?;
+    Ok((doc_id, legacy))
+}
+
+/// The host version the current request loaded for `path_str` (exact path string match,
+/// like `load_versioned_doc`), else the version its scope was opened with by
+/// `with_request_version`; `None` outside a request or before the host is loaded.
+pub(crate) fn request_host_version(path_str: &str) -> Option<FileVersion> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        let snapshot = slot.as_ref().filter(|s| s.path == path_str)?;
+        snapshot.loaded.as_ref().map(|(_, version)| *version).or(snapshot.version)
+    })
+}
+
+/// Whether the current request is for `path_str` (exact path string, like
+/// `load_versioned_doc`) and has not recorded its identity yet. Outside a request nothing
+/// reads the identity, so callers skip deriving it.
+pub(crate) fn request_identity_pending(path_str: &str) -> bool {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|s| s.path == path_str && s.identity.is_none())
+    })
 }
 
 pub(crate) fn load_versioned_doc(
@@ -1505,7 +1611,7 @@ fn load_versioned_doc_inner(
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
     let path = Path::new(path_str);
-    let budget = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
+    let budget = doc_cache_budget_bytes();
     let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
     let generation = lock_doc_cache(cache).generation;
 
@@ -1540,10 +1646,13 @@ fn load_versioned_doc_inner(
         let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
         if non_pageable_model_expanded > 0 {
             // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
-            // so non-pageable high-expansion drawings fail fast before allocating >1.5 GiB of rows.
+            // so non-pageable high-expansion drawings fail fast before allocating runaway rows.
+            // Calibrated to actual `estimate_scene_bytes` (~640 B/entity) plus headroom so a 1M
+            // flat drawing fits within the default 2048 MiB working-set budget alongside the cached
+            // `CadDocument`, while tight budgets (e.g. 36 MiB on medium DWGs) still reject early.
             let ws_bytes = usize::try_from(non_pageable_model_expanded)
                 .unwrap_or(usize::MAX)
-                .saturating_mul(1408);
+                .saturating_mul(768);
             let _ws_guard = crate::memory_budget::reserve("expanded scene workspace", ws_bytes)?;
         }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
@@ -1667,6 +1776,121 @@ pub(crate) fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
+
+    #[test]
+    fn record_request_identity_does_not_count() {
+        let stats = Arc::new(IdentityStats::default());
+        let _scope = enter_identity_stats(Some(stats.clone()));
+        let (conflict, recorded) = with_request_snapshot("drawing.dxf", || {
+            record_request_identity("drawing.dxf", "v2:first", Some("legacy")).unwrap();
+            record_request_identity("drawing.dxf", "v2:first", Some("legacy")).unwrap();
+            (
+                record_request_identity("drawing.dxf", "v2:second", None),
+                request_identity("drawing.dxf"),
+            )
+        });
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+        let conflict = conflict.unwrap_err();
+        assert!(conflict.starts_with("InputChanged"), "{conflict}");
+        assert_eq!(recorded, Some(("v2:first".to_owned(), Some("legacy".to_owned()))));
+        // Outside a request nothing is recorded.
+        assert_eq!(record_request_identity("drawing.dxf", "v2:second", None), Ok(()));
+        assert_eq!(request_doc_id("drawing.dxf"), None);
+    }
+
+    #[test]
+    fn derive_request_identity_prefers_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.dxf");
+        fs::write(&path, b"0\nEOF\n").unwrap();
+        let path_str = path.to_str().unwrap();
+        let version = FileVersion::read(&path, None).unwrap();
+        let deps = crate::fidelity_ext::XrefDependencies::default();
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&path);
+        let derive = || derive_request_identity(path_str, version, &deps, &policy, &path).unwrap();
+
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (first, second) = with_request_snapshot(path_str, || (derive(), derive()));
+        assert_eq!(first, (version.token(), None));
+        assert_eq!(second, first);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        drop(scope);
+
+        let stats = Arc::new(IdentityStats::default());
+        let _scope = enter_identity_stats(Some(stats.clone()));
+        assert_eq!(derive(), first);
+        assert_eq!(derive(), first);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+    }
+
+    #[test]
+    fn request_identity_pending_needs_scope_path_and_empty_slot() {
+        // Outside a request no identity is pending.
+        assert!(!request_identity_pending("a.dxf"));
+        let (fresh, other, recorded) = with_request_snapshot("a.dxf", || {
+            let fresh = request_identity_pending("a.dxf");
+            let other = request_identity_pending("b.dxf");
+            record_request_identity("a.dxf", "x", None).unwrap();
+            (fresh, other, request_identity_pending("a.dxf"))
+        });
+        assert!(fresh, "the request path with an empty slot is pending");
+        assert!(!other, "another path string is not the request's");
+        assert!(!recorded, "a recorded identity is no longer pending");
+        assert!(!request_identity_pending("a.dxf"), "the request scope has ended");
+    }
+
+    #[test]
+    fn request_host_version_reads_request_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = dir.path().join("drawing.dxf");
+        acadrust::DxfWriter::new(&CadDocument::new()).write_to_file(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        // Another spelling of the same file is a different request slot.
+        let spelled = dir.path().join("sub").join("..").join("drawing.dxf");
+        let spelled_str = spelled.to_str().unwrap();
+        assert_eq!(request_host_version(path_str), None);
+        let (before, loaded, other) = with_request_snapshot(path_str, || {
+            let before = request_host_version(path_str);
+            load_cad_doc_cached_with_hit(path_str).unwrap();
+            (before, request_host_version(path_str), request_host_version(spelled_str))
+        });
+        assert_eq!(before, None);
+        assert_eq!(other, None);
+        let expected = FileVersion::read(Path::new(path_str), None).unwrap().token();
+        assert_eq!(loaded.map(FileVersion::token), Some(expected));
+        assert_eq!(request_host_version(path_str), None);
+    }
+
+    #[test]
+    fn request_host_version_falls_back_to_scope_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.dxf");
+        acadrust::DxfWriter::new(&CadDocument::new()).write_to_file(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        let other = dir.path().join("other.dxf");
+        let other_str = other.to_str().unwrap();
+        // A stand-in version that no real read of the file can produce.
+        let opened = FileVersion::sample(7);
+        let (before, elsewhere, nested, loaded) = with_request_version(path_str, opened, || {
+            let before = request_host_version(path_str);
+            let elsewhere = request_host_version(other_str);
+            // A nested request scope for another path hides this one until it ends.
+            let nested = with_request_snapshot(other_str, || request_host_version(path_str));
+            load_cad_doc_cached_with_hit(path_str).unwrap();
+            (before, elsewhere, nested, request_host_version(path_str))
+        });
+        assert_eq!(before.map(FileVersion::token), Some(opened.token()));
+        assert_eq!(elsewhere, None);
+        assert_eq!(nested, None);
+        // The version the request loaded the host at takes precedence over the scope version.
+        let expected = FileVersion::read(&path, None).unwrap().token();
+        assert_ne!(expected, opened.token());
+        assert_eq!(loaded.map(FileVersion::token), Some(expected));
+        assert_eq!(request_host_version(path_str), None);
+    }
 
     #[test]
     fn dwg_magic_accepts_ac10_and_legacy_headers_and_rejects_opaque_containers() {
@@ -1861,4 +2085,3 @@ mod tests {
         assert_eq!(check_expansion_budget(&doc).unwrap(), 260_000);
     }
 }
-

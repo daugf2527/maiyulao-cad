@@ -1894,7 +1894,7 @@ fn array_faces_resolve_every_directed_contributor_in_its_snapshot() {
     array.column_spacing = 30.;
     doc.add_entity(EntityType::Insert(array)).unwrap();
     let mut scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
-    scene.snapshot_version = Some("revision-a".into());
+    scene.doc_id = Some("revision-a".into());
     let result = extract_closed_loops_in_scene(&scene, &[], None, 0., true, 0);
     assert_eq!(result.loops.len(), 4);
     let mut paths = std::collections::HashSet::new();

@@ -15,12 +15,28 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
     }
     match (a, b) {
         (AttributeDefinition(_), AttributeDefinition(_)) => crate::writeback::same_attributes(a, b),
-        (Leader(_), Leader(_))
+        (Point(_), Point(_))
+        | (Leader(_), Leader(_))
         | (MultiLeader(_), MultiLeader(_))
         | (Table(_), Table(_))
         | (Ellipse(_), Ellipse(_))
         | (Hatch(_), Hatch(_))
         | (Spline(_), Spline(_)) => crate::writeback::same_geometry_payload(a, b),
+        (Wipeout(x), Wipeout(y)) => {
+            let norm = |w: &acadrust::entities::Wipeout| {
+                let mut vs = w.world_boundary_vertices();
+                if vs.len() >= 2 && pt(*vs.first().unwrap(), *vs.last().unwrap()) {
+                    vs.pop();
+                }
+                vs
+            };
+            let vx = norm(x);
+            let vy = norm(y);
+            vx.len() == vy.len()
+                && x.clip_type == y.clip_type
+                && x.flags == y.flags
+                && vx.iter().zip(&vy).all(|(p, q)| pt(*p, *q))
+        }
         (Viewport(x), Viewport(y)) => {
             x.id == y.id
                 && x.is_locked() == y.is_locked()
@@ -180,6 +196,14 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
         if block.entity_handles.len() != other.entity_handles.len() {
             return Err(format!("Changed entity count in {}", block.name));
         }
+        if !block.flags.anonymous {
+            let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * x.abs().max(y.abs()).max(1.);
+            if !near(block.base_point.x, other.base_point.x)
+                || !near(block.base_point.y, other.base_point.y)
+            {
+                return Err(format!("Changed base_point in {}", block.name));
+            }
+        }
         for &h in &block.entity_handles {
             let a = doc.get_entity(h).ok_or("missing source entity")?;
             let b = read
@@ -212,6 +236,14 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
 pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
     use acadrust::objects::ObjectType;
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
+    if doc.header.point_display_mode != read.header.point_display_mode
+        || !near(doc.header.point_display_size, read.header.point_display_size)
+    {
+        return Err("point display settings changed".into());
+    }
+    if doc.wipeout_frame() != read.wipeout_frame() {
+        return Err("wipeout frame setting changed".into());
+    }
     for style in doc.dim_styles.iter() {
         let saved = read
             .dim_styles

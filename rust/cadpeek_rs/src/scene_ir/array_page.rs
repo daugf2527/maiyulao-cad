@@ -360,7 +360,7 @@ impl<'a> QueryPage<'a> {
             .total
         };
         let reasons = query_input_reasons(scene);
-        let mut out = serde_json::json!({"ok":true,"snapshot_version":scene.snapshot_version,
+        let mut out = serde_json::json!({"ok":true,"snapshot_version":scene.doc_id(),
             "active_layout":scene.active_layout,"total":total,"count_only":true,
             "scope":if instances {"instances"} else {"entities"},"truncated":scene.truncated,
             "degraded":!reasons.is_empty(),"degraded_reasons":reasons});

@@ -84,9 +84,9 @@ impl Piece {
         let angle = angle + std::f64::consts::TAU * ((mid - angle) / std::f64::consts::TAU).round();
         let q = arc.point(angle);
         if !(angle.is_finite()
-            && (q.0 - p.x).hypot(q.1 - p.y) <= 1e-9 * self.scale()
-            && ((angle - a) / (b - a)) >= -1e-9
-            && ((angle - a) / (b - a)) <= 1. + 1e-9)
+            && (q.0 - p.x).hypot(q.1 - p.y) <= super::tol::REL_GEOM_EPS * self.scale()
+            && ((angle - a) / (b - a)) >= -super::tol::REL_GEOM_EPS
+            && ((angle - a) / (b - a)) <= 1. + super::tol::REL_GEOM_EPS)
         {
             return Err("angle_roundtrip");
         }
@@ -282,7 +282,7 @@ fn pieces(entities: &[&SceneEntity], offset: [f64; 2]) -> Check<Vec<Piece>> {
                 arc.center.1 -= offset[1];
                 if !arc.sweep.is_finite()
                     || arc.sweep == 0.
-                    || arc.sweep.abs() > std::f64::consts::TAU + 1e-10
+                    || arc.sweep.abs() > std::f64::consts::TAU + super::tol::REL_PARAM_T_EPS
                 {
                     return Err("invalid_conic");
                 }
@@ -608,7 +608,7 @@ fn solve_intersections(
                             let db = b.curve.point_at(1.) - b.curve.point_at(0.);
                             let noise = eps.min(32. * f64::EPSILON * da.norm().max(db.norm()));
                             // Only a transverse T contact can be rescued by roundoff.
-                            if da.perp(&db).abs() > 1e-6 * da.norm() * db.norm() {
+                            if da.perp(&db).abs() > super::tol::MIN_CROSSING_SINE_EPS * da.norm() * db.norm() {
                                 for (side, target, swap) in
                                     [(&a.curve, &b.curve, false), (&b.curve, &a.curve, true)]
                                 {
@@ -682,11 +682,14 @@ fn solve_intersections(
                 }
                 let (ta, tb) = (a.curve.tangent_at(u), b.curve.tangent_at(v));
                 let sine = ta.perp(&tb).abs() / (ta.norm() * tb.norm());
-                let at_end = |t: f64| t.min(1. - t) <= 1e-10;
+                let at_end = |t: f64| t.min(1. - t) <= super::tol::REL_PARAM_T_EPS;
                 let shared_end = at_end(u)
                     && at_end(v)
                     && (a.curve.point_at(u.round()) - b.curve.point_at(v.round())).norm() <= eps;
-                if !shared_end && (!sine.is_finite() || (sine <= 1e-6 && !line_pair)) {
+                if !shared_end
+                    && (!sine.is_finite()
+                        || (sine <= super::tol::MIN_CROSSING_SINE_EPS && !line_pair))
+                {
                     crate::cad_trace!("mixed.near_tangent","rows"=>[a.row,b.row],"t"=>[u,v],"sine"=>sine);
                     return Err("near_tangent");
                 }
@@ -698,7 +701,7 @@ fn solve_intersections(
                         log.push(json!({"rows":[a.row,b.row],"spans":[a.span,b.span],
                         "parameters":parameters,"point":[p.x,p.y],"overlap_boundary":overlap,
                         "residual":residual,"tee_roundoff":tee && !shared_end,
-                        "endpoint":shared_end,"near_tangent":!sine.is_finite() || sine<=1e-6}));
+                        "endpoint":shared_end,"near_tangent":!sine.is_finite() || sine<=super::tol::MIN_CROSSING_SINE_EPS}));
                     }
                 }
                 if hits.is_some() {
@@ -912,7 +915,7 @@ fn partition_in(entities: &[&SceneEntity], frame: Option<PartitionFrame>) -> Che
         }
         c.cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
         c.cuts
-            .dedup_by(|b, a| (a.0 - b.0).abs() <= 1e-10 && (a.1 - b.1).norm() <= eps);
+            .dedup_by(|b, a| (a.0 - b.0).abs() <= super::tol::REL_PARAM_T_EPS && (a.1 - b.1).norm() <= eps);
 
         chord_count += c.cuts.len().saturating_sub(1);
         if chord_count > 4096 {
@@ -995,8 +998,8 @@ fn partition_in(entities: &[&SceneEntity], frame: Option<PartitionFrame>) -> Che
     };
     let (faces, trunc, reason) = extract_cycles_from_open_segments_local_with_limits(
         &graph,
-        diag * 1e-6,
-        diag * 1e-6,
+        diag * super::tol::REL_LOOP_CONTAINMENT_FRAC,
+        diag * super::tol::REL_LOOP_CONTAINMENT_FRAC,
         eps * eps,
         None,
         16384,

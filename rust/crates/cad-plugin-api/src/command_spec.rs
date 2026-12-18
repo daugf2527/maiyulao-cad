@@ -8,6 +8,7 @@
 //! introspection and MCP `inputSchema`.
 
 use crate::elicitation::VerbKind;
+use crate::reason_codes::{ALL, REASON_CODES_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -751,7 +752,7 @@ const INSPECT_ARGS: &[ArgSpec] = &[
     flg("include_entities", "--include-entities", None, ArgType::Boolean, false, Some("false"), &[], "Include raw entity_rows (false by default even when full=true; use cad_query instead)"),
     ARG_INCLUDE_OCCLUDED,
     flg("max_texts", "--max-texts", None, ArgType::Integer, false, Some("80"), &[], "Max items for texts, dims, and callout_clusters arrays in summary mode"),
-    flg("budget_tokens", "--budget-tokens", None, ArgType::Integer, false, None, &[], "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints)"),
+    flg("budget_tokens", "--budget-tokens", None, ArgType::Integer, false, None, &[], "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints; doc_id and degraded_hints are added after pruning and are not counted)"),
     flg("out", "--out", Some("-o"), ArgType::Path, false, None, &[], "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)"),
     flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory"),
     flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning in directory mode"),
@@ -803,6 +804,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
+    flg("include_blocks", "--include-blocks", None, ArgType::Boolean, false, Some("false"), &[], "With --instances: include referenced block definitions (base_point, attdefs, local entities) for lossless block-level rebuild"),
     flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
     flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
@@ -990,6 +992,8 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
+        "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
+        "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
         "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
         "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{
             "name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},
@@ -1004,14 +1008,15 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
+            "properties":{"type":{"enum":["point","line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
                 "mode":{"enum":["linear","aligned","radius","diameter","angular"],"description":"angular: vertex, from, to, offset (positive minor-sector radius)"},
                 "baseline_from":{"type":"integer","minimum":0,"description":"Earlier linear dimension index; reuse first witness and set a new offset."},
                 "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value."},
                 "arrow":{"type":"boolean"},"arrow_size":{"type":"number","exclusiveMinimum":0},
                 "cells":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"Table at top left. Rectangular, up to 4096 cells."},
                 "row_height":{"type":"number","exclusiveMinimum":0},"column_width":{"type":"number","exclusiveMinimum":0}},
-            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
+            "if":{"properties":{"type":{"const":"point"}}},"then":{"required":["at"]},
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }
 }"#);
@@ -1078,9 +1083,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json+optional-jpeg-or-catalog",
         args: INSPECT_ARGS,
         json_output_keys: &[
-            "ok", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
+            "ok", "doc_id", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
             "native_tables", "grid_tables", "frames", "texts", "dims", "geodata",
-            "xref_status", "needs_oda_fallback", "elicitation",
+            "xref_status", "needs_oda_fallback", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad inspect drawing.dwg --json",
@@ -1096,11 +1101,15 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json",
         args: QUERY_ARGS,
         json_output_keys: &[
-            "ok", "active_layout", "units", "total", "offset", "returned",
+            "ok", "doc_id", "active_layout", "units", "total", "offset", "returned",
             "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
-            "count_only", "scope", "groups", "group_by", "degraded", "degraded_reasons",
-            "const_width", "has_varying_width", "width_space", "width_unavailable_reason",
-            "status","proposal","evidence","reason","handle_hex","value","optional_attributes","attributes_truncated","witnesses","tolerance","sector",
+            "missing_shx_fonts", "depth_truncated_count", "cycle_refs_count", "invalid_entities_skipped",
+            "occluded_entities_count", "degraded", "degraded_reasons", "degraded_hints", "query", "hit_count", "returned_hits",
+            "dynamic_blocks", "blocks", "multi_layout", "layout_count",
+            "count_only", "scope", "groups", "group_by", "const_width", "has_varying_width",
+            "width_space", "width_unavailable_reason", "status", "proposal", "evidence", "reason",
+            "handle_hex", "value", "optional_attributes", "attributes_truncated", "witnesses", "tolerance",
+            "sector",
         ],
         examples: &[
             "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
@@ -1116,11 +1125,12 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json+optional-csv",
         args: MEASURE_ARGS,
         json_output_keys: &[
-            "ok", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts",
+            "ok", "doc_id", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts",
             "total_linear_length", "total_closed_area", "by_block", "by_layer",
             "total_net_area", "total_net_area_m2", "loops", "instances", "elicitation",
-            "units", "units_source", "meters_per_scaled_unit", "scale_source",
-            "length_unit_unavailable_reason", "degraded", "degraded_reasons",
+            "degraded_hints",
+            "units", "units_source", "meters_per_scaled_unit", "scale_source", "length_unit_unavailable_reason", "degraded",
+            "degraded_reasons",
         ],
         examples: &[
             "maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json",
@@ -1135,8 +1145,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "jpeg|pdf|svg|tiles|dwg+json",
         args: RENDER_ARGS,
         json_output_keys: &[
-            "ok", "out_path", "width", "height", "size_kb", "layout", "bbox",
+            "ok", "doc_id", "out_path", "width", "height", "size_kb", "layout", "bbox",
             "total_pages", "elements_written", "tile_count", "labels_json", "elicitation",
+            "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json",
@@ -1152,10 +1163,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json",
         args: AUDIT_ARGS,
         json_output_keys: &[
-            "ok", "domain", "active_layout", "total_dims", "dim_anomalies",
+            "ok", "doc_id", "domain", "active_layout", "total_dims", "dim_anomalies",
             "dim_anchor_anomalies", "dim_chain_anomalies",
             "leader_bindings", "total_net_area_cad", "area_checks", "health",
-            "standards_violations", "elicitation",
+            "standards_violations", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad audit drawing.dwg --domain aec --with-axes --json",
@@ -1170,9 +1181,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json+optional-redline",
         args: DIFF_ARGS,
         json_output_keys: &[
-            "ok", "layout", "total_a", "total_b", "unchanged", "added",
+            "ok", "doc_id", "layout", "total_a", "total_b", "unchanged", "added",
             "removed", "modified", "changes", "redline_pdf", "redline_jpg",
-            "alignment", "elicitation",
+            "alignment", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad diff v1.dwg v2.dwg -o redline.jpg --auto-align --json",
@@ -1190,6 +1201,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "annotations_added", "audit_anomalies_added", "elicitation",
             "input_snapshot_version", "snapshot_version", "entities", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
+            "published", "impact", "assertions_checked",
+            "executed",
         ],
         examples: &[
             "maiyulao-cad annotate --create plan.json -o plan.dwg --json",
@@ -1230,8 +1243,9 @@ static CLI_META_SPECS: &[CommandSpec] = &[
         output_kind: "json",
         args: DOCTOR_ARGS,
         json_output_keys: &[
-            "ok", "version", "runtime", "allocator", "python_required",
-            "oda_required", "engines", "cjk_font_detected",
+            "ok", "version", "build_id", "git_head", "src_hash", "runtime", "rayon_threads",
+            "allocator", "python_required", "oda_required", "engines", "cjk_font_detected",
+            "identity_fastpath", "cache_budgets", "xref_policy", "mcp", "ablation",
         ],
         examples: &["maiyulao-cad doctor --json"],
     },
@@ -1244,7 +1258,7 @@ static CLI_META_SPECS: &[CommandSpec] = &[
         args: SCHEMA_ARGS,
         json_output_keys: &[
             "ok", "tool", "version", "commands", "legacy_aliases",
-            "agent_invariants", "exit_codes",
+            "agent_invariants", "reason_codes", "exit_codes",
         ],
         examples: &[
             "maiyulao-cad schema",
@@ -1593,7 +1607,15 @@ const AXES_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
     ARG_LAYOUT,
     ARG_NO_ROTATE,
-    flg("locate", "--locate", None, ArgType::Bbox, false, None, &[], "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates"),
+    ArgSpec {
+        mcp_schema_json: Some(r#"{
+            "type": ["string", "array"],
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+        }"#),
+        ..flg("locate", "--locate", None, ArgType::Bbox, false, None, &[], "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates")
+    },
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
     ARG_JSON_CLI_ONLY,
@@ -1755,6 +1777,17 @@ pub fn generate_cli_schema_json() -> Value {
         .chain(CLI_META_SPECS.iter())
         .map(CommandSpec::to_cli_summary_json)
         .collect();
+    // Every `degraded_hints[].reason_code`, in registry order.
+    let codes: Vec<Value> = ALL
+        .iter()
+        .map(|code| {
+            json!({
+                "code": code.as_str(),
+                "family": code.family().as_str(),
+                "message": code.message(),
+            })
+        })
+        .collect();
     json!({
         "ok": true,
         "tool": "maiyulao-cad",
@@ -1765,6 +1798,10 @@ pub fn generate_cli_schema_json() -> Value {
         "commands": commands,
         "legacy_aliases": LEGACY_CLI_ALIASES,
         "agent_invariants": AGENT_INVARIANTS,
+        "reason_codes": {
+            "version": REASON_CODES_VERSION,
+            "codes": codes,
+        },
         "exit_codes": {
             "0": "Success",
             "1": "Runtime, I/O, format, or parse error",
@@ -1792,13 +1829,32 @@ pub fn generate_command_cli_schema_json(command_name: &str) -> Result<Value, Str
 /// - [`McpProfile::Full`]: **17** tools (7 core + 10 legacy aliases expected by `mcp_stdio.rs`).
 /// - [`McpProfile::Extended`]: **21** tools (7 core + 10 legacy + 4 AEC/MCAD domain tools).
 pub fn generate_mcp_tools_list(profile: McpProfile) -> Value {
+    mcp_tools_list(profile, false)
+}
+
+/// Generate the same MCP `tools/list` array as [`generate_mcp_tools_list`] (same tools, same
+/// order), with each core tool's [`core_output_schema`] appended after its `inputSchema` as
+/// `outputSchema`. Only for clients that negotiated MCP 2025-06-18 or later.
+pub fn generate_mcp_tools_list_with_output_schema(profile: McpProfile) -> Value {
+    mcp_tools_list(profile, true)
+}
+
+fn mcp_tools_list(profile: McpProfile, output_schema: bool) -> Value {
     let mut tools: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
 
     let mut push_specs = |specs: &[CommandSpec]| {
         for spec in specs {
             if !spec.mcp_tool_name.is_empty() && seen.insert(spec.mcp_tool_name) {
-                tools.push(spec.to_mcp_tool_json());
+                let mut tool = spec.to_mcp_tool_json();
+                if output_schema {
+                    if let (Some(schema), Some(obj)) =
+                        (core_output_schema(spec.mcp_tool_name), tool.as_object_mut())
+                    {
+                        obj.insert("outputSchema".into(), schema);
+                    }
+                }
+                tools.push(tool);
             }
         }
     };
@@ -1821,6 +1877,219 @@ pub fn generate_mcp_tools_list(profile: McpProfile) -> Value {
     }
 
     Value::Array(tools)
+}
+
+// ---------------------------------------------------------------------------
+// MCP `outputSchema` of the 7 Core Tools (hand-written; checked against real CLI output)
+// ---------------------------------------------------------------------------
+
+const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Project graph members (sheets of a sheet set, drawings in a directory or sheet-set audit) do not carry doc_id.";
+
+const DIFF_DOC_ID_DESC: &str = "Identity of file_b, the revised drawing, in the same format as other tools. The identity of file_a is not reported.";
+
+/// Agent-facing fields shared by every core tool, in declaration order.
+fn agent_properties(diff: bool) -> Map<String, Value> {
+    let mut props = Map::new();
+    props.insert("ok".into(), json!({ "type": "boolean" }));
+    props.insert(
+        "doc_id".into(),
+        json!({
+            "type": ["string", "null"],
+            "description": if diff { DIFF_DOC_ID_DESC } else { DOC_ID_DESC },
+        }),
+    );
+    props.insert("degraded".into(), json!({ "type": "boolean" }));
+    props.insert(
+        "degraded_reasons".into(),
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
+    props.insert(
+        "degraded_hints".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "reason_code": { "type": "string" },
+                    "message": { "type": "string" },
+                    "suggested_call": { "type": ["object", "null"] },
+                },
+                "required": ["reason_code", "message", "suggested_call"],
+            },
+            "description": "One entry per degraded_reasons item, in the same order.",
+        }),
+    );
+    props.insert(
+        "executed".into(),
+        json!({
+            "type": "boolean",
+            "description": "Whether the call ran: true on success (an annotate edit with dry_run also reports true; its published says whether a file was written); on an annotate failure, whether output files may already have been written.",
+        }),
+    );
+    props.insert(
+        "output_truncated".into(),
+        json!({
+            "type": "boolean",
+            "description": "Set on compact receipts when the full result exceeded the MCP result limit after files were written.",
+        }),
+    );
+    props.insert(
+        "omitted".into(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Top-level keys dropped from a compact receipt.",
+        }),
+    );
+    props.insert("result_bytes".into(), json!({ "type": "integer" }));
+    props.insert("limit_bytes".into(), json!({ "type": "integer" }));
+    props.insert("elicitation".into(), json!({ "type": "object" }));
+    props
+}
+
+/// Typed top-level output keys of one core tool, in declaration order. Every emitting
+/// site of a typed key must produce one of the declared types.
+fn typed_output_properties(tool: &str) -> Map<String, Value> {
+    let mut props = Map::new();
+    let mut put = |schema: Value, keys: &[&str]| {
+        for key in keys {
+            props.insert((*key).to_owned(), schema.clone());
+        }
+    };
+    match tool {
+        "cad_inspect" => {
+            put(json!({ "type": "string" }), &["active_layout"]);
+            put(json!({ "type": ["object", "null"] }), &["title_block"]);
+            put(
+                json!({ "type": "array" }),
+                &[
+                    "texts", "dims", "native_tables", "grid_tables", "design_notes", "xref_status",
+                    "layouts_inspected",
+                ],
+            );
+            put(
+                json!({ "type": "boolean" }),
+                &["needs_oda_fallback", "texts_truncated", "dims_truncated", "multi_layout"],
+            );
+            put(json!({ "type": "integer" }), &["texts_total", "dims_total", "layout_count"]);
+        }
+        "cad_query" => {
+            put(json!({ "type": "string" }), &["active_layout", "query"]);
+            put(
+                json!({
+                    "type": "string",
+                    "description": "Same value as doc_id during the compatibility window; dependencies and suggest_links results carry the drawing file version used by annotate edit instead.",
+                }),
+                &["snapshot_version"],
+            );
+            put(json!({ "type": "object" }), &["units"]);
+            put(
+                json!({ "type": "array", "items": { "type": "string" } }),
+                &["missing_shx_fonts"],
+            );
+            put(
+                json!({ "type": "integer" }),
+                &[
+                    "total", "offset", "returned", "depth_truncated_count", "cycle_refs_count",
+                    "invalid_entities_skipped", "occluded_entities_count", "hit_count",
+                    "returned_hits", "layout_count",
+                ],
+            );
+            put(json!({ "type": "boolean" }), &["truncated", "multi_layout"]);
+            put(json!({ "type": ["integer", "null"] }), &["next_offset"]);
+            put(
+                json!({ "type": "array" }),
+                &["entities", "hits", "instances", "dynamic_blocks", "blocks"],
+            );
+        }
+        "cad_measure" => {
+            put(json!({ "type": "string" }), &["active_layout"]);
+            put(json!({ "type": "integer" }), &["total", "returned", "offset"]);
+            put(json!({ "type": "boolean" }), &["truncated"]);
+            put(json!({ "type": ["integer", "null"] }), &["next_offset"]);
+            put(json!({ "type": "array" }), &["loops", "by_block", "by_layer", "instances"]);
+            put(
+                json!({ "type": ["number", "null"] }),
+                &["total_net_area", "total_net_area_m2", "total_linear_length", "total_closed_area"],
+            );
+        }
+        "cad_render" => {
+            put(json!({ "type": "string" }), &["out_path", "layout"]);
+            put(
+                json!({ "type": "integer" }),
+                &["width", "height", "total_pages", "elements_written", "tile_count"],
+            );
+            put(json!({ "type": "number" }), &["size_kb"]);
+            put(json!({ "type": "boolean" }), &["doc_cache_hit"]);
+        }
+        "cad_audit" => {
+            put(json!({ "type": "string" }), &["domain", "active_layout", "mode"]);
+            put(
+                json!({ "type": "integer" }),
+                &["total_dims", "dim_anomalies_total", "sheets_count"],
+            );
+            put(
+                json!({ "type": "array" }),
+                &["dim_anomalies", "leader_bindings", "area_checks", "layouts_data"],
+            );
+            put(json!({ "type": "boolean" }), &["dim_anomalies_truncated"]);
+            put(json!({ "type": "object" }), &["health", "project_graph"]);
+        }
+        "cad_diff" => {
+            put(json!({ "type": "string" }), &["file_a", "file_b", "layout"]);
+            put(
+                json!({ "type": "integer" }),
+                &["total_a", "total_b", "unchanged", "added", "removed", "modified", "total_changes"],
+            );
+            put(json!({ "type": "array" }), &["changes"]);
+            put(json!({ "type": ["string", "null"] }), &["redline_pdf", "redline_jpg"]);
+            put(json!({ "type": "boolean" }), &["changes_truncated", "revclouds_truncated"]);
+        }
+        "cad_annotate" => {
+            put(
+                json!({ "type": "string" }),
+                &[
+                    "input_path", "out_dxf_path", "layer", "mode", "format",
+                    "input_snapshot_version", "scope", "target_layout",
+                ],
+            );
+            // An annotate edit with dry_run publishes nothing and reports out_path null.
+            put(json!({ "type": ["string", "null"] }), &["out_path"]);
+            put(
+                json!({ "type": "integer" }),
+                &[
+                    "annotations_added", "audit_anomalies_added", "entities_created",
+                    "blocks_created", "layers_created", "dimension_styles_created",
+                    "layouts_created", "viewports_created", "omitted_arch_records",
+                ],
+            );
+            put(json!({ "type": "boolean" }), &["readback_verified", "associations_updated", "published"]);
+            put(json!({ "type": "integer" }), &["assertions_checked"]);
+            put(json!({ "type": "array" }), &["changes", "write_warnings"]);
+        }
+        _ => {}
+    }
+    props
+}
+
+/// MCP `outputSchema` of a core tool (`cad_inspect`..`cad_annotate`), or `None` for any other
+/// tool. Properties are the shared agent fields, then the tool's typed keys, then the remaining
+/// [`CommandSpec::json_output_keys`] with the empty schema `{}`. Only `ok` is required and the
+/// root stays open to additional keys; a value that may be null uses a `["T", "null"]` union.
+pub fn core_output_schema(tool: &str) -> Option<Value> {
+    let spec = COMMAND_SPECS.iter().find(|s| s.mcp_tool_name == tool)?;
+    let mut props = agent_properties(tool == "cad_diff");
+    props.extend(typed_output_properties(tool));
+    for key in spec.json_output_keys {
+        if !props.contains_key(*key) {
+            props.insert((*key).to_owned(), json!({}));
+        }
+    }
+    Some(json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": ["ok"],
+    }))
 }
 
 fn verify_single_spec_parity(spec: &CommandSpec, mcp_tool: &Value) -> Result<(), String> {

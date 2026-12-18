@@ -65,9 +65,9 @@ fn components(
         .collect();
     let mid = lengths.len() / 2;
     let median = *lengths.select_nth_unstable_by(mid, f64::total_cmp).1;
-    let local_margin = min_margin.max(median * 1e-3);
+    let local_margin = min_margin.max(median * super::tol::REL_MEDIAN_MARGIN_FRAC);
     drop(lengths);
-    let sets = super::bounds_components(indices.len(), 1e-4, |i| {
+    let sets = super::bounds_components(indices.len(), super::tol::REL_BBOX_COMPONENT_PAD, |i| {
         let [a, b] = ends(indices[i]);
         [
             a.0.min(b.0) - local_margin,
@@ -137,8 +137,8 @@ fn partition_margin(scale: f64, text_height: f64, gap: Option<f64>) -> f64 {
     gap.filter(|gt| gt.is_finite() && *gt > 0.0)
         .map(|gt| gt * scale)
         .unwrap_or(0.0)
-        .max(text_height * scale * 1e-2)
-        .max(1e-6)
+        .max(text_height * scale * super::tol::REL_TEXT_HEIGHT_MARGIN_FRAC)
+        .max(super::tol::NUM_ZERO_EPS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,7 +492,7 @@ fn stitch_with_budget(
             let local_tol = if spline_only {
                 super::local_roundoff(drafting).min(open_eps_len)
             } else {
-                open_eps_len * 1e-5
+                open_eps_len * super::tol::REL_OPEN_STITCH_SNAP_FRAC
             };
             (!keys.is_empty()).then(|| super::spline_nodes::Precision {
                 keys, already_noded: false, tol: local_tol.max(
