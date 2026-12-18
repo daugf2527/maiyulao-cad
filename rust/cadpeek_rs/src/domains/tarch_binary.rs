@@ -98,7 +98,7 @@ impl<'a> TchBitReader<'a> {
     /// DWG `BitShort`: two selector bits, then zero/one/two bytes or the sentinel 256.
     pub fn read_bit_short(&mut self) -> Option<i64> {
         match self.read_bits(2)? {
-            0 => Some(self.read_bits(16)? as i64),
+            0 => Some(self.read_u16_le()? as i64),
             1 => Some(self.read_bits(8)? as i64),
             2 => Some(0),
             _ => Some(256),
@@ -572,6 +572,26 @@ mod tests {
         let data = [0b0100_0001u8, 0b1100_0000u8];
         let mut r = TchBitReader::new(&data, 0);
         assert_eq!(r.read_bit_short(), Some(7));
+
+        // Selector `00` is a little-endian short. Bit-stream bytes are still
+        // consumed MSB-first, so 0x2C followed by 0x01 decodes as 300.
+        let mut bits = Vec::new();
+        let mut push_bit = |bit: bool| bits.push(bit);
+        push_bit(false);
+        push_bit(false);
+        for byte in [0x2cu8, 0x01u8] {
+            for shift in (0..8).rev() {
+                push_bit((byte >> shift) & 1 != 0);
+            }
+        }
+        let mut data = vec![0u8; bits.len().div_ceil(8)];
+        for (idx, bit) in bits.into_iter().enumerate() {
+            if bit {
+                data[idx / 8] |= 0x80 >> (idx % 8);
+            }
+        }
+        let mut r = TchBitReader::new(&data, 0);
+        assert_eq!(r.read_bit_short(), Some(300));
     }
 
     #[test]
