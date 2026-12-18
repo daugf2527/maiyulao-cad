@@ -306,23 +306,7 @@ fn binary_points(
     // observed native order is what makes the anchor deterministic.
     let _ = kind;
     points.retain(|p| p.order == "xyz");
-    // Misaligned reads past a string's end can satisfy the compressed-triple
-    // shape with an earlier start bit than the genuine position, and the
-    // start-bit ordering then anchors the annotation on the artifact. Text
-    // classes carry a structural corroboration the artifact rarely reproduces:
-    // the paper height as the very next bit-double after the position triple.
-    // When any candidate holds that corroboration, the uncorroborated ones go.
-    if matches!(kind, TarchEntityKind::Text) {
-        let corroborated: Vec<i64> = payload
-            .point_triples
-            .iter()
-            .filter(|t| t.height_after.is_some())
-            .map(|t| t.start_bit)
-            .collect();
-        if !corroborated.is_empty() && corroborated.len() < payload.point_triples.len() {
-            points.retain(|p| corroborated.contains(&p.start_bit));
-        }
-    }
+
     if let Some(stream_start) = stream_start {
         points.retain(|p| p.start_bit < stream_start);
     }
