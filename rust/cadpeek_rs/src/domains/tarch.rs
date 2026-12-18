@@ -426,14 +426,27 @@ pub fn decode_binary_tarch_fields(
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
-    let stream_start = payload.stream.as_ref().map(|s| s.start_bit);
+    // Trailing-stream layout (2007+) uses the stream start as the geometry
+    // boundary. The inline single-byte generation interleaves strings with
+    // geometry fields, so there is no boundary — positions and their trailing
+    // height fields are read anywhere in the payload.
+    let stream_start = if payload.inline_generation {
+        None
+    } else {
+        payload.stream.as_ref().map(|s| s.start_bit)
+    };
     if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
     {
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
+    // Raw adjacent-double scanning is validated only on the 2007+ trailing-stream
+    // generation. In the inline single-byte generation the whole payload is dense
+    // binary without a stream boundary, and accidental adjacent f64 pairs decode
+    // into astronomic anchors that explode the drawing frame — so the scan stays
+    // off there until each class layout is mapped.
     let scan_raw_positions = |kind_matches: bool, even_if_triples: bool| {
-        if (!points.is_empty() && !even_if_triples) || !kind_matches {
+        if (!points.is_empty() && !even_if_triples) || !kind_matches || payload.inline_generation {
             return None;
         }
         Some(crate::domains::tarch_binary::scan_raw_xy_positions_before(
@@ -530,6 +543,14 @@ pub fn decode_binary_tarch_fields(
     };
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
+        TarchEntityKind::Pipe if payload.inline_generation => {
+            // Pipe vertex scanning is validated against network connectivity on the
+            // 2007+ generation only. Inline-generation pipe payloads are dense binary
+            // whose accidental triples draw multi-sheet junk diagonals; until the
+            // class layout is mapped field-by-field the pipe keeps its attributes
+            // but reconstructs no geometry.
+            (None, None, None)
+        }
         TarchEntityKind::Pipe => {
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
             // candidates 2/3 coincide with other pipes' endpoints in 84%/65% of cases,

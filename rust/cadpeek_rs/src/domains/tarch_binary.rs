@@ -26,6 +26,11 @@ pub struct TchPointTriple {
     pub start_bit: i64,
     pub end_bit: i64,
     pub values: [f64; 3],
+    /// Compressed BitDouble immediately following the triple, when it reads as a
+    /// plausible paper text height. Validated on the pre-2007 inline generation:
+    /// TCH_TEXT payloads store position as a bit-double triple and the paper
+    /// height as the very next bit-double (triple end + 2 selector bits).
+    pub height_after: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -44,6 +49,11 @@ pub struct TchBinaryPayload {
     pub properties: BTreeMap<String, Option<String>>,
     pub text_items: Vec<String>,
     pub point_triples: Vec<TchPointTriple>,
+    /// True when the entries came from the inline single-byte scan (pre-2007
+    /// generation) rather than the trailing UTF-16 stream. Inline payloads
+    /// interleave strings with geometry, so consumers must not treat the first
+    /// string as a geometry boundary.
+    pub inline_generation: bool,
 }
 
 #[inline]
@@ -628,19 +638,28 @@ pub fn scan_point_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTr
             continue;
         };
         let plausible = [a, b, c].iter().all(|v| v.is_finite() && v.abs() < 1.0e8);
-        let horizontal_count = [a, b, c]
+        let horizontal_count = [a, b]
             .iter()
             .filter(|v| plausible_horizontal(**v))
             .count();
-        let exact_zero_count = [a, b, c].iter().filter(|v| **v == 0.0).count();
         // A stored plan position carries an exactly-zero Z encoded as a two-bit
-        // compressed BitDouble. Requiring that shape removes the much larger
-        // family of accidental triples produced by scanning strings one bit off.
-        if plausible && horizontal_count >= 2 && exact_zero_count > 0 {
+        // compressed BitDouble, and non-zero plan ordinates. Accepting a zero in
+        // any slot instead admits the fixed template artifact seen across the
+        // AC1018 corpus — X=template-constant, Y=0, Z=annotation-scale — which
+        // then out-magnitudes every genuine coordinate in the drawing.
+        if plausible && horizontal_count == 2 && c == 0.0 {
+            // Capture the triple end before probing the trailing height: consumers
+            // compare end_bit against stream boundaries, and the height probe must
+            // not shift it.
+            let triple_end = reader.position;
+            let height_after = reader
+                .read_bit_double()
+                .filter(|h| h.is_finite() && (0.5..=50.0).contains(h));
             out.push(TchPointTriple {
                 start_bit: start,
-                end_bit: reader.position,
+                end_bit: triple_end,
                 values: [a, b, c],
+                height_after,
             });
         }
     }
@@ -682,6 +701,9 @@ pub fn scan_pipe_vertex_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchP
                 start_bit: start,
                 end_bit: reader.position,
                 values: [a, b, c],
+                // Pipe vertices chain into one another; the bits after a vertex
+                // are the next field, not a text height.
+                height_after: None,
             });
         }
     }
@@ -879,12 +901,31 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
             .map(|s| s.start_bit)
             .unwrap_or(data.len() as i64 * 8)
     };
-    let point_triples = scan_point_triples_before(data, scan_end);
+    let mut point_triples = scan_point_triples_before(data, scan_end);
+    if inline_generation {
+        // Inline layout interleaves strings with geometry: string bytes scanned
+        // one bit off produce accidental triples with huge or junk ordinates.
+        // Genuine position fields never overlap a string's bit span, so drop
+        // any triple whose window intersects one.
+        if let Some(st) = stream.as_ref() {
+            let spans: Vec<(i64, i64)> = st
+                .entries
+                .iter()
+                .map(|e| (e.start_bit, e.end_bit))
+                .collect();
+            point_triples.retain(|t| {
+                !spans
+                    .iter()
+                    .any(|&(a, b)| t.start_bit < b && a < t.end_bit)
+            });
+        }
+    }
     TchBinaryPayload {
         stream,
         properties,
         text_items,
         point_triples,
+        inline_generation,
     }
 }
 
