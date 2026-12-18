@@ -551,11 +551,10 @@ pub fn decode_binary_tarch_fields(
             // The duplicated start with identical ordinates under two different Z
             // copies is a structural signature overlap artifacts cannot forge:
             // a misaligned window decodes to garbage that never reproduces bit-exact
-            // ordinates in two independent reads. Validated on the office_water
+            // ordinates in two independent reads. Validated on the AC1018
             // corpus: pipe endpoints so extracted coincide bit-exactly with pipe
             // fitting positions decoded the same way (fitting payloads carry the
-            // same position-twice layout, e.g. fitting C0F0 sits exactly on pipe
-            // C0C9's start vertex).
+            // same position-twice layout).
             let scan_limit = raw.len() as i64 * 8;
             let triples = crate::domains::tarch_binary::scan_pipe_vertex_triples_before(raw, scan_limit);
             let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
@@ -675,6 +674,11 @@ pub fn decode_binary_tarch_fields(
                         break;
                     }
                 }
+                // The end vertex is the FIRST axis-aligned distinct triple after
+                // the start pair: the class layout writes start copies then the end,
+                // with label anchors and scan artifacts trailing behind. Taking the
+                // last candidate instead lets a late re-read window preempt the
+                // genuine end and draw the segment truncated or reversed.
                 let end_xy = start_xy.and_then(|s| {
                     seq.iter()
                         .filter(|t| t.0 > start_end_bit)
@@ -683,7 +687,7 @@ pub fn decode_binary_tarch_fields(
                             let axis = (t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6;
                             distinct && axis
                         })
-                        .max_by_key(|t| t.0)
+                        .min_by_key(|t| t.0)
                         .map(|t| t.2)
                 });
                 match (start_xy, end_xy) {
