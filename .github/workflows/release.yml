@@ -235,7 +235,7 @@ jobs:
         with:
           workspaces: rust/cadpeek_rs
           key: macos-wheel-${{ matrix.rust_target }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build macOS abi3 wheel and verify Mach-O architecture (${{ matrix.lipo_arch }})
@@ -318,7 +318,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: PyO3/maturin-action@v1
@@ -408,7 +408,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: aarch64-apple-darwin
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Cross-compile the abi3 wheel and verify its Mach-O architecture
