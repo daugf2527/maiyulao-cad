@@ -450,6 +450,96 @@ fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
     None
 }
 
+/// Scan user font directories (`$XDG_DATA_HOME/fonts`, `$HOME/.local/share/fonts`,
+/// `$HOME/.fonts`) for a CJK TrueType/OpenType font when `fc-match` is unavailable.
+fn discover_user_cjk_font() -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            roots.push(std::path::PathBuf::from(xdg).join("fonts"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            let h = std::path::PathBuf::from(home);
+            roots.push(h.join(".local/share/fonts"));
+            roots.push(h.join(".fonts"));
+        }
+    }
+    discover_user_cjk_font_in_dirs(&roots)
+}
+
+pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_ENTRIES: usize = 512;
+    let cjk_hints = [
+        "notosanscjk",
+        "notoserifcjk",
+        "notosanssc",
+        "sourcehansans",
+        "sourcehanserif",
+        "wqy",
+        "msyh",
+        "simhei",
+        "simsun",
+        "pingfang",
+        "uming",
+        "ukai",
+        "fangsong",
+        "kaiti",
+        "droidsansfallback",
+    ];
+    let mut visited = 0usize;
+    let mut best: Option<(usize, String)> = None;
+    let mut stack: Vec<(std::path::PathBuf, usize)> = roots
+        .iter()
+        .rev()
+        .map(|p| (p.clone(), 0))
+        .collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || visited >= MAX_ENTRIES {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        for p in paths {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                break;
+            }
+            if p.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !matches!(ext.to_ascii_lowercase().as_str(), "ttc" | "ttf" | "otf") {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = fname.to_ascii_lowercase();
+            if let Some(rank) = cjk_hints.iter().position(|h| low.contains(h)) {
+                if let Some(path_str) = p.to_str() {
+                    if best.as_ref().is_none_or(|(b_rank, _)| rank < *b_rank) {
+                        best = Some((rank, path_str.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 struct FontSource {
     path: String,
     index: u32,
@@ -524,6 +614,9 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
         return Some(source);
     }
     if let Some(source) = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file) {
+        return Some(source);
+    }
+    if let Some(source) = discover_user_cjk_font().and_then(FontSource::file) {
         return Some(source);
     }
     #[cfg(feature = "embedded-cjk-font")]

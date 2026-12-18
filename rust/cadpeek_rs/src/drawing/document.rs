@@ -3,7 +3,7 @@ use super::{
     entities::{add_item, block_record, point, positive, valid_name},
     schema::{Drawing, Item, Shape},
 };
-use acadrust::{CadDocument, Color, DxfVersion, Layer, Vector2};
+use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, Layer, Vector2};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
@@ -17,10 +17,11 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         _ => return Err("units must be mm, cm, m, in or ft".into()),
     };
     if d.dimension_styles.len() > 128
+        || d.text_styles.len() > 128
         || d.layouts.len() > 64
         || d.layouts.iter().map(|s| s.viewports.len()).sum::<usize>() > 256
     {
-        return Err("maximum 128 dimension styles, 64 layouts and 256 viewports".into());
+        return Err("maximum 128 dimension/text styles, 64 layouts and 256 viewports".into());
     }
     if (d.entities.is_empty() && d.operations.is_empty())
         || d.operations.len() > 1024
@@ -148,8 +149,74 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             .map_err(|e| format!("entities[{i}]: {e}"))?;
     }
     batch.run(&mut doc, d.operations, false)?;
+    let mut standard_font_set = false;
     if let Some(style) = doc.text_styles.get_mut("Standard") {
-        style.font_file = "msyh.ttc".into();
+        if let Some(ref f) = d.font_file {
+            let trimmed = f.trim();
+            if trimmed.is_empty() {
+                return Err("font_file must not be empty".into());
+            }
+            style.font_file = trimmed.into();
+            standard_font_set = true;
+        }
+        if let Some(ref bf) = d.bigfont_file {
+            style.big_font_file = bf.trim().into();
+            standard_font_set = true;
+        }
+    }
+    for ts in d.text_styles {
+        let name = ts.name.trim().to_string();
+        if !valid_name(&name) {
+            return Err(format!("invalid text style name '{name}'"));
+        }
+        if let Some(wf) = ts.width_factor {
+            positive(wf, "text style width_factor")?;
+        }
+        let is_standard = name.eq_ignore_ascii_case("Standard");
+        if let Some(existing) = doc.text_styles.get_mut(&name) {
+            if let Some(ref f) = ts.font_file {
+                let trimmed = f.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("text style '{name}': font_file must not be empty"));
+                }
+                existing.font_file = trimmed.into();
+                if is_standard {
+                    standard_font_set = true;
+                }
+            }
+            if let Some(ref bf) = ts.bigfont_file {
+                existing.big_font_file = bf.trim().into();
+                if is_standard {
+                    standard_font_set = true;
+                }
+            }
+            if let Some(wf) = ts.width_factor {
+                existing.width_factor = wf;
+            }
+        } else {
+            let mut style = TextStyle::new(&name);
+            if let Some(ref f) = ts.font_file {
+                let trimmed = f.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("text style '{name}': font_file must not be empty"));
+                }
+                style.font_file = trimmed.into();
+            }
+            if let Some(ref bf) = ts.bigfont_file {
+                style.big_font_file = bf.trim().into();
+            }
+            if let Some(wf) = ts.width_factor {
+                style.width_factor = wf;
+            }
+            doc.text_styles
+                .add(style)
+                .map_err(|e| format!("text style '{name}': {e}"))?;
+        }
+    }
+    if !standard_font_set {
+        if let Some(style) = doc.text_styles.get_mut("Standard") {
+            style.font_file = "msyh.ttc".into();
+        }
     }
     let [x0, y0, x1, y1] = model_extents(&doc)?;
     if let Some(view) = doc.vports.get_mut("*Active") {
