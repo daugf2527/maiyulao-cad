@@ -1350,54 +1350,48 @@ impl<'a> BuildCtx<'a> {
                                 {
                                     let (wx, wy) = mat.apply(center[0], center[1]);
                                     let h = base_h * mat.scale_est().max(1e-6);
-                                    // Multi-line callouts (T20 multileader joins its payload
-                                    // lines with '\n') are emitted as one row per line stacked
-                                    // downward: the raster text path is single-line only, and
-                                    // per-line rows keep query hit-testing and widths exact.
+                                    // Multi-line callouts (T20 multileader joins payload lines
+                                    // with '\n') stay a single scene row — splitting them would
+                                    // break inspect/query pagination parity and handle-based
+                                    // source lookups. The bbox therefore spans every line:
+                                    // width is the widest line, lines stack downward at 1.5h.
                                     let lines: Vec<&str> = txt.split('\n').collect();
                                     let line_step = h * 1.5;
-                                    let mut union: Option<[f64; 4]> = None;
-                                    for (line_idx, line) in lines.iter().enumerate() {
-                                        let line = line.trim_end();
-                                        if line.is_empty() {
-                                            continue;
-                                        }
-                                        let ly = wy - line_idx as f64 * line_step;
-                                        let w = crate::estimate_cad_text_width(line, h.max(1e-4), 0.85);
-                                        let bbox = [wx, ly, wx + w.max(h * 0.5), ly + h.max(1e-4)];
-                                        union = Some(match union {
-                                            Some(u) => [
-                                                u[0].min(bbox[0]),
-                                                u[1].min(bbox[1]),
-                                                u[2].max(bbox[2]),
-                                                u[3].max(bbox[3]),
-                                            ],
-                                            None => bbox,
-                                        });
-                                        self.push_entity(
-                                            SceneEntity {
-                                                representation: Representation::TextAnchor,
-                                                handle,
-                                                handle_hex: handle_hex.clone(),
-                                                etype: dec.dxf_class.clone(),
-                                                layer: eff_layer.clone(),
-                                                space: space.to_string(),
-                                                block_path: Arc::clone(block_path),
-                                                bbox,
-                                                text: Some(line.to_string()),
-                                                points: vec![[wx, ly]],
-                                                length: 0.0,
-                                                area: 0.0,
-                                                closed: false,
-                                                height: h,
-                                                rotation_deg: 0.0,
-                                                custom_decoded_text: true,
-                                                ..Default::default()
-                                            },
-                                            clips,
-                                        );
-                                    }
-                                    return union;
+                                    let w = lines
+                                        .iter()
+                                        .map(|line| crate::estimate_cad_text_width(line, h.max(1e-4), 0.85))
+                                        .fold(0.0f64, f64::max);
+                                    let line_count = lines.iter().filter(|l| !l.trim().is_empty()).count().max(1);
+                                    let bottom = wy - (line_count - 1) as f64 * line_step;
+                                    let bbox = [
+                                        wx,
+                                        bottom,
+                                        wx + w.max(h * 0.5),
+                                        wy + h.max(1e-4),
+                                    ];
+                                    self.push_entity(
+                                        SceneEntity {
+                                            representation: Representation::TextAnchor,
+                                            handle,
+                                            handle_hex,
+                                            etype: dec.dxf_class.clone(),
+                                            layer: eff_layer,
+                                            space: space.to_string(),
+                                            block_path: Arc::clone(block_path),
+                                            bbox,
+                                            text: Some(txt),
+                                            points: vec![[wx, wy]],
+                                            length: 0.0,
+                                            area: 0.0,
+                                            closed: false,
+                                            height: h,
+                                            rotation_deg: 0.0,
+                                            custom_decoded_text: true,
+                                            ..Default::default()
+                                        },
+                                        clips,
+                                    );
+                                    return Some(bbox);
                                 }
                             }
                         }
