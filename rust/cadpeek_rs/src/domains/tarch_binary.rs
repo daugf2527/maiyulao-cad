@@ -828,13 +828,19 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
     // single-byte strings inline in the object bitstream; there is no trailing
     // UTF-16 stream to find, so scan the payload for byte-oriented entries.
     // The scan is only a fallback: 2007+ payloads keep their validated stream.
-    let stream_has_evidence = stream.as_ref().is_some_and(|st| {
-        st.entries.iter().any(|e| {
-            let t = e.text.trim();
-            t.starts_with("TDBXDATAMAP") || is_property_name(t) || is_text_content(t)
-        })
+    // A pseudo stream in a pre-2007 payload is a handful of coordinate bits
+    // that happen to satisfy the sentinel/size shape: its entries are all
+    // empty strings. A genuine 2007+ stream always carries at least one
+    // non-empty entry even when nothing in it passes the property or text
+    // filters, so emptiness — not vocabulary — is what separates the two.
+    // Replacing a quiet but genuine stream would let the byte scan invent
+    // upper-snake noise (the annotation's own UTF-16 bytes can read as ASCII
+    // letters) and corrupt real annotations.
+    let stream_is_degenerate = stream.as_ref().map_or(true, |st| {
+        st.entries.iter().all(|e| e.text.trim().is_empty())
     });
-    if !stream_has_evidence {
+    let mut inline_generation = false;
+    if stream_is_degenerate {
         let entries = scan_byte_strings(data);
         // Structural evidence gate: the scan only speaks for a genuine pre-2007
         // payload when it recovers the object model's own vocabulary — a datamap
@@ -851,6 +857,7 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
                 end_bit: entries.last().map(|e| e.end_bit).unwrap_or(0),
                 entries,
             });
+            inline_generation = true;
         }
     }
     let properties = stream
@@ -861,16 +868,16 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
         .as_ref()
         .map(|s| text_items(&s.entries))
         .unwrap_or_default();
-    let scan_end = if stream_has_evidence {
+    let scan_end = if inline_generation {
+        // Inline single-byte layout: strings interleave with the geometry fields,
+        // so the earliest string hit is not a geometry boundary.
+        data.len() as i64 * 8
+    } else {
         // 2007+ trailing-stream layout: the stream start bounds the geometry region.
         stream
             .as_ref()
             .map(|s| s.start_bit)
             .unwrap_or(data.len() as i64 * 8)
-    } else {
-        // Inline single-byte layout: strings interleave with the geometry fields,
-        // so the earliest string hit is not a geometry boundary.
-        data.len() as i64 * 8
     };
     let point_triples = scan_point_triples_before(data, scan_end);
     TchBinaryPayload {
