@@ -522,9 +522,9 @@ checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
 
 [[package]]
 name = "curvo"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc2d62b61a1e04b5c064cb11815cc85dcf14532b7028b355fcfa31fdeac7a796"
+checksum = "1e5adfdb8849b7aab388d7fc9437c657ba3423f4e2fab6f3ac2d36ded3374875"
 dependencies = [
  "anyhow",
  "argmin",
