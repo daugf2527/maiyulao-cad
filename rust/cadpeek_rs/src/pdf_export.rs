@@ -1768,7 +1768,7 @@ pub fn export_pdf_options(
                 layer_states.clone(),
                 auto_rotate,
                 true,
-            );
+            )?;
             let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 &doc,
@@ -1886,7 +1886,7 @@ pub fn export_pdf_frames(
         layer_states,
         auto_rotate,
         false,
-    );
+    )?;
     let theme = parse_theme(theme_str);
     let ctb = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {

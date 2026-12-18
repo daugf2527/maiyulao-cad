@@ -14,6 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DRAWINGS = ROOT / "tests" / "fixtures" / "public_dwgs"
 
 
+def _server_env(params):
+    """Server environment: inherited CADPEEK_* / MAIYULAO_* settings are dropped (MCP limits set in
+    the shell that runs pytest must not reach the server), then one worker and the test's params."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CADPEEK_", "MAIYULAO_"))}
+    return {**env, "CADPEEK_MCP_WORKERS": "1", **params}
+
+
 @pytest.fixture
 def server(request, tmp_path):
     target = ROOT / "rust" / "cadpeek_rs" / "target"
@@ -27,7 +34,7 @@ def server(request, tmp_path):
     assert binary, "Build the CLI or set MAIYULAO_CAD_BIN"
     proc = subprocess.Popen(
         [binary, "mcp", "--workspace", str(tmp_path)],
-        env={**os.environ, "CADPEEK_MCP_WORKERS": "1", **getattr(request, "param", {})},
+        env=_server_env(getattr(request, "param", {})),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -1782,11 +1789,76 @@ def test_input_and_output_overflow_leave_control_and_next_tool_usable(server):
     frames = [json.loads(line) for line in data.splitlines()]
     assert sorted(frame["id"] for frame in frames) == [1, 2, 3, 4]
     results = {r["id"]: r for r in frames}
-    for i, code, executed in [(1, -32003, False), (2, -32002, True)]:
-        assert results[i]["error"]["code"] == code
-        assert results[i]["error"]["data"] == {"retryable": False, "executed": executed}
+    assert results[1]["error"]["code"] == -32003
+    assert results[1]["error"]["data"] == {"retryable": False, "executed": False}
+    # The 1 MiB output capacity also caps a single result: a read-only result that does
+    # not fit is a tool error, not a protocol error.
+    result = results[2]["result"]
+    assert result["isError"] is True
+    assert "structuredContent" not in result
+    error = json.loads(result["content"][0]["text"])
+    for key in ("error_code", "limit_bytes", "result_bytes", "executed", "side_effects"):
+        assert key in error
+    assert error["error_code"] == "OUTPUT_TOO_LARGE"
+    assert error["limit_bytes"] == 1 << 20
+    assert error["result_bytes"] > 1 << 20
+    assert error["executed"] is True
+    assert error["side_effects"] is False
     assert results[3]["result"]["isError"] is False
     assert results[4]["result"] == {}
+
+
+def _query_everything(server):
+    """cad_query {file: canteen.dwg, limit: 0} and a ping, then EOF; returns the tools/call
+    result and its raw response line."""
+    query = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "cad_query",
+                        "arguments": {"file": str(DRAWINGS / "canteen.dwg"), "limit": 0}}}
+    # timeout is a liveness bound, not a performance assertion
+    data, err = server.communicate(
+        _encode([query, {"jsonrpc": "2.0", "method": "ping", "id": 2}]),
+        timeout=30,
+    )
+    assert server.returncode == 0, err
+    lines = {json.loads(line)["id"]: line for line in data.splitlines()}
+    assert sorted(lines) == [1, 2]
+    assert json.loads(lines[2])["result"] == {}
+    return json.loads(lines[1])["result"], lines[1]
+
+
+def _assert_default_limit(result):
+    # Default CADPEEK_MCP_RESULT_MB is 6 MiB; the full result is about 18 MB.
+    assert result["isError"] is True
+    error = json.loads(result["content"][0]["text"])
+    for key in ("error_code", "limit_bytes"):
+        assert key in error
+    assert error["error_code"] == "OUTPUT_TOO_LARGE"
+    assert error["limit_bytes"] == 6291456
+
+
+@pytest.mark.parametrize("server,limited", [
+    ({}, True),
+    ({"CADPEEK_MCP_RESULT_MB": "64"}, False),
+], indirect=["server"])
+def test_result_limit_default_and_env_override(server, limited):
+    result, line = _query_everything(server)
+    if limited:
+        _assert_default_limit(result)
+    else:
+        assert result["isError"] is False
+        assert len(line) > 6291456
+
+
+@pytest.mark.parametrize("inherited", [
+    {"CADPEEK_MCP_RESULT_MB": "64"},
+    {"CADPEEK_MCP_OUTPUT_MB": "1"},
+])
+def test_server_ignores_inherited_mcp_limits(request, monkeypatch, inherited):
+    # MCP limits in the environment that runs pytest do not reach the server: the default applies.
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    result, _ = _query_everything(request.getfixturevalue("server"))
+    _assert_default_limit(result)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing and select")

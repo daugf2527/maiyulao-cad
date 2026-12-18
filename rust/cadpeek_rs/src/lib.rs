@@ -18,6 +18,8 @@ pub mod ctb;
 pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
 pub mod decode_ctx;
+pub mod doc_identity;
+pub mod agent_hints;
 pub mod dim_audit;
 pub mod domains;
 pub(crate) mod entity_geom;
@@ -37,6 +39,7 @@ pub mod protocol;
 mod presentation;
 pub mod render;
 pub mod rich_ir;
+pub mod runtime_report;
 pub mod scene_ir;
 pub mod shx_font;
 pub mod svg_labels;
@@ -89,7 +92,7 @@ pub(crate) fn ensure_domain_hooks_registered() {
     });
 }
 
-pub const CORE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-pure-rust-acadrust-0.6.9");
+include!(concat!(env!("OUT_DIR"), "/engine_versions.rs"));
 pub const BUILD_GIT_HEAD: &str = env!("CADPEEK_GIT_HEAD");
 pub const BUILD_SRC_HASH: &str = env!("CADPEEK_SRC_HASH");
 pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");
@@ -105,8 +108,9 @@ pub use cad_kernel::{domain_lexicons_disabled, CadUnits, DegradationMeta, Physic
 pub use text_decode::{MAX_MINSERT_GRID, DrawingScaleContext, register_heap_collector, maybe_trim_heap, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs, decode_cad_text_rs, strip_mtext_formatting, strip_mtext_formatting_with_font, MAX_SAFE_COORD, DEFAULT_MAX_OLE_BYTES};
 pub(crate) use doc_loader::*;
 pub use doc_loader::{with_request_snapshot, with_request_snapshot as with_measure_snapshot};
+pub use doc_loader::request_doc_id;
 pub use doc_loader::{ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES, estimate_expanded_entities, check_expansion_budget, check_ole_budget, load_cad_doc, CachedCadDoc, clear_cad_doc_cache, load_cad_doc_cached_with_hit, load_cad_doc_cached, entity_is_visible, entity_aci_rs, rot_xy};
-pub use cache_version::verify_file_snapshot_version;
+pub use cache_version::{request_doc_id_or_derive, verify_file_snapshot_version, verify_request_snapshot_version};
 pub(crate) mod geometry_core;
 pub(crate) mod wcs_view;
 pub(crate) use geometry_core::*;

@@ -220,38 +220,45 @@ pub struct DiffRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
+/// The response `doc_id` is file_b's identity, recorded in the request slot by the diff
+/// itself; file_a's identity is not reported.
 pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), String> {
-    with_command_context(
-        Path::new(req.file_b),
-        req.ctx,
-        Some(VerbKind::Diff),
-        |_pack| {
-            let out_is_pdf = req
-                .out
-                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                .map(|e| e.eq_ignore_ascii_case("pdf"))
-                .unwrap_or(false);
-            let eff_pdf = req.pdf.or_else(|| if out_is_pdf { req.out } else { None });
-            let eff_jpg = req.jpg.or_else(|| if !out_is_pdf { req.out } else { None });
-            let res = diff_impl_opts_with_theme(
-                req.file_a,
-                req.file_b,
-                req.layout,
-                req.auto_rotate,
-                req.tol,
-                eff_pdf,
-                eff_jpg,
-                req.auto_align,
-                req.theme,
-            )?;
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing diff result: {e}"))?;
-            if req.with_axes {
-                attach_axis_locations_to_json(&mut val, req.file_b, req.layout, req.auto_rotate)?;
-            }
-            Ok((res, val))
-        },
-    )
+    crate::with_request_snapshot(req.file_b, || {
+        let (res, mut val) = with_command_context(
+            Path::new(req.file_b),
+            req.ctx,
+            Some(VerbKind::Diff),
+            |_pack| {
+                let out_is_pdf = req
+                    .out
+                    .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+                let eff_pdf = req.pdf.or_else(|| if out_is_pdf { req.out } else { None });
+                let eff_jpg = req.jpg.or_else(|| if !out_is_pdf { req.out } else { None });
+                let res = diff_impl_opts_with_theme(
+                    req.file_a,
+                    req.file_b,
+                    req.layout,
+                    req.auto_rotate,
+                    req.tol,
+                    eff_pdf,
+                    eff_jpg,
+                    req.auto_align,
+                    req.theme,
+                )?;
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing diff result: {e}"))?;
+                if req.with_axes {
+                    attach_axis_locations_to_json(&mut val, req.file_b, req.layout, req.auto_rotate)?;
+                }
+                Ok((res, val))
+            },
+        )?;
+        // Last step: with_axes, elicitation/context_applied and the saved context are final.
+        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id(req.file_b).as_deref());
+        Ok((res, val))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +278,17 @@ pub struct AnnotateRequest<'a> {
 pub fn execute_annotate(
     req: AnnotateRequest<'_>,
 ) -> Result<(AnnotateReviewOutcome, Value), String> {
-    with_command_context(
+    execute_annotate_with_status(req).0
+}
+
+/// [`execute_annotate`] that also reports whether the annotated drawing was published:
+/// a failure after publication (such as saving the context) still wrote the output.
+/// A successful result ends with `"executed": true`.
+pub fn execute_annotate_with_status(
+    req: AnnotateRequest<'_>,
+) -> (Result<(AnnotateReviewOutcome, Value), String>, bool) {
+    let published = std::cell::Cell::new(false);
+    let result = with_command_context(
         Path::new(req.file),
         req.ctx,
         Some(VerbKind::Annotate),
@@ -287,11 +304,19 @@ pub fn execute_annotate(
                 req.allow_lossy_dwg,
                 req.strict_lossless,
             )?;
+            published.set(true);
             let val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
             Ok((res, val))
         },
     )
+    .map(|(res, mut val)| {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("executed".into(), Value::Bool(true));
+        }
+        (res, val)
+    });
+    (result, published.get())
 }
 
 #[derive(Debug, Clone)]

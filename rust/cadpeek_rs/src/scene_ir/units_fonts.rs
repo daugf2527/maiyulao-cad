@@ -97,7 +97,7 @@ pub(crate) fn format_cad_num(v: f64) -> String {
     if !v.is_finite() {
         return String::new();
     }
-    if (v - v.round()).abs() < 1e-6 && v.abs() < 1e15 {
+    if (v - v.round()).abs() < super::tol::INT_DISPLAY_SNAP_EPS && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
         let s = format!("{:.4}", v);

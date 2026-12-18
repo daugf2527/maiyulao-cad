@@ -97,7 +97,7 @@ impl DrawingScaleContext {
             stack: &mut Vec<String>,
             out: &mut Vec<f64>,
         ) {
-            if depth > MAX_BLOCK_DEPTH || out.len() >= 2048 {
+            if out.len() >= 2048 {
                 return;
             }
             let eff_ly =
@@ -256,7 +256,8 @@ fn resolve_field_object_text_with_ctx_rec(
     depth: usize,
     visited: &mut std::collections::HashSet<Handle>,
 ) -> String {
-    if depth > MAX_BLOCK_DEPTH || h.is_null() || !visited.insert(h) {
+    const MAX_FIELD_OBJECT_DEPTH: usize = 64;
+    if depth > MAX_FIELD_OBJECT_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
     let res = match doc.objects.get(&h) {

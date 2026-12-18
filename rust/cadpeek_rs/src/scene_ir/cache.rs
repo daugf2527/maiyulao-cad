@@ -2,6 +2,17 @@
 #![allow(clippy::all)]
 use super::*;
 
+/// Scene cache budget in bytes: `CADPEEK_SCENE_CACHE_MB` in whole MiB (default 128).
+pub(crate) fn scene_cache_budget_bytes() -> usize {
+    crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB)
+}
+
+/// Whether a cached scene with XREF dependencies may be reused: `CADPEEK_XREF_CACHE=0` turns
+/// reuse off; unset or any other value keeps it on.
+pub(crate) fn xref_scene_cache_enabled() -> bool {
+    std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0")
+}
+
 pub(super) fn storage<T>(items: &Vec<T>) -> usize {
     items.capacity().saturating_mul(std::mem::size_of::<T>())
 }
@@ -29,7 +40,7 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
     }).sum::<usize>();
     let mut bytes = clip_bytes + std::mem::size_of::<NormalizedScene>()
         + scene.path.capacity() + scene.active_layout.capacity()
-        + scene.snapshot_version.as_deref().map_or(0, str::len)
+        + scene.doc_id().map_or(0, str::len)
         + strings(&scene.doc_reasons) + strings(&scene.missing_xref_blocks)
         + storage(&scene.xref_issues) + scene.xref_issues.iter()
             .map(|i| i.block_name.capacity() + strings(&i.first_insert_handle_path)).sum::<usize>()
@@ -157,7 +168,7 @@ pub fn load_or_build_scene_with_rotate(
 
 // XREF search starts in the directory used to open the drawing. Resolve that
 // directory once, without following a symlink at the drawing's own filename.
-pub(super) fn scene_host_path(path: &Path) -> PathBuf {
+pub(crate) fn scene_host_path(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         // Path::file_name strips trailing separators and "/." even on files.
         if !path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes()) {
@@ -205,7 +216,7 @@ pub(super) fn load_snapshot(
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
-    let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+    let budget = scene_cache_budget_bytes();
     let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
     let generation = lock_scene_cache(cache).generation;
     let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
@@ -216,7 +227,7 @@ pub(super) fn load_snapshot(
             w.total.set(None);
             w.pruned.set(false);
         }
-        let allow_xref_cache = std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0");
+        let allow_xref_cache = xref_scene_cache_enabled();
         let previous = lock_scene_cache(cache).entries.iter()
             .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
         let mut known = None;
@@ -231,7 +242,17 @@ pub(super) fn load_snapshot(
             {
                 // Only this key's builder can insert. A concurrent clear/eviction
                 // removes the slot, in which case we fall through to a fresh load.
-                if let Some(hit) = lock_scene_cache(cache).get_matching(&key, version) {
+                let hit = lock_scene_cache(cache).get_matching(&key, version);
+                if let Some(hit) = hit {
+                    // A request answers with one identity: compare against the one it
+                    // already recorded, or derive it once from the cached dependencies.
+                    if let Some((doc_id, _)) = crate::doc_loader::request_identity(path_str) {
+                        if hit.doc_id() != Some(doc_id.as_str()) {
+                            return Err("InputChanged: drawing changed during request".into());
+                        }
+                    } else {
+                        crate::doc_loader::derive_request_identity(path_str, version, &deps, &key.policy, path)?;
+                    }
                     return Ok(hit);
                 }
             }
@@ -270,11 +291,15 @@ pub(super) fn load_snapshot(
         scene.query_enrich = Some(Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc(&cached.doc)));
         drop(cached);
         crate::cache_version::check_cancelled()?;
-        if !deps.is_current(&key.policy) || !version.unchanged(path) {
+        // The scene comes from the in-memory document whose host version was re-checked
+        // after parsing, so hashing the host again cannot change which content the scene
+        // and its doc_id describe. Later host edits are caught by the hit-path checks.
+        if !deps.is_current(&key.policy) {
             continue;
         }
         scene.path = key.path.clone();
-        scene.snapshot_version = Some(deps.snapshot_token(version, &key.policy).into_boxed_str());
+        let (doc_id, legacy) = deps.identity(version, &key.policy, path);
+        scene.doc_id = Some(doc_id.as_str().into());
         let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
         scene._mem_lease = crate::memory_budget::reserve_shared("cached scene", est_bytes)?;
         let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty())
@@ -296,6 +321,7 @@ pub(super) fn load_snapshot(
         let large = evicted.iter().any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
         drop(evicted);
         crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
+        crate::doc_loader::record_request_identity(path_str, &doc_id, legacy.as_deref())?;
         return Ok(scene);
     }
     Err("InputChanged: file changed repeatedly during scene construction".to_owned())
@@ -345,12 +371,13 @@ pub fn peek_cached_query_enrich_for_file(
         .and_then(|s| s.scene.query_enrich().cloned())
 }
 
-/// Compute a unified snapshot token for `path` covering the host drawing, all recursively
-/// resolved XREF file contents, unresolved/missing XREF entries, and the active XREF sandbox
-/// policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the hot path so cursor
-/// pagination detects edits to either the host file or any attached XREF without duplicating
-/// dependency resolution logic.
-pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+/// Compute the document identity `(doc_id, legacy_v1)` for `path` covering the host drawing,
+/// all recursively resolved XREF file contents, unresolved/missing XREF entries, and the
+/// active XREF sandbox policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the
+/// hot path so cursor pagination detects edits to either the host file or any attached XREF
+/// without duplicating dependency resolution logic. Inside a request the identity already
+/// recorded for the caller's path string wins.
+pub(crate) fn drawing_identity(path: &Path) -> Result<(String, Option<String>), String> {
     // The request-scoped document loader matches the caller's original path.
     let requested = path.to_string_lossy();
     let host = scene_host_path(path);
@@ -375,11 +402,12 @@ pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
             && deps.is_current(&policy)
             && (deps.is_empty() || version.unchanged(path))
         {
-            return Ok(deps.snapshot_token(version, &policy));
+            return crate::doc_loader::derive_request_identity(&requested, version, &deps, &policy, path);
         }
         known = Some(version);
     }
 
+    crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::IdentityColdPaths, 1);
     for _ in 0..MAX_LOAD_ATTEMPTS {
         crate::cache_version::check_cancelled()?;
         let (cached, _, version) = crate::doc_loader::load_versioned_doc(&requested, known)?;
@@ -396,10 +424,15 @@ pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
         drop(cached);
         crate::cache_version::check_cancelled()?;
         if deps.is_current(&policy) && version.unchanged(path) {
-            return Ok(deps.snapshot_token(version, &policy));
+            return crate::doc_loader::derive_request_identity(&requested, version, &deps, &policy, path);
         }
         known = Some(FileVersion::read(path, Some(version))?);
     }
     Err("InputChanged: drawing or attached XREFs changed repeatedly while computing snapshot version".to_owned())
+}
+
+/// The `doc_id` alone, as reported under `snapshot_version`.
+pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+    drawing_identity(path).map(|(id, _)| id)
 }
 

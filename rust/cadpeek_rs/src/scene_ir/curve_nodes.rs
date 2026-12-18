@@ -457,12 +457,12 @@ pub(super) fn refine(
             return None;
         };
         if matched[id]
-            || (face.exact_area? - lens.area).abs() > 1e-7 * lens.area
+            || (face.exact_area? - lens.area).abs() > super::tol::REL_AREA_PARITY_TOL * lens.area
             || !lens.hits.iter().all(|hit| {
                 let (x, y) = local(hit.point, offset);
                 face.pts
                     .iter()
-                    .any(|p| (p[0] - x).hypot(p[1] - y) <= 1e-6 * eps)
+                    .any(|p| (p[0] - x).hypot(p[1] - y) <= super::tol::PARAM_ENDPOINT_EPS * eps)
             })
         {
             crate::cad_trace!("topo.curve_mismatch","expected" => lens.area, "actual" => face.exact_area.unwrap_or_default());

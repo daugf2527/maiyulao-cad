@@ -105,7 +105,8 @@ pub(crate) fn spatial_clip(
     };
     let boundary_points = if let [a, b] = points {
         if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite())
-            || (a.x - b.x).abs() < 1e-12 || (a.y - b.y).abs() < 1e-12
+            || (a.x - b.x).abs() < super::tol::segment_zero_eps([a.x, a.y], [b.x, b.y])
+            || (a.y - b.y).abs() < super::tol::segment_zero_eps([a.x, a.y], [b.x, b.y])
         {
             return None;
         }

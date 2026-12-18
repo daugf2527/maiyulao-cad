@@ -33,6 +33,7 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(path: &Path) -> io::Result<Self> {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::Stats, 1);
         let m = fs::metadata(path)?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -77,6 +78,14 @@ impl FileStamp {
 
 fn force_verify_content() -> bool {
     std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1")
+}
+
+/// Whether every read hashes the full file content: on unix only with `CADPEEK_VERIFY_CONTENT=1`
+/// (default off), elsewhere always. This only reports the setting: on unix a file of at most
+/// 4 MiB, or whose stamp is not yet settled past the coarse-timestamp guard, is content-checked
+/// regardless.
+pub(crate) fn verify_content_enabled() -> bool {
+    !cfg!(unix) || force_verify_content()
 }
 
 fn compute_probe_digest(file: &mut fs::File, size: u64) -> io::Result<u64> {
@@ -203,6 +212,7 @@ impl FileVersion {
                     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
                 }
             }
+            let timer = crate::cad_trace::identity_timer();
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             let mut buf = vec![0; 64 * 1024];
             let mut remaining = stamp.size;
@@ -216,6 +226,7 @@ impl FileVersion {
                 }
                 remaining -= n as u64;
             }
+            record_full_hash(stamp.size - remaining, timer);
             let probe_digest = if stamp.size > FAST_CONTENT_CHECK_MAX_BYTES {
                 match compute_probe_digest(&mut file, stamp.size) {
                     Ok(p) => p,
@@ -260,22 +271,66 @@ impl FileVersion {
     }
 }
 
-/// Compute (and optionally verify) a content-and-XREF-dependency snapshot token for lossless
-/// cursor pagination. Rejects pagination across edits to the host drawing OR any recursively
+/// Count one completed full-content hash in the active identity trace scope.
+fn record_full_hash(bytes: u64, timer: Option<std::time::Instant>) {
+    use crate::cad_trace::{count_identity, IdentityCounter};
+    if timer.is_none() {
+        return;
+    }
+    let kind = if crate::cad_trace::in_child_read() {
+        IdentityCounter::ChildHashes
+    } else {
+        IdentityCounter::HostHashes
+    };
+    count_identity(kind, 1);
+    count_identity(IdentityCounter::HashedBytes, bytes);
+    crate::cad_trace::add_identity_elapsed(timer);
+}
+
+/// Compute (and optionally verify) the document identity (`doc_id`) for lossless cursor
+/// pagination. Rejects pagination across edits to the host drawing OR any recursively
 /// referenced XREF (including newly appearing/disappearing XREFs or sandbox policy changes).
+/// A v1 token issued for a drawing with XREFs is still accepted while
+/// `doc_identity::ACCEPTS_LEGACY_V1_CURSORS` holds.
 pub fn verify_file_snapshot_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<String, String> {
-    let actual = crate::scene_ir::drawing_snapshot_version(path)?;
-    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
-        if exp != actual {
-            return Err(format!(
-                "InputChanged: snapshot_version mismatch (expected {exp}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
-            ));
-        }
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::scene_ir::drawing_snapshot_version(path);
+    };
+    let (actual, legacy) = crate::scene_ir::drawing_identity(path)?;
+    accept_expected(exp, actual, legacy.as_deref())
+}
+
+/// Same contract as [`verify_file_snapshot_version`], answered from the identity already
+/// recorded for this path string in the current request when there is one.
+pub fn verify_request_snapshot_version(
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let Some((actual, legacy)) = crate::doc_loader::request_identity(&path.to_string_lossy()) else {
+        return verify_file_snapshot_version(path, expected);
+    };
+    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => accept_expected(exp, actual, legacy.as_deref()),
+        None => Ok(actual),
     }
-    Ok(actual)
+}
+
+/// The current request's `doc_id` for `path`, derived when none is recorded yet; `None`
+/// when no identity can be derived.
+pub fn request_doc_id_or_derive(path: &str) -> Option<String> {
+    verify_request_snapshot_version(Path::new(path), None).ok()
+}
+
+fn accept_expected(expected: &str, actual: String, legacy_v1: Option<&str>) -> Result<String, String> {
+    if crate::doc_identity::doc_id_accepts(expected, &actual, legacy_v1) {
+        return Ok(actual);
+    }
+    Err(format!(
+        "InputChanged: snapshot_version mismatch (expected {expected}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
+    ))
 }
 
 pub(crate) fn check_cancelled() -> Result<(), String> {

@@ -107,7 +107,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
+          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad

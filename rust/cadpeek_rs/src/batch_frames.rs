@@ -62,6 +62,10 @@ pub struct FrameInfo {
     pub source: String,
     pub layer: String,
     pub drawing_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_no_source: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_no_confidence: Option<&'static str>,
     pub drawing_title: Option<String>,
     pub text_count: usize,
     pub table_count: usize,
@@ -175,6 +179,7 @@ pub struct CatalogEntry {
     pub size_kb: f64,
     pub version: Option<String>,
     pub ok: bool,
+    pub doc_id: Option<String>,
     pub error: Option<String>,
     pub active_layout: String,
     pub visible_entities: usize,
@@ -2116,6 +2121,8 @@ pub fn detect_frames_from_loaded(
             source: cand.source,
             layer: cand.layer,
             drawing_no,
+            drawing_no_source: None,
+            drawing_no_confidence: None,
             drawing_title,
             text_count: frame_texts.len(),
             table_count: frame_grid_tables.len() + frame_native_tables.len(),
@@ -2283,6 +2290,7 @@ pub fn detect_frames_from_loaded(
             f.total_sub_views_detected = sv_res.total_detected;
             sub_views_geom_capped |= sv_res.geom_budget_capped;
         }
+        backfill_corner_drawing_nos_from_tables(&mut frames, inspect);
     }
 
     if do_layout_rot {
@@ -2407,6 +2415,8 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             source: "smart_bbox_fallback".to_string(),
             layer: String::new(),
             drawing_no,
+            drawing_no_source: None,
+            drawing_no_confidence: None,
             drawing_title,
             text_count: inspect.texts.len(),
             table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
@@ -2424,6 +2434,214 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
         },
         sv_res.geom_budget_capped,
     ))
+}
+
+/// Pure-structural cross-validation (#117): on multi-frame drawings where some frames lack a
+/// bordered title block (`drawing_no == None`), check whether isolated short codes stamped in
+/// each frame's bottom-right corner match a unique-code column of a document table (e.g. a
+/// drawing index table on sheet 1). Zero domain lexicon required when >= 2 frames corroborate
+/// distinct codes from the same table column; marks results as low-confidence with explicit source.
+pub(crate) fn backfill_corner_drawing_nos_from_tables(
+    frames: &mut [FrameInfo],
+    inspect: &InspectOutput,
+) {
+    if frames.len() < 2 {
+        return;
+    }
+    let missing_indices: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.drawing_no.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if missing_indices.is_empty() {
+        return;
+    }
+
+    let is_code_like = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(':')
+            || trimmed.contains('：')
+            || trimmed.contains(';')
+            || trimmed.contains('；')
+        {
+            return false;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let len = compact.chars().count();
+        if !(2..=24).contains(&len) {
+            return false;
+        }
+        if crate::cad_protocol::is_strict_ratio_scale_bnf(&compact)
+            || crate::cad_protocol::is_valid_date_bnf(&compact)
+            || crate::cad_protocol::exact_grid_tb_label(&compact).is_some()
+        {
+            return false;
+        }
+        let has_digit = compact.chars().any(|c| c.is_ascii_digit());
+        let all_digit_or_dot = compact
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '、'));
+        has_digit && !all_digit_or_dot
+    };
+
+    struct CandidateCol {
+        unique_codes: HashMap<String, String>,
+        header_is_drawing_no: bool,
+    }
+
+    let mut table_bboxes: Vec<[f64; 4]> = Vec::new();
+    let mut grids: Vec<&[Vec<String>]> = Vec::new();
+    for gt in &inspect.grid_tables {
+        table_bboxes.push(gt.bbox);
+        if gt.grid.len() >= 3 {
+            grids.push(&gt.grid);
+        }
+    }
+    for nt in &inspect.native_tables {
+        table_bboxes.push(nt.bbox);
+        if nt.grid.len() >= 3 {
+            grids.push(&nt.grid);
+        }
+    }
+    if grids.is_empty() {
+        return;
+    }
+
+    let mut cols: Vec<CandidateCol> = Vec::new();
+    for grid in grids {
+        let max_cols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+        for c in 0..max_cols {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut display: HashMap<String, String> = HashMap::new();
+            let mut header_is_drawing_no = false;
+            for (r, row) in grid.iter().enumerate() {
+                let Some(raw) = row.get(c) else {
+                    continue;
+                };
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if r <= 1 && !header_is_drawing_no {
+                    if let Some((kl, _)) = crate::cad_protocol::exact_tb_label(t) {
+                        let mut probe = std::collections::BTreeMap::new();
+                        probe.insert(kl.to_string(), "X".to_string());
+                        if crate::cad_protocol::tb_lookup_slot(
+                            &probe,
+                            crate::cad_protocol::CanonicalTbSlot::DrawingNo,
+                        )
+                        .is_some()
+                        {
+                            header_is_drawing_no = true;
+                        }
+                    }
+                }
+                if is_code_like(t) {
+                    let compact: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    *counts.entry(compact.clone()).or_insert(0) += 1;
+                    display.entry(compact).or_insert_with(|| t.to_string());
+                }
+            }
+            // Keep strictly unique codes in this column (automatically rejects repeated
+            // sheet-size values such as `A2+1/2` that recur on every row).
+            let mut unique_codes: HashMap<String, String> = HashMap::new();
+            for (k, cnt) in counts {
+                if cnt == 1 {
+                    if let Some(orig) = display.remove(&k) {
+                        unique_codes.insert(k, orig);
+                    }
+                }
+            }
+            if unique_codes.len() >= 2 {
+                cols.push(CandidateCol {
+                    unique_codes,
+                    header_is_drawing_no,
+                });
+            }
+        }
+    }
+    if cols.is_empty() {
+        return;
+    }
+
+    // Collect isolated bottom-right corner candidate tokens per missing frame.
+    let mut frame_corner_tokens: Vec<(usize, Vec<String>)> = Vec::with_capacity(missing_indices.len());
+    for &fi in &missing_indices {
+        let [xmin, ymin, xmax, ymax] = frames[fi].bbox;
+        let fw = (xmax - xmin).abs();
+        let fh = (ymax - ymin).abs();
+        if fw <= 1e-6 || fh <= 1e-6 {
+            continue;
+        }
+        let cx_min = xmin + fw * 0.65;
+        let cy_max = ymin + fh * 0.25;
+        let pad = fw.max(fh) * 0.005;
+        let mut tokens: Vec<String> = Vec::new();
+        for t in &inspect.texts {
+            if t.cx < cx_min || t.cx > xmax + pad || t.cy < ymin - pad || t.cy > cy_max {
+                continue;
+            }
+            let inside_table = table_bboxes.iter().any(|tb| {
+                let tpad = ((tb[2] - tb[0]).max(tb[3] - tb[1]) * 0.01).max(1e-6);
+                t.cx >= tb[0] - tpad
+                    && t.cx <= tb[2] + tpad
+                    && t.cy >= tb[1] - tpad
+                    && t.cy <= tb[3] + tpad
+            });
+            if inside_table {
+                continue;
+            }
+            let trimmed = t.text.trim();
+            if is_code_like(trimmed) {
+                let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if !tokens.contains(&compact) {
+                    tokens.push(compact);
+                }
+            }
+        }
+        if !tokens.is_empty() {
+            frame_corner_tokens.push((fi, tokens));
+        }
+    }
+    if frame_corner_tokens.is_empty() {
+        return;
+    }
+
+    let mut best_matches: Vec<(usize, String)> = Vec::new();
+    let mut best_header_bonus = false;
+    for col in &cols {
+        let mut matches: Vec<(usize, String)> = Vec::new();
+        let mut used_codes: HashSet<&str> = HashSet::new();
+        for (fi, tokens) in &frame_corner_tokens {
+            let mut hits: Vec<(&str, &String)> = Vec::new();
+            for tok in tokens {
+                if let Some(orig) = col.unique_codes.get(tok) {
+                    hits.push((tok.as_str(), orig));
+                }
+            }
+            if hits.len() == 1 && used_codes.insert(hits[0].0) {
+                matches.push((*fi, hits[0].1.clone()));
+            }
+        }
+        let qualifies = matches.len() >= 2 || (matches.len() == 1 && col.header_is_drawing_no);
+        if !qualifies {
+            continue;
+        }
+        let better = matches.len() > best_matches.len()
+            || (matches.len() == best_matches.len() && col.header_is_drawing_no && !best_header_bonus);
+        if better {
+            best_matches = matches;
+            best_header_bonus = col.header_is_drawing_no;
+        }
+    }
+
+    for (fi, code) in best_matches {
+        frames[fi].drawing_no = Some(code);
+        frames[fi].drawing_no_source = Some("corner_text_index_cross_validated");
+        frames[fi].drawing_no_confidence = Some("low");
+    }
 }
 
 /// Detect all independent engineering drawing sheet frames inside ModelSpace or active layout.
@@ -3374,8 +3592,15 @@ fn process_single_catalog_file(
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
         crate::cache_version::check_cancelled()?;
+        // Version reads around the uncached parse give each member its own request identity.
+        let version = crate::cache_version::FileVersion::read(path, None)?;
         let (doc, probe) = load_cad_doc(path)?;
-        let inspect = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)?;
+        if !version.unchanged(path) {
+            return Err("InputChanged: drawing changed during request".into());
+        }
+        let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
+            inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)
+        })?;
         let (frame_count, frame_error) =
             match detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate) {
                 Ok(f) => (Some(f.frame_count), None),
@@ -3430,6 +3655,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: inspect.probe.version_code.clone(),
                 ok: true,
+                doc_id: inspect.doc_id.clone(),
                 error: None,
                 active_layout: inspect.active_layout.clone(),
                 visible_entities: inspect.visible_entities,
@@ -3456,6 +3682,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: None,
                 ok: false,
+                doc_id: None,
                 error: Some(err_msg),
                 active_layout: String::new(),
                 visible_entities: 0,
@@ -3493,6 +3720,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: None,
                 ok: false,
+                doc_id: None,
                 error: Some("Internal panic while parsing drawing".to_string()),
                 active_layout: String::new(),
                 visible_entities: 0,
@@ -4678,6 +4906,7 @@ mod tests {
             size_kb: 123.45,
             version: Some("AC1032".to_string()),
             ok: true,
+            doc_id: None,
             error: None,
             active_layout: "Model".to_string(),
             visible_entities: 420,

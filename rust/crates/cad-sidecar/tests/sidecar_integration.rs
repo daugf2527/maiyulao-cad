@@ -596,7 +596,10 @@ print("accore mock done")
         .expect("build hang");
     let err = execute_accore_invocation(&hang_inv, Duration::from_millis(150))
         .expect_err("must timeout");
-    assert!(matches!(err, AccoreBridgeError::Timeout(_)));
+    assert!(
+        matches!(err, AccoreBridgeError::Timeout(_)),
+        "expected Timeout error, got: {err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

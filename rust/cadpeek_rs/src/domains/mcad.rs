@@ -1375,9 +1375,6 @@ pub fn extract_pmi_from_doc(
         let stroke_segs = &mut space.stroke_segs;
         let extracted_dims = &mut space.extracted_dims;
         let source_layout = space.source_layout.clone();
-        if depth > crate::MAX_BLOCK_DEPTH {
-            return;
-        }
         let eff_ly =
             cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
         if e.common().invisible

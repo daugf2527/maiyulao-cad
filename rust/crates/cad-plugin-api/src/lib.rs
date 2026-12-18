@@ -8,6 +8,7 @@ pub mod analyzer;
 pub mod command_spec;
 pub mod elicitation;
 pub mod enabler;
+pub mod reason_codes;
 pub mod rule_pack;
 
 pub use analyzer::{
@@ -30,6 +31,7 @@ pub use enabler::{
     BatchDecodeRecord, CanonicalPrimitiveDto, CustomEntityRawView, CustomObjectEnabler,
     EnablerOutput, EnablerRegistry,
 };
+pub use reason_codes::{classify, ReasonCode, ReasonFamily};
 pub use rule_pack::{
     discover_context_for_drawing, discover_context_for_drawing_bounded, normalize_unit_name,
     save_or_merge_context_toml, unit_conversion_for, unit_conversion_from_insunits,

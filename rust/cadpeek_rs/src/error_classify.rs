@@ -32,6 +32,7 @@ const HINT_PARSE_ERROR: &str =
     "Check file integrity, DWG/DXF header, or regex syntax; run `maiyulao-cad doctor --json` if needed.";
 const HINT_UNKNOWN_TOOL: &str =
     "Call `tools/list` to inspect available MCP tools for the active profile.";
+const HINT_OUTPUT_TOO_LARGE: &str = "Narrow the request using degraded_hints[0].suggested_call, or raise CADPEEK_MCP_RESULT_MB (the limit never exceeds 32 MiB).";
 const HINT_RUNTIME: &str =
     "Inspect the error message or run `maiyulao-cad schema` / `maiyulao-cad doctor --json` for valid options.";
 
@@ -61,6 +62,13 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
             code: "FILE_NOT_FOUND",
             exit_code: 1,
             hint: HINT_FILE_NOT_FOUND,
+        };
+    }
+    if trimmed.starts_with("OutputTooLarge:") {
+        return ClassifiedError {
+            code: "OUTPUT_TOO_LARGE",
+            exit_code: 1,
+            hint: HINT_OUTPUT_TOO_LARGE,
         };
     }
     if trimmed.starts_with("InvalidBBox:")
@@ -355,6 +363,26 @@ mod tests {
         assert_eq!(
             classify_error_message("DxfRecoveryFailed: no usable drawing data after recovery").code,
             "PARSE_ERROR"
+        );
+    }
+
+    #[test]
+    fn output_too_large_prefix_is_classified() {
+        let classified = classify_error_message(
+            "OutputTooLarge: tool result of 2097152 bytes exceeds the 1048576-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
+        );
+        assert_eq!(
+            classified,
+            ClassifiedError {
+                code: "OUTPUT_TOO_LARGE",
+                exit_code: 1,
+                hint: HINT_OUTPUT_TOO_LARGE,
+            }
+        );
+        // Only the leading prefix counts; the same words inside an echoed path do not.
+        assert_eq!(
+            classify_error_message("Failed reading 'OutputTooLarge: report.dwg'").code,
+            "RUNTIME_ERROR"
         );
     }
 

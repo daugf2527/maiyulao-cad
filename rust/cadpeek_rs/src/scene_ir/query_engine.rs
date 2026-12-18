@@ -240,7 +240,7 @@ pub(crate) fn entity_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     Ok(QueryResult {
-        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
+        snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
@@ -626,7 +626,7 @@ pub(crate) fn block_instance_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     BlockInstancesResult {
-        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
+        snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),

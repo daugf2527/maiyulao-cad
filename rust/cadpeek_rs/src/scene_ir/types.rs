@@ -516,7 +516,7 @@ impl LoopOrigins {
         if let Some((index, hash)) = source::viewport_ref(scene, row) {
             return Some(source::viewport_key(e.handle, index, hash));
         }
-        scene.snapshot_version.as_deref()
+        scene.doc_id()
             .filter(|_| !scene.space_scales.contains_key(&e.space))
             .map(|version| source::key(version, scene, e))
     }
@@ -990,7 +990,7 @@ pub(super) struct XrefIssue {
 pub struct NormalizedScene {
     pub path: String,
     // Bound to the loaded drawing and its tracked XREFs before publishing the scene.
-    pub(super) snapshot_version: Option<Box<str>>,
+    pub(super) doc_id: Option<Box<str>>,
     pub(super) doc_reasons: Vec<String>,
     pub active_layout: String,
     pub ucs_deg: f64,
@@ -1051,6 +1051,11 @@ impl NormalizedScene {
 
     pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
         self.query_enrich.as_ref()
+    }
+
+    /// Document identity of the snapshot this scene was built from.
+    pub(crate) fn doc_id(&self) -> Option<&str> {
+        self.doc_id.as_deref()
     }
 
     /// Project this [`NormalizedScene`] into the domain-agnostic [`cad_kernel::CanonicalScene`]
@@ -1259,7 +1264,7 @@ impl NormalizedScene {
         self.space_scales
             .get(space)
             .copied()
-            .filter(|s| s.is_finite() && *s > 1e-12)
+            .filter(|s| s.is_finite() && *s > super::tol::NUM_ZERO_EPS)
             .unwrap_or(1.0)
     }
 
@@ -1339,7 +1344,7 @@ impl NormalizedScene {
     // The initializer runs only once. Do not touch other OnceLocks or drop a scene under the LRU lock.
     pub(super) fn charge_lazy_view(&self, bytes: usize) {
         if let Some(cache) = SCENE_CACHE.get() {
-            let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+            let budget = scene_cache_budget_bytes();
             let removed = lock_scene_cache(cache).charge(self, bytes, budget);
             drop(removed);
         }

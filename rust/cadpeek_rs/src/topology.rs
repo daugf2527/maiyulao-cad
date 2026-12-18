@@ -3673,7 +3673,40 @@ pub fn diff_impl_opts_with_theme(
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
+    // The response identity is file_b's, derived only in file_b's request scope: its version
+    // is read before and after parsing, and XREFs are resolved only to record the closure.
+    // Outside that scope (the Python binding) nothing reads the identity, so neither the
+    // version nor the closure is read. The resolved children are dropped at once and never
+    // merged into the compared document; file_a derives no identity.
+    let key_b = pb_path.to_string_lossy();
+    let version_b = if crate::doc_loader::request_identity_pending(&key_b) {
+        // A missing file_b is reported exactly as load_cad_doc reports file_a, without the
+        // OS error text that reading the version would add.
+        if !pb_path.exists() {
+            return Err(format!("FileNotFound: {}", pb_path.display()));
+        }
+        Some(crate::cache_version::FileVersion::read(pb_path, None)?)
+    } else {
+        None
+    };
     let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
+    if let Some(version_b) = version_b {
+        if !version_b.unchanged(pb_path) {
+            return Err("InputChanged: drawing changed during request".into());
+        }
+        let host_b = crate::scene_ir::scene_host_path(pb_path);
+        let policy_b = crate::fidelity_ext::current_xref_sandbox_policy(&host_b);
+        let mut deps_b = crate::fidelity_ext::XrefDependencies::default();
+        drop(crate::fidelity_ext::resolve_xrefs_tracked(
+            &doc_b,
+            &host_b,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy_b,
+            Some(&mut deps_b),
+            None,
+        ));
+        crate::doc_loader::derive_request_identity(&key_b, version_b, &deps_b, &policy_b, &host_b)?;
+    }
     let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
     let _diff_workspace_guard = crate::memory_budget::reserve(
         "diff dual-doc workspace",
@@ -5282,5 +5315,65 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_resolves_file_b_closure_only_in_request_scope() {
+        // CADPEEK_XREF_SANDBOX and CADPEEK_XREF_ROOT are the only environment variables
+        // current_xref_sandbox_policy reads; with either set, the child below may not resolve
+        // in the request scope. The test only reads them.
+        assert!(
+            std::env::var_os("CADPEEK_XREF_SANDBOX").is_none() && std::env::var_os("CADPEEK_XREF_ROOT").is_none(),
+            "this test needs the default XREF sandbox policy (child next to host); unset CADPEEK_XREF_SANDBOX and CADPEEK_XREF_ROOT"
+        );
+        use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        // host.dxf attaches the empty child.dxf by a relative path; a.dxf has no XREF.
+        DxfWriter::new(&CadDocument::new()).write_to_file(dir.join("child.dxf")).unwrap();
+        let mut host = CadDocument::new();
+        host.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        let mut child = BlockRecord::new("Child");
+        child.flags.is_xref = true;
+        child.xref_path = "child.dxf".to_string();
+        host.block_records.add(child).unwrap();
+        let host_path = dir.join("host.dxf");
+        DxfWriter::new(&host).write_to_file(&host_path).unwrap();
+        let mut plain = CadDocument::new();
+        plain
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 10.0, 0.0)))
+            .unwrap();
+        let a_path = dir.join("a.dxf");
+        DxfWriter::new(&plain).write_to_file(&a_path).unwrap();
+        let a_str = a_path.to_str().unwrap();
+        let host_str = host_path.to_str().unwrap();
+        let diff = || diff_impl_opts(a_str, host_str, "Model", false, None, None, None, false).unwrap();
+
+        // Outside a request nothing reads file_b's identity: no version, closure or identity.
+        let stats = std::sync::Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        diff();
+        drop(scope);
+        for counter in [
+            IdentityCounter::ChildParses,
+            IdentityCounter::ChildHashes,
+            IdentityCounter::IdentityComputes,
+        ] {
+            assert_eq!(stats.get(counter), 0, "{counter:?} outside a request");
+        }
+
+        // In file_b's request scope the closure is resolved once and the identity derived once.
+        let stats = std::sync::Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let doc_id = crate::doc_loader::with_request_snapshot(host_str, || {
+            diff();
+            crate::doc_loader::request_doc_id(host_str)
+        });
+        drop(scope);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
+        let doc_id = doc_id.expect("the request recorded file_b's identity");
+        assert!(doc_id.starts_with("v2:"), "{doc_id}");
     }
 }

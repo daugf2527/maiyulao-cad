@@ -52,6 +52,8 @@ Node 22.22.2 用 `node --test --experimental-test-isolation=none tests/node_runt
 
 输出用 serde_json 的 `to_writer`、`collect_str` 和 base64 的 `Base64Display` 分块转义和编码。一个工具回包只保留一份最终帧，扩容前按字节申请额度，用 `try_reserve_exact` 分配，直到发完或丢弃才释放。达到限制后返回 `-32002`，控制帧仍有独立通道。该额度只计序列化帧，不含工具内部原始 JSON 和图像。上游接口可查 [serde_json](https://docs.rs/serde_json/latest/serde_json/fn.to_writer.html) 和 [base64](https://docs.rs/base64/latest/base64/display/struct.Base64Display.html)。
 
+更新（2026-12-18）：上段记录的是 v11.3 的行为。v11.4 起，只读结果超过单条结果上限（`CADPEEK_MCP_RESULT_MB`，默认 6 MiB，有效值不超过 `CADPEEK_MCP_OUTPUT_MB` 与 32 MiB）时返回 `isError` 的 `OUTPUT_TOO_LARGE` 工具结果，已经写了文件的调用返回精简回执；tools/call 只在在途容量争用、或连这两种回包都放不下时返回 `-32002`。
+
 Linux 构建 `1772e167cff1-3b6f53389f382b27` 通过 23 项 MCP Rust 用例、5 项真实管道用例。把输入和输出预算都调至 1 MiB，发出 50,000 个零的稠密数组，再请求 canteen.dwg 全实体，分别收到 `-32003` 和 `-32002`，随后的轻查询与 ping 均成功。取消后 ping 耗时 0.3 ms、轻查询 78.3 ms。四次连续大图摘要的进程高水位在单工作线程和四工作线程下分别为 192.53、367.84 MiB，耗时分别为 11.357、3.823 秒。工作线程增多仍显著增加计算阶段的内存需求。
 
 ### R10 与 R11 取消边界复测
@@ -110,3 +112,170 @@ Node 曾出现子进程已退出、目标 Writable 在 final 阶段仍然阻塞�
 - **三档 `RLIMIT_AS`（160 / 256 / 512 MiB × 3 轮）**：`doctor` 9/9 成功，`canteen.dwg` `inspect` 9/9 受控返回 `RESOURCE_LIMIT`，零信号崩溃。
 - **1/2/4 线程矩阵**：`RAYON_NUM_THREADS ∈ {1,2,4} × CADPEEK_MCP_WORKERS ∈ {1,2,4}` 共 9 组 × 8 请求 = 72/72 成功，ID 多重集一致，无死锁。
 - **100 轮混合压力**：冷暖交替 + `clear_caches` + 取消 + 断管（4 KiB 满缓冲不读超时退出）+ 同目标并发写回，验证退出码、文件完整性、线程/FD/子进程无泄漏且取消后无残留发布。
+
+## 文档身份 spike：预登记阈值与本地计次（2026-12-16）
+
+本节的 R1–R4 是文档身份 spike 的预登记阈值编号，与上文 R10、R11 章节无关。
+
+### 预登记（先登记后测量）
+
+以下四条阈值在测量之前登记，逐字照录；测量结果只记录达成与否，不改写阈值文本。
+
+- R1（无条件）：6 个读动词在 CLI 与 MCP 上 identity_computes == 1/文档/请求；身份派生不引入额外子图解析（消除 drawing_snapshot_version 冷路径重解析）。
+- R2（go/no-go）：windows-latest release 二进制、R1 去重后、64 MiB 合成闭包上的热 MCP query --limit 1：身份开销 p50 ≥ 20 ms 或 ≥ 请求墙钟 15% → 实施 Windows stamp 快路径；否则延后并由 doctor 报 identity_fastpath=false 且在文档给出实测值；公开样本只报告不判定。
+- R3（计次目标）：Linux + CADPEEK_VERIFY_CONTENT=1：热 MCP query 宿主全量哈希 ≤ 2/请求（1 次派生 + 1 次请求末复核）、每个子图 ≤ 1；CLI 冷请求宿主 ≤ 2、子图 ≤ 1。
+- R4（正确性）：windows-latest 上把 xref_office 副本整体移到另一目录/盘符后 doc_id 不变；改写任一外参子文件后 doc_id 改变；改回内容后恢复原值。
+
+### 方法
+
+- 插桩：设置 `CADPEEK_TRACE_JSONL` 后，每个 CLI 命令与每个 MCP `tools/call` 写一条 `identity.summary`，字段依次为 `verb`、`transport`、`identity_computes`、`identity_cold_paths`、`host_hashes`、`child_hashes`、`hashed_bytes`、`stats`、`xref_replays`、`child_parses`、`identity_us`、`total_us`。`verb` 为不带 `cad_` 前缀的动词名，`transport` 为 `cli` 或 `mcp`，其余为非负整数。未设置时不建计数作用域、不读时钟，计数调用只做一次线程局部读取，CLI 也不做额外的参数解析。计数作用域经 `RequestContext` 随 Rayon 任务传递。
+- 计数口径：`identity_computes` 为派生文档身份 token 的次数，含 `drawing_snapshot_version` 缓存提示命中后的复用；`identity_cold_paths` 为 `drawing_snapshot_version` 冷路径次数；`host_hashes` 与 `child_hashes` 为文件版本读取中实际执行全量哈希的次数，读取外参子文件时计入 `child_hashes`，其余计入 `host_hashes`；`stats` 为文件元数据读取次数；`xref_replays` 为外参依赖复核（重放路径解析）次数；`child_parses` 为外参子图解析次数；`identity_us` 为哈希、重放与派生耗时；`total_us` 为请求墙钟，MCP 取工具派发前后，CLI 取命令执行前后。
+- 已知口径偏差：字体文件同样经文件版本读取做全量哈希，且不在子文件读取作用域内，因此 render 的 `host_hashes` 与 `hashed_bytes` 含字体文件。本机每次 render 哈希字体文件 2 次（单个字体文件约 19.5 MB），扣除后 CLI render 宿主哈希为 3 次、MCP render 为 2 次。
+- 环境：Linux（WSL2）debug 构建，设置 `CADPEEK_VERIFY_CONTENT=1`，让 Linux 每次读取都做全量哈希，近似 Windows 的计次。计时只供参考，所有本地计时待 CI windows-latest 复测。
+- 样本：公开样本 `xref_office` 三件复制到临时目录，宿主只引用 `Landscaping_REV1.dwg` 一个外参，`title-block.dwg` 未被引用；合成闭包为运行时生成的 R12 DXF，宿主经组码 1 引用同目录的 `child.dxf`，同样只有 1 个外参。
+- 计次来源命令：`cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli --test cli_identity_trace -- --nocapture`。CLI 每条都是独立进程，即冷请求；MCP 每个样本一个会话，依次调用 inspect、query、measure、render、audit、diff，再调用一次 query 作为热请求。连跑两轮计数完全一致。
+
+### 本地计次基线
+
+两个样本都只有 1 个外参子图，各行计数在两个样本上相同；`hashed_bytes` 与耗时随样本大小变化，不列入下表。
+
+| 动词 | 通道 | 样本 | identity_computes | identity_cold_paths | host_hashes | child_hashes | child_parses | xref_replays |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| query | CLI | xref_office 副本 | 3 | 1 | 7 | 5 | 2 | 3 |
+| query | CLI | 合成闭包 | 3 | 1 | 7 | 5 | 2 | 3 |
+| query | MCP | xref_office 副本 | 3 | 1 | 6 | 5 | 2 | 3 |
+| query | MCP | 合成闭包 | 3 | 1 | 6 | 5 | 2 | 3 |
+| inspect | CLI | xref_office 副本 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | CLI | 合成闭包 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | MCP | xref_office 副本 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | MCP | 合成闭包 | 0 | 0 | 2 | 0 | 2 | 0 |
+| render | CLI | xref_office 副本 | 0 | 0 | 5 | 0 | 1 | 0 |
+| render | CLI | 合成闭包 | 0 | 0 | 5 | 0 | 1 | 0 |
+| render | MCP | xref_office 副本 | 0 | 0 | 4 | 0 | 1 | 0 |
+| render | MCP | 合成闭包 | 0 | 0 | 4 | 0 | 1 | 0 |
+| audit | CLI | xref_office 副本 | 1 | 0 | 7 | 2 | 3 | 1 |
+| audit | CLI | 合成闭包 | 1 | 0 | 7 | 2 | 3 | 1 |
+| audit | MCP | xref_office 副本 | 0 | 0 | 7 | 1 | 2 | 1 |
+| audit | MCP | 合成闭包 | 0 | 0 | 7 | 1 | 2 | 1 |
+| measure | CLI | xref_office 副本 | 1 | 0 | 6 | 2 | 1 | 1 |
+| measure | CLI | 合成闭包 | 1 | 0 | 6 | 2 | 1 | 1 |
+| measure | MCP | xref_office 副本 | 1 | 0 | 5 | 2 | 1 | 1 |
+| measure | MCP | 合成闭包 | 1 | 0 | 5 | 2 | 1 | 1 |
+| diff | CLI | xref_office 副本 | 0 | 0 | 2 | 0 | 0 | 0 |
+| diff | CLI | 合成闭包 | 0 | 0 | 2 | 0 | 0 | 0 |
+| diff | MCP | xref_office 副本 | 0 | 0 | 1 | 0 | 0 | 0 |
+| diff | MCP | 合成闭包 | 0 | 0 | 1 | 0 | 0 | 0 |
+| query（热） | MCP | xref_office 副本 | 2 | 0 | 6 | 3 | 0 | 3 |
+| query（热） | MCP | 合成闭包 | 2 | 0 | 6 | 3 | 0 | 3 |
+
+计时参考（单次运行，debug 构建，待 CI windows-latest 复测）：xref_office 副本的热 MCP query `identity_us` 为 3,758 µs，`total_us` 为 4,961 µs；合成闭包为 82 µs 与 404 µs。宿主只有约 3.4 MB，且 R1 尚未去重，这组数字只作报告，不用于 R2 判定。
+
+### 结论
+
+- R1：基线不满足。query 冷请求派生身份 3 次、热请求 2 次，且每次冷请求走 1 次 `drawing_snapshot_version` 冷路径，在冷路径中再解析一次子图（`child_parses` 为 2，场景构建与冷路径各 1 次）；inspect、render、diff 不派生身份（0 次）；MCP 会话中 audit 命中场景缓存，派生 0 次。由后续接入工作消除。
+- R2：本地没有 Windows 原生数据，默认延后 Windows stamp 快路径，由 doctor 报 identity_fastpath=false；原生数据由 `.github/workflows/identity-spike.yml`（仅 workflow_dispatch 手动触发）采集，待 CI windows-latest 复测。本地计时只作参考，不作判定。
+- R3：基线不满足。热 MCP query 宿主全量哈希 6 次/请求、子图 3 次（目标宿主 ≤ 2、子图 ≤ 1）；CLI 冷请求中 query 宿主 7 次、子图 5 次，audit 宿主 7 次、子图 2 次，measure 宿主 6 次、子图 2 次（目标宿主 ≤ 2、子图 ≤ 1）。inspect、diff 的 CLI 冷请求宿主 2 次、子图 0 次，已在目标内。
+- R4：待原生复测。当前身份 token 仍按绝对路径计算，本地 Linux 搬迁检查在 v2 接入后执行。
+- 更新（2026-12-18）：上一条是接入 v2 前的基线结论，已由下文“接入后本地复测”中的 R4 小节取代：本地 Linux 搬迁检查已执行，v2 身份在整体搬迁后不变；Windows 结论仍待 CI windows-latest 复测。
+
+### 接入后本地复测（待 CI windows-latest 复测）
+
+待 CI windows-latest 复测：本小节的计次、搬迁与计时结论均来自本地 Linux（WSL2）debug 构建；Windows 原生结果由 `.github/workflows/identity-spike.yml`（仅 workflow_dispatch 手动触发）复测，该作业在 Windows runner 上先以 debug 构建运行 `doc_identity` 单元测试与 `cli_doc_id_acceptance`、`cli_doc_id_compat` 黑盒测试，再构建 release 二进制计时。
+
+首次在 windows-latest 运行若失败于与身份无关的 cfg(test) 代码，按平台补 cfg 门控修复，不删除步骤、不放宽断言
+
+#### 定义（先于本地复测写定）
+
+上文“方法”中的计数口径只用于基线；接入后的计次按下面的口径统计，R2 统计量在任何 windows-latest 数据之前定义。
+
+计数口径（接入后）：`identity_computes` 只在文档身份派生函数 `XrefDependencies::doc_id` 内计数，每次派生计 1（含无外参时直接返回宿主 token、场景缓存命中后用缓存依赖重新派生）；legacy v1 token 与 doc_id 在同一次派生中求出，不另计数；请求内身份槽位的登记、查询与比较不计数。
+
+R2 统计量（先于 windows-latest 数据定义）：“身份开销 p50 ≥ 请求墙钟 15%”按两个 p50 之比判定，即同一组计量请求（不含预热）的 `identity_us` p50 ÷ `total_us` p50 ≥ 0.15；“≥ 20 ms”为 `identity_us` p50 ≥ 20000 µs；任一成立即实施快路径。逐请求比值的 p50 不用于判定。
+
+R3 CLI 子句判定范围：原文未限定动词，按字面适用于 6 个读动词的冷 CLI 请求；render 的宿主计数先扣除字体文件哈希再判定；只有 query 设回归护栏断言，其余动词只报告不断言。
+
+R4 覆盖范围：外参闭包深度不超过 4 层（`DEFAULT_XREF_MAX_DEPTH`）；第 5 层及更深的子图不参与解析，深度截断时不标记依赖不完整，这些子图改写后 doc_id 不变（已知限制，本版本不改）。
+
+#### 计次对照表（基线 vs 接入后）
+
+计次来源命令同上文“方法”（`cli_identity_trace -- --nocapture`），设置 `CADPEEK_VERIFY_CONTENT=1`；两个样本都只有 1 个外参子图（N = 1），各行在两个样本上相同，每格为“基线 → 接入后”。CLI 每条都是冷请求；MCP 每个样本一个会话，依次调用 inspect、query、measure、render、audit、diff（audit 在同一会话的 measure 之后，命中同一场景键），最后再调用一次 query 作为热请求。连跑两轮计数完全一致。
+
+| 动词 | 通道 | identity_computes | identity_cold_paths | host_hashes | child_hashes | child_parses | xref_replays |
+|---|---|---:|---:|---:|---:|---:|---:|
+| inspect | CLI | 0 → 1 | 0 → 0 | 2 → 2 | 0 → 1 | 2 → 2 | 0 → 0 |
+| inspect | MCP | 0 → 1 | 0 → 0 | 2 → 2 | 0 → 1 | 2 → 2 | 0 → 0 |
+| query | CLI | 3 → 1 | 1 → 0 | 7 → 2 | 5 → 2 | 2 → 1 | 3 → 1 |
+| query | MCP | 3 → 1 | 1 → 0 | 6 → 1 | 5 → 2 | 2 → 1 | 3 → 1 |
+| measure | CLI | 1 → 1 | 0 → 0 | 6 → 5 | 2 → 2 | 1 → 1 | 1 → 1 |
+| measure | MCP | 1 → 1 | 0 → 0 | 5 → 4 | 2 → 2 | 1 → 1 | 1 → 1 |
+| render | CLI | 0 → 1 | 0 → 0 | 5 → 5 | 0 → 1 | 1 → 1 | 0 → 0 |
+| render | MCP | 0 → 1 | 0 → 0 | 4 → 4 | 0 → 1 | 1 → 1 | 0 → 0 |
+| audit | CLI | 1 → 1 | 0 → 0 | 7 → 6 | 2 → 3 | 3 → 3 | 1 → 1 |
+| audit | MCP | 0 → 1 | 0 → 0 | 7 → 7 | 1 → 2 | 2 → 2 | 1 → 1 |
+| diff | CLI | 0 → 1 | 0 → 0 | 2 → 4 | 0 → 1 | 0 → 1 | 0 → 0 |
+| diff | MCP | 0 → 1 | 0 → 0 | 1 → 3 | 0 → 1 | 0 → 1 | 0 → 0 |
+| query（热） | MCP | 2 → 1 | 0 → 0 | 6 → 2 | 3 → 1 | 0 → 0 | 3 → 1 |
+
+render 的 host_hashes 含字体文件的 2 次哈希（口径偏差见上文“方法”）。audit 的 child_hashes 比基线多 1，来自其内嵌 inspect 接入身份后跟踪外参依赖（子图解析次数不变）。
+
+#### 合成闭包 N = 2：6 个动词 × CLI 冷 / MCP 首次 / MCP 热
+
+计次来源命令：`cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli --test cli_doc_id_acceptance r1_identity_computes_once_per_request -- --nocapture`。合成闭包的宿主经组码 1 引用同目录 c1.dxf 与子目录 sub/c2.dxf（N = 2），设置 `CADPEEK_VERIFY_CONTENT=1`；每个动词独占一个 MCP 会话，“MCP 首次”与“MCP 热”为同一动词的第 1、2 次调用。每格为 identity_computes/identity_cold_paths/host_hashes/child_hashes/child_parses。
+
+| 动词 | CLI 冷 | MCP 首次 | MCP 热 | child_parses 上限 |
+|---|---|---|---|---|
+| inspect | 1/0/2/2/4 | 1/0/2/2/4 | 1/0/1/2/4 | 2N，取自基线 |
+| query | 1/0/2/4/2 | 1/0/2/4/2 | 1/0/2/2/0 | N |
+| measure | 1/0/5/4/2 | 1/0/5/4/2 | 1/0/5/2/0 | N |
+| render | 1/0/5/2/2 | 1/0/5/2/2 | 1/0/3/2/2 | N |
+| audit | 1/0/6/6/6 | 1/0/7/6/6 | 1/0/7/4/4 | CLI 3N；MCP 同一场景键已由 measure 或 audit 构建过时 2N，否则 3N，取自基线 |
+| diff | 1/0/4/2/2 | 1/0/4/2/2 | 1/0/3/2/2 | N（显式偏离，基线为 0） |
+
+同一 MCP 会话先 cad_measure 再 cad_audit 时，audit 为 1/0/7/4/4（命中同一场景键，≤ 2N）；先 cad_query 再 cad_audit 时，audit 为 1/0/6/6/6（query 的场景键布局为 auto，audit 解析为具体布局名，键不同，重新构建场景，≤ 3N）。热请求的 1 次派生来自场景缓存命中路径（请求槽位为空时派生）或各动词自身的单次派生点。
+
+#### R1 结论
+
+R1：计次矩阵内本地达成。6 个读动词的默认路径在 CLI 冷请求、MCP 首次与热请求上都是 identity_computes == 1、identity_cold_paths == 0（N = 1 的两个样本与 N = 2 的合成闭包一致）；query 冷路径的子图重解析已消除（child_parses 2 → 1）；query、measure、render 的子图解析不超过 N（热 MCP query 与 measure 命中场景缓存时为 0），inspect 的 2N 与 audit 的 3N / 2N 与基线相同，不由身份引入；diff 的 N 次为下文的显式偏离。矩阵外的分支不全满足 identity_computes == 1 与冷路径 0，实测见下一行。
+
+未纳入 R1 计次矩阵的分支：① query、measure、loops（measure --loops）与 audit 的 `--layout all` 逐布局构建场景，每个布局都经场景构建路径（load_scene_snapshot）直接派生，identity_computes 等于构建场景的布局数（xref_office 副本有 2 个布局，query、measure、loops、audit 依次为 2/0/4/4/2、2/0/7/4/3、2/0/7/4/3、2/0/11/6/7；合成闭包只有 1 个布局，均为 1），inspect `--layout all` 逐布局经槽位优先派生，只有第一个布局计数，为 1；② 禁用场景缓存（`CADPEEK_SCENE_CACHE_MB=0`）时场景不入缓存，同一请求内再取同键场景要重建，并经构建路径再派生一次：measure 开启磁盘缓存（`CADPEEK_MEASURE_CACHE_DIR`）的首次运行为 2（合成闭包 2/0/7/8/4），单布局 CLI 请求仍为 1，MCP 热 query 与 measure 不再命中场景缓存，child_parses 为 N 而非 0；③ `--source`：query 读取 hatch_boundary 或 proxy_definition 时，scene_ir/source.rs 的 `with_definition` 每读取一个实体定义就直接派生一次并重新解析子图（xref_office 副本的 HATCH 为 2/0/6/5/2，MCP 热请求为 2/0/6/4/1），视口 source_ref 另建 Model 布局场景、经构建路径再派生一次（xref_office 副本 ISO A3 布局的视口为 2/0/7/6/2），不读源定义的实体（如 LINE）、只列实例的句柄选择器与 measure `--source` 为 1；④ `--norm`（非全图窗口，如 0.1,0.1,0.9,0.9）：稳健 bbox 的 PreparedLayout 先按槽位优先派生（槽位为空，计 1，并多解析一遍子图），场景构建路径随后再派生一次，共 2 次（合成闭包 query、measure、measure --loops、audit 依次为 2/0/3/6/4、2/0/6/6/4、2/0/6/6/4、2/0/8/8/8），全图窗口 0,0,1,1 不计算稳健 bbox、为 1，render `--norm` 不经场景构建路径、为 1；⑤ query `--like-bbox` 经 PreparedLayout 槽位优先派生，计 1 次、冷路径 0（合成闭包 1/0/5/2/2，xref_office 副本 1/0/5/1/1）；⑥ render `.glb` 的导出直接读取文档、不经 PreparedLayout 与场景构建，请求内身份槽位为空，finalize_render_json 中的 request_doc_id_or_derive 经 drawing_snapshot_version 回退到 drawing_identity 冷路径，identity_cold_paths 为 1（合成闭包 1/1/5/4/2，xref_office 副本 1/1/5/2/1）；⑦ 隐藏的旧 CLI crop 与 pdf 不包在请求作用域（with_request_snapshot）内，写入 doc_id 时同样走冷路径（合成闭包 1/1/6/4/4）；不带 --json 的文本模式 query 显式传 --snapshot-version 时，请求开始即经冷路径校验，场景构建路径随后再派生一次（合成闭包 2/1/4/8/4）；--with-axes 与 audit --domain aec 仍为单次派生、冷路径 0，但轴网提取与 AEC 领域增强调用 PreparedLayout::prepare 另行解析子图（接入前即解析，接入后改为跟踪依赖），合成闭包 query --with-axes、diff --with-axes、audit --with-axes 与 audit --domain aec 的 child_parses 依次为 4、4、8、12。除注明 MCP 外，各组数字为 CLI 请求的 identity_computes/identity_cold_paths/host_hashes/child_hashes/child_parses（CADPEEK_VERIFY_CONTENT=1；合成闭包 N = 2，xref_office 副本 N = 1）。
+
+diff 实测 child_parses：file_b 为 N = 1 的样本时 CLI 与 MCP 均为 1，N = 2 的合成闭包为 2（基线为 0）；file_b 无外参时为 0，file_a 的子图不解析（`cli_diff_doc_id` 的反向用例）。
+
+diff 为求 file_b 的闭包身份需解析外参子图（每个可解析子图 1 次，结果随即丢弃），这是对 R1 第 2 条“身份派生不引入额外子图解析”的显式偏离；R1 的“每文档”指响应中输出身份的文档，diff 只输出 file_b 的身份，file_a 不派生（计 0 次）。
+
+#### R3 结论
+
+R3（热 MCP query）：按原文达成。N = 1 的两个样本为宿主全量哈希 2、子图哈希 1、子图解析 0；N = 2 的合成闭包为宿主 2、子图哈希 2（每个子图 1 次）、子图解析 0。
+
+下一句只针对冷 CLI query 的子图计次（其余动词的冷 CLI 判定见下方逐动词表）：
+R3 冷 CLI 子图 ≤1 未达成（实测 2：解析前读版本 + 构建后 is_current），需 stamp 快路径或按字节解析，已延后
+
+测试中冷 CLI query“每个子图哈希 ≤ 2 次”的断言（`cli_identity_trace` 的 `query_identity_counts` 与 `cli_doc_id_acceptance` 的 `r3_hash_bounds_for_query`）是回归护栏，不是 R3 判定。
+
+R3 CLI 子句逐动词判定（冷 CLI，`CADPEEK_VERIFY_CONTENT=1`；N = 1 与 N = 2 两组样本按子图数折算后一致；读取来源由在本地副本的全量哈希处打印调用栈逐次确认）：
+
+| 动词 | 冷 CLI 宿主全量哈希 | 每子图全量哈希 | 判定 |
+|---|---:|---:|---|
+| inspect | 2 | 1 | 达成 |
+| query | 2 | 2 | 未达成（子图 2 次：load_scene_snapshot 中 resolve_xrefs_tracked 解析前读子图版本 1 次，场景构建后 XrefDependencies::is_current 复核 1 次） |
+| measure | 5 | 2 | 未达成（宿主 5 次：自动选布局时 load_cad_doc_cached 首次加载，load_versioned_doc_inner 解析前读版本与解析后 unchanged 各 1 次；stats_impl_with_all_opts 复用请求内文档时 load_versioned_doc 的 unchanged 1 次；load_scene_snapshot 带文档快照构建时的 unchanged 1 次；finalize_measure_json 经 load_cad_doc_cached 复用时 unchanged 1 次。子图 2 次，原因同 query） |
+| render | 3（原始 5，扣除字体 2 次） | 1 | 未达成（宿主 3 次：render_file_with_labels 经 load_cached_doc 首次加载，解析前读版本与解析后 unchanged 各 1 次；finalize_render_json 经 load_cad_doc_cached 复用请求内文档时 unchanged 1 次。字体 2 次为 load_font_with_source 的读版本与 unchanged） |
+| audit | 6 | 3 | 未达成（宿主 6 次：audit_impl_opts_with_gap_tol 经 load_cached_doc 首次加载 2 次，其后场景构建 load_scene_snapshot、内嵌 inspect 的 inspect_impl_with_opts、health_for_scope 与命令出口的 load_cad_doc_cached 复用请求内文档时各 unchanged 1 次；子图 3 次：场景构建的解析前读版本与 is_current 复核各 1 次，内嵌 inspect 的 build_normalized_scene_tracked 再读 1 次） |
+| diff | 4 | 1 | 未达成（宿主 4 次，均为 file_b：diff_impl_opts_with_theme 在 file_b 解析前后各读 1 次版本；with_command_context 为 elicitation 经 load_cad_doc_cached 再加载 file_b，解析前读版本与解析后 unchanged 各 1 次，属既有行为；file_a 不读版本） |
+
+#### R4 与计时（待 CI windows-latest 复测）
+
+R4（本地 Linux）：`python3 scripts/eval/identity_spike.py relocate-check` 对 xref_office 副本与 `generate --total-mib 1` 生成的合成闭包都得到 relocated_equal = true、child_edit_changed = true、revert_restored = true；`cli_doc_id_acceptance` 在 xref_office 副本与 N = 2 合成闭包（含子目录外参）上对 6 个动词得到同样结论。整体移到另一目录或盘符的 Windows 结论待 CI windows-latest 复测。
+
+R2：本地没有 windows-latest 数据，结论仍为待 CI windows-latest 复测。下表为本地 Linux debug 构建的 `identity_spike.py run --verb query --runs 10 --warmup 2` 结果（CLI 为冷进程，MCP 为同一服务进程的热请求），只供参考，不作 R2 判定；MCP 热请求的 total_us p50 只有数百微秒到约 2 毫秒，比值只反映本地 debug 构建，不外推到 windows-latest release 构建。
+
+| 闭包 | 模式 | CADPEEK_VERIFY_CONTENT | identity_us p50 / p90 | total_us p50 / p90 | identity_p50_ratio |
+|---|---|---|---:|---:|---:|
+| 1 MiB | CLI | 未设置 | 491.5 / 530.4 | 24271 / 24846 | 0.0203 |
+| 1 MiB | CLI | 1 | 697 / 878.5 | 24494.5 / 25428.8 | 0.0285 |
+| 1 MiB | MCP | 未设置 | 59 / 91.3 | 256.5 / 353.7 | 0.23 |
+| 1 MiB | MCP | 1 | 222.5 / 508.2 | 424 / 921.2 | 0.5248 |
+| 8 MiB | CLI | 未设置 | 2181 / 2332.5 | 48039.5 / 51676.2 | 0.0454 |
+| 8 MiB | CLI | 1 | 4017.5 / 4456 | 50112 / 52430.5 | 0.0802 |
+| 8 MiB | MCP | 未设置 | 66.5 / 76.9 | 286 / 356 | 0.2325 |
+| 8 MiB | MCP | 1 | 1750.5 / 2110.3 | 2058 / 2460 | 0.8506 |

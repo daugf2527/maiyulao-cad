@@ -24,12 +24,14 @@ const MAX_PAIRS: usize = 128;
 
 // Curvo scales the distance by the smaller nonzero curve size internally.
 pub(super) const RELATIVE_DISTANCE: f64 = 1e-10;
+const INTERSECTION_STEP_SIZE_TOL: f64 = 1e-13;
+const INTERSECTION_COST_TOL: f64 = 1e-25;
 
 pub(super) fn intersection_options() -> CurveIntersectionSolverOptions<f64> {
     CurveIntersectionSolverOptions::default()
         .with_minimum_distance(RELATIVE_DISTANCE)
-        .with_step_size_tolerance(1e-13)
-        .with_cost_tolerance(1e-25)
+        .with_step_size_tolerance(INTERSECTION_STEP_SIZE_TOL)
+        .with_cost_tolerance(INTERSECTION_COST_TOL)
 }
 
 pub(super) fn control_bounds(curve: &Curve) -> AABB<[f64; 2]> {
@@ -522,7 +524,8 @@ pub(super) fn refine(
     offset: [f64; 2],
     eps: f64,
 ) -> Option<Vec<StitchedCycleLocal>> {
-    let tol = (eps * 1e-5).max(64. * f64::EPSILON * offset[0].abs().max(offset[1].abs()));
+    let tol = (eps * super::tol::REL_OPEN_STITCH_SNAP_FRAC)
+        .max(64. * f64::EPSILON * offset[0].abs().max(offset[1].abs()));
     if !(tol > 0. && tol < eps) {
         return None;
     }

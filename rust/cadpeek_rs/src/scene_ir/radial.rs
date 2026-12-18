@@ -68,7 +68,11 @@ fn pair(
     let step = arc.sweep.abs() / n as f64;
     let eps = 128. * f64::EPSILON * (scale + arc.center.0.abs().max(arc.center.1.abs()));
     let tol = eps * scale / det.abs();
-    if n == 0 || tol >= 1e-6 || map.ends.is_empty() || map.ends.len() > 4096 {
+    if n == 0
+        || tol >= super::tol::MAX_RADIAL_ANGLE_TOL_RAD
+        || map.ends.is_empty()
+        || map.ends.len() > 4096
+    {
         return None;
     }
     let mut parts = Parts::new();

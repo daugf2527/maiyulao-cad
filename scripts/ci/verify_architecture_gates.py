@@ -418,6 +418,7 @@ def check_p2() -> list[str]:
     minsert_loop_re = re.compile(r"\b(?:ins|sub|sub_ins)\.(?:row_count|column_count)\b.*\.min\(")
     raw_blk_lookup_re = re.compile(r"block_records\.get\(&?(?:ins|sub|insert)\.block_name\)")
     handrolled_mat_re = re.compile(r"let\s+eff_rot\s*=\s*mir\s*\*\s*(?:ins|sub)\.rotation\s*;")
+    handrolled_depth_re = re.compile(r"\bdepth\s*[><=]+\s*(?:crate::)?MAX_BLOCK_DEPTH\b")
     canonical_callers: set[str] = set()
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -427,6 +428,7 @@ def check_p2() -> list[str]:
         rel = str(p.relative_to(REPO))
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
         is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
+        is_block_create_validator = rel == "rust/cadpeek_rs/src/drawing/document.rs"
         for ln, code in prod_lines:
             if not is_expander:
                 if minsert_loop_re.search(code):
@@ -435,6 +437,8 @@ def check_p2() -> list[str]:
                     errors.append(f"[P2-INSERT-BLOCK-LOOKUP] {rel}:{ln} bypasses cad_kernel::resolve_insert_block")
                 if handrolled_mat_re.search(code):
                     errors.append(f"[P2-HANDROLLED-INSERT-MAT] {rel}:{ln} hand-rolls 2D INSERT affine matrix outside cad-kernel")
+                if not is_block_create_validator and handrolled_depth_re.search(code):
+                    errors.append(f"[P2-BLOCK-DEPTH-GUARD] {rel}:{ln} hand-rolls block depth guard instead of cad_kernel::check_block_expand (#76)")
             if not rel.startswith("rust/crates/cad-kernel/") and "CanonicalScene" in code:
                 canonical_callers.add(rel)
 
@@ -466,6 +470,24 @@ def check_p2() -> list[str]:
         for transform in sorted(set(transforms)):
             if compact.count("clip.placed(|x,y|" + transform) < transforms.count(transform):
                 errors.append(f"[P2-PARITY-XCLIP] {rel} missing per-cell XClipPoly::placed via {transform}")
+
+    # Anti-bypass #75 guard: forbid new raw `1e-N` magic literals in scene_ir production code
+    # (scale-relative helpers & named dimensionless constants must live in scene_ir/tol.rs or
+    # explicit `const` declarations).
+    raw_eps_re = re.compile(r"\b1e-[0-9]+\b")
+    scene_ir_files = [SRC_ROOT / "scene_ir.rs"] + sorted((SRC_ROOT / "scene_ir").glob("*.rs"))
+    for p in scene_ir_files:
+        if p.name in ("tol.rs", "tests.rs", "area_trace.rs") or p.name.endswith("_tests.rs"):
+            continue
+        rel = str(p.relative_to(REPO))
+        text = p.read_text(encoding="utf-8")
+        # Also stop scanning at standalone `#[test]` items at bottom of module files.
+        prod_only = re.split(r"(?m)^\s*#\[test\]", text, maxsplit=1)[0]
+        for ln, code in strip_tests_and_comments(prod_only):
+            if raw_eps_re.search(code) and not re.search(r"\bconst\s+[A-Z0-9_]+\s*:\s*f64\s*=", code):
+                errors.append(
+                    f"[P2-SCENE-IR-RAW-EPS] {rel}:{ln} uses raw absolute epsilon literal; route through scene_ir::tol (#75)"
+                )
 
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):

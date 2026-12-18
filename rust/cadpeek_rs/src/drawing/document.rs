@@ -28,6 +28,12 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         }
         doc.header.point_display_size = size;
     }
+    if let Some(frame_mode) = d.wipeout_frame {
+        if !matches!(frame_mode, 0..=2) {
+            return Err("wipeout_frame must be 0 (hidden), 1 (show & plot), or 2 (show only)".into());
+        }
+        doc.set_wipeout_frame(frame_mode);
+    }
     if d.dimension_styles.len() > 128
         || d.text_styles.len() > 128
         || d.layouts.len() > 64
@@ -55,11 +61,26 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             d.entities
                 .iter()
                 .filter_map(|item| {
-                    if item["type"] != "dimension" || item["axis"].is_null() {
+                    if item["type"] != "dimension" {
                         return None;
                     }
-                    let i = usize::from(item["axis"] == "y");
-                    Some((item["from"][i].as_f64()? - item["to"][i].as_f64()?).abs() / 24.)
+                    let fx = item["from"][0].as_f64()?;
+                    let fy = item["from"][1].as_f64()?;
+                    let tx = item["to"][0].as_f64()?;
+                    let ty = item["to"][1].as_f64()?;
+                    let span = if !item["axis"].is_null() {
+                        if item["axis"] == "y" {
+                            (fy - ty).abs()
+                        } else {
+                            (fx - tx).abs()
+                        }
+                    } else if let Some(deg) = item["rotation_deg"].as_f64() {
+                        let rad = deg.to_radians();
+                        ((tx - fx) * rad.cos() + (ty - fy) * rad.sin()).abs()
+                    } else {
+                        return None;
+                    };
+                    (span > 0.).then_some(span / 24.)
                 })
                 .reduce(f64::min)
                 .unwrap_or(2.5)
@@ -109,6 +130,15 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             return Err(format!("invalid, empty or duplicate block {}", block.name));
         }
         let owner = block_record(&mut doc, &block.name, false)?;
+        if let Some(bp) = block.base_point {
+            if !bp[0].is_finite() || !bp[1].is_finite() {
+                return Err(format!("block {} base_point must be finite", block.name));
+            }
+            doc.block_records
+                .get_mut(&block.name)
+                .ok_or("missing block")?
+                .base_point = point(bp);
+        }
         let mut tags = HashSet::new();
         let mut depth = 1;
         let mut cost = 0usize;
@@ -241,13 +271,18 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
     }
     doc.header.model_space_extents_min = point([x0, y0]);
     doc.header.model_space_extents_max = point([x1, y1]);
+    if let Some(frame_mode) = d.wipeout_frame {
+        doc.set_wipeout_frame(frame_mode);
+    }
     super::layouts::create(&mut doc, d.layouts)?;
     Ok((doc, batch))
 }
 
 pub(super) fn weight(item: &Item) -> usize {
     match &item.shape {
-        Shape::Polyline { points, .. } | Shape::Leader { points, .. } => points.len(),
+        Shape::Polyline { points, .. }
+        | Shape::Leader { points, .. }
+        | Shape::Wipeout { points, .. } => points.len(),
         Shape::Multileader { points, value, .. } => points.len() * 3 + value.len(),
         Shape::Table { cells, .. } => cells.iter().flatten().map(|s| s.len() + 2).sum(),
         Shape::Dimension { .. } => 10,

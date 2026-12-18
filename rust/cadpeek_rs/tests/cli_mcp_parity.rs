@@ -1,5 +1,6 @@
 #![cfg(feature = "cli")]
-//! CLI 与原生 MCP 服务对拍、tools/list 各 profile 工具集、JSON-RPC 通知语义 —— CLI / MCP 黑盒测试
+//! CLI 与原生 MCP 服务对拍、tools/list 各 profile 工具集、JSON-RPC 通知语义、协商 2025-06-18 时核心工具的
+//! structuredContent 与 outputSchema —— CLI / MCP 黑盒测试
 //! MCP 会话只发纯 JSON 行（UTF-8、无 BOM、换行分隔），一次一个请求并按 id 匹配响应
 //! （已知缺陷：非 JSON 首行或 BOM 前缀会被当作 Content-Length 头块而挂起会话，单条非 UTF-8 消息会终止
 //! 整个会话，作业队列满时 reader 线程阻塞）；工具数以实测 tools/list 为准，
@@ -85,6 +86,18 @@ fn parse_json(tag: &str, text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{tag}: output is not JSON: {e}"))
 }
 
+/// 同一 CLI 命令连跑两次：stdout（<tmp> 占位后）必须字节一致（键序确定），返回解析后的 JSON
+fn cli_json_twice(tag: &str, args: &[&str], tmp: &Path) -> Value {
+    let first = cli_stdout(args, tmp);
+    let second = cli_stdout(args, tmp);
+    assert!(
+        first == second,
+        "{tag}: CLI stdout differs between two identical runs (first differing byte {:?})",
+        first.bytes().zip(second.bytes()).position(|(p, q)| p != q)
+    );
+    parse_json(tag, &first)
+}
+
 /// 默认 / core profile 的 7 个正交核心工具（tools/list 顺序）
 const CORE: [&str; 7] = [
     "cad_inspect",
@@ -122,8 +135,8 @@ const MCP_AUDIT_EXTRA: [&str; 2] = ["dim_anomalies_total", "dim_anomalies_trunca
 /// 实测最慢 tools/call 0.504 s（map-of-uae cad_audit，debug 构建），120 s ≥ 100×
 const LIVENESS: Duration = Duration::from_secs(120);
 
-/// 唯一允许发送与期望的协议版本。当前服务端会原样回显任意 2024-/2025-/2026- 开头的版本串，
-/// 只有固定发送该值，断言响应 == 该值才对当前回显行为与修复后的版本协商都成立
+/// initialize 只协商 2024-11-05、2025-06-18、2025-11-25 三个版本，其余回 2024-11-05；
+/// 本文件默认发送 2024-11-05（v11.3 结果形态），结构化输出测试另发 2025-06-18
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// `maiyulao-cad mcp [--profile p]` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc
@@ -173,9 +186,9 @@ impl McpSession {
         stdin.flush().expect("flush MCP request");
     }
 
-    /// 读取下一行输出；recv_timeout 只作存活性守卫
-    fn recv(&self) -> Value {
-        let line = match self.lines.recv_timeout(LIVENESS) {
+    /// 读取下一行原始输出（不解析，供逐字节比较）；recv_timeout 只作存活性守卫
+    fn recv_line(&self) -> String {
+        match self.lines.recv_timeout(LIVENESS) {
             Ok(line) => line.expect("MCP stdout line is UTF-8"),
             Err(RecvTimeoutError::Timeout) => {
                 panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
@@ -183,7 +196,12 @@ impl McpSession {
             Err(RecvTimeoutError::Disconnected) => {
                 panic!("MCP server closed stdout before responding")
             }
-        };
+        }
+    }
+
+    /// 读取下一行输出并解析为 JSON
+    fn recv(&self) -> Value {
+        let line = self.recv_line();
         serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}): {line}"))
     }
@@ -200,14 +218,19 @@ impl McpSession {
         resp
     }
 
-    /// 唯一的 initialize 入口（均经此发送 initialize），固定发送 MCP_PROTOCOL_VERSION
+    /// 默认版本入口：发送 MCP_PROTOCOL_VERSION；需要其他协议版本时用 initialize_with
     fn initialize(&mut self, id: Value) -> Value {
+        self.initialize_with(id, MCP_PROTOCOL_VERSION)
+    }
+
+    /// 以指定的 protocolVersion 发送 initialize，返回响应
+    fn initialize_with(&mut self, id: Value, version: &str) -> Value {
         self.call(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "initialize",
             "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "protocolVersion": version,
                 "capabilities": {},
                 "clientInfo": {"name": "cli_mcp_parity", "version": "0"}
             }
@@ -535,6 +558,23 @@ fn write_dim_override_dxf(dir: &Path) -> PathBuf {
     p
 }
 
+/// R12 LINE：图层 0（组码 8），起点 (x0, y0)（组码 10/20），终点 (x1, y1)（组码 11/21）
+fn line_entity(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!("0\nLINE\n8\n0\n10\n{x0:.1}\n20\n{y0:.1}\n11\n{x1:.1}\n21\n{y1:.1}\n")
+}
+
+/// diff 合成对：a.dxf 含两条 LINE (0,0)-(100,0)、(0,0)-(0,100)；b.dxf 为同样两条 LINE 再加一条
+/// (0,50)-(100,50)
+fn write_line_pair_dxf(dir: &Path) -> (PathBuf, PathBuf) {
+    let base = line_entity(0.0, 0.0, 100.0, 0.0) + &line_entity(0.0, 0.0, 0.0, 100.0);
+    let added = line_entity(0.0, 50.0, 100.0, 50.0);
+    let a = dir.join("a.dxf");
+    let b = dir.join("b.dxf");
+    std::fs::write(&a, format!("{DXF_HEAD}{base}{DXF_TAIL}")).expect("write a.dxf");
+    std::fs::write(&b, format!("{DXF_HEAD}{base}{added}{DXF_TAIL}")).expect("write b.dxf");
+    (a, b)
+}
+
 /// 对拍样本：title_block-iso（Model）、lineweights（PaperSpace 'Letter Size'）、map-of-uae（Model）。
 /// 连跑 5 次 CLI 输出稳定（已知缺陷：smart bbox 主簇、sub_views 连通分量、标题栏线段簇与网格表格单元索引
 /// 在得分并列时依赖 HashMap 迭代顺序，输出可能跨进程变化；所选样本不触发）；
@@ -547,10 +587,9 @@ const PARITY_SAMPLES: [&str; 3] = ["title_block-iso.dwg", "lineweights.dwg", "ma
 /// 公开样本都没有尺寸异常，另用 dim_anomalies 非空的合成图只对拍 audit，并以 max_anomalies = 1 验证 MCP 截断
 #[test]
 fn cli_and_mcp_core_tools_agree() {
-    // 键序比较的前提：serde_json 启用 preserve_order。本包 Cargo.toml 未显式声明该特性，目前由依赖开启：
-    // 本包启用 acadrust 的 export 特性，它以 preserve_order 引入 serde_json，经 Cargo 特性合并对整个构建生效
+    // 键序比较的前提：serde_json 启用 preserve_order。本包 Cargo.toml 已显式启用 serde_json 的 preserve_order
     // （生产 CLI / MCP 输出中经 serde_json::Value 构造的对象键序同样取决于它）。未启用时对象按键名排序，
-    // first_diff 的键序检查会退化为键集合比较
+    // first_diff 的键序检查会退化为键集合比较；下面的 probe 守住这一前提
     let probe: Value = serde_json::from_str(r#"{"b":0,"a":0}"#).expect("probe JSON");
     let probe_keys: Vec<&str> = probe
         .as_object()
@@ -667,6 +706,86 @@ fn cli_and_mcp_core_tools_agree() {
     assert!(rest.is_empty(), "{tag}: {} unexpected extra MCP output lines", rest.len());
 }
 
+/// 默认参数下 CLI `--json` 与 MCP tools/call 的 render / diff 输出逐键一致（含键序，比较解析后的值）；
+/// 同一 CLI 命令连跑两次 stdout 字节一致。两侧写同一输出路径，先 CLI 后 MCP。
+/// render：PARITY_SAMPLES 各渲染一张 .jpg 栅格图（return_base64 取默认 false）；每个样本单独开 MCP 会话，
+/// cad_render 是该会话第一个 tools/call —— 输出中的 doc_cache_hit 反映进程内文档缓存是否已热，
+/// CLI 一次性进程恒为冷缓存，MCP 一侧也必须是冷缓存。
+/// diff：公开样本对 sample_AC1014.dwg → sample_AC1015.dwg 与合成 DXF 对（b 比 a 多一条 LINE，
+/// CLI 结果须 added ≥ 1，保证对拍的不是空差异），每对不带输出与带红线 JPEG 各一次，
+/// 全部在同一 MCP 会话内按 id 递增调用；带红线时 CLI 的 redline_jpg 须为字符串（红线图确已写出）
+#[test]
+fn cli_and_mcp_render_diff_agree() {
+    let tmp = hermetic_tempdir();
+    for sample in PARITY_SAMPLES {
+        let staged = stage(tmp.path(), sample);
+        let file = path_str(&staged);
+        let out_path = tmp.path().join(format!("{sample}.render.jpg"));
+        let out = path_str(&out_path);
+        let tag = format!("{sample} render");
+        let cli = cli_json_twice(&tag, &["render", file, "-o", out, "--json"], tmp.path());
+        let mut session = McpSession::spawn(Some("core"));
+        session.initialize(json!(0));
+        let text = session.call_tool(1, "cad_render", json!({"file": file, "out": out}));
+        let mcp = parse_json(&tag, &mask_tmp(&text, tmp.path()));
+        if let Some(diff) = first_diff("$", &cli, &mcp) {
+            panic!("CLI/MCP mismatch for {tag}: {diff}");
+        }
+        let rest = session.finish();
+        assert!(rest.is_empty(), "{tag}: {} unexpected extra MCP output lines", rest.len());
+    }
+
+    let public = (
+        stage(tmp.path(), "sample_AC1014.dwg"),
+        stage(tmp.path(), "sample_AC1015.dwg"),
+    );
+    let synthetic = write_line_pair_dxf(tmp.path());
+    let mut session = McpSession::spawn(Some("core"));
+    session.initialize(json!(0));
+    let mut id = 0;
+    for (pair, (a, b)) in [("public", &public), ("synthetic", &synthetic)] {
+        let (file_a, file_b) = (path_str(a), path_str(b));
+        let redline_path = tmp.path().join(format!("{pair}.redline.jpg"));
+        for redline in [None, Some(path_str(&redline_path))] {
+            let tag = format!("{pair} diff (redline: {})", redline.is_some());
+            let mut args = vec!["diff", file_a, file_b];
+            let mut arguments = json!({"file_a": file_a, "file_b": file_b});
+            if let Some(out) = redline {
+                args.extend(["-o", out]);
+                arguments["out"] = json!(out);
+            }
+            args.push("--json");
+            let cli = cli_json_twice(&tag, &args, tmp.path());
+            let fields = cli
+                .as_object()
+                .unwrap_or_else(|| panic!("{tag}: CLI JSON is not an object"));
+            assert!(fields.contains_key("redline_jpg"), "{tag}: CLI JSON has no redline_jpg");
+            assert_eq!(
+                fields["redline_jpg"].is_string(),
+                redline.is_some(),
+                "{tag}: CLI redline_jpg = {}",
+                fields["redline_jpg"]
+            );
+            if pair == "synthetic" {
+                assert!(fields.contains_key("added"), "{tag}: CLI JSON has no added");
+                assert!(
+                    fields["added"].as_u64().is_some_and(|n| n >= 1),
+                    "{tag}: CLI added = {}, expected >= 1",
+                    fields["added"]
+                );
+            }
+            id += 1;
+            let text = session.call_tool(id, "cad_diff", arguments);
+            let mcp = parse_json(&tag, &mask_tmp(&text, tmp.path()));
+            if let Some(diff) = first_diff("$", &cli, &mcp) {
+                panic!("CLI/MCP mismatch for {tag}: {diff}");
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "diff: {} unexpected extra MCP output lines", rest.len());
+}
+
 /// `mcp [--profile p]` 的 tools/list 以实测为准 —— 默认与 core 7、full 17、aec 10、mcad 8，
 /// 名称与顺序为 CORE + 各 profile 追加工具；initialize 回 MCP_PROTOCOL_VERSION 与 serverInfo.name；
 /// 关闭 stdin 后退出码 0 且无多余输出
@@ -736,6 +855,204 @@ fn mcp_notification_not_answered_nor_executed() {
     assert!(rest.is_empty(), "a notification was answered: {rest:?}");
     assert!(!notif.exists(), "id-less tools/call was executed: notif.jpg exists");
     assert!(withid.exists(), "positive control: tools/call id 7 did not create withid.jpg");
+}
+
+/// 最小 schema 校验器支持的关键字（description 只作说明）；outputSchema 出现其他关键字时 conforms 返回 Err，
+/// 不让校验器不支持的约束被静默放过
+const SCHEMA_KEYWORDS: [&str; 5] = ["type", "properties", "required", "items", "description"];
+
+fn type_matches(name: &str, value: &Value) -> bool {
+    match name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 最小 JSON Schema 校验器：type（类型名或类型名数组）、properties（只对 value 中存在的键递归）、required、
+/// items（对数组每项递归），忽略 description，遇到 SCHEMA_KEYWORDS 以外的关键字返回 Err；
+/// 失败时只返回出错位置的 JSON 路径与类型名，不含取值
+fn conforms(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    let node = schema
+        .as_object()
+        .ok_or_else(|| format!("{path}: schema node is not an object"))?;
+    if let Some(keyword) = node.keys().find(|k| !SCHEMA_KEYWORDS.contains(&k.as_str())) {
+        return Err(format!("{path}: unsupported schema keyword {keyword}"));
+    }
+    if let Some(ty) = node.get("type") {
+        let names: Vec<&str> = match ty {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(names) => names
+                .iter()
+                .map(|name| {
+                    name.as_str()
+                        .ok_or_else(|| format!("{path}: malformed type union {ty}"))
+                })
+                .collect::<Result<_, _>>()?,
+            other => return Err(format!("{path}: malformed type keyword {other}")),
+        };
+        if !names.iter().any(|name| type_matches(name, value)) {
+            return Err(format!("{path}: expected {ty}, got {}", type_name(value)));
+        }
+    }
+    if let (Some(props), Some(obj)) = (
+        node.get("properties").and_then(Value::as_object),
+        value.as_object(),
+    ) {
+        for (key, sub) in props {
+            if let Some(field) = obj.get(key) {
+                conforms(sub, field, &format!("{path}.{key}"))?;
+            }
+        }
+    }
+    if let (Some(required), Some(obj)) = (
+        node.get("required").and_then(Value::as_array),
+        value.as_object(),
+    ) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !obj.contains_key(key) {
+                return Err(format!("{path}: missing required key {key}"));
+            }
+        }
+    }
+    if let (Some(items), Some(arr)) = (node.get("items"), value.as_array()) {
+        for (i, item) in arr.iter().enumerate() {
+            conforms(items, item, &format!("{path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 协商 2025-06-18 的 core 会话：initialize 回 2025-06-18；tools/list 中 7 个核心工具都带 outputSchema；
+/// 7 个核心工具按 tools/list 顺序各调用一次，成功结果都带 structuredContent —— 在原始响应行上截取的
+/// structuredContent 文本与 content[0].text 逐字节相同（帧的键序为 content、structuredContent、isError，
+/// 不解析后再序列化），且 structuredContent 符合 tools/list 下发的该工具 outputSchema（conforms）；
+/// 指向不存在文件的 cad_query 为 isError 结果，不带 structuredContent。
+/// 断言消息不输出响应行（错误结果会回显临时路径）
+#[test]
+fn structured_content_conforms_to_output_schema_for_core_tools() {
+    let tmp = hermetic_tempdir();
+    let title = stage(tmp.path(), "title_block-iso.dwg");
+    let rev_a = stage(tmp.path(), "sample_AC1014.dwg");
+    let rev_b = stage(tmp.path(), "sample_AC1015.dwg");
+    let file = path_str(&title);
+    let render_out = tmp.path().join("structured.jpg");
+    let review_out = tmp.path().join("structured-review.dxf");
+    let missing = tmp.path().join("missing.dwg");
+
+    let mut session = McpSession::spawn(Some("core"));
+    let init = session.initialize_with(json!(1), "2025-06-18");
+    assert_eq!(
+        init.pointer("/result/protocolVersion"),
+        Some(&json!("2025-06-18")),
+        "initialize protocolVersion"
+    );
+    let list = session.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let tools = list
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .expect("tools/list result.tools is an array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t.get("name").and_then(Value::as_str).expect("tool entry has a string name"))
+        .collect();
+    assert_eq!(names, CORE, "tools/list names");
+
+    let calls: [(&str, Value); 7] = [
+        ("cad_inspect", json!({"file": file})),
+        ("cad_query", json!({"file": file, "limit": 5})),
+        ("cad_measure", json!({"file": file})),
+        ("cad_render", json!({"file": file, "out": path_str(&render_out)})),
+        ("cad_audit", json!({"file": file})),
+        ("cad_diff", json!({"file_a": path_str(&rev_a), "file_b": path_str(&rev_b)})),
+        (
+            "cad_annotate",
+            json!({
+                "file": file,
+                "out": path_str(&review_out),
+                "notes": [{"x": 10, "y": 20, "message": "check"}]
+            }),
+        ),
+    ];
+    for ((tool, arguments), (id, entry)) in calls.into_iter().zip((3u64..).zip(tools)) {
+        assert_eq!(entry.get("name"), Some(&json!(tool)), "calls follow the tools/list order");
+        let entry = entry.as_object().expect("tool entry is an object");
+        assert!(entry.contains_key("outputSchema"), "{tool}: tools/list entry lacks outputSchema");
+        session.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }));
+        let line = session.recv_line();
+        let resp: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("{tool}: response line is not JSON: {e}"));
+        assert_eq!(resp.get("id"), Some(&json!(id)), "{tool}: response id");
+        let result = resp
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{tool}: response has no result object"));
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{tool}: isError");
+        assert!(result.contains_key("structuredContent"), "{tool}: structuredContent missing");
+        let text = result
+            .get("content")
+            .and_then(|content| content.get(0))
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tool}: result.content[0].text is not a string"));
+        let raw = line
+            .split_once("],\"structuredContent\":")
+            .and_then(|(_, rest)| rest.strip_suffix(",\"isError\":false}}"))
+            .unwrap_or_else(|| {
+                panic!("{tool}: frame is not content, structuredContent, isError false in order")
+            });
+        assert!(
+            raw == text,
+            "{tool}: structuredContent bytes differ from content[0].text ({} vs {} bytes)",
+            raw.len(),
+            text.len()
+        );
+        if let Err(e) = conforms(&entry["outputSchema"], &result["structuredContent"], "$") {
+            panic!("{tool}: structuredContent violates its outputSchema: {e}");
+        }
+    }
+
+    // 必然失败的调用：isError 结果只有 content，不带 structuredContent
+    let resp = session.call(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "cad_query", "arguments": {"file": path_str(&missing)}}
+    }));
+    let result = resp
+        .get("result")
+        .and_then(Value::as_object)
+        .expect("cad_query on a missing file: response has a result object");
+    assert_eq!(result.get("isError"), Some(&json!(true)), "cad_query on a missing file: isError");
+    assert!(result.contains_key("content"), "cad_query on a missing file: content missing");
+    assert!(
+        !result.contains_key("structuredContent"),
+        "cad_query on a missing file: structuredContent present"
+    );
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
 }
 
 /// 同分的圆按逆序写入，分页必须按去重后的全局顺序，而非输入顺序或逐页重新编号。

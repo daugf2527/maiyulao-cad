@@ -209,12 +209,17 @@ impl Batch {
             self.dimension_index(doc)?;
             if raw.get("mode").is_none() || raw["mode"] == "linear" {
                 self.chain(doc, &mut raw)?;
-                Some(
-                    raw["axis"]
-                        .as_str()
-                        .ok_or("dimension requires axis")?
-                        .to_owned(),
-                )
+                if let Some(a) = raw.get("axis") {
+                    Some(
+                        a.as_str()
+                            .ok_or("dimension axis must be 'x' or 'y'")?
+                            .to_owned(),
+                    )
+                } else if raw.get("rotation_deg").is_some() {
+                    None
+                } else {
+                    return Err("dimension requires axis or rotation_deg".into());
+                }
             } else {
                 super::dimensions::resolve(doc, self, &mut raw)?;
                 None
