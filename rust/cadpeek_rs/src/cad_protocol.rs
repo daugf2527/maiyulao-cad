@@ -2682,6 +2682,17 @@ pub fn extract_pslg_title_block(
     // stopping at another recognized label cell. Width heuristics are deliberately NOT used:
     // revision-table data cells can be wider than their subdivided header cell, and merged
     // full-width rows are instead detected purely topologically below via chain intersection.
+    // A merged full-width row (e.g. the drawing-title cell) is the bottom neighbor of MULTIPLE
+    // faces in the row above it, while a genuine columnar data cell has exactly one parent.
+    // This indegree test is purely topological (no width heuristics) and also works for
+    // single-column chain walks that have no sibling column to intersect with.
+    let mut below_indegree: HashMap<usize, usize> = HashMap::new();
+    for &fi in &comp_idxs {
+        if let Some(bj) = find_bottom_neighbor(fi) {
+            *below_indegree.entry(bj).or_insert(0) += 1;
+        }
+    }
+    let is_merged_row = |bj: usize| below_indegree.get(&bj).copied().unwrap_or(0) >= 2;
     let pslg_chain_below = |start: usize, max_steps: usize| -> Vec<usize> {
         let mut cur = start;
         let mut chain = Vec::new();
@@ -2689,6 +2700,9 @@ pub fn extract_pslg_title_block(
             let Some(bj) = find_bottom_neighbor(cur) else {
                 break;
             };
+            if is_merged_row(bj) {
+                break;
+            }
             let txt = faces[bj].lines.join(" ");
             let trimmed = txt.trim();
             if !trimmed.is_empty() && exact_grid_tb_label(trimmed).is_some() {
