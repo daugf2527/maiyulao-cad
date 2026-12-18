@@ -78,3 +78,6 @@ Thanks also to the [LINUX DO](https://linux.do) community for feedback and suppo
 ## License
 
 [MIT](./LICENSE) — free for commercial and private use.
+
+[![MCP Badge](https://lobehub.com/badge/mcp/daugf2527-maiyulao-cad)](https://lobehub.com/mcp/daugf2527-maiyulao-cad)
+
