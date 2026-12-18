@@ -52,6 +52,8 @@ pub struct MissingGlyphsReport {
     pub remediation: Option<String>,
 }
 
+pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
+
 pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
@@ -96,29 +98,54 @@ pub(crate) fn scan_ir_missing_glyphs(
     font: Option<&Font>,
     font_source: Option<&str>,
     shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+    raster_cull: Option<(f64, f64)>,
 ) -> Option<MissingGlyphsReport> {
     let mut total_missing = 0usize;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
-            // Text whose SHX font pair resolves in the registry renders as vector
-            // strokes independent of TTF coverage; counting it as missing would be
-            // a false positive.
-            if let Some(reg) = shx_reg {
-                let shx_backed = (!d.primary_font.is_empty() && reg.get(&d.primary_font).is_some())
-                    || (!d.big_font.is_empty() && reg.get(&d.big_font).is_some());
-                if shx_backed {
+            // Text below the rasterizer's pixel threshold is absent from the output by
+            // design (illegible at that scale), not because of font coverage — counting
+            // it would flag renders whose pixels are identical to a perfect-font render.
+            if let Some((px_scale, min_px)) = raster_cull {
+                let px_h = d.height_world.abs()
+                    * px_scale
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT;
+                if px_h < min_px {
                     continue;
                 }
             }
+            let (primary, bigfont) = match shx_reg {
+                Some(reg) => (
+                    if d.primary_font.is_empty() { None } else { reg.get(&d.primary_font) },
+                    if d.big_font.is_empty() { None } else { reg.get(&d.big_font) },
+                ),
+                None => (None, None),
+            };
+            let shx_cov = |ch: char| {
+                primary.and_then(|f| f.encode_char(ch)).is_some()
+                    || bigfont.and_then(|f| f.encode_char(ch)).is_some()
+            };
+            // Wholesale fallback: when no glyph of the string is SHX-covered, layout
+            // returns no strokes and the whole string falls through to the TTF path;
+            // otherwise covered chars stroke-render and uncovered chars are dropped
+            // even when the TTF could cover them.
+            let any_shx = (primary.is_some() || bigfont.is_some())
+                && d.text
+                    .chars()
+                    .any(|ch| !ch.is_whitespace() && !ch.is_control() && shx_cov(ch));
             let text = &d.text;
             for ch in text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
                     continue;
                 }
-                let missing = match font {
-                    Some(f) => f.lookup_glyph_index(ch) == 0,
-                    None => true,
+                let missing = if any_shx {
+                    !shx_cov(ch)
+                } else {
+                    match font {
+                        Some(f) => f.lookup_glyph_index(ch) == 0,
+                        None => true,
+                    }
                 };
                 if missing {
                     total_missing += 1;
@@ -2681,7 +2708,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 glyph_cache,
                 stroke_w: 0.95,
                 min_stroke_w: 0.55,
-                min_text_px_h: 1.5,
+                min_text_px_h: RASTER_MIN_TEXT_PX_H as f32,
                 max_text_px_h: 112.0,
                 shx_stroke_mul: 0.72,
                 transparent_bg: false,
@@ -3475,6 +3502,7 @@ pub(crate) fn render_file_with_labels_opts(
         font.as_ref().map(|f| f.as_ref()),
         font_source.as_deref(),
         Some(shx_reg.as_ref()),
+        Some((vp.scale, RASTER_MIN_TEXT_PX_H)),
     );
     let mut glyph_cache = HashMap::with_capacity(256);
     let mut emitter = RasterEmitter::new(

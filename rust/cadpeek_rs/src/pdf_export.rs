@@ -1458,6 +1458,7 @@ fn render_prepared_into_pdf_doc<'a>(
         font_scan.map(|(f, _)| f),
         font_scan.map(|(_, s)| s),
         None,
+        None,
     );
 
     let mut page_settings = PageSettings::from_wh(vp.width_pt, vp.height_pt)

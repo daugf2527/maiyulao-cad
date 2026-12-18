@@ -108,3 +108,69 @@ fn covered_ascii_text_does_not_flag_missing_glyphs() {
         v["missing_glyphs"]
     );
 }
+
+/// 最小 DXF：SHX 样式 TEXT + 一根撑大 bbox 的线（可选）
+fn write_shx_text_dxf(path: &Path, shx_font: &str, text: &str, far_line: bool) {
+    let extra = if far_line {
+        "0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n1000000.0\n21\n1000000.0\n31\n0.0\n"
+    } else {
+        ""
+    };
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+         0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n\
+         0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n\
+         0\nTABLE\n2\nSTYLE\n70\n1\n\
+         0\nSTYLE\n2\nST\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n0.2\n3\n{shx_font}\n4\n\n0\nENDTAB\n\
+         0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+         0\nTEXT\n8\n0\n7\nST\n10\n100.0\n20\n100.0\n30\n0.0\n40\n100.0\n1\n{text}\n\
+         {extra}\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    std::fs::write(path, dxf).expect("write dxf");
+}
+
+#[test]
+fn shx_partial_coverage_chars_are_flagged_not_skipped() {
+    // finding: SHX 字体在场但只覆盖 ASCII 时，未覆盖字符在 SHX 排版中被丢弃——
+    // 即使 TTF 能覆盖也不参与渲染，必须计为缺失（修复前整段文字被跳过、零报告）。
+    let tmp = hermetic_tempdir();
+    let shx_dir = tmp.path().join("shx");
+    std::fs::create_dir(&shx_dir).unwrap();
+    std::fs::write(shx_dir.join("acadrust.shx"), acadrust::render::acadrust_shx()).unwrap();
+    let dxf = tmp.path().join("mix.dxf");
+    write_shx_text_dxf(&dxf, "acadrust.shx", "AB\u{E000}CD", false);
+    let out = tmp.path().join("out.png");
+    let v = run_json(&[
+        "render",
+        dxf.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--shx-dir",
+        shx_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    let reasons = v["degraded_reasons"].as_array().expect("reasons array");
+    assert!(
+        reasons.iter().any(|r| r.as_str().unwrap_or("").starts_with("missing_font_glyphs(")),
+        "SHX-uncovered U+E000 must be flagged even though font file exists: {reasons:?}"
+    );
+}
+
+#[test]
+fn subpixel_culled_text_is_not_counted_as_missing() {
+    // finding: 缩略/全景渲染里亚像素小字本就不会绘制（任何字体下输出一致），
+    // 不得计为字体缺字。文字高 100、bbox 跨 1e6 → px 高 ~0.15 << 1.5 阈值。
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("tiny.dxf");
+    write_shx_text_dxf(&dxf, "simhei.ttf", "\u{E000}\u{E001}", true);
+    let v = render_json(tmp.path(), &dxf);
+    let reasons: Vec<String> = v["degraded_reasons"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    assert!(
+        !reasons.iter().any(|r| r.starts_with("missing_font_glyphs(")),
+        "subpixel text must not flag missing glyphs: {reasons:?}"
+    );
+}
