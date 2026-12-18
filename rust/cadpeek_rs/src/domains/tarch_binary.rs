@@ -350,10 +350,24 @@ fn decode_byte_string(bytes: &[u8]) -> Option<String> {
     }
     // Pair ciphertext: every byte carries a low-byte value of 0xC0 or more, the
     // same shape as the 2007+ generation. The cipher reads byte pairs directly.
+    // GBK plaintext can carry the same byte shape (喷淋 is C5E7 C1DC: four bytes
+    // all >= 0xC0), so shape alone is not proof — the cipher only ever encodes
+    // decimal text, and a candidate whose decoded characters are not numeric is
+    // plaintext that merely looks like ciphertext.
     if core.len() % 2 == 0 && core.iter().all(|&b| b >= 0xc0) {
         let as_text: String = core.iter().map(|&b| b as char).collect();
         if crate::domains::tarch_binary::is_ciphertext(&as_text) {
-            return Some(as_text);
+            let numericish = [0x0au8, 0x09].iter().any(|&xor| {
+                crate::domains::tarch_binary::decode_cipher(&as_text, xor).is_some_and(|t| {
+                    !t.is_empty()
+                        && t.chars()
+                            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+                        && t.chars().any(|c| c.is_ascii_digit())
+                })
+            });
+            if numericish {
+                return Some(as_text);
+            }
         }
     }
     // Localized plaintext: GBK/GB18030 in the pre-2007 single-byte generation.
@@ -814,7 +828,13 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
     // single-byte strings inline in the object bitstream; there is no trailing
     // UTF-16 stream to find, so scan the payload for byte-oriented entries.
     // The scan is only a fallback: 2007+ payloads keep their validated stream.
-    if stream.is_none() {
+    let stream_has_evidence = stream.as_ref().is_some_and(|st| {
+        st.entries.iter().any(|e| {
+            let t = e.text.trim();
+            t.starts_with("TDBXDATAMAP") || is_property_name(t) || is_text_content(t)
+        })
+    });
+    if !stream_has_evidence {
         let entries = scan_byte_strings(data);
         // Structural evidence gate: the scan only speaks for a genuine pre-2007
         // payload when it recovers the object model's own vocabulary — a datamap
@@ -841,10 +861,17 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
         .as_ref()
         .map(|s| text_items(&s.entries))
         .unwrap_or_default();
-    let scan_end = stream
-        .as_ref()
-        .map(|s| s.start_bit)
-        .unwrap_or(data.len() as i64 * 8);
+    let scan_end = if stream_has_evidence {
+        // 2007+ trailing-stream layout: the stream start bounds the geometry region.
+        stream
+            .as_ref()
+            .map(|s| s.start_bit)
+            .unwrap_or(data.len() as i64 * 8)
+    } else {
+        // Inline single-byte layout: strings interleave with the geometry fields,
+        // so the earliest string hit is not a geometry boundary.
+        data.len() as i64 * 8
+    };
     let point_triples = scan_point_triples_before(data, scan_end);
     TchBinaryPayload {
         stream,
