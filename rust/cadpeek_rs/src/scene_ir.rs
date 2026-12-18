@@ -1038,6 +1038,10 @@ pub struct SceneEntity {
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
+    /// True when this text row was recovered from a decoded custom/proprietary object rather
+    /// than authored as a native text entity. Query type widening keys off this provenance flag
+    /// instead of treating every text anchor (notably ATTDEF templates) as physical TEXT.
+    pub custom_decoded_text: bool,
     /// True when this entity lies strictly behind a higher-draw-order `WIPEOUT` mask (`V6-16`).
     pub occluded_by_wipeout: bool,
     /// True when this entity originates from a non-plottable layer in its owning document / host
@@ -4171,6 +4175,43 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
                 if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                        if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
+                            if !txt.trim().is_empty() {
+                                if let Some(base_h) =
+                                    dec.height.filter(|v| v.is_finite() && *v > 0.0)
+                                {
+                                    let (wx, wy) = mat.apply(center[0], center[1]);
+                                    let h = base_h * mat.scale_est().max(1e-6);
+                                    let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), 0.85);
+                                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                                    self.push_entity(
+                                        SceneEntity {
+                                            representation: Representation::TextAnchor,
+                                            handle,
+                                            handle_hex,
+                                            etype: dec.dxf_class.clone(),
+                                            layer: eff_layer,
+                                            space: space.to_string(),
+                                            block_path: Arc::clone(block_path),
+                                            bbox,
+                                            text: Some(txt),
+                                            points: vec![[wx, wy]],
+                                            length: 0.0,
+                                            area: 0.0,
+                                            closed: false,
+                                            height: h,
+                                            rotation_deg: 0.0,
+                                            custom_decoded_text: true,
+                                            ..Default::default()
+                                        },
+                                        clips,
+                                    );
+                                    return Some(bbox);
+                                }
+                            }
+                        }
+                    }
                     if let Some(shape) = dec.outline() {
                         let pts: Vec<[f64;2]> = shape.points.into_iter()
                             .map(|[x,y]| mat.apply(x,y).into()).collect();
@@ -6477,6 +6518,7 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 closed: src.closed,
                 height: src.height,
                 rotation_deg: src.rotation_deg,
+                custom_decoded_text: src.custom_decoded_text,
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 nonplot_in_source: src.nonplot_in_source,
                 seg_curvatures: Vec::new(),
@@ -6562,8 +6604,16 @@ fn entity_page<'a, Row>(
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             return;
         }
+        let type_filter_name = if ent.custom_decoded_text
+            && etype_set.contains("any_text")
+            && ent.text.as_ref().is_some_and(|t| !t.trim().is_empty())
+        {
+            "TEXT"
+        } else {
+            ent.etype.as_str()
+        };
         if !crate::entity_matches_type_filter_with_text(
-            &ent.etype,
+            type_filter_name,
             ent.text.as_deref(),
             &etype_set,
         ) {

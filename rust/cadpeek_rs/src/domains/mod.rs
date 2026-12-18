@@ -14,6 +14,7 @@ pub mod aec_rooms;
 pub mod arrow_attr;
 pub mod mcad;
 pub mod tarch;
+pub mod tarch_binary;
 pub mod titleblock;
 
 /// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in

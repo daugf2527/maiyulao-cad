@@ -1112,7 +1112,47 @@ fn inspect_with_rows(
                     }
                 }
                 EntityType::Unknown(_) | EntityType::Extended(_) => {
-                    if crate::protocol::decode_single_tarch_dxf_entity(be).is_none() {
+                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(be);
+                    if let Some(dec) = decoded_tarch.as_ref() {
+                        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                            if let (Some(center), Some(txt), Some(height)) =
+                                (dec.center, dec.label.as_ref(), dec.height)
+                            {
+                                let txt = txt.trim().to_string();
+                                if !txt.is_empty() && height.is_finite() && height > 0.0 {
+                                    let (wx, wy) = affine_apply(parent_mat, center[0], center[1]);
+                                    if wx.is_finite() && wy.is_finite() && in_clip(wx, wy) {
+                                        let (rx, ry) = if do_rot {
+                                            rot_xy(wx, wy, cos_a, sin_a)
+                                        } else {
+                                            (wx, wy)
+                                        };
+                                        let world_h = height * sc;
+                                        let est_w = estimate_cad_text_width(
+                                            &txt,
+                                            world_h.abs().max(1e-3),
+                                            0.85,
+                                        );
+                                        out_texts.push(TextItem {
+                                            x: rx,
+                                            y: ry,
+                                            cx: rx + 0.5 * est_w,
+                                            cy: ry,
+                                            text: txt,
+                                            etype: dec.dxf_class.clone(),
+                                            layer: ly.clone(),
+                                            aci,
+                                            rgb,
+                                            height: norm_coord(world_h),
+                                            handle: h_hex.clone(),
+                                            visual_bbox: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if decoded_tarch.is_none() {
                         if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, decode_ctx) {
                             if !pf.is_placeholder {
                                 let p_etype = proxy_text_etype(&pf.class_name);
@@ -1624,7 +1664,40 @@ fn inspect_with_rows(
                 *has_3d.entry(dt.to_string()).or_insert(0) += 1;
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                let is_tarch = crate::protocol::decode_single_tarch_dxf_entity(e).is_some();
+                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(e);
+                if let Some(dec) = decoded_tarch.as_ref() {
+                    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                        if let (Some(center), Some(txt), Some(height)) =
+                            (dec.center, dec.label.as_ref(), dec.height)
+                        {
+                            let txt = txt.trim().to_string();
+                            if !txt.is_empty() && height.is_finite() && height > 0.0 {
+                                let (rx, ry) = if do_rot {
+                                    rot_xy(center[0], center[1], cos_a, sin_a)
+                                } else {
+                                    (center[0], center[1])
+                                };
+                                let est_w =
+                                    estimate_cad_text_width(&txt, height.abs().max(1e-3), 0.85);
+                                texts.push(TextItem {
+                                    x: rx,
+                                    y: ry,
+                                    cx: rx + 0.5 * est_w,
+                                    cy: ry,
+                                    text: txt,
+                                    etype: dec.dxf_class.clone(),
+                                    layer: ly.clone(),
+                                    aci,
+                                    rgb,
+                                    height: norm_coord(height),
+                                    handle: Some(h_hex_str.clone()),
+                                    visual_bbox: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                let is_tarch = decoded_tarch.is_some();
                 if !is_tarch {
                     let is_opaque_proxy = match e {
                         EntityType::Unknown(_) => true,

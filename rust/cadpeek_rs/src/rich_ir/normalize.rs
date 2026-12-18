@@ -1825,6 +1825,45 @@ impl<'a> RichBuildCtx<'a> {
         let Some(dec) = decode_single_tarch_dxf_entity(e) else {
             return false;
         };
+        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+            let Some(center) = dec.center else {
+                self.skip_entity(e, "missing_custom_text_anchor");
+                return false;
+            };
+            let Some(text) = dec.label.as_ref().filter(|s| !s.trim().is_empty()) else {
+                self.skip_entity(e, "missing_custom_text_value");
+                return false;
+            };
+            let base_h = dec.height.filter(|v| v.is_finite() && *v > 0.0);
+            let Some(base_h) = base_h else {
+                self.skip_entity(e, "missing_custom_text_height");
+                return false;
+            };
+            let (wx, wy) = mat.apply(center[0], center[1]);
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                crate::rich_ir::PositionedTextData {
+                    text: text.clone(),
+                    anchor_world: [wx, wy],
+                    height_world: base_h * mat.scale_est(),
+                    width_factor: 0.85,
+                    rotation_rad: 0.0,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "TEXT",
+                    handle: Some(dec.handle.clone()),
+                    is_label: true,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: style_id,
+                    clip_id,
+                },
+            )));
+            return true;
+        }
         let Some(shape) = dec.outline() else {
             self.skip_entity(e, "missing_custom_geometry");
             return false;
