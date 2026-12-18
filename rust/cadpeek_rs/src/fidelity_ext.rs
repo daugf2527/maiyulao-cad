@@ -322,6 +322,49 @@ fn validate_candidate_with_ext(
     }
 }
 
+/// Lexically resolve `.`/`..` in an absolute path and test containment within `root`
+/// without touching the filesystem for the candidate (never leaks target existence).
+/// The root is canonicalized first — mirroring `validate_candidate_with_ext` — so a
+/// relative root (e.g. `.` when the host drawing was opened via a relative path) is
+/// anchored to the process cwd instead of comparing as an empty prefix, and UNC
+/// prefix components (server/share) participate in the comparison.
+fn absolute_path_within_root(abs_normalized: &str, root: &Path) -> bool {
+    use std::path::Component;
+    let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    fn normalized_components(p: &Path) -> Option<Vec<std::ffi::OsString>> {
+        let mut stack: Vec<std::ffi::OsString> = Vec::new();
+        let mut prefix_len = 0usize;
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(pre) => {
+                    stack.push(pre.as_os_str().to_os_string());
+                    prefix_len = 1;
+                }
+                Component::RootDir => {}
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    // `..` at the filesystem root (or a bare UNC share) is a no-op,
+                    // not an escape: `/a/../../x` resolves to `/x` and may
+                    // legitimately re-enter the sandbox.
+                    if stack.len() > prefix_len {
+                        stack.pop();
+                    }
+                }
+                Component::Normal(seg) => stack.push(seg.to_os_string()),
+            }
+        }
+        Some(stack)
+    }
+
+    let cand = normalized_components(Path::new(abs_normalized));
+    let root_segs = normalized_components(&abs_root);
+    let (Some(cand), Some(root_segs)) = (cand, root_segs) else {
+        return false;
+    };
+    cand.len() >= root_segs.len() && cand[..root_segs.len()] == root_segs[..]
+}
+
 fn resolve_external_path_inner(
     raw_path: &str,
     parent_path: &Path,
@@ -362,8 +405,22 @@ fn resolve_external_path_inner(
         }
     }
 
-    let missed = if matches!(policy, XrefSandboxPolicy::StrictDir(_)) && normalized.starts_with('/') {
-        "sandbox_absolute"
+    let missed = if normalized.starts_with('/') {
+        // An absolute path only violates the sandbox when it escapes the sandbox
+        // root; a path inside the root that simply does not exist is a missing
+        // file, not a sandbox block — mislabelling it sends users debugging
+        // sandbox configuration when the xref file is just absent. `..` segments
+        // are resolved lexically first so `/root/../outside` cannot fake containment.
+        match policy {
+            XrefSandboxPolicy::StrictDir(root) => {
+                if absolute_path_within_root(&normalized, root) {
+                    "unresolved"
+                } else {
+                    "sandbox_absolute"
+                }
+            }
+            _ => "unresolved",
+        }
     } else {
         "unresolved"
     };
@@ -688,6 +745,7 @@ impl XrefFailures {
     pub(crate) fn child(&self, name: &str) -> Option<&Self> {
         self.children.get(name)
     }
+
 }
 
 pub(crate) fn resolve_xrefs_tracked(
@@ -1838,6 +1896,47 @@ pub fn for_each_polyline_chunk<T: Copy, F>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_absolute_path_within_root_relative_root_anchored() {
+        // Review finding: opening the host drawing via a relative path makes the
+        // sandbox root relative (e.g. `.`); without anchoring, absolute xref paths
+        // compared against an empty/relative prefix and escapes were mislabeled as
+        // plain missing. Canonicalizing the root pins it to the process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel_root = std::path::PathBuf::from(".");
+        let inside = cwd.join("some_xref.dxf");
+        assert!(super::absolute_path_within_root(&inside.to_string_lossy(), &rel_root));
+        assert!(!super::absolute_path_within_root("/definitely/elsewhere/x.dxf", &rel_root));
+    }
+
+    #[test]
+    fn test_absolute_path_within_root_dotdot_at_root_is_noop() {
+        // POSIX: `/..` == `/`, so `/x/../../tmp/xref_test/x.dxf` resolves to
+        // `/tmp/xref_test/x.dxf` and must compare by its normalized form.
+        use std::path::PathBuf;
+        let root = PathBuf::from("/tmp/xref_test");
+        assert!(super::absolute_path_within_root(
+            "/tmp/xref_test/../../tmp/xref_test/x.dxf",
+            &root
+        ));
+        // genuinely escaping paths still miscompare
+        assert!(!super::absolute_path_within_root("/tmp/xref_test/../other/x.dxf", &root));
+    }
+
+    #[test]
+    fn test_absolute_path_within_root_lexical() {
+        use std::path::PathBuf;
+        let root = PathBuf::from("/tmp/xref_test");
+        assert!(super::absolute_path_within_root("/tmp/xref_test/missing.dxf", &root));
+        assert!(super::absolute_path_within_root("/tmp/xref_test/sub/deep.dxf", &root));
+        assert!(!super::absolute_path_within_root("/tmp/other_x/x.dxf", &root));
+        // `/root/../outside` must not fake containment
+        assert!(!super::absolute_path_within_root("/tmp/xref_test/../other_x/x.dxf", &root));
+        assert!(super::absolute_path_within_root("/tmp/xref_test/./x.dxf", &root));
+        // sibling dir sharing a name prefix is not containment
+        assert!(!super::absolute_path_within_root("/tmp/xref_test2/x.dxf", &root));
+    }
+
     use super::*;
     use acadrust::entities::{
         EntityCommon, ExtendedEntity, Face3D, InvisibleEdgeFlags, Mesh, PolyfaceFace,

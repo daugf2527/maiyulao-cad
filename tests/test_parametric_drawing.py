@@ -201,7 +201,8 @@ def test_angular_seam_and_engineering_dimensions(tmp_path, ext):
             assert d.dimtype == typ and d.get_measurement() == pytest.approx(measure)
             block = d.get_geometry_block()
             assert not block.query("SOLID")
-            assert block.query("MTEXT")[0].text.endswith(text)
+            # ezdxf preserves DXF Unicode escapes in raw MTEXT.
+            assert ezdxf.decode_dxf_unicode(block.query("MTEXT")[0].text).endswith(text)
             assert any(
                 math.isclose((l.dxf.end - l.dxf.start).magnitude, 8)
                 for l in block.query("LINE")

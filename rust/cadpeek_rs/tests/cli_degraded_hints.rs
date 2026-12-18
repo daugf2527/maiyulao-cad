@@ -118,6 +118,27 @@ fn write_host(dir: &Path, xref: &str) -> PathBuf {
     path
 }
 
+/// 与 write_host 同构但文件名可指定：循环外参对需要两个互相引用的宿主
+fn write_named_host(dir: &Path, file_name: &str, xref: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create host dir");
+    let host = [
+        r12_header(),
+        dxf(&[
+            "0", "SECTION", "2", "BLOCKS", "0", "BLOCK", "8", "0", "2", "CHILD", "70", "4", "10", "0",
+            "20", "0", "30", "0", "3", "CHILD", "1", xref, "0", "ENDBLK", "8", "0", "0", "ENDSEC",
+        ]),
+        dxf(&[
+            "0", "SECTION", "2", "ENTITIES", "0", "INSERT", "8", "0", "2", "CHILD", "10", "0", "20",
+            "0", "30", "0", "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "10", "21",
+            "10", "31", "0", "0", "ENDSEC", "0", "EOF",
+        ]),
+    ]
+    .concat();
+    let path = dir.join(file_name);
+    std::fs::write(&path, host).expect("write named host");
+    path
+}
+
 /// (样本名, 宿主路径)：blocked 宿主的外参 ../outside/child.dxf 存在但在宿主目录之外（被默认外参沙箱拦截），
 /// missing 宿主的外参 missing_child.dxf 不存在
 fn stage_synthetic(tmp: &Path) -> [(&'static str, PathBuf); 2] {
@@ -771,4 +792,75 @@ fn schema_lists_reason_codes() {
             .unwrap_or_else(|| panic!("{tag}: json_output_keys is not an array"));
         assert!(keys.contains(&json!(key)), "{tag}: json_output_keys lacks {key}");
     }
+}
+
+/// 循环外参 a↔b：inspect / query / measure 的 degraded_reasons 必须含 xref_cycle_truncated(n)，
+/// 且 degraded_hints 的 reason_code 走注册表分类为 xref_cycle_truncated（不是 unclassified）。
+/// 对抗面：①非循环的正常外参宿主不得出现该标签（防误报）；②沙箱拦截宿主不得出现该标签
+/// （拦截与循环是不同原因族，不可混淆）
+#[test]
+fn xref_cycle_truncated_surfaced_and_classified() {
+    let tmp = hermetic_tempdir();
+    let root = tmp.path();
+    let dir = root.join("cyc");
+    let a = write_named_host(&dir, "a.dxf", "b.dxf");
+    write_named_host(&dir, "b.dxf", "a.dxf");
+
+    for verb in ["inspect", "query", "measure"] {
+        let file = path_str(&a).to_string();
+        let args = cli_args(verb, &file, "");
+        let cli = cli_json(&format!("cli {verb} cycle"), &args, root);
+        let scoped = cli.get(verb).unwrap_or(&cli);
+        let reasons = scoped
+            .get("degraded_reasons")
+            .or_else(|| cli.get("degraded_reasons"))
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("{verb}: degraded_reasons missing"))
+            .iter()
+            .filter_map(|r| r.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            reasons.iter().any(|r| r.starts_with("xref_cycle_truncated(")),
+            "{verb}: no xref_cycle_truncated in {reasons:?}"
+        );
+        let codes = hint_codes(&cli);
+        assert!(
+            codes.contains(&"xref_cycle_truncated"),
+            "{verb}: reason_code must classify through the registry, got {codes:?}"
+        );
+        assert!(
+            !codes.contains(&"unclassified"),
+            "{verb}: cycle must not fall through to unclassified"
+        );
+    }
+
+    // 对抗①：b.dxf 改引用不存在的图纸——缺失不是循环，不得贴循环标签
+    let solo = root.join("solo");
+    let missing_host = write_named_host(&solo, "solo.dxf", "nonexistent_child.dxf");
+    let file = path_str(&missing_host).to_string();
+    let args = cli_args("inspect", &file, "");
+    let cli = cli_json("cli inspect non-cyclic", &args, root);
+    let reasons = cli["inspect"]["degraded_reasons"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        !reasons.iter().any(|r| r.starts_with("xref_cycle_truncated(")),
+        "missing xref must not be labelled a cycle: {reasons:?}"
+    );
+
+    // 对抗②：沙箱拦截宿主不得贴循环标签
+    let hosts = stage_synthetic(root);
+    let (_, blocked) = &hosts[0];
+    let file = path_str(blocked).to_string();
+    let args = cli_args("inspect", &file, "");
+    let cli = cli_json("cli inspect blocked", &args, root);
+    let reasons = cli["inspect"]["degraded_reasons"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        !reasons.iter().any(|r| r.starts_with("xref_cycle_truncated(")),
+        "sandbox-blocked xref must not be labelled a cycle: {reasons:?}"
+    );
 }

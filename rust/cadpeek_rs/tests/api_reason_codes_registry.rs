@@ -14,14 +14,14 @@
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
 
 use cad_plugin_api::reason_codes::{
-    classify, from_str, ReasonCode, ALL, FROZEN_V1, REASON_CODES_VERSION,
+    classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 1] = [FROZEN_V1];
+const SNAPSHOTS: [&[&str]; 2] = [FROZEN_V1, FROZEN_V2];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -272,6 +272,7 @@ fn classify_known_templates() {
         ("spline_nonfinite", "spline_nonfinite"),
         ("spline_point_budget(3)", "spline_point_budget"),
         ("missing_xrefs(2)", "missing_xrefs"),
+        ("xref_cycle_truncated(1)", "xref_cycle_truncated"),
         ("pmi_harvested_from_other_layout:Layout1", "pmi_harvested_from_other_layout"),
         (
             "datum_transform_unavailable_xian80_epsg_2383_used_without_helmert",
