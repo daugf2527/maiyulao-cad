@@ -364,10 +364,13 @@ def check_area_paths(source: Path) -> list[str]:
         return "\n".join(line for _, line in strip_tests_and_comments(path.read_text(encoding="utf-8")))
 
     errors = []
-    scene = code("scene_ir.rs")
+    scene = "\n".join(
+        code(rel)
+        for rel in ("scene_ir.rs", "scene_ir/area_engine.rs", "scene_ir/paperspace_measure.rs")
+    )
     stitch = code("scene_ir/stitch.rs")
     for name in ("compute_closed_loops_with_all_opts_budgeted", "prepare_model_region_contours"):
-        body = re.search(rf"^fn {name}\b.*?^\}}", scene, re.M | re.S)
+        body = re.search(rf"^(?:pub(?:\([^)]*\))?\s+)?fn {name}\b.*?^\}}", scene, re.M | re.S)
         for call in ("collect_scene_area_inputs", "stitch_open_segments_for_space"):
             if not body or len(re.findall(rf"\b{call}\s*\(", body[0])) != 1:
                 errors.append(f"[P2-AREA-PATH] {name} must use shared {call} exactly once")
@@ -398,12 +401,12 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 13000:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 13000 (monotonic split ratchet)")
+    if scene_ir_lines > 5300:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 5300 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
             insert_files.append(str(p.relative_to(REPO)))
@@ -419,7 +422,7 @@ def check_p2() -> list[str]:
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = str(p.relative_to(REPO))
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
@@ -467,7 +470,7 @@ def check_p2() -> list[str]:
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = str(p.relative_to(REPO))
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
