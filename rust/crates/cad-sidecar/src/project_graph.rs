@@ -51,14 +51,84 @@ impl From<std::io::Error> for ProjectGraphError {
 }
 
 /// Metadata for a single sheet in the project drawing set.
+///
+/// `drawing_no` is `""` in memory when no drawing number is known and serializes as JSON `null`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SheetRecord {
+    #[serde(serialize_with = "serialize_empty_as_null", deserialize_with = "deserialize_null_as_empty")]
     pub drawing_no: String,
     pub drawing_title: String,
     pub scale: Option<String>,
     pub file_path: String,
     pub discipline: String,
     pub role: String,
+    /// Why `drawing_no` is missing (only set by [`SheetSummary::from_document_with_meta`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_no_reason: Option<String>,
+    /// Where an authoritative `drawing_no` came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_no_source: Option<DrawingNoSource>,
+}
+
+impl SheetRecord {
+    /// A `.dst` sheet-set entry for a sheet that may not be loaded as a document.
+    pub fn dst_entry(drawing_no: &str, drawing_title: &str, file_path: &str) -> Self {
+        let drawing_no_source = (!drawing_no.is_empty()).then(|| DrawingNoSource {
+            kind: "sheet_set".to_string(),
+            layout: None,
+            frame_index: None,
+        });
+        Self {
+            drawing_no: drawing_no.to_string(),
+            drawing_title: drawing_title.to_string(),
+            scale: None,
+            file_path: file_path.to_string(),
+            discipline: infer_discipline(drawing_no, drawing_title),
+            role: "dst_entry".to_string(),
+            drawing_no_reason: None,
+            drawing_no_source,
+        }
+    }
+}
+
+/// Origin of an authoritative `drawing_no`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawingNoSource {
+    /// `"title_block"` or `"sheet_set"`.
+    pub kind: String,
+    pub layout: Option<String>,
+    pub frame_index: Option<usize>,
+}
+
+/// Authoritative per-sheet metadata injected by the orchestrator into
+/// [`SheetSummary::from_document_with_meta`].
+///
+/// Callers always construct it with `..SheetMeta::default()` so fields can be appended later.
+/// - `drawing_no`: authoritative value (already trimmed); `None` means no authoritative value.
+///   It never falls back to the sidecar's own text extraction.
+/// - `drawing_no_reason`: required when `drawing_no` is `None`
+///   (`"title_block_absent"` | `"title_block_conflict"`).
+/// - `drawing_no_source`: the layout/frame or sheet set the value came from.
+/// - `drawing_title` / `scale`: `None` keeps the sidecar's legacy extraction (title and scale only).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SheetMeta {
+    pub drawing_no: Option<String>,
+    pub drawing_no_reason: Option<String>,
+    pub drawing_no_source: Option<DrawingNoSource>,
+    pub drawing_title: Option<String>,
+    pub scale: Option<String>,
+}
+
+fn serialize_empty_as_null<S: serde::Serializer>(s: &str, ser: S) -> Result<S::Ok, S::Error> {
+    if s.is_empty() {
+        ser.serialize_none()
+    } else {
+        ser.serialize_str(s)
+    }
+}
+
+fn deserialize_null_as_empty<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
 }
 
 /// A project-wide engineering parameter extracted from General Notes / 设计总说明.
@@ -441,6 +511,8 @@ fn collect_dst_metadata(
                 scale: None,
                 file_path: resolved_file,
                 role: "dst_entry".to_string(),
+                drawing_no_reason: None,
+                drawing_no_source: None,
             });
         }
     }
@@ -550,11 +622,14 @@ fn strip_mtext_formatting(raw: &str) -> String {
         .to_string()
 }
 
-fn extract_sheet(
-    file_path: &str,
-    doc: &CadDocument,
-    dst_meta: &BTreeMap<String, (String, String)>,
-) -> ExtractedSheet {
+struct SheetItems {
+    texts: Vec<TextItem>,
+    circles: Vec<CircleItem>,
+    native_tables: Vec<Vec<Vec<String>>>,
+    insert_block_names: Vec<String>,
+}
+
+fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
     let mut texts = Vec::new();
     let mut circles = Vec::new();
     let mut native_tables = Vec::new();
@@ -674,7 +749,49 @@ fn extract_sheet(
             .then_with(|| a.text.cmp(&b.text))
     });
 
-    let (mut drawing_no, mut drawing_title, scale) = extract_title_metadata(&texts);
+    SheetItems {
+        texts,
+        circles,
+        native_tables,
+        insert_block_names,
+    }
+}
+
+fn assemble_sheet(
+    file_path: &str,
+    drawing_no: String,
+    drawing_title: String,
+    scale: Option<String>,
+    items: SheetItems,
+) -> ExtractedSheet {
+    let role = classify_sheet_role(&drawing_title, &items.texts, !items.native_tables.is_empty());
+    let discipline = infer_discipline(&drawing_no, &drawing_title);
+
+    ExtractedSheet {
+        record: SheetRecord {
+            drawing_no,
+            drawing_title,
+            scale,
+            file_path: file_path.to_string(),
+            discipline,
+            role,
+            drawing_no_reason: None,
+            drawing_no_source: None,
+        },
+        texts: items.texts,
+        circles: items.circles,
+        native_tables: items.native_tables,
+        insert_block_names: items.insert_block_names,
+    }
+}
+
+fn extract_sheet(
+    file_path: &str,
+    doc: &CadDocument,
+    dst_meta: &BTreeMap<String, (String, String)>,
+) -> ExtractedSheet {
+    let items = collect_sheet_items(doc);
+    let (mut drawing_no, mut drawing_title, scale) = extract_title_metadata(&items.texts);
 
     if let Some((dst_no, dst_title)) = (!dst_meta.is_empty())
         .then(|| dst_meta.get(&normalize_file_key(file_path))).flatten() {
@@ -686,23 +803,7 @@ fn extract_sheet(
         }
     }
 
-    let role = classify_sheet_role(&drawing_title, &texts, !native_tables.is_empty());
-    let discipline = infer_discipline(&drawing_no, &drawing_title);
-
-    ExtractedSheet {
-        record: SheetRecord {
-            drawing_no,
-            drawing_title,
-            scale,
-            file_path: file_path.to_string(),
-            discipline,
-            role,
-        },
-        texts,
-        circles,
-        native_tables,
-        insert_block_names,
-    }
+    assemble_sheet(file_path, drawing_no, drawing_title, scale, items)
 }
 
 fn extract_title_metadata(
@@ -886,6 +987,30 @@ impl SheetSummary {
         Self::reduce(extract_sheet(path, doc, &BTreeMap::new()))
     }
 
+    /// Reduce one document using orchestrator-injected authoritative metadata.
+    ///
+    /// The drawing number comes only from `meta`; when it is absent the record carries
+    /// `drawing_no = ""` (JSON `null`) plus `meta.drawing_no_reason`, never a text-regex guess.
+    pub fn from_document_with_meta(path: &str, doc: &CadDocument, meta: &SheetMeta) -> Self {
+        let items = collect_sheet_items(doc);
+        let (_regex_drawing_no, legacy_title, legacy_scale) = extract_title_metadata(&items.texts);
+        let drawing_no = meta
+            .drawing_no
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let drawing_title = meta.drawing_title.clone().unwrap_or(legacy_title);
+        let scale = meta.scale.clone().or(legacy_scale);
+        let mut sheet = assemble_sheet(path, drawing_no, drawing_title, scale, items);
+        if sheet.record.drawing_no.is_empty() {
+            sheet.record.drawing_no_reason = meta.drawing_no_reason.clone();
+        } else {
+            sheet.record.drawing_no_source = meta.drawing_no_source.clone();
+        }
+        Self::reduce(sheet)
+    }
+
     fn reduce(sheet: ExtractedSheet) -> Self {
         let mut params = Vec::new();
         let mut schedules = Vec::new();
@@ -911,6 +1036,12 @@ impl SheetSummary {
 impl ProjectGraph {
     pub fn from_summaries(sheets: Vec<SheetSummary>) -> Self {
         join_summaries(sheets, &[])
+    }
+
+    /// Join reduced sheets with `.dst` entries; entries whose drawing number matches a loaded
+    /// sheet are not added twice.
+    pub fn from_summaries_with_dst(sheets: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) -> Self {
+        join_summaries(sheets, dst_sheets)
     }
 }
 

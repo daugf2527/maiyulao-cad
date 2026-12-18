@@ -26,7 +26,8 @@ pub use lisp_probe::{
 };
 pub use project_graph::{
     ContradictionKind, CrossSheetContradiction, DanglingCalloutRef, DetailCalloutLink,
-    GlobalDesignParam, ProjectGraph, ProjectGraphError, ScheduleDefinition, SheetRecord,
+    DrawingNoSource, GlobalDesignParam, ProjectGraph, ProjectGraphError, ScheduleDefinition,
+    SheetMeta, SheetRecord, SheetSummary,
 };
 pub use stroke_ocr::{
     detect_exploded_stroke_text, ExplodedStrokeDiagnosis, RecoveredVirtualText, StrokeOcrConfig,
