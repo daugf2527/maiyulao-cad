@@ -322,6 +322,38 @@ fn validate_candidate_with_ext(
     }
 }
 
+/// Lexically resolve `.`/`..` in an absolute path and test containment within `root`
+/// without touching the filesystem (never leaks target existence).
+fn absolute_path_within_root(abs_normalized: &str, root: &Path) -> bool {
+    use std::path::Component;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in Path::new(abs_normalized).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::Prefix(_) => {}
+        }
+    }
+    let mut root_segs: Vec<std::ffi::OsString> = Vec::new();
+    for comp in root.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                root_segs.pop();
+            }
+            Component::Normal(seg) => root_segs.push(seg.to_os_string()),
+            Component::Prefix(_) => {}
+        }
+    }
+    let root_count = root_segs.len();
+    stack.len() >= root_count && stack[..root_count] == root_segs[..]
+}
+
 fn resolve_external_path_inner(
     raw_path: &str,
     parent_path: &Path,
@@ -362,8 +394,22 @@ fn resolve_external_path_inner(
         }
     }
 
-    let missed = if matches!(policy, XrefSandboxPolicy::StrictDir(_)) && normalized.starts_with('/') {
-        "sandbox_absolute"
+    let missed = if normalized.starts_with('/') {
+        // An absolute path only violates the sandbox when it escapes the sandbox
+        // root; a path inside the root that simply does not exist is a missing
+        // file, not a sandbox block — mislabelling it sends users debugging
+        // sandbox configuration when the xref file is just absent. `..` segments
+        // are resolved lexically first so `/root/../outside` cannot fake containment.
+        match policy {
+            XrefSandboxPolicy::StrictDir(root) => {
+                if absolute_path_within_root(&normalized, root) {
+                    "unresolved"
+                } else {
+                    "sandbox_absolute"
+                }
+            }
+            _ => "unresolved",
+        }
     } else {
         "unresolved"
     };
@@ -1838,6 +1884,20 @@ pub fn for_each_polyline_chunk<T: Copy, F>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_absolute_path_within_root_lexical() {
+        use std::path::PathBuf;
+        let root = PathBuf::from("/tmp/xref_test");
+        assert!(super::absolute_path_within_root("/tmp/xref_test/missing.dxf", &root));
+        assert!(super::absolute_path_within_root("/tmp/xref_test/sub/deep.dxf", &root));
+        assert!(!super::absolute_path_within_root("/tmp/other_x/x.dxf", &root));
+        // `/root/../outside` must not fake containment
+        assert!(!super::absolute_path_within_root("/tmp/xref_test/../other_x/x.dxf", &root));
+        assert!(super::absolute_path_within_root("/tmp/xref_test/./x.dxf", &root));
+        // sibling dir sharing a name prefix is not containment
+        assert!(!super::absolute_path_within_root("/tmp/xref_test2/x.dxf", &root));
+    }
+
     use super::*;
     use acadrust::entities::{
         EntityCommon, ExtendedEntity, Face3D, InvisibleEdgeFlags, Mesh, PolyfaceFace,
