@@ -63,6 +63,43 @@ pub struct SymbolMatchOutcome {
     pub matches: Vec<SymbolMatchItem>,
 }
 
+/// Query cursors are separate from the legacy match-symbol and Python output.
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolMatchPage {
+    #[serde(flatten)]
+    pub outcome: SymbolMatchOutcome,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
+}
+
+impl SymbolMatchOutcome {
+    /// Page only after suppression and deterministic ranking. A capped search
+    /// can still be partial on its last page without a usable next cursor.
+    fn into_page(mut self, offset: usize, limit: usize) -> SymbolMatchPage {
+        debug_assert_eq!(self.matches.len(), self.total_matches);
+        let offset = offset.min(self.total_matches);
+        let cap = if limit == 0 {
+            MAX_RETURNED_MATCHES
+        } else {
+            limit.min(MAX_RETURNED_MATCHES)
+        };
+        self.matches.drain(..offset);
+        self.matches.truncate(cap);
+        for (idx, item) in self.matches.iter_mut().enumerate() {
+            item.index = offset + idx + 1;
+        }
+        self.returned = self.matches.len();
+        let end = offset + self.returned;
+        let next_offset = (end < self.total_matches).then_some(end);
+        self.truncated |= next_offset.is_some();
+        SymbolMatchPage {
+            outcome: self,
+            offset,
+            next_offset,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Seg2 {
     a: [f64; 2],
@@ -367,6 +404,18 @@ pub fn match_symbol_in_ir(
     allow_mirror: bool,
     layers: &[String],
     limit: usize,
+) -> Result<SymbolMatchOutcome, String> {
+    let matches = ranked_matches(ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;
+    Ok(matches.into_page(0, limit).outcome)
+}
+
+fn ranked_matches(
+    ir: &RichSceneIR,
+    sample_bbox: [f64; 4],
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
 ) -> Result<SymbolMatchOutcome, String> {
     if !sample_bbox.iter().all(|v| v.is_finite()) {
         return Err("InvalidBBox: sample_bbox must contain finite coordinates".to_string());
@@ -856,17 +905,6 @@ pub fn match_symbol_in_ir(
     });
 
     let total_matches = kept.len();
-    let eff_limit = if limit == 0 {
-        MAX_RETURNED_MATCHES
-    } else {
-        limit.min(MAX_RETURNED_MATCHES)
-    };
-    let truncated = capped || total_matches > eff_limit;
-    kept.truncate(eff_limit);
-    for (idx, item) in kept.iter_mut().enumerate() {
-        item.index = idx + 1;
-    }
-
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
     Ok(SymbolMatchOutcome {
         ok: true,
@@ -883,8 +921,8 @@ pub fn match_symbol_in_ir(
         allow_scale,
         allow_mirror,
         total_matches,
-        returned: kept.len(),
-        truncated,
+        returned: total_matches,
+        truncated: capped,
         degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
         matches: kept,
     })
@@ -903,6 +941,27 @@ pub fn match_symbol_file_rs(
     layers: &[String],
     limit: usize,
 ) -> Result<SymbolMatchOutcome, String> {
+    let page = match_symbol_file_paged_rs(
+        path_str, sample_bbox, layout_arg, auto_rotate, min_score, allow_scale, allow_mirror,
+        layers, 0, limit,
+    )?;
+    Ok(page.outcome)
+}
+
+/// Match a file and return a page of globally ranked symbols.
+#[allow(clippy::too_many_arguments)]
+pub fn match_symbol_file_paged_rs(
+    path_str: &str,
+    sample_bbox: [f64; 4],
+    layout_arg: &str,
+    auto_rotate: bool,
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
+    offset: usize,
+    limit: usize,
+) -> Result<SymbolMatchPage, String> {
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
@@ -931,7 +990,8 @@ pub fn match_symbol_file_rs(
             truncated: false,
             degraded_reasons: vec!["empty_drawing"],
             matches: Vec::new(),
-        });
+        }
+        .into_page(offset, limit));
     };
     let span = (sb.2 - sb.0).abs().max((sb.3 - sb.1).abs()).max(1.0);
     let opts = RichBuildOptions {
@@ -948,15 +1008,8 @@ pub fn match_symbol_file_rs(
         layer_filter: None,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
-    match_symbol_in_ir(
-        &ir,
-        sample_bbox,
-        min_score,
-        allow_scale,
-        allow_mirror,
-        layers,
-        limit,
-    )
+    let matches = ranked_matches(&ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;
+    Ok(matches.into_page(offset, limit))
 }
 
 #[cfg(test)]
@@ -1070,6 +1123,29 @@ mod tests {
             .matches
             .iter()
             .any(|m| (m.center[0] - 500.0).abs() < 4.0 && m.mirrored));
+    }
+
+    #[test]
+    fn symbol_page_cap_and_search_cap_are_independent() {
+        let mut doc = CadDocument::new();
+        for i in 0..=MAX_CANDIDATE_HYPOTHESES {
+            let mut circle = Circle::default();
+            circle.center = Vector3::new((i % 100) as f64 * 60., (i / 100) as f64 * 60., 0.);
+            circle.radius = 3.;
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let ranked = ranked_matches(&ir, [-5., -5., 5., 5.], 0.85, false, false, &[]).unwrap();
+        assert_eq!(ranked.total_matches, MAX_CANDIDATE_HYPOTHESES);
+        let first = ranked.clone().into_page(0, 0);
+        assert_eq!(first.outcome.returned, MAX_RETURNED_MATCHES);
+        assert_eq!(first.next_offset, Some(MAX_RETURNED_MATCHES));
+        let last = ranked.into_page(MAX_RETURNED_MATCHES, usize::MAX);
+        assert_eq!(last.outcome.matches[0].index, MAX_RETURNED_MATCHES + 1);
+        assert_eq!(last.next_offset, None);
+        assert!(last.outcome.truncated);
+        assert_eq!(last.outcome.degraded_reasons, ["hypothesis_cap_reached"]);
     }
 
     #[test]

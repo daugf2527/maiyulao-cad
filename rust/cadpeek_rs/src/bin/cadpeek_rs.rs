@@ -35,7 +35,7 @@ use _rust_core::scene_ir::{
     query_layouts_paged, QueryPage,
 };
 use _rust_core::svg_labels::export_svg_with_font;
-use _rust_core::symbol_match::match_symbol_file_rs;
+use _rust_core::symbol_match::match_symbol_file_paged_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use _rust_core::v7_bridge::{self, finalize_measure_json};
 use _rust_core::{
@@ -2461,11 +2461,12 @@ fn execute_match_symbol_cmd(
     min_score: f64,
     allow_scale: bool,
     allow_mirror: bool,
+    offset: usize,
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
     let (x0, y0, x1, y1) = parse_bbox4(sample_bbox_str)?;
-    let res = match_symbol_file_rs(
+    let res = match_symbol_file_paged_rs(
         file,
         [x0, y0, x1, y1],
         layout,
@@ -2474,8 +2475,10 @@ fn execute_match_symbol_cmd(
         allow_scale,
         allow_mirror,
         layers,
+        offset,
         limit,
-    )?;
+    )?
+    .outcome;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -3182,7 +3185,7 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 if json {
                     let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
-                    let res = match_symbol_file_rs(
+                    let res = match_symbol_file_paged_rs(
                         &file,
                         [x0, y0, x1, y1],
                         &layout,
@@ -3191,6 +3194,7 @@ fn run() -> Result<(), String> {
                         allow_scale,
                         allow_mirror,
                         &layers,
+                        offset,
                         limit,
                     )?;
                     let mut val = serde_json::to_value(&res)
@@ -3211,6 +3215,7 @@ fn run() -> Result<(), String> {
                         min_score,
                         allow_scale,
                         allow_mirror,
+                        offset,
                         limit,
                         false,
                     )?;
@@ -3461,6 +3466,7 @@ fn run() -> Result<(), String> {
                 min_score,
                 allow_scale,
                 allow_mirror,
+                0,
                 limit,
                 json,
             )?;

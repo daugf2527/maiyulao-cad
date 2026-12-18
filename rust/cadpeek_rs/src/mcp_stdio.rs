@@ -22,7 +22,7 @@ use crate::scene_ir::{
     query_layouts_paged, QueryPage,
 };
 use crate::svg_labels::export_svg_with_font;
-use crate::symbol_match::match_symbol_file_rs;
+use crate::symbol_match::match_symbol_file_paged_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use crate::v7_bridge;
 use crate::{
@@ -964,7 +964,7 @@ fn dispatch_tool(
         // 7 orthogonal core tools
         "cad_inspect" => tool_cad_inspect(args, config).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
-        "cad_match_symbol" => tool_cad_match_symbol(args).map(|v| (v, None)),
+        "cad_match_symbol" => tool_cad_match_symbol(args, None).map(|v| (v, None)),
         "cad_axes" => tool_cad_axes(args).map(|v| (v, None)),
         "cad_cross_check" => tool_cad_cross_check(args).map(|v| (v, None)),
         "cad_overlay_check" => tool_cad_overlay_check(args).map(|v| (v, None)),
@@ -1472,7 +1472,7 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&out).map_err(|e| format!("Failed serializing search result: {e}"))
 }
 
-fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
+fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1487,7 +1487,7 @@ fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let res = match_symbol_file_rs(
+    let page = match_symbol_file_paged_rs(
         file,
         [sample_bb.0, sample_bb.1, sample_bb.2, sample_bb.3],
         layout,
@@ -1496,9 +1496,15 @@ fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
         allow_scale,
         allow_mirror,
         &layers,
+        offset.unwrap_or_default(),
         limit,
     )?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing symbol_match result: {e}"))
+    let result = if offset.is_some() {
+        serde_json::to_value(&page)
+    } else {
+        serde_json::to_value(&page.outcome)
+    };
+    result.map_err(|e| format!("Failed serializing symbol_match result: {e}"))
 }
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value,String> {
@@ -1596,7 +1602,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
             offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
         })?
     } else if has_like {
-        tool_cad_match_symbol(args)?
+        tool_cad_match_symbol(args, Some(opt_usize(args, "offset", 0)))?
     } else {
         tool_cad_query_inner(args, types, has_instances, aggregate)?
     };
