@@ -249,6 +249,9 @@ pub(super) fn add_item(
                 let s = positive(scale.unwrap_or(1.), "scale")?;
                 (s, s)
             };
+            if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
+                return Err("scale is below the CAD writer minimum".into());
+            }
             let mut reference = acadrust::entities::Insert::new(name, point(at))
                 .with_scale(sx, sy, 1.)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
