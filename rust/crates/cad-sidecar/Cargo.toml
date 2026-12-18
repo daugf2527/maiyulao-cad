@@ -9,7 +9,6 @@ description = "L3 sidecar orchestration for maiyulao-cad: multi-sheet ProjectIR 
 [dependencies]
 acadrust = { workspace = true }
 cad-kernel = { path = "../cad-kernel" }
-regex = { workspace = true }
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

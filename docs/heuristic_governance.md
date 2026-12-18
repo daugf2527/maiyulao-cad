@@ -10,9 +10,10 @@ To prevent overfitting to any single drawing standard, design institute template
   - Must rely on geometric, topological, and CAD format-standard signals (`$INSUNITS`, PSLG/grid topology, true `(rowspan, colspan)` cell spans, CAD text-height rank, dominant text orientation, scale-relative tolerances normalized to `med_h` or sheet diagonal).
 - **Allowlisted Format-Standard Unit / Drafting-Modifier Parsers**:
   - `format_units.rs` (`<= 47` literals) + `topology.rs` (`<= 7` literals) — strictly capped at `<= 55` combined CJK literals, paired with EN/ISO equivalents (`mm`/`cm`/`m`, `EQ`/`TYP`/`SYM`/`REF`/`AREA`) and fail-closed conflict rejection (`conflicting_unit_notes`).
-- **Domain Layer (`src/domains/titleblock.rs`, `aec.rs`, `aec_rooms.rs`, `tarch.rs`, `mcad.rs`, `arrow_attr.rs`)**:
+- **Domain Layer (`src/domains/titleblock.rs`, `aec.rs`, `aec_rooms.rs`, `tarch.rs`, `mcad.rs`, `arrow_attr.rs`, `project_lexicon.rs`)**:
   - Owns all multilingual (ZH/EN/DE/JA/KO) label/boilerplate tables and vertical-industry semantics, consumed read-only via hooks.
-  - **Unified Ablation Switch**: `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`, and `MAIYULAO_NO_TITLEBLOCK_LEXICON=1` are unified to a single predicate (`domains::titleblock::lexicon_ablation_enabled()`) with **0/132** byte-level divergence on `dev`.
+  - **Unified Ablation Switch**: `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`, and `MAIYULAO_NO_TITLEBLOCK_LEXICON=1` are unified to a single predicate (`cad_kernel::domain_lexicons_disabled()`) with **0/132** byte-level divergence on `dev`.
+  - **Sidecar project graph**: `rust/crates/cad-sidecar/src/project_graph.rs` holds no lexicon or regex; its title-metadata, discipline, sheet-role, design-parameter, schedule, equipment, detail-callout and plan-tag heuristics are injected from `domains/project_lexicon.rs` via `register_project_lexicon_hooks` and switched off by the same switch (CI `[SIDECAR-LEXICON]`).
   - **Verified Ablation Gate (`dev`, `n=132` with title block)**: `drawing_title_candidate` recall is **96.21%** with domain lexicons enabled and **94.70%** with all domain lexicons disabled (**1.52pp drop**, well inside the `<= 10.0pp` gate).
 
 ## 2. Pull-Request Entry Gate for New Heuristics
@@ -33,6 +34,7 @@ Automated AST/source scan of `rust/cadpeek_rs/src/` (excluding comments and `#[c
 | `domains/aec.rs` | 27 (26) | AEC axis grid, rebar PUA decoder, seismic grade & door/window pack | **Allowed (`domains/`)** — opt-in domain pack |
 | `domains/mcad.rs` | 4 (4) | Chamfer angle unit (`°`/`度`) & mechanical tolerance notes | **Allowed (`domains/`)** — opt-in domain pack |
 | `domains/arrow_attr.rs` | 1 (1) | Leader callout attribute domain helper | **Allowed (`domains/`)** — opt-in domain pack |
+| `domains/project_lexicon.rs` | 42 (29) | Project-graph title labels, discipline prefixes, sheet roles, design-parameter / schedule / detail-callout lexicon (moved out of `cad-sidecar` in v11.4; not in the 2026-12-11 total above) | **Allowed (`domains/`)** — injected via `register_project_lexicon_hooks`, unified ablation switch |
 | `format_units.rs` | 47 (28) | Format-standard unit declaration & `$DIMPOST` parsers (extracted out of `lib.rs`) | **CI-capped (`format_units.rs + topology.rs <= 55`)**; paired with EN equivalents + fail-closed conflict rejection |
 | `topology.rs` | 7 (7) | Standard drafting dimension modifiers (`均分`/`等分`/`对称`/`参考`) & claimed-area (`面积`) | **CI-capped (`format_units.rs + topology.rs <= 55`)**; paired with EN `EQ`/`TYP`/`SYM`/`REF`/`AREA` |
 | `bin/cadpeek_rs.rs`, `cli_schema.rs`, `mcp_stdio.rs` | 3 (3) | CLI/MCP user-facing help descriptions | **Allowed (docs-only)** — zero runtime branching |

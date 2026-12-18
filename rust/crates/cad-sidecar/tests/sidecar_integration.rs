@@ -1,20 +1,17 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use acadrust::entities::{
-    Arc, Circle, Insert, Line, LwPolyline, LwVertex, MText, TableBuilder, Text,
-};
-use acadrust::sheet_set::{LayoutReference, SheetSetDatabase};
+use acadrust::entities::{Arc, Circle, Insert, Line, LwPolyline, LwVertex, MText, Text};
 use acadrust::tables::{BlockRecord, Layer};
 use acadrust::types::{Color, DxfVersion, Vector2, Vector3};
-use acadrust::{CadDocument, DxfWriter, EntityType};
+use acadrust::{CadDocument, EntityType};
 
 use cad_sidecar::accore_bridge::{
     build_accore_invocation, execute_accore_invocation, validate_plugin_path, AccoreBridgeConfig,
     AccoreBridgeError, HostKind, PluginKind,
 };
 use cad_sidecar::lisp_probe::{eval_autolisp, eval_autolisp_with_config, LispConfig, LispError, LispValue};
-use cad_sidecar::project_graph::{ContradictionKind, ProjectGraph};
+use cad_sidecar::project_graph::ProjectGraph;
 use cad_sidecar::stroke_ocr::{
     detect_exploded_stroke_text, StrokeOcrConfig, StrokeOcrError, StrokeOcrSidecarClient,
 };
@@ -57,8 +54,10 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
 // 1. ProjectIR Multi-Sheet Join Tests
 // ============================================================================
 
+/// Without registered lexicon hooks (the domain layer registers them in the maiyulao-cad package),
+/// the sidecar reduces sheets to structure only.
 #[test]
-fn test_project_graph_general_notes_and_schedules() {
+fn project_graph_without_registered_lexicon_is_structure_only() {
     let mut notes = CadDocument::new();
     add_text(&mut notes, "图号: S-01", 800.0, 20.0, 5.0, "TB");
     add_text(&mut notes, "图名: 结构设计总说明", 800.0, 40.0, 8.0, "TB");
@@ -67,258 +66,21 @@ fn test_project_graph_general_notes_and_schedules() {
     add_text(&mut notes, "2. 受力钢筋采用 HRB400E，构造筋采用 HPB300。", 20.0, 485.0, 4.0, "NOTE");
     add_text(&mut notes, "3. 本工程框架抗震等级：二级。", 20.0, 470.0, 4.0, "NOTE");
     add_text(&mut notes, "4. 预埋件未注公差按 GB/T 1804-m 执行。", 20.0, 455.0, 4.0, "NOTE");
+    add_text(&mut notes, "DETAIL 3 / J-05", 20.0, 440.0, 4.0, "NOTE");
+    add_text(&mut notes, "M1021", 20.0, 425.0, 4.0, "NOTE");
 
-    let mut sched = CadDocument::new();
-    add_text(&mut sched, "图号: A-02", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut sched, "图名: 门窗表与设备表", 800.0, 40.0, 8.0, "TB");
-    let tbl = TableBuilder::new(3, 5)
-        .cell_text(0, 0, "编号")
-        .cell_text(0, 1, "洞口尺寸")
-        .cell_text(0, 2, "防火等级")
-        .cell_text(0, 3, "数量")
-        .cell_text(0, 4, "备注")
-        .cell_text(1, 0, "M1021")
-        .cell_text(1, 1, "1000x2100")
-        .cell_text(1, 2, "乙级")
-        .cell_text(1, 3, "4")
-        .cell_text(1, 4, "防盗防火门")
-        .cell_text(2, 0, "1#TR")
-        .cell_text(2, 1, "干式变压器")
-        .cell_text(2, 2, "630kVA")
-        .cell_text(2, 3, "1")
-        .cell_text(2, 4, "配电室")
-        .build();
-    sched.add_entity(EntityType::Table(Box::new(tbl))).expect("add table");
-
-    let graph = ProjectGraph::from_documents(&[("S-01.dxf", &notes), ("A-02.dxf", &sched)]);
-    assert_eq!(graph.sheets.len(), 2);
-
-    let vals: Vec<(&str, &str)> = graph
-        .global_design_params
-        .iter()
-        .map(|p| (p.category.as_str(), p.value.as_str()))
-        .collect();
-    assert!(vals.contains(&("concrete_grade", "C35")));
-    assert!(vals.contains(&("rebar_grade", "HRB400E")));
-    assert!(vals.contains(&("seismic_grade", "二级")));
-    assert!(vals.contains(&("general_tolerance", "GB/T1804-m")));
-
-    let door = graph
-        .schedule_definitions
-        .iter()
-        .find(|d| d.tag == "M1021")
-        .expect("M1021 schedule def");
-    assert_eq!(door.width_mm, Some(1000.0));
-    assert_eq!(door.height_mm, Some(2100.0));
-    assert_eq!(door.fire_rating.as_deref(), Some("乙级"));
-    assert_eq!(door.quantity, Some(4));
-
-    let tr = graph
-        .schedule_definitions
-        .iter()
-        .find(|d| d.tag == "1#TR")
-        .expect("1#TR equipment def");
-    assert_eq!(tr.kind, "equipment");
-    assert_eq!(tr.spec, "630kVA");
-}
-
-#[test]
-fn graph_uses_only_explicit_sheet_metadata_and_rejects_ambiguous_links() {
-    let mut doc = CadDocument::new();
-    add_text(&mut doc, "Prominent heading", 0.0, 0.0, 50.0, "0");
-    add_text(&mut doc, "DETAIL 9 / J-99", 0.0, 100.0, 4.0, "0");
-    let mut duplicate = CadDocument::new();
-    add_text(&mut duplicate, "DWG NO: J-99", 0.0, 0.0, 5.0, "0");
-    let graph = ProjectGraph::from_documents(&[
-        ("A-123.dxf", &doc), ("one/detail.dxf", &duplicate), ("two/detail.dxf", &duplicate),
-    ]);
-    assert_eq!(graph.sheets.len(), 3);
-    assert!(graph.sheets[0].drawing_no.is_empty());
-    assert!(graph.sheets[0].drawing_title.is_empty());
-    assert!(graph.dangling_callout_refs.iter().any(|r| r.reason == "ambiguous_target_sheet"));
-}
-
-#[test]
-fn test_project_graph_detail_callout_join_and_dangling_refs() {
-    // Plan sheet A-101 referencing:
-    //  1) bubble "3" over "J-05" -> valid (J-05 exists & defines 详图3)
-    //  2) inline "DETAIL 2 / A-201" -> dangling (A-201 exists, but lacks detail 2)
-    //  3) inline "DETAIL 9 / J-99" -> dangling (J-99 missing from project)
-    let mut plan = CadDocument::new();
-    add_text(&mut plan, "DWG NO: A-101", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut plan, "TITLE: 1F FLOOR PLAN", 800.0, 40.0, 8.0, "TB");
-    add_circle(&mut plan, 200.0, 200.0, 15.0, "CALLOUT");
-    add_text(&mut plan, "3", 200.0, 205.0, 4.0, "CALLOUT");
-    add_text(&mut plan, "J-05", 200.0, 193.0, 4.0, "CALLOUT");
-    add_text(&mut plan, "DETAIL 2 / A-201", 350.0, 200.0, 4.0, "CALLOUT");
-    add_text(&mut plan, "DETAIL 9 / J-99", 500.0, 200.0, 4.0, "CALLOUT");
-
-    let mut j05 = CadDocument::new();
-    add_text(&mut j05, "图号: J-05", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut j05, "图名: 节点详图集", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut j05, "详图3 女儿墙防水节点", 100.0, 300.0, 6.0, "DETAIL");
-
-    let mut a201 = CadDocument::new();
-    add_text(&mut a201, "DWG NO: A-201", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut a201, "TITLE: STAIR DETAILS", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut a201, "DETAIL 1 HANDRAIL", 100.0, 300.0, 6.0, "DETAIL");
-
-    let graph = ProjectGraph::from_documents(&[
-        ("A-101.dxf", &plan),
-        ("J-05.dxf", &j05),
-        ("A-201.dxf", &a201),
-    ]);
-
-    assert_eq!(graph.detail_callout_links.len(), 3);
-    let link_j05 = graph
-        .detail_callout_links
-        .iter()
-        .find(|l| l.target_drawing_no == "J-05")
-        .expect("J-05 link");
-    assert!(link_j05.resolved);
-    assert!(link_j05.target_detail_found);
-
-    assert_eq!(graph.dangling_callout_refs.len(), 2);
-    assert!(graph
-        .dangling_callout_refs
-        .iter()
-        .any(|d| d.target_drawing_no == "J-99" && d.reason == "missing_target_sheet"));
-    assert!(graph
-        .dangling_callout_refs
-        .iter()
-        .any(|d| d.target_drawing_no == "A-201"
-            && d.detail_label == "2"
-            && d.reason == "missing_target_detail"));
-}
-
-#[test]
-fn test_project_graph_cross_sheet_equipment_and_door_count_contradictions() {
-    // Master Schedule & System sheet
-    let mut sched = CadDocument::new();
-    add_text(&mut sched, "图号: A-01", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut sched, "图名: 门窗表与配电系统图", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut sched, "编号", 50.0, 400.0, 4.0, "SCHED");
-    add_text(&mut sched, "规格", 150.0, 400.0, 4.0, "SCHED");
-    add_text(&mut sched, "数量", 250.0, 400.0, 4.0, "SCHED");
-    add_text(&mut sched, "M1521", 50.0, 380.0, 4.0, "SCHED");
-    add_text(&mut sched, "1500x2100", 150.0, 380.0, 4.0, "SCHED");
-    add_text(&mut sched, "4", 250.0, 380.0, 4.0, "SCHED");
-    add_text(&mut sched, "T-101 630kVA", 50.0, 340.0, 4.0, "SCHED");
-
-    // 1F Plan: 3 x M1521 + T-101 800kVA (contradicts 630kVA!) + unscheduled M0921
-    let mut plan_1f = CadDocument::new();
-    add_text(&mut plan_1f, "图号: A-101", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut plan_1f, "图名: 1F平面图", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut plan_1f, "M1521", 100.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_1f, "M1521", 200.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_1f, "M1521", 300.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_1f, "M0921", 400.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_1f, "T-101 800kVA", 150.0, 250.0, 4.0, "ELEC");
-
-    // 2F Plan: 3 more x M1521 (total 6 across 1F+2F vs 4 in schedule!)
-    let mut plan_2f = CadDocument::new();
-    add_text(&mut plan_2f, "图号: A-102", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut plan_2f, "图名: 2F平面图", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut plan_2f, "M1521", 100.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_2f, "M1521", 200.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan_2f, "M1521", 300.0, 100.0, 3.0, "DOOR");
-
-    let graph = ProjectGraph::from_documents(&[
-        ("A-01_sched.dxf", &sched),
-        ("A-101_1F.dxf", &plan_1f),
-        ("A-102_2F.dxf", &plan_2f),
-    ]);
-
-    assert_eq!(graph.plan_tag_counts.get("M1521"), Some(&6));
-    assert_eq!(graph.plan_tag_counts.get("M0921"), Some(&1));
-
-    assert!(graph.cross_sheet_contradictions.iter().any(|c| {
-        c.kind == ContradictionKind::EquipmentParameterMismatch
-            && c.tag == "T-101"
-            && c.expected == "630kVA"
-            && c.observed == "800kVA"
-    }));
-    assert!(graph.cross_sheet_contradictions.iter().any(|c| {
-        c.kind == ContradictionKind::SchedulePlanCountMismatch && c.tag == "M1521"
-    }));
-    assert!(graph.cross_sheet_contradictions.iter().any(|c| {
-        c.kind == ContradictionKind::ScheduleMissingTag && c.tag == "M0921"
-    }));
-}
-
-#[test]
-fn test_project_graph_from_directory_and_dst_sheet_set() {
-    // Exercise a bare filename without changing the parallel test harness's cwd.
-    if std::env::var_os("CAD_TEST_BARE_DST").is_some() {
-        let graph = ProjectGraph::from_dst(std::path::Path::new("project.dst")).unwrap();
-        assert_eq!(graph.sheets.len(), 2);
-        assert!(graph.detail_callout_links[0].resolved);
-        return;
+    let graph = ProjectGraph::from_documents(&[("S-01.dxf", &notes)]);
+    assert_eq!(graph.sheets.len(), 1);
+    assert!(graph.global_design_params.is_empty(), "{:?}", graph.global_design_params);
+    assert!(graph.schedule_definitions.is_empty(), "{:?}", graph.schedule_definitions);
+    assert!(graph.detail_callout_links.is_empty(), "{:?}", graph.detail_callout_links);
+    assert!(graph.cross_sheet_contradictions.is_empty(), "{:?}", graph.cross_sheet_contradictions);
+    assert!(graph.plan_tag_counts.is_empty(), "{:?}", graph.plan_tag_counts);
+    for sheet in &graph.sheets {
+        assert_eq!(sheet.role, "unknown");
+        assert_eq!(sheet.discipline, "general");
+        assert!(sheet.drawing_no.is_empty() && sheet.drawing_title.is_empty() && sheet.scale.is_none());
     }
-    let dir = make_temp_dir("cad_sidecar_proj");
-    let dxf1 = dir.join("plan_1f.dxf");
-    let dxf2 = dir.join("detail_j05.dxf");
-    let dst_path = dir.join("project.dst");
-
-    let mut doc1 = CadDocument::new();
-    add_text(&mut doc1, "DETAIL 3 / J-05", 100.0, 100.0, 5.0, "CALLOUT");
-    DxfWriter::new(&doc1).write_to_file(&dxf1).expect("write dxf1");
-
-    let mut doc2 = CadDocument::new();
-    add_text(&mut doc2, "详图3 防火封堵", 100.0, 100.0, 5.0, "DETAIL");
-    DxfWriter::new(&doc2).write_to_file(&dxf2).expect("write dxf2");
-
-    // Create an encrypted Autodesk .dst sheet set via acadrust::sheet_set::SheetSetDatabase
-    let mut db = SheetSetDatabase::new("TestProject", "Integration test sheet set");
-    let root_id = db.sheet_set().id().to_string();
-    let s1 = db
-        .add_sheet(&root_id, "A-101", "First Floor Plan", "")
-        .expect("add s1");
-    db.set_layout_reference(
-        &s1,
-        "Layout",
-        &LayoutReference {
-            file_name: dxf1.to_string_lossy().into_owned(),
-            name: "Model".to_string(),
-            handle: String::new(),
-        },
-    );
-    let s2 = db
-        .add_sheet(&root_id, "J-05", "Firestop Details", "")
-        .expect("add s2");
-    db.set_layout_reference(
-        &s2,
-        "Layout",
-        &LayoutReference {
-            file_name: dxf2.to_string_lossy().into_owned(),
-            name: "Model".to_string(),
-            handle: String::new(),
-        },
-    );
-    db.write(dst_path.to_str().expect("utf8"))
-        .expect("write dst");
-
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "test_project_graph_from_directory_and_dst_sheet_set"])
-        .env("CAD_TEST_BARE_DST", "1")
-        .current_dir(&dir)
-        .status()
-        .unwrap();
-    assert!(child.success());
-
-    let graph = ProjectGraph::from_dst(&dst_path).expect("from_dst");
-    assert_eq!(graph.sheets.len(), 2);
-    assert!(graph.sheets.iter().any(|s| s.drawing_no == "A-101"));
-    assert!(graph.sheets.iter().any(|s| s.drawing_no == "J-05"));
-    assert_eq!(graph.detail_callout_links.len(), 1);
-    assert!(graph.detail_callout_links[0].resolved);
-    assert!(graph.dangling_callout_refs.is_empty());
-
-    let dir_graph = ProjectGraph::from_directory(&dir).expect("from_directory");
-    assert_eq!(dir_graph.sheets.len(), 2);
-    assert!(dir_graph.dangling_callout_refs.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
@@ -870,75 +632,6 @@ fn test_lisp_overflow_vectors_and_uninserted_block_exclusion() {
         })
         .expect("spawn 2MB stack thread");
     handle.join().expect("2MB stack thread must not overflow");
-}
-
-#[test]
-fn test_project_graph_floor_plan_with_table_and_x_gap_and_uninserted_block() {
-    // Schedule sheet defining M1021 qty = 2
-    let mut sched = CadDocument::new();
-    add_text(&mut sched, "图号: A-01", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut sched, "图名: 门窗表", 800.0, 40.0, 8.0, "TB");
-    let sched_tbl = TableBuilder::new(2, 3)
-        .cell_text(0, 0, "编号")
-        .cell_text(0, 1, "洞口尺寸")
-        .cell_text(0, 2, "数量")
-        .cell_text(1, 0, "M1021")
-        .cell_text(1, 1, "1000x2100")
-        .cell_text(1, 2, "2")
-        .build();
-    sched
-        .add_entity(EntityType::Table(Box::new(sched_tbl)))
-        .expect("sched table");
-    // Add an unrelated text 50m away at same Y in sched to ensure horizontal X-gap split works
-    add_text(&mut sched, "M1521", 50.0, 300.0, 4.0, "SCHED");
-    add_text(&mut sched, "1800x2400", 50_000.0, 300.0, 4.0, "SCHED");
-
-    // Plan sheet A-02_floor1_plan.dxf with "一层平面图" + 2 M1021 doors + 1 native Table + uninserted block
-    let mut plan = CadDocument::new();
-    add_text(&mut plan, "图号: A-02", 800.0, 20.0, 5.0, "TB");
-    add_text(&mut plan, "图名: 一层平面图", 800.0, 40.0, 8.0, "TB");
-    add_text(&mut plan, "M1021", 100.0, 100.0, 3.0, "DOOR");
-    add_text(&mut plan, "M1021", 200.0, 100.0, 3.0, "DOOR");
-    let small_tbl = TableBuilder::new(2, 2)
-        .cell_text(0, 0, "图例")
-        .cell_text(0, 1, "说明")
-        .cell_text(1, 0, "防火区")
-        .cell_text(1, 1, "一区")
-        .build();
-    plan.add_entity(EntityType::Table(Box::new(small_tbl)))
-        .expect("plan small table");
-
-    let mut ghost_door = Text::new();
-    ghost_door.value = "M1021".to_string();
-    ghost_door.insertion_point = Vector3::new(0.0, 0.0, 0.0);
-    ghost_door.height = 3.0;
-    add_entity_to_uninserted_block(&mut plan, "UNUSED_DOOR_TEMPLATE", EntityType::Text(ghost_door));
-
-    let graph = ProjectGraph::from_documents(&[
-        ("A-01_schedule.dxf", &sched),
-        ("A-02_floor1_plan.dxf", &plan),
-    ]);
-    let plan_rec = graph
-        .sheets
-        .iter()
-        .find(|s| s.drawing_no == "A-02")
-        .expect("A-02 sheet");
-    assert_eq!(plan_rec.role, "plan");
-    assert_eq!(graph.plan_tag_counts.get("M1021"), Some(&2));
-    assert!(
-        !graph
-            .schedule_definitions
-            .iter()
-            .any(|d| d.tag == "M1521" && d.width_mm == Some(1800.0)),
-        "X-gap > 25*median_height must split unrelated row texts"
-    );
-    assert!(
-        !graph
-            .cross_sheet_contradictions
-            .iter()
-            .any(|c| c.tag == "M1021"),
-        "2 doors on plan matching qty=2 in schedule must produce zero contradictions"
-    );
 }
 
 #[test]

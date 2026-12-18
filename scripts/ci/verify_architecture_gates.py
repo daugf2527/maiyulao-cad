@@ -11,7 +11,9 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
          unit/dim symbols in `format_units.rs` / `topology.rs` and <=3 CLI help descriptions).
        - 0 vendor class prefixes (`TCH_`, `TIANZHENG`, `AECC_`) in pure kernel modules.
     3. Unified ablation switch: no stray private `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN` bypasses
-       outside `domains/titleblock.rs::lexicon_ablation_enabled`.
+       outside `cad_kernel::domain_lexicons_disabled()` (`cad-kernel/src/ablation.rs`), also
+       scanned in `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
+       literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
     4. Release binary size cap: `<= 24.0 MiB` (`25_165_824` bytes) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
@@ -36,6 +38,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO / "rust/cadpeek_rs/src"
 KERNEL_CRATE_ROOT = REPO / "rust/crates/cad-kernel"
+SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
+SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
 MAX_RELEASE_BYTES = int(24.0 * 1024 * 1024)  # 25,165,824 bytes (24.0 MiB)
@@ -194,6 +198,18 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                 if has_cjk(lit):
                     errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
+    # 2a. Sidecar project graph holds no lexicon: 0 CJK literals and 0 regex construction
+    if SIDECAR_PROJECT_GRAPH.exists():
+        rel = str(SIDECAR_PROJECT_GRAPH.relative_to(REPO))
+        for ln, code in strip_tests_and_comments(SIDECAR_PROJECT_GRAPH.read_text(encoding="utf-8")):
+            for lit in STR_LIT_RE.findall(code):
+                if has_cjk(lit):
+                    errors.append(f"[SIDECAR-LEXICON] {rel}:{ln} contains CJK literal {lit!r}")
+            if "Regex::new" in code:
+                errors.append(
+                    f"[SIDECAR-LEXICON] {rel}:{ln} builds a regex; project lexicons belong in rust/cadpeek_rs/src/domains/project_lexicon.rs"
+                )
+
     # 2b. Format-standard CJK + English scope-cue allowlist cap
     fmt_cjk = 0
     for p in (
@@ -274,7 +290,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
         "MAIYULAO_NO_TITLEBLOCK_LEXICON",
     )
-    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src"):
+    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SIDECAR_SRC_ROOT):
         for p in sorted(root_dir.rglob("*.rs")):
             rel = str(p.relative_to(REPO))
             if rel in (

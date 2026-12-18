@@ -1,7 +1,8 @@
 //! cad_sidecar 项目图纯函数归约 API 的契约：编排方注入的权威图号（SheetMeta）原样进入 SheetRecord，
 //! 权威图号缺失时输出 null + drawing_no_reason，永不回退 sidecar 自带的文字正则；.dst 条目经
 //! ProjectGraph::from_summaries_with_dst 并入且不与已加载图纸重复；空图号在 JSON 中写作 null 并可往返。
-//! 夹具为代码构造的内存 CadDocument（只含文字实体），不读写磁盘。
+//! 夹具为代码构造的内存 CadDocument（只含文字实体），不读写磁盘。每个测试先注册本包的项目图词表 hook
+//! （生产路径经 ensure_domain_hooks_registered 注册；hook 是进程级 OnceLock，重复注册无副作用）。
 //! 放置理由：本文件只调用兄弟 crate cad_sidecar 的 pub API，但刻意放在 maiyulao-cad 包内。(1) 本包的
 //! 项目级编排（目录 / .dst 成员归约）是这些 API 的生产调用方，这里固定的是本包依赖的行为；(2) 文档化的
 //! 快速循环 `cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli` 只运行本包
@@ -37,6 +38,7 @@ fn sheet_json(graph: &ProjectGraph, idx: usize) -> Value {
 
 #[test]
 fn meta_drawing_no_is_used_verbatim() {
+    _rust_core::domains::project_lexicon::install_hooks();
     let doc = doc_with_text_drawing_no();
     let meta = SheetMeta {
         drawing_no: Some("X-9".to_string()),
@@ -65,6 +67,7 @@ fn meta_drawing_no_is_used_verbatim() {
 
 #[test]
 fn missing_meta_drawing_no_never_falls_back_to_text_regex() {
+    _rust_core::domains::project_lexicon::install_hooks();
     let doc = doc_with_text_drawing_no();
     let meta = SheetMeta {
         drawing_no_reason: Some("title_block_absent".to_string()),
@@ -87,6 +90,7 @@ fn missing_meta_drawing_no_never_falls_back_to_text_regex() {
 
 #[test]
 fn summaries_with_dst_add_unloaded_sheet_set_entries() {
+    _rust_core::domains::project_lexicon::install_hooks();
     let doc = CadDocument::new();
     let meta = SheetMeta {
         drawing_no: Some("A-101".to_string()),
@@ -117,6 +121,7 @@ fn summaries_with_dst_add_unloaded_sheet_set_entries() {
 
 #[test]
 fn legacy_empty_drawing_no_serializes_null() {
+    _rust_core::domains::project_lexicon::install_hooks();
     let doc = CadDocument::new();
     let graph = ProjectGraph::from_documents(&[("blank.dxf", &doc)]);
     assert_eq!(graph.sheets[0].drawing_no, "");
@@ -126,6 +131,7 @@ fn legacy_empty_drawing_no_serializes_null() {
 
 #[test]
 fn sheet_record_null_drawing_no_round_trips() {
+    _rust_core::domains::project_lexicon::install_hooks();
     let v = json!({
         "drawing_no": null,
         "drawing_title": "Blank",

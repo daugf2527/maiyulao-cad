@@ -7,6 +7,11 @@
 //! - `schedule_definitions`: door/window/equipment schedule specs & quantities
 //! - `detail_callout_links` & `dangling_callout_refs`: detail index callouts (`3 / J-05`, `DETAIL 3 / A-201`)
 //! - `cross_sheet_contradictions`: equipment/parameter mismatches & schedule-vs-plan count/omission mismatches
+//!
+//! This module holds no keyword list or regex. Title metadata, discipline, sheet role, design
+//! parameters, schedules, equipment tags, detail callouts and plan tags come from the domain
+//! layer through [`register_project_lexicon_hooks`]; when nothing is registered or domain
+//! lexicons are ablated through the shared `cad_kernel` switch, the graph is structure-only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,7 +22,6 @@ use acadrust::sheet_set::SheetSetDatabase;
 use acadrust::{
     CadDocument, DwgReadOptions, DwgReader, DxfReader, DxfReaderConfiguration, EntityType,
 };
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Errors produced while loading or assembling a [`ProjectGraph`].
@@ -83,7 +87,7 @@ impl SheetRecord {
             drawing_title: drawing_title.to_string(),
             scale: None,
             file_path: file_path.to_string(),
-            discipline: infer_discipline(drawing_no, drawing_title),
+            discipline: sheet_discipline(drawing_no, drawing_title),
             role: "dst_entry".to_string(),
             drawing_no_reason: None,
             drawing_no_source,
@@ -109,7 +113,8 @@ pub struct DrawingNoSource {
 /// - `drawing_no_reason`: required when `drawing_no` is `None`
 ///   (`"title_block_absent"` | `"title_block_conflict"`).
 /// - `drawing_no_source`: the layout/frame or sheet set the value came from.
-/// - `drawing_title` / `scale`: `None` keeps the sidecar's legacy extraction (title and scale only).
+/// - `drawing_title` / `scale`: `None` keeps the title and scale read by the registered
+///   `title_metadata` hook (empty title / no scale when no hook is registered or lexicons are ablated).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SheetMeta {
     pub drawing_no: Option<String>,
@@ -131,7 +136,7 @@ fn deserialize_null_as_empty<'de, D: serde::Deserializer<'de>>(de: D) -> Result<
     Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
 }
 
-/// A project-wide engineering parameter extracted from General Notes / 设计总说明.
+/// A project-wide engineering parameter extracted from general-notes sheets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GlobalDesignParam {
     pub category: String,
@@ -224,39 +229,114 @@ pub struct ProjectGraph {
     pub degraded_reasons: Vec<String>,
 }
 
+/// One text line of a sheet (TEXT, MTEXT line, attribute), sorted `y` desc, `x` asc, text.
 #[derive(Debug, Clone)]
-struct TextItem {
-    text: String,
-    x: f64,
-    y: f64,
-    height: f64,
-    #[allow(dead_code)]
-    layer: String,
+pub struct SheetText {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub height: f64,
+    pub layer: String,
 }
 
-#[derive(Debug, Clone)]
-struct CircleItem {
-    cx: f64,
-    cy: f64,
-    r: f64,
+/// A circle of a sheet (candidate detail-callout bubble).
+#[derive(Debug, Clone, Copy)]
+pub struct SheetCircle {
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
 }
 
 #[derive(Debug, Clone)]
 struct ExtractedSheet {
     record: SheetRecord,
-    texts: Vec<TextItem>,
-    circles: Vec<CircleItem>,
+    texts: Vec<SheetText>,
+    circles: Vec<SheetCircle>,
     native_tables: Vec<Vec<Vec<String>>>,
     insert_block_names: Vec<String>,
 }
 
+impl ExtractedSheet {
+    fn facts(&self) -> SheetFacts<'_> {
+        SheetFacts {
+            drawing_no: &self.record.drawing_no,
+            drawing_title: &self.record.drawing_title,
+            role: &self.record.role,
+            texts: &self.texts,
+            circles: &self.circles,
+            native_tables: &self.native_tables,
+            insert_block_names: &self.insert_block_names,
+        }
+    }
+}
+
+/// An equipment tag paired with its rating on one sheet.
 #[derive(Debug, Clone)]
-struct EquipmentMention {
-    tag: String,
-    spec: String,
-    normalized_spec: String,
-    sheet_no: String,
-    is_schedule_or_system: bool,
+pub struct EquipmentMention {
+    pub tag: String,
+    pub spec: String,
+    pub normalized_spec: String,
+    pub sheet_no: String,
+    pub is_schedule_or_system: bool,
+}
+
+/// Structural facts of one sheet handed to the project lexicon hooks.
+pub struct SheetFacts<'a> {
+    pub drawing_no: &'a str,
+    pub drawing_title: &'a str,
+    pub role: &'a str,
+    pub texts: &'a [SheetText],
+    pub circles: &'a [SheetCircle],
+    pub native_tables: &'a [Vec<Vec<String>>],
+    pub insert_block_names: &'a [String],
+}
+
+/// `(detail_label, target_drawing_no, raw_text, location)` of one detail callout.
+pub type DetailCallout = (String, String, String, [f64; 2]);
+
+/// Lexicons and drafting-convention heuristics injected by the domain layer.
+///
+/// The sidecar itself holds no keyword list or regex; without registered hooks (or with
+/// domain lexicons ablated) every sheet reduces to structure only: no drawing number or title
+/// from text, discipline `"general"`, role `"unknown"`, and empty parameter, schedule,
+/// equipment, callout, detail-label and plan-tag lists.
+#[derive(Clone, Copy)]
+pub struct ProjectLexiconHooks {
+    /// `(drawing_no, drawing_title, scale)` read from sheet texts.
+    pub title_metadata: fn(&[SheetText]) -> (String, String, Option<String>),
+    /// Discipline from `(drawing_no, drawing_title)`.
+    pub discipline: fn(&str, &str) -> String,
+    /// Sheet role from `(drawing_title, texts, has_native_table)`.
+    pub sheet_role: fn(&str, &[SheetText], bool) -> String,
+    pub global_params: fn(&SheetFacts<'_>) -> Vec<GlobalDesignParam>,
+    pub schedule_definitions: fn(&SheetFacts<'_>) -> Vec<ScheduleDefinition>,
+    pub equipment_mentions: fn(&SheetFacts<'_>) -> Vec<EquipmentMention>,
+    pub detail_callouts: fn(&SheetFacts<'_>) -> Vec<DetailCallout>,
+    pub defined_detail_labels: fn(&SheetFacts<'_>) -> BTreeSet<String>,
+    pub plan_door_window_tags: fn(&SheetFacts<'_>) -> Vec<String>,
+}
+
+static PROJECT_LEXICON_HOOKS: OnceLock<ProjectLexiconHooks> = OnceLock::new();
+
+/// Register the project lexicon hooks (first registration wins).
+pub fn register_project_lexicon_hooks(hooks: ProjectLexiconHooks) {
+    let _ = PROJECT_LEXICON_HOOKS.set(hooks);
+}
+
+/// Registry boundary: `None` when no hooks are registered or domain lexicons are ablated.
+fn project_lexicon() -> Option<&'static ProjectLexiconHooks> {
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
+    PROJECT_LEXICON_HOOKS.get()
+}
+
+fn sheet_discipline(drawing_no: &str, drawing_title: &str) -> String {
+    project_lexicon().map_or_else(|| "general".to_string(), |h| (h.discipline)(drawing_no, drawing_title))
+}
+
+fn sheet_title_metadata(texts: &[SheetText]) -> (String, String, Option<String>) {
+    project_lexicon().map_or_else(|| (String::new(), String::new(), None), |h| (h.title_metadata)(texts))
 }
 
 impl ProjectGraph {
@@ -505,7 +585,7 @@ fn collect_dst_metadata(
         }
         if !number.is_empty() || !title.is_empty() {
             dst_sheets.push(SheetRecord {
-                discipline: infer_discipline(&number, &title),
+                discipline: sheet_discipline(&number, &title),
                 drawing_no: number,
                 drawing_title: title,
                 scale: None,
@@ -606,7 +686,8 @@ fn normalize_file_key(path: &str) -> String {
     if cfg!(windows) { key.to_ascii_lowercase() } else { key }
 }
 
-fn normalize_sheet_no(raw: &str) -> String {
+/// Normalized drawing-number key (trimmed, upper-case, dashes unified, spaces removed).
+pub fn normalize_sheet_no(raw: &str) -> String {
     raw.trim()
         .to_ascii_uppercase()
         .replace('—', "-")
@@ -623,8 +704,8 @@ fn strip_mtext_formatting(raw: &str) -> String {
 }
 
 struct SheetItems {
-    texts: Vec<TextItem>,
-    circles: Vec<CircleItem>,
+    texts: Vec<SheetText>,
+    circles: Vec<SheetCircle>,
     native_tables: Vec<Vec<Vec<String>>>,
     insert_block_names: Vec<String>,
 }
@@ -656,7 +737,7 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
             EntityType::Text(t) => {
                 let clean = t.value.trim().to_string();
                 if !clean.is_empty() {
-                    texts.push(TextItem {
+                    texts.push(SheetText {
                         text: clean,
                         x: t.insertion_point.x,
                         y: t.insertion_point.y,
@@ -671,7 +752,7 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
                     for (idx, line) in clean.lines().enumerate() {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            texts.push(TextItem {
+                            texts.push(SheetText {
                                 text: trimmed.to_string(),
                                 x: mt.insertion_point.x,
                                 y: mt.insertion_point.y - (idx as f64) * mt.height.abs() * 1.4,
@@ -685,7 +766,7 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
             EntityType::AttributeEntity(attr) => {
                 let clean = attr.value.trim().to_string();
                 if !clean.is_empty() {
-                    texts.push(TextItem {
+                    texts.push(SheetText {
                         text: clean,
                         x: attr.insertion_point.x,
                         y: attr.insertion_point.y,
@@ -700,7 +781,7 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
                 for attr in &ins.attributes {
                     let clean = attr.value.trim().to_string();
                     if !clean.is_empty() {
-                        texts.push(TextItem {
+                        texts.push(SheetText {
                             text: clean,
                             x: attr.insertion_point.x,
                             y: attr.insertion_point.y,
@@ -712,7 +793,7 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
             }
             EntityType::Circle(c) => {
                 if c.radius > 0.0 && c.radius.is_finite() {
-                    circles.push(CircleItem {
+                    circles.push(SheetCircle {
                         cx: c.center.x,
                         cy: c.center.y,
                         r: c.radius,
@@ -764,8 +845,12 @@ fn assemble_sheet(
     scale: Option<String>,
     items: SheetItems,
 ) -> ExtractedSheet {
-    let role = classify_sheet_role(&drawing_title, &items.texts, !items.native_tables.is_empty());
-    let discipline = infer_discipline(&drawing_no, &drawing_title);
+    let has_native_table = !items.native_tables.is_empty();
+    let role = project_lexicon().map_or_else(
+        || "unknown".to_string(),
+        |h| (h.sheet_role)(&drawing_title, &items.texts, has_native_table),
+    );
+    let discipline = sheet_discipline(&drawing_no, &drawing_title);
 
     ExtractedSheet {
         record: SheetRecord {
@@ -791,7 +876,7 @@ fn extract_sheet(
     dst_meta: &BTreeMap<String, (String, String)>,
 ) -> ExtractedSheet {
     let items = collect_sheet_items(doc);
-    let (mut drawing_no, mut drawing_title, scale) = extract_title_metadata(&items.texts);
+    let (mut drawing_no, mut drawing_title, scale) = sheet_title_metadata(&items.texts);
 
     if let Some((dst_no, dst_title)) = (!dst_meta.is_empty())
         .then(|| dst_meta.get(&normalize_file_key(file_path))).flatten() {
@@ -806,171 +891,6 @@ fn extract_sheet(
     assemble_sheet(file_path, drawing_no, drawing_title, scale, items)
 }
 
-fn extract_title_metadata(
-    texts: &[TextItem],
-) -> (String, String, Option<String>) {
-    static RE_DWG_NO: OnceLock<Regex> = OnceLock::new();
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    static RE_SCALE: OnceLock<Regex> = OnceLock::new();
-
-    let re_no = RE_DWG_NO.get_or_init(|| {
-        Regex::new(r"(?i)^(?:图\s*号|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|SHEET\s*NO\.?)\s*[:：=]?\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,24})")
-            .expect("valid regex")
-    });
-    let re_title = RE_TITLE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:图\s*名|DRAWING\s*TITLE|SHEET\s*TITLE|TITLE)\s*[:：=]\s*(.+)")
-            .expect("valid regex")
-    });
-    let re_scale = RE_SCALE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*\b(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)\b")
-            .expect("valid regex")
-    });
-
-    let mut drawing_no: Option<String> = None;
-    let mut drawing_title: Option<String> = None;
-    let mut scale: Option<String> = None;
-
-    for (idx, item) in texts.iter().enumerate() {
-        let s = item.text.trim();
-        if drawing_no.is_none() {
-            if let Some(cap) = re_no.captures(s) {
-                let val = cap[1].trim();
-                if !val.is_empty() && !is_label_keyword(val) {
-                    drawing_no = Some(val.to_string());
-                }
-            } else if is_dwg_no_label(s) {
-                if let Some(adj) = find_right_or_below_value(texts, idx) {
-                    drawing_no = Some(adj);
-                }
-            }
-        }
-        if drawing_title.is_none() {
-            if let Some(cap) = re_title.captures(s) {
-                let val = cap[1].trim();
-                if !val.is_empty() {
-                    drawing_title = Some(val.to_string());
-                }
-            } else if is_title_label(s) {
-                if let Some(adj) = find_right_or_below_value(texts, idx) {
-                    drawing_title = Some(adj);
-                }
-            }
-        }
-        if scale.is_none() {
-            if let Some(cap) = re_scale.captures(s) {
-                scale = Some(cap[1].replace(' ', ""));
-            }
-        }
-    }
-
-    (drawing_no.unwrap_or_default(), drawing_title.unwrap_or_default(), scale)
-}
-
-fn is_dwg_no_label(s: &str) -> bool {
-    let up = s.trim().trim_end_matches([':', '：']).to_ascii_uppercase();
-    matches!(
-        up.as_str(),
-        "图号" | "图 号" | "DWG NO" | "DWG NO." | "DRAWING NO" | "DRAWING NO." | "SHEET NO"
-    )
-}
-
-fn is_title_label(s: &str) -> bool {
-    let up = s.trim().trim_end_matches([':', '：']).to_ascii_uppercase();
-    matches!(
-        up.as_str(),
-        "图名" | "图 名" | "图纸名称" | "TITLE" | "DRAWING TITLE" | "SHEET TITLE"
-    )
-}
-
-fn is_label_keyword(s: &str) -> bool {
-    is_dwg_no_label(s) || is_title_label(s) || matches!(s.trim(), "比例" | "SCALE" | "日期" | "DATE")
-}
-
-fn find_right_or_below_value(texts: &[TextItem], label_idx: usize) -> Option<String> {
-    let lbl = &texts[label_idx];
-    let h = lbl.height;
-    if !h.is_finite() || h <= 0.0 { return None; }
-    // Prefer same-row text to the right, then directly below.
-    let right = texts
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            *i != label_idx
-                && (t.y - lbl.y).abs() <= h * 1.5
-                && t.x > lbl.x
-                && (t.x - lbl.x) <= h * 40.0
-        })
-        .min_by(|a, b| a.1.x.total_cmp(&b.1.x));
-    if let Some((_, t)) = right {
-        return (!is_label_keyword(&t.text)).then(|| t.text.clone());
-    }
-    let below = texts
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            *i != label_idx
-                && (t.x - lbl.x).abs() <= h * 8.0
-                && t.y < lbl.y
-                && (lbl.y - t.y) <= h * 4.0
-        })
-        .max_by(|a, b| a.1.y.total_cmp(&b.1.y));
-    below.filter(|(_, t)| !is_label_keyword(&t.text)).map(|(_, t)| t.text.clone())
-}
-
-fn infer_discipline(drawing_no: &str, title: &str) -> String {
-    let up = drawing_no.to_ascii_uppercase();
-    if up.starts_with("A-") || up.starts_with("J-") || up.starts_with("建") || title.contains("建筑")
-    {
-        "architecture".to_string()
-    } else if up.starts_with("S-") || up.starts_with("G-") || up.starts_with("结") || title.contains("结构")
-    {
-        "structure".to_string()
-    } else if up.starts_with("E-") || up.starts_with("电") || title.contains("电气") || title.contains("配电")
-    {
-        "electrical".to_string()
-    } else if up.starts_with("M-") || up.starts_with("暖") || title.contains("暖通") {
-        "hvac".to_string()
-    } else if up.starts_with("P-") || up.starts_with("水") || title.contains("给排水") {
-        "plumbing".to_string()
-    } else {
-        "general".to_string()
-    }
-}
-
-fn classify_sheet_role(title: &str, texts: &[TextItem], has_native_table: bool) -> String {
-    let title_up = title.to_ascii_uppercase();
-    let mut joined = title_up.clone();
-    for t in texts.iter().take(40) {
-        joined.push(' ');
-        joined.push_str(&t.text.to_ascii_uppercase());
-    }
-    let has_schedule_kw = |s: &str| {
-        s.contains("门窗表")
-            || s.contains("DOOR SCHEDULE")
-            || s.contains("WINDOW SCHEDULE")
-            || s.contains("设备表")
-            || s.contains("EQUIPMENT SCHEDULE")
-            || s.contains("材料表")
-            || s.contains("SCHEDULE")
-            || s.contains("系统图")
-            || s.contains("SYSTEM DIAGRAM")
-    };
-    if joined.contains("设计总说明") || joined.contains("GENERAL NOTES") || joined.contains("总说明")
-    {
-        "general_notes".to_string()
-    } else if has_schedule_kw(&title_up) {
-        "schedule".to_string()
-    } else if joined.contains("平面") || joined.contains("PLAN") || joined.contains("LAYOUT") {
-        "plan".to_string()
-    } else if joined.contains("详图") || joined.contains("大样") || joined.contains("DETAIL") {
-        "detail".to_string()
-    } else if has_native_table || has_schedule_kw(&joined) {
-        "schedule".to_string()
-    } else {
-        "unknown".to_string()
-    }
-}
-
 /// Facts needed by cross-sheet joins only. No CAD objects or full text arrays survive.
 pub struct SheetSummary {
     record: SheetRecord,
@@ -978,7 +898,7 @@ pub struct SheetSummary {
     schedules: Vec<ScheduleDefinition>,
     equipment: Vec<EquipmentMention>,
     labels: BTreeSet<String>,
-    callouts: Vec<(String, String, String, [f64; 2])>,
+    callouts: Vec<DetailCallout>,
     plan_tags: Vec<String>,
 }
 
@@ -990,10 +910,11 @@ impl SheetSummary {
     /// Reduce one document using orchestrator-injected authoritative metadata.
     ///
     /// The drawing number comes only from `meta`; when it is absent the record carries
-    /// `drawing_no = ""` (JSON `null`) plus `meta.drawing_no_reason`, never a text-regex guess.
+    /// `drawing_no = ""` (JSON `null`) plus `meta.drawing_no_reason`, never a text-regex guess:
+    /// the drawing number returned by the `title_metadata` hook is always discarded.
     pub fn from_document_with_meta(path: &str, doc: &CadDocument, meta: &SheetMeta) -> Self {
         let items = collect_sheet_items(doc);
-        let (_regex_drawing_no, legacy_title, legacy_scale) = extract_title_metadata(&items.texts);
+        let (_hook_drawing_no, legacy_title, legacy_scale) = sheet_title_metadata(&items.texts);
         let drawing_no = meta
             .drawing_no
             .as_deref()
@@ -1012,24 +933,33 @@ impl SheetSummary {
     }
 
     fn reduce(sheet: ExtractedSheet) -> Self {
-        let mut params = Vec::new();
-        let mut schedules = Vec::new();
-        let mut equipment = Vec::new();
-        extract_global_params(&sheet, &mut params);
-        if sheet.record.role == "schedule" || !sheet.native_tables.is_empty() {
-            extract_schedule_definitions(&sheet, &mut schedules);
-        }
-        extract_equipment_mentions(&sheet, &mut equipment);
-        let plan_tags = if matches!(sheet.record.role.as_str(), "schedule" | "general_notes") {
+        let Some(lex) = project_lexicon() else {
+            return Self {
+                record: sheet.record,
+                params: Vec::new(),
+                schedules: Vec::new(),
+                equipment: Vec::new(),
+                labels: BTreeSet::new(),
+                callouts: Vec::new(),
+                plan_tags: Vec::new(),
+            };
+        };
+        let facts = sheet.facts();
+        let params = (lex.global_params)(&facts);
+        let schedules = if facts.role == "schedule" || !facts.native_tables.is_empty() {
+            (lex.schedule_definitions)(&facts)
+        } else {
+            Vec::new()
+        };
+        let equipment = (lex.equipment_mentions)(&facts);
+        let plan_tags = if matches!(facts.role, "schedule" | "general_notes") {
             Vec::new()
         } else {
-            extract_plan_door_window_tags(&sheet)
+            (lex.plan_door_window_tags)(&facts)
         };
-        Self {
-            labels: collect_defined_detail_labels(&sheet),
-            callouts: extract_detail_callouts(&sheet),
-            record: sheet.record, params, schedules, equipment, plan_tags,
-        }
+        let labels = (lex.defined_detail_labels)(&facts);
+        let callouts = (lex.detail_callouts)(&facts);
+        Self { record: sheet.record, params, schedules, equipment, labels, callouts, plan_tags }
     }
 }
 
@@ -1165,537 +1095,6 @@ fn join_summaries(mut extracted: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) 
     detect_equipment_contradictions(&mut graph, &equipment_mentions);
 
     graph
-}
-
-fn extract_global_params(sh: &ExtractedSheet, out: &mut Vec<GlobalDesignParam>) {
-    static RE_CONCRETE: OnceLock<Regex> = OnceLock::new();
-    static RE_REBAR: OnceLock<Regex> = OnceLock::new();
-    static RE_SEISMIC_ZH: OnceLock<Regex> = OnceLock::new();
-    static RE_SEISMIC_EN: OnceLock<Regex> = OnceLock::new();
-    static RE_TOL: OnceLock<Regex> = OnceLock::new();
-
-    let re_concrete = RE_CONCRETE.get_or_init(|| {
-        Regex::new(r"\b(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))\b").expect("valid regex")
-    });
-    let re_rebar = RE_REBAR.get_or_init(|| {
-        Regex::new(r"\b(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)\b").expect("valid regex")
-    });
-    let re_seismic_zh = RE_SEISMIC_ZH.get_or_init(|| {
-        Regex::new(r"抗震等级[：:\s为]*([特一二三四]级)").expect("valid regex")
-    });
-    let re_seismic_en = RE_SEISMIC_EN.get_or_init(|| {
-        Regex::new(r"(?i)SEISMIC\s+(?:DESIGN\s+)?(?:GRADE|CATEGORY|CLASS)\s*[:=]?\s*([A-E1-4]+)")
-            .expect("valid regex")
-    });
-    let re_tol = RE_TOL.get_or_init(|| {
-        Regex::new(r"(?i)\b(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)\b").expect("valid regex")
-    });
-
-    let is_notes_sheet = sh.record.role == "general_notes";
-    let mut seen = BTreeSet::new();
-
-    for item in &sh.texts {
-        let s = &item.text;
-        let has_notes_cue = is_notes_sheet
-            || s.contains("混凝土")
-            || s.contains("CONCRETE")
-            || s.contains("钢筋")
-            || s.contains("REBAR")
-            || s.contains("抗震")
-            || s.contains("SEISMIC")
-            || s.contains("未注公差")
-            || s.contains("TOLERANCE");
-        if !has_notes_cue {
-            continue;
-        }
-        for cap in re_concrete.captures_iter(s) {
-            // Avoid mistaking window tag C15xx / C20xx for concrete strength unless concrete context present.
-            if is_notes_sheet || s.contains("混凝土") || s.contains("砼") || s.contains("CONCRETE") {
-                let val = cap[1].to_string();
-                if seen.insert(("concrete_grade".to_string(), val.clone())) {
-                    out.push(GlobalDesignParam {
-                        category: "concrete_grade".to_string(),
-                        name: "concrete_strength".to_string(),
-                        value: val,
-                        source_sheet: sh.record.drawing_no.clone(),
-                        raw_text: s.clone(),
-                    });
-                }
-            }
-        }
-        for cap in re_rebar.captures_iter(s) {
-            let val = cap[1].to_string();
-            if seen.insert(("rebar_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "rebar_grade".to_string(),
-                    name: "rebar_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        if let Some(cap) = re_seismic_zh.captures(s) {
-            let val = cap[1].to_string();
-            if seen.insert(("seismic_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "seismic_grade".to_string(),
-                    name: "seismic_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        if let Some(cap) = re_seismic_en.captures(s) {
-            let val = cap[1].to_string();
-            if seen.insert(("seismic_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "seismic_grade".to_string(),
-                    name: "seismic_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        for cap in re_tol.captures_iter(s) {
-            let val = cap[1].replace(' ', "");
-            if seen.insert(("general_tolerance".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "general_tolerance".to_string(),
-                    name: "general_tolerance".to_string(),
-                    value: val,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-    }
-}
-
-#[test]
-fn schedule_rows_follow_text_height() {
-    for scale in [1.0, 0.001, 1.0 / 25.4] {
-        let cells = [(0., 8.), (20., 8.), (0., 7.), (20., 7.)].map(|(x, y)| TextItem {
-            text: String::new(),
-            x: x * scale,
-            y: y * scale,
-            height: scale,
-            layer: String::new(),
-        });
-        let rows = group_texts_into_rows(&cells);
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.len() == 2));
-    }
-}
-
-fn group_texts_into_rows(texts: &[TextItem]) -> Vec<Vec<&TextItem>> {
-    let mut heights: Vec<f64> = texts
-        .iter()
-        .map(|t| t.height)
-        .filter(|h| h.is_finite() && *h > 0.0)
-        .collect();
-    heights.sort_by(|a, b| a.total_cmp(b));
-    let median_height = if heights.is_empty() {
-        2.0
-    } else {
-        heights[heights.len() / 2]
-    };
-    let max_x_gap = 25.0 * median_height;
-
-    let mut rows: Vec<Vec<&TextItem>> = Vec::new();
-    for item in texts {
-        let tol = item.height.abs().max(median_height * 0.5) * 0.75;
-        if let Some(row) = rows
-            .iter_mut()
-            .find(|r| (r[0].y - item.y).abs() <= tol)
-        {
-            row.push(item);
-        } else {
-            rows.push(vec![item]);
-        }
-    }
-
-    let mut split_rows: Vec<Vec<&TextItem>> = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        row.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let mut cur: Vec<&TextItem> = Vec::new();
-        for item in row {
-            if let Some(prev) = cur.last() {
-                if item.x - prev.x > max_x_gap {
-                    split_rows.push(cur);
-                    cur = Vec::new();
-                }
-            }
-            cur.push(item);
-        }
-        if !cur.is_empty() {
-            split_rows.push(cur);
-        }
-    }
-    split_rows
-}
-
-fn extract_schedule_definitions(sh: &ExtractedSheet, out: &mut Vec<ScheduleDefinition>) {
-    let mut row_strings: Vec<Vec<String>> = Vec::new();
-    for tbl in &sh.native_tables {
-        for r in tbl {
-            row_strings.push(r.clone());
-        }
-    }
-    if sh.record.role == "schedule" {
-        for row in group_texts_into_rows(&sh.texts) {
-            row_strings.push(row.iter().map(|t| t.text.clone()).collect());
-        }
-    }
-
-    static RE_DOOR_WIN: OnceLock<Regex> = OnceLock::new();
-    static RE_EQUIP_TAG: OnceLock<Regex> = OnceLock::new();
-    static RE_DIM_PAIR: OnceLock<Regex> = OnceLock::new();
-    static RE_FIRE: OnceLock<Regex> = OnceLock::new();
-    static RE_RATING: OnceLock<Regex> = OnceLock::new();
-    static RE_QTY_LABELED: OnceLock<Regex> = OnceLock::new();
-
-    let re_dw = RE_DOOR_WIN.get_or_init(|| {
-        Regex::new(r"^(FM|M|C|GM|LM|ML|MC|D-|W-)(\d{2,4}[A-Za-z]?)$").expect("valid regex")
-    });
-    let re_eq = RE_EQUIP_TAG.get_or_init(|| {
-        Regex::new(r"\b(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)\b").expect("valid regex")
-    });
-    let re_dim = RE_DIM_PAIR.get_or_init(|| {
-        Regex::new(r"\b(\d{3,4})\s*[xX×*]\s*(\d{3,4})\b").expect("valid regex")
-    });
-    let re_fire = RE_FIRE.get_or_init(|| {
-        Regex::new(r"(甲级|乙级|丙级|\d+(?:\.\d+)?\s*(?:HR|H|MIN))").expect("valid regex")
-    });
-    let re_rating = RE_RATING.get_or_init(|| {
-        Regex::new(r"(?i)\b(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|A|kV|V|m3/h|kPa|HP|RT|DN\d+))\b")
-            .expect("valid regex")
-    });
-    let re_qty_lbl = RE_QTY_LABELED.get_or_init(|| {
-        Regex::new(r"(?i)(?:数量|QTY|COUNT|TOTAL|共)\s*[:：=]?\s*(\d+)").expect("valid regex")
-    });
-
-    let mut seen_tags = BTreeSet::new();
-    let mut header_qty_col: Option<usize> = None;
-
-    for row in &row_strings {
-        if row.is_empty() {
-            continue;
-        }
-        // Detect header column index for quantity if present.
-        for (cidx, cell) in row.iter().enumerate() {
-            let up = cell.trim().to_ascii_uppercase();
-            if up.contains("数量") || up == "QTY" || up == "QUANTITY" || up == "COUNT" || up == "TOTAL" {
-                header_qty_col = Some(cidx);
-            }
-        }
-
-        let joined = row.join(" ");
-        // Check first cell or token for door/window schedule tag.
-        let first_token = row[0].split_whitespace().next().unwrap_or("").trim();
-        if let Some(cap) = re_dw.captures(first_token) {
-            let tag = first_token.to_ascii_uppercase();
-            let prefix = cap[1].to_ascii_uppercase();
-            let digits = &cap[2];
-            let kind = if prefix.starts_with('C') || prefix.starts_with("W-") {
-                "window"
-            } else {
-                "door"
-            };
-            let (mut width_mm, mut height_mm) = re_dim
-                .captures(&joined)
-                .map(|c| (c[1].parse::<f64>().ok(), c[2].parse::<f64>().ok()))
-                .unwrap_or((None, None));
-            if width_mm.is_none() && height_mm.is_none() {
-                // Parse standard 4-digit Chinese door/window code e.g. M1021 -> 1000 x 2100.
-                let pure_digits: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if pure_digits.len() == 4 {
-                    if let (Ok(w), Ok(h)) = (
-                        pure_digits[0..2].parse::<f64>(),
-                        pure_digits[2..4].parse::<f64>(),
-                    ) {
-                        width_mm = Some(w * 100.0);
-                        height_mm = Some(h * 100.0);
-                    }
-                }
-            }
-            // Also check separate numeric width/height cells (e.g., ["M1021", "1000", "2100", "4", "乙级"])
-            let numeric_cells: Vec<(usize, f64)> = row
-                .iter()
-                .enumerate()
-                .skip(1)
-                .filter_map(|(i, c)| c.trim().parse::<f64>().ok().map(|v| (i, v)))
-                .collect();
-            if width_mm.is_none() && numeric_cells.len() >= 2 {
-                if numeric_cells[0].1 >= 300.0 && numeric_cells[1].1 >= 300.0 {
-                    width_mm = Some(numeric_cells[0].1);
-                    height_mm = Some(numeric_cells[1].1);
-                }
-            }
-
-            let fire_rating = re_fire.captures(&joined).map(|c| c[1].to_string());
-            let mut quantity = re_qty_lbl
-                .captures(&joined)
-                .and_then(|c| c[1].parse::<usize>().ok());
-            if quantity.is_none() {
-                if let Some(qcol) = header_qty_col {
-                    if let Some(cell) = row.get(qcol) {
-                        quantity = cell.trim().parse::<usize>().ok();
-                    }
-                }
-            }
-            if quantity.is_none() {
-                // Only infer quantity from a trailing integer cell when no explicit header column was
-                // found, skipping column 0 (row index / tag) and cells already consumed as width/height.
-                if let Some((col_idx, val)) = numeric_cells.last() {
-                    let is_dim_val = width_mm.is_some_and(|w| (w - *val).abs() < 1e-6)
-                        || height_mm.is_some_and(|h| (h - *val).abs() < 1e-6);
-                    if *col_idx >= 2
-                        && !is_dim_val
-                        && *val >= 1.0
-                        && *val < 300.0
-                        && (val.fract() == 0.0)
-                    {
-                        quantity = Some(*val as usize);
-                    }
-                }
-            }
-
-            if seen_tags.insert(tag.clone()) {
-                let mut attrs = BTreeMap::new();
-                if let Some(fr) = &fire_rating {
-                    attrs.insert("fire_rating".to_string(), fr.clone());
-                }
-                if let Some(q) = quantity {
-                    attrs.insert("quantity".to_string(), q.to_string());
-                }
-                out.push(ScheduleDefinition {
-                    tag,
-                    kind: kind.to_string(),
-                    spec: joined.clone(),
-                    width_mm,
-                    height_mm,
-                    fire_rating,
-                    quantity,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    attributes: attrs,
-                });
-            }
-            continue;
-        }
-
-        // Equipment schedule row: contains an equipment tag and an electrical/mechanical rating.
-        if let (Some(tag_cap), Some(rat_cap)) = (re_eq.captures(&joined), re_rating.captures(&joined))
-        {
-            let tag = tag_cap[1].to_ascii_uppercase();
-            // Exclude drawing numbers like A-201 / J-05 when no equipment rating is paired properly
-            if is_probable_equipment_tag(&tag) && seen_tags.insert(tag.clone()) {
-                let spec = rat_cap[1].replace(' ', "");
-                let quantity = re_qty_lbl
-                    .captures(&joined)
-                    .and_then(|c| c[1].parse::<usize>().ok());
-                let mut attrs = BTreeMap::new();
-                attrs.insert("rating".to_string(), spec.clone());
-                out.push(ScheduleDefinition {
-                    tag,
-                    kind: "equipment".to_string(),
-                    spec,
-                    width_mm: None,
-                    height_mm: None,
-                    fire_rating: None,
-                    quantity,
-                    source_sheet: sh.record.drawing_no.clone(),
-                    attributes: attrs,
-                });
-            }
-        }
-    }
-}
-
-fn is_probable_equipment_tag(tag: &str) -> bool {
-    if tag.contains('#') {
-        return true;
-    }
-    if let Some((prefix, _)) = tag.split_once('-') {
-        matches!(
-            prefix,
-            "T" | "TR" | "P" | "AHU" | "FCU" | "G" | "GEN" | "CH" | "CT" | "B" | "M" | "V" | "EQ" | "UPS" | "AT" | "AL" | "AP"
-        )
-    } else {
-        false
-    }
-}
-
-fn extract_equipment_mentions(sh: &ExtractedSheet, out: &mut Vec<EquipmentMention>) {
-    static RE_EQ_SPEC: OnceLock<Regex> = OnceLock::new();
-    let re = RE_EQ_SPEC.get_or_init(|| {
-        Regex::new(r"(?i)\b(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)\b[^0-9A-Za-z\n]{0,12}(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|kV|A|HP|RT|m3/h|kPa))")
-            .expect("valid regex")
-    });
-    let is_sched = sh.record.role == "schedule";
-
-    let mut row_texts: Vec<String> = sh.texts.iter().map(|t| t.text.clone()).collect();
-    for row in group_texts_into_rows(&sh.texts) {
-        if row.len() >= 2 {
-            row_texts.push(row.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "));
-        }
-    }
-    for tbl in &sh.native_tables {
-        for r in tbl {
-            row_texts.push(r.join(" "));
-        }
-    }
-
-    let mut seen_on_sheet = BTreeSet::new();
-    for line in row_texts {
-        for cap in re.captures_iter(&line) {
-            let tag = cap[1].to_ascii_uppercase();
-            if !is_probable_equipment_tag(&tag) {
-                continue;
-            }
-            let spec = cap[2].trim().to_string();
-            let norm = spec.replace(' ', "").to_ascii_lowercase();
-            if seen_on_sheet.insert((tag.clone(), norm.clone())) {
-                out.push(EquipmentMention {
-                    tag,
-                    spec,
-                    normalized_spec: norm,
-                    sheet_no: sh.record.drawing_no.clone(),
-                    is_schedule_or_system: is_sched,
-                });
-            }
-        }
-    }
-}
-
-fn extract_detail_callouts(sh: &ExtractedSheet) -> Vec<(String, String, String, [f64; 2])> {
-    static RE_INLINE_DETAIL: OnceLock<Regex> = OnceLock::new();
-    let re_inline = RE_INLINE_DETAIL.get_or_init(|| {
-        Regex::new(r"(?i)(?:DETAIL|详图|节点|大样)\s*([A-Za-z0-9]+)\s*/\s*([A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?)")
-            .expect("valid regex")
-    });
-    static RE_BARE_FRAC: OnceLock<Regex> = OnceLock::new();
-    let re_bare = RE_BARE_FRAC.get_or_init(|| {
-        Regex::new(r"^\s*([A-Za-z0-9]{1,3})\s*/\s*([A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?)\s*$")
-            .expect("valid regex")
-    });
-
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    // 1. Inline callout text: "DETAIL 3 / A-201", "详图 3/J-05", "3 / J-05".
-    for t in &sh.texts {
-        if let Some(cap) = re_inline.captures(&t.text) {
-            let lbl = cap[1].trim().to_string();
-            let tgt = cap[2].trim().to_string();
-            let key = (lbl.to_ascii_uppercase(), normalize_sheet_no(&tgt));
-            if seen.insert(key) {
-                out.push((lbl, tgt, t.text.clone(), [t.x, t.y]));
-            }
-        } else if let Some(cap) = re_bare.captures(&t.text) {
-            let lbl = cap[1].trim().to_string();
-            let tgt = cap[2].trim().to_string();
-            let key = (lbl.to_ascii_uppercase(), normalize_sheet_no(&tgt));
-            if seen.insert(key) {
-                out.push((lbl, tgt, t.text.clone(), [t.x, t.y]));
-            }
-        }
-    }
-
-    // 2. Graphical callout bubble: a Circle enclosing a numerator (detail label) above a denominator (sheet no).
-    static RE_SHEET_NO: OnceLock<Regex> = OnceLock::new();
-    let re_sheet = RE_SHEET_NO.get_or_init(|| {
-        Regex::new(r"^[A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?$").expect("valid regex")
-    });
-    static RE_DETAIL_NUM: OnceLock<Regex> = OnceLock::new();
-    let re_num = RE_DETAIL_NUM.get_or_init(|| Regex::new(r"^[A-Za-z0-9]{1,3}$").expect("valid regex"));
-
-    for c in &sh.circles {
-        let inside: Vec<&TextItem> = sh
-            .texts
-            .iter()
-            .filter(|t| {
-                let dx = t.x - c.cx;
-                let dy = t.y - c.cy;
-                (dx * dx + dy * dy).sqrt() <= c.r * 1.15
-            })
-            .collect();
-        if inside.len() >= 2 {
-            // Sort top-to-bottom.
-            let mut sorted = inside;
-            sorted.sort_by(|a, b| b.y.total_cmp(&a.y));
-            let top = sorted[0].text.trim();
-            let bot = sorted[sorted.len() - 1].text.trim();
-            if re_num.is_match(top) && re_sheet.is_match(bot) && (sorted[0].y - sorted[sorted.len() - 1].y) > 0.0 {
-                let key = (top.to_ascii_uppercase(), normalize_sheet_no(bot));
-                if seen.insert(key) {
-                    out.push((
-                        top.to_string(),
-                        bot.to_string(),
-                        format!("{top} / {bot}"),
-                        [c.cx, c.cy],
-                    ));
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn collect_defined_detail_labels(sh: &ExtractedSheet) -> BTreeSet<String> {
-    static RE_DEF: OnceLock<Regex> = OnceLock::new();
-    let re_def = RE_DEF.get_or_init(|| {
-        Regex::new(r"(?i)(?:DETAIL|详图|节点|大样)\s*#?\s*([A-Za-z0-9]{1,3})\b|\b([A-Za-z0-9]{1,3})\s*号(?:详图|节点|大样)")
-            .expect("valid regex")
-    });
-    let mut labels = BTreeSet::new();
-    for t in &sh.texts {
-        for cap in re_def.captures_iter(&t.text) {
-            if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
-                labels.insert(m.as_str().to_ascii_uppercase());
-            }
-        }
-    }
-    // Also detect detail number inside a circle on detail sheets (where bottom text is "-" or empty).
-    if sh.record.role == "detail" {
-        for c in &sh.circles {
-            for t in &sh.texts {
-                let dx = t.x - c.cx;
-                let dy = t.y - c.cy;
-                if (dx * dx + dy * dy).sqrt() <= c.r * 1.1 {
-                    let s = t.text.trim();
-                    if !s.is_empty() && s.len() <= 3 && s.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-                        labels.insert(s.to_ascii_uppercase());
-                    }
-                }
-            }
-        }
-    }
-    labels
-}
-
-fn extract_plan_door_window_tags(sh: &ExtractedSheet) -> Vec<String> {
-    static RE_TAG: OnceLock<Regex> = OnceLock::new();
-    let re_tag = RE_TAG.get_or_init(|| {
-        Regex::new(r"\b(FM\d{4}[A-Za-z]?|M\d{4}[A-Za-z]?|C\d{4}[A-Za-z]?|GM\d{4}[A-Za-z]?|D-\d{2,4}[A-Za-z]?|W-\d{2,4}[A-Za-z]?)\b")
-            .expect("valid regex")
-    });
-    let mut tags = Vec::new();
-    for t in &sh.texts {
-        for cap in re_tag.captures_iter(&t.text) {
-            tags.push(cap[1].to_ascii_uppercase());
-        }
-    }
-    for bname in &sh.insert_block_names {
-        let up = bname.trim().to_ascii_uppercase();
-        if let Some(cap) = re_tag.captures(&up) {
-            tags.push(cap[1].to_string());
-        }
-    }
-    tags
 }
 
 fn detect_schedule_vs_plan_contradictions(

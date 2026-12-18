@@ -25,9 +25,11 @@ pub use lisp_probe::{
     LispValue,
 };
 pub use project_graph::{
-    ContradictionKind, CrossSheetContradiction, DanglingCalloutRef, DetailCalloutLink,
-    DrawingNoSource, GlobalDesignParam, ProjectGraph, ProjectGraphError, ScheduleDefinition,
-    SheetMeta, SheetRecord, SheetSummary,
+    normalize_sheet_no, register_project_lexicon_hooks, ContradictionKind,
+    CrossSheetContradiction, DanglingCalloutRef, DetailCallout, DetailCalloutLink,
+    DrawingNoSource, EquipmentMention, GlobalDesignParam, ProjectGraph, ProjectGraphError,
+    ProjectLexiconHooks, ScheduleDefinition, SheetCircle, SheetFacts, SheetMeta, SheetRecord,
+    SheetSummary, SheetText,
 };
 pub use stroke_ocr::{
     detect_exploded_stroke_text, ExplodedStrokeDiagnosis, RecoveredVirtualText, StrokeOcrConfig,
