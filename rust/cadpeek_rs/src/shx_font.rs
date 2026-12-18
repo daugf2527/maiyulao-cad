@@ -1131,7 +1131,13 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
         voters += 1;
         match width_byte {
             None => {
-                if raw[1] == 0 && raw[0] != 0 {
+                // Only vector bytes (0x10+) are single-byte complete instructions:
+                // a 0x00 after them is unambiguously shape end, and a glyph truly
+                // consisting of `[vector, 0x00]` is inkless either way. Opcode bytes
+                // (0x00-0x0F) carry operand bytes, so e.g. a glyph starting with a
+                // vertical pen-up displacement `08 00 yy` must never be mistaken
+                // for a record prefix.
+                if raw[1] == 0 && raw[0] >= 0x10 {
                     width_byte = Some(raw[0]);
                 } else {
                     unanimous = false;
@@ -2118,6 +2124,32 @@ mod tests {
         assert!(
             font.bigfont_width_header.is_none(),
             "one dissenting record must disable the file-level width header"
+        );
+    }
+
+    #[test]
+    fn test_bigfont_opcode_first_glyphs_never_acquire_prefix() {
+        // Review scenario: a font where every glyph legitimately starts with a
+        // vertical pen-up displacement `08 00 yy` (opcode 0x08 with x operand 0x00).
+        // The 0x00 is an operand byte, not a shape terminator — treating `08 00` as
+        // a record prefix would eat the displacement and misalign all bytecode.
+        let vert_move: &[u8] = &[0x08, 0x00, 40, 0x01, 0x84, 0x02, 0x00];
+        let owned: Vec<Vec<u8>> = (0..8).map(|_| vert_move.to_vec()).collect();
+        let glyphs: Vec<(u16, &[u8])> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
+            .collect();
+        let bin = build_bigfont_shx("Test OpcodeFirst", 10, 0, 0, &glyphs);
+        let font = ShxFont::parse("opcode_first", &bin).expect("parse opcode-first bigfont");
+        assert!(
+            font.bigfont_width_header.is_none(),
+            "opcode-first glyph records must never be read as a record prefix"
+        );
+        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
+        assert!(
+            !g.polylines.is_empty(),
+            "opcode-first glyph must keep its strokes"
         );
     }
 
