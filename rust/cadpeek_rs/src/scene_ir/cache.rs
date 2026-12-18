@@ -1,0 +1,405 @@
+//! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
+#![allow(clippy::all)]
+use super::*;
+
+pub(super) fn storage<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+pub(super) fn strings(items: &Vec<String>) -> usize {
+    storage(items) + items.iter().map(String::capacity).sum::<usize>()
+}
+
+// Owned buffers use capacity. R-tree nodes and B-tree overhead are estimates.
+pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
+    let mut spatial_bytes = spatial::SpatialBytes::default();
+    // Rows, instance summaries and clip keys share paths. Count each allocation
+    // once, even when nested INSERTs separate two uses of the same parent.
+    let mut paths = rustc_hash::FxHashSet::default();
+    let mut path_bytes = |path: &Arc<[String]>| {
+        if path.is_empty() || !paths.insert(path.as_ptr()) { return 0; }
+        2 * std::mem::size_of::<usize>() + std::mem::size_of_val(path.as_ref())
+            + path.iter().map(String::capacity).sum::<usize>()
+    };
+    let mut attributes = rustc_hash::FxHashSet::default();
+    let clip_bytes = scene.model_clips.iter().map(|(path, clip)| {
+        std::mem::size_of::<(Arc<[String]>, ActiveClip)>()
+            + path_bytes(path) + storage(&clip.ring.0)
+            + std::mem::size_of::<geo::LineString<f64>>() + 2 * std::mem::size_of::<usize>()
+    }).sum::<usize>();
+    let mut bytes = clip_bytes + std::mem::size_of::<NormalizedScene>()
+        + scene.path.capacity() + scene.active_layout.capacity()
+        + scene.snapshot_version.as_deref().map_or(0, str::len)
+        + strings(&scene.doc_reasons) + strings(&scene.missing_xref_blocks)
+        + storage(&scene.xref_issues) + scene.xref_issues.iter()
+            .map(|i| i.block_name.capacity() + strings(&i.first_insert_handle_path)).sum::<usize>()
+        + storage(&scene.entities) + storage(&scene.block_instances) + storage(&scene.viewport_rows)
+        + storage(&scene.dim_samples) + strings(&scene.spline_errors) + strings(&scene.projection_errors)
+        + strings(&scene.missing_shx_fonts)
+        + (scene.entity_rtree.size() + scene.block_rtree.size()) * 96
+        + scene.text_rtree.size() * 64
+        + scene.layers.states.capacity() * 64 + scene.layers.canonical_names.capacity() * 64;
+    for e in &scene.entities {
+        bytes += storage(&e.points) + storage(&e.seg_curvatures)
+            + e.hatch_paths.as_deref().map_or(0, |paths|
+                std::mem::size_of_val(paths) + std::mem::size_of_val(paths.ends.as_ref())
+                + paths.metric.as_ref().map_or(0, |m| std::mem::size_of_val(m.indices.as_ref())))
+            + path_bytes(&e.block_path) + path_bytes(&e.insert_handle_path)
+            + e.handle_hex.capacity() + e.etype.capacity() + e.layer.capacity() + e.space.capacity()
+            + e.text.as_ref().map_or(0, String::capacity) + e.sub_id.as_ref().map_or(0, String::capacity)
+            + e.contributors.as_deref().map_or(0, |parts| {
+                std::mem::size_of_val(parts) + storage(parts)
+                    + parts.iter().map(|p| p.handle_hex.capacity() + p.etype.capacity()
+                        + p.sub_id.as_ref().map_or(0, String::capacity)).sum::<usize>()
+            })
+            + e.projected_arc.as_deref().map_or(0, std::mem::size_of_val)
+            + e.spatial.as_ref().map_or(0, |s| s.bytes(&mut spatial_bytes))
+            + e.spline_map.as_deref().map_or(0, |m| std::mem::size_of_val(m) + m.heap_bytes())
+            + e.curve_segments.as_deref().map_or(0, |v| {
+                std::mem::size_of::<Vec<PolyCurveSeg>>()
+                    + v.capacity() * std::mem::size_of::<PolyCurveSeg>()
+            });
+    }
+    let mut insert_fields = rustc_hash::FxHashSet::default();
+    for b in &scene.block_instances {
+        if Arc::strong_count(&b.definition) == 1 || insert_fields.insert(Arc::as_ptr(&b.definition)) {
+            bytes += std::mem::size_of::<InsertFields>() + 2 * std::mem::size_of::<usize>()
+                + b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
+                + b.canonical_block.as_ref().map_or(0, String::capacity)
+                + b.layer.capacity() + b.space.capacity();
+        }
+        bytes += path_bytes(&b.insert_handle_path)
+            + if attributes.insert(Arc::as_ptr(&b.attribs)) {
+                2 * std::mem::size_of::<usize>() + std::mem::size_of_val(b.attribs.as_ref())
+                    + b.attribs.iter().map(|(k,v)| k.capacity() + v.capacity() + 80).sum::<usize>()
+            } else { 0 };
+    }
+    bytes
+}
+
+pub(super) use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SceneKey {
+    pub(super) path: String,
+    pub(super) layout: String,
+    pub(super) auto_rotate: bool,
+    pub(super) policy: crate::fidelity_ext::XrefSandboxPolicy,
+}
+
+pub(super) struct CachedSceneSlot {
+    pub(super) key: SceneKey,
+    pub(super) version: FileVersion,
+    pub(super) dependencies: Arc<crate::fidelity_ext::XrefDependencies>,
+    pub(super) est_bytes: usize,
+    pub(super) scene: Arc<NormalizedScene>,
+}
+
+pub(super) type SceneLruCache = crate::cache_version::BudgetCache<CachedSceneSlot>;
+
+impl crate::cache_version::CacheEntry for CachedSceneSlot {
+    fn conflicts(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.est_bytes
+    }
+}
+
+impl SceneLruCache {
+    pub(super) fn charge(&mut self, scene: &NormalizedScene, bytes: usize, budget: usize) -> Option<CachedSceneSlot> {
+        let index = self.entries.iter().position(|s| std::ptr::eq(s.scene.as_ref(), scene))?;
+        let slot = &mut self.entries[index];
+        slot.est_bytes = slot.est_bytes.saturating_add(bytes);
+        if self.total_bytes() > budget {
+            return Some(self.entries.remove(index));
+        }
+        None
+    }
+
+    pub(super) fn get_matching(&mut self, key: &SceneKey, version: FileVersion) -> Option<Arc<NormalizedScene>> {
+        let slot = self.promote(|s| &s.key == key && s.version.same_content(version))?;
+        slot.version = version;
+        Some(Arc::clone(&slot.scene))
+    }
+}
+
+pub(super) static SCENE_CACHE: OnceLock<Mutex<SceneLruCache>> = OnceLock::new();
+pub(super) static SCENE_INFLIGHT_LOCKS: KeyLocks = KeyLocks::new();
+
+pub(super) fn lock_scene_cache(m: &Mutex<SceneLruCache>) -> std::sync::MutexGuard<'_, SceneLruCache> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn clear_scene_cache() {
+    let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
+        .get()
+        .map(|m| lock_scene_cache(m).clear())
+        .unwrap_or_default();
+    let large_evicted = evicted
+        .iter()
+        .any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        crate::maybe_trim_heap(60_000);
+    }
+}
+
+/// Load a scene from a stable snapshot. The per-key guard never holds the global LRU mutex.
+pub fn load_or_build_scene_with_rotate(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Result<Arc<NormalizedScene>, String> {
+    load_scene_snapshot(path_str, layout, auto_rotate, None)
+}
+
+// XREF search starts in the directory used to open the drawing. Resolve that
+// directory once, without following a symlink at the drawing's own filename.
+pub(super) fn scene_host_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        // Path::file_name strips trailing separators and "/." even on files.
+        if !path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes()) {
+            return path.to_owned();
+        }
+        let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        if let Ok(root) = std::fs::canonicalize(dir) {
+            if root.to_str().is_some() {
+                return root.join(name);
+            }
+        }
+    }
+    path.to_owned()
+}
+
+pub(crate) fn load_scene_snapshot(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
+) -> Result<Arc<NormalizedScene>, String> {
+    load_snapshot(path_str, layout, auto_rotate, snapshot, None)
+}
+
+pub(super) struct QueryWindow {
+    pub(super) instances: bool,
+    pub(super) bounds: Option<[f64; 4]>,
+    pub(super) page: Option<array_page::Request>,
+    pub(super) total: std::cell::Cell<Option<usize>>,
+    pub(super) pruned: std::cell::Cell<bool>,
+}
+
+pub(super) fn load_snapshot(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
+    window: Option<&QueryWindow>,
+) -> Result<Arc<NormalizedScene>, String> {
+    let host = scene_host_path(Path::new(path_str));
+    let path = host.as_path();
+    let key = SceneKey {
+        path: path.to_string_lossy().into_owned(),
+        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        auto_rotate,
+        policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+    };
+    let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let generation = lock_scene_cache(cache).generation;
+    let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
+    let _guard = crate::cache_version::wait_for_key(&key_lock)?;
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        crate::cache_version::check_cancelled()?;
+        if let Some(w) = window {
+            w.total.set(None);
+            w.pruned.set(false);
+        }
+        let allow_xref_cache = std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0");
+        let previous = lock_scene_cache(cache).entries.iter()
+            .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
+        let mut known = None;
+        if let Some((old, deps)) = previous {
+            let version = FileVersion::read(path, Some(old))?;
+            if snapshot.is_some_and(|(_, expected)| !expected.same_content(version)) {
+                return Err("InputChanged: drawing changed after layout selection".into());
+            }
+            if budget != 0 && (allow_xref_cache || deps.is_empty())
+                && old.same_content(version) && deps.is_current(&key.policy)
+                && (deps.is_empty() || version.unchanged(path))
+            {
+                // Only this key's builder can insert. A concurrent clear/eviction
+                // removes the slot, in which case we fall through to a fresh load.
+                if let Some(hit) = lock_scene_cache(cache).get_matching(&key, version) {
+                    return Ok(hit);
+                }
+            }
+            known = Some(version);
+        }
+        let (cached, version) = if let Some((doc, version)) = snapshot {
+            if !version.unchanged(path) {
+                return Err("InputChanged: drawing changed after layout selection".into());
+            }
+            (Arc::clone(doc), version)
+        } else {
+            let (doc, _, version) = crate::doc_loader::load_versioned_doc(path_str, known)?;
+            (doc, version)
+        };
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let mut failures = crate::fidelity_ext::XrefFailures::default();
+        let xrefs = crate::fidelity_ext::resolve_xrefs_tracked(
+            &cached.doc, path, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, &key.policy,
+            Some(&mut deps), Some(&mut failures),
+        );
+        let mut scene = build_scene_with_diagnostics(
+            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+            Some(&failures), window.filter(|_| known.is_none()),
+        )?;
+        drop(failures);
+        drop(xrefs);
+        // A large drawing may have bypassed the document cache. Capture the
+        // diagnostics from this snapshot before releasing its only owner.
+        let blocked = scene.xref_issues.iter().filter(|i| matches!(
+            i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
+        )).count();
+        crate::append_scene_doc_degraded_reasons(
+            &mut scene.doc_reasons, &cached.probe, blocked,
+            scene.active_layout.eq_ignore_ascii_case("Model"),
+        );
+        scene.query_enrich = Some(Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc(&cached.doc)));
+        drop(cached);
+        crate::cache_version::check_cancelled()?;
+        if !deps.is_current(&key.policy) || !version.unchanged(path) {
+            continue;
+        }
+        scene.path = key.path.clone();
+        scene.snapshot_version = Some(deps.snapshot_token(version, &key.policy).into_boxed_str());
+        let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
+        scene._mem_lease = crate::memory_budget::reserve_shared("cached scene", est_bytes)?;
+        let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty())
+            && !window.is_some_and(|w| w.pruned.get());
+        let dependencies = Arc::new(deps);
+        let scene = Arc::new(scene);
+        crate::cache_version::check_cancelled()?;
+        let evicted = {
+            let mut lru = lock_scene_cache(cache);
+            if generation != lru.generation || !cacheable {
+                Vec::new()
+            } else {
+                lru.insert_with_budget(CachedSceneSlot {
+                    key, version, dependencies, est_bytes, scene: Arc::clone(&scene),
+                }, budget)
+            }
+        };
+        drop(_guard);
+        let large = evicted.iter().any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
+        drop(evicted);
+        crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
+        return Ok(scene);
+    }
+    Err("InputChanged: file changed repeatedly during scene construction".to_owned())
+}
+
+/// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
+pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
+    load_or_build_scene_with_rotate(path_str, layout, true)
+}
+
+/// Non-building lookup of the cached query-enrichment payload from [`SCENE_CACHE`].
+/// Used by paginated `cad_query` and CLI `query` responses to avoid falling back to
+/// `load_cad_doc_cached` (which would re-parse large drawings excluded from the document cache).
+pub fn peek_cached_query_enrich(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let path = host.as_path();
+    let key = SceneKey {
+        path: path.to_string_lossy().into_owned(),
+        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        auto_rotate,
+        policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+    };
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key == key)
+        .and_then(|s| s.scene.query_enrich().cloned())
+}
+
+/// Non-building lookup matching any cached scene slot for `path_str` (used by CLI query
+/// finalization when layout/rotation was resolved upstream).
+pub fn peek_cached_query_enrich_for_file(
+    path_str: &str,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let target = host.to_string_lossy();
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key.path == target)
+        .and_then(|s| s.scene.query_enrich().cloned())
+}
+
+/// Compute a unified snapshot token for `path` covering the host drawing, all recursively
+/// resolved XREF file contents, unresolved/missing XREF entries, and the active XREF sandbox
+/// policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the hot path so cursor
+/// pagination detects edits to either the host file or any attached XREF without duplicating
+/// dependency resolution logic.
+pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+    // The request-scoped document loader matches the caller's original path.
+    let requested = path.to_string_lossy();
+    let host = scene_host_path(path);
+    let path = host.as_path();
+    let policy = crate::fidelity_ext::current_xref_sandbox_policy(path);
+    let path_str = path.to_string_lossy();
+
+    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let cached_hint = {
+        let lru = lock_scene_cache(cache);
+        lru.entries
+            .iter()
+            .rev()
+            .find(|s| s.key.policy == policy && s.key.path == path_str.as_ref())
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+    };
+
+    let mut known = None;
+    if let Some((old, deps)) = cached_hint {
+        let version = FileVersion::read(path, Some(old))?;
+        if old.same_content(version)
+            && deps.is_current(&policy)
+            && (deps.is_empty() || version.unchanged(path))
+        {
+            return Ok(deps.snapshot_token(version, &policy));
+        }
+        known = Some(version);
+    }
+
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        crate::cache_version::check_cancelled()?;
+        let (cached, _, version) = crate::doc_loader::load_versioned_doc(&requested, known)?;
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let _xrefs = crate::fidelity_ext::resolve_xrefs_tracked(
+            &cached.doc,
+            path,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        );
+        drop(_xrefs);
+        drop(cached);
+        crate::cache_version::check_cancelled()?;
+        if deps.is_current(&policy) && version.unchanged(path) {
+            return Ok(deps.snapshot_token(version, &policy));
+        }
+        known = Some(FileVersion::read(path, Some(version))?);
+    }
+    Err("InputChanged: drawing or attached XREFs changed repeatedly while computing snapshot version".to_owned())
+}
+

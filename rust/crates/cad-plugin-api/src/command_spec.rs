@@ -350,6 +350,26 @@ impl CommandSpec {
                 required.push(mcp_key);
             }
         }
+        // MCP tool annotations (2025-03-26 spec): truthful hints for client
+        // approval UX and MCP directory quality scoring. Every tool runs
+        // locally on local files -- no network access, no upload -- so
+        // `openWorldHint` is always false. The write set below creates or
+        // exports files; `cad_annotate` is the only tool that edits drawing
+        // content, hence the only destructive one. Read tools can still
+        // write when an explicit optional export argument (e.g. `csv_dir`,
+        // `export_pdf`) is supplied. Repeating any tool with the same
+        // arguments yields the same result, so all are idempotent.
+        let read_only = !matches!(
+            self.mcp_tool_name,
+            "cad_render"
+                | "cad_annotate"
+                | "cad_crop"
+                | "cad_svg"
+                | "cad_pdf"
+                | "cad_tile"
+                | "cad_batch"
+        );
+        let destructive = self.mcp_tool_name == "cad_annotate";
         json!({
             "name": self.mcp_tool_name,
             "description": self.summary,
@@ -357,6 +377,12 @@ impl CommandSpec {
                 "type": "object",
                 "properties": Value::Object(properties),
                 "required": required,
+            },
+            "annotations": {
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         })
     }
@@ -1122,11 +1148,12 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "audit",
         mcp_tool_name: "cad_audit",
         verb: VerbKind::Audit,
-        summary: "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks, external --standards (.dws/.dwt/.toml) & domain profiles",
+        summary: "Unified engineering QA audit with objective hygiene findings, dimension override, anchor-snap & chain-closure anomalies, leader binding, closed-loop area checks, external --standards (.dws/.dwt/.toml) & domain profiles",
         output_kind: "json",
         args: AUDIT_ARGS,
         json_output_keys: &[
             "ok", "domain", "active_layout", "total_dims", "dim_anomalies",
+            "dim_anchor_anomalies", "dim_chain_anomalies",
             "leader_bindings", "total_net_area_cad", "area_checks", "health",
             "standards_violations", "elicitation",
         ],
@@ -2072,4 +2099,48 @@ pub fn verify_cli_mcp_flag_parity() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod annotations_tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_carries_truthful_annotations() {
+        let tools = generate_mcp_tools_list(McpProfile::Extended);
+        let arr = tools.as_array().expect("tools list must be an array");
+        assert_eq!(arr.len(), 21);
+        for tool in arr {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let ann = &tool["annotations"];
+            assert!(ann.is_object(), "{name} missing annotations");
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(ann[hint].is_boolean(), "{name} missing {hint}");
+            }
+            // Local-only server: never touches the open world.
+            assert_eq!(ann["openWorldHint"], false, "{name}");
+            assert_eq!(ann["idempotentHint"], true, "{name}");
+            let expect_read_only = !matches!(
+                name,
+                "cad_render"
+                    | "cad_annotate"
+                    | "cad_crop"
+                    | "cad_svg"
+                    | "cad_pdf"
+                    | "cad_tile"
+                    | "cad_batch"
+            );
+            assert_eq!(ann["readOnlyHint"], expect_read_only, "{name}");
+            assert_eq!(
+                ann["destructiveHint"],
+                name == "cad_annotate",
+                "{name}"
+            );
+        }
+    }
 }

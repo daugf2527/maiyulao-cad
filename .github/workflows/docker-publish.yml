@@ -1,0 +1,207 @@
+name: Docker image (GHCR / Docker Hub)
+
+# Builds the repo Dockerfile natively on linux/amd64 and linux/arm64 runners and
+# publishes a merged multi-arch manifest to GHCR on every v* tag push, published
+# GitHub Release, or manual workflow_dispatch.
+# - GHCR needs no extra secret: built-in GITHUB_TOKEN with `packages: write`.
+# - Docker Hub is optional and secret-gated by DOCKERHUB_USERNAME + DOCKERHUB_TOKEN.
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build (e.g. v11.4.1); empty = current ref"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & push digest (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-latest
+            arch_slug: amd64
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+            arch_slug: arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push GHCR digest (${{ matrix.platform }})
+        id: build_ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/daugf2527/maiyulao-cad,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch_slug }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch_slug }}
+
+      - name: Export GHCR digest
+        run: |
+          mkdir -p /tmp/digests-ghcr
+          digest="${{ steps.build_ghcr.outputs.digest }}"
+          touch "/tmp/digests-ghcr/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-ghcr-${{ matrix.arch_slug }}
+          path: /tmp/digests-ghcr/*
+          if-no-files-found: error
+          retention-days: 1
+
+      # ---- Docker Hub (optional, secret-gated) ----
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & push Docker Hub digest (${{ matrix.platform }})
+        id: build_hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=docker.io/${{ secrets.DOCKERHUB_USERNAME }}/maiyulao-cad,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch_slug }}
+
+      - name: Export Docker Hub digest
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        run: |
+          mkdir -p /tmp/digests-hub
+          digest="${{ steps.build_hub.outputs.digest }}"
+          touch "/tmp/digests-hub/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        with:
+          name: digests-hub-${{ matrix.arch_slug }}
+          path: /tmp/digests-hub/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create multi-arch manifest
+    needs: [build]
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve effective version tags
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
+            echo "minor=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "version=sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+            echo "minor=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Download GHCR digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests-ghcr
+          pattern: digests-ghcr-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge & tag GHCR multi-arch manifest
+        run: |
+          IMAGE="ghcr.io/daugf2527/maiyulao-cad"
+          TAGS=(-t "${IMAGE}:${{ steps.ver.outputs.version }}")
+          if [ "${{ steps.ver.outputs.is_release }}" = "true" ]; then
+            TAGS+=(-t "${IMAGE}:${{ steps.ver.outputs.minor }}" -t "${IMAGE}:latest")
+          fi
+          SOURCES=()
+          for f in /tmp/digests-ghcr/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${{ steps.ver.outputs.version }}"
+
+      # ---- Docker Hub (optional, secret-gated) ----
+      - name: Download Docker Hub digests
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests-hub
+          pattern: digests-hub-*
+          merge-multiple: true
+
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Merge & tag Docker Hub multi-arch manifest
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        run: |
+          IMAGE="docker.io/${DOCKERHUB_USERNAME}/maiyulao-cad"
+          TAGS=(-t "${IMAGE}:${{ steps.ver.outputs.version }}")
+          if [ "${{ steps.ver.outputs.is_release }}" = "true" ]; then
+            TAGS+=(-t "${IMAGE}:${{ steps.ver.outputs.minor }}" -t "${IMAGE}:latest")
+          fi
+          SOURCES=()
+          for f in /tmp/digests-hub/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${{ steps.ver.outputs.version }}"

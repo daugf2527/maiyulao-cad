@@ -153,6 +153,8 @@ pub fn frames_impl(
 // ===========================================================================
 // 2. PURE-RUST AUDIT ENGINE (`audit`: dims + rstar leader binding + i_overlay topology)
 // ===========================================================================
+pub use crate::dim_audit::{DimAnchorAnomaly, DimChainAnomaly, DimChainInterval};
+
 #[derive(Serialize, Clone)]
 pub struct DimAnomaly {
     pub handle: String,
@@ -229,6 +231,18 @@ pub struct AuditOutcome {
     pub inferred_scale_unavailable_reason: Option<String>,
     pub scale_clusters: Vec<ScaleCluster>,
     pub dim_anomalies: Vec<DimAnomaly>,
+    #[serde(default)]
+    pub dim_anchor_anomalies: Vec<DimAnchorAnomaly>,
+    #[serde(default)]
+    pub dim_anchor_anomalies_total: usize,
+    #[serde(default)]
+    pub dim_anchor_anomalies_truncated: bool,
+    #[serde(default)]
+    pub dim_chain_anomalies: Vec<DimChainAnomaly>,
+    #[serde(default)]
+    pub dim_chain_anomalies_total: usize,
+    #[serde(default)]
+    pub dim_chain_anomalies_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schematic_dim_notes: Vec<DimAnomaly>,
     #[serde(default)]
@@ -697,6 +711,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         is_explicit_override: bool,
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
+    let mut dim_geom_records: Vec<crate::dim_audit::DimGeomRecord> = Vec::new();
     let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
         ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
@@ -835,6 +850,62 @@ pub(crate) fn audit_doc_filtered_with_source(
                             if r > 1e-4 && r < 1e5 {
                                 dim_ratios.push(r);
                             }
+                        }
+                    }
+                    if !is_dyn_constraint
+                        && !eff.angular
+                        && !is_standard_dim_annotation(&shown)
+                        && !is_descriptive_or_range_dim(&shown)
+                    {
+                        let xform_pt = |px: f64, py: f64| -> Option<[f64; 2]> {
+                            if !(px.is_finite() && py.is_finite()) {
+                                return None;
+                            }
+                            let x = mat[0] * px + mat[1] * py + mat[4];
+                            let y = mat[2] * px + mat[3] * py + mat[5];
+                            let (ax, ay) = if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) };
+                            (ax.is_finite() && ay.is_finite()).then_some([ax, ay])
+                        };
+                        let xform_dir_u = |ux: f64, uy: f64| -> Option<[f64; 2]> {
+                            let vx = mat[0] * ux + mat[1] * uy;
+                            let vy = mat[2] * ux + mat[3] * uy;
+                            let (ax, ay) = if do_rot { rot_xy(vx, vy, cos_a, sin_a) } else { (vx, vy) };
+                            let len = ax.hypot(ay);
+                            (len.is_finite() && len > 1e-9).then_some([ax / len, ay / len])
+                        };
+                        let lin_geom = match d.as_ref() {
+                            acadrust::entities::Dimension::Linear(dl) => {
+                                let p1 = xform_pt(dl.first_point.x, dl.first_point.y);
+                                let p2 = xform_pt(dl.second_point.x, dl.second_point.y);
+                                let lp = xform_pt(dl.definition_point.x, dl.definition_point.y);
+                                let dir = xform_dir_u(dl.rotation.cos(), dl.rotation.sin());
+                                p1.zip(p2).zip(lp).zip(dir)
+                            }
+                            acadrust::entities::Dimension::Aligned(da) => {
+                                let p1 = xform_pt(da.first_point.x, da.first_point.y);
+                                let p2 = xform_pt(da.second_point.x, da.second_point.y);
+                                let lp = xform_pt(da.definition_point.x, da.definition_point.y);
+                                let dir = xform_dir_u(
+                                    da.second_point.x - da.first_point.x,
+                                    da.second_point.y - da.first_point.y,
+                                );
+                                p1.zip(p2).zip(lp).zip(dir)
+                            }
+                            _ => None,
+                        };
+                        if let Some((((p1, p2), lp), axis_u)) = lin_geom {
+                            dim_geom_records.push(crate::dim_audit::DimGeomRecord {
+                                handle: h_hex.clone(),
+                                layer: ly.clone(),
+                                text_xy: [rx, ry],
+                                defpoint1: p1,
+                                defpoint2: p2,
+                                dim_line_point: lp,
+                                axis_u,
+                                shown: shown.clone(),
+                                measured_cad: meas.abs(),
+                                parsed_shown: parsed,
+                            });
                         }
                     }
                     pending_dims.push(PendingDim {
@@ -1011,6 +1082,17 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
     let schematic_dim_notes_count = schematic_dim_notes.len();
+    let dim_geom_audit = if is_schematic_regime {
+        crate::dim_audit::DimGeomAuditResult::default()
+    } else {
+        crate::dim_audit::run_dim_geom_audit(
+            &dim_geom_records,
+            &scene,
+            &raw_layout,
+            norm_bbox,
+            &scale_ctx,
+        )
+    };
 
     // Build R*-tree and bind every leader to nearest geometry + text
     const MAX_LEADERS: usize = 1000;
@@ -1351,6 +1433,12 @@ pub(crate) fn audit_doc_filtered_with_source(
         inferred_scale_unavailable_reason,
         scale_clusters,
         dim_anomalies,
+        dim_anchor_anomalies: dim_geom_audit.anchor_anomalies,
+        dim_anchor_anomalies_total: dim_geom_audit.anchor_total,
+        dim_anchor_anomalies_truncated: dim_geom_audit.anchor_truncated,
+        dim_chain_anomalies: dim_geom_audit.chain_anomalies,
+        dim_chain_anomalies_total: dim_geom_audit.chain_total,
+        dim_chain_anomalies_truncated: dim_geom_audit.chain_truncated,
         schematic_dim_notes,
         schematic_dim_notes_count,
         drawing_regime,

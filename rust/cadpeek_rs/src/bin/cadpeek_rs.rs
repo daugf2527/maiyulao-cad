@@ -4392,6 +4392,8 @@ fn run() -> Result<(), String> {
                     let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
                     let mut total_dims = 0usize;
                     let mut total_anomalies = 0usize;
+                    let mut total_anchor_anomalies = 0usize;
+                    let mut total_chain_anomalies = 0usize;
                     for lay in &layout_names {
                         let bbox_arr = resolve_bbox_or_norm_opts(
                             &file,
@@ -4407,6 +4409,8 @@ fn run() -> Result<(), String> {
                         )?;
                         total_dims += res.total_dims;
                         total_anomalies += res.dim_anomalies.len();
+                        total_anchor_anomalies += res.dim_anchor_anomalies_total;
+                        total_chain_anomalies += res.dim_chain_anomalies_total;
                         let health_val = serde_json::to_value(&health)
                             .map_err(|e| format!("Failed serializing health result: {e}"))?;
                         let mut val = serde_json::to_value(&res)
@@ -4436,6 +4440,8 @@ fn run() -> Result<(), String> {
                         "domain": eff_domain,
                         "total_dims": total_dims,
                         "dim_anomalies_total": total_anomalies,
+                        "dim_anchor_anomalies_total": total_anchor_anomalies,
+                        "dim_chain_anomalies_total": total_chain_anomalies,
                         "layouts_data": layouts_data,
                     });
                     let cached = load_cad_doc_cached(&file)?;
@@ -4468,11 +4474,13 @@ fn run() -> Result<(), String> {
                         print_json_pretty(&out_val)?;
                     } else {
                         println!(
-                            "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={}",
+                            "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={} | anchor_anomalies={} | chain_anomalies={}",
                             layout_names.len(),
                             eff_domain,
                             total_dims,
-                            total_anomalies
+                            total_anomalies,
+                            total_anchor_anomalies,
+                            total_chain_anomalies
                         );
                         if let Some(sa) = out_val.get("standards_audit") {
                             println!("  [STANDARDS] {sa}");
@@ -4575,13 +4583,15 @@ fn run() -> Result<(), String> {
                         } else {
                             v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                             println!(
-                                "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                                "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                                 res.active_layout,
                                 eff_domain,
                                 health.status,
                                 health.finding_count,
                                 res.total_dims,
                                 res.dim_anomalies.len(),
+                                res.dim_anchor_anomalies_total,
+                                res.dim_chain_anomalies_total,
                                 res.leader_bindings.len()
                             );
                             println!(
@@ -4607,13 +4617,15 @@ fn run() -> Result<(), String> {
                     } else {
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
-                            "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                            "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                             res.active_layout,
                             eff_domain,
                             health.status,
                             health.finding_count,
                             res.total_dims,
                             res.dim_anomalies.len(),
+                            res.dim_anchor_anomalies_total,
+                            res.dim_chain_anomalies_total,
                             res.leader_bindings.len()
                         );
                         println!(
@@ -4627,6 +4639,18 @@ fn run() -> Result<(), String> {
                             println!(
                                 "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
                                 a.severity, a.handle, a.shown, a.measured_cad, a.ratio
+                            );
+                        }
+                        for aa in res.dim_anchor_anomalies.iter().take(15) {
+                            println!(
+                                "  [ANCHOR {}] handle={} {} shown=\"{}\" kind={} drift_cad={:?} nearest={:?}",
+                                aa.severity, aa.handle, aa.anchor_which, aa.shown, aa.kind, aa.axis_drift_cad, aa.nearest_handle
+                            );
+                        }
+                        for ca in res.dim_chain_anomalies.iter().take(10) {
+                            println!(
+                                "  [CHAIN {}] total={} (\"{}\", {:.2}) vs {} subs (sum={:.2}, diff={:+.2}) kind={}",
+                                ca.severity, ca.total_handle, ca.total_shown, ca.total_measured_cad, ca.sub_handles.len(), ca.sub_sum_measured_cad, ca.geometric_diff_cad, ca.kind
                             );
                         }
                         for ac in res.area_checks.iter().take(10) {
