@@ -3378,12 +3378,20 @@ fn collect_cad_files_walk(
     Ok(())
 }
 
+/// Sorted (and possibly `max_files`-truncated) discovery result; `total_found` is the
+/// count before truncation so callers can report how many drawings were skipped.
+struct DiscoveredCadFiles {
+    files: Vec<(String, PathBuf)>,
+    skipped_dirs: Vec<SkippedDirEntry>,
+    total_found: usize,
+}
+
 fn discover_cad_files(
     input_dir: &str,
     out_root: &Path,
     recursive: bool,
     max_files: Option<usize>,
-) -> Result<(Vec<(String, PathBuf)>, Vec<SkippedDirEntry>), String> {
+) -> Result<DiscoveredCadFiles, String> {
     let root = Path::new(input_dir);
     if !root.exists() || !root.is_dir() {
         return Err(format!("Input directory does not exist: {input_dir}"));
@@ -3394,10 +3402,11 @@ fn discover_cad_files(
     collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files, &mut skipped_dirs)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_found = files.len();
     if let Some(limit) = max_files {
         files.truncate(limit);
     }
-    Ok((files, skipped_dirs))
+    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found })
 }
 
 mod csv_export;
@@ -3812,7 +3821,7 @@ fn catalog_impl(
     auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
 ) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let (files, skipped_dirs) =
+    let DiscoveredCadFiles { files, skipped_dirs, total_found } =
         discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
@@ -3880,6 +3889,11 @@ fn catalog_impl(
     let mut degradation = cad_kernel::DegradationMeta::default();
     if !skipped_dirs.is_empty() {
         degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
+    }
+    if let Some(limit) = max_files {
+        if total_found > limit {
+            degradation.push(format!("max_files_truncated(limit={limit},total={total_found})"));
+        }
     }
     let frame_errors = entries.iter().filter(|e| e.frame_error.is_some()).count();
     if frame_errors > 0 {
