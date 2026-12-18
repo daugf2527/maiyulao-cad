@@ -1776,7 +1776,7 @@ pub fn attach_inspect_native_enrichments_with_opts(
             std::collections::HashMap::new();
         for ent in doc.entities() {
             if matches!(ent, EntityType::Unknown(_) | EntityType::Extended(_)) {
-                if let Some(td) = crate::protocol::decode_single_tarch_dxf_entity(ent) {
+                if let Some(td) = crate::protocol::decode_single_tarch_dxf_entity_scaled(ent, doc.header.dim_scale) {
                     if let Ok(tv) = serde_json::to_value(&td) {
                         extra_tarch.insert(ent.common().handle.value(), tv);
                     }

@@ -1341,7 +1341,7 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) {
                     if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                         if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
                             if !txt.trim().is_empty() {

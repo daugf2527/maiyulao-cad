@@ -1821,8 +1821,8 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        use crate::protocol::decode_single_tarch_dxf_entity;
-        let Some(dec) = decode_single_tarch_dxf_entity(e) else {
+        use crate::protocol::decode_single_tarch_dxf_entity_scaled;
+        let Some(dec) = decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
             return false;
         };
         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
@@ -1838,18 +1838,6 @@ impl<'a> RichBuildCtx<'a> {
             let Some(base_h) = base_h else {
                 self.skip_entity(e, "missing_custom_text_height");
                 return false;
-            };
-            // The protocol-level single-entity decode runs without document
-            // context, so the multileader raw-family height is the unscaled
-            // paper height (drawing scale 1.0). Apply the drawing's own
-            // $DIMSCALE here for model-space entities — validated on the
-            // reference drawings: firewater 3.0x80=240mm, cemetery 3.0x1.
-            let is_ml = matches!(e, EntityType::Unknown(u) if u.dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER"));
-            let entity_mode = matches!(e, EntityType::Unknown(u) if u.common.entity_mode == Some(1));
-            let base_h = if is_ml && !entity_mode {
-                base_h * self.doc.header.dim_scale.max(1.0)
-            } else {
-                base_h
             };
             let (wx, wy) = mat.apply(center[0], center[1]);
             // Multi-line callouts (T20 multileader joins payload lines with '\n'):
