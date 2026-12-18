@@ -17,6 +17,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 GENERATOR = ROOT / "scripts" / "make_synthetic_project_set.py"
 
@@ -24,6 +26,12 @@ GENERATOR = ROOT / "scripts" / "make_synthetic_project_set.py"
 AUDIT_TIMEOUT_S = 120.0
 
 DISTRACTORS = ("101", "102", "1/100", "A-10", "B1")
+
+
+@pytest.fixture(autouse=True)
+def _context_discovery_boundary(tmp_path: Path) -> None:
+    # Stop the CLI's upward .maiyulao-context.toml discovery at tmp_path.
+    (tmp_path / ".git").mkdir()
 
 
 def _load_generator():

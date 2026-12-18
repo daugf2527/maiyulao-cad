@@ -9,12 +9,30 @@
 //! （workspace default-members = ["."]），迁到 cad-sidecar 的 tests/ 后快速循环跑不到；(3) 与
 //! rust/crates/cad-sidecar/tests/sidecar_integration.rs 中 from_documents 的断言部分重叠是有意的，
 //! 修改 cad-sidecar 时须同时运行本包测试。
+//! 每个测试第一条语句是只读环境预检 assert_no_cadpeek_env()：残留 CADPEEK_*/MAIYULAO_* 变量直接失败。
 
 use acadrust::entities::Text;
 use acadrust::types::Vector3;
 use acadrust::{CadDocument, EntityType};
 use cad_sidecar::{DrawingNoSource, ProjectGraph, SheetMeta, SheetRecord, SheetSummary};
 use serde_json::{json, Value};
+
+/// 进程内调用直接读取本测试进程的环境变量（如 MAIYULAO_DISABLE_DOMAIN_LEXICONS 经 OnceLock 关闭词表
+/// hook），残留开关会让 golden 断言误报回归。测试不修改进程环境，只做只读前置检查。
+/// CADPEEK_GIT_HEAD / CADPEEK_SRC_HASH / CADPEEK_BUILD_ID 除外：它们由 build.rs 经 cargo:rustc-env 注入，
+/// cargo test 运行测试时也会带入进程环境，生产代码只在编译期用 env! 读取。
+fn assert_no_cadpeek_env() {
+    const BUILD_ENV: [&str; 3] = ["CADPEEK_GIT_HEAD", "CADPEEK_SRC_HASH", "CADPEEK_BUILD_ID"];
+    let set: Vec<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_"))
+        .filter(|k| !BUILD_ENV.contains(&k.as_str()))
+        .collect();
+    assert!(
+        set.is_empty(),
+        "进程内测试要求环境中没有 CADPEEK_*/MAIYULAO_* 变量，请在未设置这些变量的环境中运行：{set:?}"
+    );
+}
 
 fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64) {
     let mut t = Text::new();
@@ -38,6 +56,7 @@ fn sheet_json(graph: &ProjectGraph, idx: usize) -> Value {
 
 #[test]
 fn meta_drawing_no_is_used_verbatim() {
+    assert_no_cadpeek_env();
     _rust_core::domains::project_lexicon::install_hooks();
     let doc = doc_with_text_drawing_no();
     let meta = SheetMeta {
@@ -67,6 +86,7 @@ fn meta_drawing_no_is_used_verbatim() {
 
 #[test]
 fn missing_meta_drawing_no_never_falls_back_to_text_regex() {
+    assert_no_cadpeek_env();
     _rust_core::domains::project_lexicon::install_hooks();
     let doc = doc_with_text_drawing_no();
     let meta = SheetMeta {
@@ -90,6 +110,7 @@ fn missing_meta_drawing_no_never_falls_back_to_text_regex() {
 
 #[test]
 fn summaries_with_dst_add_unloaded_sheet_set_entries() {
+    assert_no_cadpeek_env();
     _rust_core::domains::project_lexicon::install_hooks();
     let doc = CadDocument::new();
     let meta = SheetMeta {
@@ -121,6 +142,7 @@ fn summaries_with_dst_add_unloaded_sheet_set_entries() {
 
 #[test]
 fn legacy_empty_drawing_no_serializes_null() {
+    assert_no_cadpeek_env();
     _rust_core::domains::project_lexicon::install_hooks();
     let doc = CadDocument::new();
     let graph = ProjectGraph::from_documents(&[("blank.dxf", &doc)]);
@@ -131,6 +153,7 @@ fn legacy_empty_drawing_no_serializes_null() {
 
 #[test]
 fn sheet_record_null_drawing_no_round_trips() {
+    assert_no_cadpeek_env();
     _rust_core::domains::project_lexicon::install_hooks();
     let v = json!({
         "drawing_no": null,

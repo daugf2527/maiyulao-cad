@@ -10,6 +10,7 @@
 //! dst_project_graph（经 ensure_domain_hooks_registered 注册）。每个测试先调用 install_hooks()（hook 是进程级
 //! OnceLock，重复注册无副作用）。与 rust/crates/cad-sidecar/tests/sidecar_integration.rs 的重叠是有意的：
 //! 那里只保留未注册词表时的纯结构输出，修改 cad-sidecar 时须同时运行本包测试。
+//! 每个测试第一条语句是只读环境预检 assert_no_cadpeek_env()：残留 CADPEEK_*/MAIYULAO_* 变量直接失败。
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,23 @@ const LIVENESS: Duration = Duration::from_secs(60);
 
 /// 失败消息中引用的 stderr 尾部字节数
 const STDERR_TAIL_BYTES: usize = 2000;
+
+/// 进程内调用直接读取本测试进程的环境变量（如 MAIYULAO_DISABLE_DOMAIN_LEXICONS 经 OnceLock 关闭词表
+/// hook），残留开关会让 golden 断言误报回归。测试不修改进程环境，只做只读前置检查。
+/// CADPEEK_GIT_HEAD / CADPEEK_SRC_HASH / CADPEEK_BUILD_ID 除外：它们由 build.rs 经 cargo:rustc-env 注入，
+/// cargo test 运行测试时也会带入进程环境，生产代码只在编译期用 env! 读取。
+fn assert_no_cadpeek_env() {
+    const BUILD_ENV: [&str; 3] = ["CADPEEK_GIT_HEAD", "CADPEEK_SRC_HASH", "CADPEEK_BUILD_ID"];
+    let set: Vec<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_"))
+        .filter(|k| !BUILD_ENV.contains(&k.as_str()))
+        .collect();
+    assert!(
+        set.is_empty(),
+        "进程内测试要求环境中没有 CADPEEK_*/MAIYULAO_* 变量，请在未设置这些变量的环境中运行：{set:?}"
+    );
+}
 
 fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64, height: f64, layer: &str) {
     let mut t = Text::new();
@@ -219,6 +237,7 @@ const GOLDEN: [&str; 6] = [
 
 #[test]
 fn default_project_graph_json_is_unchanged_by_lexicon_move() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (notes, sched) = notes_and_schedule_docs();
     let (heading, duplicate) = ambiguous_target_docs();
@@ -263,6 +282,7 @@ fn default_project_graph_json_is_unchanged_by_lexicon_move() {
 
 #[test]
 fn test_project_graph_general_notes_and_schedules() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (notes, sched) = notes_and_schedule_docs();
     let graph = ProjectGraph::from_documents(&[("S-01.dxf", &notes), ("A-02.dxf", &sched)]);
@@ -299,6 +319,7 @@ fn test_project_graph_general_notes_and_schedules() {
 
 #[test]
 fn graph_uses_only_explicit_sheet_metadata_and_rejects_ambiguous_links() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (doc, duplicate) = ambiguous_target_docs();
     let graph = ProjectGraph::from_documents(&[
@@ -312,6 +333,7 @@ fn graph_uses_only_explicit_sheet_metadata_and_rejects_ambiguous_links() {
 
 #[test]
 fn test_project_graph_detail_callout_join_and_dangling_refs() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (plan, j05, a201) = callout_docs();
     let graph = ProjectGraph::from_documents(&[
@@ -344,6 +366,7 @@ fn test_project_graph_detail_callout_join_and_dangling_refs() {
 
 #[test]
 fn test_project_graph_cross_sheet_equipment_and_door_count_contradictions() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (sched, plan_1f, plan_2f) = equipment_and_door_docs();
     let graph = ProjectGraph::from_documents(&[
@@ -371,6 +394,7 @@ fn test_project_graph_cross_sheet_equipment_and_door_count_contradictions() {
 
 #[test]
 fn test_project_graph_floor_plan_with_table_and_x_gap_and_uninserted_block() {
+    assert_no_cadpeek_env();
     install_hooks();
     let (sched, plan) = floor_plan_docs();
     let graph = ProjectGraph::from_documents(&[
@@ -443,6 +467,7 @@ fn make_temp_dir() -> tempfile::TempDir {
 
 #[test]
 fn test_project_graph_from_directory_and_dst_sheet_set() {
+    assert_no_cadpeek_env();
     install_hooks();
     // Exercise a bare filename without changing the parallel test harness's cwd.
     if std::env::var_os("CAD_TEST_BARE_DST").is_some() {

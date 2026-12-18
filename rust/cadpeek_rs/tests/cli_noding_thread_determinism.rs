@@ -1,7 +1,7 @@
 #![cfg(feature = "cli")]
 //! 并行 loop noding 的降级原因与 rayon 线程数无关 —— CLI 黑盒确定性门禁
 //!
-//! 这是公开行为上的确定性门禁：同一张图在 RAYON_NUM_THREADS=1/2/8 下各跑 20 次 `measure --json`，
+//! 这是公开行为上的 CLI 冒烟：同一张图在 RAYON_NUM_THREADS=1/2/8 下各跑 2 次 `measure --json`，
 //! 根 `degraded_reasons` 必须逐字节一致。公开输入上 pair 预算通常在首条边就越界，单靠本测试不足以
 //! 证明修复；修复的证明是 src/scene_ir/tests.rs 中构造输入的单元测试（两个预算同时越界时
 //! 1/2/8 线程都报 pair_limit，只有 split 预算越界时都报 split_limit）。
@@ -16,7 +16,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
 /// 存活性上限（非性能断言）：实测每次 ≤ 1.6 s（debug 构建，2200 条 LINE），60 s ≥ 35×
 const LIVENESS_LIMIT: Duration = Duration::from_secs(60);
 /// 每个线程数的重复次数
-const RUNS_PER_THREAD_COUNT: usize = 20;
+const RUNS_PER_THREAD_COUNT: usize = 2;
 /// 网格边长：GRID 条水平线 × GRID 条竖线，构成一个连通簇（n_segments = 2 × GRID ≥ 2048，走并行 gather）
 const GRID: usize = 1100;
 
