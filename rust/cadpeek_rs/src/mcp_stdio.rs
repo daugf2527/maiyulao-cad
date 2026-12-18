@@ -2791,7 +2791,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
     crate::error_classify::validate_domain(raw_domain)?;
     let with_axes = opt_bool(args, "with_axes", false);
-    let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
+    let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
     let standards = opt_str(args, "standards");
     let layer_state = opt_str(args, "layer_state");
