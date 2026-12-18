@@ -2986,13 +2986,25 @@ fn build_scene_with_diagnostics(
                                 return true;
                             }
                             let before = extra.len();
-                            if ent.points.len() == 1 {
-                                let p = ent.points[0];
-                                let pt_ok = p[0] >= vp_box[0]
+                            let pt_in_vp = |p: [f64; 2]| {
+                                p[0] >= vp_box[0]
                                     && p[0] <= vp_box[2]
                                     && p[1] >= vp_box[1]
                                     && p[1] <= vp_box[3]
-                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]));
+                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
+                            };
+                            if ent.representation == Representation::TextAnchor {
+                                // Text rows carry anchor points, not a drawable path — one per
+                                // line for multiline annotations. They must never fall through
+                                // to the open-polyline clipping below, which would splice the
+                                // anchors into segments and rewrite the bbox. The row survives
+                                // when any line anchor is inside the viewport.
+                                let any_ok = ent.points.iter().copied().any(pt_in_vp);
+                                if any_ok { rescale_vp_entity(ent); }
+                                return any_ok;
+                            }
+                            if ent.points.len() == 1 {
+                                let pt_ok = pt_in_vp(ent.points[0]);
                                 if pt_ok { rescale_vp_entity(ent); }
                                 return pt_ok;
                             } else if let Some(paths) = ent.hatch_paths.as_deref() {
