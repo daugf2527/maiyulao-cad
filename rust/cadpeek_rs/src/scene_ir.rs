@@ -247,6 +247,7 @@ pub struct SceneEntity {
     pub points: Vec<[f64; 2]>,
     pub hatch_paths: Option<Box<HatchPaths>>,
     pub multileader: Option<Box<MultiLeaderGeometry>>,
+    pub dimension: Option<Box<crate::entity_geom::dimension::DimensionGeometry>>,
     pub length: f64,
     pub area: f64,
     pub closed: bool,
@@ -378,6 +379,8 @@ impl Serialize for QueryEntity<'_> {
             hatch_paths: Option<&'a HatchPaths>,
             #[serde(skip_serializing_if = "Option::is_none")]
             multileader: Option<&'a MultiLeaderGeometry>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            dimension: Option<&'a crate::entity_geom::dimension::DimensionGeometry>,
             #[serde(flatten, skip_serializing_if = "Option::is_none")]
             polyline_width: Option<spatial::PolylineWidthSummary>,
             length: f64,
@@ -409,6 +412,7 @@ impl Serialize for QueryEntity<'_> {
             points: if include_points { &e.points } else { &[] },
             hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
             multileader: if include_points { e.multileader.as_deref() } else { None },
+            dimension: if include_points { e.dimension.as_deref() } else { None },
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
@@ -3868,6 +3872,37 @@ impl<'a> BuildCtx<'a> {
             }
         }
         let rot_rad = effective_text_rotation_wcs_rad(mat, base.normal, base.text_rotation);
+        let xform_pt = |vx: f64, vy: f64| -> Option<[f64; 2]> {
+            if !vx.is_finite() || !vy.is_finite() {
+                return None;
+            }
+            let (wx, wy) = mat.apply(vx, vy);
+            (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+        };
+        let xform_dir = |dx: f64, dy: f64| -> Option<[f64; 2]> {
+            let wx = mat.a * dx + mat.b * dy;
+            let wy = mat.c * dx + mat.d * dy;
+            let len = wx.hypot(wy);
+            if len.is_finite() && len > 1e-12 {
+                let ux = wx / len;
+                let uy = wy / len;
+                Some([
+                    (ux * 1_000_000.0).round() / 1_000_000.0,
+                    (uy * 1_000_000.0).round() / 1_000_000.0,
+                ])
+            } else {
+                None
+            }
+        };
+        let dim_geom = crate::entity_geom::dimension::extract_dimension_geometry(
+            self.doc,
+            d,
+            meas,
+            Some(eff.override_raw),
+            true,
+            xform_pt,
+            xform_dir,
+        );
         self.push_entity(
             SceneEntity {
                 representation: Representation::Dimension,
@@ -3880,6 +3915,7 @@ impl<'a> BuildCtx<'a> {
                 bbox,
                 text: if txt.is_empty() { None } else { Some(txt) },
                 points: pts,
+                dimension: Some(Box::new(dim_geom)),
                 length: if meas.is_finite() { meas } else { 0.0 },
                 area: 0.0,
                 closed: false,
@@ -5666,6 +5702,7 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 points: Vec::new(),
                 hatch_paths: None,
                 multileader: None,
+                dimension: None,
                 length: src.length,
                 area: src.area,
                 closed: src.closed,

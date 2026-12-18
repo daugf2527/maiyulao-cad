@@ -504,6 +504,17 @@ def check_p2() -> list[str]:
                     f"[P2-SINGLE-MULTILEADER] {rel} must consume crate::entity_geom::leader::extract_multileader"
                 )
 
+    # Single-source Dimension geometry parity guard (Phase 2.2):
+    # both inspect (dimensions_scale) and query (scene_ir) must share entity_geom::dimension.
+    for rel in ("dimensions_scale.rs", "scene_ir.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::dimension::extract_dimension_geometry" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-DIMENSION-GEOM] {rel} must consume crate::entity_geom::dimension::extract_dimension_geometry"
+                )
+
     return errors
 
 

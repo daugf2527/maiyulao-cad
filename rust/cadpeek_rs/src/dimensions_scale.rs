@@ -526,11 +526,8 @@ pub(crate) fn build_dim_item_rs(
     aci: u16,
     handle: Option<String>,
 ) -> Option<DimItem> {
-    use acadrust::entities::Dimension;
-    let base = d.base();
     let eff = effective_dim(doc, d, sc);
     let ov = eff.override_raw.clone();
-    let is_angular = eff.angular;
     let meas = eff.measured_cad;
     let meas_opt = if meas.is_finite() {
         Some(round_sig12(meas))
@@ -572,129 +569,16 @@ pub(crate) fn build_dim_item_rs(
         }
     };
 
-    let (dim_type, raw_p1, raw_p2, raw_lp, raw_dir, ang_deg) = match d {
-        Dimension::Linear(dl) => {
-            let (rx, ry) = (dl.rotation.cos(), dl.rotation.sin());
-            let dir = xform_dir(rx, ry);
-            let deg = dir.map(|[ux, uy]| {
-                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
-            });
-            (
-                "linear",
-                Some((dl.first_point.x, dl.first_point.y)),
-                Some((dl.second_point.x, dl.second_point.y)),
-                Some((dl.definition_point.x, dl.definition_point.y)),
-                dir,
-                deg,
-            )
-        }
-        Dimension::Aligned(da) => {
-            let dir = xform_dir(
-                da.second_point.x - da.first_point.x,
-                da.second_point.y - da.first_point.y,
-            );
-            let deg = dir.map(|[ux, uy]| {
-                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
-            });
-            (
-                "aligned",
-                Some((da.first_point.x, da.first_point.y)),
-                Some((da.second_point.x, da.second_point.y)),
-                Some((da.definition_point.x, da.definition_point.y)),
-                dir,
-                deg,
-            )
-        }
-        Dimension::Radius(dr) => (
-            "radius",
-            Some((dr.angle_vertex.x, dr.angle_vertex.y)),
-            Some((dr.definition_point.x, dr.definition_point.y)),
-            Some((dr.definition_point.x, dr.definition_point.y)),
-            xform_dir(
-                dr.definition_point.x - dr.angle_vertex.x,
-                dr.definition_point.y - dr.angle_vertex.y,
-            ),
-            None,
-        ),
-        Dimension::Diameter(dd) => (
-            "diameter",
-            Some((dd.angle_vertex.x, dd.angle_vertex.y)),
-            Some((dd.definition_point.x, dd.definition_point.y)),
-            Some((dd.definition_point.x, dd.definition_point.y)),
-            xform_dir(
-                dd.definition_point.x - dd.angle_vertex.x,
-                dd.definition_point.y - dd.angle_vertex.y,
-            ),
-            None,
-        ),
-        Dimension::Angular2Ln(da2) => (
-            "angular_2ln",
-            Some((da2.first_point.x, da2.first_point.y)),
-            Some((da2.second_point.x, da2.second_point.y)),
-            Some((da2.dimension_arc.x, da2.dimension_arc.y)),
-            None,
-            // `eff.measured_cad` is already in degrees (from `Dimension::measurement()`).
-            eff.measured_cad
-                .is_finite()
-                .then(|| (eff.measured_cad * 1000.0).round() / 1000.0),
-        ),
-        Dimension::Angular3Pt(da3) => (
-            "angular_3pt",
-            Some((da3.first_point.x, da3.first_point.y)),
-            Some((da3.second_point.x, da3.second_point.y)),
-            Some((da3.definition_point.x, da3.definition_point.y)),
-            None,
-            eff.measured_cad
-                .is_finite()
-                .then(|| (eff.measured_cad * 1000.0).round() / 1000.0),
-        ),
-        Dimension::Ordinate(do_) => {
-            let (x_ax, y_ax) = do_.local_axes();
-            let ax = if do_.is_ordinate_type_x { x_ax } else { y_ax };
-            (
-                if do_.is_ordinate_type_x {
-                    "ordinate_x"
-                } else {
-                    "ordinate_y"
-                },
-                Some((do_.feature_location.x, do_.feature_location.y)),
-                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
-                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
-                xform_dir(ax.x, ax.y),
-                None,
-            )
-        }
-        Dimension::Arc(da) => (
-            "arc",
-            Some((da.first_extension_point.x, da.first_extension_point.y)),
-            Some((da.second_extension_point.x, da.second_extension_point.y)),
-            Some((da.definition_point.x, da.definition_point.y)),
-            xform_dir(
-                da.second_extension_point.x - da.first_extension_point.x,
-                da.second_extension_point.y - da.first_extension_point.y,
-            ),
-            None,
-        ),
-        Dimension::LargeRadial(dlr) => (
-            "large_radial",
-            Some((dlr.override_center.x, dlr.override_center.y)),
-            Some((dlr.chord_point.x, dlr.chord_point.y)),
-            Some((dlr.definition_point.x, dlr.definition_point.y)),
-            xform_dir(
-                dlr.chord_point.x - dlr.override_center.x,
-                dlr.chord_point.y - dlr.override_center.y,
-            ),
-            None,
-        ),
-    };
-
-    let (mw_x, mw_y) = crate::dimension_text_middle_wcs(base)?;
-    let mp = xform_pt(mw_x, mw_y)?;
-    let resolved_dimlfac = if is_angular {
-        None
-    } else {
-        resolve_dimlfac_rs(doc, d)
-    };
+    let geom = crate::entity_geom::dimension::extract_dimension_geometry(
+        doc,
+        d,
+        meas,
+        Some(ov.clone()),
+        false,
+        xform_pt,
+        xform_dir,
+    );
+    let mp = geom.text_middle_point?;
     Some(DimItem {
         x: round_sig12(mp[0]),
         y: round_sig12(mp[1]),
@@ -704,14 +588,14 @@ pub(crate) fn build_dim_item_rs(
         layer: ly,
         aci,
         handle,
-        dim_type: Some(dim_type.to_string()),
-        defpoint1: raw_p1.and_then(|(vx, vy)| xform_pt(vx, vy)),
-        defpoint2: raw_p2.and_then(|(vx, vy)| xform_pt(vx, vy)),
-        dim_line_point: raw_lp.and_then(|(vx, vy)| xform_pt(vx, vy)),
-        direction: raw_dir,
-        angle_deg: ang_deg.filter(|v| v.is_finite()),
-        dimlfac: resolved_dimlfac,
-        dim_scale_linear: resolved_dimlfac,
+        dim_type: Some(geom.dimension_type.to_string()),
+        defpoint1: geom.defpoint1,
+        defpoint2: geom.defpoint2,
+        dim_line_point: geom.dim_line_point,
+        direction: geom.direction,
+        angle_deg: geom.angle_deg,
+        dimlfac: geom.dimlfac,
+        dim_scale_linear: geom.dimlfac,
         bound_targets: Vec::new(),
     })
 }
