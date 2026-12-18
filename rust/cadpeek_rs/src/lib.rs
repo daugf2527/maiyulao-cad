@@ -34,6 +34,7 @@ pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
 pub mod protocol;
+mod presentation;
 pub mod render;
 pub mod rich_ir;
 pub mod runtime_report;
@@ -73,8 +74,9 @@ pub(crate) fn ensure_domain_hooks_registered() {
             crate::domains::titleblock::is_cjk_border_name_hint,
             crate::domains::titleblock::extract_frame_tb_csv_roles,
         );
-        crate::cad_protocol::register_titleblock_domain_hooks(
+        crate::cad_protocol::register_titleblock_hooks_with_grid(
             crate::domains::titleblock::titleblock_domain_hooks(),
+            crate::domains::titleblock::match_grid_tb_label,
         );
         crate::doc_loader::register_doc_probe_domain_hooks(
             crate::doc_loader::DocProbeDomainHooks {

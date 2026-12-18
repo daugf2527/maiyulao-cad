@@ -39,7 +39,7 @@ impl Job<'_> {
                 "scope" => "same_depth_group_before_quantization",
                 "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
                 "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
-                "recovered" => members.iter().filter(|n| n.sampled_bound.is_ok()).count(),
+                "recovered" => members.iter().filter(|n| matches!(n.sampled_bound, Some(Ok(_)))).count(),
                 "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
                 "unavailable" => bound.err());
         }
@@ -72,6 +72,14 @@ impl Job<'_> {
         // A pair of faces can share an extremal vertex without sharing any
         // interior. Keep integrated areas there, and the solver's shape count.
         let area = match members {
+            // Distinct bounded faces from the same noded spline partition
+            // share edges, not interiors. Rotation changes bbox overlap,
+            // not additivity. Still use the overlay's connected shape count.
+            [first, rest @ ..] if first.spline_partition.is_some()
+                && rest.iter().all(|n| n.spline_partition == first.spline_partition) =>
+            {
+                members.iter().map(|n| n.area).sum()
+            }
             [a, b]
                 if a.is_curved
                     && b.is_curved
@@ -128,7 +136,7 @@ pub(super) fn evaluate(
     let mut work = groups.into_iter().peekable();
     let mut jobs = Vec::new();
     while work.peek().is_some() {
-        if crate::mcp_stdio::request_cancelled() {
+        if crate::mcp_stdio::request_cancelled() || budget.loop_work.is_exceeded() {
             return None;
         }
         jobs.clear();
@@ -136,6 +144,9 @@ pub(super) fn evaluate(
         let mut unions = 0;
         while let Some(group) = work.peek() {
             if group.len() == 1 && jobs.is_empty() {
+                if !budget.loop_work.charge_work(1, "boolean_overlay") {
+                    return None;
+                }
                 let node = nodes[group[0]];
                 total += node.area;
                 count += 1;
@@ -164,6 +175,21 @@ pub(super) fn evaluate(
             if !jobs.is_empty() && points.saturating_add(steps.estimated) > POINTS {
                 break;
             }
+            if multi {
+                let union_pts = if has_curve {
+                    steps.estimated
+                } else {
+                    members.iter().map(|n| n.pts.len()).sum::<usize>()
+                };
+                if !budget
+                    .loop_work
+                    .charge_work((union_pts as u64).saturating_mul(2).max(4), "boolean_overlay")
+                {
+                    return None;
+                }
+            } else if !budget.loop_work.charge_work(1, "boolean_overlay") {
+                return None;
+            }
             if has_curve && !budget.charge(steps.estimated) {
                 return None;
             }
@@ -179,7 +205,10 @@ pub(super) fn evaluate(
                 break;
             }
         }
-        let parallel = unions >= 2 && points >= 2048 && rayon::current_num_threads() > 1;
+        let parallel = !budget.loop_work.is_active()
+            && unions >= 2
+            && points >= 2048
+            && rayon::current_num_threads() > 1;
         let room = parallel
             .then(|| crate::memory_budget::try_scratch(points * 128))
             .flatten();

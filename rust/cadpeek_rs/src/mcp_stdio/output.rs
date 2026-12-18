@@ -309,10 +309,12 @@ fn too_large(
     written: Option<Value>,
     narrower: Option<Value>,
 ) -> Value {
+    let message = too_large_message(result_bytes, budget);
     let mut body = json!({
         "ok": false,
         "error_code": "OUTPUT_TOO_LARGE",
-        "message": too_large_message(result_bytes, budget),
+        "error": message,
+        "message": message,
         "executed": executed,
         "side_effects": written.is_some(),
         "result_bytes": result_bytes,
@@ -390,7 +392,7 @@ fn receipt(
 
 fn error_body(failure: &ToolFailure) -> Value {
     let message = &failure.message;
-    let mut body = json!({"ok":false,"error_code":classify_mcp_error(message),"message":message});
+    let mut body = json!({"ok":false,"error_code":classify_mcp_error(message),"error":message,"message":message});
     if let (Some(executed), Some(obj)) = (failure.executed, body.as_object_mut()) {
         obj.insert("executed".into(), Value::Bool(executed));
     }
@@ -569,6 +571,7 @@ fn resource_error(id: &Value, uri: &str, error: Option<Value>) -> Value {
 /// as an error. It holds no permit and is sent outside the in-flight capacity, so it carries
 /// only fixed fields and the URI; `result_bytes` is the size of the frame that did not fit.
 fn unfit_resource(id: &Value, uri: &str, result_bytes: usize, budget: &Budget) -> Value {
+    let message = too_large_message(result_bytes, budget);
     json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32603, "message": "Resource read failed", "data": {
             "uri": uri,
@@ -576,7 +579,8 @@ fn unfit_resource(id: &Value, uri: &str, result_bytes: usize, budget: &Budget) -
             "error": {
                 "ok": false,
                 "error_code": "OUTPUT_TOO_LARGE",
-                "message": too_large_message(result_bytes, budget),
+                "error": message,
+                "message": message,
                 "result_bytes": result_bytes,
                 "limit_bytes": budget.frame_cap,
             }
@@ -798,6 +802,7 @@ mod tests {
                 "ok",
                 "doc_id",
                 "error_code",
+                "error",
                 "message",
                 "executed",
                 "side_effects",
@@ -821,6 +826,7 @@ mod tests {
                 "ok": false,
                 "doc_id": "d",
                 "error_code": "OUTPUT_TOO_LARGE",
+                "error": message,
                 "message": message,
                 "executed": true,
                 "side_effects": false,
@@ -973,6 +979,7 @@ mod tests {
                 "ok",
                 "doc_id",
                 "error_code",
+                "error",
                 "message",
                 "executed",
                 "side_effects",
@@ -1038,10 +1045,10 @@ mod tests {
             executed: Some(false),
         };
         let error = error_text(&roomy, failure);
-        assert_eq!(keys(&error), ["ok", "error_code", "message", "executed"]);
+        assert_eq!(keys(&error), ["ok", "error_code", "error", "message", "executed"]);
         assert_eq!(error["executed"], false);
         let plain = error_text(&roomy, ToolFailure::from(missing));
-        assert_eq!(keys(&plain), ["ok", "error_code", "message"]);
+        assert_eq!(keys(&plain), ["ok", "error_code", "error", "message"]);
         // An oversized failure keeps the reported value instead of the default true.
         let tight = Arc::new(Budget::with_frame_cap(1 << 20, 1024));
         let huge = ToolFailure {
@@ -1199,7 +1206,12 @@ mod tests {
         let failure = ToolFailure::from("InvalidArgs: bad layout".to_owned());
         let frame = resource_frame(&budget, &call, Err(failure));
         assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
-        let error = json!({"ok": false, "error_code": "INVALID_ARGS", "message": "InvalidArgs: bad layout"});
+        let error = json!({
+            "ok": false,
+            "error_code": "INVALID_ARGS",
+            "error": "InvalidArgs: bad layout",
+            "message": "InvalidArgs: bad layout"
+        });
         assert_eq!(
             frame["error"],
             json!({"code": -32603, "message": "Resource read failed", "data": {"uri": URI, "error": error}})
@@ -1241,6 +1253,7 @@ mod tests {
                 "ok",
                 "doc_id",
                 "error_code",
+                "error",
                 "message",
                 "executed",
                 "side_effects",
@@ -1250,16 +1263,18 @@ mod tests {
                 "degraded_hints"
             ]
         );
+        let message = format!(
+            "OutputTooLarge: tool result of {} bytes exceeds the 1024-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
+            full.len()
+        );
         assert_eq!(
             *error,
             json!({
                 "ok": false,
                 "doc_id": "d",
                 "error_code": "OUTPUT_TOO_LARGE",
-                "message": format!(
-                    "OutputTooLarge: tool result of {} bytes exceeds the 1024-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
-                    full.len()
-                ),
+                "error": message,
+                "message": message,
                 "executed": true,
                 "side_effects": false,
                 "result_bytes": full.len(),
@@ -1316,7 +1331,7 @@ mod tests {
             assert_eq!(data["uri"], URI);
             assert_eq!(data["retryable"], false);
             let error = &data["error"];
-            assert_eq!(keys(error), ["ok", "error_code", "message", "result_bytes", "limit_bytes"]);
+            assert_eq!(keys(error), ["ok", "error_code", "error", "message", "result_bytes", "limit_bytes"]);
             assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
             // The size of the answer that did not fit, also named in the message.
             assert_eq!(error["result_bytes"], full);

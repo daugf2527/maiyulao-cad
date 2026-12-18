@@ -13,10 +13,19 @@ try {
 } catch {}
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v11.3.1"
+$FallbackVersion = "v11.4.0"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v11.4.0" = @{
+        "maiyulao-cad-v11.4.0-android-aarch64.tar.gz" = "b228c00021726fa8cf8fbef52b87b4f57b3c1ce9476b9ec4bc7e80c1b5c9a2ec"
+        "maiyulao-cad-v11.4.0-darwin-arm64.tar.gz" = "f865b12ccba786a966cdd1bb0b5aee42958029cf47e6f9bc30c12140bd40e0fd"
+        "maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz" = "27f0520bd2c467a33408da15c5a4ba2e706e652b4337ae3d7e7abbf853f3df68"
+        "maiyulao-cad-v11.4.0-linux-aarch64.tar.gz" = "4c995afa6aabaae35546b178679c0dbc4dd1397f267a7d557b3852310c6bdd7d"
+        "maiyulao-cad-v11.4.0-linux-x86_64.tar.gz" = "7cf015514d53d84ae1c4f1c4407c1dd751ceeb97ed704f7ca4028168da63cdb7"
+        "maiyulao-cad-v11.4.0-windows-x86_64.zip" = "3ccc89ca5f57eb56f79074996aaed039171c26145e8521aabefd57e35f530238"
+        "maiyulao-cad-v11.4.0-windows-x86_64-win7.zip" = "003f6e20b26719febc2fb75b5a46c613f7d45d0cc82a62dab864eed72c58ca99"
+    }
     "v11.3.1" = @{
         "maiyulao-cad-v11.3.1-android-aarch64.tar.gz" = "f904e7fd7d049b7ae7fde70245d49c7d3d5dd25756e757e781f2356faf058551"
         "maiyulao-cad-v11.3.1-darwin-arm64.tar.gz" = "75eada5698a24e1d0888af79f92a1d05f4e30b13527b5364c3dfda98456a3698"
@@ -24,6 +33,7 @@ $BuiltinSha256 = @{
         "maiyulao-cad-v11.3.1-linux-aarch64.tar.gz" = "4e3138b1391447c70fe2b678eaf1ca14a9f34b38cf4193f136fc42ff4531fee7"
         "maiyulao-cad-v11.3.1-linux-x86_64.tar.gz" = "d12e4a7eb5ccd3a5ab0da01088acb72f49f02904f6e4496b4ee59660d3ccc700"
         "maiyulao-cad-v11.3.1-windows-x86_64.zip" = "1a31d6356c8d5c498da5bb859aa0fd7e5d33aaa9f9cd7605cd1843e853d1e4cf"
+        "maiyulao-cad-v11.3.1-windows-x86_64-win7.zip" = "4db83234677c64b569a3f7bc1304c23bd2a687b928e5266c4a105286ac0a03dc"
     }
     "v11.2.1" = @{
         "maiyulao-cad-v11.2.1-android-aarch64.tar.gz" = "021656b853206f1ddef0ff63b713420898a37cc78ca0581c9604fe8638deadb8"
@@ -121,7 +131,7 @@ $InstallDir = if ($env:MAIYULAO_CAD_INSTALL_DIR) { $env:MAIYULAO_CAD_INSTALL_DIR
 $IsLegacyWin = ($env:MAIYULAO_CAD_WIN7 -eq "1") -or ([System.Environment]::OSVersion.Version -lt [Version]"10.0")
 $TargetSuffix = if ($IsLegacyWin) { "windows-x86_64-win7" } else { "windows-x86_64" }
 $Asset = "maiyulao-cad-$Version-$TargetSuffix.zip"
-$Base = "https://github.com/$Repo/releases/download/$Version"
+$Base = if ($env:MAIYULAO_CAD_DOWNLOAD_BASE) { $env:MAIYULAO_CAD_DOWNLOAD_BASE.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/$Version" }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("maiyulao-cad-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
@@ -138,7 +148,10 @@ try {
     } else {
         $ExpectedHash = $null
         if ($BuiltinSha256.ContainsKey($Version) -and $BuiltinSha256[$Version].ContainsKey($Asset)) {
-            $ExpectedHash = $BuiltinSha256[$Version][$Asset]
+            $ExpectedHash = $BuiltinSha256[$Version][$Asset].ToLowerInvariant()
+            if ($ExpectedHash -notmatch '^[0-9a-f]{64}$') {
+                throw "Invalid built-in SHA256 format for ${Asset}: $ExpectedHash. Refusing to install."
+            }
             Write-Host "Using built-in official SHA256 checksum for $Asset."
         } else {
             Write-Host "Fetching official SHA256SUMS.txt..."

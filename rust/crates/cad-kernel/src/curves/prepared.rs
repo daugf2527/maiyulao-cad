@@ -58,7 +58,7 @@ impl SplinePlans {
         &mut self,
         sp: &Spline,
         map: impl Fn(Vector3) -> Vector3,
-    ) -> CurveResult<impl Iterator<Item = Vec<Vector3>>> {
+    ) -> CurveResult<impl ExactSizeIterator<Item = Vec<Vector3>>> {
         let trace = self.evaluate(
             sp,
             &map,

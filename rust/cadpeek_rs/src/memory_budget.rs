@@ -178,15 +178,20 @@ fn group_available(root: &std::path::Path, membership: &str) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn available(configured: usize) -> usize {
+fn headroom_cap(configured: usize, already_reserved: usize, os_headroom: usize) -> usize {
+    configured.min(already_reserved.saturating_add(os_headroom))
+}
+
+#[cfg(target_os = "linux")]
+fn available(configured: usize, already_reserved: usize) -> usize {
     use rustix::process::{getrlimit, Resource};
-    let mut limit = configured;
+    let mut os_headroom = usize::MAX;
     if let Some(max) = getrlimit(Resource::As).current {
         let used = kb_field("/proc/self/status", "VmSize:").unwrap_or(0);
         let left = usize::try_from(max)
             .unwrap_or(usize::MAX)
             .saturating_sub(used);
-        limit = limit.min(left.saturating_sub(32 * MIB));
+        os_headroom = os_headroom.min(left.saturating_sub(32 * MIB));
     }
     let group = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -195,9 +200,9 @@ fn available(configured: usize) -> usize {
         .into_iter()
         .flatten()
     {
-        limit = limit.min(free - free / 8);
+        os_headroom = os_headroom.min(free - free / 8);
     }
-    limit
+    headroom_cap(configured, already_reserved, os_headroom)
 }
 
 /// Configured working-set budget in bytes: `CADPEEK_WORKING_SET_MB` in whole MiB (default 2048).
@@ -213,7 +218,7 @@ pub(crate) fn effective_limit() -> usize {
     }
     let limit = configured_limit();
     #[cfg(target_os = "linux")]
-    let limit = available(limit);
+    let limit = available(limit, TOTAL_RESERVED.load(Relaxed));
     limit
 }
 
@@ -286,22 +291,34 @@ pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, String>
 
 pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, String> {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
+    // Reader-phase working-set bound before `CadDocument` materialization; once decoded,
+    // `estimate_doc_bytes_for_doc` and scene reservations enforce exact structural budgets.
     let estimate = size
-        .saturating_mul(if dwg { 40 } else { 16 })
-        .saturating_add(16 * MIB);
+        .saturating_mul(if dwg { 12 } else { 16 })
+        .saturating_add(if dwg { 32 * MIB } else { 16 * MIB });
     // Compressed drawings may expand far beyond their file size. In a constrained
-    // address space allow room for allocator arenas, thread stacks and mappings.
+    // address space allow room for allocator arenas, thread stacks and mappings,
+    // checking virtual address headroom without charging virtual arena slack against working-set MB.
     #[cfg(target_os = "linux")]
-    if dwg
-        && rustix::process::getrlimit(rustix::process::Resource::As)
-            .current
-            .is_some()
-    {
-        let virtual_bytes = size
-            .saturating_mul(192)
-            .min(512 * MIB)
-            .saturating_add(64 * MIB);
-        return reserve("DWG read", estimate.max(virtual_bytes));
+    if dwg {
+        if let Some(max) = rustix::process::getrlimit(rustix::process::Resource::As).current {
+            let virtual_bytes = size
+                .saturating_mul(192)
+                .min(512 * MIB)
+                .saturating_add(64 * MIB);
+            let used = kb_field("/proc/self/status", "VmSize:").unwrap_or(0);
+            let left_as = usize::try_from(max)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(used)
+                .saturating_sub(32 * MIB);
+            if virtual_bytes > left_as {
+                let busy = TOTAL_RESERVED.load(Relaxed);
+                return Err(format!(
+                    "ResourceLimitExceeded: DWG read needs ~{virtual_bytes} bytes, {busy} reserved, {left_as} available budget"
+                ));
+            }
+        }
+        return reserve("DWG read", estimate);
     }
     reserve("drawing read", estimate)
 }
@@ -369,5 +386,20 @@ mod tests {
         std::fs::write(root.join("parent/memory.current"), "150").unwrap();
         assert_eq!(group_available(root, "0::/parent/child\n"), Some(50));
         assert_eq!(group_available(root, "0::/../parent"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_headroom_does_not_double_subtract_already_reserved_bytes() {
+        // 512 MiB already resident/reserved, 800 MiB remaining OS headroom, 1536 MiB working-set cap:
+        // incremental 450 MiB (total 962 MiB <= 1536 MiB, delta 450 MiB <= 800 MiB) must fit,
+        // while incremental 900 MiB (exceeds 800 MiB headroom) or 1100 MiB (exceeds 1536 MiB cap) must fail.
+        let cap = headroom_cap(1536 * MIB, 512 * MIB, 800 * MIB);
+        assert_eq!(cap, 1312 * MIB);
+        assert!(512 * MIB + 450 * MIB <= cap);
+        assert!(512 * MIB + 900 * MIB > cap);
+        let cap_abundant_os = headroom_cap(1536 * MIB, 512 * MIB, 4096 * MIB);
+        assert_eq!(cap_abundant_os, 1536 * MIB);
+        assert!(512 * MIB + 1100 * MIB > cap_abundant_os);
     }
 }

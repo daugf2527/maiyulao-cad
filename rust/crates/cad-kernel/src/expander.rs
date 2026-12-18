@@ -57,7 +57,7 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
         } else {
             ly.line_type.clone()
         };
-        let lw = ly.line_weight.millimeters().filter(|&v| v > 0.0);
+        let lw = ly.line_weight.millimeters().filter(|&v| v >= 0.0);
         let transparency_alpha = match ly.transparency {
             acadrust::types::Transparency::Explicit(val) => 255u8.saturating_sub(val).max(16),
             _ => 255,
@@ -227,14 +227,7 @@ pub fn expand_insert_corner_cells_se3(
     let mut out = Vec::with_capacity(row_idxs.len() * col_idxs.len());
     for &r in row_idxs {
         for &c in col_idxs {
-            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
-            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
-            out.push(InsertCellSe3 {
-                row: r,
-                col: c,
-                mat4,
-                cell_origin: [ox, oy],
-            });
+            out.push(InsertCellSe3::new(ins, base_pt, xref_insbase, r, c));
         }
     }
     (out, truncated)
@@ -254,14 +247,15 @@ pub struct InsertCellSe3 {
 }
 
 impl InsertCellSe3 {
+    pub fn new(ins: &Insert, base: Vector3, xref: Option<Vector3>, row: u16, col: u16) -> Self {
+        let mat4 = Mat4::from_insert_cell(ins, base, row, col, xref);
+        let (x, y) = mat4.apply_xy(base.x, base.y);
+        Self { row, col, mat4, cell_origin: [x, y] }
+    }
+
     /// Stable path component shared by the measurement and display traversals.
     pub fn instance_key(&self, ins: &Insert) -> String {
-        let h = ins.common.handle.value();
-        if ins.row_count > 1 || ins.column_count > 1 {
-            format!("{h:X}[{},{}]", self.row, self.col)
-        } else {
-            format!("{h:X}")
-        }
+        instance_key(ins, self.row, self.col)
     }
 
     /// Extract the projected 2D affine `[a, b, c, d, tx, ty]` from `mat4`.
@@ -269,6 +263,30 @@ impl InsertCellSe3 {
     pub fn mat2d(&self) -> [f64; 6] {
         self.mat4.to_affine2d()
     }
+}
+
+pub fn instance_key(ins: &Insert, row: u16, col: u16) -> String {
+    let h = ins.common.handle.value();
+    if ins.row_count > 1 || ins.column_count > 1 {
+        format!("{h:X}[{row},{col}]")
+    } else {
+        format!("{h:X}")
+    }
+}
+
+/// Addressable row-major stream for paging. Refuse clipped dimensions:
+/// a page total must not refer to just the prefix of an oversized array.
+pub fn grid_cells(
+    ins: &Insert, base: Vector3,
+) -> Option<impl ExactSizeIterator<Item = InsertCellSe3> + '_> {
+    let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
+    if truncated {
+        return None;
+    }
+    let cols = usize::from(cols);
+    Some((0..usize::from(rows) * cols).map(move |index| {
+        InsertCellSe3::new(ins, base, None, (index / cols) as u16, (index % cols) as u16)
+    }))
 }
 
 /// Single authoritative SE(3) `INSERT` / `MINSERT` grid expansion.
@@ -283,22 +301,99 @@ pub fn expand_insert_cells_se3(
     xref_insbase: Option<Vector3>,
     max_dim: u16,
 ) -> (Vec<InsertCellSe3>, bool) {
-    let (rows, cols, truncated) = minsert_grid_dims(ins, max_dim);
-    let cap = (rows as usize).saturating_mul(cols as usize);
-    let mut out = Vec::with_capacity(cap);
-    for r in 0..rows {
-        for c in 0..cols {
-            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
-            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
-            out.push(InsertCellSe3 {
-                row: r,
-                col: c,
-                mat4,
-                cell_origin: [ox, oy],
-            });
+    expand_insert_cells_se3_capped(ins, base_pt, xref_insbase, max_dim, usize::MAX)
+}
+
+/// Row-major candidates for a top-level planar grid. The caller supplies
+/// points whose placed envelope encloses every child and the instance origin.
+/// With no second rotation after placement, each coordinate is monotone in
+/// each grid index (also for negative spacing); the four corners bound a
+/// whole index rectangle without inverting a possibly singular transform.
+pub fn window_cells(
+    ins: &Insert,
+    base: Vector3,
+    points: &[Vector3],
+    window: [f64; 4],
+    max_coord: f64,
+) -> Option<Vec<InsertCellSe3>> {
+    placed_window_cells(ins, base, points, window, max_coord, Mat4::IDENTITY)
+}
+
+/// For a nested grid, first bound the cell rectangle in parent space.
+/// Rotating those bounds is conservative even if row/column contributions
+/// cancel in world space. No inverse or division by grid spacing is needed.
+pub fn placed_window_cells(
+    ins: &Insert,
+    base: Vector3,
+    points: &[Vector3],
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+) -> Option<Vec<InsertCellSe3>> {
+    let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
+    if truncated || !crate::transform::is_ocs_normal_standard_z(ins.normal) || points.is_empty()
+        || parent.0[2] != 0. || parent.0[6] != 0. || !parent.0.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut pending = vec![(0, rows - 1, 0, cols - 1)];
+    let mut out = Vec::new();
+    while let Some((r, end_r, c, end_c)) = pending.pop() {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        let mut magnitude = 0.0_f64;
+        for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
+            let m = Mat4::from_insert_cell(ins, base, i, j, None);
+            if !m.0.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            for p in points.iter().chain([&base]) {
+                let q = m.transform_point(*p);
+                if parent != Mat4::IDENTITY {
+                    for j in [0, 4] {
+                        magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
+                            + m.0[j+3].abs());
+                    }
+                }
+                for (axis, v) in [q.x, q.y].into_iter().enumerate() {
+                    if !v.is_finite() || v.abs() > max_coord {
+                        return None;
+                    }
+                    lo[axis] = lo[axis].min(v);
+                    hi[axis] = hi[axis].max(v);
+                }
+            }
+        }
+        if parent != Mat4::IDENTITY {
+            let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
+            for (axis, j) in [0,4].into_iter().enumerate() {
+                let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
+                let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
+                lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
+                hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
+                if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
+            }
+        }
+        if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
+            continue;
+        }
+        if (end_r - r).max(end_c - c) <= 3
+            || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
+        {
+            for row in r..=end_r {
+                for col in c..=end_c {
+                    out.push(InsertCellSe3::new(ins, base, None, row, col));
+                }
+            }
+        } else if end_r - r > end_c - c {
+            let mid = r + (end_r - r) / 2;
+            pending.extend([(r, mid, c, end_c), (mid + 1, end_r, c, end_c)]);
+        } else {
+            let mid = c + (end_c - c) / 2;
+            pending.extend([(r, end_r, c, mid), (r, end_r, mid + 1, end_c)]);
         }
     }
-    (out, truncated)
+    out.sort_unstable_by_key(|cell| (cell.row, cell.col));
+    Some(out)
 }
 
 /// Single expanded 2D cell of an `INSERT` / `MINSERT` grid (projected from [`InsertCellSe3`]).
@@ -334,14 +429,7 @@ pub fn expand_insert_cells_se3_capped(
             if out.len() >= limit {
                 break 'outer;
             }
-            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
-            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
-            out.push(InsertCellSe3 {
-                row: r,
-                col: c,
-                mat4,
-                cell_origin: [ox, oy],
-            });
+            out.push(InsertCellSe3::new(ins, base_pt, xref_insbase, r, c));
         }
     }
     (out, truncated)

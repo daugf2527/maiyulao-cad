@@ -1,8 +1,10 @@
 //! Length contributions in scene units. Scale and round only after aggregation.
 use super::{length_in_rect, LayerTable, SceneEntity};
 use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LengthReason {
     Linear,
@@ -19,6 +21,33 @@ pub enum LengthReason {
 pub struct LengthContribution {
     pub reason: LengthReason,
     pub length: f64,
+}
+
+/// Accumulate in the same pass and on the same rows as total_linear_length.
+#[derive(Default)]
+pub(crate) struct Breakdown(BTreeMap<LengthReason, (usize, f64)>);
+
+impl Breakdown {
+    pub fn add(&mut self, contribution: LengthContribution) {
+        let (count, length) = self.0.entry(contribution.reason).or_default();
+        *count += 1;
+        *length += contribution.length;
+    }
+
+    pub fn report(self, factor: f64, bounds: Option<[f64; 4]>) -> Value {
+        let rows: BTreeMap<_, _> = self
+            .0
+            .into_iter()
+            .map(|(reason, (count, sum))| {
+                (
+                    reason,
+                    json!({"count": count, "length": crate::round_sig12(sum * factor)}),
+                )
+            })
+            .collect();
+        json!({"scope":"selected_model_xy_before_xclip", "bbox":bounds,
+               "linear_scale":factor, "by_reason":rows})
+    }
 }
 
 /// Caller selects space, layer and intersecting bounds before classification.
@@ -41,7 +70,7 @@ impl LengthPolicy {
         if ent.occluded_by_wipeout && !self.include_occluded {
             return excluded(Occluded);
         }
-        if !layers.measure_layer(&ent.layer, self.include_nonplot, self.explicit_layer) {
+        if !layers.measure_entity(ent, self.include_nonplot, self.explicit_layer) {
             return excluded(Nonplot);
         }
         let reason = match ent.etype.as_str() {

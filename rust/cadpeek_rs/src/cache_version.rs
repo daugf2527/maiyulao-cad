@@ -2,14 +2,31 @@
 //! All filesystem operations run outside the global LRU locks.
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
+
+/// Files up to 4 MiB are always content-hashed (<0.15 ms with XXH3), eliminating
+/// any reliance on filesystem timestamp granularity for typical drawings.
+const FAST_CONTENT_CHECK_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Guard window matching Git's "racily clean" index protection: standard Linux LTS
+/// kernels (e.g. 5.15 / 6.8 without multigrain timestamps) update `mtime` and `ctime`
+/// from `ktime_get_coarse_real_ts64()` (~1-10 ms ticks with non-zero `tv_nsec`), while
+/// legacy/network filesystems may use 1-2 s ticks. A stamp is only considered settled
+/// once wall-clock verification finishes strictly past `max(mtime, ctime) + 2.5 s`.
+const RACY_TIMESTAMP_GUARD: Duration = Duration::from_millis(2500);
+
+/// Sample slice size (head + middle + tail) checked even when a large file's stamp is settled.
+const PROBE_SLICE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FileStamp {
     size: u64,
-    modified: Option<std::time::SystemTime>,
+    modified: Option<SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
 }
@@ -28,27 +45,87 @@ impl FileStamp {
         })
     }
 
-    fn needs_content_check(self) -> bool {
+    /// Latest metadata timestamp (`max(mtime, ctime)`) on Unix when both are valid.
+    /// Returns `None` on non-Unix platforms (where `ctime` is unavailable), forcing content checks.
+    fn latest_timestamp(self) -> Option<SystemTime> {
         #[cfg(unix)]
-        if self.modified.is_some() && self.identity.3 != 0 {
-            return verify_content_enabled();
+        {
+            let mtime = self.modified?;
+            let (csec, cnsec) = (self.identity.2, self.identity.3);
+            if csec < 0 || !(0..1_000_000_000).contains(&cnsec) {
+                return None;
+            }
+            let ctime = UNIX_EPOCH
+                .checked_add(Duration::new(csec as u64, cnsec as u32))?;
+            Some(if ctime > mtime { ctime } else { mtime })
         }
-        true
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn is_settled_at(self, verified_at: SystemTime) -> bool {
+        let Some(latest) = self.latest_timestamp() else {
+            return false;
+        };
+        match verified_at.duration_since(latest) {
+            Ok(elapsed) => elapsed >= RACY_TIMESTAMP_GUARD,
+            Err(_) => false,
+        }
     }
 }
 
-/// Whether every read hashes the full file content: on unix only with `CADPEEK_VERIFY_CONTENT=1`
-/// (default off), elsewhere always. This only reports the setting: on unix a file without an
-/// mtime, or whose ctime nanoseconds are 0, is content-checked regardless.
-pub(crate) fn verify_content_enabled() -> bool {
-    !cfg!(unix) || std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1")
+fn force_verify_content() -> bool {
+    std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether every read hashes the full file content: on unix only with `CADPEEK_VERIFY_CONTENT=1`
+/// (default off), elsewhere always. This only reports the setting: on unix a file of at most
+/// 4 MiB, or whose stamp is not yet settled past the coarse-timestamp guard, is content-checked
+/// regardless.
+pub(crate) fn verify_content_enabled() -> bool {
+    !cfg!(unix) || force_verify_content()
+}
+
+fn compute_probe_digest(file: &mut fs::File, size: u64) -> io::Result<u64> {
+    if size == 0 {
+        return Ok(0);
+    }
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = [0u8; PROBE_SLICE_BYTES];
+    let slice = (PROBE_SLICE_BYTES as u64).min(size);
+    let offsets: [u64; 3] = [0, (size - slice) / 2, size - slice];
+    let mut prev = u64::MAX;
+    for off in offsets {
+        if off == prev {
+            continue;
+        }
+        prev = off;
+        file.seek(SeekFrom::Start(off))?;
+        let n = slice as usize;
+        file.read_exact(&mut buf[..n])?;
+        hasher.update(&off.to_le_bytes());
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.digest())
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FileVersion {
     stamp: FileStamp,
     digest: u128,
+    probe_digest: u64,
+    stamp_settled: bool,
 }
+
+impl PartialEq for FileVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp == other.stamp && self.digest == other.digest
+    }
+}
+
+impl Eq for FileVersion {}
 
 pub(crate) const MAX_LOAD_ATTEMPTS: usize = 3;
 
@@ -110,19 +187,32 @@ impl<T: CacheEntry> BudgetCache<T> {
 }
 
 impl FileVersion {
-    /// Reuse a previously verified digest only when the complete stamp still matches.
-    /// Full checks stream the entire file even for inputs larger than 64 MiB.
+    fn can_reuse_with_probe(self, current_stamp: FileStamp) -> bool {
+        self.stamp_settled
+            && current_stamp.size > FAST_CONTENT_CHECK_MAX_BYTES
+            && current_stamp == self.stamp
+            && !force_verify_content()
+    }
+
+    /// Reuse a previously verified digest only when the complete stamp is settled outside the
+    /// filesystem coarse-timestamp race window AND a head/middle/tail probe still matches.
+    /// Files `<= 4 MiB` (and any racily-recent files) always stream-hash the entire content.
     pub(crate) fn read(path: &Path, previous: Option<Self>) -> Result<Self, String> {
         for _ in 0..MAX_LOAD_ATTEMPTS {
             let stamp = FileStamp::read(path)
                 .map_err(|e| format!("FileNotFound: {} ({e})", path.display()))?;
+            let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
             if let Some(old) = previous {
-                if stamp == old.stamp && !stamp.needs_content_check() {
-                    return Ok(old);
+                if old.can_reuse_with_probe(stamp) {
+                    if let Ok(probe) = compute_probe_digest(&mut file, stamp.size) {
+                        if probe == old.probe_digest && FileStamp::read(path).ok() == Some(stamp) {
+                            return Ok(old);
+                        }
+                    }
+                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
                 }
             }
             let timer = crate::cad_trace::identity_timer();
-            let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             let mut buf = vec![0; 64 * 1024];
             let mut remaining = stamp.size;
@@ -137,10 +227,21 @@ impl FileVersion {
                 remaining -= n as u64;
             }
             record_full_hash(stamp.size - remaining, timer);
+            let probe_digest = if stamp.size > FAST_CONTENT_CHECK_MAX_BYTES {
+                match compute_probe_digest(&mut file, stamp.size) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                }
+            } else {
+                0
+            };
             if remaining == 0 && FileStamp::read(path).ok() == Some(stamp) {
+                let settled = stamp.is_settled_at(SystemTime::now());
                 return Ok(Self {
                     stamp,
                     digest: hasher.digest128(),
+                    probe_digest,
+                    stamp_settled: settled,
                 });
             }
         }
@@ -164,6 +265,8 @@ impl FileVersion {
         Self {
             stamp: FileStamp::default(),
             digest,
+            probe_digest: 0,
+            stamp_settled: false,
         }
     }
 }
@@ -323,6 +426,7 @@ pub(crate) fn persist_named_temp_with_umask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn version_tracks_restored_mtime_and_touch() {
@@ -332,7 +436,7 @@ mod tests {
         let before = FileVersion::read(&path, None).unwrap();
         let file = fs::File::options().write(true).open(&path).unwrap();
         let original = file.metadata().unwrap().modified().unwrap();
-        file.set_modified(original + std::time::Duration::from_secs(1))
+        file.set_modified(original + Duration::from_secs(1))
             .unwrap();
         let touched = FileVersion::read(&path, Some(before)).unwrap();
         assert!(before.same_content(touched));
@@ -341,5 +445,97 @@ mod tests {
         assert!(!before.unchanged(&path));
         fs::remove_file(&path).unwrap();
         assert!(!touched.unchanged(&path));
+    }
+
+    #[test]
+    fn version_detects_same_tick_inplace_edit_even_on_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.dwg");
+        let len = (FAST_CONTENT_CHECK_MAX_BYTES as usize) + 256 * 1024;
+        let payload = vec![0x41u8; len];
+        fs::write(&path, &payload).unwrap();
+
+        let before = FileVersion::read(&path, None).unwrap();
+        // Newly written file falls inside the racy coarse-timestamp guard window.
+        assert!(!before.stamp_settled);
+
+        let mut file = fs::File::options().write(true).open(&path).unwrap();
+        let original = file.metadata().unwrap().modified().unwrap();
+        // Mutate a single interior byte far away from head/middle/tail probe slices
+        // and immediately restore the original mtime within the same millisecond tick.
+        file.seek(SeekFrom::Start(1_234_567)).unwrap();
+        file.write_all(b"Z").unwrap();
+        file.flush().unwrap();
+        file.set_modified(original).unwrap();
+
+        assert!(!before.unchanged(&path));
+    }
+
+    #[test]
+    fn coarse_timestamp_collision_rules_are_deterministic() {
+        let now = SystemTime::now();
+        let recent_mtime = now - Duration::from_millis(10);
+        let settled_mtime = now - Duration::from_secs(60);
+
+        #[cfg(unix)]
+        let (recent_stamp, settled_stamp) = {
+            let r_dur = recent_mtime.duration_since(UNIX_EPOCH).unwrap();
+            let s_dur = settled_mtime.duration_since(UNIX_EPOCH).unwrap();
+            (
+                FileStamp {
+                    size: FAST_CONTENT_CHECK_MAX_BYTES + 1024,
+                    modified: Some(recent_mtime),
+                    identity: (1, 99, r_dur.as_secs() as i64, 432_000_000),
+                },
+                FileStamp {
+                    size: FAST_CONTENT_CHECK_MAX_BYTES + 1024,
+                    modified: Some(settled_mtime),
+                    identity: (1, 99, s_dur.as_secs() as i64, 432_000_000),
+                },
+            )
+        };
+        #[cfg(not(unix))]
+        let (recent_stamp, settled_stamp) = (
+            FileStamp {
+                size: FAST_CONTENT_CHECK_MAX_BYTES + 1024,
+                modified: Some(recent_mtime),
+            },
+            FileStamp {
+                size: FAST_CONTENT_CHECK_MAX_BYTES + 1024,
+                modified: Some(settled_mtime),
+            },
+        );
+
+        assert!(!recent_stamp.is_settled_at(now));
+        let unsettled = FileVersion {
+            stamp: recent_stamp,
+            digest: 111,
+            probe_digest: 222,
+            stamp_settled: recent_stamp.is_settled_at(now),
+        };
+        assert!(!unsettled.can_reuse_with_probe(recent_stamp));
+
+        #[cfg(unix)]
+        {
+            assert!(settled_stamp.is_settled_at(now));
+            let settled_large = FileVersion {
+                stamp: settled_stamp,
+                digest: 111,
+                probe_digest: 222,
+                stamp_settled: true,
+            };
+            assert!(settled_large.can_reuse_with_probe(settled_stamp));
+
+            // Small/medium files (<= 4 MiB) always re-verify content even when settled.
+            let mut settled_small_stamp = settled_stamp;
+            settled_small_stamp.size = FAST_CONTENT_CHECK_MAX_BYTES;
+            let settled_small = FileVersion {
+                stamp: settled_small_stamp,
+                digest: 111,
+                probe_digest: 0,
+                stamp_settled: true,
+            };
+            assert!(!settled_small.can_reuse_with_probe(settled_small_stamp));
+        }
     }
 }

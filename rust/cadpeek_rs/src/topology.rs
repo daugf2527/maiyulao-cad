@@ -10,7 +10,7 @@ use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use regex::Regex;
@@ -192,6 +192,8 @@ pub struct TopologyLoop {
     pub area_m2: Option<f64>,
     pub bbox: [f64; 4],
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -252,6 +254,14 @@ pub struct AuditOutcome {
     pub loops_incomplete: bool,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_elapsed_ms: Option<u64>,
     #[serde(default)]
     pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
@@ -675,17 +685,26 @@ pub(crate) fn audit_doc_filtered_with_source(
     let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
         ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
     while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
-        if !entity_is_visible(e, &layer_states) {
+        if e.common().invisible {
             continue;
         }
-        let ly = if e.common().layer == "0" {
-            parent_ly
-                .as_deref()
-                .unwrap_or(&e.common().layer)
-                .to_string()
+        let raw_ly = cad_kernel::effective_child_layer(
+            &e.common().layer,
+            parent_ly.as_deref().unwrap_or(""),
+            depth,
+        );
+        let ly = if raw_ly.is_empty() {
+            "0".to_string()
         } else {
-            e.common().layer.clone()
+            raw_ly.to_string()
         };
+        if !layer_states
+            .get(&ly.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            continue;
+        }
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
@@ -695,9 +714,10 @@ pub(crate) fn audit_doc_filtered_with_source(
                     continue;
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
+                    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
                     let (cells, _) = cad_kernel::expand_insert_cells_se3(
                         ins,
-                        br.base_point,
+                        base_pt,
                         None,
                         cad_kernel::MAX_MINSERT_DIM,
                     );
@@ -1197,6 +1217,11 @@ pub(crate) fn audit_doc_filtered_with_source(
                 r2(row.bbox[2]),
                 r2(row.bbox[3]),
             ],
+            label_source: lbl.as_ref().map(|_| if row.contained_texts.is_empty() {
+                "bbox_candidate"
+            } else {
+                "contained_text"
+            }),
             label: lbl,
         });
     }
@@ -1328,6 +1353,10 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_gross_area_cad_lower_bound,
         loops_incomplete,
         degradation,
+        partial_reasons: loop_summary.partial_reasons.clone(),
+        loop_work_used: loop_summary.loop_work_used,
+        loop_work_limit: loop_summary.loop_work_limit,
+        loop_elapsed_ms: loop_summary.loop_elapsed_ms,
         area_certainty: if let Some(ref ps) = paper_space_breakdown {
             ps.combined_area_certainty
         } else {
@@ -1338,6 +1367,18 @@ pub(crate) fn audit_doc_filtered_with_source(
         area_checks,
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
+        } else if net_raw.is_none() {
+            let mut derived =
+                crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason);
+            if !crate::has_doc_completeness_degradation(&loop_summary.degraded_reasons)
+                && loop_summary
+                    .degraded_reasons
+                    .iter()
+                    .any(|r| r.starts_with("loop_budget_exceeded"))
+            {
+                derived = "loop_budget_exceeded".to_string();
+            }
+            Some(derived)
         } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),
@@ -1381,6 +1422,17 @@ pub struct DiffAlignmentInfo {
 }
 
 #[derive(Serialize, Clone)]
+pub struct UnitChange {
+    pub from: i16,
+    pub to: i16,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DocumentChanges {
+    pub insunits: UnitChange,
+}
+
+#[derive(Serialize, Clone)]
 pub struct DiffOutcome {
     pub ok: bool,
     pub file_a: String,
@@ -1403,6 +1455,9 @@ pub struct DiffOutcome {
     pub revclouds_truncated: bool,
     #[serde(default)]
     pub total_changes: usize,
+    /// Header changes do not count as entity edits or create redline boxes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_changes: Option<DocumentChanges>,
     /// Entities whose geometric segment multiset is identical across revisions despite
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
@@ -1422,6 +1477,7 @@ enum DiffGeom {
     Polyline {
         pts: Vec<[f64; 2]>,
         bulges: Vec<f64>,
+        widths: Vec<[f64; 2]>,
         closed: bool,
     },
     Spline {
@@ -1429,7 +1485,11 @@ enum DiffGeom {
         closed: bool,
         degree: i32,
     },
-    Point([f64; 2]),
+    Text {
+        height: f64,
+        rotation: f64,
+        aligned_rotation: f64,
+    },
     TableOrOle(u64),
     Block {
         eff_name: String,
@@ -1495,7 +1555,9 @@ fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::Splin
 
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
-    if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val {
+    if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
+        || ea.attribute_change(eb, tol).is_some()
+    {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -1510,11 +1572,13 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             DiffGeom::Polyline {
                 pts: pa,
                 bulges: ba,
+                widths: wa,
                 closed: ca,
             },
             DiffGeom::Polyline {
                 pts: pb,
                 bulges: bb,
+                widths: wb,
                 closed: cb,
             },
         ) => {
@@ -1529,6 +1593,12 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 let chord = pt_d(p0, p1);
                 0.5 * chord * db <= tol.max(1e-6)
             };
+            let widths_match = |i: usize, j: usize, rev: bool| {
+                let [a, b] = wa[i];
+                let [c, d] = wb[j];
+                let (c, d) = if rev { (d, c) } else { (c, d) };
+                (a - c).abs() <= tol && (b - d).abs() <= tol
+            };
             let check_open = |rev: bool| -> bool {
                 for i in 0..n {
                     let j = if rev { n - 1 - i } else { i };
@@ -1538,7 +1608,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                     if i + 1 < n {
                         let bi_val = ba[i];
                         let bj_val = if rev { -bb[n - 2 - i] } else { bb[i] };
-                        if !bulge_within_tol(pa[i], pa[i + 1], bi_val, bj_val) {
+                        if !bulge_within_tol(pa[i], pa[i + 1], bi_val, bj_val)
+                            || !widths_match(i, if rev { n - 2 - i } else { i }, rev)
+                        {
                             return false;
                         }
                     }
@@ -1558,7 +1630,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 for i in 0..n {
                     let j = (shift + i) % n;
                     let next_i = (i + 1) % n;
-                    if pt_d(pa[i], pb[j]) > tol || !bulge_within_tol(pa[i], pa[next_i], ba[i], bb[j]) {
+                    if pt_d(pa[i], pb[j]) > tol || !bulge_within_tol(pa[i], pa[next_i], ba[i], bb[j])
+                        || !widths_match(i, j, false)
+                    {
                         ok_fwd = false;
                         break;
                     }
@@ -1573,6 +1647,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                     let next_i = (i + 1) % n;
                     if pt_d(pa[i], pb[j]) > tol
                         || !bulge_within_tol(pa[i], pa[next_i], ba[i], -bb[j_prev])
+                        || !widths_match(i, j_prev, true)
                     {
                         ok_rev = false;
                         break;
@@ -1588,7 +1663,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             DiffGeom::Spline { controls: a, closed: ca, degree: da },
             DiffGeom::Spline { controls: b, closed: cb, degree: db },
         ) => ca == cb && da == db && spline_within_tol(a, b, tol),
-        (DiffGeom::Point(pa), DiffGeom::Point(pb)) => pt_d(*pa, *pb) <= tol,
+        (DiffGeom::Text { .. }, DiffGeom::Text { .. }) => {
+            pt_d(ea.anchor_xy.into(), eb.anchor_xy.into()) <= tol
+        }
         (DiffGeom::TableOrOle(ha), DiffGeom::TableOrOle(hb)) => {
             ha == hb
                 && (ea.bbox.0 - eb.bbox.0)
@@ -1656,6 +1733,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
 }
 
 struct DiffEnt {
+    presentation: Option<u64>,
     handle: String,
     etype: &'static str,
     layer: String,
@@ -1663,7 +1741,42 @@ struct DiffEnt {
     anchor_xy: (f64, f64),
     exact_sig: String,
     text_val: String,
+    color: acadrust::Color,
+    thickness: f64,
+    elevation: f64,
     geom: DiffGeom,
+}
+
+impl DiffEnt {
+    fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
+        if self.color != other.color {
+            return Some("color");
+        }
+        if self.presentation != other.presentation {
+            return Some("presentation");
+        }
+        if (self.thickness - other.thickness).abs() > tol {
+            return Some("thickness");
+        }
+        if (self.elevation - other.elevation).abs() > tol {
+            return Some("elevation");
+        }
+        if let (
+            DiffGeom::Text { height: ha, rotation: a, aligned_rotation: aligned },
+            DiffGeom::Text { height: hb, rotation: b, .. },
+        ) = (&self.geom, &other.geom) {
+            if (ha - hb).abs() > tol {
+                return Some("text height");
+            }
+            // A registered drawing may rotate labels with the sheet or keep
+            // them upright. Compare angles modulo a turn, not in drawing units.
+            let differs = |delta: f64| ((delta + PI).rem_euclid(TAU) - PI).abs() > 1e-9;
+            if differs(a - b) && differs(aligned - b) {
+                return Some("text rotation");
+            }
+        }
+        None
+    }
 }
 
 /// 2D orientation-preserving similarity transform:
@@ -2075,19 +2188,36 @@ fn hash_str(h: &mut xxhash_rust::xxh3::Xxh3, s: &str) {
     h.update(&[0xff]);
 }
 
-fn normalize_arc_angles_wcs(normal_z: f64, start_angle: f64, end_angle: f64) -> (i64, i64) {
-    let (s, e) = if normal_z < -0.999 {
-        (
-            (PI - end_angle).rem_euclid(TAU),
-            (PI - start_angle).rem_euclid(TAU),
-        )
+#[inline]
+fn ocs_is_mirrored_2d(normal: acadrust::types::Vector3) -> f64 {
+    if cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d() {
+        -1.0
     } else {
-        (start_angle.rem_euclid(TAU), end_angle.rem_euclid(TAU))
+        1.0
+    }
+}
+
+#[inline]
+fn insert_ocs_wcs_placement(ins: &acadrust::entities::Insert) -> (f64, f64, f64, f64) {
+    let mir = ocs_is_mirrored_2d(ins.normal);
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+        ins.normal,
+        ins.insert_point.x,
+        ins.insert_point.y,
+        ins.insert_point.z,
+    );
+    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
+        ins.normal,
+        ins.rotation.cos(),
+        ins.rotation.sin(),
+        0.0,
+    );
+    let eff_rot = if ux.hypot(uy) < 1e-12 {
+        mir * ins.rotation
+    } else {
+        (mir * uy).atan2(mir * ux)
     };
-    (
-        (s.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-        (e.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-    )
+    (ox, oy, mir, eff_rot)
 }
 
 fn format_diff_dim_text(doc: &CadDocument, d: &acadrust::entities::Dimension) -> String {
@@ -2118,6 +2248,8 @@ fn hash_insert_attributes(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
+    ins_eff_layer: &str,
+    layer_states: &HashMap<String, crate::LayerState>,
     q: impl Fn(f64) -> i64,
 ) -> (String, u64) {
     if ins.attributes.is_empty() {
@@ -2126,12 +2258,23 @@ fn hash_insert_attributes(
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
-        .filter(|a| !a.flags.invisible)
-        .map(|a| {
+        .filter_map(|a| {
+            if a.flags.invisible || a.common.invisible {
+                return None;
+            }
+            let raw_ly = cad_kernel::effective_child_layer(&a.common.layer, ins_eff_layer, 1);
+            let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
+            if !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+            {
+                return None;
+            }
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
-            let (ox, oy) = ocs_xy(a.normal.z, a.insertion_point.x, a.insertion_point.y);
-            (tag, val, a.common.layer.clone(), q(ox), q(oy))
+            let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
+            Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
         })
         .collect();
     rows.sort();
@@ -2213,6 +2356,14 @@ pub(crate) fn canonical_traversal<T: Ord>(
 /// (`n` forward cyclic shifts + `n` reversed cyclic shifts with strictly negated directed edge bulges).
 /// For open chains, chooses the lexicographically smaller of forward vs reversed traversal.
 fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, u64) {
+    hash_directed_polyline(raw, closed, &[])
+}
+
+fn hash_directed_polyline(
+    raw: &[(i64, i64, i64)],
+    closed: bool,
+    widths: &[[i64; 2]],
+) -> (usize, u64) {
     let mut verts = raw;
     if closed && verts.len() >= 2 {
         let (x, y, _) = verts[0];
@@ -2229,19 +2380,51 @@ fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, 
     hash_i64(&mut h, n as i64);
     let forward = |i: usize| {
         let (x, y, b) = verts[i];
-        (x, y, if !closed && i + 1 == n { 0 } else { b })
+        let end = !closed && i + 1 == n;
+        let w = if end { [0; 2] } else { widths.get(i).copied().unwrap_or_default() };
+        (x, y, if end { 0 } else { b }, w)
     };
     let reverse = |i: usize| {
         let j = if closed { (n - i) % n } else { n - 1 - i };
-        let b = if !closed && j == 0 { 0 } else { -verts[(j + n - 1) % n].2 };
-        (verts[j].0, verts[j].1, b)
+        let (_, _, b, [start, end]) = forward((j + n - 1) % n);
+        (verts[j].0, verts[j].1, -b, [end, start])
     };
-    for (x, y, b) in canonical_traversal(n, closed, forward, reverse) {
+    for (x, y, b, w) in canonical_traversal(n, closed, forward, reverse) {
         hash_i64(&mut h, x);
         hash_i64(&mut h, y);
         hash_i64(&mut h, b);
+        if !widths.is_empty() {
+            hash_i64(&mut h, w[0]);
+            hash_i64(&mut h, w[1]);
+        }
     }
     (n, h.digest())
+}
+
+fn diff_widths(e: &EntityType, scale: f64) -> Vec<[f64; 2]> {
+    match e {
+        EntityType::LwPolyline(lp) => lp.vertices.iter().map(|v| {
+            let w = if lp.constant_width != 0. {
+                [lp.constant_width; 2]
+            } else {
+                [v.start_width, v.end_width]
+            };
+            w.map(|value| value * scale)
+        }).collect(),
+        EntityType::Polyline2D(p) => p.vertices.iter().map(|v| {
+            let width = |w: f64, default| (if w == 0. { default } else { w }) * scale;
+            [width(v.start_width, p.start_width), width(v.end_width, p.end_width)]
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn diff_elevation(e: &EntityType) -> f64 {
+    match e {
+        EntityType::LwPolyline(v) => v.elevation,
+        EntityType::Polyline2D(v) => v.elevation,
+        _ => 0.,
+    }
 }
 
 /// Resample a 2D curve polyline at `m` uniform normalized arc-length positions `s in [0, L]`.
@@ -2313,19 +2496,88 @@ fn hash_curve_samples_canonical(
     hash_polyline_canonical_dn(&qpts, closed).1
 }
 
+#[derive(Clone, Copy)]
+struct CachedBlockDigest {
+    digest: u64,
+    subtree_inserts: usize,
+}
+
+struct BlockDigests {
+    hashes: HashMap<(String, String), CachedBlockDigest>,
+    unresolved_curves: usize,
+    step_budget: usize,
+}
+
+impl Default for BlockDigests {
+    fn default() -> Self {
+        Self {
+            hashes: HashMap::new(),
+            unresolved_curves: 0,
+            step_budget: 65_536,
+        }
+    }
+}
+
+impl BlockDigests {
+    #[inline]
+    fn key(block_name: &str, parent_layer: &str) -> (String, String) {
+        let p = if parent_layer.is_empty() { "0" } else { parent_layer };
+        (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+}
+
+// Compare every normalized Bezier control, not a fixed set of display
+// stations. Reversing the entire traversal preserves the same geometry.
+fn spline_digest(controls: &crate::curves::SplineControls, q: impl Fn(f64) -> i64) -> u64 {
+    let directed = |reverse: bool| {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        for i in 0..controls.len() {
+            let part = &controls[if reverse { controls.len() - 1 - i } else { i }];
+            hash_i64(&mut h, part.len() as i64);
+            for j in 0..part.len() {
+                let [x, y, z, weight] = part[if reverse { part.len() - 1 - j } else { j }];
+                for v in [x, y, z] {
+                    hash_i64(&mut h, q(v));
+                }
+                // Weights are dimensionless and normalized per span.
+                hash_i64(&mut h, (weight * 1e14).round() as i64);
+            }
+        }
+        h.digest()
+    };
+    directed(false).min(directed(true))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hash_entity_local_content(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
+    eff_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    cache: &mut HashMap<String, u64>,
+    cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
+    max_sub_inserts: &mut usize,
+    incomplete: &mut bool,
 ) -> u64 {
     let q = |v: f64| (v * q_step).round() as i64;
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
-    hash_str(&mut h, &e.common().layer);
+    hash_str(&mut h, eff_layer);
+    let color = e.common().color;
+    let code = color.index().map(i64::from)
+        .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
+    hash_i64(&mut h, code);
+    hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
+    hash_i64(&mut h, q(diff_elevation(e)));
+    if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
+        hash_bytes(&mut h, &key.to_le_bytes());
+    }
+    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
+        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
+        hash_directed_polyline(pts, closed, &widths).1
+    };
     match e {
         EntityType::Line(ln) => {
             let a = (q(ln.start.x), q(ln.start.y));
@@ -2347,21 +2599,30 @@ fn hash_entity_local_content(
             }
         }
         EntityType::Arc(a) => {
-            let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-            let (sa, ea) = normalize_arc_angles_wcs(a.normal.z, a.start_angle, a.end_angle);
-            hash_i64(&mut h, q(ox));
-            hash_i64(&mut h, q(oy));
-            hash_i64(&mut h, q(a.radius.abs()));
-            hash_i64(&mut h, sa);
-            hash_i64(&mut h, ea);
+            if let Some(arc) = cad_kernel::transform::Mat4::IDENTITY
+                .project_circle(a.center, a.radius, a.normal, a.start_angle, a.end_angle)
+            {
+                hash_i64(&mut h, i64::from(arc.full()));
+                for v in [
+                    arc.center,
+                    arc.u,
+                    arc.v,
+                    arc.point(arc.start),
+                    arc.point(arc.start + arc.sweep * 0.5),
+                    arc.point(arc.start + arc.sweep),
+                ] {
+                    hash_i64(&mut h, q(v.0));
+                    hash_i64(&mut h, q(v.1));
+                }
+            }
         }
         EntityType::LwPolyline(lp) => {
-            let mir_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
+            let mir_sign = ocs_is_mirrored_2d(lp.normal);
             let qpts: Vec<(i64, i64, i64)> = lp
                 .vertices
                 .iter()
                 .map(|v| {
-                    let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                         lp.normal,
                         v.location.x,
                         v.location.y,
@@ -2370,16 +2631,16 @@ fn hash_entity_local_content(
                     (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
                 })
                 .collect();
-            let (_n, ph) = hash_polyline_canonical_dn(&qpts, lp.is_closed);
+            let ph = poly_hash(&qpts, lp.is_closed);
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Polyline2D(p2) => {
-            let mir_sign = if p2.normal.z < -0.999 { -1.0 } else { 1.0 };
+            let mir_sign = ocs_is_mirrored_2d(p2.normal);
             let qpts: Vec<(i64, i64, i64)> = p2
                 .vertices
                 .iter()
                 .map(|v| {
-                    let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                         p2.normal,
                         v.location.x,
                         v.location.y,
@@ -2388,13 +2649,17 @@ fn hash_entity_local_content(
                     (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
                 })
                 .collect();
-            let (_n, ph) = hash_polyline_canonical_dn(&qpts, p2.flags.is_closed());
+            let ph = poly_hash(&qpts, p2.flags.is_closed());
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Spline(sp) => {
-            let pts = crate::eval_spline_2d(sp);
-            let sh = hash_curve_samples_canonical(&pts, sp.flags.closed, &q);
-            hash_bytes(&mut h, &sh.to_le_bytes());
+            if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
+                hash_i64(&mut h, if sp.control_points.is_empty() { 3 } else { sp.degree.into() });
+                hash_i64(&mut h, crate::curves::spline_closed(sp, controls.len()).into());
+                hash_bytes(&mut h, &spline_digest(&controls, q).to_le_bytes());
+            } else {
+                cache.unresolved_curves += 1;
+            }
         }
         EntityType::Ellipse(el) => {
             let (pts, closed) = sample_ellipse_wcs_2d(el, 16);
@@ -2402,14 +2667,20 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &eh.to_le_bytes());
         }
         EntityType::Text(t) => {
-            let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+            let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
             hash_i64(&mut h, q(ox));
             hash_i64(&mut h, q(oy));
+            hash_i64(&mut h, q(t.height));
+            hash_i64(&mut h, (t.rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (t.rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, decode_ctx.decode_text(&t.value, "").trim());
         }
         EntityType::MText(m) => {
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
+            hash_i64(&mut h, q(m.height));
+            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -2425,28 +2696,32 @@ fn hash_entity_local_content(
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            let sub_h = compute_block_hash_rec(
+            let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
                 doc,
                 decode_ctx,
                 &ins.block_name,
+                eff_layer,
                 layer_states,
                 cache,
                 stack,
                 q_step,
             );
-            let (_att_sum, att_h) = hash_insert_attributes(doc, decode_ctx, ins, q);
+            *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
+            *incomplete |= sub_inc;
+            let (_att_sum, att_h) =
+                hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
             let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-            let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+            let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
             hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
             hash_bytes(&mut h, &sub_h.to_le_bytes());
             hash_bytes(&mut h, &att_h.to_le_bytes());
-            hash_i64(&mut h, q(mir * ins.insert_point.x));
-            hash_i64(&mut h, q(ins.insert_point.y));
+            hash_i64(&mut h, q(ox));
+            hash_i64(&mut h, q(oy));
             hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
             hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
             hash_i64(
                 &mut h,
-                ((mir * ins.rotation).to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
             );
             hash_i64(&mut h, ins.row_count.max(1) as i64);
             hash_i64(&mut h, ins.column_count.max(1) as i64);
@@ -2479,20 +2754,21 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &oh.to_le_bytes());
         }
         EntityType::Hatch(hat) => {
-            hash_str(&mut h, hat.pattern.name.trim());
-            hash_i64(&mut h, hat.is_solid as i64);
+            let mir_sign = ocs_is_mirrored_2d(hat.normal);
+            let hat_pt = |x: f64, y: f64| {
+                cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
+            };
             hash_i64(&mut h, hat.paths.len() as i64);
             for path in &hat.paths {
                 hash_i64(&mut h, path.edges.len() as i64);
                 for edge in &path.edges {
                     match edge {
                         acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                            let mir_sign = if hat.normal.z < -0.999 { -1.0 } else { 1.0 };
                             let qpts: Vec<(i64, i64, i64)> = hp
                                 .vertices
                                 .iter()
                                 .map(|v| {
-                                    let (ox, oy) = ocs_xy(hat.normal.z, v.x, v.y);
+                                    let (ox, oy) = hat_pt(v.x, v.y);
                                     (q(ox), q(oy), (v.z * mir_sign * 100.0).round() as i64)
                                 })
                                 .collect();
@@ -2500,8 +2776,8 @@ fn hash_entity_local_content(
                             hash_bytes(&mut h, &ph.to_le_bytes());
                         }
                         acadrust::entities::BoundaryEdge::Line(l) => {
-                            let (ax, ay) = ocs_xy(hat.normal.z, l.start.x, l.start.y);
-                            let (bx, by) = ocs_xy(hat.normal.z, l.end.x, l.end.y);
+                            let (ax, ay) = hat_pt(l.start.x, l.start.y);
+                            let (bx, by) = hat_pt(l.end.x, l.end.y);
                             let p0 = (q(ax), q(ay));
                             let p1 = (q(bx), q(by));
                             let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
@@ -2511,16 +2787,16 @@ fn hash_entity_local_content(
                             hash_i64(&mut h, hi.1);
                         }
                         acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                            let mut sweep = a.end_angle - a.start_angle;
-                            if sweep <= 1e-9 {
-                                sweep += TAU;
-                            }
-                            let closed = (sweep - TAU).abs() < 1e-4;
+                            let Some(sweep) =
+                                cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
+                            else {
+                                continue;
+                            };
+                            let closed = sweep >= TAU;
                             let pts: Vec<(f64, f64)> = (0..9)
                                 .map(|i| {
                                     let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                    ocs_xy(
-                                        hat.normal.z,
+                                    hat_pt(
                                         a.center.x + a.radius.abs() * ang.cos(),
                                         a.center.y + a.radius.abs() * ang.sin(),
                                     )
@@ -2530,19 +2806,19 @@ fn hash_entity_local_content(
                             hash_bytes(&mut h, &ah.to_le_bytes());
                         }
                         acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                            let mut sweep = el.end_angle - el.start_angle;
-                            if sweep <= 1e-9 {
-                                sweep += TAU;
-                            }
-                            let closed = (sweep - TAU).abs() < 1e-4;
+                            let Some(sweep) =
+                                cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
+                            else {
+                                continue;
+                            };
+                            let closed = sweep >= TAU;
                             let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
                             let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
                             let pts: Vec<(f64, f64)> = (0..9)
                                 .map(|i| {
                                     let t = el.start_angle + sweep * (i as f64) / 8.0;
                                     let (st, ct) = t.sin_cos();
-                                    ocs_xy(
-                                        hat.normal.z,
+                                    hat_pt(
                                         el.center.x + ax * ct + bx * st,
                                         el.center.y + ay * ct + by * st,
                                     )
@@ -2554,7 +2830,7 @@ fn hash_entity_local_content(
                         acadrust::entities::BoundaryEdge::Spline(sp) => {
                             let pts: Vec<(f64, f64)> = crate::curves::eval_hatch_spline_edge_2d(sp)
                                 .into_iter()
-                                .map(|(x, y)| ocs_xy(hat.normal.z, x, y))
+                                .map(|(x, y)| hat_pt(x, y))
                                 .collect();
                             let sh = hash_curve_samples_canonical(&pts, false, &q);
                             hash_bytes(&mut h, &sh.to_le_bytes());
@@ -2581,33 +2857,62 @@ fn compute_block_hash_rec(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
+    parent_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    cache: &mut HashMap<String, u64>,
+    cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
-) -> u64 {
-    if let Some(&cached) = cache.get(block_name) {
-        return cached;
+) -> (u64, usize, bool) {
+    let depth = stack.len();
+    if cad_kernel::check_block_expand(depth, block_name, stack)
+        != cad_kernel::BlockExpandGuard::Allow
+    {
+        return (xxhash_rust::xxh3::Xxh3::new().digest(), 0, true);
     }
-    if stack.len() >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == block_name) {
-        return xxhash_rust::xxh3::Xxh3::new().digest();
+    let cache_key = BlockDigests::key(block_name, parent_layer);
+    if let Some(&cached) = cache.hashes.get(&cache_key) {
+        if depth.saturating_add(cached.subtree_inserts) < crate::MAX_BLOCK_DEPTH {
+            return (cached.digest, cached.subtree_inserts, false);
+        }
     }
-    let Some(br) = doc.block_records.get(block_name) else {
-        return 0;
+    if cache.step_budget == 0 {
+        return (xxhash_rust::xxh3::Xxh3::new().digest(), 0, true);
+    }
+    cache.step_budget -= 1;
+
+    let Some(br) = cad_kernel::resolve_block_record(doc, block_name) else {
+        return (0, 0, false);
     };
+    let eff_parent = if parent_layer.is_empty() { "0" } else { parent_layer };
     stack.push(block_name.to_string());
+    let child_depth = stack.len();
     let mut item_hashes: Vec<u64> = Vec::with_capacity(br.entity_handles.len());
+    let mut max_sub_inserts = 0usize;
+    let mut incomplete = false;
     for &bh in &br.entity_handles {
         if let Some(be) = doc.get_entity(bh) {
-            if entity_is_visible(be, layer_states) {
+            if be.common().invisible {
+                continue;
+            }
+            let raw_ly =
+                cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
+            let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
+            let vis = layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true);
+            if vis {
                 item_hashes.push(hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
+                    eff_ly,
                     layer_states,
                     cache,
                     stack,
                     q_step,
+                    &mut max_sub_inserts,
+                    &mut incomplete,
                 ));
             }
         }
@@ -2615,16 +2920,25 @@ fn compute_block_hash_rec(
     stack.pop();
     item_hashes.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let bp = cad_kernel::block_base_point(doc, block_name);
     let q = |v: f64| (v * q_step).round() as i64;
-    hash_i64(&mut h, q(br.base_point.x));
-    hash_i64(&mut h, q(br.base_point.y));
+    hash_i64(&mut h, q(bp.x));
+    hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
     for ih in item_hashes {
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
     let digest = h.digest();
-    cache.insert(block_name.to_string(), digest);
-    digest
+    if !incomplete {
+        cache.hashes.insert(
+            cache_key,
+            CachedBlockDigest {
+                digest,
+                subtree_inserts: max_sub_inserts,
+            },
+        );
+    }
+    (digest, max_sub_inserts, incomplete)
 }
 
 fn compute_block_content_hashes_for_ents(
@@ -2633,16 +2947,19 @@ fn compute_block_content_hashes_for_ents(
     ents: &[&EntityType],
     layer_states: &HashMap<String, crate::LayerState>,
     q_step: f64,
-) -> HashMap<String, u64> {
-    let mut cache = HashMap::new();
+) -> BlockDigests {
+    let mut cache = BlockDigests::default();
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
             if entity_is_visible(e, layer_states) {
+                let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
+                let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
                     doc,
                     decode_ctx,
                     &ins.block_name,
+                    eff_ly,
                     layer_states,
                     &mut cache,
                     &mut stack,
@@ -2693,7 +3010,7 @@ fn extract_diff_entities_aligned(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let mut out = Vec::with_capacity(ents.len());
-    let mut unresolved = 0;
+    let mut unresolved = blk_hashes.unresolved_curves;
     let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
     let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
 
@@ -2713,7 +3030,12 @@ fn extract_diff_entities_aligned(
             None => raw_bb,
         };
         let dt = dxftype_name(e);
-        let ly = e.common().layer.clone();
+        let raw_ly = cad_kernel::effective_child_layer(&e.common().layer, "", 0);
+        let ly = if raw_ly.is_empty() {
+            "0".to_string()
+        } else {
+            raw_ly.to_string()
+        };
         let h_hex = format!("{:X}", e.common().handle.value());
         let mut table_hash_opt: Option<u64> = None;
         let txt = match e {
@@ -2723,7 +3045,8 @@ fn extract_diff_entities_aligned(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 let bname = decode_ctx.decode_text(&ins.block_name, "");
-                let (att_s, _) = hash_insert_attributes(doc, &decode_ctx, ins, &q);
+                let (att_s, _) =
+                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
                 if att_s.is_empty() {
                     bname
                 } else {
@@ -2758,26 +3081,34 @@ fn extract_diff_entities_aligned(
         };
         let anchor_xy = match e {
             EntityType::Text(t) => {
-                let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+                let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
                 apply_r(ox, oy)
             }
             EntityType::MText(m) => apply_r(m.insertion_point.x, m.insertion_point.y),
             EntityType::Circle(c) => {
-                let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+                let (ox, oy) =
+                    cad_kernel::transform::ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
                 apply_r(ox, oy)
             }
             EntityType::Arc(a) => {
-                let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+                let (ox, oy) =
+                    cad_kernel::transform::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
                 apply_r(ox, oy)
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                apply_r(mir * ins.insert_point.x, ins.insert_point.y)
+                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+                    ins.normal,
+                    ins.insert_point.x,
+                    ins.insert_point.y,
+                    ins.insert_point.z,
+                );
+                apply_r(ox, oy)
             }
             _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
         let mut cont_geom = DiffGeom::Other;
+        let presentation = crate::presentation::digest(doc, e, align_scale, q_step);
         let geom_fp = match e {
             EntityType::Line(ln) => {
                 let p0 = apply_r(ln.start.x, ln.start.y);
@@ -2811,14 +3142,14 @@ fn extract_diff_entities_aligned(
                 format!("CO:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
             EntityType::LwPolyline(lp) => {
-                let mir_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let mir_sign = ocs_is_mirrored_2d(lp.normal);
                 let mut cpts = Vec::with_capacity(lp.vertices.len());
                 let mut cbulges = Vec::with_capacity(lp.vertices.len());
                 let qpts: Vec<(i64, i64, i64)> = lp
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                             lp.normal,
                             v.location.x,
                             v.location.y,
@@ -2833,20 +3164,21 @@ fn extract_diff_entities_aligned(
                 cont_geom = DiffGeom::Polyline {
                     pts: cpts,
                     bulges: cbulges,
+                    widths: diff_widths(e, align_scale),
                     closed: lp.is_closed,
                 };
                 let (cn, h) = hash_polyline_canonical_dn(&qpts, lp.is_closed);
                 format!("P:{}:{}:{:016x}", lp.is_closed as u8, cn, h)
             }
             EntityType::Polyline2D(p2) => {
-                let mir_sign = if p2.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let mir_sign = ocs_is_mirrored_2d(p2.normal);
                 let mut cpts = Vec::with_capacity(p2.vertices.len());
                 let mut cbulges = Vec::with_capacity(p2.vertices.len());
                 let qpts: Vec<(i64, i64, i64)> = p2
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                             p2.normal,
                             v.location.x,
                             v.location.y,
@@ -2862,6 +3194,7 @@ fn extract_diff_entities_aligned(
                 cont_geom = DiffGeom::Polyline {
                     pts: cpts,
                     bulges: cbulges,
+                    widths: diff_widths(e, align_scale),
                     closed,
                 };
                 let (cn, h) = hash_polyline_canonical_dn(&qpts, closed);
@@ -2877,18 +3210,32 @@ fn extract_diff_entities_aligned(
                     continue;
                 };
                 cont_geom = DiffGeom::Spline {
+                    closed: crate::curves::spline_closed(sp, controls.len()),
                     controls,
-                    closed: sp.flags.closed || sp.flags.periodic,
                     degree: if sp.control_points.is_empty() { 3 } else { sp.degree },
                 };
                 format!("SP:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
-            EntityType::Text(_) => {
-                cont_geom = DiffGeom::Point([anchor_xy.0, anchor_xy.1]);
+            EntityType::Text(t) => {
+                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
+                    &crate::scene_ir::SceneMat2D::identity(),
+                    t.normal,
+                    t.rotation,
+                );
+                cont_geom = DiffGeom::Text {
+                    height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
+                };
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
-            EntityType::MText(_) => {
-                cont_geom = DiffGeom::Point([anchor_xy.0, anchor_xy.1]);
+            EntityType::MText(t) => {
+                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
+                    &crate::scene_ir::SceneMat2D::identity(),
+                    t.normal,
+                    t.rotation,
+                );
+                cont_geom = DiffGeom::Text {
+                    height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
+                };
                 format!("MT:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::Dimension(d) => {
@@ -2908,14 +3255,18 @@ fn extract_diff_entities_aligned(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 let (rx, ry) = apply_r(ox, oy);
-                let blk_h = blk_hashes.get(&ins.block_name).copied().unwrap_or(0);
-                let (_att_s, att_h) = hash_insert_attributes(doc, &decode_ctx, ins, q);
+                let blk_h = blk_hashes
+                    .hashes
+                    .get(&BlockDigests::key(&ins.block_name, &ly))
+                    .map(|c| c.digest)
+                    .unwrap_or(0);
+                let (_att_s, att_h) =
+                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let eff_name = decode_ctx.decode_text(&eff_block, "");
-                let rot_deg = (mir * ins.rotation + align_rot).to_degrees().rem_euclid(360.0);
+                let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
                 cont_geom = DiffGeom::Block {
                     eff_name: eff_name.clone(),
                     rows: ins.row_count.max(1),
@@ -2979,24 +3330,22 @@ fn extract_diff_entities_aligned(
                 format!("TOL:{},{}:{:016x}", q(ip.0), q(ip.1), th.digest())
             }
             EntityType::Hatch(hat) => {
+                let mir_sign = ocs_is_mirrored_2d(hat.normal);
+                let hat_pt = |x: f64, y: f64| {
+                    cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
+                };
                 let mut hh = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut hh, &hat.pattern.name);
-                hash_i64(&mut hh, hat.is_solid as i64);
-                hash_i64(&mut hh, hat.is_double as i64);
-                hash_i64(&mut hh, (hat.pattern_angle * 100.0).round() as i64);
-                hash_i64(&mut hh, (hat.pattern_scale * align_scale * 100.0).round() as i64);
                 hash_i64(&mut hh, hat.paths.len() as i64);
                 for path in &hat.paths {
                     hash_i64(&mut hh, path.edges.len() as i64);
                     for edge in &path.edges {
                         match edge {
                             acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                                let mir_sign = if hat.normal.z < -0.999 { -1.0 } else { 1.0 };
                                 let qpts: Vec<(i64, i64, i64)> = hp
                                     .vertices
                                     .iter()
                                     .map(|v| {
-                                        let (ox, oy) = ocs_xy(hat.normal.z, v.x, v.y);
+                                        let (ox, oy) = hat_pt(v.x, v.y);
                                         let (rx, ry) = apply_r(ox, oy);
                                         (q(rx), q(ry), (v.z * mir_sign * 100.0).round() as i64)
                                     })
@@ -3005,8 +3354,8 @@ fn extract_diff_entities_aligned(
                                 hash_bytes(&mut hh, &ph.to_le_bytes());
                             }
                             acadrust::entities::BoundaryEdge::Line(l) => {
-                                let (ax, ay) = ocs_xy(hat.normal.z, l.start.x, l.start.y);
-                                let (bx, by) = ocs_xy(hat.normal.z, l.end.x, l.end.y);
+                                let (ax, ay) = hat_pt(l.start.x, l.start.y);
+                                let (bx, by) = hat_pt(l.end.x, l.end.y);
                                 let ra = apply_r(ax, ay);
                                 let rb = apply_r(bx, by);
                                 let p0 = (q(ra.0), q(ra.1));
@@ -3018,16 +3367,16 @@ fn extract_diff_entities_aligned(
                                 hash_i64(&mut hh, hi.1);
                             }
                             acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                                let mut sweep = a.end_angle - a.start_angle;
-                                if sweep <= 1e-9 {
-                                    sweep += TAU;
-                                }
-                                let closed = (sweep - TAU).abs() < 1e-4;
+                                let Some(sweep) =
+                                    cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
+                                else {
+                                    continue;
+                                };
+                                let closed = sweep >= TAU;
                                 let pts: Vec<(f64, f64)> = (0..9)
                                     .map(|i| {
                                         let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                        let (ox, oy) = ocs_xy(
-                                            hat.normal.z,
+                                        let (ox, oy) = hat_pt(
                                             a.center.x + a.radius.abs() * ang.cos(),
                                             a.center.y + a.radius.abs() * ang.sin(),
                                         );
@@ -3038,19 +3387,19 @@ fn extract_diff_entities_aligned(
                                 hash_bytes(&mut hh, &ah.to_le_bytes());
                             }
                             acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                                let mut sweep = el.end_angle - el.start_angle;
-                                if sweep <= 1e-9 {
-                                    sweep += TAU;
-                                }
-                                let closed = (sweep - TAU).abs() < 1e-4;
+                                let Some(sweep) =
+                                    cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
+                                else {
+                                    continue;
+                                };
+                                let closed = sweep >= TAU;
                                 let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
                                 let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
                                 let pts: Vec<(f64, f64)> = (0..9)
                                     .map(|i| {
                                         let t = el.start_angle + sweep * (i as f64) / 8.0;
                                         let (st, ct) = t.sin_cos();
-                                        let (ox, oy) = ocs_xy(
-                                            hat.normal.z,
+                                        let (ox, oy) = hat_pt(
                                             el.center.x + ax * ct + bx * st,
                                             el.center.y + ay * ct + by * st,
                                         );
@@ -3065,7 +3414,7 @@ fn extract_diff_entities_aligned(
                                     crate::curves::eval_hatch_spline_edge_2d(sp)
                                         .into_iter()
                                         .map(|(x, y)| {
-                                            let (ox, oy) = ocs_xy(hat.normal.z, x, y);
+                                            let (ox, oy) = hat_pt(x, y);
                                             apply_r(ox, oy)
                                         })
                                         .collect();
@@ -3093,6 +3442,7 @@ fn extract_diff_entities_aligned(
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
         out.push(DiffEnt {
+            presentation,
             handle: h_hex,
             etype: dt,
             layer: ly,
@@ -3100,6 +3450,9 @@ fn extract_diff_entities_aligned(
             anchor_xy,
             exact_sig: sig,
             text_val: txt,
+            color: e.common().color,
+            thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
+            elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,
         });
     }
@@ -3323,7 +3676,8 @@ pub fn diff_impl_opts_with_theme(
     for (bi, eb) in ents_b.iter().enumerate() {
         if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
             if let Some(pos) = list.iter().rposition(|&ai| {
-                matches!(eb.geom, DiffGeom::Other)
+                (matches!(eb.geom, DiffGeom::Other)
+                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
                     || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
             }) {
                 let ai = list.swap_remove(pos);
@@ -3419,6 +3773,8 @@ pub fn diff_impl_opts_with_theme(
             format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
         } else if ea.layer != eb.layer {
             format!("layer: '{}' -> '{}'", ea.layer, eb.layer)
+        } else if let Some(field) = ea.attribute_change(eb, eff_unchanged_tol) {
+            format!("{field} changed")
         } else {
             "geometry shifted/resized".to_string()
         };
@@ -3453,9 +3809,12 @@ pub fn diff_impl_opts_with_theme(
                 DiffGeom::Polyline {
                     pts,
                     bulges,
+                    widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4) {
+                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                        || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
+                    {
                         return None;
                     }
                     let mut segs = Vec::with_capacity(pts.len());
@@ -3562,8 +3921,10 @@ pub fn diff_impl_opts_with_theme(
                     if used_b_seg[sbi] {
                         continue;
                     }
-                    let (_, q0, q1) = b_segs[sbi];
-                    if seg_match(p0, p1, q0, q1, tol_seg) {
+                    let (bi, q0, q1) = b_segs[sbi];
+                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
+                        && seg_match(p0, p1, q0, q1, tol_seg)
+                    {
                         chosen = Some(sbi);
                         break;
                     }
@@ -3711,6 +4072,13 @@ pub fn diff_impl_opts_with_theme(
         degradation.push("curve_geometry_unresolved");
     }
     Ok(DiffOutcome {
+        document_changes: (doc_a.header.insertion_units != doc_b.header.insertion_units)
+            .then_some(DocumentChanges {
+                insunits: UnitChange {
+                    from: doc_a.header.insertion_units,
+                    to: doc_b.header.insertion_units,
+                },
+            }),
         ok: true,
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),

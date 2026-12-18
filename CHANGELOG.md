@@ -2,7 +2,7 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
-## Unreleased
+## [Unreleased]
 
 - Add a top-level `doc_id` to `inspect`, `query`, `measure`, `render`, `audit` and `diff` results in the CLI and MCP. It follows `ok`. For drawings without XREFs it equals the 11.3.1 `snapshot_version`.
 - Drawings with XREFs now report a `v2:` identity. It stays the same when the drawing and its XREFs are moved together to another folder or drive, and changes when any XREF file changes. `query` returns the same value as `snapshot_version`.
@@ -19,12 +19,38 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - MCP `OUTPUT_TOO_LARGE` results suggest a narrower call (`budget_tokens`, `limit`, `include_points`, `include_vertices`, `max_anomalies` or one layout) when the request itself can be narrowed; otherwise `suggested_call` is null.
 - MCP resources: resources/templates/list returns six fixed read-only templates (maiyulao-cad://inspect/{+file}, maiyulao-cad://query/texts/{offset}/{+file}, maiyulao-cad://measure/{+file}, maiyulao-cad://audit/{+file}, maiyulao-cad://audit/project/{+path}, maiyulao-cad://diff/{file_a}/{+file_b}). resources/read runs the matching tool through the same worker queue, result limit and cancellation as tools/call and returns the same JSON text. Paths must be absolute and percent-encoded; every `%XX` in a path is decoded, so a literal `%` must be sent as `%25`. Unknown URIs, targets a template does not read (a directory for inspect, a directory or `.dst` file for audit, a drawing for audit/project) and missing files return -32002 (Resource not found); other tool errors return -32603 with the tool error in data. resources/list is empty, and cad_render and cad_annotate have no resource form because they write files.
 - MCP prompts: prompts/list and prompts/get offer six workflow guides (read-drawing, check-project, edit-and-verify, measure-quantities, triage-degraded, diagnose-setup). They only describe which tools to call with which arguments; the server runs nothing for a prompt.
-- `doctor --json` adds `identity_fastpath` (`false`: the Windows file-stamp fast path is not enabled), `cache_budgets` (document, scene and working-set budgets in MiB, XREF scene reuse and the measure disk cache switch), `xref_policy` (`disabled`, `allow_local` or `strict_dir`; never a path), `mcp` (supported protocol versions, the default 2024-11-05, result and output limits in MiB, structured output on or off) and `ablation` (`ablation.verify_content` is `true` when every read re-hashes the file: always on Windows, and on Unix only with `CADPEEK_VERIFY_CONTENT=1`; files with coarse timestamps are content-checked either way). Existing keys keep their names, order and types.
+- `doctor --json` adds `identity_fastpath` (`false`: the Windows file-stamp fast path is not enabled), `cache_budgets` (document, scene and working-set budgets in MiB, XREF scene reuse and the measure disk cache switch), `xref_policy` (`disabled`, `allow_local` or `strict_dir`; never a path), `mcp` (supported protocol versions, the default 2024-11-05, result and output limits in MiB, structured output on or off) and `ablation` (`ablation.verify_content` is `true` when every read re-hashes the file: always on Windows, and on Unix only with `CADPEEK_VERIFY_CONTENT=1`; files up to 4 MiB, and files whose timestamps are less than 2.5 s old, are content-checked either way). Existing keys keep their names, order and types.
 - `doctor` engine versions are now derived from `Cargo.lock` at build time; their format is unchanged (for example `acadrust 0.6.9` and `tiny-skia 0.12 + ttf-parser 0.25`). New keys `engines.parser_git_rev` (the parser's git revision, or `null`) and `engines.font_raster` are added at the end of `engines`. The version string keeps its value. Builds without `Cargo.lock` report `unknown` versions and print a cargo warning.
 - MCP: `CADPEEK_MCP_RESULT_MB=0` now means the default 6 MiB, and `doctor --json` reports the limit in effect. `CADPEEK_MCP_OUTPUT_MB=0` still rejects every result as in v11.3; `resources/read` then returns -32603 with `retryable: false` in `data` instead of -32001, which now only means temporary contention. `OUTPUT_TOO_LARGE` messages name the setting to raise, or say that the 32 MiB maximum cannot be raised.
 - MCP: when a client asks for a protocol version the server does not support, `initialize` now answers with the newest supported version that is not later than the requested date, so 2026-06-30 gets 2025-11-25 with `outputSchema` and `structuredContent`. A missing or malformed version, or a date before 2024-11-05, still gets 2024-11-05.
 - MCP: `resources/read` without a string `params.uri` now returns -32602 (Invalid params) instead of -32002. -32002 (Resource not found) is kept for a URI that matches no template, a target the template does not read and a missing file.
 - When `inspect` prunes a result to fit `budget_tokens`, the remaining keys now keep their original order; 11.3.1 could move the last key into the place of a pruned one.
+
+## [11.4.0] - 2026-12-17
+
+**精准构面、原生关联编辑与全管线安全加固 · Exact Curve Topology, Associative Editing & Cross-Pipeline Hardening**
+
+### Geometry, Measurement & Net-Area Conservation
+
+- **Exact closed planar contours & conic containment**: Detect geometrically closed 2D polylines (`LWPOLYLINE` / `POLYLINE`) in placement space without mutating open lengths, preserve pre-translation world origin magnitude in unit-disk containment margins, and prove inscribed ellipse/polygon containment analytically via $2\times 2$ SVD + division-free monotone bisection.
+- **Spline cuts, sparse loop workspace & deterministic loop budgets**: Integrate verified spline cuts, sparse line topology planning, simple array pagination, length-basis reason breakdowns, 360-degree full-circle arc boundary handling (`#39`), and deterministic closed-loop work budgets (`MAIYULAO_CAD_LOOP_BUDGET_MS` / `CADPEEK_LOOP_WORK_BUDGET`) that degrade cleanly to `area_certainty: "partial"` while preserving exact linear lengths (`#34`).
+- **Unified canonical geometry services**: Consolidate 3D Arbitrary Axis Algorithm OCS normal transforms (`#28`, `#42`), `block_base_point` resolution (`#29`), `effective_child_layer` `"0"`/empty-layer inheritance (`#47`), canonical `check_block_expand` block-DAG traversal & frozen-layer estimator guards (`#22`, `#44`), `ScaleContext` scale-adaptive geometry tolerances (`#43`), unified `resolve_dimension_text` (`DIMLFAC` + empty `<>` handling, `#48`), and script-aware `estimate_cad_text_width` (`#46`).
+- **XREF & GIS parity**: Unify host/nested XREF frozen/off/nonplot layer overrides and polygonal/inverted `XCLIP` clipping across `inspect`, `render`, `measure`, and `audit` (`#32`), memoize multi-insert XREF preparation, and bridge `AcDbGeoData` v1/v2/v3 across DWG/DXF versions (`#39`).
+
+### Native Safe Editing, Drafting & Sheet Plotting
+
+- **Ordered drafting, parametric openings & PDF sheet plots**: Draft native circular paths, line corners/breaks, group placements, point snaps, dimension links, one-way parametric geometry, and physical paper-space PDF sheets across CLI, MCP, and Python.
+- **Lossless associative `HATCH` transforms & edit evidence**: Support bidirectional `Entity <-> HATCH` associative boundary similarity transforms (`move`, `rotate`, `scale`) with single-boundary auto-propagation, `query --dependencies` inspection, large-coordinate (`±1e9`) edit evidence assertions, and canonical `ByLayer` linetype writeback conservation.
+
+### Cross-Verb Precision, True-Color Surface & Resource Control
+
+- **Full-precision coordinates & 24-bit True-Color RGB**: Emit full finite `f64` coordinates in `inspect` matching `query` (`#41`), preserve 24-bit True-Color `"rgb": [r, g, b]` across entity/block/layer inheritance in both `inspect` and `query` (`#45`), recover R14 dynamic-block owner indirection (`ACDBDYNAMICBLOCKTRUENAME2`, `#27`), and surface dropped degenerate conics and missing XREFs in `degraded_reasons` (`#35`).
+- **Calibrated DWG memory budget & preflight safety**: Eliminate `RLIMIT_AS` headroom double-charging, calibrate preflight DWG working-set estimation without raising the `1,536 MiB` default budget, enforce the `512 MiB` preflight cap before binary DXF early return (`#26`), and classify invalid non-`AC10xx` containers as `PARSE_ERROR`.
+
+### MCP Security, Packaging & Supply-Chain Verification
+
+- **MCP framing, output sandboxing & schema contract**: Strip leading UTF-8 BOM and recover cleanly with JSON-RPC `-32700` / `-32600` on malformed first lines (`#23`), exit non-zero on oversize frames (`#33`), enforce symlink-safe output directory sandboxing (`--workspace`, `--allow-external-output`, `#25`), guard `labels_json` against clobbering existing non-labels files (`#24`), and enforce server `--allow-external-xrefs` as a hard security ceiling (`#31`).
+- **7-platform SHA-256 verification & provenance**: Prevent npm wrapper `PATH` self-recursion (`#30`), eliminate coarse filesystem timestamp races in `FileVersion` (`#36`, `#40`), extend pinned SHA-256 verification to Windows 7 (`windows-x86_64-win7.zip`) and CI downloads with least-privilege job permissions (`#36`, `#40`), and document SHA-256 fixture provenance (`#37`, `#38`).
 
 ## [11.3.1] - 2026-12-16
 

@@ -42,9 +42,205 @@ spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
 print(create_drawing(spec, "apartment.dxf"))
 ```
 
+## Draw an opening and edit it without a query
+
+```sh
+maiyulao-cad annotate --create examples/opening.json -o opening.dxf --json
+maiyulao-cad query opening.dxf --group-by layer --layout Model --json
+```
+
+[opening.json](opening.json) constructs two 6000 mm lines 240 mm apart, cuts a
+900 mm opening and dimensions it. `create` takes `entities`, `operations`, or
+both, in that order. `edit` takes the preceding output's `snapshot_version`
+and `operations`. Use the **new output file** as the next input. A failed
+operation publishes nothing. MCP clients must check `result.isError` before
+using the JSON in `result.content[0].text`; a tool error is not a transport
+exception.
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+spec = json.loads(Path("examples/opening.json").read_text())
+r = create_drawing(spec, "first.dxf")
+h = {e["id"]: e["handle_hex"] for e in r["entities"]}
+start = {"snap": "endpoint", "of": h["door_right"], "end": "start"}
+end = {**start, "end": "end"}
+operations = [
+    {"op": "move", "handle_hex": h["door_right"], "etype": "LINE", "delta": [100, 0]},
+    {"op": "set", "handle_hex": h["lower.1"], "from": start},
+    {"op": "set", "handle_hex": h["upper.1"], "from": end},
+    {"op": "set", "handle_hex": h["width"], "to": start, "offset": -600},
+]
+r2 = edit_drawing("first.dxf", {"snapshot_version": r["snapshot_version"],
+                              "operations": operations}, "wider.dxf")
+```
+
+`entities` lists surviving new Model entities, with zero-based input index,
+type and `handle_hex`. `changes` lists operations, including intermediate
+results. `id` aliases are request-local; `ref` names a previous result.
+In `edit`, use `handle_hex` for an existing target; `of`, `against`, `to`
+(extend) and `refs` also accept source handles. Use unambiguous non-hex aliases.
+All coordinates are original Model XY. A snap reads the current geometry
+once, **not** a persistent constraint. Shared block children and xrefs are
+not editable targets.
+
+| Command | Native operation |
+| --- | --- |
+| `add` | Entity fields as in `create`; optional `id` |
+| `offset` | LINE, ARC, CIRCLE or LWPOLYLINE; positive `distance`, `side` left/right relative to drawing direction. ARC/CIRCLE also accept inside/outside. |
+| `trim` | Finite curves in `against` and a `pick` in the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
+| `extend` | Extend a LINE, ARC or end segment of an open LWPOLYLINE to the first hit on finite curve `to`; specify `end` start/end when both are possible. |
+| `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
+| `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
+| `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
+| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. |
+| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. |
+| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
+| `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
+| `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
+
+For crossing lines use `picks` to select the two **retained** sides in input
+order. Without picks the intersection must be at or beyond both segments'
+endpoints. A connector takes its properties from the first line; both must
+be on the same layer without extrusion. Its `id` names the connector, not
+the two modified inputs (see `source_handles`). For a sharp corner `id.0`
+and `id.1` refer to the two input lines. Mirror and array accept LINE, ARC,
+CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
+multiple results use `id.0`, `id.1`, etc. Arrays are limited by the batch's
+50,000 generated Model entities and expanded geometry budget.
+
+```json
+{"op":"fillet","refs":["horizontal","vertical"],"radius":80,
+ "picks":[[-200,0],[0,200]],"id":"round"}
+```
+
+## Number six doors independently
+
+```sh
+maiyulao-cad annotate --create examples/door-array.json -o doors.dwg --json
+maiyulao-cad query doors.dwg --type INSERT --layout Model --no-rotate --json
+```
+
+The [array example](door-array.json) declares `attdef` objects in a single
+block definition, assigns `attributes` to the seed INSERT and makes five
+more placements. Every placement owns its own ATTRIB handles. Tags are
+case-insensitive and must be unique, without spaces. Omitted values inherit
+`default`; unknown tags are errors. `at`, `height` and optional `rotation_deg`
+on the definition use block-local coordinates. Optional `prompt` and
+`invisible` are supported. Query returns values under `attribs`.
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+r = create_drawing(json.loads(Path("examples/door-array.json").read_text()), "six.dxf")
+fifth = r["changes"][0]["result_handles"][4]
+edit_drawing("six.dxf", {
+    "snapshot_version": r["snapshot_version"],
+    "operations": [{"op": "set", "handle_hex": fifth, "attributes": {"NUMBER": "D-15"}}]
+}, "renumbered.dxf")
+```
+
+This updates just that existing tag. It does not rewrite the definition,
+other tags or other placements. Attribute edits target unlocked, independent
+single-line attributes on a top-level static INSERT, not a nested child.
+The writer may normalize the DXF inline attribute owner from the containing
+layout to the same parent INSERT.
+
+Model points accept `[x,y]` or `{"snap":"midpoint","of":"edge"}` with optional
+XY `offset`. Use `endpoint` with `end` start/end or `near`, `intersection`
+with two references in `of`, `nearest` with `near`, and `perpendicular` or
+`tangent` with `base` (defaults to the resolved `from`). Use `near` to choose
+between multiple intersections or tangent points. A tie is an error. Use
+`center` or `quadrant` (index 0..3 counterclockwise from +X) on circular
+curves, and `vertex` with a zero-based `index` on LWPOLYLINE.
+
+`midpoint` and `{"snap":"parameter","of":"path","index":1,"parameter":0.25}`
+use fractions of a single native segment, not the chord of an arc. Specify
+the segment index for multi-segment paths. CIRCLE starts at +X, CCW.
+`snaps` on created entity rows and edit changes records the unshifted point
+and source handles with segment parameters where applicable. `source_intervals`
+on trim/break gives the retained ranges in segment-index-plus-fraction units
+(a range can cross the closing seam). These are historical receipts, not links.
+
+Curve operations use Model XY LINE, ARC, CIRCLE and LWPOLYLINE with circular
+bulges. Cutting a circle produces a native ARC. Unsupported cases such as
+coincident supporting circles, collapsed or multi-result offsets, variable-width
+or vertex-ID remapping, and ambiguous picks fail instead of tessellating.
+
+## Persistent one-way dimensions
+
+The [parametric opening](parametric-opening.json) binds the dimension to the
+right jamb, two wall endpoints, leaf, swing radius and a WIDTH attribute.
+Only the driver handle, parameter name and snapshot are needed on reopening.
+
+```sh
+maiyulao-cad annotate --create examples/parametric-opening.json -o base.dwg --json > base.json
+jq '{snapshot_version,operations:[{op:"set_parameter",parameter:"width",value:1000,handle_hex:.changes[-1].handle_hex}]}' base.json |
+  maiyulao-cad annotate base.dwg --edit - -o wider.dwg --json
+```
+
+For MCP pass the creation object to `cad_annotate` as `create` with `out`;
+then call it with `file`, a new `out` and the same `edit` object used here:
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+r = create_drawing(json.loads(Path("examples/parametric-opening.json").read_text()), "base.dxf")
+edit = {"snapshot_version": r["snapshot_version"], "operations": [{
+    "op": "set_parameter", "handle_hex": r["changes"][-1]["handle_hex"],
+    "parameter": "width", "value": 1000
+}]}
+updated = edit_drawing("base.dxf", edit, "wider.dxf")
+assert updated["associations_updated"]
+```
+
+This prototype stores `CADPEEK_PARAM_V1` XDATA on a private, horizontal or
+vertical Model dimension without text overrides. It fixes the first witness
+and moves the second along the measured axis. Each of 1..32 distinct targets
+uses `of` and `field`. LINE `from`, `to` or `translate` adds the change
+times `direction:[dx,dy]`. ARC/CIRCLE `radius` and INSERT `attribute` (with
+`tag`) must already match the dimension and take the new value. Each target
+can have only one driver. Stale target geometry, conflicting ownership or
+a collapsed/reversed line aborts publication. The caller chooses the directions
+and design limits. No automatic inference, two-way solver or third-party
+CAD regeneration is implied. Keep the XDATA when processing files externally.
+
+## Engineering dimensions
+
+```json
+[
+  {"type":"dimension","mode":"aligned","from":[0,0],"to":[3000,4000],"offset":300},
+  {"type":"dimension","mode":"radius","of":"swing","offset":120},
+  {"type":"dimension","mode":"diameter","of":"rim","parameter":0.25}
+]
+```
+
+`aligned` uses a signed normal offset, and accepts `of` an open single span
+instead of `from` and `to`. Radial modes take a center and rim point via
+`from` and `to` or an `of` reference to one circular span. The optional
+parameter selects the rim point (default arc midpoint or circle +X).
+`offset` is a nonnegative leader extension for radial modes. These references
+are one-shot. Dimension styles also take `arrow_type` (`closed_filled` or
+`architectural_tick`), `extension_length`, `extension_offset` and `text_gap`.
+For ticks `arrow_size` sets DIMTSZ, the half length of the slash.
+
+For block counts, `types:["INSERT"]` alone is equivalent to `instances:true`,
+not a filter on expanded children. Do not mix it with other entity types.
+Use `limit:0` for all rows, `count_only:true` for totals, or `group_by` set to
+`layer`, `type` or `block_name` (implies instances). Counts use one layout,
+ignore the page size and do not accept offset, text, source or symbol search.
+Check `truncated` and `degraded` before relying on totals.
+
 ## Move a single block reference
 
-Query the source again for each revision. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
+Query once if you do not already have a receipt. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
 
 ```python
 import json
@@ -78,6 +274,62 @@ For the legacy move_insert operation, use 1–1,024 distinct top-level Model INS
 
 Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
 
+## Check dependencies and verify intent before publishing
+
+Use `query drawing.dwg --dependencies 362 --json` (MCP `cad_query` or
+Python `query_entities` with `dependencies="362"`). This is a direct,
+read-only Model handle lookup, not a spatial filter. `outgoing` follows
+stored references; `incoming` lists records pointing back. A reactor can
+point to an associative dependency that itself reads or writes this entity.
+Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
+`transform_blocker` does not certify a batch or an incomplete source.
+Native constraint groups are not solved. Reciprocal ordinary GROUP links
+can survive in-place move, rotate and scale, not copy or deletion.
+
+Pass the same edit object to CLI, MCP or Python. For example, after checking
+the target is a LINE, test the far endpoint and forbid extra changes:
+
+```python
+from cadpeek import edit_drawing, query_entities
+
+links = query_entities("part.dwg", dependencies="38")
+request = {
+    "snapshot_version": links["snapshot_version"],
+    "operations": [{"op": "move", "etype": "LINE", "handle_hex": "38", "delta": [100, 0]}],
+    "assertions": [
+        {"type": "changed_handles", "handles": ["38"]},
+        {"type": "position", "point": "end", "handle_hex": "38",
+         "expected": [400, 150], "tolerance": 1e-8},
+    ],
+}
+preview = edit_drawing("part.dwg", dict(request, dry_run=True), "result.dwg")
+print(preview["impact"])
+# After reviewing, submit request without dry_run against the same source.
+```
+
+`dry_run` stages and reopens a temporary file, then discards it. It still
+requires a fresh output path; `published` is false and the output snapshot
+is null. Any failed assertion prevents publication. `position` checks XY
+distance for LINE `start`/`end` or, by default, an INSERT point or ARC/CIRCLE
+center. `radius` checks ARC/CIRCLE; `length` checks XY LINE, ARC, CIRCLE
+and LWPOLYLINE including bulges. Tolerances are absolute native drawing units.
+Use a handle or a batch ID. `changed_handles` checks the exact union of
+added, removed and modified top-level Model entities, not individual steps
+or private dimension graphics. `impact` lists those handles and up to 128
+selected before/after fields. It is a same-transaction receipt, not an
+identity assumption for `diff` on arbitrary drawings. Without assertions,
+readback verifies fidelity, not compliance with an unstated design goal.
+
+For Model `measure` and `measure --only lengths`, `length_basis.by_reason`
+separates linear geometry, projected geometry, multiline and excluded rows
+using the same selection as `total_linear_length` (before XCLIP). Counts
+are scene rows, not unique physical parts. `linear_scale` is already applied.
+For full measure and loops, use `meters_per_scaled_unit` with the scaled
+area, not a second application of the drawing scale. When only formatted
+dimension text suggests a unit or DIMPOST suffixes disagree, confirm the
+unit before requesting square metres. `area_certainty` describes geometry
+independently of unit calibration.
+
 ## Edit multiple native entities
 
 Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Each request accepts up to 1,024 distinct handles from one snapshot. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec for CLI, MCP and Python.
@@ -90,7 +342,7 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | scale | center, factor | Uniform positive scale about center |
 | delete | none | Remove the selected entity from the new file |
 
-The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Re-query the new file to perform another operation on the same handle. Dimensions and viewport entities are excluded from these transforms.
+The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 
 ## Draw a detail sheet
 
@@ -101,7 +353,91 @@ maiyulao-cad render detail.dwg --layout "Detail Sheet" -o detail.jpg --max-px 88
 
 The [sample](detail-sheet.json) defines a named dimension style in `dimension_styles` with `name`, `text_height`, optional `arrow_size` and `decimals` (0–8). Choose it via `style` on a dimension. Each `layouts` entry sets a name, `paper_mm` width and height, and one or more rectangular viewports. In a viewport, `center` and `size` are paper millimetres. The `view_center` and `view_height` are model coordinates and model height in drawing units. The writer maintains an overall paper viewport and assigns the visible views IDs starting at 2. Layout1 is the default CAD sheet and can be configured by name. Limits are 128 styles, 64 requested layouts and 256 user viewports per drawing.
 
+## Review existing geometry, then plot it
+
+The [opening sheet](opening-sheet.json) is deliberately **unbound**. It has
+a native three-point angle, baseline dimensions, two kinds of leader, an
+attribute block for the level marker and a native table. No parameter IDs
+need to be supplied when looking for candidate links.
+
+```sh
+maiyulao-cad annotate --create examples/opening-sheet.json -o plan.dwg --json > created.json
+h=$(jq -r '.entities[] | select(.id=="width") | .handle_hex' created.json)
+maiyulao-cad query plan.dwg --suggest-links "$h" --json > review.json
+jq '{status,witnesses,sector,evidence,optional_attributes,proposal}' review.json
+```
+
+On other drawings, first find a linear dimension handle with `query --layout
+Model --type DIMENSION`. `suggest_links` takes **one** handle, not a spatial
+filter. It matches top-level XY geometry: aligned witnesses, a quarter arc
+with matching radius, a radial segment, two transverse edges and four
+outward segments. The first witness stays fixed. Coordinates, tolerance,
+roles and handles are evidence, not proof of design intent. Competing
+matches (`ambiguous`), missing roles (`incomplete`), unsafe bindings
+(`blocked`) and existing bindings (`already_bound`) return no proposal.
+External references and incomplete decodes are refused.
+
+For `review_required`, review all five proposed targets. Equal-valued
+attributes inside the sector appear separately in `optional_attributes`:
+append a verified `target` to the binding's `targets` only if it represents
+the same width. A nearby label or a schedule cell never binds automatically.
+After confirmation, submit the **original** snapshot-bound request:
+
+```sh
+jq -e '.proposal // error("no unambiguous proposal")' review.json > bind.json &&
+maiyulao-cad annotate plan.dwg --edit bind.json -o bound.dwg --json > bound.json
+jq --arg h "$h" '{snapshot_version,operations:[{op:"set_parameter",parameter:"width",handle_hex:$h,value:1000}]}' bound.json |
+  maiyulao-cad annotate bound.dwg --edit - -o revised.dwg --json
+maiyulao-cad render revised.dwg --layout A4 --plot -o revised.pdf --json
+```
+
+`cad_query(suggest_links=...)`, `cad_annotate(edit=...)` and
+`cad_render(plot=true, layout="A4", ...)` expose the same stages via MCP.
+Python uses `cadpeek.query_entities(path, suggest_links=h)`,
+`cadpeek.edit_drawing(path, reviewed_request, out)` and
+`cadpeek.export_pdf(out, "revised.pdf", layout="A4", plot=True)`.
+Bindings are one-way XDATA evaluated by this engine, not constraints
+executed by other CAD applications.
+
+### Physical PDF output
+
+Without `--plot`, PDF output still fits the preview to A3. With `--plot`,
+select a named, unrotated, full-bleed millimetre layout at 1:1 (10 to
+5000 mm per side), or `--layout all` for the nonempty paper sheets only.
+Model, auto, crops, grid, dark theme and split frames are not plot modes.
+`pages[].bbox` remains the content box; use `width_pt` and `height_pt`
+for the physical page. Print at actual size, not "fit to page".
+
+- `plot_offset_mm: [dx,dy]` shifts the sheet content right/up. A viewport
+  must fit the page both before and after this offset. `locked: true`
+  stores the native viewport lock.
+- At `scale: 50`, a 1000 mm model line occupies 20 mm. Lineweights are
+  independent: `lineweight: 50` prints at 0.50 mm. `plot_lineweights`
+  defaults to true; false requests PDF hairlines. Geometric polyline
+  widths continue to scale with geometry. Non-plot layers are hidden.
+- `plot_style` stores a filename only. Supply the matching table explicitly
+  with `--ctb pens.ctb` (ACI mapping) or `--ctb pens.stb --stb-layers
+  '{"WALL":"Heavy"}'` (explicit named mapping). MCP uses `ctb` and
+  `stb_layers` as strings; Python accepts `ctb_path` and an `stb_layers`
+  dict. The plotter does not follow paths embedded in drawings or infer
+  STB assignments. Color, grayscale, screening and lineweight are supported,
+  not the full set of vendor-specific plot settings. Check `degraded`,
+  `missing_glyphs` and page receipts before delivery. Raster references
+  remain raster content; vector geometry is not a screenshot.
+
 ## Geometry
+
+Layers take `plot`, `lineweight` (50 or `"0.50mm"`) and `linetype`. Define
+custom linetypes in `linetypes`, e.g. `[{"name":"DASHED","pattern":[12.7,-6.35]}]`.
+Entities may override color, lineweight and linetype. TEXT `justify` (alias
+`align`) takes L/C/R or TL/TC/TR, ML/MC/MR, BL/BC/BR. Polyline `bulges`
+has one number per vertex; the last must be zero for open paths. HATCH
+also accepts `pattern:"ANSI31"` with `pattern_scale`, `pattern_angle` in
+degrees **added** to 45 degrees, and `origin`. On dimensions, `text_override`
+does not change the measured distance. Use `chain:true` with `axis` to
+continue the most recent dimension on that axis or `continue_from` with its
+zero-based input index. A viewport accepts `scale:50` for 1:50 instead of
+`view_height`, accounting for model units.
 
 Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in those units. Angles run counterclockwise from positive X in degrees. The optional `layer` defaults to `0`. Declare other layers with a unique name and an AutoCAD color index from 1 to 255.
 
@@ -119,7 +455,12 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | hatch | points | Solid polygon, optional holes as an array of interior rings. Omit repeated closing vertices. Up to 4096 vertices and 256 holes |
 | mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
 | dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
+| dimension (angular) | mode:"angular", vertex, from, to, offset | Smaller sector between two non-collinear rays. Offset is the positive arc radius. Inspect reports degrees; raw actual measurement is radians |
+| dimension (baseline) | baseline_from, to, offset | Reuse the first witness, axis and default style of an earlier linear dimension by zero-based index. Not a persistent link |
+| leader | points | 2–4096 vertices starting at the tip. Optional dimension `style` and `arrow` boolean. Use a separate text entity for a note |
+| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, optional `arrow_size`. Not an annotative style or block leader |
+| table | at, cells, row_height, column_width | Top-left insertion, rectangular array of nonempty plain strings, up to 4096 cells, uniform row height and column width |
 
-Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Put inserts and dimensions directly in the top-level `entities`. Dimensions are editable linear entities with cached display geometry. They have no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
+Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
 
 The CLI accepts up to 16 MiB of JSON. A plan may contain up to 50,000 input entities including definitions, 1,024 layers, 1,024 blocks and 1,024 dimensions. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.

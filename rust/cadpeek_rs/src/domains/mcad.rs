@@ -17,8 +17,8 @@
 use crate::domains::arrow_attr::{extract_arrow_attributions_from_doc, AnnotationAttribution};
 use crate::render::load_cached_doc;
 use crate::{
-    build_layer_states, collect_layouts, detect_ucs_deg, entity_is_visible, layout_entities,
-    resolve_active_layout, rot_xy,
+    build_layer_states, collect_layouts, detect_ucs_deg, layout_entities, resolve_active_layout,
+    rot_xy,
 };
 use acadrust::entities::Dimension;
 use acadrust::{CadDocument, EntityType};
@@ -1375,15 +1375,20 @@ pub fn extract_pmi_from_doc(
         let stroke_segs = &mut space.stroke_segs;
         let extracted_dims = &mut space.extracted_dims;
         let source_layout = space.source_layout.clone();
-        if depth > crate::MAX_BLOCK_DEPTH || !entity_is_visible(e, layer_states) {
+        if depth > crate::MAX_BLOCK_DEPTH {
             return;
         }
-        let raw_ly = e.common().layer.as_str();
-        let layer = if raw_ly == "0" && !parent_layer.is_empty() {
-            parent_layer.to_string()
-        } else {
-            raw_ly.to_string()
-        };
+        let eff_ly =
+            cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let layer = eff_ly.to_string();
         let h_hex = format!("{:X}", e.common().handle.value());
         let xform_raw = |x: f64, y: f64| -> [f64; 2] {
             let wx = mat[0] * x + mat[1] * y + mat[4];
@@ -1455,20 +1460,9 @@ pub fn extract_pmi_from_doc(
                     return;
                 }
                 let eff = crate::effective_dim(doc, d, scale_mag);
-                let mut txt = eff.shown_text.trim().to_string();
-                if txt.is_empty() {
-                    let ov = decode_ctx.strip_mtext(&d.base().text, "").trim().to_string();
-                    if ov.contains("<>") {
-                        txt = ov.replace(
-                            "<>",
-                            &format!("{:.3}", d.measurement())
-                                .trim_end_matches('0')
-                                .trim_end_matches('.'),
-                        );
-                    } else if !ov.is_empty() {
-                        txt = ov;
-                    }
-                }
+                let mut txt = crate::resolve_dimension_text(doc, d, scale_mag)
+                    .trim()
+                    .to_string();
                 // Preserve diameter sign if it's a Diameter dimension whose shown text omitted it
                 if matches!(d.as_ref(), Dimension::Diameter(_))
                     && !txt.is_empty()
@@ -1545,10 +1539,7 @@ pub fn extract_pmi_from_doc(
                     eff.measured_cad
                 };
                 if is_ezdxf_bogus_lfac && (txt.is_empty() || txt.trim().parse::<f64>().is_ok()) {
-                    txt = format!("{:.3}", nominal_val)
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string();
+                    txt = crate::format_dimension_number(nominal_val);
                 }
                 if nominal_val.is_finite() && nominal_val > 0.0 {
                     let nominal_mm = if dim_kind == "angular" {
@@ -1565,10 +1556,7 @@ pub fn extract_pmi_from_doc(
                     extracted_dims.push(ExtractedDimInfo {
                         handle: h_hex,
                         raw_text: if txt.is_empty() {
-                            format!("{:.3}", nominal_val)
-                                .trim_end_matches('0')
-                                .trim_end_matches('.')
-                                .to_string()
+                            crate::format_dimension_number(nominal_val)
                         } else {
                             txt
                         },
@@ -1631,25 +1619,32 @@ pub fn extract_pmi_from_doc(
                 let ins = cad_kernel::as_insert(other).unwrap();
                 // 1. Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`)
                 for att in &ins.attributes {
-                    if !att.flags.invisible {
+                    let att_ly = cad_kernel::effective_child_layer(&att.common.layer, &layer, 1);
+                    let att_vis = !att.flags.invisible
+                        && !att.common.invisible
+                        && layer_states
+                            .get(&att_ly.to_ascii_lowercase())
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true);
+                    if att_vis {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
                             let [wx, wy] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                             let xy = xform(wx, wy);
-                            text_items.push((txt, xy, layer.clone(), false, false));
+                            text_items.push((txt, xy, att_ly.to_string(), false, false));
                         }
                     }
                 }
                 // 2. Recurse into block definition for nested Text/MText/Tolerance/Dimension/Proxy/Insert
-                if crate::check_block_expand(depth, &ins.block_name, stack)
-                    != crate::BlockExpandGuard::Allow
+                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                    != cad_kernel::BlockExpandGuard::Allow
                 {
                     return;
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                     let (cells, _) = cad_kernel::expand_insert_cells_se3(
                         ins,
-                        br.base_point,
+                        cad_kernel::block_base_point(doc, &ins.block_name),
                         None,
                         cad_kernel::MAX_MINSERT_DIM,
                     );

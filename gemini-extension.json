@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "11.3.1",
+  "version": "11.4.1",
   "description": "CAD DWG/DXF Drawing, Editing, Inspection, BOM takeoff, fake-dimension audit, searchable vector PDF & GIS tiles MCP extension (QQ Group: 450053762).",
   "mcpServers": {
     "maiyulao-cad": {

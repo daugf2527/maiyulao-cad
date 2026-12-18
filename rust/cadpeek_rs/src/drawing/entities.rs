@@ -68,7 +68,7 @@ pub(super) fn add_item(
     item: Item,
     owner: Option<Handle>,
     index: usize,
-) -> Result<(), String> {
+) -> Result<Handle, String> {
     let layer = item.layer.unwrap_or_else(|| "0".into());
     let layer = doc
         .layers
@@ -88,7 +88,22 @@ pub(super) fn add_item(
             from: [x, y],
             to: [u, v],
         } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true)?,
-        Polyline { points, closed } => polyline(points, closed)?,
+        Polyline {
+            points,
+            closed,
+            bulges,
+        } => {
+            let mut e = polyline(points, closed)?;
+            if let (EntityType::LwPolyline(p), Some(bs)) = (&mut e, bulges) {
+                if bs.len() != p.vertices.len() || (!closed && bs.last() != Some(&0.)) {
+                    return Err("bulges must match vertices; open last bulge must be zero".into());
+                }
+                for (v, b) in p.vertices.iter_mut().zip(bs) {
+                    v.bulge = b;
+                }
+            }
+            e
+        }
         Circle { center, radius } => {
             EntityType::Circle(acadrust::entities::Circle::from_center_radius(
                 point(center),
@@ -120,6 +135,7 @@ pub(super) fn add_item(
             value,
             height,
             rotation_deg,
+            justify,
         } => {
             if value.trim().is_empty()
                 || value.contains(char::is_control)
@@ -127,31 +143,61 @@ pub(super) fn add_item(
             {
                 return Err("text requires 1..255 printable UTF-16 units".into());
             }
-            EntityType::Text(
-                acadrust::Text::with_value(value, point(at))
-                    .with_height(positive(height, "height")?)
-                    .with_rotation(rotation_deg.rem_euclid(360.).to_radians()),
-            )
+            let mut t = acadrust::Text::with_value(value, point(at))
+                .with_height(positive(height, "height")?)
+                .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
+            if let Some(j) = justify {
+                super::properties::justify(&mut t, &j)?;
+            }
+            EntityType::Text(t)
+        }
+        Attdef {
+            tag,
+            at,
+            height,
+            default,
+            prompt,
+            rotation_deg,
+            invisible,
+        } => {
+            if owner.is_none() || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+                return Err("attdef requires a block and a nonempty tag without spaces".into());
+            }
+            let prompt = prompt.unwrap_or_else(|| tag.clone());
+            super::properties::check_text(&prompt)?;
+            if !default.is_empty() {
+                super::properties::check_text(&default)?;
+            }
+            let mut def = acadrust::entities::AttributeDefinition::new(tag, prompt, default)
+                .with_position(point(at))
+                .with_height(positive(height, "height")?)
+                .with_rotation_degrees(rotation_deg.rem_euclid(360.));
+            def.set_invisible(invisible);
+            // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
+            def.alignment_point = Vector3::ZERO;
+            EntityType::AttributeDefinition(def)
         }
         Insert {
             block,
+            attributes,
             at,
             rotation_deg,
             scale,
         } => {
-            if owner.is_some() || !valid_name(&block) {
-                return Err(format!("unknown or nested block {block}"));
+            if !valid_name(&block) {
+                return Err(format!("invalid block {block}"));
             }
             let name = &resolve_block_record(doc, &block)
                 .ok_or("unknown block")?
                 .name;
             let scale = positive(scale.unwrap_or(1.), "scale")?;
-            let reference = acadrust::entities::Insert::new(name, point(at))
+            let mut reference = acadrust::entities::Insert::new(name, point(at))
                 .with_uniform_scale(scale)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
             if reference.x_scale() != scale {
                 return Err("scale is below the CAD writer minimum".into());
             }
+            super::attributes::attach(doc, &mut reference, attributes)?;
             insert_entity(reference)
         }
         Ellipse {
@@ -163,7 +209,27 @@ pub(super) fn add_item(
             degree,
             control_points,
         } => super::curves::spline(degree, control_points)?,
-        Hatch { points, holes } => super::curves::hatch(points, holes)?,
+        Hatch {
+            points,
+            holes,
+            pattern,
+            pattern_scale,
+            pattern_angle,
+            origin,
+        } => {
+            let mut hatch = super::curves::hatch(points, holes)?;
+            if let EntityType::Hatch(h) = &mut hatch {
+                super::properties::pattern(
+                    h,
+                    doc.header.insertion_units,
+                    pattern.as_deref(),
+                    pattern_scale,
+                    pattern_angle,
+                    origin,
+                )?;
+            }
+            hatch
+        }
         Mtext {
             at,
             value,
@@ -188,32 +254,108 @@ pub(super) fn add_item(
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
             EntityType::MText(Box::new(m))
         }
+        Leader {
+            points,
+            style,
+            arrow,
+        } => {
+            let style = doc
+                .dim_styles
+                .get(style.as_deref().unwrap_or("Standard"))
+                .ok_or("missing leader dimension style")?;
+            if !(2..=4096).contains(&points.len()) || points.windows(2).any(|w| w[0] == w[1]) {
+                return Err("invalid leader vertices".into());
+            }
+            let mut leader =
+                acadrust::entities::Leader::from_vertices(points.into_iter().map(point).collect())
+                    .with_dimension_style(&style.name)
+                    .with_arrow(arrow.unwrap_or(true))
+                    .with_creation_type(acadrust::entities::LeaderCreationType::NoAnnotation);
+            leader.text_height = style.dimtxt;
+            leader.arrow_size = style.dimasz;
+            EntityType::Leader(leader)
+        }
+        Multileader {
+            points,
+            at,
+            value,
+            height,
+            arrow_size,
+        } => {
+            super::properties::check_text(&value)?;
+            if !(1..=32).contains(&points.len())
+                || points.contains(&at)
+                || value.contains(['\\', '{', '}'])
+            {
+                return Err("expected 1..32 tips and plain multileader text".into());
+            }
+            let mut builder = acadrust::entities::MultiLeaderBuilder::new()
+                .text(&value, point([at[0] + height * 0.4, at[1]]))
+                .text_height(positive(height, "height")?)
+                .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
+                .landing(false)
+                .dogleg_length(0.);
+            for tip in points {
+                builder = builder.leader_line(vec![point(tip), point(at)])
+            }
+            let mut ml = builder.build();
+            ml.context.content_base_point = point(at);
+            ml.context.leader_roots[0].connection_point = point(at);
+            ml.context.leader_roots[0].landing_distance = 0.;
+            EntityType::MultiLeader(Box::new(ml))
+        }
+        Table {
+            at,
+            cells,
+            row_height,
+            column_width,
+        } => {
+            let cols = cells.first().map_or(0, Vec::len);
+            if cols == 0
+                || cells.len().saturating_mul(cols) > 4096
+                || cells.iter().any(|r| r.len() != cols)
+            {
+                return Err("expected rectangular table up to 4096 cells".into());
+            }
+            let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
+                .at(point(at))
+                .column_width(positive(column_width, "column_width")?)
+                .row_height(positive(row_height, "row_height")?);
+            for (i, row) in cells.iter().enumerate() {
+                for (j, s) in row.iter().enumerate() {
+                    super::properties::check_text(s)?;
+                    table = table.cell_text(i, j, s);
+                }
+            }
+            EntityType::Table(Box::new(table.build()))
+        }
         Dimension {
+            vertex,
+            text_override,
+            mode,
             style,
             from,
             to,
             axis,
             offset,
-        } => {
-            if owner.is_some() {
-                return Err("dimensions must be in Model".into());
-            }
-            dimension(
-                doc,
-                from,
-                to,
-                axis,
-                offset,
-                index,
-                &layer,
-                style.as_deref().unwrap_or("Standard"),
-            )?
-        }
+        } => dimension(
+            doc,
+            mode,
+            vertex,
+            from,
+            to,
+            axis,
+            offset,
+            index,
+            &layer,
+            style.as_deref().unwrap_or("Standard"),
+            text_override,
+        )?,
     };
+    super::properties::apply(doc, &mut e, item.lineweight, item.color, item.linetype)?;
     e.common_mut().layer = layer;
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;
     }
-    doc.add_entity(e).map_err(|e| e.to_string())?;
-    Ok(())
+    doc.add_entity(e).map_err(|e| e.to_string())
 }

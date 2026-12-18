@@ -1,0 +1,37 @@
+{
+  "units": "mm",
+  "dimension_styles": [
+    {"name": "Arch", "text_height": 90, "arrow_type": "architectural_tick", "arrow_size": 55,
+     "extension_offset": 45, "extension_length": 80, "text_gap": 20, "decimals": 0}
+  ],
+  "blocks": [
+    {"name": "Label", "entities": [
+      {"type": "attdef", "tag": "WIDTH", "at": [0,0], "height": 90, "default": "900"}
+    ]}
+  ],
+  "entities": [
+    {"id": "bottom", "type": "line", "from": [0,0], "to": [6000,0]},
+    {"id": "left", "type": "line", "from": [2000,0], "to": [2000,240]},
+    {"id": "swing", "type": "arc", "center": [2000,240], "radius": 900, "start_deg": 0, "end_deg": 90},
+    {"id": "leaf", "type": "line", "from": {"snap": "center", "of": "swing"},
+     "to": {"snap": "endpoint", "of": "swing", "end": "end"}},
+    {"id": "label", "type": "insert", "block": "Label", "at": [2200,500]}
+  ],
+  "operations": [
+    {"op": "offset", "id": "top", "ref": "bottom", "distance": 240, "side": "left"},
+    {"op": "offset", "id": "right", "ref": "left", "distance": 900, "side": "right"},
+    {"op": "trim", "id": "lower", "ref": "bottom", "against": ["left","right"], "pick": [2450,0]},
+    {"op": "trim", "id": "upper", "ref": "top", "against": ["left","right"], "pick": [2450,240]},
+    {"op": "add", "id": "width", "type": "dimension", "axis": "x", "offset": -400, "style": "Arch",
+     "from": {"snap": "endpoint", "of": "left", "end": "start"},
+     "to": {"snap": "endpoint", "of": "right", "end": "start"}},
+    {"op": "bind_parameter", "ref": "width", "parameter": "width", "targets": [
+      {"of": "right", "field": "translate", "direction": [1,0]},
+      {"of": "lower.1", "field": "from", "direction": [1,0]},
+      {"of": "upper.1", "field": "from", "direction": [1,0]},
+      {"of": "leaf", "field": "to", "direction": [0,1]},
+      {"of": "swing", "field": "radius"},
+      {"of": "label", "field": "attribute", "tag": "WIDTH"}
+    ]}
+  ]
+}

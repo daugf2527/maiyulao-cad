@@ -1,6 +1,6 @@
 //! Compare logical CAD fields across a DWG/DXF round trip. Storage caches,
 //! generated references and DWG-only flags cannot be compared byte-for-byte.
-use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText};
+use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline};
 use acadrust::{EntityType, Handle, Vector3};
 
 #[derive(Default)]
@@ -22,39 +22,84 @@ impl Changes {
     }
 }
 
-fn close(a: f64, b: f64) -> bool {
+pub(super) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+struct Readback(f64);
+
+impl PartialEq for Readback {
+    fn eq(&self, other: &Self) -> bool {
+        close(self.0, other.0)
+    }
 }
 
 pub(super) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
 
+fn near2(a: acadrust::Vector2, b: acadrust::Vector2) -> bool {
+    close(a.x, b.x) && close(a.y, b.y)
+}
+
 fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
 }
 
+/// A writer may materialize a fit-only curve as explicit control points.
+/// Matching fit vertices alone cannot establish the shape between them.
+pub(crate) fn same_spline_shape(
+    before: &Spline,
+    after: &Spline,
+    place: impl Fn(Vector3) -> Vector3,
+) -> bool {
+    let Ok(a) = crate::curves::spline_controls(before, place) else { return false };
+    let Ok(b) = crate::curves::spline_controls(after, std::convert::identity) else { return false };
+    !a.is_empty()
+        && crate::curves::spline_closed(before, a.len()) == crate::curves::spline_closed(after, b.len())
+        && paired(&a, &b, |x, y| {
+            paired(x, y, |p, q| p.iter().zip(q).all(|(&v, &w)| close(v, w)))
+        })
+}
+
 fn same_edge(a: &BoundaryEdge, b: &BoundaryEdge) -> bool {
-    // DXF stores degrees, while the in-memory arc parameters use radians.
+    // DXF stores degrees and ASCII decimal coordinates, while the in-memory
+    // parameters use binary f64 radians and coordinates.
     match (a, b) {
+        (BoundaryEdge::Line(x), BoundaryEdge::Line(y)) => {
+            near2(x.start, y.start) && near2(x.end, y.end)
+        }
         (BoundaryEdge::CircularArc(x), BoundaryEdge::CircularArc(y)) => {
-            x.center == y.center
+            near2(x.center, y.center)
                 && x.counter_clockwise == y.counter_clockwise
                 && close(x.radius, y.radius)
                 && close(x.start_angle, y.start_angle)
                 && close(x.end_angle, y.end_angle)
         }
         (BoundaryEdge::EllipticArc(x), BoundaryEdge::EllipticArc(y)) => {
-            x.center == y.center
+            near2(x.center, y.center)
                 && x.counter_clockwise == y.counter_clockwise
-                && x.major_axis_endpoint == y.major_axis_endpoint
+                && near2(x.major_axis_endpoint, y.major_axis_endpoint)
                 && close(x.minor_axis_ratio, y.minor_axis_ratio)
                 && close(x.start_angle, y.start_angle)
                 && close(x.end_angle, y.end_angle)
         }
-        _ => a == b,
+        (BoundaryEdge::Polyline(x), BoundaryEdge::Polyline(y)) => {
+            x.is_closed == y.is_closed && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
+        }
+        (BoundaryEdge::Spline(x), BoundaryEdge::Spline(y)) => {
+            x.degree == y.degree
+                && x.rational == y.rational
+                && x.periodic == y.periodic
+                && paired(&x.knots, &y.knots, |u, v| close(*u, *v))
+                && paired(&x.control_points, &y.control_points, |u, v| near(*u, *v))
+                && paired(&x.fit_points, &y.fit_points, |u, v| near2(*u, *v))
+                && near2(x.start_tangent, y.start_tangent)
+                && near2(x.end_tangent, y.end_tangent)
+        }
+        _ => false,
     }
 }
 
@@ -90,7 +135,18 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
     }
 }
 
-pub(super) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
+/// `acadrust::EntityCommon::has_linetype` treats `""` and `"ByLayer"` as the
+/// exact two representations of the default ByLayer linetype, omitting DXF
+/// group code 6 and writing DWG `linetype_flags = 0b00` for both.
+fn canonical_linetype(s: &str) -> &str {
+    if s == "ByLayer" {
+        ""
+    } else {
+        s
+    }
+}
+
+pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
     a.handle == b.handle
         && a.owner_handle == b.owner_handle
         && a.layer == b.layer
@@ -99,7 +155,7 @@ pub(super) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
         && a.line_weight == b.line_weight
         && a.invisible == b.invisible
         && a.transparency == b.transparency
-        && a.linetype == b.linetype
+        && canonical_linetype(&a.linetype) == canonical_linetype(&b.linetype)
         && close(a.linetype_scale, b.linetype_scale)
         && a.material_handle == b.material_handle
         && a.xdictionary_handle == b.xdictionary_handle
@@ -131,6 +187,11 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.value == b.value
         && a.flags == b.flags
         && a.text_style == b.text_style
+        && a.text_generation_flags == b.text_generation_flags
+        && a.horizontal_alignment == b.horizontal_alignment
+        && a.vertical_alignment == b.vertical_alignment
+        && close(a.oblique_angle, b.oblique_angle)
+        && near(a.alignment_point, b.alignment_point)
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
@@ -140,9 +201,27 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && same_embedded(a.embedded_mtext.as_deref(), b.embedded_mtext.as_deref())
 }
 
-pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
+pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
     if let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) {
-        return paired(&x.attributes, &y.attributes, same_attribute);
+        // Some DXF producers (including ezdxf) put the layout's handle in
+        // inline ATTRIB code 330. The writer uses the containing INSERT.
+        // Allow only this one-way normalization within the same sequence.
+        return paired(&x.attributes, &y.attributes, |before, after| {
+            if before.common.owner_handle != after.common.owner_handle
+                && !before.common.handle.is_null()
+                && !x.common.owner_handle.is_null()
+                && x.common.handle == y.common.handle
+                && x.common.owner_handle == y.common.owner_handle
+                && before.common.owner_handle == x.common.owner_handle
+                && after.common.owner_handle == x.common.handle
+                && x.seqend_handle == y.seqend_handle
+            {
+                let mut normalized = before.clone();
+                normalized.common.owner_handle = x.common.handle;
+                return same_attribute(&normalized, after);
+            }
+            same_attribute(before, after)
+        });
     }
     match (a, b) {
         (EntityType::AttributeEntity(x), EntityType::AttributeEntity(y)) => same_attribute(x, y),
@@ -152,6 +231,11 @@ pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
                 && x.prompt == y.prompt
                 && x.flags == y.flags
                 && x.text_style == y.text_style
+                && x.text_generation_flags == y.text_generation_flags
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
+                && close(x.oblique_angle, y.oblique_angle)
+                && near(x.alignment_point, y.alignment_point)
                 && near(x.insertion_point, y.insertion_point)
                 && near(x.normal, y.normal)
                 && close(x.height, y.height)
@@ -167,6 +251,11 @@ pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
 /// The caller also checks identity and common fields for *all* entity types.
 /// Keep this comparison independent of visibility, projection and tessellation.
 pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
+    if crate::presentation::read(a, |_, v| Readback(v))
+        != crate::presentation::read(b, |_, v| Readback(v))
+    {
+        return false;
+    }
     if let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) {
         return x.block_name == y.block_name
             && near(x.insert_point, y.insert_point)
@@ -265,13 +354,14 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
             same_review(a, b)
-                && x.style == y.style
+                && match (x.alignment_point, y.alignment_point) {
+                    (Some(p), Some(q)) => near(p,q),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && close(x.thickness, y.thickness)
                 && near(x.normal, y.normal)
                 && close(x.rotation, y.rotation)
-                && close(x.width_factor, y.width_factor)
-                && close(x.oblique_angle, y.oblique_angle)
-                && x.horizontal_alignment == y.horizontal_alignment
-                && x.vertical_alignment == y.vertical_alignment
         }
         (EntityType::MText(x), EntityType::MText(y)) => same_mtext(x, y),
         (EntityType::Body(x), EntityType::Body(y)) => same_acis(&x.acis_data, &y.acis_data),
@@ -280,6 +370,12 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         (EntityType::Surface(x), EntityType::Surface(y)) => same_acis(&x.acis_data, &y.acis_data),
         (EntityType::Dimension(x), EntityType::Dimension(y)) => {
             std::mem::discriminant(x.as_ref()) == std::mem::discriminant(y.as_ref())
+                && x.base().block_name == y.base().block_name
+                && crate::presentation::dimension_geometry(x, Readback)
+                    == crate::presentation::dimension_geometry(y, Readback)
+                && near(x.base().normal, y.base().normal)
+                && near(x.base().insertion_point, y.base().insertion_point)
+                && near(x.base().insertion_scale, y.base().insertion_scale)
                 && near(x.definition_point(), y.definition_point())
                 && close(x.measurement(), y.measurement())
                 && x.base().text == y.base().text
@@ -323,19 +419,46 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 })
         }
         (EntityType::Leader(x), EntityType::Leader(y)) => {
+            x.arrow_enabled==y.arrow_enabled && x.dimension_style==y.dimension_style && x.annotation_handle==y.annotation_handle && x.path_type==y.path_type && x.creation_type==y.creation_type &&
             near(x.normal, y.normal) && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
         }
+        (EntityType::MultiLeader(x), EntityType::MultiLeader(y)) => {
+            let (a, b) = (&x.context, &y.context);
+            x.content_type == y.content_type
+                && x.text() == y.text()
+                && near(a.text_location, b.text_location)
+                && close(a.text_height, b.text_height)
+                && close(a.arrowhead_size, b.arrowhead_size)
+                && paired(&a.leader_roots, &b.leader_roots, |u, v| {
+                    near(u.connection_point, v.connection_point)
+                        && paired(&u.lines, &v.lines, |l, r| {
+                            paired(&l.points, &r.points, |p, q| near(*p, *q))
+                        })
+                })
+        }
+        (EntityType::Table(x), EntityType::Table(y)) => {
+            near(x.insertion_point, y.insertion_point)
+                && near(x.horizontal_direction, y.horizontal_direction)
+                && x.row_count() == y.row_count()
+                && x.column_count() == y.column_count()
+                && paired(&x.rows, &y.rows, |a, b| close(a.height, b.height))
+                && paired(&x.columns, &y.columns, |a, b| close(a.width, b.width))
+                && (0..x.row_count())
+                    .all(|i| (0..x.column_count()).all(|j| x.cell_text(i, j) == y.cell_text(i, j)))
+        }
         (EntityType::Hatch(x), EntityType::Hatch(y)) => {
-            x.is_solid == y.is_solid
+            x.is_associative == y.is_associative
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
+                && paired(crate::presentation::pattern_lines(x), crate::presentation::pattern_lines(y), |u, v| {
+                    crate::presentation::pattern_line(u, |_, n| Readback(n))
+                        == crate::presentation::pattern_line(v, |_, n| Readback(n))
+                })
                 && paired(&x.paths, &y.paths, |u, v| {
                     u.flags == v.flags
                         && u.boundary_handles == v.boundary_handles
                         && paired(&u.edges, &v.edges, same_edge)
                 })
-                && x.style == y.style
-                && x.pattern.name == y.pattern.name
         }
         (EntityType::Spline(x), EntityType::Spline(y)) => {
             x.degree == y.degree
@@ -343,8 +466,13 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && x.flags.periodic == y.flags.periodic
                 && x.fit_points == y.fit_points
                 && x.weights == y.weights
-                && (x.control_points.is_empty() && !x.fit_points.is_empty()
-                    || x.control_points == y.control_points && x.knots == y.knots)
+                && (x.fit_points.is_empty()
+                    || near(x.begin_tangent, y.begin_tangent) && near(x.end_tangent, y.end_tangent))
+                && if x.control_points.is_empty() && !x.fit_points.is_empty() {
+                    same_spline_shape(x, y, std::convert::identity)
+                } else {
+                    x.control_points == y.control_points && x.knots == y.knots
+                }
         }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
@@ -356,7 +484,7 @@ mod tests {
     use crate::writeback::{
         enforce_writeback_publication_gate, publish_annotation, writeback_differences,
     };
-    use acadrust::entities::{Insert, Solid3D};
+    use acadrust::entities::{Dimension, DimensionLinear, Hatch, Insert, Solid3D, Text};
     use acadrust::{CadDocument, Color, DxfWriter, Line};
     use std::fs;
 
@@ -368,9 +496,81 @@ mod tests {
         (doc, h)
     }
 
+    #[test]
+    fn unchanged_geometry_does_not_hide_presentation_loss() {
+        let mut text = Text::new();
+        let original = EntityType::Text(text.clone());
+        text.generation_flags = 2;
+        assert!(!same_payload(&original, &EntityType::Text(text)));
+
+        let mut mtext = MText::new();
+        let original = EntityType::MText(Box::new(mtext.clone()));
+        mtext.line_spacing_factor = 1.5;
+        assert!(!same_payload(&original, &EntityType::MText(Box::new(mtext))));
+
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+        let original = EntityType::Dimension(Box::new(Dimension::Linear(dim.clone())));
+        dim.base.text_rotation = 0.2;
+        assert!(!same_payload(&original, &EntityType::Dimension(Box::new(Dimension::Linear(dim)))));
+
+        let mut hatch = Hatch::new();
+        let original = EntityType::Hatch(Box::new(hatch.clone()));
+        hatch.pattern_angle = 0.001;
+        assert!(!same_payload(&original, &EntityType::Hatch(Box::new(hatch))));
+    }
+
+    #[test]
+    fn matching_fit_points_do_not_hide_a_changed_control_net() {
+        let fit = Spline::from_fit_points(vec![
+            Vector3::ZERO, Vector3::new(2., 3., 0.), Vector3::new(4., 0., 0.),
+        ]);
+        let mut changed = Spline::from_control_points(3, vec![
+            Vector3::ZERO, Vector3::new(1., -3., 0.), Vector3::new(3., -3., 0.),
+            Vector3::new(4., 0., 0.),
+        ]);
+        changed.fit_points.clone_from(&fit.fit_points);
+        let original = EntityType::Spline(fit);
+        assert!(same_payload(&original, &original));
+        assert!(!same_payload(&original, &EntityType::Spline(changed)));
+    }
+
     fn check(doc: &CadDocument, actual: &CadDocument, name: &str) {
         let diff = writeback_differences(doc, actual);
         assert!(diff.iter().any(|s| s.starts_with(name)), "{diff:?}");
+    }
+
+    #[test]
+    fn unchanged_measurement_does_not_hide_shifted_dimension_witnesses() {
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+        let original = EntityType::Dimension(Box::new(Dimension::Linear(dim.clone())));
+        dim.first_point.y += 2.;
+        dim.second_point.y += 2.;
+        let moved = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+        assert!(!same_payload(&original, &moved));
+    }
+
+    #[test]
+    fn readback_detects_same_handle_metadata_damage() {
+        use acadrust::objects::{ObjectType, XRecord};
+        let (mut doc, h) = baseline();
+        let mut record = XRecord::new();
+        let id = doc.allocate_handle();
+        record.handle = id;
+        record.add_handle(340, h);
+        record.add_string(1, "A");
+        doc.objects.insert(id, ObjectType::XRecord(record));
+        let mut saved = doc.clone();
+        if let Some(ObjectType::XRecord(r)) = saved.objects.get_mut(&id) {
+            r.entries.pop();
+            r.add_string(1, "B");
+        }
+        check(&doc, &saved, "object_content(");
+        let mut saved = doc.clone();
+        saved.text_styles.get_mut("Standard").unwrap().width_factor = 0.71;
+        check(&doc, &saved, "text_style_content(");
+        let mut saved = doc.clone();
+        saved.block_records.get_mut("*Model_Space").unwrap().scale_uniformly = true;
+        check(&doc, &saved, "block_content(");
     }
 
     #[test]
@@ -391,6 +591,25 @@ mod tests {
         let mut saved = doc.clone();
         saved.get_entity_mut(h).unwrap().common_mut().color = Color::RED;
         check(&doc, &saved, "entity_properties(");
+    }
+
+    #[test]
+    fn inline_attribute_normalization_does_not_allow_reparenting() {
+        let mut ins = Insert::new("Door", Vector3::ZERO);
+        ins.common.handle = Handle::new(20);
+        ins.common.owner_handle = Handle::new(10);
+        ins.seqend_handle = Some(Handle::new(22));
+        let mut attr = AttributeEntity::new("NUMBER".into(), "D1".into());
+        attr.common.handle = Handle::new(21);
+        attr.common.owner_handle = ins.common.owner_handle;
+        ins.attributes.push(attr);
+        let source = EntityType::Insert(ins.clone());
+        ins.attributes[0].common.owner_handle = ins.common.handle;
+        let normalized = EntityType::Insert(ins.clone());
+        assert!(same_attributes(&source, &normalized));
+        assert!(!same_attributes(&normalized, &source));
+        ins.attributes[0].common.owner_handle = Handle::new(23);
+        assert!(!same_attributes(&source, &EntityType::Insert(ins)));
     }
 
     #[test]
@@ -481,5 +700,17 @@ mod tests {
         );
         assert_eq!(fs::read(target).unwrap(), b"existing");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn explicit_bylayer_linetype_matches_omitted_default_without_hiding_real_changes() {
+        let mut a = EntityCommon::new();
+        let mut b = EntityCommon::new();
+        a.linetype = "ByLayer".into();
+        assert!(same_common(&a, &b));
+        b.linetype = "ByBlock".into();
+        assert!(!same_common(&a, &b));
+        b.linetype = "Continuous".into();
+        assert!(!same_common(&a, &b));
     }
 }

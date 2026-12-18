@@ -9,6 +9,9 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
     let mut names = std::collections::HashSet::new();
     for s in sheets {
         let [w, h] = s.paper_mm;
+        if s.plot_scale.as_deref().is_some_and(|scale| scale != "1:1") {
+            return Err("paper plot_scale must be 1:1; set model scale on each viewport".into());
+        }
         if !valid_name(&s.name)
             || s.name.eq_ignore_ascii_case("model")
             || !names.insert(s.name.to_lowercase())
@@ -32,6 +35,28 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
         layout.paper_width = w;
         layout.paper_height = h;
         layout.plot_paper_units = 1;
+        layout.plot_type = 5;
+        layout.plot_scale_type = 16;
+        layout.plot_scale_numerator = 1.;
+        layout.plot_scale_denominator = 1.;
+        layout.plot_scale_factor = 1.;
+        layout.plot_flags.scale_lineweights = false;
+        layout.plot_flags.print_lineweights = s.plot_lineweights.unwrap_or(true);
+        if let Some(style) = s.plot_style {
+            if !valid_name(&style)
+                || !matches!(
+                    style.to_ascii_lowercase().rsplit_once('.'),
+                    Some((_, "ctb" | "stb"))
+                )
+            {
+                return Err("plot_style requires a CTB or STB filename".into());
+            }
+            layout.plot_style_sheet = style;
+            layout.plot_flags.plot_plot_styles = true;
+        }
+        let [dx, dy] = s.plot_offset_mm.unwrap_or_default();
+        layout.plot_origin_x = dx;
+        layout.plot_origin_y = dy;
         layout.paper_size = format!("UserDefined ({w} x {h} MM)");
         layout.max_limits = (w, h);
         layout.min_limits = (0., 0.);
@@ -56,14 +81,34 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
         for (i, view) in s.viewports.into_iter().enumerate() {
             let [x, y] = view.center;
             let [a, b] = view.size;
+            let height = match (view.view_height, view.scale) {
+                (Some(h), None) => h,
+                (None, Some(n)) => {
+                    b * n
+                        / match doc.header.insertion_units {
+                            4 => 1.,
+                            5 => 10.,
+                            6 => 1000.,
+                            1 => 25.4,
+                            2 => 304.8,
+                            _ => return Err("unknown model units".into()),
+                        }
+                }
+                _ => return Err("viewport needs exactly one of scale or view_height".into()),
+            };
             if a <= 0.
                 || b <= 0.
-                || view.view_height <= 0.
+                || height <= 0.
+                || !height.is_finite()
                 || x < a / 2.
                 || x + a / 2. > w
                 || y < b / 2.
                 || y + b / 2. > h
-                || !(b / view.view_height).is_finite()
+                || x + dx < a / 2.
+                || x + dx + a / 2. > w
+                || y + dy < b / 2.
+                || y + dy + b / 2. > h
+                || !(b / height).is_finite()
             {
                 return Err(
                     "viewport needs positive size and view height, fully inside paper".into(),
@@ -72,8 +117,11 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
             let mut v = Viewport::with_size(point(view.center), a, b);
             v.id = (i + 2) as i16;
             v.view_center = point(view.view_center);
-            v.view_height = view.view_height;
-            v.custom_scale = b / view.view_height;
+            v.view_height = height;
+            v.custom_scale = b / height;
+            if view.locked {
+                v.lock();
+            }
             doc.add_entity_to_layout(EntityType::Viewport(Box::new(v)), &s.name)
                 .map_err(|e| e.to_string())?;
         }

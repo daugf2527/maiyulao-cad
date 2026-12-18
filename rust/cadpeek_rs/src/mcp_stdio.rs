@@ -14,13 +14,12 @@ use crate::domains::{
     enrich_audit_json_with_domain_filtered_returning_grid,
 };
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::pdf_export::export_pdf_impl_with_layers;
+use crate::pdf_export::export_pdf_options;
 use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
+    compute_robust_bbox_for_doc, render_file_with_labels_opts, resolve_raster_out_path,
 };
 use crate::scene_ir::{
-    block_instance_view, load_or_build_scene_with_rotate, query_layouts_paged,
-    query_entity_view,
+    query_layouts_paged, QueryPage,
 };
 use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
@@ -156,10 +155,31 @@ enum BoundedLineResult {
     Eof,
     Line,
     TooLong(usize),
+    InvalidUtf8,
+}
+
+pub(crate) fn strip_optional_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn is_lsp_header_start(trimmed: &str) -> bool {
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let field = name.trim();
+    field.eq_ignore_ascii_case("content-length") || field.eq_ignore_ascii_case("content-type")
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Read at most `max_bytes` bytes of a single line from `reader`, preventing unbounded heap
-/// allocation when an untrusted client omits newline terminators.
+/// allocation when an untrusted client omits newline terminators and checking byte length
+/// before UTF-8 validation so multi-byte codepoints split at `max_bytes` still report `TooLong`.
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     buf: &mut String,
@@ -167,17 +187,28 @@ fn read_line_bounded<R: BufRead>(
 ) -> io::Result<BoundedLineResult> {
     buf.clear();
     let limit = (max_bytes as u64).saturating_add(1);
-    let n = reader.take(limit).read_line(buf)?;
+    let mut raw = Vec::new();
+    let n = reader.take(limit).read_until(b'\n', &mut raw)?;
     if n == 0 {
         return Ok(BoundedLineResult::Eof);
     }
-    if n > max_bytes && !buf.ends_with('\n') {
+    if n > max_bytes && !raw.ends_with(b"\n") {
         return Ok(BoundedLineResult::TooLong(n));
     }
-    if buf.trim_end_matches(&['\r', '\n'][..]).len() > max_bytes {
-        return Ok(BoundedLineResult::TooLong(buf.len()));
+    let mut trimmed_len = raw.len();
+    while trimmed_len > 0 && matches!(raw[trimmed_len - 1], b'\r' | b'\n') {
+        trimmed_len -= 1;
     }
-    Ok(BoundedLineResult::Line)
+    if trimmed_len > max_bytes {
+        return Ok(BoundedLineResult::TooLong(trimmed_len));
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => {
+            *buf = s;
+            Ok(BoundedLineResult::Line)
+        }
+        Err(_) => Ok(BoundedLineResult::InvalidUtf8),
+    }
 }
 
 fn read_next_mcp_message_ex<R: BufRead>(
@@ -197,38 +228,58 @@ fn read_next_mcp_message_ex<R: BufRead>(
             BoundedLineResult::TooLong(n) => {
                 return Err(McpFrameError {
                     message: format!(
-                        "Invalid Request: line length >= {n} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                        "Message too large: line length >= {n} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
                     ),
                     framing: WireFraming::Newline,
                     code: -32600,
                     recoverable: false,
                 });
             }
+            BoundedLineResult::InvalidUtf8 => {
+                return Err(McpFrameError {
+                    message: "Parse error: MCP request line is not valid UTF-8".to_string(),
+                    framing: WireFraming::Newline,
+                    code: -32700,
+                    recoverable: true,
+                });
+            }
             BoundedLineResult::Line => {}
         }
-        let trimmed = first_line.trim();
+        if first_line.starts_with('\u{feff}') {
+            first_line.drain(..'\u{feff}'.len_utf8());
+        }
+        let trimmed = strip_optional_utf8_bom(first_line.trim());
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        // Only enter LSP/MCP Content-Length header framing when the line explicitly starts
+        // with `Content-Length:` or `Content-Type:` (case-insensitive). All other lines
+        // (JSON objects, bare `null`/`123`/arrays, or malformed garbage) are handled as
+        // single newline-delimited frames so malformed first lines never wedge the session.
+        if !is_lsp_header_start(trimmed) {
             if trimmed.len() > MAX_MCP_MESSAGE_BYTES {
                 return Err(McpFrameError {
                     message: format!(
-                        "Invalid Request: message length {} exceeds maximum allowed {} bytes",
+                        "Message too large: message length {} exceeds maximum allowed {} bytes",
                         trimmed.len(),
                         MAX_MCP_MESSAGE_BYTES
                     ),
                     framing: WireFraming::Newline,
                     code: -32600,
-                    recoverable: true,
+                    recoverable: false,
                 });
             }
-            // serde_json accepts leading and trailing JSON whitespace. Reuse
-            // the line allocation instead of cloning a potentially 32 MiB frame.
             first_line.truncate(first_line.trim_end().len());
-            let start = first_line.len() - first_line.trim_start().len();
-            if start > 0 {
-                first_line.drain(..start);
+            let lead_ws = first_line.len() - first_line.trim_start().len();
+            if lead_ws > 0 {
+                first_line.drain(..lead_ws);
+            }
+            if first_line.starts_with('\u{feff}') {
+                first_line.drain(..'\u{feff}'.len_utf8());
+            }
+            let lead_after_bom = first_line.len() - first_line.trim_start().len();
+            if lead_after_bom > 0 {
+                first_line.drain(..lead_after_bom);
             }
             return Ok(Some((first_line, WireFraming::Newline)));
         }
@@ -243,33 +294,37 @@ fn read_next_mcp_message_ex<R: BufRead>(
                 recoverable: false,
             });
         }
-        // Check for LSP/MCP Content-Length header framing
         let mut saw_cl_header = false;
-        let mut content_length: Option<Result<usize, String>> =
-            parse_content_length_header_checked(trimmed, &mut saw_cl_header);
+        let mut content_length: Option<usize> = match parse_content_length_header_checked(
+            trimmed,
+            &mut saw_cl_header,
+        ) {
+            Some(Ok(len)) => Some(len),
+            Some(Err((code, recoverable, msg))) => {
+                return Err(McpFrameError {
+                    message: msg,
+                    framing: WireFraming::ContentLength,
+                    code,
+                    recoverable,
+                });
+            }
+            None => None,
+        };
         let mut header_line = String::new();
         let mut header_count = 1usize;
         loop {
             match read_line_bounded(reader, &mut header_line, MAX_MCP_HEADER_LINE_BYTES).map_err(
                 |e| McpFrameError {
                     message: format!("MCP header read failed: {e}"),
-                    framing: if saw_cl_header || trimmed.contains(':') {
-                        WireFraming::ContentLength
-                    } else {
-                        WireFraming::Newline
-                    },
+                    framing: WireFraming::ContentLength,
                     code: -32700,
                     recoverable: false,
                 },
             )? {
                 BoundedLineResult::Eof => {
                     return Err(McpFrameError {
-                        message: "Unexpected EOF while reading MCP headers".to_string(),
-                        framing: if saw_cl_header || trimmed.contains(':') {
-                            WireFraming::ContentLength
-                        } else {
-                            WireFraming::Newline
-                        },
+                        message: "Parse error: unexpected EOF while reading MCP headers".to_string(),
+                        framing: WireFraming::ContentLength,
                         code: -32700,
                         recoverable: false,
                     });
@@ -284,9 +339,17 @@ fn read_next_mcp_message_ex<R: BufRead>(
                         recoverable: false,
                     });
                 }
+                BoundedLineResult::InvalidUtf8 => {
+                    return Err(McpFrameError {
+                        message: "Parse error: MCP header line is not valid UTF-8".to_string(),
+                        framing: WireFraming::ContentLength,
+                        code: -32700,
+                        recoverable: true,
+                    });
+                }
                 BoundedLineResult::Line => {}
             }
-            let htrim = header_line.trim();
+            let htrim = strip_optional_utf8_bom(header_line.trim());
             if htrim.is_empty() {
                 break;
             }
@@ -301,35 +364,52 @@ fn read_next_mcp_message_ex<R: BufRead>(
                     recoverable: false,
                 });
             }
-            if content_length.is_none() {
-                content_length = parse_content_length_header_checked(htrim, &mut saw_cl_header);
+            let Some((hname, _)) = htrim.split_once(':') else {
+                return Err(McpFrameError {
+                    message: format!("Parse error: malformed MCP header line '{htrim}'"),
+                    framing: WireFraming::ContentLength,
+                    code: -32700,
+                    recoverable: true,
+                });
+            };
+            if !is_valid_http_header_name(hname.trim()) {
+                return Err(McpFrameError {
+                    message: format!("Parse error: invalid MCP header field '{}'", hname.trim()),
+                    framing: WireFraming::ContentLength,
+                    code: -32700,
+                    recoverable: true,
+                });
+            }
+            if let Some(parsed) = parse_content_length_header_checked(htrim, &mut saw_cl_header) {
+                match parsed {
+                    Ok(len) => {
+                        if content_length.is_none() {
+                            content_length = Some(len);
+                        }
+                    }
+                    Err((code, recoverable, msg)) => {
+                        return Err(McpFrameError {
+                            message: msg,
+                            framing: WireFraming::ContentLength,
+                            code,
+                            recoverable,
+                        });
+                    }
+                }
             }
         }
-        let len = match content_length {
-            None => {
-                return Err(McpFrameError {
-                    message: format!(
-                        "Invalid MCP framing: expected JSON or Content-Length header, got '{trimmed}'"
-                    ),
-                    framing: WireFraming::Newline,
-                    code: -32700,
-                    recoverable: false,
-                });
-            }
-            Some(Err(e)) => {
-                return Err(McpFrameError {
-                    message: format!("Invalid Request: {e}"),
-                    framing: WireFraming::ContentLength,
-                    code: -32600,
-                    recoverable: false,
-                });
-            }
-            Some(Ok(len)) => len,
+        let Some(len) = content_length else {
+            return Err(McpFrameError {
+                message: "Parse error: missing Content-Length header".to_string(),
+                framing: WireFraming::ContentLength,
+                code: -32700,
+                recoverable: true,
+            });
         };
         if len > MAX_MCP_MESSAGE_BYTES {
             return Err(McpFrameError {
                 message: format!(
-                    "Invalid Request: Content-Length {len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    "Message too large: Content-Length {len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
                 ),
                 framing: WireFraming::ContentLength,
                 code: -32600,
@@ -364,15 +444,29 @@ pub fn read_next_mcp_message<R: BufRead>(
 fn parse_content_length_header_checked(
     line: &str,
     saw_cl_header: &mut bool,
-) -> Option<Result<usize, String>> {
+) -> Option<Result<usize, (i64, bool, String)>> {
     let (name, val) = line.split_once(':')?;
     if name.trim().eq_ignore_ascii_case("content-length") {
         *saw_cl_header = true;
         let raw = val.trim();
-        Some(
-            raw.parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length value '{raw}'")),
-        )
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            match raw.parse::<usize>() {
+                Ok(len) => Some(Ok(len)),
+                Err(_) => Some(Err((
+                    -32600,
+                    false,
+                    format!(
+                        "Message too large: Content-Length '{raw}' exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    ),
+                ))),
+            }
+        } else {
+            Some(Err((
+                -32700,
+                true,
+                format!("Parse error: invalid Content-Length value '{raw}'"),
+            )))
+        }
     } else {
         None
     }
@@ -465,9 +559,15 @@ impl RequestContext {
 }
 
 mod output;
+mod policy;
 mod prompts;
 mod resources;
 mod runtime;
+
+pub use policy::{
+    build_mcp_contract_schema, enrich_command_cli_schema, enrich_top_cli_schema,
+    validate_workspace_arg, McpServerConfig, OutputTargetKind,
+};
 
 fn mcp_worker_count() -> usize {
     if let Ok(raw) = std::env::var("CADPEEK_MCP_WORKERS") {
@@ -481,12 +581,26 @@ fn mcp_worker_count() -> usize {
     cores.clamp(2, 4)
 }
 
+pub fn run_mcp_stdio_with_rw_config<R: BufRead, W: Write + Send>(
+    reader: &mut R,
+    writer: &mut W,
+    config: McpServerConfig,
+) -> Result<(), String> {
+    let profile = config.profile.clone();
+    runtime::serve(
+        reader,
+        writer,
+        &profile,
+        std::sync::Arc::new(runtime::Server::with_config(config)),
+    )
+}
+
 pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     profile: &str,
 ) -> Result<(), String> {
-    runtime::serve(reader, writer, profile, Default::default())
+    run_mcp_stdio_with_rw_config(reader, writer, McpServerConfig::with_profile(profile))
 }
 
 pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
@@ -494,6 +608,11 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
     writer: &mut W,
 ) -> Result<(), String> {
     run_mcp_stdio_with_rw_profile(reader, writer, "core")
+}
+
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with explicit security & profile configuration.
+pub fn run_mcp_stdio_with_config(config: McpServerConfig) -> Result<(), String> {
+    runtime::stdio_with_config(config)
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with the given tool profile.
@@ -522,7 +641,14 @@ pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<String> {
-    let req: Value = match serde_json::from_str(raw_line) {
+    let config = McpServerConfig::with_profile(profile);
+    handle_mcp_message_with_config(raw_line, &config)
+}
+
+/// Process a single JSON-RPC 2.0 message under an explicit [`McpServerConfig`].
+pub fn handle_mcp_message_with_config(raw_line: &str, config: &McpServerConfig) -> Option<String> {
+    let cleaned = strip_optional_utf8_bom(raw_line.trim_start());
+    let req: Value = match serde_json::from_str(cleaned) {
         Ok(v) => v,
         Err(e) => {
             return Some(jsonrpc_error(
@@ -533,10 +659,15 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
         }
     };
 
-    handle_request(&req, profile, McpProtocol::default())
+    handle_request_with_config(&req, &config.profile, config, McpProtocol::default())
 }
 
-fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<String> {
+fn handle_request_with_config(
+    req: &Value,
+    profile: &str,
+    config: &McpServerConfig,
+    protocol: McpProtocol,
+) -> Option<String> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -591,8 +722,10 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
         "ping" => Some(jsonrpc_ok(id, json!({}))),
         "tools/list" => {
             let tools = if protocol.structured() {
-                cad_plugin_api::command_spec::generate_mcp_tools_list_with_output_schema(
-                    cad_plugin_api::McpProfile::parse(profile),
+                policy::enrich_mcp_tools_list(
+                    cad_plugin_api::command_spec::generate_mcp_tools_list_with_output_schema(
+                        cad_plugin_api::McpProfile::parse(profile),
+                    ),
                 )
             } else {
                 mcp_tool_definitions_for_profile(profile)
@@ -606,7 +739,7 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
         }
         "tools/call" => {
             let budget = Default::default();
-            let body = handle_tools_call(&id, params, &budget, McpProtocol::default())
+            let body = handle_tools_call(&id, params, &budget, McpProtocol::default(), config)
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::output_exceeded(&id));
             Some(body)
@@ -615,7 +748,7 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
         "resources/templates/list" => Some(jsonrpc_ok(id, resources::templates_list())),
         "resources/read" => {
             let budget = Default::default();
-            let body = handle_resources_read(&id, params, &budget, McpProtocol::default())
+            let body = handle_resources_read(&id, params, &budget, McpProtocol::default(), config)
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::busy(id));
             Some(body)
@@ -714,8 +847,11 @@ fn is_known_mcp_tool(name: &str) -> bool {
 }
 
 fn handle_tools_call(
-    id: &Value, params: Option<&Value>, budget: &std::sync::Arc<output::Budget>,
+    id: &Value,
+    params: Option<&Value>,
+    budget: &std::sync::Arc<output::Budget>,
     protocol: McpProtocol,
+    config: &McpServerConfig,
 ) -> Option<(String, Option<output::Permit>)> {
     let (tool_name, args) = match check_call(params) {
         Ok(call) => call,
@@ -729,7 +865,7 @@ fn handle_tools_call(
     }
     let empty_args = Value::Object(serde_json::Map::new());
     let args = args.unwrap_or(&empty_args);
-    let res = run_tool(tool_name, args)?;
+    let res = run_tool(tool_name, args, config)?;
 
     let call = output::Call {
         tool: tool_name,
@@ -749,6 +885,7 @@ fn handle_resources_read(
     params: Option<&Value>,
     budget: &Arc<output::Budget>,
     protocol: McpProtocol,
+    config: &McpServerConfig,
 ) -> Option<(String, Option<output::Permit>)> {
     let uri = match resource_uri(params) {
         Ok(uri) => uri,
@@ -761,7 +898,7 @@ fn handle_resources_read(
         let not_found = output::resource_not_found(id, &json!(uri));
         return Some((not_found.to_string(), None));
     };
-    let result = run_tool(template.tool, &args)?;
+    let result = run_tool(template.tool, &args, config)?;
     let call = output::Call {
         tool: template.tool,
         structured: protocol.structured(),
@@ -775,10 +912,11 @@ fn handle_resources_read(
 fn run_tool(
     tool_name: &str,
     args: &Value,
+    config: &McpServerConfig,
 ) -> Option<Result<(Value, Option<Vec<u8>>), output::ToolFailure>> {
     let verb = tool_name.strip_prefix("cad_").unwrap_or(tool_name);
     let trace = crate::cad_trace::IdentityTrace::begin("mcp", verb);
-    let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args, config)));
     drop(trace);
     if request_cancelled() {
         return None;
@@ -838,6 +976,95 @@ fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) 
     Ok(())
 }
 
+fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    if let Some(s) = obj.get("theme").and_then(Value::as_str) {
+        crate::error_classify::validate_theme(s)?;
+    }
+    if let Some(s) = obj.get("domain").and_then(Value::as_str) {
+        crate::error_classify::validate_domain(s)?;
+    }
+    if let Some(s) = obj.get("cad_format").and_then(Value::as_str) {
+        if !matches!(s.trim().to_ascii_lowercase().as_str(), "dwg" | "dxf") {
+            return Err(format!(
+                "InvalidArgs: invalid 'cad_format' '{s}' (expected 'dwg' or 'dxf')"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("format").and_then(Value::as_str) {
+        let low = s.trim().to_ascii_lowercase();
+        let is_tiles = tool_name == "cad_tile" || opt_bool(args, "tiles", false);
+        let valid = if is_tiles {
+            matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson")
+        } else {
+            matches!(low.as_str(), "png" | "jpg" | "jpeg")
+        };
+        if !valid {
+            return Err(format!(
+                "InvalidArgs: invalid 'format' '{s}' (expected {})",
+                if is_tiles {
+                    "'png', 'jpg', 'jpeg', or 'geojson'"
+                } else {
+                    "'png', 'jpg', or 'jpeg'"
+                }
+            ));
+        }
+    }
+    if let Some(s) = obj.get("unit").and_then(Value::as_str) {
+        let u = s.trim().to_ascii_lowercase();
+        if u.is_empty()
+            || (u != "auto" && cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit").is_none())
+        {
+            return Err(format!(
+                "InvalidUnit: unsupported 'unit' '{s}', expected auto|mm|cm|m|in|ft"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("only").and_then(Value::as_str) {
+        if !matches!(s.trim(), "blocks" | "lengths") {
+            return Err(format!(
+                "InvalidArgs: invalid 'only' '{s}' (expected 'blocks' or 'lengths')"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("group_by").and_then(Value::as_str) {
+        if !matches!(s.trim(), "layer" | "type" | "block_name") {
+            return Err(format!(
+                "InvalidArgs: invalid 'group_by' '{s}' (expected 'layer', 'type', or 'block_name')"
+            ));
+        }
+    }
+    if let Some(v) = obj.get("gap_tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_gap_tol(v.as_f64())?;
+    }
+    if let Some(v) = obj.get("min_area").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("min_area", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("tol", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("clash_tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("clash_tol", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("min_score").filter(|v| !v.is_null()) {
+        if let Some(ms) = v.as_f64() {
+            crate::error_classify::validate_min_score(ms)?;
+        }
+    }
+    if let Some(v) = obj.get("scale").filter(|v| !v.is_null()) {
+        if let Some(sc) = v.as_f64() {
+            if !sc.is_finite() || sc <= 0.0 {
+                return Err(format!(
+                    "InvalidScale: 'scale' must be finite and > 0 (got {sc})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), String> {
     use cad_plugin_api::ArgType;
     let Some(obj) = args.as_object() else {
@@ -847,11 +1074,16 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         validate_arg_type("allow_external_xrefs", v, ArgType::Boolean)?;
     }
     for (k, ty) in [
+        ("overwrite", ArgType::Boolean),
         ("line_faces", ArgType::Boolean),
         ("mixed_faces", ArgType::Boolean),
         ("include_vertices", ArgType::Boolean),
         ("no_vertices", ArgType::Boolean),
         ("max_anomalies", ArgType::Integer),
+        ("max_files", ArgType::Integer),
+        ("budget_tokens", ArgType::Integer),
+        ("chord_tol", ArgType::Number),
+        ("close_gaps", ArgType::Number),
         ("export_dir", ArgType::Path),
         ("export_pdf", ArgType::Path),
         ("out_dir", ArgType::Path),
@@ -859,24 +1091,32 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         ("block_name", ArgType::String),
         ("block_filter", ArgType::String),
         ("layers", ArgType::Csv),
+        ("layer", ArgType::Csv),
         ("types", ArgType::Csv),
+        ("type", ArgType::Csv),
         ("entity_types", ArgType::Csv),
         ("entity_type", ArgType::Csv),
+        ("gcps", ArgType::StringArray),
         ("pattern", ArgType::String),
     ] {
         if let Some(v) = obj.get(k) {
             validate_arg_type(k, v, ty)?;
         }
     }
-    if let Some(spec) = cad_plugin_api::find_command_spec(tool_name) {
+    let spec_lookup = if tool_name == "cad_match_symbol" {
+        "match-symbol"
+    } else {
+        tool_name
+    };
+    if let Some(spec) = cad_plugin_api::find_command_spec(spec_lookup) {
         for arg in spec.args {
             let key = arg.effective_mcp_name();
             if let Some(v) = obj.get(key) {
-                // Some CLI paths have an inline object schema on the MCP transport.
+                // Some CLI paths have an inline object schema on the MCP transport; null means omitted.
                 if arg.mcp_schema_json.is_some()
                     && arg.to_mcp_property_schema()["type"] == "object"
                 {
-                    if !v.is_object() {
+                    if !v.is_null() && !v.is_object() {
                         return Err(format!("InvalidArgs: argument '{key}' expects an object"));
                     }
                 } else {
@@ -890,45 +1130,50 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
             }
         }
     }
+    validate_mcp_enum_and_range_values(tool_name, args)?;
     Ok(())
 }
 
 fn dispatch_tool(
     name: &str,
     args: &Value,
+    config: &McpServerConfig,
 ) -> Result<(Value, Option<Vec<u8>>), output::ToolFailure> {
-    validate_mcp_args_against_spec(name, args).map_err(|m| output::ToolFailure {
-        message: m,
+    // Rejected before anything ran, so an annotate call reports that it did not execute.
+    let rejected = |message: String| output::ToolFailure {
+        message,
         executed: (name == "cad_annotate").then_some(false),
-    })?;
-    let allow_ext = opt_bool(args, "allow_external_xrefs", false);
+    };
+    validate_mcp_args_against_spec(name, args).map_err(rejected)?;
+    let allow_ext = policy::resolve_effective_allow_external_xrefs(args, config.allow_external_xrefs)
+        .map_err(rejected)?;
     let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
     match name {
         // 7 orthogonal core tools
-        "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
+        "cad_inspect" => tool_cad_inspect(args, config).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
         "cad_match_symbol" => tool_cad_match_symbol(args).map(|v| (v, None)),
         "cad_axes" => tool_cad_axes(args).map(|v| (v, None)),
         "cad_cross_check" => tool_cad_cross_check(args).map(|v| (v, None)),
         "cad_overlay_check" => tool_cad_overlay_check(args).map(|v| (v, None)),
         "cad_pmi" => tool_cad_pmi(args).map(|v| (v, None)),
-        "cad_measure" => tool_cad_measure(args).map(|v| (v, None)),
-        "cad_render" => tool_cad_render(args),
+        "cad_measure" => tool_cad_measure(args, config).map(|v| (v, None)),
+        "cad_render" => tool_cad_render(args, config),
         "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
-        "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
+        "cad_diff" => tool_cad_diff(args, config).map(|v| (v, None)),
         // Its failures already report whether the annotation was published.
-        "cad_annotate" => return tool_cad_annotate(args).map(|v| (v, None)),
+        "cad_annotate" => return tool_cad_annotate(args, config).map(|v| (v, None)),
         // Legacy aliases (always supported regardless of profile)
         "cad_search" => tool_cad_search(args).map(|v| (v, None)),
-        "cad_stats" => tool_cad_stats(args).map(|v| (v, None)),
+        "cad_stats" => tool_cad_stats(args, config).map(|v| (v, None)),
         "cad_loops" => tool_cad_loops(args).map(|v| (v, None)),
-        "cad_crop" => tool_cad_crop(args),
-        "cad_svg" => tool_cad_svg(args).map(|v| (v, None)),
-        "cad_pdf" => tool_cad_pdf(args).map(|v| (v, None)),
-        "cad_frames" => tool_cad_frames(args).map(|v| (v, None)),
+        "cad_crop" => tool_cad_crop(args, config),
+        "cad_svg" => tool_cad_svg(args, config).map(|v| (v, None)),
+        "cad_pdf" => tool_cad_pdf(args, config).map(|v| (v, None)),
+        "cad_frames" => tool_cad_frames(args, config).map(|v| (v, None)),
         "cad_health" => tool_cad_health(args).map(|v| (v, None)),
-        "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
-        "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
+        "cad_tile" => tool_cad_tile(args, config).map(|v| (v, None)),
+        "cad_batch" => tool_cad_batch(args, config).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
     }
     .map_err(output::ToolFailure::from)
@@ -1244,7 +1489,7 @@ fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
 
 
 
-fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
+fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1285,6 +1530,12 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         let out_dir = opt_str(args, "out")
             .or_else(|| opt_str(args, "out_dir"))
             .unwrap_or(&default_out);
+        policy::validate_mcp_output_path(
+            out_dir,
+            OutputTargetKind::Directory,
+            &[file],
+            config,
+        )?;
         let recursive = opt_bool(args, "recursive", true);
         let max_files = args
             .get("max_files")
@@ -1465,6 +1716,33 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
 }
 
 fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    let link_field = if args.get("dependencies").is_some_and(|v| !v.is_null()) {
+        "dependencies"
+    } else {
+        "suggest_links"
+    };
+    if args.get(link_field).is_some_and(|v| !v.is_null()) {
+        let key = req_str(args, link_field)?;
+        // Edit-preparation results keep their own file-level snapshot_version and no doc_id,
+        // so CLI, MCP and Python return the same JSON.
+        crate::verify_request_snapshot_version(Path::new(file), opt_str(args, "snapshot_version"))?;
+        let filters = args.as_object().is_none_or(|obj| {
+            obj.iter().any(|(k, v)| {
+                !v.is_null()
+                    && !matches!(
+                        k.as_str(),
+                        "file" | "layout" | "no_rotate" | "snapshot_version"
+                    )
+                    && k != link_field
+            })
+        });
+        let query = if link_field == "dependencies" {
+            crate::drawing::dependencies
+        } else {
+            crate::drawing::suggest_links
+        };
+        return query(file, key, opt_str(args, "layout").unwrap_or("auto"), filters);
+    }
     let with_axes = opt_bool(args, "with_axes", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1476,7 +1754,14 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
-    let has_instances = opt_bool(args, "instances", false);
+    let types = ["types","type","entity_types","entity_type"].iter()
+        .map(|key| opt_string_list(args,key)).find(|v| !v.is_empty()).unwrap_or_default();
+    let group = opt_str(args,"group_by");
+    let aggregate = group.is_some() || opt_bool(args,"count_only",false);
+    let has_instances = crate::scene_ir::instance_mode(&types, opt_bool(args,"instances",false),group)?;
+    if aggregate && (has_text || has_like || args.get("source").is_some_and(|v| !v.is_null()) || opt_usize(args,"offset",0)!=0) {
+        return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
+    }
     let has_block = opt_str(args, "block_name").or_else(|| opt_str(args, "block")).is_some();
     if has_like && (has_text || has_instances || has_block) {
         return Err(
@@ -1491,14 +1776,14 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
         );
     }
     let snapshot_version = opt_str(args, "snapshot_version");
-    let mut val = if args.get("source").is_some() {
+    let mut val = if args.get("source").is_some_and(|v| !v.is_null()) {
         source_action(args, crate::scene_ir::source::Action::Query {
             offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
         })?
     } else if has_like {
         tool_cad_match_symbol(args)?
     } else {
-        tool_cad_query_inner(args)?
+        tool_cad_query_inner(args, types, has_instances, aggregate)?
     };
     // The cursor check reuses the identity this request recorded while loading the scene.
     let doc_id: Option<String> = if Path::new(file).is_dir() {
@@ -1535,7 +1820,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
+fn tool_cad_query_inner(args: &Value, mut types: Vec<String>, is_instances: bool, aggregate: bool) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1546,17 +1831,14 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         layers = opt_string_list(args, "layer");
     }
     let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
-    let mut types = opt_string_list(args, "types");
-    if types.is_empty() {
-        types = opt_string_list(args, "type");
-    }
-    if types.is_empty() {
-        types = opt_string_list(args, "entity_types");
-    }
-    if types.is_empty() {
-        types = opt_string_list(args, "entity_type");
-    }
+    if is_instances { types.clear(); }
     let include_occluded = opt_bool(args, "include_occluded", false);
+    if aggregate {
+        let bbox = resolve_bbox_or_norm_cached_opts(args,file,layout,!no_rotate,true)?
+            .map(|(x,y,u,v)| [x,y,u,v]);
+        return QueryPage::counts(file,layout,!no_rotate,bbox,&layers,&types,block_name,
+            is_instances,include_occluded,opt_str(args,"group_by"));
+    }
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
         let is_regex = opt_bool(args, "regex", false);
@@ -1595,19 +1877,9 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-        let res = query_entity_view(
-            &scene,
-            bbox,
-            &layers,
-            &types,
-            block_name,
-            Some((pattern, is_regex)),
-            include_points,
-            include_occluded,
-            offset,
-            eff_limit,
-        )?;
+        let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &types, block_name,
+            Some((pattern, is_regex)), false, offset, eff_limit)?;
+        let res = page.entities(include_points, include_occluded)?;
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing query result: {e}"))?;
         if let Some(obj) = val.as_object_mut() {
@@ -1621,8 +1893,6 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
     }
 
     let include_points = opt_bool(args, "include_points", false);
-    let is_instances = opt_bool(args, "instances", false);
-
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         return query_layouts_paged(
@@ -1639,38 +1909,23 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if is_instances {
-        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-        let res = block_instance_view(
-            &scene,
-            block_name,
-            bbox,
-            &layers,
-            offset,
-            limit,
-        );
+        let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &[], block_name,
+            None, true, offset, limit)?;
+        let res = page.instances()?;
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing block instances result: {e}"));
     }
 
-    let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-    let res = query_entity_view(
-        &scene,
-        bbox,
-        &layers,
-        &types,
-        block_name,
-        None,
-        include_points,
-        include_occluded,
-        offset,
-        limit,
-    )?;
+    let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &types, block_name,
+        None, false, offset, limit)?;
+    let res = page.entities(include_points, include_occluded)?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing query result: {e}"))
 }
 
 fn run_stats_or_instances_tool(
     args: &Value,
     default_limit: usize,
+    config: &McpServerConfig,
 ) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1687,6 +1942,9 @@ fn run_stats_or_instances_tool(
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
     let csv_dir = opt_str(args, "csv_dir");
+    if let Some(dir) = csv_dir {
+        policy::validate_mcp_output_path(dir, OutputTargetKind::Directory, &[file], config)?;
+    }
     let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
     let include_occluded = opt_bool(args, "include_occluded", false);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
@@ -1737,15 +1995,9 @@ fn run_stats_or_instances_tool(
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let scene = load_or_build_scene_with_rotate(file, &norm_layout, !no_rotate)?;
-        let res = block_instance_view(
-            &scene,
-            block_filter,
-            bb,
-            &layers,
-            offset,
-            limit,
-        );
+        let page = QueryPage::load(file, &norm_layout, !no_rotate, bb, &layers, &[], block_filter,
+            None, true, offset, limit)?;
+        let res = page.instances()?;
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing stats instances: {e}"))?;
         if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
@@ -1778,8 +2030,8 @@ fn run_stats_or_instances_tool(
     Ok(val)
 }
 
-fn tool_cad_stats(args: &Value) -> Result<Value, String> {
-    run_stats_or_instances_tool(args, 500)
+fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    run_stats_or_instances_tool(args, 500, config)
 }
 
 fn tool_cad_loops(args: &Value) -> Result<Value, String> {
@@ -1859,21 +2111,25 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
 
-fn tool_cad_measure(args: &Value) -> Result<Value, String> {
+fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
-    crate::with_measure_snapshot(file, || measure_with_context(args, file))
+    crate::with_measure_snapshot(file, || measure_with_context(args, file, config))
 }
 
-fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
+fn measure_with_context(
+    args: &Value,
+    file: &str,
+    config: &McpServerConfig,
+) -> Result<Value, String> {
     let only = opt_str(args, "only");
-    if args.get("only").is_some() && (only.is_none()
+    if args.get("only").is_some_and(|v| !v.is_null()) && (only.is_none()
         || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
-        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some())
+        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
         || opt_str(args,"layout").is_some_and(|l| l.eq_ignore_ascii_case("all")))
     {
         return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
     }
-    if args.get("source").is_some() {
+    if args.get("source").is_some_and(|v| !v.is_null()) {
         let mut val = source_action(args, crate::scene_ir::source::Action::Measure)?;
         crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
         return Ok(val);
@@ -1923,7 +2179,7 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else if opt_bool(&eff_args, "loops", false) {
         tool_cad_loops(&eff_args)?
     } else {
-        run_stats_or_instances_tool(&eff_args, 200)?
+        run_stats_or_instances_tool(&eff_args, 200, config)?
     };
 
     v7_bridge::finalize_measure_json(
@@ -2015,7 +2271,10 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
     out
 }
 
-fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+fn tool_cad_crop(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2029,7 +2288,15 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let grid = opt_bool(args, "grid", false);
     let split_frames = opt_bool(args, "split_frames", false);
     let labels_json = opt_str(args, "labels_json");
+    let overwrite = opt_bool(args, "overwrite", false);
     let return_base64 = opt_bool(args, "return_base64", false);
+
+    let out_kind = if split_frames {
+        OutputTargetKind::Directory
+    } else {
+        OutputTargetKind::File
+    };
+    policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
 
     if split_frames {
         let res = split_frames_export_with_shx_rs(
@@ -2062,14 +2329,32 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             }
         } else {
             let p = Path::new(lj);
+            let mut is_explicit_revcloud_input = false;
             if p.is_file() {
                 if let Ok(raw) = fs::read_to_string(p) {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                         revclouds = parse_revcloud_boxes_from_json(&parsed);
+                        if !revclouds.is_empty() {
+                            is_explicit_revcloud_input = true;
+                        }
                     }
                 }
             }
-            if revclouds.is_empty() {
+            if !is_explicit_revcloud_input {
+                policy::validate_mcp_output_path(lj, OutputTargetKind::File, &[file], config)?;
+                let trimmed_lj = lj.trim();
+                let resolved_lj = if Path::new(trimmed_lj).is_absolute() {
+                    std::path::PathBuf::from(trimmed_lj)
+                } else {
+                    config.startup_cwd.join(trimmed_lj)
+                };
+                let allow_idempotent =
+                    crate::svg_labels::is_existing_labels_json_export(&resolved_lj);
+                policy::check_labels_json_overwrite(
+                    lj,
+                    overwrite || allow_idempotent,
+                    &config.startup_cwd,
+                )?;
                 labels_out_path = Some(lj);
             }
         }
@@ -2080,7 +2365,7 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         layers = opt_string_list(args, "layer");
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-    let (outcome, labels) = render_file_with_labels(
+    let (outcome, labels) = render_file_with_labels_opts(
         file,
         out,
         layout,
@@ -2096,6 +2381,7 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         shx_dir,
         layers_opt,
         labels_out_path,
+        overwrite,
     )?;
 
     let mut val = serde_json::to_value(&outcome)
@@ -2127,9 +2413,10 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     Ok((val, img_bytes))
 }
 
-fn tool_cad_svg(args: &Value) -> Result<Value, String> {
+fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
@@ -2157,7 +2444,7 @@ fn tool_cad_svg(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
 }
 
-fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
+fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2167,6 +2454,12 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     let grid = opt_bool(args, "grid", false);
     let font = opt_str(args, "font");
     let split_frames = opt_bool(args, "split_frames", false);
+    let out_kind = if split_frames {
+        OutputTargetKind::Directory
+    } else {
+        OutputTargetKind::File
+    };
+    policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -2182,18 +2475,47 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     }
 
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
-    let res = export_pdf_impl_with_layers(
-        file, out, layout, !no_rotate, theme, bbox, font, ctb, grid, layers_opt,
+    let res = export_pdf_options(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        bbox,
+        font,
+        ctb,
+        grid,
+        layers_opt,
+        opt_bool(args, "plot", false),
+        opt_str(args, "stb_layers"),
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
 }
 
-fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+fn tool_cad_render(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), String> {
+    if args.get("stb_layers").filter(|v| !v.is_null()).is_some() && !opt_bool(args, "plot", false) {
+        return Err("InvalidArgs: stb_layers requires plot".into());
+    }
+    if opt_bool(args, "plot", false)
+        && (!req_str(args, "out")?.to_ascii_lowercase().ends_with(".pdf")
+            || ["preview", "tiles", "split_frames"]
+                .iter()
+                .any(|k| opt_bool(args, k, false))
+            || args.get("source").filter(|v| !v.is_null()).is_some()
+            || args.get("export_cad_dir").filter(|v| !v.is_null()).is_some())
+    {
+        return Err("InvalidArgs: plot requires full layout PDF output".into());
+    }
     let file = req_str(args, "file")?;
     crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), String> {
-        if args.get("source").is_some() {
+        if args.get("source").filter(|v| !v.is_null()).is_some() {
+            let out = req_str(args, "out")?;
+            policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
             let mut result = source_action(args, crate::scene_ir::source::Action::Render {
-                out: req_str(args,"out")?, max_px: opt_u32(args,"max_px",1200),
+                out, max_px: opt_u32(args,"max_px",1200),
             })?;
             crate::doc_identity::attach_agent_fields(&mut result, crate::request_doc_id_or_derive(file).as_deref());
             return Ok((result,None));
@@ -2206,6 +2528,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
 
         let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
             let out = req_str(args, "out")?;
+            policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
             let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
             (
                 serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
@@ -2215,7 +2538,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             let out_dir = opt_str(args, "out")
                 .or_else(|| opt_str(args, "out_dir"))
                 .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
-            (run_tile_tool_with_out(args, out_dir)?, None)
+            (run_tile_tool_with_out(args, out_dir, config)?, None)
         } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
             let layout = opt_str(args, "layout").unwrap_or("auto");
             let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2229,6 +2552,13 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                 .or_else(|| if split_frames && !out_is_pdf { out } else { None });
             let exp_pdf = opt_str(args, "export_pdf")
                 .or_else(|| if out_is_pdf { out } else { None });
+            policy::validate_mcp_output_path(export_cad_dir, OutputTargetKind::Directory, &[file], config)?;
+            if let Some(d) = exp_dir {
+                policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+            }
+            if let Some(p) = exp_pdf {
+                policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
+            }
             let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
             let theme = opt_str(args, "theme").unwrap_or("color");
             let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
@@ -2270,6 +2600,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                     );
                 }
                 Some("glb") => {
+                    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                     let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
                     let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
                     let res = crate::rich_ir::explode_bridge::export_document_glb_file(
@@ -2283,8 +2614,8 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                         None,
                     )
                 }
-                Some("pdf") => (tool_cad_pdf(args)?, None),
-                Some("svg") => (tool_cad_svg(args)?, None),
+                Some("pdf") => (tool_cad_pdf(args, config)?, None),
+                Some("svg") => (tool_cad_svg(args, config)?, None),
                 _ => {
                     // Honor an explicit raster format: rewrite the output
                     // extension so it matches the encoded bytes instead of
@@ -2297,12 +2628,13 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                             );
                         }
                         Some(format) => {
+                            policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                             let resolved = resolve_raster_out_path(out, Some(format))?;
                             let mut adjusted = args.clone();
                             adjusted["out"] = json!(resolved);
-                            tool_cad_crop(&adjusted)?
+                            tool_cad_crop(&adjusted, config)?
                         }
-                        None => tool_cad_crop(args)?,
+                        None => tool_cad_crop(args, config)?,
                     }
                 }
             }
@@ -2319,7 +2651,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     })
 }
 
-fn tool_cad_frames(args: &Value) -> Result<Value, String> {
+fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2330,6 +2662,16 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
     let theme = opt_str(args, "theme").unwrap_or("color");
     let max_px = opt_u32(args, "max_px", 980);
     let max_kb = opt_usize(args, "max_kb", 98);
+
+    if let Some(d) = export_dir {
+        policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+    }
+    if let Some(p) = export_pdf {
+        policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
+    }
+    if let Some(d) = export_cad_dir {
+        policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+    }
 
     if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
         let res = detect_frames_rs(file, layout, !no_rotate)?;
@@ -2354,9 +2696,10 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn tool_cad_batch(args: &Value) -> Result<Value, String> {
+fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let input_dir = req_str(args, "input_dir")?;
     let out_dir = req_str(args, "out_dir")?;
+    policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[input_dir], config)?;
     let recursive = opt_bool(args, "recursive", true);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2687,7 +3030,7 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_diff(args: &Value) -> Result<Value, String> {
+fn tool_cad_diff(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file_a = req_str(args, "file_a")?;
     let file_b = req_str(args, "file_b")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
@@ -2700,6 +3043,9 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let out = opt_str(args, "out");
     let jpg = opt_str(args, "jpg");
     let pdf = opt_str(args, "pdf");
+    for p in [out, jpg, pdf].into_iter().flatten() {
+        policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file_a, file_b], config)?;
+    }
     let theme = opt_str(args, "theme").unwrap_or("color");
     let (_, val) = crate::command_dispatch::execute_diff(crate::command_dispatch::DiffRequest {
         file_a,
@@ -2721,8 +3067,13 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> {
+fn run_tile_tool_with_out(
+    args: &Value,
+    out_dir: &str,
+    config: &McpServerConfig,
+) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[file], config)?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
@@ -2779,11 +3130,11 @@ fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> 
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
 }
 
-fn tool_cad_tile(args: &Value) -> Result<Value, String> {
+fn tool_cad_tile(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let out_dir = opt_str(args, "out_dir")
         .or_else(|| opt_str(args, "out"))
         .ok_or_else(|| "InvalidArgs: missing required string argument 'out_dir'".to_string())?;
-    run_tile_tool_with_out(args, out_dir)
+    run_tile_tool_with_out(args, out_dir, config)
 }
 
 fn tool_cad_health(args: &Value) -> Result<Value, String> {
@@ -2812,9 +3163,9 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
         .map_err(|e| format!("InvalidArgs: invalid review annotation schema: {e}"))
 }
 
-fn tool_cad_annotate(args: &Value) -> Result<Value, output::ToolFailure> {
+fn tool_cad_annotate(args: &Value, config: &McpServerConfig) -> Result<Value, output::ToolFailure> {
     let published = std::cell::Cell::new(false);
-    annotate_inner(args, &published).map_err(|m| output::ToolFailure {
+    annotate_inner(args, config, &published).map_err(|m| output::ToolFailure {
         message: m,
         executed: Some(published.get()),
     })
@@ -2823,21 +3174,31 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, output::ToolFailure> {
 /// `published` turns true once the reviewed drawing is published, so that a later
 /// failure (such as saving the context) reports the call as executed. Create and edit
 /// publish only on success, so their failures leave it false.
-fn annotate_inner(args: &Value, published: &std::cell::Cell<bool>) -> Result<Value, String> {
+fn annotate_inner(
+    args: &Value,
+    config: &McpServerConfig,
+    published: &std::cell::Cell<bool>,
+) -> Result<Value, String> {
     let out = req_str(args, "out")?;
-    if let Some(spec) = args.get("create") {
-        if args.as_object().is_none_or(|obj| obj.len() != 2) {
+    let non_null_count = args
+        .as_object()
+        .map(|obj| obj.iter().filter(|(_, v)| !v.is_null()).count());
+    if let Some(spec) = args.get("create").filter(|v| !v.is_null()) {
+        if non_null_count != Some(2) {
             return Err("InvalidArgs: create accepts only create and out, without a source file or review options".into());
         }
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[], config)?;
         return crate::drawing::create(spec, out);
     }
     let file = req_str(args, "file")?;
-    if let Some(spec) = args.get("edit") {
-        if args.as_object().is_none_or(|obj| obj.len() != 3) {
+    if let Some(spec) = args.get("edit").filter(|v| !v.is_null()) {
+        if non_null_count != Some(3) {
             return Err("InvalidArgs: edit accepts only file, edit and out".into());
         }
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
         return crate::drawing::edit(file, spec, out);
     }
+    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2893,7 +3254,9 @@ fn annotate_inner(args: &Value, published: &std::cell::Cell<bool>) -> Result<Val
 // ---------------------------------------------------------------------------
 
 pub fn mcp_tool_definitions_for_profile(profile: &str) -> Value {
-    cad_plugin_api::generate_mcp_tools_list(cad_plugin_api::McpProfile::parse(profile))
+    policy::enrich_mcp_tools_list(cad_plugin_api::generate_mcp_tools_list(
+        cad_plugin_api::McpProfile::parse(profile),
+    ))
 }
 
 #[cfg(test)]
@@ -3066,7 +3429,8 @@ mod tests {
         let read = |protocol: McpProtocol| -> Value {
             let budget = Arc::new(output::Budget::with_frame_cap(64 << 20, 8192));
             let (body, _permit) =
-                handle_resources_read(&json!(1), Some(&params), &budget, protocol).expect("an answer");
+                handle_resources_read(&json!(1), Some(&params), &budget, protocol, &McpServerConfig::default())
+                    .expect("an answer");
             let frame: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
             let error = frame.pointer("/error/data/error").cloned().expect("data.error");
@@ -3451,17 +3815,18 @@ mod tests {
         assert!(ms_loops_body["total"].as_u64().unwrap() >= 1);
         assert!(ms_loops_body.get("line_faces").is_none());
         assert!(ms_loops_body.get("mixed_faces").is_none());
-        let shadow = tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true})).unwrap();
+        let test_cfg = McpServerConfig::default();
+        let shadow = tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true}), &test_cfg).unwrap();
         assert_eq!(shadow["mixed_faces"]["mode"], "shadow");
-        assert!(tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true,"instances":true})).is_err());
+        assert!(tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true,"instances":true}), &test_cfg).is_err());
         let opts = json!({"file": dxf_str, "line_faces": true});
-        let summary = tool_cad_measure(&opts).unwrap();
+        let summary = tool_cad_measure(&opts, &test_cfg).unwrap();
         let audit = tool_cad_audit(&opts).unwrap();
         assert!(summary["line_faces"]["complete"].is_boolean());
         assert_eq!(summary["line_faces"], audit["line_faces"]);
         let detail = tool_cad_measure(&json!({
             "file": dxf_str, "loops": true, "line_faces": true,
-        })).unwrap();
+        }), &test_cfg).unwrap();
         assert_eq!(detail["line_faces"]["total"], summary["line_faces"]["total"]);
         assert!(detail["line_faces"]["faces"].is_array());
 
@@ -3536,7 +3901,7 @@ mod tests {
         let payload = format!("Content-Length: {oversized}\r\n\r\n");
         let mut cursor = Cursor::new(payload.as_bytes());
         let mut out = Vec::new();
-        assert!(run_mcp_stdio_with_rw(&mut cursor, &mut out).is_ok());
+        assert!(run_mcp_stdio_with_rw(&mut cursor, &mut out).is_err());
         let resp_str = String::from_utf8(out).unwrap_or_default();
         assert!(resp_str.starts_with("Content-Length: "));
         let body = resp_str.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -3694,5 +4059,47 @@ mod tests {
             .collect();
         assert!(ids.contains(&1), "ping 1 must succeed: {text}");
         assert!(ids.contains(&3), "ping 3 must succeed: {text}");
+    }
+
+    #[test]
+    fn test_wave5_issue23_bom_null_garbage_and_bad_cl_do_not_wedge_session() {
+        // 1. UTF-8 BOM on first JSON line must parse normally and allow subsequent requests
+        let bom_stream = concat!(
+            "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        );
+        let mut reader = Cursor::new(bom_stream.as_bytes());
+        let mut out = Vec::new();
+        run_mcp_stdio_with_rw(&mut reader, &mut out).expect("BOM stream ok");
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], 1);
+        assert!(lines[0]["result"]["serverInfo"].is_object());
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"], json!({}));
+
+        // 2. Bare `null\n` (-32600), `garbage\n` (-32700), and bad `Content-Length: abc` (-32700)
+        // must each return an immediate JSON-RPC error and keep processing subsequent valid lines.
+        let malformed_stream = concat!(
+            "null\n",
+            "garbage_first_line\n",
+            "Content-Length: not_a_number\r\n\r\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n"
+        );
+        let mut reader2 = Cursor::new(malformed_stream.as_bytes());
+        let mut out2 = Vec::new();
+        run_mcp_stdio_with_rw(&mut reader2, &mut out2).expect("recoverable malformed lines ok");
+        let resp_text = String::from_utf8(out2).unwrap();
+        assert!(resp_text.contains("\"-32600\"") || resp_text.contains("-32600"), "{resp_text}");
+        assert!(resp_text.contains("-32700"), "{resp_text}");
+        assert!(
+            resp_text.contains("\"id\":99") && resp_text.contains("\"result\":{}"),
+            "subsequent valid ping id=99 must still be served: {resp_text}"
+        );
     }
 }

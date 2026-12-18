@@ -122,7 +122,7 @@ fn inspect_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false, source=None))]
 #[allow(clippy::too_many_arguments)]
 fn stats_file(
     py: Python<'_>,
@@ -136,6 +136,7 @@ fn stats_file(
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
     include_occluded: bool,
+    source: Option<String>,
 ) -> PyResult<String> {
     if let Some(bb) = region_bbox {
         crate::error_classify::validate_region_bbox(bb).map_err(map_err)?;
@@ -143,6 +144,16 @@ fn stats_file(
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = compute(py, || {
+        if let Some(selector) = source {
+            if layer_filter.is_some() || region_bbox.is_some() || unit.is_some() || scale.is_some()
+                || include_nonplot_layers || gap_tol.is_some() || include_occluded
+            {
+                return Err("InvalidArgs: source conflicts with measurement filters or overrides".into());
+            }
+            let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
+                scene_ir::source::Action::Measure)?;
+            return serde_json::to_string(&value).map_err(|e| e.to_string());
+        }
         let res = stats_impl_with_all_opts(
             &path,
             &layout_owned,
@@ -225,7 +236,7 @@ fn render_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, font_path=None, ctb_path=None, coord_grid=false))]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, font_path=None, ctb_path=None, coord_grid=false,plot=false,stb_layers=None))]
 fn export_pdf_file(
     py: Python<'_>,
     path: String,
@@ -237,12 +248,14 @@ fn export_pdf_file(
     font_path: Option<String>,
     ctb_path: Option<String>,
     coord_grid: bool,
+    plot: bool,
+    stb_layers: Option<String>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            pdf_export::export_pdf_impl(
+            pdf_export::export_pdf_options(
                 &path,
                 &out_path,
                 &layout_owned,
@@ -252,6 +265,9 @@ fn export_pdf_file(
                 font_path.as_deref(),
                 ctb_path.as_deref(),
                 coord_grid,
+                None,
+                plot,
+                stb_layers.as_deref(),
             )
         }));
         match res {
@@ -893,7 +909,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -908,6 +924,11 @@ fn query_file(
     auto_rotate: bool,
     offset: usize,
     include_occluded: bool,
+    source: Option<String>,
+    count_only: bool,
+    group_by: Option<String>,
+    suggest_links: Option<String>,
+    dependencies: Option<String>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -922,19 +943,45 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            let scene = scene_ir::load_or_build_scene_with_rotate(&path, &layout_owned, auto_rotate)?;
-            let page = scene_ir::query_entity_view(
-                &scene,
-                bb,
-                &layer_vec,
-                &type_vec,
-                block_name.as_deref(),
-                None,
-                include_points,
-                include_occluded,
-                offset,
-                limit,
-            )?;
+            if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
+                let filters = bb.is_some()
+                    || (dependencies.is_some() && suggest_links.is_some())
+                    || !layer_vec.is_empty()
+                    || !type_vec.is_empty()
+                    || block_name.is_some()
+                    || include_points
+                    || include_occluded
+                    || count_only
+                    || group_by.is_some()
+                    || source.is_some()
+                    || offset != 0
+                    || limit != 200;
+                let query = if dependencies.is_some() { drawing::dependencies } else { drawing::suggest_links };
+                return query(&path, key, &layout_owned, filters)
+                    .map(|v| v.to_string());
+            }
+            if let Some(selector) = source {
+                if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
+                    || block_name.is_some() || include_points || include_occluded || count_only || group_by.is_some()
+                {
+                    return Err("InvalidArgs: source conflicts with query filters".into());
+                }
+                let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
+                    scene_ir::source::Action::Query { offset, limit })?;
+                return serde_json::to_string(&value).map_err(|e| e.to_string());
+            }
+            let instances = scene_ir::instance_mode(&type_vec,false,group_by.as_deref())?;
+            if count_only || group_by.is_some() {
+                if offset != 0 { return Err("InvalidArgs: counts do not accept offset".into()); }
+                return scene_ir::QueryPage::counts(&path,&layout_owned,auto_rotate,bb,&layer_vec,&type_vec,
+                    block_name.as_deref(),instances,include_occluded,group_by.as_deref()).map(|v|v.to_string());
+            }
+            let query = scene_ir::QueryPage::load(&path, &layout_owned, auto_rotate, bb,
+                &layer_vec, if instances { &[] } else { &type_vec }, block_name.as_deref(), None, instances, offset, limit)?;
+            if instances {
+                return serde_json::to_string(&query.instances()?).map_err(|e|e.to_string());
+            }
+            let page = query.entities(include_points, include_occluded)?;
             serde_json::to_string(&page).map_err(|e| e.to_string())
         }));
         match res {

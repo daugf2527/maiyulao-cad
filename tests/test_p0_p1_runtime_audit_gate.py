@@ -799,7 +799,8 @@ def test_g24_release_versions_synchronized_and_scripts_help_clean() -> None:
         r'^version\s*=\s*"([^"]+)"', (REPO_ROOT / "rust/cadpeek_rs/pyproject.toml").read_text(), re.M
     ).group(1)
     v_pkg = json.loads((REPO_ROOT / "package.json").read_text())["version"]
-    v_chg = re.search(r"## \[([^\]]+)\]", (REPO_ROOT / "CHANGELOG.md").read_text()).group(1)
+    # The newest released section; an `[Unreleased]` section above it is skipped.
+    v_chg = re.search(r"## \[(\d[^\]]*)\]", (REPO_ROOT / "CHANGELOG.md").read_text()).group(1)
     assert v_cargo == v_py1 == v_py2 == v_pkg == v_chg
 
     for script in ("scripts/benchmark_golden.py", "scripts/run_public_dwg_suite.py"):

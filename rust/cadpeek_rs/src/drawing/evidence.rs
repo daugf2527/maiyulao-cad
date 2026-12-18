@@ -1,0 +1,244 @@
+//! Compare only within one transaction. Handle equality across unrelated
+//! drawings is not evidence of identity.
+use super::{
+    batch::{hex, Batch},
+    path::Path,
+    schema::Point,
+};
+use crate::writeback;
+use acadrust::{CadDocument, EntityType, Handle, Vector3};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Assertion {
+    ChangedHandles {
+        handles: Vec<String>,
+    },
+    Position {
+        handle_hex: String,
+        #[serde(default)]
+        point: Anchor,
+        expected: Point,
+        tolerance: f64,
+    },
+    Length {
+        handle_hex: String,
+        expected: f64,
+        tolerance: f64,
+    },
+    Radius {
+        handle_hex: String,
+        expected: f64,
+        tolerance: f64,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Anchor {
+    #[default]
+    Origin,
+    Start,
+    End,
+}
+
+fn radius(e: &EntityType) -> Option<f64> {
+    match e {
+        EntityType::Circle(c) => Some(c.radius),
+        EntityType::Arc(a) => Some(a.radius),
+        _ => None,
+    }
+}
+
+fn position(e: &EntityType) -> Option<Vector3> {
+    match e {
+        EntityType::Circle(c) if c.normal == Vector3::UNIT_Z => Some(c.center),
+        EntityType::Arc(a) if a.normal == Vector3::UNIT_Z => Some(a.center),
+        _ => cad_kernel::as_insert(e)
+            .filter(|i| i.normal == Vector3::UNIT_Z)
+            .map(|i| i.insert_point),
+    }
+}
+
+fn facts(e: &EntityType) -> Value {
+    let mut v = json!({"etype":e.as_entity().entity_type(),"layer":e.common().layer});
+    if let Some(p) = position(e) {
+        v["position"] = json!([p.x, p.y, p.z]);
+    }
+    if let Some(r) = radius(e) {
+        v["radius"] = json!(r);
+    }
+    match e {
+        EntityType::Line(l) => {
+            v["from"] = json!([l.start.x, l.start.y, l.start.z]);
+            v["to"] = json!([l.end.x, l.end.y, l.end.z]);
+        }
+        EntityType::Dimension(d) => v["measurement"] = json!(d.measurement()),
+        EntityType::Hatch(h) => {
+            v["associative"] = json!(h.is_associative);
+            if let Some(area) = h.area().filter(|a| a.is_finite()) {
+                v["area"] = json!(area);
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+impl Assertion {
+    fn verify(
+        &self,
+        batch: &Batch,
+        doc: &CadDocument,
+        changed: &BTreeSet<Handle>,
+    ) -> Result<(), String> {
+        let entity = |key: &str| batch.source(doc, key);
+        let (actual, expected, tolerance) = match self {
+            Self::ChangedHandles { handles } => {
+                let expected = handles
+                    .iter()
+                    .map(|s| batch.reference(s))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                if expected.len() != handles.len() || &expected != changed {
+                    return Err(format!("changed_handles mismatch: expected {} unique handles, got {} changes; first difference {:?}",
+                        handles.len(), changed.len(), expected.symmetric_difference(changed).next().copied().map(hex)));
+                }
+                return Ok(());
+            }
+            Self::Position {
+                handle_hex,
+                point,
+                expected,
+                tolerance,
+            } => {
+                let e = entity(handle_hex)?;
+                let p = match point {
+                    Anchor::Origin => {
+                        super::snap::xy(position(e).ok_or("expected XY CIRCLE, ARC or INSERT")?)
+                    }
+                    Anchor::Start => super::snap::line(e)?.p0,
+                    Anchor::End => super::snap::line(e)?.p1,
+                };
+                let error = (p.x - expected[0]).hypot(p.y - expected[1]);
+                if !tolerance.is_finite()
+                    || *tolerance < 0.
+                    || !error.is_finite()
+                    || error > *tolerance
+                {
+                    return Err(format!(
+                        "position {handle_hex}: expected {expected:?}, got [{}, {}]",
+                        p.x, p.y
+                    ));
+                }
+                return Ok(());
+            }
+            Self::Length {
+                handle_hex,
+                expected,
+                tolerance,
+            } => {
+                let path = Path::new(entity(handle_hex)?)?;
+                (
+                    path.spans.iter().map(|s| s.length()).sum::<f64>(),
+                    *expected,
+                    *tolerance,
+                )
+            }
+            Self::Radius {
+                handle_hex,
+                expected,
+                tolerance,
+            } => (
+                radius(entity(handle_hex)?).ok_or("radius requires CIRCLE or ARC")?,
+                *expected,
+                *tolerance,
+            ),
+        };
+        if !actual.is_finite()
+            || !tolerance.is_finite()
+            || tolerance < 0.
+            || (actual - expected).abs() > tolerance
+        {
+            return Err(format!("expected {expected} +/- {tolerance}, got {actual}"));
+        }
+        Ok(())
+    }
+}
+
+fn equivalent(a: &EntityType, b: &EntityType) -> bool {
+    writeback::same_common(a.common(), b.common())
+        && a.common().extended_data == b.common().extended_data
+        && writeback::same_geometry_payload(a, b)
+        && writeback::same_attributes(a, b)
+}
+
+/// Untouched objects have already passed the clone identity and whole-file
+/// fidelity guards. Check the remaining objects against the actual readback.
+pub(super) fn verify(
+    original: &CadDocument,
+    working: &CadDocument,
+    read: &CadDocument,
+    batch: &Batch,
+    assertions: &[Assertion],
+) -> Result<Value, String> {
+    let model = original
+        .block_records
+        .get("*Model_Space")
+        .ok_or("missing Model")?
+        .handle;
+    let mut modified = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = BTreeSet::new();
+    for &h in &batch.modified {
+        let Some(before) = original.get_entity(h) else {
+            continue;
+        };
+        if before.common().owner_handle != model {
+            continue;
+        }
+        match read.get_entity(h) {
+            None => removed.push(h),
+            // Format tolerances grow with absolute coordinates. They can
+            // explain round-trip noise on a net no-op, not erase a real edit.
+            Some(after) if before == after => continue,
+            Some(after) if working.get_entity(h) == Some(before) && equivalent(before, after) => {
+                continue;
+            }
+            Some(_) => modified.push(h),
+        }
+        changed.insert(h);
+    }
+    for e in read.entities() {
+        let c = e.common();
+        if c.owner_handle == model && original.get_entity(c.handle).is_none() {
+            added.push(c.handle);
+            changed.insert(c.handle);
+        }
+    }
+    for (i, assertion) in assertions.iter().enumerate() {
+        assertion
+            .verify(batch, read, &changed)
+            .map_err(|e| format!("InvalidArgs: assertions[{i}]: {e}"))?;
+    }
+    let handles = |mut ids: Vec<Handle>| {
+        ids.sort_unstable();
+        ids.into_iter().map(hex).collect::<Vec<_>>()
+    };
+    let details: Vec<_> = changed
+        .iter()
+        .take(128)
+        .map(|&h| {
+            json!({"handle_hex":hex(h),"before":original.get_entity(h).map(facts),
+               "after":read.get_entity(h).map(facts)})
+        })
+        .collect();
+    Ok(
+        json!({"scope":"top_level_model","basis":"transaction_readback",
+        "added":handles(added),"removed":handles(removed),"modified":handles(modified),
+        "details_truncated":details.len()<changed.len(),"details":details}),
+    )
+}

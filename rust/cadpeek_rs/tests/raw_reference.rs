@@ -298,7 +298,7 @@ fn canteen_placement_allocations() {
             continue;
         };
         rows += 1;
-        matrices.insert(m.map(f64::to_bits));
+        matrices.insert(m.matrix().0.map(f64::to_bits));
         allocations.insert(std::ptr::from_ref(m));
         if e.block_path.as_ref() == ["equipment 0533"] {
             instances.entry(e.insert_handle_path.to_vec()).or_default().insert(std::ptr::from_ref(m));

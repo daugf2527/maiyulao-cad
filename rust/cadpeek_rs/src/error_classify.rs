@@ -165,6 +165,8 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
     }
     if trimmed.starts_with("DwgReadError:")
         || trimmed.starts_with("DxfReadError:")
+        || trimmed.starts_with("DwgRecoveryFailed:")
+        || trimmed.starts_with("DxfRecoveryFailed:")
         || trimmed.starts_with("Invalid regex")
     {
         return ClassifiedError {
@@ -235,6 +237,8 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
     }
     if trimmed.contains("DwgReadError")
         || trimmed.contains("DxfReadError")
+        || trimmed.contains("DwgRecoveryFailed")
+        || trimmed.contains("DxfRecoveryFailed")
         || trimmed.contains("Invalid regex")
     {
         return ClassifiedError {
@@ -351,6 +355,14 @@ mod tests {
         assert_eq!(
             classify_error_message("InvalidGCP: expected 4 numbers").exit_code,
             2
+        );
+        assert_eq!(
+            classify_error_message("DwgRecoveryFailed: no usable drawing records").code,
+            "PARSE_ERROR"
+        );
+        assert_eq!(
+            classify_error_message("DxfRecoveryFailed: no usable drawing data after recovery").code,
+            "PARSE_ERROR"
         );
     }
 

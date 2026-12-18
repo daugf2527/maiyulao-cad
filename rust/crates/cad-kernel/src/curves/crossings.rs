@@ -3,7 +3,8 @@ use super::{lerp_parameter, SplineSpan};
 use crate::transform::ProjectedArc;
 use kurbo::{
     common::{GAUSS_LEGENDRE_COEFFS_16, GAUSS_LEGENDRE_COEFFS_32},
-    Affine, CubicBez, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveDeriv, Point,
+    Affine, CubicBez, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveDeriv, PathSeg,
+    Point,
 };
 use polycool::Poly;
 use std::f64::consts::{PI, TAU};
@@ -47,6 +48,20 @@ fn projected(p: Point, w: Point) -> Point {
 // Both integrals use the start of the piece as their local origin.
 // Agreement between orders detects unstable subdivisions, not a global error bound.
 fn rational_piece(num: CubicBez, den: CubicBez, a: f64, b: f64) -> Option<(f64, f64)> {
+    // An eccentric projection may vary too quickly for a single panel.
+    // Bound total work, not just recursion depth, and reject unresolved spans.
+    let mut remaining = 15;
+    rational_panel(num, den, a, b, &mut remaining)
+}
+
+fn rational_panel(
+    num: CubicBez,
+    den: CubicBez,
+    a: f64,
+    b: f64,
+    remaining: &mut usize,
+) -> Option<(f64, f64)> {
+    *remaining = remaining.checked_sub(1)?;
     let start = projected(num.eval(a), den.eval(a));
     let end = projected(num.eval(b), den.eval(b));
     let dn = num.deriv();
@@ -69,16 +84,97 @@ fn rational_piece(num: CubicBez, den: CubicBez, a: f64, b: f64) -> Option<(f64, 
     let (check_area, check_length) = integrate(GAUSS_LEGENDRE_COEFFS_16);
     let tol =
         1e-10 * length + 128. * f64::EPSILON * start.to_vec2().hypot().max(end.to_vec2().hypot());
-    (length.is_finite()
-        && length > 0.
-        && area.is_finite()
-        && length + tol >= start.distance(end)
+    if !length.is_finite() || length <= 0. || !area.is_finite() || !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    if length + tol >= start.distance(end)
         && (length - check_length).abs() <= tol
-        && (area - check_area).abs() <= tol * length)
-        .then_some((area, length))
+        && (area - check_area).abs() <= tol * length
+    {
+        return Some((area, length));
+    }
+    if !(a < mid && mid < b) {
+        return None;
+    }
+    let (left, l) = rational_panel(num, den, a, mid, remaining)?;
+    let (right, r) = rational_panel(num, den, mid, b, remaining)?;
+    // Each child was closed along its own chord. Restore the oriented
+    // triangle between those chords and the parent chord exactly once.
+    let join = projected(num.eval(mid), den.eval(mid));
+    let combined = left + right + (join - start).cross(end - start) * 0.5;
+    (combined.is_finite() && (l + r).is_finite()).then_some((combined, l + r))
 }
 
 impl SplineSpan {
+    /// Two interior transverse crossings bounding a convex lens. In the
+    /// affine basis of B(u) = b0 + v*u + w*u^2, A(t) has coordinates
+    /// (X(t), Y(t)); its intersections satisfy X(t)^2 - Y(t) = 0.
+    pub fn quadratic_lens(&self, other: &Self) -> Option<[([f64; 2], [f64; 2]); 2]> {
+        let (PathSeg::Quad(a), PathSeg::Quad(b)) = (self.polynomial()?, other.polynomial()?) else {
+            return None;
+        };
+        let v = (b.p1 - b.p0) * 2.;
+        let w = (b.p2 - b.p1) - (b.p1 - b.p0);
+        let det = v.cross(w);
+        let scale = v.hypot().max(w.hypot());
+        let coord = [a.p0, a.p1, a.p2, b.p0, b.p1, b.p2]
+            .iter()
+            .map(|p| p.x.abs().max(p.y.abs()))
+            .fold(scale, f64::max);
+        let eps = 128. * f64::EPSILON * coord;
+        let error = eps * scale / det.abs();
+        if !error.is_finite() || error >= 1e-7 {
+            return None;
+        }
+        let coeff = [
+            a.p0 - b.p0,
+            (a.p1 - a.p0) * 2.,
+            (a.p2 - a.p1) - (a.p1 - a.p0),
+        ];
+        let [x, y, z] = coeff.map(|p| p.cross(w) / det);
+        let [l, m, n] = coeff.map(|p| v.cross(p) / det);
+        let poly = Poly::new([
+            x * x - l,
+            2. * x * y - m,
+            y * y + 2. * x * z - n,
+            2. * y * z,
+            z * z,
+        ]);
+        let tol = 32. * f64::EPSILON;
+        if !poly.is_finite()
+            || poly
+                .deriv()
+                .roots_between(0., 1., tol)
+                .iter()
+                .any(|&t| poly.eval(t).abs() <= error)
+        {
+            return None;
+        }
+        let mut hits = Vec::new();
+        for &t in poly.roots_between(0., 1., tol).iter() {
+            let u = x + t * (y + t * z);
+            if !(0. < t && t < 1. && 0. < u && u < 1.) || poly.deriv().eval(t).abs() <= error.sqrt()
+            {
+                return None;
+            }
+            let p = a.eval(t);
+            let q = b.eval(u);
+            if !p.is_finite() || !q.is_finite() || p.distance(q) > eps {
+                return None;
+            }
+            hits.push(([t, u], [p.x, p.y]));
+        }
+        let [first, last] = hits.as_slice() else {
+            return None;
+        };
+        let start = a.eval(first.0[0]);
+        let chord = a.eval(last.0[0]) - start;
+        let side = |p: Point| chord.cross(p - start);
+        let sa = side(a.eval((first.0[0] + last.0[0]) / 2.));
+        let sb = side(b.eval((first.0[1] + last.0[1]) / 2.));
+        (sa * sb < 0. && sa.abs().min(sb.abs()) > eps * chord.hypot()).then_some([*first, *last])
+    }
+
     /// End point, signed area relative to the chord, and length. Integrate
     /// near the start point to keep large drawing offsets out of Green's sum.
     pub fn measure_piece(&self, a: f64, b: f64) -> Option<([f64; 2], f64, f64)> {

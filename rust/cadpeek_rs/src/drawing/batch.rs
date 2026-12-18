@@ -1,0 +1,398 @@
+//! Ordered command scope. Only a native handle survives beyond a single request.
+use super::{
+    derive, document, entities,
+    schema::{Item, Shape},
+    snap,
+    transforms::{Change, Operation},
+};
+use acadrust::{CadDocument, EntityType, Handle};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn hex(h: Handle) -> String {
+    format!("{:X}", h.value())
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub costs: HashMap<String, usize>,
+    budget: usize,
+    aliases: HashMap<String, Handle>,
+    created: Vec<(usize, String, Option<String>, Handle)>,
+    pub modified: HashSet<Handle>,
+    pub deleted: HashSet<Handle>,
+    pub similarities: HashMap<Handle, super::associative::Similarity>,
+    touch_counts: HashMap<Handle, usize>,
+    pub propagated_hatches: HashMap<Handle, super::associative::Similarity>,
+    pub changes: Vec<Value>,
+    pub actions: Vec<Change>,
+    pub associations_updated: bool,
+    snaps: HashMap<Handle, Vec<Value>>,
+    dims: usize,
+    next_dim: usize,
+    chains: HashMap<String, Handle>,
+    indexed: HashMap<usize, Handle>,
+    editing: bool,
+}
+
+fn take_id(item: &mut Value) -> Result<Option<String>, String> {
+    item.as_object_mut()
+        .ok_or("expected object")?
+        .remove("id")
+        .map(|id| {
+            let id = id
+                .as_str()
+                .filter(|s| entities::valid_name(s))
+                .ok_or("invalid id")?;
+            Ok(id.to_owned())
+        })
+        .transpose()
+}
+
+pub(super) fn handle(s: &str) -> Result<Handle, String> {
+    if s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid handle_hex".into());
+    }
+    let h = Handle::new(u64::from_str_radix(s, 16).map_err(|_| "invalid handle_hex")?);
+    if h.is_null() {
+        return Err("null handle".into());
+    }
+    Ok(h)
+}
+
+impl Batch {
+    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+        if self.created.len().saturating_add(count) > 50000 {
+            return Err("maximum 50000 generated Model entities".into());
+        }
+        self.budget = self
+            .budget
+            .checked_sub(count.saturating_mul(weight.max(1)))
+            .ok_or("expanded drawing exceeds geometry budget")?;
+        Ok(())
+    }
+    pub fn new() -> Self {
+        Self {
+            budget: 500_000,
+            ..Self::default()
+        }
+    }
+    pub fn reference(&self, key: &str) -> Result<Handle, String> {
+        if let Some(h) = self.aliases.get(key) {
+            return Ok(*h);
+        }
+        if self.editing {
+            if let Ok(h) = handle(key) {
+                return Ok(h);
+            }
+        }
+        Err(format!("unknown or forward reference {key}"))
+    }
+    pub fn source<'a>(&self, doc: &'a CadDocument, key: &str) -> Result<&'a EntityType, String> {
+        let e = doc
+            .get_entity(self.reference(key)?)
+            .ok_or("missing or removed source")?;
+        if doc
+            .block_records
+            .get("*Model_Space")
+            .is_none_or(|b| b.handle != e.common().owner_handle)
+        {
+            return Err("snap requires a top-level Model entity".into());
+        }
+        Ok(e)
+    }
+    pub fn bind(&mut self, id: &str, h: Handle) -> Result<(), String> {
+        if !entities::valid_name(id) || self.aliases.insert(id.to_owned(), h).is_some() {
+            return Err(format!("invalid or duplicate id {id}"));
+        }
+        Ok(())
+    }
+    pub(super) fn touch_count(&self, h: Handle) -> usize {
+        self.touch_counts.get(&h).copied().unwrap_or(0)
+    }
+    fn record_non_similarity_touches(&mut self, before: &HashSet<Handle>, outputs: &[Handle]) {
+        for &h in self.modified.difference(before).chain(outputs.iter()) {
+            *self.touch_counts.entry(h).or_insert(0) += 1;
+            self.similarities.remove(&h);
+        }
+    }
+    pub fn entities(&self, doc: &CadDocument) -> Value {
+        self.created.iter().filter_map(|(i,kind,id,h)|{
+            let entity=doc.get_entity(*h)?;
+            let kind=if kind=="circle" && matches!(entity,EntityType::Arc(_)){"arc"}else{kind.as_str()};
+            let mut row=json!({"index":i,"type":kind,"etype":entity.as_entity().entity_type(),"id":id,"handle_hex":hex(*h)});
+            if let Some(snaps)=self.snaps.get(h){row["snaps"]=json!(snaps)}
+            Some(row)
+        }).collect()
+    }
+    fn chain(&self, doc: &CadDocument, item: &mut Value) -> Result<(), String> {
+        let obj = item.as_object_mut().ok_or("expected dimension")?;
+        let baseline = obj.remove("baseline_from");
+        let chain = obj
+            .remove("chain")
+            .map(|b| b.as_bool().ok_or("chain must be boolean"))
+            .transpose()?
+            .unwrap_or(false);
+        let continued = obj.remove("continue_from");
+        if baseline.is_some() && (continued.is_some() || chain || !obj.contains_key("offset")) {
+            return Err("baseline_from needs its own offset and cannot continue a chain".into());
+        }
+        let is_base = baseline.is_some();
+        let prior = match continued.or(baseline) {
+            Some(idx) if !chain => self.indexed.get(
+                &idx.as_u64()
+                    .ok_or("continue_from must be an earlier index")?
+                    .try_into()
+                    .map_err(|_| "invalid dimension index")?,
+            ),
+            Some(_) => return Err("use chain or continue_from, not both".into()),
+            None if chain => self.chains.get(
+                obj.get("axis")
+                    .and_then(Value::as_str)
+                    .ok_or("chain requires axis")?,
+            ),
+            None => return Ok(()),
+        }
+        .ok_or("no preceding dimension to continue")?;
+        // Read the current witnesses, including any intervening `set`.
+        let Some(EntityType::Dimension(dim)) = doc.get_entity(*prior) else {
+            return Err("missing prior dimension".into());
+        };
+        let acadrust::entities::Dimension::Linear(d) = dim.as_ref() else {
+            return Err("expected linear dimension".into());
+        };
+        let (axis, offset) = if d.rotation == 0. {
+            ("x", d.definition_point.y - d.second_point.y)
+        } else {
+            ("y", d.definition_point.x - d.second_point.x)
+        };
+        let witness = if is_base {
+            d.first_point
+        } else {
+            d.second_point
+        };
+        let start = [witness.x, witness.y];
+        if obj.get("axis").is_some_and(|v| *v != axis)
+            || obj
+                .get("from")
+                .is_some_and(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok() != Some(start))
+        {
+            return Err("chain axis or start does not match previous dimension".into());
+        }
+        obj.insert("from".into(), json!(start));
+        obj.insert("axis".into(), json!(axis));
+        obj.entry("style").or_insert(json!(d.base.style_name));
+        obj.entry("layer").or_insert(json!(d.base.common.layer));
+        obj.entry("offset").or_insert(json!(offset));
+        Ok(())
+    }
+    pub fn dimension_index(&mut self, doc: &CadDocument) -> Result<usize, String> {
+        self.dims += 1;
+        if self.dims > 1024 {
+            return Err("maximum 1024 dimensions".into());
+        }
+        self.next_dim += 1;
+        while doc.block_records.contains(&format!("*D{}", self.next_dim)) {
+            self.next_dim += 1;
+        }
+        Ok(self.next_dim)
+    }
+    pub fn add(
+        &mut self,
+        doc: &mut CadDocument,
+        mut raw: Value,
+        i: usize,
+    ) -> Result<Handle, String> {
+        let id = take_id(&mut raw)?;
+        let kind = raw["type"].as_str().ok_or("missing type")?.to_owned();
+        let axis = if kind == "dimension" {
+            self.dimension_index(doc)?;
+            if raw.get("mode").is_none() || raw["mode"] == "linear" {
+                self.chain(doc, &mut raw)?;
+                Some(
+                    raw["axis"]
+                        .as_str()
+                        .ok_or("dimension requires axis")?
+                        .to_owned(),
+                )
+            } else {
+                super::dimensions::resolve(doc, self, &mut raw)?;
+                None
+            }
+        } else {
+            None
+        };
+        let snaps = snap::points(doc, self, &mut raw)?;
+        let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        let weight = match &item.shape {
+            Shape::Insert { block, .. } => {
+                if let Some(cost) = self.costs.get(&block.to_lowercase()) {
+                    *cost
+                } else {
+                    let b = doc
+                        .block_records
+                        .get(block)
+                        .ok_or_else(|| format!("unknown block {block}"))?;
+                    if !self.editing || b.is_anonymous() || doc.is_dynamic_block(b.handle) {
+                        return Err("expected static block".into());
+                    }
+                    b.entity_handles.len()
+                }
+            }
+            _ => document::weight(&item),
+        };
+        self.reserve(1, weight)?;
+        let h = entities::add_item(doc, item, None, self.next_dim)?;
+        if !snaps.is_empty() {
+            self.snaps.insert(h, snaps);
+        }
+        if let Some(axis) = axis {
+            self.chains.insert(axis, h);
+            self.indexed.insert(i, h);
+        }
+        if let Some(name) = &id {
+            self.bind(name, h)?;
+        }
+        self.created.push((i, kind, id, h));
+        Ok(h)
+    }
+
+    pub fn run(
+        &mut self,
+        doc: &mut CadDocument,
+        ops: Vec<Value>,
+        editing: bool,
+    ) -> Result<(), String> {
+        self.editing = editing;
+        let mut seen = HashSet::new();
+        let base = self.created.len();
+        for (i, mut raw) in ops.into_iter().enumerate() {
+            crate::cache_version::check_cancelled()?;
+            let run = || -> Result<Value, String> {
+                if editing
+                    && raw
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| handle(s).ok())
+                        .is_some_and(|h| doc.get_entity(h).is_some())
+                {
+                    return Err("id shadows an existing handle".into());
+                }
+                if raw["op"] == "add" {
+                    raw.as_object_mut().unwrap().remove("op");
+                    let id = raw.get("id").cloned();
+                    let h = self.add(doc, raw, base + i)?;
+                    return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
+                }
+                let id = take_id(&mut raw)?;
+                let snaps = snap::points(doc, self, &mut raw)?;
+                if let Some(key) = raw.as_object_mut().unwrap().remove("ref") {
+                    if raw.get("handle_hex").is_some() {
+                        return Err("use ref or handle_hex".into());
+                    }
+                    let h = self
+                        .aliases
+                        .get(key.as_str().ok_or("invalid ref")?)
+                        .ok_or("unknown or forward ref")?;
+                    raw["handle_hex"] = json!(hex(*h));
+                } else if !editing && raw.get("handle_hex").is_some() {
+                    return Err("create requires a previous id".into());
+                }
+                let (mut change, outputs, existing) =
+                    if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
+                        let before_mod = self.modified.clone();
+                        let (receipt, h) = super::parameters::apply(doc, self, raw)?;
+                        self.record_non_similarity_touches(&before_mod, &[h]);
+                        (receipt, vec![h], 1)
+                    } else if matches!(
+                        raw["op"].as_str(),
+                        Some(
+                            "set"
+                                | "offset"
+                                | "trim"
+                                | "extend"
+                                | "join"
+                                | "break"
+                                | "fillet"
+                                | "chamfer"
+                                | "mirror"
+                                | "array"
+                        )
+                    ) {
+                        let before_mod = self.modified.clone();
+                        let (receipt, out, ex) = derive::apply(doc, self, raw)?;
+                        self.record_non_similarity_touches(&before_mod, &out);
+                        (receipt, out, ex)
+                    } else {
+                        let op: Operation =
+                            serde_json::from_value(raw).map_err(|e| e.to_string())?;
+                        let action = Change::resolve(doc, op, &mut seen)?;
+                        if let Some(h) = action.deletion() {
+                            self.deleted.insert(h);
+                        }
+                        if let Some(h) = action.modifies_original() {
+                            self.modified.insert(h);
+                            *self.touch_counts.entry(h).or_insert(0) += 1;
+                            if let Some(sim) = action.similarity() {
+                                self.similarities.insert(h, sim);
+                            } else {
+                                self.similarities.remove(&h);
+                            }
+                        }
+                        let result = action.apply(doc)?;
+                        let h = result
+                            .get("new_handle_hex")
+                            .unwrap_or(&result["handle_hex"]);
+                        let outputs = if action.deletion().is_some() {
+                            vec![]
+                        } else {
+                            vec![handle(h.as_str().ok_or("missing handle")?)?]
+                        };
+                        self.actions.push(action);
+                        let existing = usize::from(result.get("new_handle_hex").is_none());
+                        (result, outputs, existing)
+                    };
+                if let Some(id) = &id {
+                    if outputs.is_empty() {
+                        return Err("cannot name a deleted object".into());
+                    }
+                    for (n, h) in outputs.iter().enumerate() {
+                        let name = if outputs.len() == 1 {
+                            id.clone()
+                        } else {
+                            format!("{id}.{n}")
+                        };
+                        self.bind(&name, *h)?;
+                    }
+                    change["id"] = json!(id);
+                }
+                // Retained handles come first. Never report an in-place edit as a creation.
+                for (n, &h) in outputs.iter().enumerate().skip(existing) {
+                    let kind = doc
+                        .get_entity(h)
+                        .ok_or("missing command result")?
+                        .as_entity()
+                        .entity_type()
+                        .to_ascii_lowercase();
+                    let name = id.as_ref().map(|s| {
+                        if outputs.len() == 1 {
+                            s.clone()
+                        } else {
+                            format!("{s}.{n}")
+                        }
+                    });
+                    self.created.push((base + i, kind, name, h));
+                }
+                if !snaps.is_empty() {
+                    change["snaps"] = Value::Array(snaps)
+                }
+                Ok(change)
+            };
+            let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
+            self.changes.push(change);
+        }
+        super::parameters::check(doc)
+            .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
+        Ok(())
+    }
+}

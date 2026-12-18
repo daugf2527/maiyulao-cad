@@ -5,7 +5,14 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from source_inventory import compare, compare_attribute, entity_classes, equal, rows
+from source_inventory import (
+    add_vertex_widths,
+    compare,
+    compare_attribute,
+    entity_classes,
+    equal,
+    rows,
+)
 
 
 def decoded_fields(variant, raw):
@@ -113,13 +120,17 @@ def unique_records(records):
 def read_source(raw, reference, name):
     decoded = unique_records(rows(raw / name / "entities.jsonl"))
     oracle = json.loads((reference / name / "reference.json").read_bytes())
+    version = oracle.get("FILEHEADER", {}).get("version")
+    widths = reference / name / "vertex-widths.jsonl"
+    if widths.exists():
+        add_vertex_widths(oracle, rows(widths))
     refs = unique_records(
         {**obj, "handle": format(obj["handle"][-1], "X")}
         for obj in oracle["OBJECTS"] if obj.get("handle")
         and ("entity" in obj or obj.get("object") == "UNKNOWN_OBJ")
     )
     classes = entity_classes(oracle)
-    checks = {h: compare(record, refs.get(h), refs, classes) for h, record in decoded.items()}
+    checks = {h: compare(record, refs.get(h), refs, classes, version) for h, record in decoded.items()}
     metadata = {o["handle"][-1]: o for o in oracle["OBJECTS"]
                 if o.get("object") in ("DICTIONARY", "XRECORD") and o.get("handle")}
     for owner, record in decoded.items():
@@ -162,7 +173,7 @@ def scene_only(row, identity, link, decoded, checks):
         attrs = next(iter(parent["entity"].values()))["attributes"]
         if sum(format(a["common"]["handle"], "X") == handle for a in attrs) != 1:
             raise ValueError("missing or duplicate attached attribute")
-        return dict(representation=info, owner=owner, binding="attached_attribute")
+        return {"representation": info, "owner": owner, "binding": "attached_attribute"}
     if not link or link != (identity["source"], handle, tuple(path),
                              "ACAD_TABLE" if kind == "ACAD_TABLE_CELL" else kind):
         raise ValueError("unbound projected row")
@@ -172,8 +183,8 @@ def scene_only(row, identity, link, decoded, checks):
         if not identity["part"] or type(info.get("complete")) is not bool:
             raise ValueError("missing projection evidence")
         info = dict(info, geometry="conic" if row["arc"] else "wire")
-    return dict(representation=info, binding="expanded_instance",
-                independent=checks[handle].get("identity", "unverified"))
+    return {"representation": info, "binding": "expanded_instance",
+                "independent": checks[handle].get("identity", "unverified")}
 
 
 def projection_fields(record, checks, owner, handle):
@@ -222,8 +233,8 @@ def run(fixtures, raw, reference, output):
                      "disagreement" if raw_units != units else
                      "unitless" if units == 0 else "agree")
             counts["units_" + state] += 1
-            print(json.dumps(dict(file=file, sha256=manifest[file]["sha256"],
-                                  units=units, independent_units=raw_units, state=state)), file=log)
+            print(json.dumps({"file": file, "sha256": manifest[file]["sha256"],
+                                  "units": units, "independent_units": raw_units, "state": state}), file=log)
             if file == "new-office-layout-with-xref.dwg":
                 documents[1] = read_source(raw, reference, "Landscaping_REV1.dwg")
             expected = Counter()
@@ -255,9 +266,9 @@ def run(fixtures, raw, reference, output):
                 if row["row"] != i:
                     raise ValueError("scene row order")
                 item = row["item"]
-                identity = dict(file=file, row=i, source=item["source_document_id"],
-                                path=item.get("insert_handle_path", []), handle=item["handle_hex"],
-                                etype=item["etype"], part=item.get("sub_id"))
+                identity = {"file": file, "row": i, "source": item["source_document_id"],
+                                "path": item.get("insert_handle_path", []), "handle": item["handle_hex"],
+                                "etype": item["etype"], "part": item.get("sub_id")}
                 counts["rows"] += 1
                 link = links.pop(i, None)
                 if item.get("occluded_by_wipeout"):
@@ -314,9 +325,9 @@ def run(fixtures, raw, reference, output):
                 raise ValueError("incomplete scene export")
             counts["missing_native_rows"] += (expected - seen).total()
             counts["unbound_native_rows"] += (seen - expected).total()
-    report = dict(counts=counts, kinds=kinds, origins=origins, conversions=conversions,
-                  representations=representations, projected_origins=projected_origins,
-                  projected_states=projected_states)
+    report = {"counts": counts, "kinds": kinds, "origins": origins, "conversions": conversions,
+                  "representations": representations, "projected_origins": projected_origins,
+                  "projected_states": projected_states}
     print(json.dumps(report, indent=2))
     if (representations["unspecified"] or representations["invalid_placement"]
             or conversions["conversion_missing"] or conversions["conversion_changed"]

@@ -260,8 +260,9 @@ struct McpSession {
 
 impl McpSession {
     fn spawn(trace: &Path) -> Self {
+        // 输出写进各用例自己的临时目录，与 MCP 输出沙箱无关，故放开外部输出
         let mut child = hermetic_cmd()
-            .arg("mcp")
+            .args(["mcp", "--allow-external-output"])
             .env("CADPEEK_TRACE_JSONL", trace)
             .env("CADPEEK_VERIFY_CONTENT", "1")
             .stdin(Stdio::piped())

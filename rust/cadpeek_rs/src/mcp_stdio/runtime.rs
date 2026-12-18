@@ -122,6 +122,7 @@ struct State {
     error: Option<String>,
     /// Revision saved by the latest `initialize` request; the default until one arrives.
     protocol: McpProtocol,
+    fatal_frame_error: Option<String>,
 }
 
 impl State {
@@ -272,9 +273,17 @@ pub(super) struct Server {
     state: Mutex<State>,
     ready: Condvar,
     output: Arc<output::Budget>,
+    pub(super) config: policy::McpServerConfig,
 }
 
 impl Server {
+    pub(super) fn with_config(config: policy::McpServerConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -289,7 +298,8 @@ impl Server {
     }
 
     fn route(&self, msg: String, framing: WireFraming, profile: &str) -> Option<String> {
-        let req: Value = match serde_json::from_str(&msg) {
+        let cleaned = strip_optional_utf8_bom(msg.trim_start());
+        let req: Value = match serde_json::from_str(cleaned) {
             Ok(v) => v,
             Err(e) => {
                 return Some(jsonrpc_error(
@@ -347,31 +357,36 @@ impl Server {
                 if req.get("id").is_some_and(valid_id) {
                     self.state().protocol = protocol;
                 }
-                handle_request(&req, profile, protocol)
+                handle_request_with_config(&req, profile, &self.config, protocol)
             }
             _ => {
                 let protocol = self.state().protocol;
-                handle_request(&req, profile, protocol)
+                handle_request_with_config(&req, profile, &self.config, protocol)
             }
         }
     }
 
     fn read(&self, reader: &mut impl BufRead, profile: &str) {
         while self.state().error.is_none() {
-            let (body, framing, fatal) = match read_next_mcp_message_ex(reader) {
+            let (body, framing, fatal_reason) = match read_next_mcp_message_ex(reader) {
                 Ok(None) => break,
-                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, false),
-                Err(e) => (
-                    Some(jsonrpc_error(Value::Null, e.code, &e.message)),
-                    e.framing,
-                    !e.recoverable,
-                ),
+                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, None),
+                Err(e) => {
+                    let fatal = (!e.recoverable).then(|| e.message.clone());
+                    (
+                        Some(jsonrpc_error(Value::Null, e.code, &e.message)),
+                        e.framing,
+                        fatal,
+                    )
+                }
             };
             let mut state = self.state();
             if state.error.is_some() {
                 break;
             }
-            if fatal {
+            let fatal = fatal_reason.is_some();
+            if let Some(reason) = fatal_reason {
+                state.fatal_frame_error.get_or_insert(reason);
                 for (_, flag) in state.active.drain() {
                     flag.store(true, Ordering::Release);
                 }
@@ -421,9 +436,9 @@ impl Server {
                 }
                 let params = request.get("params");
                 if resource {
-                    handle_resources_read(&ticket.id, params, &self.output, protocol)
+                    handle_resources_read(&ticket.id, params, &self.output, protocol, &self.config)
                 } else {
-                    handle_tools_call(&ticket.id, params, &self.output, protocol)
+                    handle_tools_call(&ticket.id, params, &self.output, protocol, &self.config)
                 }
             });
             drop(request);
@@ -527,13 +542,16 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
             }
         }
     });
-    let error = server.state().error.clone();
+    let st = server.state();
+    let error = st.error.clone().or_else(|| st.fatal_frame_error.clone());
+    drop(st);
     error.map_or(Ok(()), Err)
 }
 
 #[cfg(unix)]
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    let server = Arc::new(Server::default());
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+    let profile = config.profile.clone();
+    let server = Arc::new(Server::with_config(config));
     let stopped = || {
         let signal = server.clone();
         move || signal.state().error.is_some()
@@ -542,15 +560,20 @@ pub(super) fn stdio(profile: &str) -> Result<(), String> {
         .map_err(|e| format!("MCP stdin setup failed: {e}"))?;
     let mut output = InterruptiblePipe::new(io::stdout(), stopped(), Some(WRITE_TIMEOUT))
         .map_err(|e| format!("MCP stdout setup failed: {e}"))?;
-    serve(&mut io::BufReader::new(input), &mut output, profile, server)
+    serve(&mut io::BufReader::new(input), &mut output, &profile, server)
 }
 
 #[cfg(not(unix))]
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    let server = Arc::new(Server::default());
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+    let profile = config.profile.clone();
+    let server = Arc::new(Server::with_config(config));
     let mut reader = io::BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    serve(&mut reader, &mut writer, profile, server)
+    serve(&mut reader, &mut writer, &profile, server)
+}
+
+pub(super) fn stdio(profile: &str) -> Result<(), String> {
+    stdio_with_config(policy::McpServerConfig::with_profile(profile))
 }
 
 #[cfg(test)]

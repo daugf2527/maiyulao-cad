@@ -760,7 +760,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
         false,
         None,
         &[],
-        "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for physical text entities: TEXT/MTEXT/ATTRIB/MULTILEADER/TOLERANCE/ACAD_TABLE_CELL/ACAD_PROXY_TEXT; pass STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items)",
+        "Optional type filter (LINE,ARC or ANY_TEXT for physical text; STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items). INSERT alone returns instances, not expanded entities.",
     ),
     flg_mapped(
         "block",
@@ -778,6 +778,10 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
+    flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
+    flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
+    flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
+    flg("dependencies","--dependencies",None,ArgType::String,false,None,&[],"Direct incoming/outgoing native references and transform restrictions for a top-level Model entity handle. No filters. Use edit.dry_run to verify a specific operation."),
     flg("like_bbox", "--like-bbox", None, ArgType::Bbox, false, None, &[], "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol"),
     flg("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1] for like_bbox matching"),
     flg("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x) when matching like_bbox"),
@@ -803,7 +807,7 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
     flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE faces in scene XY before gap repair, hole deduction and area filters. Use loops for edge sources. CLI requires JSON."),
-    flg("only", "--only", None, ArgType::String, false, None, &["blocks", "lengths"], "Skip area solving and return grouped blocks or Model lengths for one layout",),
+    flg("only", "--only", None, ArgType::String, false, None, &["blocks", "lengths"], "Skip area solving and return grouped blocks or Model lengths in drawing units with separate meter conversion evidence",),
     flg("mixed_faces", "--mixed-faces", None, ArgType::Boolean, false, Some("false"), &[], "Compare current and source-curve faces in bounded single-layout partitions before gap repair and area rules. CLI requires JSON."),
     flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units when loops=true"),
     flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from --loops output"),
@@ -837,7 +841,9 @@ const RENDER_ARGS: &[ArgSpec] = &[
     ARG_THEME,
     flg("max_px", "--max-px", None, ArgType::Integer, false, Some("1200"), &[], "Max output edge in pixels (8..4096)"),
     flg("max_kb", "--max-kb", None, ArgType::Integer, false, Some("100"), &[], "Target max JPEG size in KB (use <=100 for VLM context windows)"),
-    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file"),
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional .ctb plot-style table or .stb for named PDF plot styles"),
+    flg("plot", "--plot",None,ArgType::Boolean,false,Some("false"),&[],"Physical vector PDF: named 1:1 full-bleed millimeter layout or all paper sheets. No crop, frames or grid."),
+    flg("stb_layers","--stb-layers",None,ArgType::String,false,None,&[],"PDF plot only: inline JSON object mapping CAD layers to named STB styles."),
     flg("grid", "--grid", None, ArgType::Boolean, false, Some("false"), &[], "Overlay CAD world coordinate ruler grid"),
     flg("font", "--font", None, ArgType::Path, false, None, &[], "Optional explicit TTF/TTC/OTF CJK font file path"),
     flg("shx_dir", "--shx-dir", None, ArgType::Path, false, None, &[], "Optional directory containing AutoCAD .shx fonts"),
@@ -899,54 +905,114 @@ const DIFF_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
-const DRAWING_SCHEMA: &str = r#"{
-    "type":"object","additionalProperties":false,"required":["units","entities"],
+macro_rules! operations_schema {
+    () => { r#"{"type":"array","minItems":1,"maxItems":1024,"items":{
+        "type":"object","required":["op"],
+        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
+        "properties":{
+            "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete"]},
+            "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
+            "attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT tag values by ATTDEF name. Use set with attributes only for an existing instance."},
+            "keep_source":{"type":"boolean","default":true},
+            "rows":{"type":"integer","minimum":1},"cols":{"type":"integer","minimum":1},
+            "spacing":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Signed [dx,dy] in Model XY. Counts include original, id.0; results are row-major."},
+            "radius":{"type":"number","minimum":0,"description":"FILLET on two lines; 0 makes a sharp corner."},
+            "distance2":{"type":"number","exclusiveMinimum":0,"description":"Second chamfer setback; defaults to distance."},
+            "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
+            "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
+            "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
+            "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
+            "lineweight":{"type":["integer","string"]},"text_override":{"type":"string"},"offset":{"type":"number"},
+            "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
+            "against":{"type":"array","items":{"type":"string"}},"end":{"enum":["start","end"]},
+            "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
+            "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+            "angle_deg":{"type":"number"},"factor":{"type":"number","exclusiveMinimum":0}
+        },
+        "oneOf":[
+            {"properties":{"op":{"const":"add"}},"required":["type"]},
+            {"properties":{"op":{"enum":["join","mirror","fillet","chamfer"]}},"oneOf":[{"required":["handles"]},{"required":["refs"]}],
+             "anyOf":[
+                {"properties":{"op":{"const":"join"}}},
+                {"properties":{"op":{"const":"mirror"},"axis":{"type":"array","minItems":2,"maxItems":2,"description":"Two distinct XY points."}},"required":["axis"]},
+                {"properties":{"op":{"const":"fillet"}},"required":["radius"]},
+                {"properties":{"op":{"const":"chamfer"}},"required":["distance"]}
+             ]},
+            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend","array","break","bind_parameter","set_parameter"]}},
+             "oneOf":[{"required":["ref"]},{"required":["handle_hex"]}],
+             "anyOf":[
+                {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
+                {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
+                {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
+                {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
+                {"properties":{"op":{"const":"delete"}},"required":["etype"]},
+                {"properties":{"op":{"const":"set"}}},
+                {"properties":{"op":{"const":"trim"}},"required":["against","pick"]},
+                {"properties":{"op":{"const":"extend"}},"required":["to"]},
+                {"properties":{"op":{"const":"array"}},"required":["rows","cols","spacing"]},
+                {"properties":{"op":{"const":"break"}},"description":"Project at (alias from) and optional to onto a curve. Closed paths require both points and remove the forward interval.","oneOf":[{"required":["at"]},{"required":["from"]}]},
+                {"properties":{"op":{"const":"bind_parameter"},"parameter":{"type":"string"}},"required":["parameter","targets"]},
+                {"properties":{"op":{"const":"set_parameter"},"parameter":{"type":"string"},"value":{"type":"number","exclusiveMinimum":0}},"required":["parameter","value"]},
+                {"properties":{"op":{"const":"offset"}},"required":["distance","side"]}
+             ]}
+        ]
+    }}"# };
+}
+
+const DRAWING_SCHEMA: &str = concat!(r#"{
+    "type":"object","additionalProperties":false,"required":["units"],
+    "anyOf":[{"required":["entities"]},{"required":["operations"]}],
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
-        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
-        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center","view_height"],"description":"center [x,y] and size [w,h] in paper mm, view_center [x,y] and view_height in model units."}}}}},
-        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255}}}},
-        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
+        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
+        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{
+            "name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},
+            "plot_style":{"type":"string","description":"CTB/STB filename; supply the matching file explicitly at plot time."},
+            "plot_scale":{"const":"1:1"},"plot_lineweights":{"type":"boolean","default":true},"plot_offset_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+            "viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center"],"oneOf":[{"required":["view_height"]},{"required":["scale"]}],
+                "properties":{"locked":{"type":"boolean"},"scale":{"type":"number","exclusiveMinimum":0},"view_height":{"type":"number","exclusiveMinimum":0}},
+                "description":"center and size in paper mm; view_center and view_height in model units, or scale denominator (50 = 1:50)."}}}}},
+        "operations":"#,operations_schema!(),r#",
+        "linetypes":{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}},
+        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255},"lineweight":{"type":["integer","string"],"description":"50 or 0.50mm"},"linetype":{"type":"string"},"plot":{"type":"boolean"}}}},
+        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"}},
-            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point), style?. ellipse: center,major_axis (semi-axis vector),ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes? (interior rings)."
+            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
+                "mode":{"enum":["linear","aligned","radius","diameter","angular"],"description":"angular: vertex, from, to, offset (positive minor-sector radius)"},
+                "baseline_from":{"type":"integer","minimum":0,"description":"Earlier linear dimension index; reuse first witness and set a new offset."},
+                "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value."},
+                "arrow":{"type":"boolean"},"arrow_size":{"type":"number","exclusiveMinimum":0},
+                "cells":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"Table at top left. Rectangular, up to 4096 cells."},
+                "row_height":{"type":"number","exclusiveMinimum":0},"column_width":{"type":"number","exclusiveMinimum":0}},
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }
-}"#;
+}"#);
 
-const EDIT_SCHEMA: &str = r#"{
+const EDIT_SCHEMA: &str = concat!(r#"{
     "type":"object","additionalProperties":false,"required":["snapshot_version","operations"],
     "properties":{
-        "snapshot_version":{"type":"string","minLength":1,"description":"From query --instances --layout Model"},
-        "operations":{"type":"array","minItems":1,"maxItems":1024,"items":{
-            "type":"object","additionalProperties":false,"required":["op","handle_hex"],
-            "oneOf":[
-              {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
-              {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
-              {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
-              {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
-              {"properties":{"op":{"const":"delete"}},"required":["etype"]}
-            ],
-            "properties":{
-                "op":{"enum":["move_insert","move","copy","rotate","scale","delete"]},
-                "etype":{"enum":["LINE","ARC","CIRCLE","TEXT","LWPOLYLINE","INSERT","ELLIPSE","SPLINE","MTEXT","HATCH"]},
-                "center":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
-                "angle_deg":{"type":"number","description":"Counterclockwise angle"},
-                "factor":{"type":"number","exclusiveMinimum":0},
-                "handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
-                "block":{"type":"string","description":"INSERT only. Required exact raw_block_name from the selected Model insert"},
-                "delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"World XY displacement in drawing units"}
-            }
-        }}
+        "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
+        "dry_run":{"type":"boolean","default":false,"description":"Stage and verify the actual file without publishing. Supply a new same-format out path."},
+        "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
+            "items":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["type","handles"],"properties":{
+                    "type":{"const":"changed_handles"},"handles":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Exact union of added, removed and modified top-level Model handles."}}},
+                {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
+                    "type":{"enum":["length","radius"]},"handle_hex":{"type":"string"},"expected":{"type":"number"},"tolerance":{"type":"number","minimum":0}}},
+                {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
+                    "type":{"const":"position"},"handle_hex":{"type":"string"},"point":{"enum":["origin","start","end"],"default":"origin","description":"XY insertion point or circle/arc center (origin), or LINE start/end."},"expected":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tolerance":{"type":"number","minimum":0}}}
+            ]}},
+        "operations":"#,operations_schema!(),r#"
     }
-}"#;
+}"#);
 
 const ANNOTATE_ARGS: &[ArgSpec] = &[
     ArgSpec {
         mcp_schema_json: Some(EDIT_SCHEMA),
-        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Move, copy, rotate, uniformly scale or delete independent top-level Model entities. Supply file, edit and a new same-format out. CLI takes a JSON path or - for stdin, MCP takes an object. No associative updates.")
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Edit Model entities with optional dry_run and readback assertions. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. Only explicit supported links propagate.")
     },
     pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
     ArgSpec {
@@ -1001,7 +1067,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "query",
         mcp_tool_name: "cad_query",
         verb: VerbKind::Query,
-        summary: "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox)",
+        summary: "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox). Native 2D polyline widths use source-entity units; use --source for vertex widths.",
         output_kind: "json",
         args: QUERY_ARGS,
         json_output_keys: &[
@@ -1010,6 +1076,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "missing_shx_fonts", "depth_truncated_count", "cycle_refs_count", "invalid_entities_skipped",
             "occluded_entities_count", "degraded", "degraded_reasons", "degraded_hints", "query", "hit_count", "returned_hits",
             "dynamic_blocks", "multi_layout", "layout_count",
+            "count_only", "scope", "groups", "group_by", "const_width", "has_varying_width",
+            "width_space", "width_unavailable_reason", "status", "proposal", "evidence", "reason",
+            "handle_hex", "value", "optional_attributes", "attributes_truncated", "witnesses", "tolerance",
+            "sector",
         ],
         examples: &[
             "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
@@ -1029,6 +1099,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "total_linear_length", "total_closed_area", "by_block", "by_layer",
             "total_net_area", "total_net_area_m2", "loops", "instances", "elicitation",
             "degraded_hints",
+            "units", "units_source", "meters_per_scaled_unit", "scale_source", "length_unit_unavailable_reason", "degraded",
+            "degraded_reasons",
         ],
         examples: &[
             "maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json",
@@ -1096,8 +1168,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "input_path", "out_dxf_path", "layer",
             "annotations_added", "audit_anomalies_added", "elicitation",
-            "input_snapshot_version", "changes", "scope", "associations_updated",
+            "input_snapshot_version", "snapshot_version", "entities", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
+            "published", "impact", "assertions_checked",
             "executed",
         ],
         examples: &[
@@ -1809,7 +1882,10 @@ fn agent_properties(diff: bool) -> Map<String, Value> {
     );
     props.insert(
         "executed".into(),
-        json!({ "type": "boolean", "description": "Whether the call published output files." }),
+        json!({
+            "type": "boolean",
+            "description": "Whether the call ran: true on success (an annotate edit with dry_run also reports true; its published says whether a file was written); on an annotate failure, whether output files may already have been written.",
+        }),
     );
     props.insert(
         "output_truncated".into(),
@@ -1863,7 +1939,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(
                 json!({
                     "type": "string",
-                    "description": "Same value as doc_id during the compatibility window.",
+                    "description": "Same value as doc_id during the compatibility window; dependencies and suggest_links results carry the drawing file version used by annotate edit instead.",
                 }),
                 &["snapshot_version"],
             );
@@ -1934,10 +2010,12 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(
                 json!({ "type": "string" }),
                 &[
-                    "input_path", "out_dxf_path", "out_path", "layer", "mode", "format",
+                    "input_path", "out_dxf_path", "layer", "mode", "format",
                     "input_snapshot_version", "scope", "target_layout",
                 ],
             );
+            // An annotate edit with dry_run publishes nothing and reports out_path null.
+            put(json!({ "type": ["string", "null"] }), &["out_path"]);
             put(
                 json!({ "type": "integer" }),
                 &[
@@ -1946,7 +2024,8 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
                     "layouts_created", "viewports_created", "omitted_arch_records",
                 ],
             );
-            put(json!({ "type": "boolean" }), &["readback_verified", "associations_updated"]);
+            put(json!({ "type": "boolean" }), &["readback_verified", "associations_updated", "published"]);
+            put(json!({ "type": "integer" }), &["assertions_checked"]);
             put(json!({ "type": "array" }), &["changes", "write_warnings"]);
         }
         _ => {}

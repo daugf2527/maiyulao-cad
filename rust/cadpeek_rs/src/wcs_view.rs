@@ -16,8 +16,8 @@ use acadrust::Vector3;
 
 use crate::geometry_core::{
     attrib_anchor_wcs, dimension_text_middle_wcs, ocs_arc_point_wcs, ocs_arc_wcs_angles_xy,
-    ocs_to_wcs_xy,
 };
+use cad_kernel::transform::ocs_to_wcs_2d;
 
 /// WCS-normalized circular arc view.
 #[derive(Debug, Clone, Copy)]
@@ -65,14 +65,14 @@ pub fn text_visual_anchor_wcs(t: &Text) -> [f64; 2] {
             }
         }
     };
-    let (wx, wy) = ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z);
+    let (wx, wy) = ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z);
     [wx, wy]
 }
 
 /// Convert `TEXT` insertion point from OCS to WCS.
 #[inline]
 pub fn text_insertion_wcs(t: &Text) -> [f64; 2] {
-    let (wx, wy) = ocs_to_wcs_xy(
+    let (wx, wy) = ocs_to_wcs_2d(
         t.normal,
         t.insertion_point.x,
         t.insertion_point.y,
@@ -109,14 +109,14 @@ pub fn dimension_text_middle_wcs_2d(base: &DimensionBase) -> Option<[f64; 2]> {
 /// Convert `CIRCLE` center from OCS to WCS and return `(center_wcs, abs_radius)`.
 #[inline]
 pub fn circle_wcs(c: &Circle) -> ([f64; 2], f64) {
-    let (wx, wy) = ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
+    let (wx, wy) = ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
     ([wx, wy], c.radius.abs())
 }
 
 /// Convert `ARC` geometry from OCS to a [`WcsArc`].
 #[inline]
 pub fn arc_wcs(a: &Arc) -> WcsArc {
-    let (cx, cy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
+    let (cx, cy) = ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
     let r = a.radius.abs();
     let sweep_rad = (a.end_angle - a.start_angle).rem_euclid(TAU);
     let (sx, sy) = ocs_arc_point_wcs(a.normal, a.center, a.radius, a.start_angle);
@@ -180,7 +180,7 @@ pub fn lwpolyline_vertices_wcs(lp: &LwPolyline) -> Vec<[f64; 2]> {
     lp.vertices
         .iter()
         .map(|v| {
-            let (wx, wy) = ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
+            let (wx, wy) = ocs_to_wcs_2d(lp.normal, v.location.x, v.location.y, lp.elevation);
             [wx, wy]
         })
         .collect()
@@ -191,7 +191,7 @@ pub fn polyline2d_vertices_wcs(p2: &Polyline2D) -> Vec<[f64; 2]> {
     p2.vertices
         .iter()
         .map(|v| {
-            let (wx, wy) = ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
+            let (wx, wy) = ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
             [wx, wy]
         })
         .collect()
@@ -200,10 +200,10 @@ pub fn polyline2d_vertices_wcs(p2: &Polyline2D) -> Vec<[f64; 2]> {
 /// Convert `SOLID` 4 corners from OCS to WCS (DXF `SOLID` corners live in entity OCS).
 #[inline]
 pub fn solid_corners_wcs(so: &Solid) -> [[f64; 2]; 4] {
-    let c0 = ocs_to_wcs_xy(so.normal, so.first_corner.x, so.first_corner.y, so.first_corner.z);
-    let c1 = ocs_to_wcs_xy(so.normal, so.second_corner.x, so.second_corner.y, so.second_corner.z);
-    let c2 = ocs_to_wcs_xy(so.normal, so.third_corner.x, so.third_corner.y, so.third_corner.z);
-    let c3 = ocs_to_wcs_xy(so.normal, so.fourth_corner.x, so.fourth_corner.y, so.fourth_corner.z);
+    let c0 = ocs_to_wcs_2d(so.normal, so.first_corner.x, so.first_corner.y, so.first_corner.z);
+    let c1 = ocs_to_wcs_2d(so.normal, so.second_corner.x, so.second_corner.y, so.second_corner.z);
+    let c2 = ocs_to_wcs_2d(so.normal, so.third_corner.x, so.third_corner.y, so.third_corner.z);
+    let c3 = ocs_to_wcs_2d(so.normal, so.fourth_corner.x, so.fourth_corner.y, so.fourth_corner.z);
     [[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]]
 }
 

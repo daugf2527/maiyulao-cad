@@ -1,11 +1,12 @@
-# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v11.3.1
-# Zero AutoCAD, zero ODAFileConverter, zero Xvfb, zero Python runtime required (~80 MB).
+# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v11.4.0
+# Zero AutoCAD, zero ODAFileConverter, zero Xvfb, zero Python runtime required
+# (~195 MB uncompressed: debian:bookworm-slim ~75 MB + fonts-noto-cjk ~91 MB + <= 23 MiB stripped Rust CLI).
 #
 # Build:
-#   docker build -t maiyulao-cad:11.3.1 .
+#   docker build -t maiyulao-cad:11.4.0 .
 # Usage:
-#   docker run --rm -v "$PWD:/work" maiyulao-cad:11.3.1 inspect /work/drawing.dwg --json
-#   docker run --rm -i -v "$PWD:/work" maiyulao-cad:11.3.1 mcp
+#   docker run --rm -v "$PWD:/work" maiyulao-cad:11.4.0 inspect /work/drawing.dwg --json
+#   docker run --rm -i -v "$PWD:/work" maiyulao-cad:11.4.0 mcp
 
 FROM rust:1.98-slim-bookworm AS builder
 

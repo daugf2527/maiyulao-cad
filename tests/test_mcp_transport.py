@@ -22,7 +22,7 @@ def _server_env(params):
 
 
 @pytest.fixture
-def server(request):
+def server(request, tmp_path):
     target = ROOT / "rust" / "cadpeek_rs" / "target"
     binary = os.environ.get("MAIYULAO_CAD_BIN")
     if not binary:
@@ -33,7 +33,7 @@ def server(request):
         )
     assert binary, "Build the CLI or set MAIYULAO_CAD_BIN"
     proc = subprocess.Popen(
-        [binary, "mcp"],
+        [binary, "mcp", "--workspace", str(tmp_path)],
         env=_server_env(getattr(request, "param", {})),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -593,6 +593,69 @@ def test_source_planar_field_evidence(source_call, server, tmp_path):
         if item is lw:
             assert measured["length_xy"] == measured["length_3d"] == 7
 
+
+
+def test_query_polyline_width_summaries(source_call, server, tmp_path):
+    import ezdxf
+
+    doc = ezdxf.new("R2010", units=4)
+    part = doc.blocks.new("WIDTH_PROBE")
+    fixed = part.add_lwpolyline([(0, 0), (12, 0)], dxfattribs={"const_width": 60})
+    vertex_fixed = part.add_lwpolyline([(0, 2, 18, 18), (12, 2, 90, 90)], format="xyse")
+    taper = part.add_lwpolyline([(0, 4, 2, 4), (12, 4, 0, 0)], format="xyse")
+    closed = part.add_lwpolyline([(0, 6, 18, 18), (12, 6, 22, 22)], format="xyse", close=True)
+    fixed_old = part.add_polyline2d([(0, 8), (12, 8)],
+        dxfattribs={"default_start_width": 70, "default_end_width": 70})
+    taper_old = part.add_polyline2d([(0, 10), (12, 10)],
+        dxfattribs={"default_start_width": 5, "default_end_width": 10})
+    zero_old = part.add_polyline2d([(0, 12), (12, 12)],
+        dxfattribs={"default_start_width": 45, "default_end_width": 45})
+    zero_old.vertices[0].dxf.start_width = 0
+    zero_old.vertices[0].dxf.end_width = 0
+    conflicting = part.add_lwpolyline([(0, 14, 2, 4), (12, 14, 0, 0)], format="xyse",
+                                     dxfattribs={"const_width": 60})
+    line = part.add_line((0, 16), (12, 16))
+    poly3d = part.add_polyline3d([(0, 18, 0), (12, 18, 3)])
+    # Nonuniform placement must not change the stored source width.
+    doc.modelspace().add_blockref("WIDTH_PROBE", (0, 0), dxfattribs={"xscale": 2, "yscale": 3})
+    path = tmp_path / "width_summaries.dxf"
+    doc.saveas(path)
+    # ezdxf may omit a 0-valued optional tag, which would then inherit 45.
+    # Ensure this fixture records explicit zero widths on the first VERTEX.
+    lines = path.read_text(encoding="ascii").splitlines()
+    tags = list(zip(lines[::2], lines[1::2]))
+    start = next(i for i, (code, value) in enumerate(tags)
+                 if code.strip() == "5" and value == zero_old.vertices[0].dxf.handle)
+    end = next(i for i in range(start + 1, len(tags)) if tags[i][0].strip() == "0")
+    present = {code.strip() for code, _ in tags[start:end]}
+    tags[end:end] = [(code, "0.0") for code in ("40", "41") if code not in present]
+    path.write_text("\n".join(value for tag in tags for value in tag) + "\n", encoding="ascii")
+
+    for include_points in (False, True):
+        cli = [server.args[0], "query", path, "--layout", "Model", "--no-rotate", "--layer", "0", "--json"]
+        if include_points:
+            cli.append("--include-points")
+        result = json.loads(subprocess.check_output(cli, timeout=30))
+        mcp = source_call("query", None, drawing=path, layers="0", include_points=include_points)
+        assert result == mcp
+        rows = {r["handle_hex"]: r for r in result["entities"]}
+        for entity, width, varying in [
+            (fixed, 60, False), (vertex_fixed, 18, False), (taper, None, True),
+            (closed, None, True), (fixed_old, 70, False), (taper_old, None, True),
+            (zero_old, 0, False),
+        ]:
+            row = rows[entity.dxf.handle]
+            assert row["const_width"] == width
+            assert row["has_varying_width"] is varying
+            assert row["width_space"] == "source_entity"
+            assert "width_unavailable_reason" not in row
+            assert bool(row["points"]) == include_points
+        row = rows[conflicting.dxf.handle]
+        assert row["const_width"] is row["has_varying_width"] is None
+        assert row["width_unavailable_reason"] == "conflicting_constant_and_vertex_widths"
+        for entity in (line, poly3d):
+            assert "const_width" not in rows[entity.dxf.handle]
+            assert "has_varying_width" not in rows[entity.dxf.handle]
 
 def test_polyline_native_projection_and_highlight(source_call, tmp_path):
     import math
@@ -1445,6 +1508,30 @@ def test_hatch_source_rings_and_clipped_perimeter(source_call, tmp_path):
     view = source_call("measure", ref, drawing=file, layout="Layout1")
     assert view["area_xy"] == pytest.approx((80 - 16) * 4)
     assert view["length_xy"] == pytest.approx((36 + 16) * 2)
+
+
+def test_viewport_integrates_only_intact_curves(source_call, tmp_path):
+    import math
+    import ezdxf
+
+    doc = ezdxf.new("R2013", units=4)
+    space = doc.modelspace()
+    space.add_open_spline([(0, 0), (2, 3), (4, 0)], degree=2).closed = True
+    space.add_circle((2, -2), 1)
+    vp = doc.layout("Layout1").add_viewport(
+        center=(50, 50), size=(20, 20), view_center_point=(2, 0), view_height=10)
+    vp.dxf.id = vp.dxf.status = 2
+    drawing = tmp_path / "projected.dxf"
+    doc.saveas(drawing)
+    for kind, area, length in [
+        ("SPLINE", 4, 4 + math.sqrt(52)/2 + 4/3*math.asinh(1.5)),
+        ("CIRCLE", math.pi, 2*math.pi),
+    ]:
+        row, = source_call("query", None, drawing=drawing, layout="Layout1", type=kind)["entities"]
+        measured = source_call("measure", row["source_ref"], drawing=drawing, layout="Layout1")
+        assert measured["method_xy"] == "placed_curve"
+        assert measured["length_xy"] == pytest.approx(2*length, rel=1e-10)
+        assert measured["area_xy"] == pytest.approx(4*area, rel=1e-10)
 
 
 def test_viewport_clipped_circle_outline_is_not_native_length(source_call, tmp_path):

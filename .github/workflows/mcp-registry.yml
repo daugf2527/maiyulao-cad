@@ -4,20 +4,27 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   publish-mcp-registry:
     name: Publish server.json to Official MCP Registry
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install mcp-publisher
+      - name: Install and verify mcp-publisher (SHA-256 pinned)
         run: |
+          ARCHIVE="/tmp/mcp-publisher_linux_amd64.tar.gz"
+          EXPECTED_SHA256="6755b59d59dd0504b130b5d77bbbd7f21ba00f403d6cad035d478b64548a5bad"
           curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.24/mcp-publisher_linux_amd64.tar.gz \
-            | tar -xz -C /usr/local/bin mcp-publisher
+            -o "$ARCHIVE"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum -c -
+          sudo tar -xzf "$ARCHIVE" -C /usr/local/bin mcp-publisher
+          rm -f "$ARCHIVE"
           mcp-publisher --version
 
       - name: Validate server.json

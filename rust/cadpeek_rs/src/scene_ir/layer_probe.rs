@@ -37,7 +37,7 @@ fn trace_partitions() {
         });
         crate::cad_trace!("partition.begin", "rows" => rows, "gap" => gap,
             "sources" => rows.iter().map(|&i| source::identity(&scene.entities[i])).collect::<Vec<_>>());
-        let result = stitch::stitch(&scene, segments, scale, med, gap, false, false, None);
+        let result = stitch::stitch(&scene, segments, scale, med, gap, false, false, None, None);
         assert!(!result.any_step_trunc && result.reasons.is_empty());
         assert_eq!(result.processed, segments.len());
         crate::cad_trace!("partition.end", "snapped" => result.gap_snapped,
@@ -201,7 +201,10 @@ fn inventory(doc: &CadDocument, id: usize) -> Value {
                "type":crate::dxftype_name(e),"layer":c.layer,"hidden":c.invisible,"data":native(e)})
     }).collect();
     let layers:Vec<_>=doc.layers.iter().map(|l|json!({"name":l.name,"off":l.flags.off,"frozen":l.flags.frozen,"plot":l.is_plottable})).collect();
-    let blocks:Vec<_>=doc.block_records.iter().map(|b|json!({"name":b.name,"h":format!("{:X}",b.handle.value()),"base":xyz(b.base_point),"xref":b.flags.is_xref||b.flags.is_xref_overlay,"members":b.entity_handles.len()})).collect();
+    let blocks:Vec<_>=doc.block_records.iter().map(|b|{
+        let bp = cad_kernel::block_base_point(doc, &b.name);
+        json!({"name":b.name,"h":format!("{:X}",b.handle.value()),"base":xyz(bp),"xref":b.flags.is_xref||b.flags.is_xref_overlay,"members":b.entity_handles.len()})
+    }).collect();
     json!({"id":id,"version":format!("{:?}",doc.version),"entities":entities,"relations":relations,"unresolved":unresolved,
            "delimiters":delimiters,"unsupported":unsupported,"objects":objects.len(),"tables":tables,"classes":classes,"layers":layers,"blocks":blocks})
 }
@@ -223,7 +226,7 @@ fn reference_points(e: &EntityType, world: Transform) -> (Vec<[f64; 2]>, &'stati
             "conic",
         ),
         EntityType::Ellipse(v) => {
-            let minor = v.normal.normalize().cross(&v.major_axis) * v.minor_axis_ratio;
+            let minor = cad_kernel::normalize_ocs_normal(v.normal).cross(&v.major_axis) * v.minor_axis_ratio;
             let span = if v.is_full() {
                 tau
             } else {
@@ -238,7 +241,7 @@ fn reference_points(e: &EntityType, world: Transform) -> (Vec<[f64; 2]>, &'stati
             )
         }
         EntityType::LwPolyline(p) => {
-            let m = Matrix3::arbitrary_axis(p.normal);
+            let m = Matrix3::arbitrary_axis(cad_kernel::normalize_ocs_normal(p.normal));
             (
                 p.vertices
                     .iter()
@@ -248,7 +251,7 @@ fn reference_points(e: &EntityType, world: Transform) -> (Vec<[f64; 2]>, &'stati
             )
         }
         EntityType::Polyline2D(p) => {
-            let m = Matrix3::arbitrary_axis(p.normal);
+            let m = Matrix3::arbitrary_axis(cad_kernel::normalize_ocs_normal(p.normal));
             (
                 p.vertices
                     .iter()
@@ -324,6 +327,7 @@ impl Walker<'_> {
             note("missing_block");
             return;
         };
+        let host_base = cad_kernel::block_base_point(src.doc, &ins.block_name);
         let owner = src.id;
         let (block, base) = if b.flags.is_xref || b.flags.is_xref_overlay {
             let Some(x) = src
@@ -343,10 +347,10 @@ impl Walker<'_> {
             src.refs = &x.children;
             (
                 child,
-                b.base_point + src.doc.header.model_space_insertion_base,
+                host_base + src.doc.header.model_space_insertion_base,
             )
         } else {
-            (b, b.base_point)
+            (b, host_base)
         };
         let mut cell = ins.clone();
         cell.row_count = cell.row_count.max(1);

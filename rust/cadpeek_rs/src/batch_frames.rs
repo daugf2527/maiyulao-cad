@@ -14,7 +14,7 @@ use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
-    load_cad_doc, maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs,
+    load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
     TextItem, TitleBlockInfo,
 };
@@ -480,12 +480,38 @@ fn block_looks_like_border(
     bname: &str,
     local_bbox: (f64, f64, f64, f64),
     layer_states: &HashMap<String, LayerState>,
-    depth: usize,
+    parent_layer: &str,
 ) -> bool {
-    if depth > crate::MAX_BLOCK_DEPTH {
+    let mut stack = Vec::with_capacity(4);
+    block_looks_like_border_rec(
+        doc,
+        bname,
+        local_bbox,
+        layer_states,
+        parent_layer,
+        0,
+        &mut stack,
+        cad_kernel::transform::Mat4::IDENTITY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_looks_like_border_rec(
+    doc: &CadDocument,
+    bname: &str,
+    local_bbox: (f64, f64, f64, f64),
+    layer_states: &HashMap<String, LayerState>,
+    parent_layer: &str,
+    depth: usize,
+    stack: &mut Vec<String>,
+    xf: cad_kernel::transform::Mat4,
+) -> bool {
+    if depth >= 2
+        || cad_kernel::check_block_expand(depth, bname, stack) != cad_kernel::BlockExpandGuard::Allow
+    {
         return false;
     }
-    let Some(br) = doc.block_records.get(bname) else {
+    let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
         return false;
     };
     let (bx0, by0, bx1, by1) = local_bbox;
@@ -520,11 +546,24 @@ fn block_looks_like_border(
         }
     };
 
+    stack.push(bname.to_string());
+    let child_depth = depth + 1;
+    let mut matched_full = false;
     for h in &br.entity_handles {
         let Some(be) = doc.get_entity(*h) else {
             continue;
         };
-        if !entity_is_visible(be, layer_states) {
+        if be.common().invisible {
+            continue;
+        }
+        let raw_ly =
+            cad_kernel::effective_child_layer(&be.common().layer, parent_layer, child_depth);
+        let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
+        if !layer_states
+            .get(&eff_ly.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
             continue;
         }
         match be {
@@ -532,7 +571,15 @@ fn block_looks_like_border(
                 let pts: Vec<(f64, f64)> = lp
                     .vertices
                     .iter()
-                    .map(|v| ocs_xy(lp.normal.z, v.location.x, v.location.y))
+                    .map(|v| {
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+                            lp.normal,
+                            v.location.x,
+                            v.location.y,
+                            lp.elevation,
+                        );
+                        xf.apply_xy(ox, oy)
+                    })
                     .collect();
                 let mut xmin = f64::INFINITY;
                 let mut ymin = f64::INFINITY;
@@ -545,7 +592,8 @@ fn block_looks_like_border(
                     ymax = ymax.max(y);
                 }
                 if (xmax - xmin) >= bw * 0.85 && (ymax - ymin) >= bh * 0.85 {
-                    return true;
+                    matched_full = true;
+                    break;
                 }
                 let seg_count = if lp.is_closed { pts.len() } else { pts.len() - 1 };
                 for i in 0..seg_count {
@@ -555,19 +603,41 @@ fn block_looks_like_border(
                 }
             }
             EntityType::Line(ln) => {
-                check_seg(ln.start.x, ln.start.y, ln.end.x, ln.end.y);
+                let p0 = xf.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
+                let p1 = xf.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
+                check_seg(p0.0, p0.1, p1.0, p1.1);
             }
-            other if depth < 2 && cad_kernel::is_insert(other) => {
+            other if child_depth < 2 && cad_kernel::is_insert(other) => {
                 let sub = cad_kernel::as_insert(other).unwrap();
-                if block_looks_like_border(doc, &sub.block_name, local_bbox, layer_states, depth + 1) {
-                    return true;
+                let sub_base = cad_kernel::block_base_point(doc, &sub.block_name);
+                let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                    sub,
+                    sub_base,
+                    None,
+                    cad_kernel::MAX_MINSERT_DIM,
+                );
+                if let Some(cell) = cells.first() {
+                    if block_looks_like_border_rec(
+                        doc,
+                        &sub.block_name,
+                        local_bbox,
+                        layer_states,
+                        eff_ly,
+                        child_depth,
+                        stack,
+                        xf.mul(&cell.mat4),
+                    ) {
+                        matched_full = true;
+                        break;
+                    }
                 }
             }
             _ => {}
         }
     }
+    stack.pop();
 
-    hits.iter().filter(|&&b| b).count() >= 3
+    matched_full || hits.iter().filter(|&&b| b).count() >= 3
 }
 
 /// Deduplicate concentric double-border frames (inner/outer ratio > 0.72 -> keep outer)
@@ -656,7 +726,7 @@ fn is_subview_title_text(
     }
     // Structural underline detector: horizontal line directly below the text baseline covering >=45% width
     let h = t.height.abs().max(med_h).max(1e-4);
-    let est_w = (cc as f64 * h * 0.65).max(h * 1.5);
+    let est_w = crate::estimate_cad_text_width(s, h, 0.85).max(h * 1.5);
     frame_lines.iter().any(|b| {
         let lw = b[2] - b[0];
         let lh = b[3] - b[1];
@@ -1147,7 +1217,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(lp.normal, v.location.x, v.location.y, lp.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();
@@ -1190,7 +1260,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();
@@ -1261,17 +1331,18 @@ fn collect_raw_frame_candidates(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let Some(&local_bb) = blk_bboxes.get(&ins.block_name) else {
+                let Some(&local_bb) = blk_bboxes.get(&ins.block_name).or_else(|| {
+                    blk_bboxes
+                        .iter()
+                        .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
+                }) else {
                     continue;
                 };
-                if !block_looks_like_border(doc, &ins.block_name, local_bb, layer_states, 0) {
+                let ins_ly = if ly.is_empty() { "0" } else { ly.as_str() };
+                if !block_looks_like_border(doc, &ins.block_name, local_bb, layer_states, ins_ly) {
                     continue;
                 }
-                let base_pt = doc
-                    .block_records
-                    .get(&ins.block_name)
-                    .map(|br| br.base_point)
-                    .unwrap_or(acadrust::types::Vector3::ZERO);
+                let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
                 let ins_mat = crate::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
                 let corners_local = [
                     (local_bb.0, local_bb.1),
@@ -4314,12 +4385,12 @@ mod tests {
     fn test_border_block_tk_boundary_and_title_scoring() {
         let doc = CadDocument::new();
         let ls = HashMap::new();
-        assert!(!block_looks_like_border(&doc, "tank_300", (0.0, 0.0, 100.0, 100.0), &ls, 0));
-        assert!(!block_looks_like_border(&doc, "stack_unit", (0.0, 0.0, 100.0, 100.0), &ls, 0));
-        assert!(!block_looks_like_border(&doc, "sketch_box", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(!block_looks_like_border(&doc, "tank_300", (0.0, 0.0, 100.0, 100.0), &ls, "0"));
+        assert!(!block_looks_like_border(&doc, "stack_unit", (0.0, 0.0, 100.0, 100.0), &ls, "0"));
+        assert!(!block_looks_like_border(&doc, "sketch_box", (0.0, 0.0, 100.0, 100.0), &ls, "0"));
         for name in ["TK", "tk_A1", "std_tk"] {
             assert!(is_localized_border_name(&name.to_ascii_lowercase()));
-            assert!(!block_looks_like_border(&doc, name, (0., 0., 100., 100.), &ls, 0));
+            assert!(!block_looks_like_border(&doc, name, (0., 0., 100., 100.), &ls, "0"));
         }
         for name in ["doorframe", "untitled", "A1234"] {
             assert!(!is_localized_border_name(&name.to_ascii_lowercase()));

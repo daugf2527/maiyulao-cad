@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
   "mcpName": "io.github.daugf2527/maiyulao-cad",
-  "version": "11.3.1",
+  "version": "11.4.1",
   "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero-dependency pure-Rust DWG/DXF drawing editor, viewer, renderer, vector PDF exporter & engineering audit CLI",
   "keywords": [
     "cad",

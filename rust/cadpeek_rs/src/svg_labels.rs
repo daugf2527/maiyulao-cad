@@ -493,6 +493,128 @@ impl<'a> LabelMeasurer<'a> {
     }
 }
 
+/// Return `true` iff `out_path` is an existing regular file previously written by
+/// this labels JSON exporter (`labels` array, `label_count`, and `cad_bbox`).
+pub(crate) fn is_existing_labels_json_export(out_path: &Path) -> bool {
+    let is_regular = fs::metadata(out_path).map(|m| m.is_file()).unwrap_or(false);
+    if !is_regular {
+        return false;
+    }
+    fs::read_to_string(out_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|v| {
+            v.get("labels").and_then(|l| l.as_array()).is_some()
+                && v.get("label_count").is_some()
+                && v.get("cad_bbox").is_some()
+        })
+        .unwrap_or(false)
+}
+
+/// Preflight guard for the labels JSON output path.
+///
+/// Never clobber a pre-existing file that is not itself a labels JSON export unless
+/// `allow_overwrite` is explicitly set (MCP `overwrite: true`): `labels_json` paths come
+/// from MCP/CLI callers and an existing unrelated file (user data) must not be silently
+/// overwritten. Re-writing a file this exporter previously produced is allowed idempotently.
+/// Non-file targets (directories, sockets, block devices) and unwritable parent directories
+/// are rejected up front before any image render or write occurs.
+pub(crate) fn check_labels_out_writable(
+    out_path: &Path,
+    allow_overwrite: bool,
+) -> Result<(), String> {
+    if out_path.as_os_str().is_empty() {
+        return Err(
+            "InvalidArgs: InvalidArgument: labels_json path must not be empty".to_string(),
+        );
+    }
+    if !out_path.exists() {
+        if fs::symlink_metadata(out_path).is_ok() && !allow_overwrite {
+            return Err(format!(
+                "InvalidArgs: FileExists: OutputExists: refusing to overwrite existing symlink {}; choose another path or delete it first",
+                out_path.display()
+            ));
+        }
+        let mut cur = out_path.parent();
+        let anc = loop {
+            match cur {
+                None => break Path::new("."),
+                Some(p) if p.as_os_str().is_empty() => break Path::new("."),
+                Some(p) if p.exists() => break p,
+                Some(p) => cur = p.parent(),
+            }
+        };
+        let anc_meta = fs::metadata(anc).map_err(|e| {
+            format!(
+                "InvalidArgs: OutputNotWritable: labels_json parent directory {} is not accessible: {e}",
+                anc.display()
+            )
+        })?;
+        if !anc_meta.is_dir() {
+            return Err(format!(
+                "InvalidArgs: OutputNotWritable: labels_json parent path {} is not a directory",
+                anc.display()
+            ));
+        }
+        tempfile::NamedTempFile::new_in(anc).map_err(|e| {
+            format!(
+                "InvalidArgs: OutputNotWritable: labels_json output directory {} is not writable: {e}",
+                anc.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    // Only inspect regular files: opening a FIFO for reading can block forever
+    // (a pipe with a consumer waits for its writer), and streaming labels JSON
+    // into a pipe or /dev/null-style sink is a legitimate export target. Symlinks
+    // are followed, so a link to a regular victim file stays protected. Targets
+    // that can never accept a file write — directories, sockets, block devices —
+    // are rejected here instead of failing the export after the caller's image
+    // has already been rewritten.
+    let meta = fs::metadata(out_path).ok();
+    let is_regular = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+    if !is_regular {
+        let writable_sink = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                meta.as_ref()
+                    .map(|m| m.file_type().is_fifo() || m.file_type().is_char_device())
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if writable_sink {
+            return Ok(());
+        }
+        return Err(format!(
+            "InvalidArgs: OutputExists: refusing to overwrite existing file {} because it is not a writable file target; choose another path or delete it first",
+            out_path.display()
+        ));
+    }
+    let overwrite_ok = allow_overwrite || is_existing_labels_json_export(out_path);
+    if !overwrite_ok {
+        return Err(format!(
+            "InvalidArgs: FileExists: OutputExists: refusing to overwrite existing file {} because it is not a labels JSON export; choose another path or delete it first",
+            out_path.display()
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(out_path)
+        .map_err(|e| {
+            format!(
+                "InvalidArgs: OutputNotWritable: labels_json target {} is not writable: {e}",
+                out_path.display()
+            )
+        })?;
+    Ok(())
+}
+
 /// Export pixel-space bounding boxes for every visible text/annotation intersecting a rendered image.
 #[allow(clippy::too_many_arguments)]
 pub fn export_labels_json_rs(
@@ -547,6 +669,7 @@ pub fn export_labels_json_with_opts_rs(
             return Err("InvalidBBox: bbox_override coordinates must be finite numbers".to_string());
         }
     }
+    check_labels_out_writable(Path::new(out_json_path), false)?;
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
@@ -604,10 +727,33 @@ pub(crate) fn export_labels_from_scene(
     out_json_path: &str,
     ir: &RichSceneIR,
     vp: SvgViewport,
+    rendered_dims: (u32, u32),
+    rendered_bbox: [f64; 4],
+    font: Option<Arc<Font>>,
+    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+) -> Result<LabelsExportOutcome, String> {
+    export_labels_from_scene_with_overwrite(
+        out_json_path,
+        ir,
+        vp,
+        rendered_dims,
+        rendered_bbox,
+        font,
+        shx_registry,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_labels_from_scene_with_overwrite(
+    out_json_path: &str,
+    ir: &RichSceneIR,
+    vp: SvgViewport,
     (rendered_width, rendered_height): (u32, u32),
     rendered_bbox: [f64; 4],
     font: Option<Arc<Font>>,
     shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+    allow_overwrite: bool,
 ) -> Result<LabelsExportOutcome, String> {
     let mut measurer = LabelMeasurer {
         vp: &vp,
@@ -776,6 +922,7 @@ pub(crate) fn export_labels_from_scene(
             etype: it.etype.clone(),
             layer: it.layer.clone(),
             aci: 7,
+            rgb: None,
             height: (it.height_px * scale_inv).max(1e-3),
             handle: it.handle.clone(),
             visual_bbox: None,
@@ -805,7 +952,7 @@ pub(crate) fn export_labels_from_scene(
                 continue;
             }
             let h_px = (st.height * vp.scale).max(1.0);
-            let half_w_px = (st.text.len() as f64) * h_px * 0.35;
+            let half_w_px = 0.5 * crate::estimate_cad_text_width(&st.text, h_px, 1.0);
             let (px, py) = vp.to_svg_px(st.cx, st.cy);
             let x0 = (px - half_w_px).clamp(0.0, rw);
             let y0 = (py - 0.5 * h_px).clamp(0.0, rh);
@@ -844,6 +991,7 @@ pub(crate) fn export_labels_from_scene(
     };
     let json_str = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Failed to serialize labels JSON: {e}"))?;
+    check_labels_out_writable(out_path, allow_overwrite)?;
     fs::write(out_path, json_str)
         .map_err(|e| format!("Failed to write labels JSON {}: {e}", out_path.display()))?;
 

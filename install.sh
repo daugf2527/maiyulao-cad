@@ -7,7 +7,7 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-FALLBACK_VERSION="v11.3.1"
+FALLBACK_VERSION="v11.4.0"
 PROXY="${GH_PROXY:-}"
 SKIP_VERIFY="${MAIYULAO_SKIP_VERIFY:-0}"
 
@@ -73,6 +73,27 @@ lookup_builtin_sha256() {
   ver="$1"
   asset_name="$2"
   case "${ver}:${asset_name}" in
+    v11.4.0:maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
+      printf '%s' "b228c00021726fa8cf8fbef52b87b4f57b3c1ce9476b9ec4bc7e80c1b5c9a2ec"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-darwin-arm64.tar.gz)
+      printf '%s' "f865b12ccba786a966cdd1bb0b5aee42958029cf47e6f9bc30c12140bd40e0fd"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz)
+      printf '%s' "27f0520bd2c467a33408da15c5a4ba2e706e652b4337ae3d7e7abbf853f3df68"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-linux-aarch64.tar.gz)
+      printf '%s' "4c995afa6aabaae35546b178679c0dbc4dd1397f267a7d557b3852310c6bdd7d"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-linux-x86_64.tar.gz)
+      printf '%s' "7cf015514d53d84ae1c4f1c4407c1dd751ceeb97ed704f7ca4028168da63cdb7"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-windows-x86_64.zip)
+      printf '%s' "3ccc89ca5f57eb56f79074996aaed039171c26145e8521aabefd57e35f530238"
+      ;;
+    v11.4.0:maiyulao-cad-v11.4.0-windows-x86_64-win7.zip)
+      printf '%s' "003f6e20b26719febc2fb75b5a46c613f7d45d0cc82a62dab864eed72c58ca99"
+      ;;
     v11.3.1:maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
       printf '%s' "f904e7fd7d049b7ae7fde70245d49c7d3d5dd25756e757e781f2356faf058551"
       ;;
@@ -90,6 +111,9 @@ lookup_builtin_sha256() {
       ;;
     v11.3.1:maiyulao-cad-v11.3.1-windows-x86_64.zip)
       printf '%s' "1a31d6356c8d5c498da5bb859aa0fd7e5d33aaa9f9cd7605cd1843e853d1e4cf"
+      ;;
+    v11.3.1:maiyulao-cad-v11.3.1-windows-x86_64-win7.zip)
+      printf '%s' "4db83234677c64b569a3f7bc1304c23bd2a687b928e5266c4a105286ac0a03dc"
       ;;
     v11.2.1:maiyulao-cad-v11.2.1-android-aarch64.tar.gz)
       printf '%s' "021656b853206f1ddef0ff63b713420898a37cc78ca0581c9604fe8638deadb8"
@@ -224,6 +248,10 @@ resolve_expected_sha256() {
   sums_file="$4"
 
   if builtin_hash="$(lookup_builtin_sha256 "$ver" "$asset_name" 2>/dev/null || true)" && [ -n "$builtin_hash" ]; then
+    if ! is_valid_sha256 "$builtin_hash"; then
+      echo "❌ Invalid built-in SHA256 format for ${asset_name}: ${builtin_hash}" >&2
+      return 1
+    fi
     echo "   Using built-in official SHA256 checksum for ${asset_name}." >&2
     printf '%s' "$builtin_hash"
     return 0
@@ -321,13 +349,18 @@ if [ "$OS_TAG-$ARCH_TAG" = "darwin-x86_64" ] && [ "$VERSION" = "v11.2.1" ]; then
 fi
 INSTALL_DIR="${MAIYULAO_CAD_INSTALL_DIR:-$DEFAULT_DIR}"
 ASSET="maiyulao-cad-${VERSION}-${OS_TAG}-${ARCH_TAG}.tar.gz"
-BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+BASE="${MAIYULAO_CAD_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download/${VERSION}}"
+BASE="${BASE%/}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "🐟 Installing 卖鱼佬看图王 (maiyulao-cad ${VERSION}) for ${OS_TAG}-${ARCH_TAG}..."
-download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
+if [ -n "${MAIYULAO_CAD_DOWNLOAD_BASE:-}" ]; then
+  curl -fL --connect-timeout 15 --progress-bar "${BASE}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+else
+  download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
+fi
 
 if [ "$SKIP_VERIFY" = "1" ]; then
   echo "⚠️  WARNING: Skipping SHA256 verification (--skip-verify / MAIYULAO_SKIP_VERIFY=1). Proceeding without integrity check!" >&2

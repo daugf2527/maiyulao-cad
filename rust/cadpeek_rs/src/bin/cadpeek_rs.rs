@@ -25,15 +25,15 @@ use _rust_core::batch_frames::{
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
-use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
-use _rust_core::pdf_export::export_pdf_impl_with_layers;
+use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
+use _rust_core::pdf_export::export_pdf_options;
 use _rust_core::render::{
     compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_all_opts, block_instance_view, load_or_build_scene_with_rotate,
-    query_layouts_paged, query_entity_view,
+    clear_scene_cache, extract_closed_loops_rs_with_all_opts,
+    query_layouts_paged, QueryPage,
 };
 use _rust_core::svg_labels::export_svg_with_font;
 use _rust_core::symbol_match::match_symbol_file_rs;
@@ -217,7 +217,7 @@ CRITICAL RULES FOR AI AGENTS:
     after_long_help = AGENT_AFTER_HELP
 )]
 struct Cli {
-    /// Allow external XREF resolution outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)
+    /// Allow external XREF resolution outside the drawing's directory tree (acts as a hard security ceiling for `mcp`)
     #[arg(long = "allow-external-xrefs", global = true)]
     allow_external_xrefs: bool,
     #[command(subcommand)]
@@ -484,6 +484,12 @@ struct MeasureArgs {
 
 #[derive(Args)]
 struct RenderArgs {
+    /// Plot a full paper layout to PDF using its mm page size and physical lineweights
+    #[arg(long,conflicts_with_all=["source","preview","tiles","split_frames","export_cad_dir","bbox","norm","grid"])]
+    plot: bool,
+    /// JSON object mapping CAD layers to named STB styles (PDF plot only)
+    #[arg(long,requires_all=["plot","ctb"])]
+    stb_layers: Option<String>,
     /// Path to .dwg or .dxf file
     file: String,
     /// Highlight a native entity or viewport path by source_ref in an isolated PNG
@@ -788,6 +794,18 @@ AI AGENT NOTES:
         /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
         #[arg(long)]
         instances: bool,
+        /// Count all matches before pagination without returning rows
+        #[arg(long)]
+        count_only: bool,
+        /// Count by layer, type or block_name (implies --count-only)
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Preview a possible width binding for a Model linear dimension handle
+        #[arg(long)]
+        suggest_links: Option<String>,
+        /// Inspect incoming and outgoing native links for a Model entity handle
+        #[arg(long, conflicts_with = "suggest_links")]
+        dependencies: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
         #[arg(long, allow_hyphen_values = true)]
         like_bbox: Option<String>,
@@ -1214,6 +1232,12 @@ AI AGENT NOTES:
         /// MCP tool exposure profile: core | full | aec | mcad | extended
         #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad", "extended"])]
         profile: String,
+        /// Optional workspace root directory permitted for MCP disk output paths
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Allow MCP tools to write output files outside input drawing directory, --workspace, and server startup working directory
+        #[arg(long)]
+        allow_external_output: bool,
     },
     /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
     #[command(hide = true, name = "axes")]
@@ -2057,15 +2081,8 @@ fn execute_instances_cmd_paged(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-    let res = block_instance_view(
-        &scene,
-        block,
-        bb,
-        layers,
-        offset,
-        limit,
-    );
+    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, offset, limit)?;
+    let res = page.instances()?;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -2351,6 +2368,8 @@ fn execute_pdf_cmd(
     font: Option<&str>,
     split_frames: bool,
     layers: Option<&[String]>,
+    plot: bool,
+    stb_layers: Option<&str>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
@@ -2380,8 +2399,8 @@ fn execute_pdf_cmd(
         return Ok(());
     }
     let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_pdf_impl_with_layers(
-        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers,
+    let res = export_pdf_options(
+        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers, plot, stb_layers,
     )?;
     if json {
         let mut val = serde_json::to_value(&res)
@@ -3176,6 +3195,10 @@ fn run() -> Result<(), String> {
             text,
             regex,
             instances,
+            count_only,
+            group_by,
+            suggest_links,
+            dependencies,
             like_bbox,
             min_score,
             allow_scale,
@@ -3188,6 +3211,56 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
+            let kinds = parse_csv_list(&entity_type);
+            if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
+                let filters = source.is_some()
+                    || bbox.is_some()
+                    || norm.is_some()
+                    || !layer.is_empty()
+                    || !kinds.is_empty()
+                    || block.is_some()
+                    || include_points
+                    || include_occluded
+                    || text.is_some()
+                    || regex
+                    || instances
+                    || count_only
+                    || group_by.is_some()
+                    || like_bbox.is_some()
+                    || with_axes
+                    || offset != 0
+                    || limit != 200
+                    || save_context
+                    || context.is_some()
+                    || allow_scale
+                    || allow_mirror;
+                let query = if dependencies.is_some() {
+                    _rust_core::drawing::dependencies
+                } else {
+                    _rust_core::drawing::suggest_links
+                };
+                // Edit-preparation results keep their own file-level snapshot_version and no
+                // doc_id, so CLI, MCP and Python return the same JSON.
+                _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
+                let res = query(&file, key, &layout, filters)?;
+                return print_json_pretty(&res);
+            }
+            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
+            if count_only || group_by.is_some() {
+                if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
+                    return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
+                }
+                let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
+                    .map(|(x,y,u,v)| [x,y,u,v]);
+                let mut counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&parse_csv_list(&layer),&kinds,
+                    block.as_deref(),instances,include_occluded,group_by.as_deref())?;
+                let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
+                if let Some(obj) = counts.as_object_mut() {
+                    obj.insert("snapshot_version".into(), json!(doc_id));
+                }
+                attach_agent_fields(&mut counts, Some(&doc_id));
+                return print_json_pretty(&counts);
+            }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
@@ -3342,19 +3415,9 @@ fn run() -> Result<(), String> {
                         true,
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                    let mut res = query_entity_view(
-                        &scene,
-                        bb,
-                        &layers,
-                        &etypes,
-                        block.as_deref(),
-                        Some((pattern.as_str(), regex)),
-                        include_points,
-                        include_occluded,
-                        offset,
-                        eff_limit,
-                    )?;
+                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
+                        block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
+                    let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
                         Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
@@ -3385,7 +3448,7 @@ fn run() -> Result<(), String> {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
                 let mut val = query_layouts_paged(
-                    &file, &layout_names, !no_rotate, &layers, &parse_csv_list(&entity_type),
+                    &file, &layout_names, !no_rotate, &layers, if instances { &[] } else { &kinds },
                     block.as_deref(), None, instances, include_points, include_occluded, offset, limit,
                     |lay| {
                         Ok(resolve_bbox_or_norm_opts(
@@ -3423,15 +3486,9 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 if instances {
                     if json {
-                        let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                        let mut res = block_instance_view(
-                            &scene,
-                            block.as_deref(),
-                            bb,
-                            &layers,
-                            offset,
-                            limit,
-                        );
+                        let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &[],
+                            block.as_deref(), None, true, offset, limit)?;
+                        let mut res = page.instances()?;
                         let saved = if save_context {
                             Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                         } else {
@@ -3459,19 +3516,9 @@ fn run() -> Result<(), String> {
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
-                    let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                    let mut res = query_entity_view(
-                        &scene,
-                        bb,
-                        &layers,
-                        &etypes,
-                        block.as_deref(),
-                        None,
-                        include_points,
-                        include_occluded,
-                        offset,
-                        limit,
-                    )?;
+                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
+                        block.as_deref(), None, false, offset, limit)?;
+                    let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
                         Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
@@ -3736,7 +3783,7 @@ fn run() -> Result<(), String> {
                         &cached.doc, &layout, &build_layer_states(&cached.doc),
                     )?;
                     drop(cached);
-                    load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
+                    _rust_core::scene_ir::load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
                     _rust_core::request_doc_id(&file).and_then(|snapshot| {
                         measure_cache::Entry::new(&file, &raw_args, &pack, source_file.as_deref(), &snapshot)
                     })
@@ -3829,15 +3876,9 @@ fn run() -> Result<(), String> {
                     }
                 } else if instances {
                     if json {
-                        let scene = load_or_build_scene_with_rotate(&file, &norm_layout, !no_rotate)?;
-                        let res = block_instance_view(
-                            &scene,
-                            block.as_deref(),
-                            bb_arr,
-                            &layers,
-                            offset,
-                            limit,
-                        );
+                        let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
+                            block.as_deref(), None, true, offset, limit)?;
+                        let res = page.instances()?;
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing instances result: {e}"))?;
                         if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
@@ -3921,6 +3962,8 @@ fn run() -> Result<(), String> {
         })?,
         Commands::Render(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), String> {
             let RenderArgs {
+                plot,
+                stb_layers,
                 file,
                 source,
                 out,
@@ -3953,6 +3996,9 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *boxed;
+            if plot && !out.to_ascii_lowercase().ends_with(".pdf") {
+                return Err("InvalidArgs: plot requires PDF output".into());
+            }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
@@ -4083,6 +4129,8 @@ fn run() -> Result<(), String> {
                         font.as_deref(),
                         split_frames,
                         layers_opt,
+                        plot,
+                        stb_layers.as_deref(),
                         json,
                         v7_ctx,
                     )?,
@@ -4232,6 +4280,8 @@ fn run() -> Result<(), String> {
                 grid,
                 font.as_deref(),
                 split_frames,
+                None,
+                false,
                 None,
                 json,
                 None,
@@ -4712,6 +4762,9 @@ fn run() -> Result<(), String> {
                     res.removed,
                     res.modified
                 );
+                if let Some(ref doc) = res.document_changes {
+                    println!("Document: $INSUNITS {} -> {}", doc.insunits.from, doc.insunits.to);
+                }
                 if let Some(ref al) = res.alignment {
                     println!(
                         "Alignment [{}]: applied={}, scale={:.4}, rot={:.2}deg, trans=({:.2}, {:.2}), inliers={}/{}, rms={:.4}",
@@ -4807,8 +4860,23 @@ fn run() -> Result<(), String> {
             };
             print_json_pretty(&val)?;
         }
-        Commands::Mcp { profile } => {
-            run_mcp_stdio_with_profile(&profile)?;
+        Commands::Mcp {
+            profile,
+            workspace,
+            allow_external_output,
+        } => {
+            let ws = match workspace {
+                Some(ref dir) => Some(validate_workspace_arg(dir)?),
+                None => None,
+            };
+            let cfg = McpServerConfig {
+                profile,
+                workspace: ws,
+                allow_external_output,
+                allow_external_xrefs: cli.allow_external_xrefs,
+                ..Default::default()
+            };
+            run_mcp_stdio_with_config(cfg)?;
         }
         Commands::Axes {
             file,
@@ -5059,10 +5127,10 @@ fn run() -> Result<(), String> {
             let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
             if let Some(spec) = edit {
                 let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
-                if json {
+                if json || result["published"] != true {
                     print_json_pretty(&result)?;
                 } else {
-                    println!("Saved edits to {out} (Model entities only, no association updates)");
+                    println!("Saved verified Model edits to {out}");
                 }
                 return Ok(());
             }
@@ -5680,11 +5748,35 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap().command,
-            Commands::Mcp { profile } if profile == "core"
+            Commands::Mcp {
+                profile,
+                workspace: None,
+                allow_external_output: false
+            } if profile == "core"
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap().command,
-            Commands::Mcp { profile } if profile == "full"
+            Commands::Mcp {
+                profile,
+                workspace: None,
+                allow_external_output: false
+            } if profile == "full"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad",
+                "mcp",
+                "--workspace",
+                "./out",
+                "--allow-external-output"
+            ])
+            .unwrap()
+            .command,
+            Commands::Mcp {
+                workspace: Some(_),
+                allow_external_output: true,
+                ..
+            }
         ));
         // Top-level --version --json returns structured build_id JSON
         let vj = format_top_level_version_args(&[

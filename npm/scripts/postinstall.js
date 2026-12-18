@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const https = require("https");
+const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 
@@ -10,6 +11,7 @@ const pkg = require("../../package.json");
 const VERSION = pkg.version;
 const REPO = "daugf2527/maiyulao-cad";
 const MAX_REDIRECTS = 10;
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
 const TARGET_MAP = {
   "linux:x64": { target: "linux-x86_64", ext: "tar.gz", bin: "maiyulao-cad" },
@@ -20,8 +22,30 @@ const TARGET_MAP = {
   "win32:x64": { target: "windows-x86_64", ext: "zip", bin: "maiyulao-cad.exe" },
 };
 
+const WIN7_SPEC = {
+  target: "windows-x86_64-win7",
+  ext: "zip",
+  bin: "maiyulao-cad.exe",
+};
+
 // Fallback pinned checksums for official releases when GitHub SHA256SUMS.txt cannot be reached directly
 const BUILTIN_SHA256 = {
+  "11.4.0": {
+    "maiyulao-cad-v11.4.0-android-aarch64.tar.gz":
+      "b228c00021726fa8cf8fbef52b87b4f57b3c1ce9476b9ec4bc7e80c1b5c9a2ec",
+    "maiyulao-cad-v11.4.0-darwin-arm64.tar.gz":
+      "f865b12ccba786a966cdd1bb0b5aee42958029cf47e6f9bc30c12140bd40e0fd",
+    "maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz":
+      "27f0520bd2c467a33408da15c5a4ba2e706e652b4337ae3d7e7abbf853f3df68",
+    "maiyulao-cad-v11.4.0-linux-aarch64.tar.gz":
+      "4c995afa6aabaae35546b178679c0dbc4dd1397f267a7d557b3852310c6bdd7d",
+    "maiyulao-cad-v11.4.0-linux-x86_64.tar.gz":
+      "7cf015514d53d84ae1c4f1c4407c1dd751ceeb97ed704f7ca4028168da63cdb7",
+    "maiyulao-cad-v11.4.0-windows-x86_64.zip":
+      "3ccc89ca5f57eb56f79074996aaed039171c26145e8521aabefd57e35f530238",
+    "maiyulao-cad-v11.4.0-windows-x86_64-win7.zip":
+      "003f6e20b26719febc2fb75b5a46c613f7d45d0cc82a62dab864eed72c58ca99",
+  },
   "11.3.1": {
     "maiyulao-cad-v11.3.1-android-aarch64.tar.gz":
       "f904e7fd7d049b7ae7fde70245d49c7d3d5dd25756e757e781f2356faf058551",
@@ -35,6 +59,8 @@ const BUILTIN_SHA256 = {
       "d12e4a7eb5ccd3a5ab0da01088acb72f49f02904f6e4496b4ee59660d3ccc700",
     "maiyulao-cad-v11.3.1-windows-x86_64.zip":
       "1a31d6356c8d5c498da5bb859aa0fd7e5d33aaa9f9cd7605cd1843e853d1e4cf",
+    "maiyulao-cad-v11.3.1-windows-x86_64-win7.zip":
+      "4db83234677c64b569a3f7bc1304c23bd2a687b928e5266c4a105286ac0a03dc",
   },
   "11.2.1": {
     "maiyulao-cad-v11.2.1-android-aarch64.tar.gz":
@@ -120,49 +146,41 @@ const BUILTIN_SHA256 = {
   },
 };
 
-if (process.env.MAIYULAO_CAD_SKIP_DOWNLOAD === "1") {
-  process.exit(0);
-}
-
-const key = `${process.platform}:${process.arch}`;
-if (key === "darwin:x64" && VERSION === "11.2.1") {
-  console.error("Intel Mac builds are unavailable for v11.2.1. Use https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0");
-  process.exit(1);
-}
-const spec = TARGET_MAP[key];
-if (!spec) {
-  console.warn(
-    `[maiyulao-cad] No prebuilt binary for ${key}. You can build from source with:\n` +
-      `  cargo install maiyulao-cad --no-default-features --features cli`
-  );
-  process.exit(0);
-}
-
-const vendorDir = path.join(__dirname, "..", "vendor");
-const binDest = path.join(vendorDir, spec.bin);
-if (fs.existsSync(binDest)) {
-  process.exit(0);
-}
-
-const asset = `maiyulao-cad-v${VERSION}-${spec.target}.${spec.ext}`;
-const defaultBase = `https://github.com/${REPO}/releases/download/v${VERSION}`;
-const officialSumsUrl = `${defaultBase}/SHA256SUMS.txt`;
-const proxy = (process.env.GH_PROXY || "").replace(/\/+$/, "");
-const allowMirror = process.env.MAIYULAO_ALLOW_MIRROR === "1";
-const skipVerify = process.env.MAIYULAO_SKIP_VERIFY === "1";
-
-const downloadUrls = [];
-if (process.env.MAIYULAO_CAD_DOWNLOAD_BASE) {
-  downloadUrls.push(`${process.env.MAIYULAO_CAD_DOWNLOAD_BASE.replace(/\/+$/, "")}/${asset}`);
-} else {
-  if (proxy) {
-    downloadUrls.push(`${proxy}/${defaultBase}/${asset}`);
+function selectTargetSpec(
+  platform = process.platform,
+  arch = process.arch,
+  env = process.env,
+  osRelease = os.release()
+) {
+  const key = `${platform}:${arch}`;
+  if (key === "win32:x64") {
+    const major = Number(String(osRelease || "").split(".")[0]);
+    const isWin7 = env.MAIYULAO_CAD_WIN7 === "1" || (Number.isFinite(major) && major > 0 && major < 10);
+    return isWin7 ? WIN7_SPEC : TARGET_MAP[key];
   }
-  downloadUrls.push(`${defaultBase}/${asset}`);
-  if (allowMirror) {
-    downloadUrls.push(`https://gh-proxy.com/${defaultBase}/${asset}`);
-    downloadUrls.push(`https://ghfast.top/${defaultBase}/${asset}`);
+  return TARGET_MAP[key] || null;
+}
+
+function parseSha256Sums(content, filename) {
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (match && match[2].trim() === filename) {
+      return match[1].toLowerCase();
+    }
   }
+  return null;
+}
+
+function fileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+    stream.on("error", reject);
+  });
 }
 
 function httpsGet(targetUrl, redirects = 0, timeoutMs = 30000) {
@@ -234,33 +252,24 @@ async function fetchText(targetUrl, timeoutMs = 20000) {
   });
 }
 
-function parseSha256Sums(content, filename) {
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-    if (match && match[2].trim() === filename) {
-      return match[1].toLowerCase();
-    }
-  }
-  return null;
-}
-
-function fileSha256(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
-    stream.on("error", reject);
-  });
-}
-
-async function resolveExpectedSha256() {
+async function resolveExpectedSha256(asset, officialSumsUrl, proxy) {
   const builtin = BUILTIN_SHA256[VERSION] && BUILTIN_SHA256[VERSION][asset];
   if (builtin) {
-    console.log(`[maiyulao-cad] Using built-in official SHA-256 checksum for v${VERSION}.`);
-    return builtin;
+    const norm = String(builtin).toLowerCase();
+    if (!HEX64_RE.test(norm)) {
+      throw new Error(`Invalid built-in SHA-256 format for ${asset}`);
+    }
+    console.log(`[maiyulao-cad] Using built-in official SHA-256 checksum for v${VERSION} (${asset}).`);
+    return norm;
+  }
+
+  const bundledSumsPath = path.join(__dirname, "SHA256SUMS.txt");
+  if (fs.existsSync(bundledSumsPath)) {
+    const bundled = parseSha256Sums(fs.readFileSync(bundledSumsPath, "utf8"), asset);
+    if (bundled && HEX64_RE.test(bundled)) {
+      console.log(`[maiyulao-cad] Using bundled package SHA256SUMS.txt checksum for ${asset}.`);
+      return bundled;
+    }
   }
 
   let sumsText;
@@ -280,13 +289,90 @@ async function resolveExpectedSha256() {
   }
 
   const parsed = parseSha256Sums(sumsText, asset);
-  if (parsed) {
+  if (parsed && HEX64_RE.test(parsed)) {
     return parsed;
   }
-  throw new Error(`No SHA256 entry found for ${asset} in SHA256SUMS.txt`);
+  throw new Error(`No valid 64-hex SHA256 entry found for ${asset} in SHA256SUMS.txt`);
 }
 
-(async () => {
+async function runPostinstall() {
+  if (process.env.MAIYULAO_CAD_SKIP_DOWNLOAD === "1") {
+    return;
+  }
+
+  const platform = process.env.MAIYULAO_CAD_TARGET_PLATFORM || process.platform;
+  const arch = process.env.MAIYULAO_CAD_TARGET_ARCH || process.arch;
+  const key = `${platform}:${arch}`;
+  if (key === "darwin:x64" && VERSION === "11.2.1") {
+    console.error(
+      "Intel Mac builds are unavailable for v11.2.1. Use https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0"
+    );
+    process.exit(1);
+  }
+
+  const spec = selectTargetSpec(platform, arch, process.env, os.release());
+  if (!spec) {
+    console.warn(
+      `[maiyulao-cad] No prebuilt binary for ${key}. You can build from source with:\n` +
+        `  cargo install maiyulao-cad --no-default-features --features cli`
+    );
+    return;
+  }
+
+  const vendorDir = process.env.MAIYULAO_CAD_VENDOR_DIR
+    ? path.resolve(process.env.MAIYULAO_CAD_VENDOR_DIR)
+    : path.join(__dirname, "..", "vendor");
+  const binDest = path.join(vendorDir, spec.bin);
+
+  const preprovisioned = (process.env.MAIYULAO_CAD_BINARY_PATH || "").trim();
+  if (preprovisioned) {
+    let st;
+    try {
+      st = fs.statSync(preprovisioned);
+    } catch (_err) {
+      st = null;
+    }
+    if (!st || !st.isFile()) {
+      console.error(`[maiyulao-cad] ERROR: MAIYULAO_CAD_BINARY_PATH does not point to a file: ${preprovisioned}`);
+      process.exit(1);
+    }
+    fs.mkdirSync(vendorDir, { recursive: true });
+    fs.copyFileSync(preprovisioned, binDest);
+    if (platform !== "win32") {
+      fs.chmodSync(binDest, 0o755);
+    }
+    console.log(`[maiyulao-cad] Provisioned offline binary from MAIYULAO_CAD_BINARY_PATH -> ${binDest}`);
+    return;
+  }
+
+  if (fs.existsSync(binDest)) {
+    return;
+  }
+
+  const asset = `maiyulao-cad-v${VERSION}-${spec.target}.${spec.ext}`;
+  const defaultBase = `https://github.com/${REPO}/releases/download/v${VERSION}`;
+  const customBase = (process.env.MAIYULAO_CAD_DOWNLOAD_BASE || "").replace(/\/+$/, "");
+  const officialSumsUrl = customBase
+    ? `${customBase}/SHA256SUMS.txt`
+    : `${defaultBase}/SHA256SUMS.txt`;
+  const proxy = (process.env.GH_PROXY || "").replace(/\/+$/, "");
+  const allowMirror = process.env.MAIYULAO_ALLOW_MIRROR === "1";
+  const skipVerify = process.env.MAIYULAO_SKIP_VERIFY === "1";
+
+  const downloadUrls = [];
+  if (customBase) {
+    downloadUrls.push(`${customBase}/${asset}`);
+  } else {
+    if (proxy) {
+      downloadUrls.push(`${proxy}/${defaultBase}/${asset}`);
+    }
+    downloadUrls.push(`${defaultBase}/${asset}`);
+    if (allowMirror) {
+      downloadUrls.push(`https://gh-proxy.com/${defaultBase}/${asset}`);
+      downloadUrls.push(`https://ghfast.top/${defaultBase}/${asset}`);
+    }
+  }
+
   fs.mkdirSync(vendorDir, { recursive: true });
   const archivePath = path.join(vendorDir, asset);
   let verifyFailed = false;
@@ -312,24 +398,19 @@ async function resolveExpectedSha256() {
         `[maiyulao-cad] WARNING: Skipping SHA-256 verification because MAIYULAO_SKIP_VERIFY=1 is set!`
       );
     } else {
-      let expectedHash;
       try {
-        expectedHash = await resolveExpectedSha256();
-      } catch (err) {
+        const expectedHash = await resolveExpectedSha256(asset, officialSumsUrl, proxy);
+        const actualHash = await fileSha256(archivePath);
+        if (!HEX64_RE.test(actualHash) || actualHash !== expectedHash) {
+          throw new Error(
+            `SHA-256 mismatch for ${asset}: expected ${expectedHash}, got ${actualHash}. Refusing to extract!`
+          );
+        }
+        console.log(`[maiyulao-cad] SHA-256 verified: ${actualHash}`);
+      } catch (verifyErr) {
         verifyFailed = true;
-        throw new Error(
-          `SHA-256 verification failed: could not obtain official checksum for ${asset} (${err.message}). ` +
-            `Set MAIYULAO_SKIP_VERIFY=1 to bypass (unsafe).`
-        );
+        throw verifyErr;
       }
-      const actualHash = await fileSha256(archivePath);
-      if (actualHash !== expectedHash) {
-        verifyFailed = true;
-        throw new Error(
-          `SHA-256 mismatch for ${asset}: expected ${expectedHash}, got ${actualHash}. Refusing to extract!`
-        );
-      }
-      console.log(`[maiyulao-cad] SHA-256 verified: ${actualHash}`);
     }
 
     if (spec.ext === "tar.gz") {
@@ -350,7 +431,7 @@ async function resolveExpectedSha256() {
       );
     }
     fs.rmSync(archivePath, { force: true });
-    if (process.platform !== "win32" && fs.existsSync(binDest)) {
+    if (platform !== "win32" && fs.existsSync(binDest)) {
       fs.chmodSync(binDest, 0o755);
     }
     console.log(`[maiyulao-cad] Installed native binary -> ${binDest}`);
@@ -366,4 +447,19 @@ async function resolveExpectedSha256() {
         `  Or install via Cargo: cargo install maiyulao-cad --no-default-features --features cli`
     );
   }
-})();
+}
+
+if (require.main === module) {
+  runPostinstall();
+}
+
+module.exports = {
+  BUILTIN_SHA256,
+  TARGET_MAP,
+  WIN7_SPEC,
+  selectTargetSpec,
+  parseSha256Sums,
+  fileSha256,
+  resolveExpectedSha256,
+  runPostinstall,
+};

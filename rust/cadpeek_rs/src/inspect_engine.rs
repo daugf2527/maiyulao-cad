@@ -32,6 +32,15 @@ use crate::measure_search::*;
 // ---------------------------------------------------------------------------
 // Core inspect & stats implementations
 // ---------------------------------------------------------------------------
+#[inline]
+pub(crate) fn norm_coord(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
     inspect_impl_with_opts(path_str, layout_arg, auto_rotate, false)
 }
@@ -59,40 +68,65 @@ pub(crate) fn count_block_limits_rec(
     layer_states: &HashMap<String, LayerState>,
     depth: usize,
     stack: &mut Vec<String>,
-) -> (usize, usize) {
-    match check_block_expand(depth, block_name, stack) {
-        BlockExpandGuard::DepthExceeded => return (1, 0),
-        BlockExpandGuard::CycleDetected => return (0, 1),
-        BlockExpandGuard::EmptyName => return (0, 0),
-        BlockExpandGuard::Allow => {}
+    memo: &mut HashMap<(String, usize), (usize, usize)>,
+    steps: &mut usize,
+) -> (usize, usize, Option<usize>) {
+    const MAX_LIMIT_SCAN_STEPS: usize = 250_000;
+    if block_name.is_empty() {
+        return (0, 0, None);
     }
+    if depth >= MAX_BLOCK_DEPTH {
+        return (1, 0, None);
+    }
+    let key = block_name.to_ascii_lowercase();
+    if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
+        return (0, 1, Some(cycle_idx));
+    }
+    let rem = MAX_BLOCK_DEPTH - depth;
+    if let Some(&(t, c)) = memo.get(&(key.clone(), rem)) {
+        return (t, c, None);
+    }
+    if *steps >= MAX_LIMIT_SCAN_STEPS {
+        return (1, 0, None);
+    }
+    *steps += 1;
     let Some(br) = doc.block_records.get(block_name) else {
-        return (0, 0);
+        return (0, 0, None);
     };
-    stack.push(block_name.to_string());
+    let my_idx = stack.len();
+    stack.push(key.clone());
     let mut trunc = 0usize;
     let mut cycles = 0usize;
+    let mut min_cycle: Option<usize> = None;
     for &h in &br.entity_handles {
         let Some(e) = doc.get_entity(h) else {
             continue;
         };
         if !entity_is_visible(e, layer_states) {
             continue;
-        }
+        };
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (t, c) = count_block_limits_rec(
+            let (t, c, cyc) = count_block_limits_rec(
                 doc,
                 &ins.block_name,
                 layer_states,
                 depth + 1,
                 stack,
+                memo,
+                steps,
             );
-            trunc += t;
-            cycles += c;
+            trunc = trunc.saturating_add(t);
+            cycles = cycles.saturating_add(c);
+            if let Some(idx) = cyc {
+                min_cycle = Some(min_cycle.map_or(idx, |cur| cur.min(idx)));
+            }
         }
     }
     stack.pop();
-    (trunc, cycles)
+    if *steps < MAX_LIMIT_SCAN_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
+        memo.insert((key, rem), (trunc, cycles));
+    }
+    (trunc, cycles, min_cycle.filter(|&idx| idx < my_idx))
 }
 
 pub(crate) fn count_block_limits(
@@ -101,13 +135,23 @@ pub(crate) fn count_block_limits(
     layer_states: &HashMap<String, LayerState>,
 ) -> (usize, usize) {
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
+    let mut memo: HashMap<(String, usize), (usize, usize)> = HashMap::new();
+    let mut steps = 0usize;
     let mut trunc = 0usize;
     let mut cycles = 0usize;
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (t, c) = count_block_limits_rec(doc, &ins.block_name, layer_states, 0, &mut stack);
-            trunc += t;
-            cycles += c;
+            let (t, c, _) = count_block_limits_rec(
+                doc,
+                &ins.block_name,
+                layer_states,
+                0,
+                &mut stack,
+                &mut memo,
+                &mut steps,
+            );
+            trunc = trunc.saturating_add(t);
+            cycles = cycles.saturating_add(c);
         }
     }
     (trunc, cycles)
@@ -290,19 +334,19 @@ fn inspect_with_rows(
             .unwrap_or(true)
     }
 
-    fn eff_entity_aci(
-        e: &EntityType,
+    fn resolve_effective_entity_color(
+        color: Color,
         eff_layer: &str,
         layer_states: &HashMap<String, LayerState>,
-        parent_aci: u16,
-    ) -> u16 {
-        match e.common().color {
-            Color::ByLayer => layer_states
-                .get(&eff_layer.to_ascii_lowercase())
-                .map(|ls| ls.aci)
-                .unwrap_or(7),
-            Color::ByBlock => parent_aci,
-            c => c.index().unwrap_or(7),
+        parent_color: (u16, Option<[u8; 3]>),
+    ) -> (u16, Option<[u8; 3]>) {
+        match color {
+            Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+            Color::ByBlock | Color::Index(0) => parent_color,
+            Color::ByLayer | Color::None => crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
+                .map(|ls| (ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
+                .unwrap_or((7, None)),
+            Color::Index(idx) => (u16::from(idx), None),
         }
     }
 
@@ -314,6 +358,7 @@ fn inspect_with_rows(
         tb: &acadrust::entities::Table,
         ly: &str,
         aci: u16,
+        rgb: Option<[u8; 3]>,
         mat: [f64; 6],
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
         xclip_index: &crate::scene_ir::XClipIndex,
@@ -325,7 +370,6 @@ fn inspect_with_rows(
         out_tables: &mut Vec<NativeTableItem>,
         non_finite_table_count: &mut usize,
     ) {
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let handle_str = Some(format!("{:X}", tb.common.handle.value()));
         let raw_bb = entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false)
             .unwrap_or((tb.insertion_point.x, tb.insertion_point.y, tb.insertion_point.x, tb.insertion_point.y));
@@ -435,6 +479,7 @@ fn inspect_with_rows(
                         etype: "ACAD_TABLE_CELL".to_string(),
                         layer: ly.to_string(),
                         aci,
+                        rgb,
                         height: 0.0,
                         handle: handle_str.clone(),
                         visual_bbox: None,
@@ -526,6 +571,7 @@ fn inspect_with_rows(
                     etype: "ACAD_TABLE_FIELD".to_string(),
                     layer: ly.to_string(),
                     aci,
+                    rgb,
                     height: 0.0,
                     handle: handle_str.clone(),
                     visual_bbox: None,
@@ -549,6 +595,7 @@ fn inspect_with_rows(
                     etype: "ACAD_TABLE_FIELD".to_string(),
                     layer: ly.to_string(),
                     aci,
+                    rgb,
                     height: 0.0,
                     handle: handle_str.clone(),
                     visual_bbox: None,
@@ -575,7 +622,12 @@ fn inspect_with_rows(
                 source: "acad_table",
                 layer: ly.to_string(),
                 table_title: first_row_title,
-                bbox: [r2(bb.0), r2(bb.1), r2(bb.2), r2(bb.3)],
+                bbox: [
+                    norm_coord(bb.0),
+                    norm_coord(bb.1),
+                    norm_coord(bb.2),
+                    norm_coord(bb.3),
+                ],
                 row_count: n_rows_usize,
                 col_count: n_cols_usize,
                 cell_count,
@@ -603,7 +655,7 @@ fn inspect_with_rows(
         anno_active_scale_name: &str,
         parent_mat: [f64; 6],
         parent_layer: &str,
-        parent_aci: u16,
+        parent_color: (u16, Option<[u8; 3]>),
         clips: &[crate::scene_ir::ActiveClip],
         do_rot: bool,
         cos_a: f64,
@@ -620,17 +672,19 @@ fn inspect_with_rows(
         proxy_banners_filtered: &mut usize,
         minsert_cells_truncated: &mut usize,
         table_non_finite_bbox_count: &mut usize,
+        visit_budget: &mut usize,
     ) {
-        if depth > MAX_BLOCK_DEPTH
+        if *visit_budget == 0
+            || depth > MAX_BLOCK_DEPTH
             || bname.is_empty()
             || stack.iter().any(|s| s.eq_ignore_ascii_case(bname))
         {
             return;
         }
+        *visit_budget -= 1;
         let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
             return;
         };
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let sc = affine_scale_est(parent_mat);
         let in_clip = |wx: f64, wy: f64| -> bool {
             clips.iter().all(|clip| clip.passes(wx, wy))
@@ -658,7 +712,8 @@ fn inspect_with_rows(
                 parent_mat
             };
             let ly = eff_ly.to_string();
-            let aci = eff_entity_aci(be, eff_ly, layer_states, parent_aci);
+            let (aci, rgb) =
+                resolve_effective_entity_color(be.common().color, eff_ly, layer_states, parent_color);
             let h_hex = Some(format!("{:X}", be.common().handle.value()));
             match be {
                 EntityType::Text(t) => {
@@ -695,7 +750,8 @@ fn inspect_with_rows(
                             etype: "TEXT".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(t.height * sc),
+                            rgb,
+                            height: norm_coord(t.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
                         });
@@ -732,7 +788,8 @@ fn inspect_with_rows(
                             etype: "MTEXT".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(m.height * sc),
+                            rgb,
+                            height: norm_coord(m.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
                         });
@@ -767,7 +824,8 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
-                                    height: r2(att.height * sc),
+                                    rgb,
+                                    height: norm_coord(att.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
                                 });
@@ -812,7 +870,8 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
-                                    height: r2(attdef.height * sc),
+                                    rgb,
+                                    height: norm_coord(attdef.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
                                 });
@@ -850,7 +909,8 @@ fn inspect_with_rows(
                                 etype: "MULTILEADER".to_string(),
                                 layer: ly,
                                 aci,
-                                height: r2(ml.context.text_height * sc),
+                                rgb,
+                                height: norm_coord(ml.context.text_height * sc),
                                 handle: h_hex,
                                 visual_bbox: None,
                             });
@@ -872,6 +932,7 @@ fn inspect_with_rows(
                                 etype: "TOLERANCE".to_string(),
                                 layer: ly,
                                 aci,
+                                rgb,
                                 height: 0.0,
                                 handle: h_hex,
                                 visual_bbox: None,
@@ -887,6 +948,7 @@ fn inspect_with_rows(
                         tb,
                         &ly,
                         aci,
+                        rgb,
                         parent_mat,
                         blk_bboxes,
                         xclip_index,
@@ -974,6 +1036,12 @@ fn inspect_with_rows(
                                     cos_a,
                                     sin_a,
                                 );
+                                let (att_aci, att_rgb) = resolve_effective_entity_color(
+                                    att.common.color,
+                                    att_ly,
+                                    layer_states,
+                                    (aci, rgb),
+                                );
                                 out_texts.push(TextItem {
                                     x: rx,
                                     y: ry,
@@ -982,8 +1050,9 @@ fn inspect_with_rows(
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_string(),
-                                    aci: eff_entity_aci(be, att_ly, layer_states, aci),
-                                    height: r2(att.height * sc),
+                                    aci: att_aci,
+                                    rgb: att_rgb,
+                                    height: norm_coord(att.height * sc),
                                     handle: att_h,
                                     visual_bbox: vb,
                                 });
@@ -1026,7 +1095,7 @@ fn inspect_with_rows(
                             anno_active_scale_name,
                             next_mat,
                             &ly,
-                            aci,
+                            (aci, rgb),
                             &next_clips,
                             do_rot,
                             cos_a,
@@ -1043,6 +1112,7 @@ fn inspect_with_rows(
                             proxy_banners_filtered,
                             minsert_cells_truncated,
                             table_non_finite_bbox_count,
+                            visit_budget,
                         );
                     }
                 }
@@ -1078,7 +1148,8 @@ fn inspect_with_rows(
                                         etype: p_etype.to_string(),
                                         layer: ly.clone(),
                                         aci,
-                                        height: r2((th * sc).abs()),
+                                        rgb,
+                                        height: norm_coord((th * sc).abs()),
                                         handle: h_hex.clone(),
                                         visual_bbox: None,
                                     });
@@ -1093,8 +1164,8 @@ fn inspect_with_rows(
         stack.pop();
     }
 
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
+    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
     let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
     for &e in ordered_ents.iter() {
@@ -1153,7 +1224,7 @@ fn inspect_with_rows(
                         anno_active_scale_name.as_str(),
                         vp_mat,
                         "",
-                        7,
+                        (7, None),
                         &vp_clips,
                         do_rot,
                         cos_a,
@@ -1170,6 +1241,7 @@ fn inspect_with_rows(
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
                         &mut table_non_finite_bbox_count,
+                        &mut blk_visit_budget,
                     );
                 }
             }
@@ -1190,7 +1262,8 @@ fn inspect_with_rows(
         visible_entities += 1;
         let dt = dxftype_name(e);
         let ly = e.common().layer.clone();
-        let aci = entity_aci_rs(e, &layer_states);
+        let (aci, rgb) =
+            resolve_effective_entity_color(e.common().color, &ly, &layer_states, (7, None));
         let h_hex_str = format!("{:X}", e.common().handle.value());
         *entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *layers_counts.entry(ly.clone()).or_insert(0) += 1;
@@ -1242,7 +1315,8 @@ fn inspect_with_rows(
                         etype: "TEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(eff_h),
+                        rgb,
+                        height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -1281,7 +1355,8 @@ fn inspect_with_rows(
                         etype: "MTEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(eff_h),
+                        rgb,
+                        height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -1311,7 +1386,8 @@ fn inspect_with_rows(
                             etype: "MULTILEADER".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(ml.context.text_height),
+                            rgb,
+                            height: norm_coord(ml.context.text_height),
                             handle: Some(h_hex_str),
                             visual_bbox: None,
                         });
@@ -1358,6 +1434,7 @@ fn inspect_with_rows(
                     tb,
                     &ly,
                     aci,
+                    rgb,
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     &blk_bboxes,
                     &xclip_index,
@@ -1387,6 +1464,7 @@ fn inspect_with_rows(
                         etype: "TOLERANCE".to_string(),
                         layer: ly,
                         aci,
+                        rgb,
                         height: 0.0,
                         handle: Some(h_hex_str),
                         visual_bbox: None,
@@ -1428,6 +1506,12 @@ fn inspect_with_rows(
                             cos_a,
                             sin_a,
                         );
+                        let (att_aci, att_rgb) = resolve_effective_entity_color(
+                            att.common.color,
+                            att_ly,
+                            &layer_states,
+                            (aci, rgb),
+                        );
                         texts.push(TextItem {
                             x: rx,
                             y: ry,
@@ -1436,8 +1520,9 @@ fn inspect_with_rows(
                             text: txt,
                             etype: "ATTRIB".to_string(),
                             layer: att_ly.to_owned(),
-                            aci,
-                            height: r2(att.height),
+                            aci: att_aci,
+                            rgb: att_rgb,
+                            height: norm_coord(att.height),
                             handle: Some(att_h),
                             visual_bbox: vb,
                         });
@@ -1475,7 +1560,7 @@ fn inspect_with_rows(
                         anno_active_scale_name.as_str(),
                         mat,
                         &ly,
-                        aci,
+                        (aci, rgb),
                         top_clips.as_slice(),
                         do_rot,
                         cos_a,
@@ -1492,6 +1577,7 @@ fn inspect_with_rows(
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
                         &mut table_non_finite_bbox_count,
+                        &mut blk_visit_budget,
                     );
                 }
             }
@@ -1581,7 +1667,8 @@ fn inspect_with_rows(
                                     etype: p_etype.to_string(),
                                     layer: ly.clone(),
                                     aci,
-                                    height: r2(th.abs()),
+                                    rgb,
+                                    height: norm_coord(th.abs()),
                                     handle: Some(h_hex_str.clone()),
                                     visual_bbox: None,
                                 });
@@ -1731,8 +1818,9 @@ fn inspect_with_rows(
                         text: txt.to_string(),
                         etype: se.etype.clone(),
                         layer: se.layer.clone(),
-                        aci: 7,
-                        height: r2(se.height),
+                        aci: if se.aci == 0 { 7 } else { se.aci },
+                        rgb: se.rgb,
+                        height: norm_coord(se.height),
                         handle: if h_upper.is_empty() {
                             None
                         } else {
@@ -2029,14 +2117,14 @@ fn inspect_with_rows(
         for row in &mut tr {
             let (wx, wy) = rot_xy(row.x_min, row.y, icos, isin);
             let (wx2, _) = rot_xy(row.x_max, row.y, icos, isin);
-            row.y = r2(wy);
-            row.x_min = r2(wx.min(wx2));
-            row.x_max = r2(wx.max(wx2));
+            row.y = norm_coord(wy);
+            row.x_min = norm_coord(wx.min(wx2));
+            row.x_max = norm_coord(wx.max(wx2));
         }
         for v in &mut vl {
             let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
-            v.x = r2(wx);
-            v.y = r2(wy);
+            v.x = norm_coord(wx);
+            v.y = norm_coord(wy);
             v.bbox = rot_bbox_aabb(v.bbox, icos, isin);
         }
         for g in &mut gt {
@@ -2050,8 +2138,8 @@ fn inspect_with_rows(
         }
         for c in &mut cc {
             let (wx, wy) = rot_xy(c.x, c.y, icos, isin);
-            c.x = r2(wx);
-            c.y = r2(wy);
+            c.x = norm_coord(wx);
+            c.y = norm_coord(wy);
             c.bbox = rot_bbox_aabb(c.bbox, icos, isin);
         }
         (
@@ -2170,7 +2258,12 @@ fn inspect_with_rows(
                     ps_boxes.push(eb);
                 }
                 let ply = pe.common().layer.clone();
-                let paci = entity_aci_rs(pe, &layer_states);
+                let (paci, prgb) = resolve_effective_entity_color(
+                    pe.common().color,
+                    &ply,
+                    &layer_states,
+                    (7, None),
+                );
                 let ph_hex = format!("{:X}", pe.common().handle.value());
                 match pe {
                     EntityType::Text(t) => {
@@ -2192,15 +2285,16 @@ fn inspect_with_rows(
                                 0.0,
                             );
                             ps_texts.push(TextItem {
-                                x: r2(ox),
-                                y: r2(oy),
+                                x: norm_coord(ox),
+                                y: norm_coord(oy),
                                 cx: cox,
                                 cy: coy,
                                 text: txt,
                                 etype: "TEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
-                                height: r2(t.height),
+                                rgb: prgb,
+                                height: norm_coord(t.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
                             });
@@ -2222,15 +2316,16 @@ fn inspect_with_rows(
                                 0.0,
                             );
                             ps_texts.push(TextItem {
-                                x: r2(m.insertion_point.x),
-                                y: r2(m.insertion_point.y),
+                                x: norm_coord(m.insertion_point.x),
+                                y: norm_coord(m.insertion_point.y),
                                 cx: cox,
                                 cy: coy,
                                 text: txt,
                                 etype: "MTEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
-                                height: r2(m.height),
+                                rgb: prgb,
+                                height: norm_coord(m.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
                             });
@@ -2244,6 +2339,7 @@ fn inspect_with_rows(
                             tb,
                             &ply,
                             paci,
+                            prgb,
                             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                             &blk_bboxes,
                             &xclip_index,
@@ -2278,16 +2374,23 @@ fn inspect_with_rows(
                                     1.0,
                                     0.0,
                                 );
+                                let (att_aci, att_rgb) = resolve_effective_entity_color(
+                                    att.common.color,
+                                    att_ly,
+                                    &layer_states,
+                                    (paci, prgb),
+                                );
                                 ps_texts.push(TextItem {
-                                    x: r2(ox),
-                                    y: r2(oy),
+                                    x: norm_coord(ox),
+                                    y: norm_coord(oy),
                                     cx: ox,
                                     cy: oy,
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_owned(),
-                                    aci: paci,
-                                    height: r2(att.height),
+                                    aci: att_aci,
+                                    rgb: att_rgb,
+                                    height: norm_coord(att.height),
                                     handle: Some(ph_hex.clone()),
                                     visual_bbox: vb,
                                 });
@@ -2325,7 +2428,7 @@ fn inspect_with_rows(
                                 anno_active_scale_name.as_str(),
                                 mat,
                                 &ply,
-                                paci,
+                                (paci, prgb),
                                 ps_clips.as_slice(),
                                 false,
                                 1.0,
@@ -2342,6 +2445,7 @@ fn inspect_with_rows(
                                 &mut ps_banners_filtered,
                                 &mut minsert_cells_truncated,
                                 &mut table_non_finite_bbox_count,
+                                &mut blk_visit_budget,
                             );
                         }
                     }
@@ -2615,12 +2719,29 @@ fn inspect_with_rows(
     }
     if probe.invalid_entities > 0 {
         warning_counts.insert("invalid_coordinates".to_string(), probe.invalid_entities);
-        if !probe.invalid_entity_samples.is_empty() {
-            warning_samples.insert(
-                "invalid_coordinates".to_string(),
-                probe.invalid_entity_samples.clone(),
-            );
+        let invalid_samples = probe.clean_invalid_entity_samples();
+        if !invalid_samples.is_empty() {
+            warning_samples.insert("invalid_coordinates".to_string(), invalid_samples);
         }
+    }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        warning_counts.insert("unresolved_block_records".to_string(), unresolved_br);
+    }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        warning_counts.insert("degenerate_entities_dropped".to_string(), degen_dropped);
+        let degen_samples = probe.degenerate_entity_samples();
+        if !degen_samples.is_empty() {
+            warning_samples.insert("degenerate_entities_dropped".to_string(), degen_samples);
+        }
+    }
+    let missing_xrefs_cnt = xref_status
+        .iter()
+        .filter(|x| !x.found && !x.blocked_by_sandbox)
+        .count();
+    if missing_xrefs_cnt > 0 {
+        warning_counts.insert("missing_xrefs".to_string(), missing_xrefs_cnt);
     }
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
@@ -2679,6 +2800,12 @@ fn inspect_with_rows(
     }
     if probe.invalid_entities > 0 {
         degraded_reasons.push(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    if degen_dropped > 0 {
+        degraded_reasons.push(format!("degenerate_entities_dropped({degen_dropped})"));
+    }
+    if missing_xrefs_cnt > 0 {
+        degraded_reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs_cnt));
     }
     if depth_truncated_count > 0 {
         degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));
@@ -3761,6 +3888,7 @@ pub(crate) fn collect_stitched_with<T>(
             etype: "STITCHED_TOKEN".to_string(),
             layer: first.layer.clone(),
             aci: first.aci,
+            rgb: first.rgb,
             height: first.height,
             handle: first.handle.clone(),
             visual_bbox: stitched_vb,
@@ -3829,8 +3957,8 @@ pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextIt
         (b.x, b.y, b.handle.as_deref().unwrap_or_default()),
     ));
     for t in &mut texts {
-        t.x = (t.x * 100.0).round() / 100.0;
-        t.y = (t.y * 100.0).round() / 100.0;
+        t.x = norm_coord(t.x);
+        t.y = norm_coord(t.y);
     }
     (texts, stitched_added)
 }
@@ -3889,7 +4017,6 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
         }
     });
     let y_tol = (med_h * 0.65).max(1e-12);
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
     for it in sorted {
@@ -3931,9 +4058,9 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
                     .collect::<Vec<_>>()
                     .join("  |  ");
                 rows.push(TextRowItem {
-                    y: r2(gy),
-                    x_min: r2(x_min),
-                    x_max: r2(x_max),
+                    y: norm_coord(gy),
+                    x_min: norm_coord(x_min),
+                    x_max: norm_coord(x_max),
                     line,
                 });
                 start = i + 1;
@@ -3968,7 +4095,6 @@ pub(crate) fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabe
     let med_single_h = single_hs.get(single_hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
     let mut used = vec![false; singles.len()];
     let mut out = Vec::new();
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     for i in 0..singles.len() {
         if used[i] {
@@ -4015,9 +4141,14 @@ pub(crate) fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabe
                     }
                     out.push(VerticalLabelItem {
                         text: label,
-                        x: r2(0.5 * (xmin + xmax)),
-                        y: r2(0.5 * (ymin + ymax)),
-                        bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+                        x: norm_coord(0.5 * (xmin + xmax)),
+                        y: norm_coord(0.5 * (ymin + ymax)),
+                        bbox: [
+                            norm_coord(xmin),
+                            norm_coord(ymin),
+                            norm_coord(xmax),
+                            norm_coord(ymax),
+                        ],
                         char_count: run.len(),
                         layer: singles[run[0]].layer.clone(),
                     });
@@ -4319,7 +4450,6 @@ pub(crate) fn extract_callout_clusters_from_parts(
         }
     }
 
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut visited = vec![false; n];
     let mut out = Vec::new();
     for i in 0..n {
@@ -4380,9 +4510,14 @@ pub(crate) fn extract_callout_clusters_from_parts(
         out.push(CalloutClusterItem {
             text,
             lines,
-            x: r2(0.5 * (xmin + xmax)),
-            y: r2(0.5 * (ymin + ymax)),
-            bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+            x: norm_coord(0.5 * (xmin + xmax)),
+            y: norm_coord(0.5 * (ymin + ymax)),
+            bbox: [
+                norm_coord(xmin),
+                norm_coord(ymin),
+                norm_coord(xmax),
+                norm_coord(ymax),
+            ],
             handles,
             layers,
             has_leader_bar: chain_has_bar,

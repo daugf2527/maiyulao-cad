@@ -594,9 +594,7 @@ impl RichPrimitive {
             }
             Self::PositionedText(d) => {
                 let h = d.height_world.abs().max(1e-4);
-                let w = (d.text.chars().count().max(2) as f64)
-                    * h
-                    * d.width_factor.abs().clamp(0.4, 2.0);
+                let w = crate::estimate_cad_text_width(&d.text, h, d.width_factor);
                 let pad = w.max(h * 2.0);
                 push(d.anchor_world[0] - pad, d.anchor_world[1] - pad);
                 push(d.anchor_world[0] + pad, d.anchor_world[1] + pad);

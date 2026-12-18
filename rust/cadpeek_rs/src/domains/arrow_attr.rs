@@ -36,12 +36,14 @@ pub struct AnnotationAttribution {
     pub distance: Option<f64>,
 }
 
+#[inline]
 fn r2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    cad_kernel::ScaleContext::round_sig12(v)
 }
 
+#[inline]
 fn r3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    cad_kernel::ScaleContext::round_sig12(v)
 }
 
 use crate::dist_pt_seg;
@@ -175,7 +177,11 @@ struct SolidArrowHead {
 
 /// Detect whether a 3- or 4-vertex `SOLID` forms a sharp arrowhead triangle.
 /// Returns `(tip_xy, base_mid_xy, length)`.
-fn detect_solid_arrowhead(pts_raw: [[f64; 2]; 4]) -> Option<([f64; 2], [f64; 2], f64)> {
+fn detect_solid_arrowhead(
+    pts_raw: [[f64; 2]; 4],
+    geom_eps: f64,
+    coinc_tol: f64,
+) -> Option<([f64; 2], [f64; 2], f64)> {
     // Deduplicate near-identical corners (3-point SOLID repeats the 3rd/4th corner).
     let mut uniq: Vec<[f64; 2]> = Vec::with_capacity(4);
     for p in pts_raw {
@@ -184,7 +190,7 @@ fn detect_solid_arrowhead(pts_raw: [[f64; 2]; 4]) -> Option<([f64; 2], [f64; 2],
         }
         if !uniq
             .iter()
-            .any(|q| (p[0] - q[0]).hypot(p[1] - q[1]) <= 1e-6)
+            .any(|q| (p[0] - q[0]).hypot(p[1] - q[1]) <= coinc_tol)
         {
             uniq.push(p);
         }
@@ -201,7 +207,7 @@ fn detect_solid_arrowhead(pts_raw: [[f64; 2]; 4]) -> Option<([f64; 2], [f64; 2],
         let l1 = (q[0] - p[0]).hypot(q[1] - p[1]);
         let l2 = (r[0] - p[0]).hypot(r[1] - p[1]);
         let base = (r[0] - q[0]).hypot(r[1] - q[1]);
-        if l1 <= 1e-6 || l2 <= 1e-6 || base <= 1e-6 {
+        if l1 <= geom_eps || l2 <= geom_eps || base <= geom_eps {
             continue;
         }
         let leg_avg = 0.5 * (l1 + l2);
@@ -223,15 +229,7 @@ fn detect_solid_arrowhead(pts_raw: [[f64; 2]; 4]) -> Option<([f64; 2], [f64; 2],
 }
 
 fn text_approx_width(txt: &str, h: f64) -> f64 {
-    let mut units = 0.0_f64;
-    for ch in txt.chars() {
-        if ch.is_ascii() {
-            units += 0.65;
-        } else {
-            units += 1.05;
-        }
-    }
-    (units * h).max(h)
+    crate::estimate_cad_text_width(txt, h, 1.0).max(h.abs())
 }
 
 /// Extract universal leader & hand-drawn arrow attributions from an already-loaded `CadDocument`.
@@ -263,6 +261,10 @@ pub fn extract_arrow_attributions_from_doc(
 
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
     let scale_ctx = DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
+    let geom_eps = scale_ctx.geom_eps();
+    let coinc_tol = scale_ctx.coincident_tol();
+    let col_tol = scale_ctx.collinear_tol();
+    let min_text_h = (scale_ctx.median_text_h * 0.5).max(geom_eps);
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(file_str)));
 
     let mut targets: Vec<TargetPrimitive> = Vec::new();
@@ -297,6 +299,7 @@ pub fn extract_arrow_attributions_from_doc(
         doc: &CadDocument,
         ins: &acadrust::entities::Insert,
         parent_mat: [f64; 6],
+        parent_layer: &str,
         depth: usize,
         stack: &mut Vec<String>,
         layer_states: &HashMap<String, crate::LayerState>,
@@ -304,37 +307,27 @@ pub fn extract_arrow_attributions_from_doc(
         cos_a: f64,
         sin_a: f64,
         rad: f64,
+        geom_eps: f64,
         top_handle: &str,
         top_layer: &str,
         targets: &mut Vec<TargetPrimitive>,
         nodes: &mut Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
         acc_bb: &mut Option<[f64; 4]>,
     ) {
-        if depth >= 6 {
-            return;
-        }
-        if crate::check_block_expand(depth, &ins.block_name, stack)
-            != crate::BlockExpandGuard::Allow
+        if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+            != cad_kernel::BlockExpandGuard::Allow
         {
             return;
         }
         let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
             return;
         };
-        let local_mat =
-            crate::transform::Mat4::from_insert_cell(ins, br.base_point, 0, 0, None).to_affine2d();
-        let cur = cad_kernel::compose_mat2d(parent_mat, local_mat);
-
-        let xf_pt = |x: f64, y: f64| -> [f64; 2] {
-            let wx = cur[0] * x + cur[1] * y + cur[4];
-            let wy = cur[2] * x + cur[3] * y + cur[5];
-            if do_rot {
-                let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
-                [rx, ry]
-            } else {
-                [wx, wy]
-            }
-        };
+        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+            ins,
+            cad_kernel::block_base_point(doc, &ins.block_name),
+            None,
+            cad_kernel::MAX_MINSERT_DIM,
+        );
 
         fn emit_shape(
             top_handle: &str,
@@ -365,108 +358,171 @@ pub fn extract_arrow_attributions_from_doc(
             nodes.push(GeomWithData::new(env, idx));
         }
 
-        let col_x = cur[0].hypot(cur[2]);
-        let col_y = cur[1].hypot(cur[3]);
-        let det = cur[0] * cur[3] - cur[1] * cur[2];
-        let uniform_pos = col_x > 1e-9
-            && col_y > 1e-9
-            && (col_x - col_y).abs() <= 1e-3 * col_x.max(col_y)
-            && det > 0.0;
-        let mat_rot = cur[2].atan2(cur[0]);
+        stack.push(ins.block_name.clone());
+        for cell in cells.into_iter().take(256) {
+            let cur = cad_kernel::compose_mat2d(parent_mat, cell.mat2d());
+            let xf_pt = |x: f64, y: f64| -> [f64; 2] {
+                let wx = cur[0] * x + cur[1] * y + cur[4];
+                let wy = cur[2] * x + cur[3] * y + cur[5];
+                if do_rot {
+                    let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
+                    [rx, ry]
+                } else {
+                    [wx, wy]
+                }
+            };
+            let col_x = cur[0].hypot(cur[2]);
+            let col_y = cur[1].hypot(cur[3]);
+            let det = cur[0] * cur[3] - cur[1] * cur[2];
+            let uniform_pos = col_x > 1e-9
+                && col_y > 1e-9
+                && (col_x - col_y).abs() <= 1e-3 * col_x.max(col_y)
+                && det > 0.0;
+            let mat_rot = cur[2].atan2(cur[0]);
 
-        stack.push(ins.block_name.to_ascii_uppercase());
-        for &eh in &br.entity_handles {
-            let Some(be) = doc.get_entity(eh) else {
-                continue;
-            };
-            let visible = if be.common().layer == "0" {
-                !be.common().invisible
-            } else {
-                entity_is_visible(be, layer_states)
-            };
-            if !visible {
-                continue;
-            }
-            match be {
-                EntityType::Line(ln) => {
-                    let a = xf_pt(ln.start.x, ln.start.y);
-                    let b = xf_pt(ln.end.x, ln.end.y);
-                    if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6 {
-                        emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(a, b));
-                    }
+            for &eh in &br.entity_handles {
+                let Some(be) = doc.get_entity(eh) else {
+                    continue;
+                };
+                let child_eff_ly = cad_kernel::effective_child_layer(
+                    be.common().layer.as_str(),
+                    parent_layer,
+                    depth + 1,
+                );
+                let visible = !be.common().invisible
+                    && layer_states
+                        .get(&child_eff_ly.to_ascii_lowercase())
+                        .map(|ls| ls.visible)
+                        .unwrap_or(true);
+                if !visible {
+                    continue;
                 }
-                EntityType::LwPolyline(lp) => {
-                    let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
-                        .into_iter()
-                        .map(|[wx, wy]| xf_pt(wx, wy))
-                        .collect();
-                    if pts.len() >= 2 {
-                        for win in pts.windows(2) {
-                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
-                                emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(win[0], win[1]));
-                            }
-                        }
-                        if lp.is_closed && pts.len() >= 3 {
-                            let first = pts[0];
-                            let last = *pts.last().unwrap();
-                            if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6 {
-                                emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(last, first));
-                            }
+                match be {
+                    EntityType::Line(ln) => {
+                        let a = xf_pt(ln.start.x, ln.start.y);
+                        let b = xf_pt(ln.end.x, ln.end.y);
+                        if (b[0] - a[0]).hypot(b[1] - a[1]) > geom_eps {
+                            emit_shape(
+                                top_handle,
+                                top_layer,
+                                targets,
+                                nodes,
+                                acc_bb,
+                                TargetShape::Segment(a, b),
+                            );
                         }
                     }
-                }
-                EntityType::Polyline2D(p2) => {
-                    let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
-                        .into_iter()
-                        .map(|[wx, wy]| xf_pt(wx, wy))
-                        .collect();
-                    let closed = p2.flags.is_closed();
-                    if pts.len() >= 2 {
-                        for win in pts.windows(2) {
-                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
-                                emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(win[0], win[1]));
-                            }
-                        }
-                        if closed && pts.len() >= 3 {
-                            let first = pts[0];
-                            let last = *pts.last().unwrap();
-                            if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6 {
-                                emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(last, first));
-                            }
-                        }
-                    }
-                }
-                EntityType::Circle(c) => {
-                    let ([cx, cy], r) = crate::wcs_view::circle_wcs(c);
-                    if r > 1e-6 {
-                        if uniform_pos {
-                            let center = xf_pt(cx, cy);
-                            let r_w = r * 0.5 * (col_x + col_y);
-                            if r_w > 1e-6 {
-                                emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Circle(center, r_w));
-                            }
-                        } else {
-                            let n = 24usize;
-                            let mut prev = xf_pt(cx + r, cy);
-                            for k in 1..=n {
-                                let ang = (k as f64) * std::f64::consts::TAU / (n as f64);
-                                let cur_p = xf_pt(cx + r * ang.cos(), cy + r * ang.sin());
-                                if (cur_p[0] - prev[0]).hypot(cur_p[1] - prev[1]) > 1e-6 {
-                                    emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(prev, cur_p));
+                    EntityType::LwPolyline(lp) => {
+                        let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
+                            .into_iter()
+                            .map(|[wx, wy]| xf_pt(wx, wy))
+                            .collect();
+                        if pts.len() >= 2 {
+                            for win in pts.windows(2) {
+                                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
+                                    emit_shape(
+                                        top_handle,
+                                        top_layer,
+                                        targets,
+                                        nodes,
+                                        acc_bb,
+                                        TargetShape::Segment(win[0], win[1]),
+                                    );
                                 }
-                                prev = cur_p;
+                            }
+                            if lp.is_closed && pts.len() >= 3 {
+                                let first = pts[0];
+                                let last = *pts.last().unwrap();
+                                if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                    emit_shape(
+                                        top_handle,
+                                        top_layer,
+                                        targets,
+                                        nodes,
+                                        acc_bb,
+                                        TargetShape::Segment(last, first),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                EntityType::Arc(a) => {
-                    let w_arc = crate::wcs_view::arc_wcs(a);
-                    if w_arc.radius > 1e-6 {
-                        if uniform_pos && w_arc.wcs_angles.is_some() {
-                            let (w_sa, w_ea) = w_arc.wcs_angles.unwrap();
-                            let center = xf_pt(w_arc.center[0], w_arc.center[1]);
-                            let r_w = w_arc.radius * 0.5 * (col_x + col_y);
-                            if r_w > 1e-6 {
+                    EntityType::Polyline2D(p2) => {
+                        let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
+                            .into_iter()
+                            .map(|[wx, wy]| xf_pt(wx, wy))
+                            .collect();
+                        let closed = p2.flags.is_closed();
+                        if pts.len() >= 2 {
+                            for win in pts.windows(2) {
+                                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
+                                    emit_shape(
+                                        top_handle,
+                                        top_layer,
+                                        targets,
+                                        nodes,
+                                        acc_bb,
+                                        TargetShape::Segment(win[0], win[1]),
+                                    );
+                                }
+                            }
+                            if closed && pts.len() >= 3 {
+                                let first = pts[0];
+                                let last = *pts.last().unwrap();
+                                if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                    emit_shape(
+                                        top_handle,
+                                        top_layer,
+                                        targets,
+                                        nodes,
+                                        acc_bb,
+                                        TargetShape::Segment(last, first),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    EntityType::Circle(c) => {
+                        let ([cx, cy], r) = crate::wcs_view::circle_wcs(c);
+                        let r_w = r * 0.5 * (col_x + col_y);
+                        if r_w > geom_eps {
+                            if uniform_pos {
+                                let center = xf_pt(cx, cy);
+                                emit_shape(
+                                    top_handle,
+                                    top_layer,
+                                    targets,
+                                    nodes,
+                                    acc_bb,
+                                    TargetShape::Circle(center, r_w),
+                                );
+                            } else {
+                                let n = 24usize;
+                                let mut prev = xf_pt(cx + r, cy);
+                                for k in 1..=n {
+                                    let ang = (k as f64) * std::f64::consts::TAU / (n as f64);
+                                    let cur_p = xf_pt(cx + r * ang.cos(), cy + r * ang.sin());
+                                    if (cur_p[0] - prev[0]).hypot(cur_p[1] - prev[1]) > geom_eps {
+                                        emit_shape(
+                                            top_handle,
+                                            top_layer,
+                                            targets,
+                                            nodes,
+                                            acc_bb,
+                                            TargetShape::Segment(prev, cur_p),
+                                        );
+                                    }
+                                    prev = cur_p;
+                                }
+                            }
+                        }
+                    }
+                    EntityType::Arc(a) => {
+                        let w_arc = crate::wcs_view::arc_wcs(a);
+                        let r_w = w_arc.radius * 0.5 * (col_x + col_y);
+                        if r_w > geom_eps {
+                            if uniform_pos && w_arc.wcs_angles.is_some() {
+                                let (w_sa, w_ea) = w_arc.wcs_angles.unwrap();
+                                let center = xf_pt(w_arc.center[0], w_arc.center[1]);
                                 let extra_rot = mat_rot + if do_rot { rad } else { 0.0 };
                                 emit_shape(
                                     top_handle,
@@ -481,41 +537,50 @@ pub fn extract_arrow_attributions_from_doc(
                                         w_ea + extra_rot,
                                     ),
                                 );
-                            }
-                        } else {
-                            let pts: Vec<[f64; 2]> = crate::wcs_view::sample_arc_wcs(a, 4, 24)
-                                .into_iter()
-                                .map(|[px, py]| xf_pt(px, py))
-                                .collect();
-                            for win in pts.windows(2) {
-                                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
-                                    emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(win[0], win[1]));
+                            } else {
+                                let pts: Vec<[f64; 2]> = crate::wcs_view::sample_arc_wcs(a, 4, 24)
+                                    .into_iter()
+                                    .map(|[px, py]| xf_pt(px, py))
+                                    .collect();
+                                for win in pts.windows(2) {
+                                    if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
+                                        emit_shape(
+                                            top_handle,
+                                            top_layer,
+                                            targets,
+                                            nodes,
+                                            acc_bb,
+                                            TargetShape::Segment(win[0], win[1]),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                    other if cad_kernel::is_insert(other) => {
+                        let sub_ins = cad_kernel::as_insert(other).unwrap();
+                        index_insert_block_curves(
+                            doc,
+                            sub_ins,
+                            cur,
+                            child_eff_ly,
+                            depth + 1,
+                            stack,
+                            layer_states,
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                            rad,
+                            geom_eps,
+                            top_handle,
+                            top_layer,
+                            targets,
+                            nodes,
+                            acc_bb,
+                        );
+                    }
+                    _ => {}
                 }
-                other if cad_kernel::is_insert(other) => {
-                    let sub_ins = cad_kernel::as_insert(other).unwrap();
-                    index_insert_block_curves(
-                        doc,
-                        sub_ins,
-                        cur,
-                        depth + 1,
-                        stack,
-                        layer_states,
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                        rad,
-                        top_handle,
-                        top_layer,
-                        targets,
-                        nodes,
-                        acc_bb,
-                    );
-                }
-                _ => {}
             }
         }
         stack.pop();
@@ -533,7 +598,7 @@ pub fn extract_arrow_attributions_from_doc(
             EntityType::Line(ln) => {
                 let a = xf(ln.start.x, ln.start.y);
                 let b = xf(ln.end.x, ln.end.y);
-                if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6 {
+                if (b[0] - a[0]).hypot(b[1] - a[1]) > geom_eps {
                     push_target(
                         &mut targets,
                         &mut target_nodes,
@@ -559,7 +624,7 @@ pub fn extract_arrow_attributions_from_doc(
                 if pts.len() >= 2 {
                     let is_open_short_leader = !lp.is_closed && pts.len() <= 3;
                     for win in pts.windows(2) {
-                        if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                        if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
                             push_target(
                                 &mut targets,
                                 &mut target_nodes,
@@ -582,7 +647,7 @@ pub fn extract_arrow_attributions_from_doc(
                     if lp.is_closed && pts.len() >= 3 {
                         let first = pts[0];
                         let last = *pts.last().unwrap();
-                        if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6 {
+                        if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
                             push_target(
                                 &mut targets,
                                 &mut target_nodes,
@@ -604,7 +669,7 @@ pub fn extract_arrow_attributions_from_doc(
                 if pts.len() >= 2 {
                     let is_open_short_leader = !closed && pts.len() <= 3;
                     for win in pts.windows(2) {
-                        if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                        if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
                             push_target(
                                 &mut targets,
                                 &mut target_nodes,
@@ -627,7 +692,7 @@ pub fn extract_arrow_attributions_from_doc(
                     if closed && pts.len() >= 3 {
                         let first = pts[0];
                         let last = *pts.last().unwrap();
-                        if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6 {
+                        if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
                             push_target(
                                 &mut targets,
                                 &mut target_nodes,
@@ -643,7 +708,7 @@ pub fn extract_arrow_attributions_from_doc(
             EntityType::Circle(c) => {
                 let ([wx, wy], r) = crate::wcs_view::circle_wcs(c);
                 let center = xf(wx, wy);
-                if r > 1e-6 {
+                if r > geom_eps {
                     push_target(
                         &mut targets,
                         &mut target_nodes,
@@ -658,7 +723,7 @@ pub fn extract_arrow_attributions_from_doc(
                 let w_arc = crate::wcs_view::arc_wcs(a);
                 let center = xf(w_arc.center[0], w_arc.center[1]);
                 let r = w_arc.radius;
-                if r > 1e-6 {
+                if r > geom_eps {
                     if let Some((w_sa, w_ea)) = w_arc.wcs_angles {
                         let sa = if do_rot { w_sa + rad } else { w_sa };
                         let ea = if do_rot { w_ea + rad } else { w_ea };
@@ -676,7 +741,7 @@ pub fn extract_arrow_attributions_from_doc(
                             .map(|[px, py]| xf(px, py))
                             .collect();
                         for win in pts.windows(2) {
-                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > geom_eps {
                                 push_target(
                                     &mut targets,
                                     &mut target_nodes,
@@ -692,14 +757,15 @@ pub fn extract_arrow_attributions_from_doc(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                // Recurse into INSERT block entities (up to depth 6 with affine 2D transform)
-                // and index their actual transformed boundary curves (never a filled BBox!).
+                // Recurse into INSERT block entities with canonical guard/base_point/layer-0
+                // rules and index their actual transformed boundary curves (never a filled BBox!).
                 let mut ins_acc_bb: Option<[f64; 4]> = None;
                 let mut stack: Vec<String> = Vec::new();
                 index_insert_block_curves(
                     doc,
                     ins,
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    &layer,
                     0,
                     &mut stack,
                     &layer_states,
@@ -707,6 +773,7 @@ pub fn extract_arrow_attributions_from_doc(
                     cos_a,
                     sin_a,
                     rad,
+                    geom_eps,
                     &handle,
                     &layer,
                     &mut targets,
@@ -727,10 +794,18 @@ pub fn extract_arrow_attributions_from_doc(
                     insert_outer_bboxes.insert(handle.clone(), [x0, y0, x1, y1]);
                 }
                 for att in &ins.attributes {
-                    if !att.flags.invisible {
+                    let att_ly =
+                        cad_kernel::effective_child_layer(&att.common.layer, &ins.common.layer, 1);
+                    let att_vis = !att.flags.invisible
+                        && !att.common.invisible
+                        && layer_states
+                            .get(&att_ly.to_ascii_lowercase())
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true);
+                    if att_vis {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
-                            let h = att.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                            let h = att.height.abs().max(min_text_h);
                             let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                             texts.push(TextEntry {
                                 handle: format!("{:X}", att.common.handle.value()),
@@ -751,7 +826,9 @@ pub fn extract_arrow_attributions_from_doc(
                     xf(raw_pts[2][0], raw_pts[2][1]),
                     xf(raw_pts[3][0], raw_pts[3][1]),
                 ];
-                if let Some((tip, base_mid, length)) = detect_solid_arrowhead(pts) {
+                if let Some((tip, base_mid, length)) =
+                    detect_solid_arrowhead(pts, geom_eps, coinc_tol)
+                {
                     solid_heads.push(SolidArrowHead {
                         handle,
                         tip,
@@ -763,7 +840,7 @@ pub fn extract_arrow_attributions_from_doc(
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let h = t.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                    let h = t.height.abs().max(min_text_h);
                     let [tx, ty] = crate::wcs_view::text_insertion_wcs(t);
                     texts.push(TextEntry {
                         handle,
@@ -777,7 +854,7 @@ pub fn extract_arrow_attributions_from_doc(
             EntityType::MText(m) => {
                 let txt = decode_ctx.strip_mtext(&m.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let h = m.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                    let h = m.height.abs().max(min_text_h);
                     let [mx, my] = crate::wcs_view::mtext_anchor_wcs(m);
                     texts.push(TextEntry {
                         handle,
@@ -841,7 +918,7 @@ pub fn extract_arrow_attributions_from_doc(
                 let enclosing_insert = if let (Some(txy), Some(&ibb)) =
                     (text_xy, insert_outer_bboxes.get(&tp.handle))
                 {
-                    pt_inside_bbox(tip, ibb, 1e-3) && pt_inside_bbox(txy, ibb, 1e-3)
+                    pt_inside_bbox(tip, ibb, col_tol) && pt_inside_bbox(txy, ibb, col_tol)
                 } else {
                     false
                 };
@@ -851,7 +928,8 @@ pub fn extract_arrow_attributions_from_doc(
                         if enclosing_insert != b_enc {
                             !enclosing_insert
                         } else {
-                            d + 1e-6 < bd || ((d - bd).abs() <= 1e-6 && tp.handle < btp.handle)
+                            d + coinc_tol < bd
+                                || ((d - bd).abs() <= coinc_tol && tp.handle < btp.handle)
                         }
                     }
                 };
@@ -1154,7 +1232,7 @@ pub fn extract_arrow_attributions_from_doc(
                                 continue;
                             }
                             let blen = (far_pt[0] - tip[0]).hypot(far_pt[1] - tip[1]);
-                            if blen < 1e-6 || blen > max_barb_len {
+                            if blen < geom_eps || blen > max_barb_len {
                                 continue;
                             }
                             let bdir = [(far_pt[0] - tip[0]) / blen, (far_pt[1] - tip[1]) / blen];

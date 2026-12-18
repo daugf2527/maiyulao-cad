@@ -1,0 +1,21 @@
+{
+  "units": "mm",
+  "layers": [
+    {"name": "A-WALL", "color": 7, "lineweight": 50},
+    {"name": "A-DIM", "color": 3, "lineweight": 13}
+  ],
+  "dimension_height": 100,
+  "operations": [
+    {"op": "add", "id": "wall_A", "type": "line", "layer": "A-WALL", "from": [0, 0], "to": [6000, 0]},
+    {"op": "offset", "ref": "wall_A", "id": "wall_B", "distance": 240, "side": "left"},
+    {"op": "add", "type": "line", "layer": "A-WALL", "id": "door_left",
+      "from": {"snap": "endpoint", "of": "wall_A", "end": "start", "offset": [2000, 0]},
+      "to": {"snap": "perpendicular", "of": "wall_B"}},
+    {"op": "offset", "ref": "door_left", "id": "door_right", "distance": 900, "side": "right"},
+    {"op": "trim", "ref": "wall_A", "id": "lower", "against": ["door_left", "door_right"], "pick": [2450, 0]},
+    {"op": "trim", "ref": "wall_B", "id": "upper", "against": ["door_left", "door_right"], "pick": [2450, 240]},
+    {"op": "add", "id": "width", "type": "dimension", "layer": "A-DIM", "axis": "x", "offset": -500,
+      "from": {"snap": "endpoint", "of": "door_left", "end": "start"},
+      "to": {"snap": "endpoint", "of": "door_right", "end": "start"}}
+  ]
+}

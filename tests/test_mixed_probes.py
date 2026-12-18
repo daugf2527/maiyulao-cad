@@ -1,6 +1,7 @@
 """Regression cases for the mixed curve evaluation tools."""
 
 import json
+import math
 import os
 import subprocess
 from collections import Counter
@@ -565,14 +566,15 @@ def test_integral_is_independent_of_chord_count(tmp_path, reverse, shift, split)
     )
 
 
-def test_weighted_spans_keep_review_marker(tmp_path):
+@pytest.mark.parametrize("weights", [(1, 2, 2, 1), (1, 10000, 1, 1)], ids=["integrated", "sampled"])
+def test_weighted_spans_keep_review_marker(tmp_path, weights):
     binary = os.environ.get("CAD_MIXED_COMPARE")
     if not binary:
         pytest.skip("set CAD_MIXED_COMPARE")
     doc = ezdxf.new()
     m = doc.modelspace()
     m.add_rational_spline(
-        [(0, 0), (1, 1), (2, 1), (3, 0)], [1, 2, 2, 1], knots=[2.0] * 4 + [7.0] * 4
+        [(0, 0), (1, 1), (2, 1), (3, 0)], weights, knots=[2.0] * 4 + [7.0] * 4
     )
     m.add_line((3, 0), (0, 0))
     path = tmp_path / "weighted.dxf"
@@ -582,10 +584,20 @@ def test_weighted_spans_keep_review_marker(tmp_path):
             [binary, path, "--detail"], input=b"[0,1]\n", timeout=20
         )
     )["outcome"]
+    (face,) = result["geometry"]["faces"]
+    if weights == (1, 2, 2, 1):
+        # Integral of y dx over [0,1] for (6t-3t^3,6t-6t^2)/(1+3t-3t^2).
+        root = math.sqrt(21)
+        exact = 24/7 + 12*root/49 * math.log((root-3)/(root+3))
+        assert result["status"] == "matched" and result["reason"] is None
+        assert result["sampled_spline_faces"] == 0 and not face["spline_sampled"]
+        assert result["geometry"]["integrated"] == pytest.approx([exact], abs=1e-12)
+        assert face["sampled_area"] != pytest.approx(exact)
+        assert face["sampled_area"] + face["spline_delta"] == pytest.approx(exact, abs=1e-12)
+        return
     assert result["status"] == "review" and result["reason"] == "sampled_spline_area"
     assert result["sampled_spline_faces"] == 1 and result["geometry"]["integrated"] == [
         None
     ]
-    (face,) = result["geometry"]["faces"]
     assert face["spline_sampled"] and face["spline_delta"] is None
     assert face["area"] == face["sampled_area"]

@@ -2,13 +2,90 @@
 
 2026-12-15。主程序保持离线单文件。Curvo 0.3.3 已接入默认量算流程，负责疑似共边的低阶样条段求值和交点复核。geo-polygonize-core 1.3.0 已接管满足条件的水平直线、多段线和圆锥曲线分区的构面。原生混合曲线切分仍可通过 polygonize-eval 特性和独立工具复核。原有场景采样、来源追踪和 i_overlay 9.3.0 继续使用。
 
+## 合成几何真值与重放
+
+在安装了当前源码 PyO3 扩展的测试环境中运行。每次指定新的输出目录，避免覆盖旧证据。
+
+```bash
+.venv/bin/python scripts/eval/geometry_oracle.py --seed 731 --count 1008 --out outputs/geometry-731
+.venv/bin/python scripts/eval/geometry_oracle.py --seed 731 --case 12 --out outputs/replay-731-12
+```
+
+每个编号生成一对 DXF：原始几何和经过平移、旋转、缩放的 INSERT。交替镜像，部分图形还反转实体顺序或方向。随机流由种子和编号独立决定，重放不依赖前序用例。CI 检查 36 组，夜间检查 1,008 组。`cases.ndjson` 记录每对图纸的原始真值、缩放、逐入口观测和失败项；失败时保留输入，若简单版也失败，优先用它重现。`--case` 始终保留图纸并追加渲染检查。任意失败返回非零。
+
+12 类工况包括二次样条间及样条与直线的相切和微小交叉、圆弧与样条混合构面、五层孔洞、三多边形并集、外切和微交圆、三种岛屿填充策略、圆环填充和浅弧。独立参考为解析积分、Gauss-Legendre 求积及 Shapely/GEOS 并集。长度按倍率、面积按倍率平方对照。常规面积相对阈值为 `1e-7`，圆并集及填充为 `1e-6`，完整样条与圆弧混合面为 `1e-9`。相切必须无虚假样条面。填充与边界净面积分开检查。
+
+每 16 轮取一整轮 12 类做跨路径检查：比较 inspect 与 PNG、PDF、SVG 的取景范围，读实际图像并用 PyMuPDF 独立栅格化矢量输出；实心填充墨迹比例容许 1 个百分点的边缘像素误差。非填充图检查非空绘制，不据此宣称曲线逐点相同。Diff 以原图自比为阴性对照，检查移动实体和仅修改 HATCH 组码 75（包括块内修改）。上述 Python 库只参与测试。
+
 ## 样条共边复核
+
+构面前按参与构面的样条包围盒收集连通组。单段二次多项式样条仍先使用第二条曲线的仿射基把求交转为 `X(t)^2 - Y(t) = 0`，通过 polycool 解根并验证参数、残差、横穿和公共弦异侧。另一条路径针对具有公共单调投影的分段曲线：以正权齐次 Bézier 表示二次、三次和有理曲线。当相交参数段的控制多边形弯向相反或一侧为直线时，曲线高度差的导数单调，用 kurbo ITP 隔离极值和横穿点。两侧参数分别求解，不把采样弦上的比例当成曲线交点。
+
+分段图函数路径每组 2 至 8 个来源、每个来源至多 16 个参数段。仅在整组可验证且每条曲线有至少两个交点时提交切分。多路交点还需把候选共点代回另一条曲线。按原参数区间积分，用同一构面分区内未移动的相邻样条面面积求和；其他独立边界仍需并集。`topo.lens_contacts`、`topo.spline_lenses` 和 `topo.lens_skip` 记录求交及部分拒绝原因。积分不改变 `approximate` 的拓扑口径。折返、同向曲率、相切、分段端点、预算超限或与直线切分冲突时可能退回原路径，不能据此证明任意样条组不存在闭环。
+
+另有三种单段多项式分支。孤立开放三次自交时，消去两个不同参数的公共因子后，用 polycool 求解二次方程，核对两次求值与交角；它们是同一条曲线的两个切分位置。两条曲线升阶后若有相同且严格单调的投影参数，则对有向高度差分段求根。两边共享采样站点，交点以外也要对齐，避免不一致的弦产生假面。此时即使只有一个交点也需对齐。二次与三次曲线折返时，可代入二次曲线的隐式方程，用六次多项式的驻点分段，再以原曲线局部坐标求根。诊断见 `topo.spline_self` 和 `topo.common_projection`。这些分支不覆盖任意自交 NURBS。
+
+先按选中的开放样条来源分组，再做弦连通判断。多个来源的包围盒相交时，即使未构成面，也不能把零面积当作精确结论。坐标很大时按投影步长和高度差分别检查浮点分辨率。已验证切分的纯样条分区对受保护的端点用局部舍入尺度，不按制图间隙的比例合并。显式正值 `--gap-tol` 启用补缝路径，不保证保留微小面。
+
+带权二、三次曲线在输出弦之前，若内部控制点可能越出端点框，则对每个坐标求解 `N'W-NW'=0`，补入区间内的极值站点。长度细分阈值不再单独决定这两类曲线的取景范围。
+
+```bash
+.venv/bin/pytest -q tests/test_spline_conservation.py
+.venv/bin/pytest -q tests/test_spline_branches.py
+.venv/bin/pytest -q 'tests/test_spline_conservation.py::test_affine_lens[225]'
+```
+
+固定种子 712 生成 360 个仿射工况，编号不依赖测试执行顺序。其余用例用解析面积、独立求积和 ezdxf 回读核对升阶、插结、异权、三路同点、MINSERT 行列身份、嵌套变换、控制点和包围盒。以图元句柄与插入路径成对核对，不假设查询顺序等于文件顺序。
 
 第一次构面后，按边收集各来源在四分点、中点、四分之三点的法向位置。出现可分辨间距时，取这条边及相邻边上的样条弦。用场景中经过图块变换的控制点和权重建立局部 Curvo 曲线，按原弦的参数范围裁剪。仅接受区间内、两侧代回残差达标、切线方向可区分的交点。每个交点保留两个原始参数。近切候选不作为横穿交点。
 
 只对命中分区做第二次构面。每个参数子区间用八条弦表达，保留原始来源，窄缝处相邻直线的切点同步使用较小容差。结果仍按近似面积处理。显式指定正的补缝距离时沿用旧流程。当前限每分区 64 条候选弦、128 对包围盒相交的候选曲线。预算超限或复核失败时保留第一遍结果。此路径没有覆盖首次构面完全漏掉的交点或所有相切情形。
 
 面积汇总在布尔运算前按单个轮廓的对角线计算过滤和去重尺度，并考虑局部坐标的浮点误差。净面积仍按包含深度扣孔与恢复岛。验收时设置 `CADPEEK_TRACE_JSONL`，可查 `topo.spline_partition`、`topo.spline_hit`、`topo.spline_tangent` 和 `topo.spline_rebuild`。行号仅对同一份场景有效。
+
+## 原生字段独立核查
+
+离线审计可选：`dwgread` 的 JSON 并不总是输出 `VERTEX_2D` 宽度。若已有独立构建的 LibreDWG 0.14，可用以下适配器读同一文件的内存字段。它不进入产品或发布物。`RAW` 为 `source-audit` 公开样本导出目录，`LINEAGE` 为边来源 JSONL；只核查字段时可用空文件。每次使用新的输出目录。
+
+```bash
+cc -O2 -I"$READER/include" scripts/eval/vertex_widths.c "$READER/src/.libs/libredwg.a" -lm -o "$OUT/widths"
+.venv/bin/python scripts/eval/source_inventory.py tests/fixtures/public_dwgs "$RAW" \
+  "$READER/programs/dwgread" "$LINEAGE" "$OUT/reference" --vertex-reader "$OUT/widths"
+.venv/bin/python scripts/eval/native_fields.py tests/fixtures/public_dwgs "$RAW" \
+  "$OUT/reference" "$OUT/fields.jsonl"
+```
+
+逐文件检查顶点句柄双射和所属多段线、顺序。`agree` 表示独立数值相符。`pre_2010_default`、`pre_2013_default`、`fit_default`、`decoder_default` 只说明值符合版本、表示或解码器默认值，不代表原文件独立存储了该字段，更不能据此推断实际几何法向或共面性。原生记录、投影记录和原始定义分别统计，实例次数不是独立源记录数。
+
+## 大图规模基线
+
+Linux 下使用 GNU time 和 timeout，按进程记录耗时、峰值 RSS、构建号和完整性。`flat` 生成 R12 独立 LINE，`tiled` 用多个不超过 200 行和 200 列的 R2013 MINSERT 表达同一组不相交线段。每条长度为 5。`oversized` 故意超出单阵列上限，校验降级。检查末页坐标、实例路径、总数、总长、零面积和完整性。默认运行十万、五十万和百万规模，不包含生成时间，不保证文件系统冷缓存。退出码 0 表示完整通过，1 表示错误或不符，2 表示存在降级、受控拒绝或超时。
+
+```bash
+.venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/flat --mode flat
+.venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/tiled --mode tiled
+.venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/clamped --mode oversized
+.venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" outputs/matrix \
+  --count 10000 --grid 128 --threads 1 4
+```
+
+默认预算下，百万独立直线和分块实例都应完整返回 `5000000` 长度、零净面积和零毛面积。`oversized` 应显式报告截断，不能按完整通过计数。`CADPEEK_WORKING_SET_MB=8` 配合一万独立直线可验证读入拒绝。工作集预留不等于操作系统的峰值 RSS；两个指标不可互相替代。基准运行会关闭可选的跨进程量算缓存。
+
+全布局默认量算对大规模单空间直线网络先借用场景端点分区，再物化参与求交的边。按原有的空间、图层各自的长度中位数确定扩张量，保留两种任务需要的全部边，不能仅按端点度数剪枝。仅排除已证明是单边连通分量的直线，仍计入长度和处理数量。闭合轮廓、填充及非打印图层记录仍经原路径；开放曲线、显式补缝、过滤请求和复杂视口不能套用这个预分区。`area.sparse_plan` 记录直线、单边分量、保留边和任务数。可用 `pytest -q tests/test_loop_workspace.py` 验证受限预算下的内部交叉、跨层切分和闭合轮廓。
+
+`scale_geometry.py` 对圆、闭合矩形、半圆弧加三角形、实心填充、二次样条加弦、密集直线网格分别计算解析真值。`--count` 是重复单元数，`--grid` 是每个方向的直线数；网格真值为 `(grid-1)^2`。HATCH 单独核对 `hatch_area`。所有面积按 `1e-9`、长度按 `1e-7` 相对误差验收，不因样条拓扑为 `approximate` 放宽面积阈值。各线程配置还必须给出相同的汇总数值和可信度。`results.ndjson` 保留真值、实际值、耗时、峰值 RSS、降级和退出状态。运行前选择新输出目录。
+
+`tests/test_source_curve_metrics.py` 验证原生闭合样条、完整样条与直线拼接的边界、变换、绘制闭合边、块内曲线变更及编辑后重读。内核按连续段累积格林积分和曲线长度；有理段需要两阶数值积分相互核验。完整覆盖且节点未移动时，`topo.source_integral` 记录应用到拼接面的结果。此路径不对截断参数、重合贡献者或修补间隙做整段外推。带自交的源路径绝对有向面积不是奇偶填充并集。拓扑仍可能依赖采样，不能据此宣称任意曲线布尔运算都精确。
+
+阵列单元共享不可变的插入字段和变换矩阵的非平移部分；各自保留原点、实例路径、行列号与包围盒。接口仍输出完整矩阵。可用 `scale_baseline.py --mode tiled` 验证末页身份、总量和 RSS；应使用相同输入文件和构建配置比较。
+
+`tiled` 分开核对四条路径：实体末页按 Y 降序、X 升序等规则选择；实例末页按绘制顺序和阵列行列选择；`window` 在右上角只应命中一条线；`measure` 仍按全图算量。局部场景不进入全图缓存。`query.array_window` 跟踪顶层平面 LINE/POINT 阵列的候选单元数，最终结果还要按包围盒精筛。`query.array_page` 跟踪无框、无过滤、每格单个可见 LINE 或 POINT 的纯阵列模型分页。实例可跳过整块阵列；实体仍需按全体轻量锚点选出目标页，内存随总行数增长。复杂图块、视口或无法证明范围的情形保留常规展开和截断诊断。
+
+## 切分曲线与实体来源
+
+`test_divider_preserves_each_face` 独立计算横切样条后每个小面的面积、周长及总面积。仅在交点、源区间和边界连续性通过核验时使用原曲线积分。属于同一已核验分区、共享边界但内部不重叠的面可以累加；独立相交图元仍须求并集。`integrated_edges` 描述积分方法，不代表拓扑已证明精确。
+
+CLI 和 MCP 的 `query`、Python 的 `query_entities` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `stats_drawing(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
 
 ## 上游问题和官方用例
 

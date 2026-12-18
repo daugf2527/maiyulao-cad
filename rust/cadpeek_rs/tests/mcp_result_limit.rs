@@ -545,8 +545,9 @@ struct LiveSession {
 impl LiveSession {
     /// 启动 `maiyulao-cad mcp`，不发 initialize
     fn start(env: &[(&str, &str)]) -> Self {
+        // 输出写进各用例自己的临时目录，与 MCP 输出沙箱无关，故放开外部输出
         let mut child = hermetic_cmd()
-            .arg("mcp")
+            .args(["mcp", "--allow-external-output"])
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

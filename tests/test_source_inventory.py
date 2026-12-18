@@ -3,7 +3,7 @@
 import pytest
 
 from native_fields import field_states, projection_fields, scene_fields, scene_only, unique_records
-from source_inventory import compare, entity_classes
+from source_inventory import add_vertex_widths, compare, entity_classes
 from instance_stages import compare_skips
 
 
@@ -168,6 +168,47 @@ def test_point_missing_z_is_not_zero():
     assert compare(src, ref)["location"] == "unverified"
     assert compare(src, ref)["x_axis_angle"] == "reader_review"
     assert compare(src, dict(ref, z=0, x_ang=23))["location"] == "agree"
+
+
+def test_vertex_widths_are_bound_by_handle_not_export_order():
+    refs = {format(i, "X"): {"handle": [i], "ownerhandle": [10], "entity": "VERTEX_2D"}
+            for i in (11, 12)}
+    raw = {"flags": {"bits": 0}, "start_width": 0, "end_width": 0, "vertices": [
+        {"handle": i, "start_width": i, "end_width": 0, "id": 0,
+         "location": {"x": i, "y": 0}, "bulge": 0} for i in (11, 12)
+    ]}
+    rec = {"type": "POLYLINE", "handle": "A", "entity": {"Polyline2D": raw}}
+    parent = {"entity": "POLYLINE_2D", "vertex": [[11], [12]]}
+    assert compare(rec, parent, refs, version="AC1021")["widths"] == "unverified"
+    export = {"OBJECTS": list(refs.values())}
+    add_vertex_widths(export, [(12, 12, 0), (11, 11, 0)])
+    old = compare(rec, parent, refs, version="AC1021")
+    assert old["widths"] == "agree" and old["vertexids"] == "pre_2010_default"
+    assert compare(rec, parent, refs, version="AC1024")["vertexids"] == "unverified"
+    raw["vertices"][0]["start_width"] = 12
+    assert compare(rec, parent, refs)["widths"] == "reader_review"
+    for bad in [[(11, 11, 0)], [(11, 11, 0)]*2, [(11, 12, 0), (12, 11, 0)]]:
+        with pytest.raises(ValueError):
+            add_vertex_widths(export, bad)
+
+
+def test_spline_defaults_are_not_reader_agreement():
+    raw = {"flags": {"closed": False, "rational": False, "planar": False},
+           "normal": [0, 0, 1], "dwg_flags1": 0}
+    rec = {"type": "SPLINE", "entity": {"Spline": raw}}
+    other = {"entity": "SPLINE", "scenario": 2, "fit_pts": [[0, 0, 0], [1, 1, 0], [2, 0, 0]]}
+    assert compare(rec, other)["dwg_flags1"] == "unverified"
+    old = compare(rec, other, version="AC1021")
+    assert old["dwg_flags1"] == "pre_2013_default"
+    assert old["normal"] == old["planar"] == "decoder_default"
+    assert old["closed"] == "unverified" and old["rational"] == "fit_default"
+    assert compare(rec, other, version="AC1032")["dwg_flags1"] == "unverified"
+    other["splineflags"] = 9
+    assert compare(rec, other, version="AC1032")["closed"] == "agree"
+    other["splineflags"] |= 4
+    assert compare(rec, other, version="AC1032")["closed"] == "reader_review"
+    raw["normal"] = [0, 1, 0]
+    assert compare(rec, other, version="AC1032")["normal"] == "default_review"
 
 
 def test_attribute_evidence_uses_child_and_preserves_uncertainty():

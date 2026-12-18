@@ -1,11 +1,15 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const { Writable } = require("node:stream");
 const { test, after } = require("node:test");
+
+delete process.env.MAIYULAO_CAD_BINARY_PATH;
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cad-node-"));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -27,6 +31,7 @@ else if (arg === "both") {
 `, { mode: 0o755 });
 process.env.CADPEEK_NODE_CONCURRENCY = "2";
 const cad = require(path.join(dir, "index.js"));
+const postinstall = require(path.join(__dirname, "../npm/scripts/postinstall.js"));
 
 test("sync API and async JSON preserve CLI arguments and reject truncated output", async () => {
   const file = "drawing with spaces.dxf";
@@ -89,4 +94,219 @@ test("abort also cancels an output stream stalled after child exit", { timeout: 
   });
   assert.equal(stdout.destroyed, true);
   await Promise.all([cad.runAsync([]), cad.runAsync([])]);
+});
+
+test("CLI wrapper and SDK never self-recurse when vendor binary is missing and npm/bin leads PATH (#30)", () => {
+  const iso = fs.mkdtempSync(path.join(dir, "no-vendor-"));
+  const pkgNpm = path.join(iso, "pkg", "npm");
+  const pkgBin = path.join(pkgNpm, "bin");
+  const pathFront = path.join(iso, "node_modules_bin");
+  const pnpmFront = path.join(iso, "pnpm_bin");
+  fs.mkdirSync(pkgBin, { recursive: true });
+  fs.mkdirSync(pathFront, { recursive: true });
+  fs.mkdirSync(pnpmFront, { recursive: true });
+
+  const wrapperSrc = path.join(__dirname, "../npm/bin/maiyulao-cad.js");
+  const wrapperCopy = path.join(pkgBin, "maiyulao-cad.js");
+  fs.copyFileSync(wrapperSrc, wrapperCopy);
+  fs.chmodSync(wrapperCopy, 0o755);
+  fs.copyFileSync(path.join(__dirname, "../npm/index.js"), path.join(pkgNpm, "index.js"));
+
+  const binName = process.platform === "win32" ? "maiyulao-cad.exe" : "maiyulao-cad";
+  // Put both a direct copy in pkg/npm/bin and a symlink in node_modules/.bin ahead of PATH
+  const inPkgBin = path.join(pkgBin, binName);
+  fs.copyFileSync(wrapperCopy, inPkgBin);
+  fs.chmodSync(inPkgBin, 0o755);
+
+  const symInPath = path.join(pathFront, binName);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(wrapperCopy, symInPath);
+    const pnpmShim = path.join(pnpmFront, binName);
+    fs.writeFileSync(
+      pnpmShim,
+      `#!/bin/sh\nexec "${process.execPath}" "${wrapperCopy}" "$@"\n`,
+      { mode: 0o755 }
+    );
+  }
+
+  const nodeDir = path.dirname(process.execPath);
+  const isolatedPath = [pathFront, pnpmFront, pkgBin, nodeDir].join(path.delimiter);
+
+  const t0 = Date.now();
+  const res = spawnSync(process.execPath, [wrapperCopy, "--version"], {
+    encoding: "utf8",
+    timeout: 2500,
+    env: {
+      PATH: isolatedPath,
+      HOME: iso,
+    },
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(res.status, 1, `expected exit 1, got ${res.status} (stderr=${res.stderr})`);
+  assert.equal(res.signal, null);
+  assert.ok(elapsedMs < 1500, `wrapper took too long (${elapsedMs} ms)`);
+  const occurrences = (res.stderr.match(/Native binary not found/g) || []).length;
+  assert.equal(occurrences, 1, `expected exactly 1 error message without recursion, got: ${res.stderr}`);
+
+  if (process.platform !== "win32") {
+    // Invoking via the symlink on PATH directly also exits cleanly in milliseconds
+    const symRes = spawnSync(symInPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 2500,
+      env: { PATH: isolatedPath, HOME: iso },
+    });
+    assert.equal(symRes.status, 1);
+    assert.equal((symRes.stderr.match(/Native binary not found/g) || []).length, 1);
+
+    // Invoking with MAIYULAO_CAD_BINARY_PATH pointing back to the wrapper symlink also refuses recursion
+    const badEnvRes = spawnSync(process.execPath, [wrapperCopy, "--version"], {
+      encoding: "utf8",
+      timeout: 2500,
+      env: {
+        PATH: isolatedPath,
+        MAIYULAO_CAD_BINARY_PATH: symInPath,
+      },
+    });
+    assert.equal(badEnvRes.status, 1);
+    assert.match(badEnvRes.stderr, /MAIYULAO_CAD_BINARY_PATH is invalid or points to the JS wrapper/);
+
+    // When a real binary exists AFTER the wrapper dirs on PATH, wrapper skips itself and runs the real binary
+    const fallbackBinDir = path.join(iso, "real_bin");
+    fs.mkdirSync(fallbackBinDir, { recursive: true });
+    const realMock = path.join(fallbackBinDir, binName);
+    fs.writeFileSync(
+      realMock,
+      `#!${process.execPath}\nprocess.stdout.write("REAL_NATIVE_OK:" + process.argv.slice(2).join(","));\n`,
+      { mode: 0o755 }
+    );
+    const okRes = spawnSync(symInPath, ["doctor", "--json"], {
+      encoding: "utf8",
+      timeout: 2500,
+      env: {
+        PATH: [pathFront, pnpmFront, pkgBin, fallbackBinDir, nodeDir].join(path.delimiter),
+      },
+    });
+    assert.equal(okRes.status, 0, `expected fallback binary to run, stderr=${okRes.stderr}`);
+    assert.equal(okRes.stdout, "REAL_NATIVE_OK:doctor,--json");
+  }
+
+  // Programmatic SDK (`npm/index.js`) also rejects self-wrappers on PATH without recursion
+  const isoCad = require(path.join(pkgNpm, "index.js"));
+  assert.throws(
+    () => isoCad.getBinaryPath({ PATH: isolatedPath }),
+    { code: "ENOENT" }
+  );
+});
+
+test("postinstall covers Win7 SHA-256 target and rejects tampered downloads fail-closed (#36, #40)", async () => {
+  // 1. Verify Win7 target resolution and pinned SHA-256 coverage
+  assert.equal(
+    postinstall.selectTargetSpec("win32", "x64", {}, "6.1.7601").target,
+    "windows-x86_64-win7"
+  );
+  assert.equal(
+    postinstall.selectTargetSpec("win32", "x64", { MAIYULAO_CAD_WIN7: "1" }, "10.0.22631").target,
+    "windows-x86_64-win7"
+  );
+  assert.equal(
+    postinstall.selectTargetSpec("win32", "x64", {}, "10.0.22631").target,
+    "windows-x86_64"
+  );
+  const sums1131 = postinstall.BUILTIN_SHA256["11.3.1"];
+  assert.ok(sums1131, "missing 11.3.1 in BUILTIN_SHA256");
+  for (const asset of [
+    "maiyulao-cad-v11.3.1-android-aarch64.tar.gz",
+    "maiyulao-cad-v11.3.1-darwin-arm64.tar.gz",
+    "maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz",
+    "maiyulao-cad-v11.3.1-linux-aarch64.tar.gz",
+    "maiyulao-cad-v11.3.1-linux-x86_64.tar.gz",
+    "maiyulao-cad-v11.3.1-windows-x86_64.zip",
+    "maiyulao-cad-v11.3.1-windows-x86_64-win7.zip",
+  ]) {
+    assert.match(sums1131[asset] || "", /^[0-9a-f]{64}$/, `missing/invalid pinned SHA-256 for ${asset}`);
+  }
+
+  // 2. End-to-end tampered binary interception over local HTTPS for both Linux and Windows 7 legacy targets
+  const certDir = fs.mkdtempSync(path.join(dir, "tls-"));
+  const keyPath = path.join(certDir, "key.pem");
+  const certPath = path.join(certDir, "cert.pem");
+  execFileSync("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-keyout",
+    keyPath,
+    "-out",
+    certPath,
+    "-days",
+    "1",
+    "-subj",
+    "/CN=127.0.0.1",
+    "-addext",
+    "subjectAltName=IP:127.0.0.1",
+  ], { stdio: "ignore" });
+
+  const pkgVer = require("../package.json").version;
+  const zeroSum = "0".repeat(64);
+  const mockSumsBody = [
+    `${zeroSum}  maiyulao-cad-v${pkgVer}-linux-x86_64.tar.gz`,
+    `${zeroSum}  maiyulao-cad-v${pkgVer}-windows-x86_64-win7.zip`,
+    "",
+  ].join("\n");
+
+  const server = https.createServer(
+    {
+      key: fs.readFileSync(keyPath),
+      cert: fs.readFileSync(certPath),
+    },
+    (req, res) => {
+      if (req.url && req.url.endsWith("/SHA256SUMS.txt")) {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(mockSumsBody);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(Buffer.from("TAMPERED_MALICIOUS_PAYLOAD_" + req.url));
+    }
+  );
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  try {
+    const postinstallScript = path.join(__dirname, "../npm/scripts/postinstall.js");
+    for (const scenario of [
+      { platform: "linux", arch: "x64", win7: "0", bin: "maiyulao-cad" },
+      { platform: "win32", arch: "x64", win7: "1", bin: "maiyulao-cad.exe" },
+    ]) {
+      const vendorOut = fs.mkdtempSync(path.join(dir, `tamper-${scenario.platform}-${scenario.win7}-`));
+      const runRes = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [postinstallScript], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            MAIYULAO_CAD_SKIP_DOWNLOAD: "0",
+            MAIYULAO_SKIP_VERIFY: "0",
+            MAIYULAO_CAD_TARGET_PLATFORM: scenario.platform,
+            MAIYULAO_CAD_TARGET_ARCH: scenario.arch,
+            MAIYULAO_CAD_WIN7: scenario.win7,
+            MAIYULAO_CAD_VENDOR_DIR: vendorOut,
+            MAIYULAO_CAD_DOWNLOAD_BASE: `https://127.0.0.1:${port}`,
+            NODE_EXTRA_CA_CERTS: certPath,
+          },
+        });
+        let stderr = "";
+        child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stderr }));
+      });
+      assert.equal(runRes.status, 1, `tampered ${scenario.platform} (win7=${scenario.win7}) must exit 1: ${runRes.stderr}`);
+      assert.match(runRes.stderr, /SHA-256 mismatch/);
+      assert.equal(fs.existsSync(path.join(vendorOut, scenario.bin)), false);
+      assert.deepEqual(fs.readdirSync(vendorOut), []);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

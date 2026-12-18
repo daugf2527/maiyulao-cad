@@ -11,10 +11,13 @@ pub fn build_top_schema() -> Value {
     if let Some(obj) = val.as_object_mut() {
         obj.insert("version".into(), Value::String(CORE_VERSION.to_string()));
     }
+    crate::mcp_stdio::enrich_top_cli_schema(&mut val);
     val
 }
 
 /// Detailed CLI schema for any primary, meta, domain, or legacy command.
 pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
-    cad_plugin_api::generate_command_cli_schema_json(cmd)
+    let mut val = cad_plugin_api::generate_command_cli_schema_json(cmd)?;
+    crate::mcp_stdio::enrich_command_cli_schema(cmd, &mut val);
+    Ok(val)
 }

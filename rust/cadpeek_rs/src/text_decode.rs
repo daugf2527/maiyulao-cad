@@ -91,12 +91,23 @@ impl DrawingScaleContext {
             doc: &CadDocument,
             e: &EntityType,
             layer_states: &HashMap<String, LayerState>,
+            parent_layer: &str,
             scale_est: f64,
             depth: usize,
             stack: &mut Vec<String>,
             out: &mut Vec<f64>,
         ) {
-            if depth > MAX_BLOCK_DEPTH || out.len() >= 2048 || !entity_is_visible(e, layer_states) {
+            if depth > MAX_BLOCK_DEPTH || out.len() >= 2048 {
+                return;
+            }
+            let eff_ly =
+                cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+            if e.common().invisible
+                || !layer_states
+                    .get(&eff_ly.to_ascii_lowercase())
+                    .map(|ls| ls.visible)
+                    .unwrap_or(true)
+            {
                 return;
             }
             match e {
@@ -112,7 +123,14 @@ impl DrawingScaleContext {
                 other if cad_kernel::is_insert(other) => {
                     let ins = cad_kernel::as_insert(other).unwrap();
                     for att in &ins.attributes {
-                        if !att.flags.invisible && att.height.is_finite() && att.height.abs() > 1e-6 {
+                        let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                        let att_vis = !att.flags.invisible
+                            && !att.common.invisible
+                            && layer_states
+                                .get(&att_ly.to_ascii_lowercase())
+                                .map(|ls| ls.visible)
+                                .unwrap_or(true);
+                        if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
                             out.push(att.height.abs() * scale_est);
                         }
                     }
@@ -126,7 +144,16 @@ impl DrawingScaleContext {
                                     break;
                                 }
                                 if let Some(be) = doc.get_entity(h) {
-                                    collect_hs(doc, be, layer_states, child_s, depth + 1, stack, out);
+                                    collect_hs(
+                                        doc,
+                                        be,
+                                        layer_states,
+                                        eff_ly,
+                                        child_s,
+                                        depth + 1,
+                                        stack,
+                                        out,
+                                    );
                                 }
                             }
                             stack.pop();
@@ -144,7 +171,7 @@ impl DrawingScaleContext {
                 boxes.push(bb);
             }
             if text_hs.len() < 2048 {
-                collect_hs(doc, e, layer_states, 1.0, 0, &mut stack, &mut text_hs);
+                collect_hs(doc, e, layer_states, "", 1.0, 0, &mut stack, &mut text_hs);
             }
         }
         let (sw, sh) = compute_smart_bbox_rs(&boxes)
@@ -649,28 +676,9 @@ pub fn decode_cad_text_rs(raw: &str) -> String {
     decode_cad_text_with_font_rs(raw, "")
 }
 
+#[allow(dead_code)]
 pub(crate) fn format_dim_override_text(ov: &str, meas: f64) -> String {
-    let val_str = if meas.is_finite() {
-        let r = (meas * 1000.0).round() / 1000.0;
-        if (r - r.round()).abs() < 1e-6 && r.abs() < 1e15 {
-            format!("{}", r.round() as i64)
-        } else {
-            format_cad_num(r)
-        }
-    } else {
-        String::new()
-    };
-    if ov.is_empty() {
-        val_str
-    } else if ov.contains("<>") {
-        if val_str.is_empty() && ov == "<>" {
-            String::new()
-        } else {
-            ov.replace("<>", &val_str)
-        }
-    } else {
-        ov.to_string()
-    }
+    crate::resolve_dimension_override_text(ov, meas, "")
 }
 
 pub(crate) fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
@@ -700,7 +708,7 @@ pub(crate) fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
     } else {
         t.insertion_point
     };
-    crate::ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z)
+    cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }
 
 pub(crate) fn map_unicode_superscript(s: &str) -> Option<String> {

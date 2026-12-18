@@ -16,10 +16,27 @@ pub(crate) fn first_members(sets: UnionFind) -> Vec<usize> {
 
 /// Reuse the label array as the dense group index after visiting each root.
 pub(crate) fn groups(sets: UnionFind) -> Vec<Vec<usize>> {
+    groups_with_singles(sets, true)
+}
+
+/// Avoid a heap allocation per isolated edge when only connected jobs matter.
+pub(crate) fn groups_with_singles(sets: UnionFind, singles: bool) -> Vec<Vec<usize>> {
     let mut ids = first_members(sets);
+    let mut shared = Vec::new();
+    if !singles {
+        shared.resize(ids.len(), false);
+        for (i, &root) in ids.iter().enumerate() {
+            if root != i {
+                shared[root] = true;
+            }
+        }
+    }
     let mut out: Vec<Vec<usize>> = Vec::new();
     for i in 0..ids.len() {
         let first = ids[i];
+        if !singles && !shared[first] {
+            continue;
+        }
         if first == i {
             ids[i] = out.len();
             out.push(Vec::new());
@@ -48,6 +65,7 @@ mod tests {
                 }
             }
             assert_eq!(first_members(sets.clone()), [0, 1, 2, 0, 1, 5, 1, 0, 0]);
+            assert_eq!(groups_with_singles(sets.clone(), false), [vec![0, 3, 7, 8], vec![1, 4, 6]]);
             assert_eq!(
                 groups(sets),
                 [vec![0, 3, 7, 8], vec![1, 4, 6], vec![2], vec![5]]

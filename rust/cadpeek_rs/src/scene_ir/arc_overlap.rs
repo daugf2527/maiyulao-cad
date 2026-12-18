@@ -1,7 +1,7 @@
 //! Give coincident projected arcs the same chord endpoints before line noding.
 //! Sampling each arc independently otherwise creates alternating crossings
 //! along a single curve. Keep all contributors for layer and source queries.
-use super::{ArcMetric, OpenSeg};
+use super::{ArcMetric, OpenSeg, PolyCurveSeg};
 use crate::memory_budget::{reserve, Reservation};
 use crate::transform::ProjectedArc;
 use rstar::{primitives::GeomWithData, RTree, AABB};
@@ -11,7 +11,7 @@ type Point = (f64, f64);
 
 // Equal centers and equal M M^T identify the same ellipse independently
 // of the basis orientation. Use roundoff, never the drafting gap tolerance.
-fn same_conic(a: ProjectedArc, b: ProjectedArc, scale: f64) -> bool {
+pub(super) fn same_conic(a: ProjectedArc, b: ProjectedArc, scale: f64) -> bool {
     let tol = 128. * f64::EPSILON * scale;
     if (a.center.0 - b.center.0).abs() > tol || (a.center.1 - b.center.1).abs() > tol {
         return false;
@@ -27,6 +27,62 @@ fn same_conic(a: ProjectedArc, b: ProjectedArc, scale: f64) -> bool {
         .into_iter()
         .zip(shape(b))
         .all(|(x, y)| (x - y).abs() <= tol)
+}
+
+const ANGLE_ROUNDOFF: f64 = 128. * f64::EPSILON * TAU;
+
+/// All members must already have the same support. Map their parameter bases
+/// directly, without subtracting large world coordinates at the endpoints.
+pub(super) fn covers_turn(
+    reference: ProjectedArc,
+    arcs: impl Iterator<Item = ProjectedArc>,
+) -> bool {
+    let mut intervals = Vec::new();
+    for arc in arcs {
+        let sign = reference.det().signum();
+        let x = sign * (reference.v.1 * arc.u.0 - reference.v.0 * arc.u.1);
+        let y = sign * (reference.u.0 * arc.u.1 - reference.u.1 * arc.u.0);
+        let direction = sign * arc.det().signum();
+        let sweep = direction * arc.sweep;
+        let lo = (y.atan2(x) + direction * arc.start + sweep.min(0.)).rem_euclid(TAU);
+        let hi = lo + sweep.abs();
+        intervals.push((lo, hi.min(TAU)));
+        if hi > TAU {
+            intervals.push((0., hi - TAU));
+        }
+    }
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = 0.;
+    for (lo, hi) in intervals {
+        if lo > end + ANGLE_ROUNDOFF {
+            return false;
+        }
+        end = hi.max(end);
+    }
+    end >= TAU - ANGLE_ROUNDOFF
+}
+
+/// Preserve the individual edges for lineage, but give a single-turn closed
+/// bulge chain the same containment certificate as a native circle/ellipse.
+pub(super) fn full_conic(segments: &[PolyCurveSeg]) -> Option<ProjectedArc> {
+    let arc_of = |segment: &PolyCurveSeg| match *segment {
+        PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => Some(a),
+        PolyCurveSeg::Line(..) => None,
+    };
+    let first = arc_of(segments.first()?)?;
+    let (_, scale) = first.crossing_frame()?;
+    let mut turn = 0.;
+    for segment in segments {
+        let arc = arc_of(segment)?;
+        arc.crossing_frame()?;
+        if !same_conic(first, arc, scale) || arc.sweep.signum() != first.sweep.signum() {
+            return None;
+        }
+        turn += arc.sweep.abs();
+    }
+    let arcs = segments.iter().filter_map(arc_of);
+    ((turn - TAU).abs() <= ANGLE_ROUNDOFF && covers_turn(first, arcs))
+        .then_some(ProjectedArc { start: 0., sweep: TAU, ..first })
 }
 
 fn interior_angle(arc: ProjectedArc, p: Point, det: f64) -> Option<f64> {
@@ -67,7 +123,7 @@ pub(super) fn split(
             b: end,
             src_arc: Some(part),
             origin: seg.origin.map(|s| s.portion(t0, t1)),
-            delta_area: 0.5 * part.det() * (part.sweep - part.sweep.sin()),
+            delta_area: super::shallow::segment_area(part.det(), part.sweep),
             exact_len: metric.length(part.start, part.sweep),
             ..seg.clone()
         });

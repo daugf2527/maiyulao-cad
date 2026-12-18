@@ -134,6 +134,7 @@ struct LyAcc {
 }
 
 struct Quantities<'a> {
+    breakdown: scene_ir::length::Breakdown,
     by_block: Vec<BlockStatRow>,
     layers: HashMap<String, LyAcc>,
     vis_entities: usize,
@@ -167,6 +168,7 @@ fn collect_quantities<'a>(
     let mut total_inserts = 0usize;
     let mut total_length = 0.0_f64;
     let mut skipped_nonfinite_len = 0usize;
+    let mut breakdown = scene_ir::length::Breakdown::default();
 
     let intersects_nb = |bb: [f64; 4]| -> bool {
         if let Some(nb) = norm_region {
@@ -213,6 +215,7 @@ fn collect_quantities<'a>(
             0.0
         } else {
             let contribution = length_policy.contribution(&scene.layers, ent);
+            breakdown.add(contribution);
             if let Some(totals) = &mut xclip {
                 totals.add(ent, contribution)?;
             }
@@ -296,9 +299,77 @@ fn collect_quantities<'a>(
     by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
 
     Ok(Quantities {
+        breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
         skipped_nonfinite_len, xclip,
     })
+}
+
+/// Resolve the physical unit separately from the reported Model-space lengths.
+fn resolve_length_units(
+    scene: &scene_ir::NormalizedScene,
+    bounds: Option<[f64; 4]>,
+    explicit_to_m: Option<f64>,
+    manual_scale: bool,
+    include_occluded: bool,
+) -> (Option<f64>, String, Option<String>, bool) {
+    if explicit_to_m.is_some() {
+        return (explicit_to_m, "explicit_override".into(), None, false);
+    }
+
+    // Read already-normalized drawing text, not just text on the measured layers.
+    // An attached document's note does not describe the host's insertion units.
+    let texts = scene.text_rtree.iter().filter_map(|row| {
+        let ent = &scene.entities[row.data];
+        if ent.source_document_id == 0 && (include_occluded || !ent.occluded_by_wipeout) {
+            ent.text.as_deref()
+        } else {
+            None
+        }
+    });
+    let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
+    let samples = scene.dim_samples_view(bounds);
+    // Samples do not carry source or occlusion metadata. Do not mix in evidence
+    // from another drawing or from hidden dimensions when resolving host units.
+    let unscoped_samples = !samples.is_empty()
+        && scene.entities.iter().any(|ent| {
+            ent.representation == scene_ir::spatial::Representation::Dimension
+                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+        });
+    let header = scene.units.to_meters;
+    let (to_m, _, source, mut reason, mut conflict) = resolve_m_per_cad_with_vote(
+        None,
+        None,
+        scene.units.insunits_code,
+        header,
+        None,
+        &vote,
+        if unscoped_samples { &[] } else { samples.as_ref() },
+        None,
+    );
+    if reason.as_deref() == Some("no_calibrating_dimensions") {
+        // A note without dimensions does not calibrate physical lengths, but it can
+        // still flag that the header conversion is unsafe to use automatically.
+        if matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        {
+            reason = Some("unit_note_conflicts_with_insunits".into());
+            conflict = true;
+        } else if unscoped_samples {
+            reason = Some("dimension_evidence_not_isolated".into());
+        }
+    }
+    if manual_scale && to_m.is_some_and(|resolved| {
+        header.is_none_or(|declared| (resolved - declared).abs() > declared * (16.0 * f64::EPSILON))
+    }) {
+        // Do not stack a user-specified scale with an independently inferred one.
+        return (
+            None,
+            "uncalibrated".into(),
+            Some("manual_scale_requires_explicit_unit".into()),
+            false,
+        );
+    }
+    (to_m, source, reason, conflict)
 }
 
 /// Narrow projections never emit zero-valued placeholders for unrequested areas.
@@ -312,7 +383,7 @@ pub fn measure_only(
     if !matches!(only, "blocks" | "lengths") {
         return Err("InvalidArgs: only must be blocks or lengths".into());
     }
-    parse_explicit_unit_to_meters(unit)?;
+    let explicit_to_m = parse_explicit_unit_to_meters(unit)?;
     let factor = scale.unwrap_or(1.);
     if !factor.is_finite() || factor <= 0. {
         return Err("InvalidScale: --scale must be finite and > 0".into());
@@ -326,10 +397,11 @@ pub fn measure_only(
         return Err("InvalidArgs: lengths requires Model. Use full measure for paper and viewport lengths".into());
     }
     let scene = scene_ir::load_scene_snapshot(path, &active, rotate, Some((&doc, version)))?;
+    drop(doc);
     let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
         .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
     let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
-    let reasons = scene.quantity_degradations();
+    let mut reasons = scene.quantity_degradations();
     let mut out = json!({
         "ok":true, "only":only, "active_layout":scene.active_layout,
         "layout_selection_reason":reason, "units":scene.units, "units_source":scene.units.units_source,
@@ -345,6 +417,7 @@ pub fn measure_only(
         rows.sort_by(|(a,x),(b,y)| y.entity_count.cmp(&x.entity_count).then_with(|| a.cmp(b)));
         out["total_visible_entities"] = json!(q.vis_entities);
         out["total_linear_length"] = json!(round_sig12(q.total_length * factor));
+        out["length_basis"] = q.breakdown.report(factor, bounds);
         out["by_layer"] = serde_json::Value::Array(rows.into_iter().map(|(layer,row)| json!({
             "layer":layer, "entity_count":row.entity_count,
             "total_length":round_sig12(row.total_length * factor), "types":row.types,
@@ -355,6 +428,18 @@ pub fn measure_only(
                 obj.retain(|k, _| !k.contains("area"));
             }
             out["xclip"] = clip;
+        }
+        let (to_m, source, unavailable, conflict) =
+            resolve_length_units(&scene, bounds, explicit_to_m, scale.is_some(), occluded);
+        out["meters_per_scaled_unit"] = json!(to_m);
+        out["scale_source"] = json!(source);
+        if let Some(reason) = unavailable {
+            if conflict {
+                reasons.push(reason.clone());
+                out["degraded"] = json!(true);
+                out["degraded_reasons"] = json!(reasons);
+            }
+            out["length_unit_unavailable_reason"] = json!(reason);
         }
         if scale.is_some() { out["measure_scale"] = json!(factor); }
         if let Some(u) = unit { out["measure_unit"] = json!(u.trim()); }
@@ -424,14 +509,16 @@ pub fn stats_impl_with_all_opts(
             &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
             include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
         )?;
+        drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
     } else {
+        // Model topology consumes only the immutable scene. Do not pin the
+        // decoded document (or its working-set lease) during noding.
+        drop(cached);
         (None, crate::scene_ir::compute_closed_loops_with_all_opts(
             &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
         ))
     };
-    drop(cached);
-
     let mut totals = collect_quantities(
         &scene, &effective_layout, &layer_set, norm_region, include_nonplot_layers,
         include_occluded, ps_breakdown.as_ref(), None,
@@ -442,6 +529,7 @@ pub fn stats_impl_with_all_opts(
         }
     }
     let Quantities {
+        breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
         skipped_nonfinite_len, xclip,
     } = totals;
@@ -681,10 +769,18 @@ pub fn stats_impl_with_all_opts(
         out_area_m2_confidence = "unavailable".to_string();
         out_scale_zones.clear();
         if !is_paperspace {
-            out_m2_reason = Some(crate::derive_area_m2_unavailable_reason(
+            let mut derived = crate::derive_area_m2_unavailable_reason(
                 &out_degraded_reasons,
                 out_m2_reason,
-            ));
+            );
+            if !crate::has_doc_completeness_degradation(&out_degraded_reasons)
+                && out_degraded_reasons
+                    .iter()
+                    .any(|r| r.starts_with("loop_budget_exceeded"))
+            {
+                derived = "loop_budget_exceeded".to_string();
+            }
+            out_m2_reason = Some(derived);
         }
         for row in &mut by_layer {
             row.closed_area = None;
@@ -709,6 +805,8 @@ pub fn stats_impl_with_all_opts(
         total_visible_entities: vis_entities,
         total_inserts,
         total_linear_length: out_linear_length,
+        length_basis: (!is_paperspace).then(|| breakdown.report(s_mult, norm_region)),
+        meters_per_scaled_unit: resolved_to_m.filter(|_| !is_paperspace),
         xclip,
         total_closed_area: out_closed_area,
         net_area_error: crate::scene_ir::NetAreaError::new(
@@ -760,6 +858,10 @@ pub struct SearchHit {
     pub y: f64,
     pub layer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aci: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     pub suggested_bbox: [f64; 4],
 }
@@ -769,6 +871,10 @@ pub struct SearchEntityItem {
     pub etype: &'static str,
     pub source: &'static str,
     pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aci: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     pub text: String,
@@ -934,6 +1040,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(t.x),
                 y: r2(t.y),
                 layer: t.layer.clone(),
+                aci: Some(t.aci),
+                rgb: t.rgb,
                 handle: t.handle.clone(),
                 suggested_bbox: [
                     r2(t.x - span),
@@ -952,6 +1060,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(vl.x),
                 y: r2(vl.y),
                 layer: vl.layer.clone(),
+                aci: None,
+                rgb: None,
                 handle: None,
                 suggested_bbox: [
                     r2(vl.x - span),
@@ -982,6 +1092,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cc.x),
                 y: r2(cc.y),
                 layer: cc_layer.to_string(),
+                aci: None,
+                rgb: None,
                 handle: cc.handles.first().cloned(),
                 suggested_bbox: [
                     r2(cc.bbox[0] - span),
@@ -1000,6 +1112,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(d.x),
                 y: r2(d.y),
                 layer: d.layer.clone(),
+                aci: Some(d.aci),
+                rgb: None,
                 handle: d.handle.clone(),
                 suggested_bbox: [
                     r2(d.x - span),
@@ -1030,6 +1144,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: tbl.layer.clone(),
+                aci: None,
+                rgb: None,
                 handle: tbl.handle.clone(),
                 suggested_bbox: sb,
             });
@@ -1042,6 +1158,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: tbl.layer.clone(),
+                    aci: None,
+                    rgb: None,
                     handle: tbl.handle.clone(),
                     suggested_bbox: sb,
                 });
@@ -1068,6 +1186,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: String::new(),
+                aci: None,
+                rgb: None,
                 handle: tbl.handle.clone(),
                 suggested_bbox: sb,
             });
@@ -1080,6 +1200,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: String::new(),
+                    aci: None,
+                    rgb: None,
                     handle: tbl.handle.clone(),
                     suggested_bbox: sb,
                 });
@@ -1105,6 +1227,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: String::new(),
+                aci: None,
+                rgb: None,
                 handle: None,
                 suggested_bbox: sb,
             });
@@ -1117,6 +1241,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: String::new(),
+                    aci: None,
+                    rgb: None,
                     handle: None,
                     suggested_bbox: sb,
                 });
@@ -1145,6 +1271,8 @@ pub fn search_inspect_output_filtered_paged(
             etype: h.source,
             source: h.source,
             layer: h.layer.clone(),
+            aci: h.aci,
+            rgb: h.rgb,
             handle: h.handle.clone(),
             text: h.text.clone(),
             x: h.x,
@@ -1227,4 +1355,3 @@ pub fn search_file_rs(
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
-

@@ -19,9 +19,9 @@
 
 </div>
 
-## v11.3.1 更新
+## v11.4.0 更新
 
-**从零绘制可编辑的 CAD 图纸**。下载并解压下方的命令行包，在解压目录运行这三条命令。未加入 PATH 时，Linux 和 macOS 请用 `./maiyulao-cad`，Windows PowerShell 请用 `.\maiyulao-cad.exe`。示例会画出墙体、门窗、家具、中文房间名和尺寸标注，再回读图纸核对含墙体的外轮廓面积。
+**精确曲线包围面积拓扑、关联 HATCH 双向安全回写、尺度自适应几何公差与 24 位真彩色无损提取**，同时完整保留 `v11.3.1` 从零绘制可编辑图纸（`annotate --create`）与按需算量能力。下载并解压下方的命令行包，在解压目录运行这三条命令（未加入 PATH 时，Linux 和 macOS 请用 `./maiyulao-cad`，Windows PowerShell 请用 `.\maiyulao-cad.exe`）：
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
@@ -39,7 +39,7 @@ maiyulao-cad measure apartment.dwg --layer AREA --loops --json
 - **按需算量**。只数图块用 `measure drawing.dwg --only blocks`，只算模型空间线长用 `measure drawing.dwg --layout Model --only lengths`。两者都会跳过闭环面积求解。
 - **复用重复计算**。同一进程内，默认 Model 算量、闭环和审图可共享几何结果。多次启动 CLI 时，可设置 `CADPEEK_MEASURE_CACHE_DIR` 指向私有目录，默认关闭磁盘缓存。
 
-[完整更新记录](./CHANGELOG.md#1131---2026-12-16) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases/latest)
+[完整更新记录](./CHANGELOG.md#1140---2026-12-17) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -74,12 +74,12 @@ maiyulao-cad measure apartment.dwg --layer AREA --loops --json
 | 核心维度 | 商业 CAD / SDK<br/>(`AutoCAD / RealDWG`) | 传统开源拼装栈<br/>(`ODA + Qt + Python`) | 截图直喂多模态大模型<br/>(`GPT-4o / Claude / VL`) | 🐟 **卖鱼佬看图王**<br/>(`maiyulao-cad` 纯 Rust) |
 | :--- | :---: | :---: | :---: | :---: |
 | **授权费用** | 💰 $7,000+ / 年 | 免费（但 ODA 闭源受限） | 按高分辨率图片烧 Token | ✅ **100% MIT 免费开源（可商用）** |
-| **体积与依赖** | 4 ~ 8 GB 桌面巨无霸 | ~487 MB（强绑 Qt / Xvfb / Python） | 无法直接打开 `.dwg` | ✅ **单个文件，拷过去就能跑** |
+| **体积与依赖** | 4 ~ 8 GB 桌面巨无霸 | ~487 MB（强绑 Qt / Xvfb / Python） | 无法直接打开 `.dwg` | ✅ **`<= 23 MiB` 单文件 CLI（仅依赖系统 `libc/libm`）** |
 | **算量与面积精度** | 精确（需人工点选或二次开发） | 弧线/样条易失真，大图易崩 | ❌ **靠猜、漏数嵌套块、严重幻觉** | ✅ **可追溯曲线来源、近似与降级原因** |
 | **抓「手改假尺寸」** | 需人工逐个点开属性查 | 无现成工具 | ❌ **完全看不出来** | ✅ **一秒揪出全部“图实不符”篡改标注** |
 | **中文与复杂工程脏图** | 原生（缺天正插件仍丢墙门） | `.shx` 钢筋与老编码频繁乱码 | ❌ 密集管线与小字糊成一团 | ✅ **自带 `.shx` 笔画识钢筋、天正回退、五国标题栏** |
-| **20 MB+ 复杂地形总图** | 启动与打开笨重 | 动辄卡死超时（> 4 分钟） | 分辨率压缩后彻底不可读 | ✅ **~3.4 秒全图提取（中位 31 毫秒/张）** |
-| **图纸保密与合规** | 本地（部分云组件外连） | 本地 | ❌ **涉密图纸上传公网极度危险** | ✅ **100% 纯离线断网运行 + 内置路径沙箱** |
+| **常规图纸与复杂闭环耗时** | 启动与打开笨重 | 动辄卡死超时（> 4 分钟） | 分辨率压缩后彻底不可读 | ✅ **常规查询/DXF 算量中位 `~0.21 秒`；上千闭环复杂图构面 `10~35 秒`** |
+| **图纸保密与合规** | 本地（部分云组件外连） | 本地 | ❌ **涉密图纸上传公网极度危险** | ✅ **运行期 100% 纯离线 + 路径沙箱（仅 `npm` 首次安装需拉取或预置二进制）** |
 | **跨平台与服务器部署** | 仅 Windows / Mac 桌面 | Linux 无界面极难部署 | 依赖云端 API | ✅ **Win / Mac / 无头 Linux / Docker / 安卓手机** |
 | **AI Agent 接入体验** | 极难（COM 接口笨重） | 需自搭 Python 服务胶水 | 只能传截图瞎聊 | ✅ **原生内置 MCP Server + 7 大正交 AI 原语** |
 
@@ -188,26 +188,27 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiy
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**[下载 v11.3.1](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.1)**
+**[下载 v11.4.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.4.0)**
 
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
 
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-11.3.1.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/SHA256SUMS.txt)
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/SHA256SUMS.txt)
 
 ### 方式 2：前端 / Python / Rust / Docker 生态一键装
 
 ```bash
-# Node.js 免安装直接跑 / 全局安装
+# Node.js（首次 postinstall 从 GitHub Releases 拉取并校验对应平台原生二进制；
+# 内网离线环境可预先设置 MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad 或 MAIYULAO_CAD_SKIP_DOWNLOAD=1）
 npx github:daugf2527/maiyulao-cad doctor
 npm install -g github:daugf2527/maiyulao-cad
 
-# Python (自带超薄 PyO3 Python SDK，零笨重传统依赖)
+# Python (预编译纯 Rust PyO3 Wheel，<=200 行薄封装，运行期 100% 纯离线)
 python -m pip install -U maiyulao-cad
 
 # Rust Cargo 源码安装
 cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
 
-# Docker (~80 MB 纯净镜像，无 ODA / 无 Xvfb)
+# Docker (解压后约 ~195 MB：debian:bookworm-slim + ~91 MB fonts-noto-cjk 中文字体 + <= 23 MiB CLI；无 ODA / 无 Xvfb)
 docker build -t maiyulao-cad .
 docker run --rm -v "$PWD:/work" maiyulao-cad inspect /work/drawing.dwg --json
 ```
@@ -337,6 +338,12 @@ const takeoff = JSON.parse(cad.run(["measure", "drawing.dwg", "--json"]));
 历史样本中有 523 份 DXF，其中 364 份有稳定的独立面积参照。300 份非零结果在容差内，46 份双方均为零，**18 份超出容差**。其余 159 份缺少稳定参照。关键工程量请核实单位、原图边界和降级提示。`net_area_error` 中的输出舍入差只反映最后一步舍入，整体几何误差仍需独立复核。
 
 [验证记录与待核实范围](./docs/scene_ir_worklist.md) · [分层复核方法](./docs/layer_review.md)
+
+### 性能开销、离线运行与容器体积可复现说明
+
+- **耗时分布与内存预算**：在 2,242 份评估图纸路径（单进程单 Rayon 线程）上，`inspect` / `query` 中位耗时约 `0.21 秒`（`measure --only lengths` 中位约 `0.51 秒`，523 份 DXF `measure` 中位约 `0.21~0.25 秒`）。对于包含数千至上万闭合环的复杂工程图（例如含 17,650+ 环的 `canteen.dwg`），平面构面与奇偶布尔净面积求解单图耗时约 `10~35 秒`、单进程峰值 RSS 约 `340~400 MiB`。不需要面积时请使用 `--only blocks` 或 `--only lengths` 跳过构面求解；批量并发处理大图时可通过 `CADPEEK_WORKING_SET_MB` 与 `MAIYULAO_CAD_MAX_EXPANDED` 管控内存与展开预算。可复现基准脚本入口：[`scripts/eval/action_sweep.py`](./scripts/eval/action_sweep.py)、[`scripts/eval/scale_baseline.py`](./scripts/eval/scale_baseline.py)、[`scripts/eval/curve_regression.py`](./scripts/eval/curve_regression.py)、[`scripts/run_public_dwg_suite.py`](./scripts/run_public_dwg_suite.py)。
+- **离线运行边界**：Rust 单文件 CLI（CI 门禁 `<= 23 MiB`）与 Python 预编译 PyO3 Wheel 在**运行期 100% 纯离线**，零云端请求、零外部转换器依赖。`npm install` 首次执行 `postinstall` 时会从 GitHub Releases 下载并校验对应平台的原生二进制（支持 SHA-256 强制核验）；纯内网离线环境可通过设置 `MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad` 或 `MAIYULAO_CAD_SKIP_DOWNLOAD=1` 预置本地二进制。
+- **Docker 镜像实际体积**：[`Dockerfile`](./Dockerfile) 基于 `debian:bookworm-slim`（约 `75 MB`）并安装 `fonts-noto-cjk`（解压约 `91 MB`，用于无头环境中文矢量 PDF 与栅格文字渲染）及 `<= 23 MiB` 的裁剪版 `maiyulao-cad` 二进制，`docker build` 本地解压后镜像体积约 `190~210 MB`（若仅处理纯英文图纸、移除 `fonts-noto-cjk` 则约 `100 MB`）。
 
 ---
 

@@ -1,0 +1,48 @@
+{
+  "units": "mm",
+  "layers": [
+    {"name":"WALL","color":7,"lineweight":50},
+    {"name":"NOTES","color":7,"lineweight":18},
+    {"name":"DETAIL","color":5,"lineweight":25}
+  ],
+  "dimension_styles":[
+    {"name":"Ticks","text_height":70,"decimals":0,"arrow_type":"architectural_tick","arrow_size":45,"extension_offset":30,"extension_length":50},
+    {"name":"Heads","text_height":70,"decimals":0,"arrow_size":55}
+  ],
+  "blocks":[
+    {"name":"Level","entities":[
+      {"type":"polyline","points":[[0,0],[-75,120],[75,120],[0,0]],"closed":false},
+      {"type":"line","from":[-120,120],"to":[470,120]},
+      {"type":"attdef","at":[100,155],"tag":"LEVEL","height":80,"default":"+0.000"}
+    ]}
+  ],
+  "entities":[
+    {"type":"rect","from":[-450,-1450],"to":[6450,3300],"layer":"NOTES"},
+    {"type":"line","from":[-450,2600],"to":[6450,2600],"layer":"NOTES"},
+    {"type":"text","at":[-100,2890],"value":"A-01   /   OPENING DETAIL","height":145,"layer":"DETAIL"},
+    {"type":"text","at":[4850,2900],"value":"1:25     A4     mm","height":100},
+    {"type":"line","from":[0,0],"to":[2000,0],"layer":"WALL"},
+    {"type":"line","from":[2900,0],"to":[6000,0],"layer":"WALL"},
+    {"type":"line","from":[0,240],"to":[2000,240],"layer":"WALL"},
+    {"type":"line","from":[2900,240],"to":[6000,240],"layer":"WALL"},
+    {"type":"line","from":[2000,0],"to":[2000,240],"layer":"WALL"},
+    {"type":"line","from":[2900,0],"to":[2900,240],"layer":"WALL"},
+    {"type":"line","from":[2000,240],"to":[2000,1140],"layer":"DETAIL"},
+    {"type":"arc","center":[2000,240],"radius":900,"start_deg":0,"end_deg":90,"layer":"DETAIL"},
+    {"id":"width","type":"dimension","from":[2000,0],"to":[2900,0],"axis":"x","offset":-340,"style":"Ticks","layer":"NOTES"},
+    {"type":"dimension","from":[0,0],"to":[2000,0],"axis":"x","offset":-340,"style":"Ticks","layer":"NOTES"},
+    {"type":"dimension","baseline_from":13,"to":[6000,0],"offset":-760},
+    {"type":"dimension","mode":"angular","vertex":[300,1480],"from":[1030,1480],"to":[760,1940],"offset":400,"style":"Heads","layer":"NOTES"},
+    {"type":"text","at":[300,1200],"value":"BEVEL DETAIL","height":75},
+    {"type":"leader","points":[[2000,940],[1670,1650],[1900,1650]],"style":"Heads","layer":"NOTES"},
+    {"type":"text","at":[1950,1610],"value":"DOOR LEAF","height":85},
+    {"type":"multileader","points":[[3250,240],[3600,240]],"at":[3860,710],"value":"WALL","height":80,"arrow_size":60,"layer":"NOTES"},
+    {"type":"insert","block":"Level","at":[5200,240],"layer":"NOTES"},
+    {"type":"table","at":[4000,2150],"row_height":250,"column_width":660,"cells":[["TYPE","QTY","FINISH"],["D-01","1","PAINT"]],"layer":"NOTES"},
+    {"type":"text","at":[-100,-1190],"value":"D-01    /    PLAN","height":100,"layer":"DETAIL"}
+  ],
+  "layouts":[
+    {"name":"A4","paper_mm":[297,210],"plot_scale":"1:1","plot_lineweights":true,
+     "viewports":[{"center":[148.5,105],"size":[286,200],"view_center":[3000,925],"scale":25,"locked":true}]}
+  ]
+}

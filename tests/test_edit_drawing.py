@@ -23,7 +23,8 @@ def run(*args, stdin=None):
 
 
 def mcp(tool, **args):
-    response = run("mcp", stdin=json.dumps({
+    mcp_flags = ["--workspace", str(Path(args["out"]).parent)] if "out" in args else []
+    response = run("mcp", *mcp_flags, stdin=json.dumps({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": args},
     }) + "\n")["result"]

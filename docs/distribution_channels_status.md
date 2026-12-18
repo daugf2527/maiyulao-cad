@@ -1,6 +1,6 @@
 # `maiyulao-cad` 全渠道上架与分发状态清单
 
-> GitHub 发布配置核对日期为 2026-12-16。其他渠道保留 2026-12-11 的历史快照，未随本次 GitHub 发版重新验证。
+> GitHub 与 PyPI 发布配置核对日期为 2026-12-17。其他渠道保留 2026-12-11 的历史快照，未随本次 GitHub 发版重新验证。
 > 配合发版操作指南使用：[release_and_marketplace_sync.md](./release_and_marketplace_sync.md)
 
 ---
@@ -9,7 +9,7 @@
 
 | 渠道 | 实测状态 | 线上版本 | 本地配置 / 入口 | 同步与缺口说明 |
 |---|---|---|---|---|
-| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 已发布 `v11.3.1` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
+| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 已发布 `v11.4.0` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
 | **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | [当前版本](https://pypi.org/project/maiyulao-cad/) | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |
@@ -47,8 +47,8 @@
 
 ---
 
-## 四、v11.3.1 版本对齐
+## 四、v11.4.0 版本对齐
 
-- Rust 工作区、两个 Python 项目清单、npm、插件及 Agent 说明使用 `11.3.1`。
-- GitHub 已发布 `v11.3.1`。7 个 CLI 压缩包均包含绘图示例、指南和预览图。macOS 支持 Apple Silicon 与 Intel。Python 各平台 wheel 以 PyPI 文件列表为准。
+- Rust 工作区、两个 Python 项目清单、npm、插件及 Agent 说明使用 `11.4.0`。
+- GitHub 与 PyPI 已发布 `v11.4.0`。7 个 CLI 压缩包均包含绘图示例、指南和预览图。macOS 支持 Apple Silicon 与 Intel。Python 各平台 `abi3` wheel 与 sdist 已同步上架 PyPI。
 - 安装脚本、Homebrew 和 npm 安装器的校验值来自发布资产。MCPB 使用 Linux x86_64 可执行文件，校验值见 `server.json`。npm 和 crates.io 的发布任务已跳过。

@@ -47,8 +47,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod layers;
+mod plot;
 mod publication;
 use layers::Layers;
+use plot::Plot;
 
 /// Compatibility entry point. PDF fonts now belong to the cached OpenType face.
 pub fn clear_krilla_font_cache() {
@@ -57,6 +59,7 @@ pub fn clear_krilla_font_cache() {
 
 #[derive(Serialize, Clone)]
 pub struct PdfPageInfo {
+    pub physical_plot: bool,
     pub layout: String,
     pub label: String,
     pub width_pt: f32,
@@ -93,6 +96,7 @@ pub struct PdfExportOutcome {
 
 #[derive(Clone, Copy)]
 struct PdfViewport {
+    lineweights: bool,
     xmin: f64,
     ymin: f64,
     scale: f64,
@@ -131,6 +135,7 @@ impl PdfViewport {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         Self {
+            lineweights: false,
             xmin: bbox.0 - (eff_pad_x - pad) / scale,
             ymin: bbox.1 - (eff_pad_y - pad) / scale,
             scale,
@@ -228,6 +233,7 @@ enum PdfGraphicKey {
 }
 
 struct PdfEmitter<'a, 'b> {
+    pens: Option<Vec<((u8, u8, u8), f32)>>,
     ir: &'a RichSceneIR,
     lut: &'a PaletteLut,
     vp: PdfViewport,
@@ -258,7 +264,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         font_metrics: Option<&'a LazyFont>,
         base_lw: f32,
         layers: &'b mut Layers,
+        plot: Option<&Plot>,
     ) -> Self {
+        let pens=plot.map(|p|ir.styles.iter().map(|s|p.pen(s,vp.lineweights,lut.theme==ThemeMode::Bw)).collect::<Vec<_>>());
         let clip_paths = ir
             .clips
             .iter()
@@ -270,7 +278,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let Some(style) = ir.styles.get(prim.style_id()) else {
                 continue;
             };
-            let base_lw_mul = lut.effective_lw_mul(style);
+            let pen = pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
             let alpha_u8 = style.alpha;
             match prim {
                 RichPrimitive::Circle {
@@ -282,8 +290,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 } => {
                     let r_pt = radius.abs() * vp.scale;
                     if r_pt >= 0.12 {
-                        let rgb_col = lut.resolve_resolved(style.color);
-                        let w = (base_lw * base_lw_mul * *width_mul).max(0.15);
+                        let (rgb_col, w) = pen.unwrap_or_else(|| {
+                            (
+                                lut.resolve_resolved(style.color),
+                                (base_lw * lut.effective_lw_mul(style) * *width_mul).max(0.15),
+                            )
+                        });
                         let (cx_f64, cy_f64) = vp.world_to_pt_f64(center[0], center[1]);
                         let is_solid = *force_solid
                             || resolve_linetype_dash_vector(
@@ -315,7 +327,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     }
                 }
                 RichPrimitive::PointMarker { .. } => {
-                    let rgb_col = lut.resolve_resolved(style.color);
+                    let rgb_col = pen.map_or_else(|| lut.resolve_resolved(style.color), |p| p.0);
                     let key = PdfGraphicKey::PointCross(rgb_col, alpha_u8);
                     *graphic_freq.entry(key).or_insert(0) += 1;
                 }
@@ -323,6 +335,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             }
         }
         Self {
+            pens,
             ir,
             lut,
             vp,
@@ -391,7 +404,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 sub.set_fill(None);
                 sub.set_stroke(Some(Stroke {
                     paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
-                    width: w.max(0.15),
+                    width: w,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     opacity: NormalizedF32::new(alpha_f.clamp(0.0, 1.0))
@@ -564,7 +577,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.surface.set_fill(None);
         self.surface.set_stroke(Some(Stroke {
             paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
-            width: width.max(0.15),
+            width: if self.pens.is_some() {
+                width
+            } else {
+                width.max(0.15)
+            },
             miter_limit: 4.0,
             line_cap: cap,
             line_join: LineJoin::Round,
@@ -877,7 +894,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             if self.layers.enabled() {
                 self.switch_ocg_layer(&style.layer_name);
             }
-            let base_lw_mul = self.lut.effective_lw_mul(style);
+            let pen = self.pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
+            let rgb_col = pen.map_or_else(|| self.lut.resolve_resolved(style.color), |p| p.0);
+            let base_lw = self.base_lw * self.lut.effective_lw_mul(style);
+            let stroke = |mul: f32| pen.map_or_else(|| (base_lw * mul).max(0.15), |p| p.1);
             let alpha_f = (style.alpha as f32) / 255.0;
             let clips_pushed = self.push_clip_chain(prim.clip_id());
 
@@ -891,12 +911,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     explicit_dash_px,
                     ..
                 } => {
-                    let rgb_col = self.lut.resolve_resolved(style.color);
                     let w = if *constant_width_world > 1e-6 {
-                        ((*constant_width_world * self.vp.scale) as f32)
-                            .clamp(self.base_lw * base_lw_mul, 4.0)
+                        let world = (*constant_width_world * self.vp.scale) as f32;
+                        if pen.is_some() {
+                            world
+                        } else {
+                            world.clamp(base_lw, 4.)
+                        }
                     } else {
-                        (self.base_lw * base_lw_mul * *width_mul).max(0.15)
+                        stroke(*width_mul)
                     };
                     let mut path_len_world = 0.0_f64;
                     for pair in pts.windows(2) {
@@ -926,8 +949,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     let r = radius.abs();
                     let r_pt = r * self.vp.scale;
                     if r_pt >= 0.12 {
-                        let rgb_col = self.lut.resolve_resolved(style.color);
-                        let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
+                        let w = stroke(*width_mul);
                         let dash = self.resolve_dash(style, *force_solid, None, w, TAU * r_pt);
                         let (cx_f64, cy_f64) = self.vp.world_to_pt_f64(center[0], center[1]);
                         let cr = self.vp.clip_rect();
@@ -965,8 +987,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         hatch_tiling,
                         ..
                     } = seg_data.as_ref();
-                    let rgb_col = self.lut.resolve_resolved(style.color);
-                    let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
+                    let w = stroke(*width_mul);
                     let clip_rect = self.vp.clip_rect();
                     // Stage 2: Native `krilla::paint::Pattern` (/PatternType 1) for continuous
                     // parallel/crosshatch CAD HATCH patterns (matches `krilla/examples/stream_builder.rs`).
@@ -1039,7 +1060,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                         pat_surf.set_stroke(Some(Stroke {
                                             paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2)
                                                 .into(),
-                                            width: w.max(0.15),
+                                            width: w,
                                             miter_limit: 4.0,
                                             line_cap: LineCap::Butt,
                                             line_join: LineJoin::Miter,
@@ -1132,9 +1153,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     ..
                 } => {
                     let rgb_col = if *use_fill_palette {
-                        self.lut.resolve_fill_resolved(style.color)
+                        pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
-                        self.lut.resolve_resolved(style.color)
+                        rgb_col
                     };
                     let eff_alpha = alpha_override
                         .map(|a| (a as f32) / 255.0)
@@ -1260,7 +1281,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     self.emit_raster_quad(&rq.spec, &rq.decoded);
                 }
                 RichPrimitive::PointMarker { pos, .. } => {
-                    let rgb_col = self.lut.resolve_resolved(style.color);
                     let (cx, cy) = self.vp.world_to_pt(pos[0], pos[1]);
                     self.emit_cached_point_marker(cx, cy, rgb_col, alpha_f);
                 }
@@ -1276,7 +1296,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         underlined,
                         ..
                     } = pt_data.as_ref();
-                    let rgb_col = self.lut.resolve_resolved(style.color);
                     self.draw_text_line(
                         text,
                         *anchor_world,
@@ -1371,6 +1390,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 }
 
+fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
+    for state in states.values_mut() {
+        state.visible &= state.plottable;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_prepared_into_pdf_doc<'a>(
     pdf_doc: &mut Document,
@@ -1387,6 +1412,7 @@ fn render_prepared_into_pdf_doc<'a>(
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&std::collections::HashSet<String>>,
     layers: &mut Layers,
+    plot: Option<&Plot>,
 ) -> Result<PdfPageInfo, String> {
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -1399,7 +1425,11 @@ fn render_prepared_into_pdf_doc<'a>(
         return Err("Empty drawing: no drawable bounding box".to_string());
     };
 
-    let vp = PdfViewport::from_bbox(target_bbox, prepared.ucs_deg);
+    let vp = if let Some(p) = plot {
+        p.viewport(doc, prepared)?
+    } else {
+        PdfViewport::from_bbox(target_bbox, prepared.ucs_deg)
+    };
     let margin = 8.0 / vp.scale.max(1e-9);
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
@@ -1410,7 +1440,7 @@ fn render_prepared_into_pdf_doc<'a>(
             target_bbox.3 + margin,
         ]),
         view_span_world: ((vp.width_pt.max(vp.height_pt) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
+        allow_subpixel_cull: plot.is_none(),
         allow_mega_guard: true,
         text_only: false,
         expand_complex_linetypes: true,
@@ -1478,6 +1508,7 @@ fn render_prepared_into_pdf_doc<'a>(
             font_scan.map(|(f, _)| f),
             base_lw,
             layers,
+            plot,
         );
         emitter.emit_all();
 
@@ -1515,6 +1546,7 @@ fn render_prepared_into_pdf_doc<'a>(
     page.finish();
 
     Ok(PdfPageInfo {
+        physical_plot: plot.is_some(),
         layout: prepared.decoded_layout.clone(),
         label: label.to_string(),
         width_pt: vp.width_pt,
@@ -1594,7 +1626,51 @@ pub fn export_pdf_impl_with_layers(
     coord_grid: bool,
     layers: Option<&[String]>,
 ) -> Result<PdfExportOutcome, String> {
+    export_pdf_options(
+        path_str,
+        out_path_str,
+        layout_arg,
+        auto_rotate,
+        theme_str,
+        bbox_opt,
+        font_path,
+        ctb_path,
+        coord_grid,
+        layers,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_pdf_options(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme_str: &str,
+    bbox_opt: Option<(f64, f64, f64, f64)>,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    layers: Option<&[String]>,
+    physical: bool,
+    stb_layers: Option<&str>,
+) -> Result<PdfExportOutcome, String> {
     crate::error_classify::validate_theme(theme_str)?;
+    if physical
+        && (bbox_opt.is_some()
+            || coord_grid
+            || layout_arg.eq_ignore_ascii_case("auto")
+            || layout_arg.eq_ignore_ascii_case("model")
+            || theme_str.eq_ignore_ascii_case("dark"))
+    {
+        return Err("InvalidArgs: plot requires a named paper layout or all, without cropping, grid or dark theme".into());
+    }
+    if !physical && stb_layers.is_some() {
+        return Err("InvalidArgs: stb_layers requires plot".into());
+    }
+    let auto_rotate = auto_rotate && !physical;
     if layout_arg.eq_ignore_ascii_case("all") && bbox_opt.is_some() {
         return Err(
             "InvalidArgs: --bbox cannot be combined with --layout all (each layout has distinct coordinate extents)"
@@ -1611,6 +1687,10 @@ pub fn export_pdf_impl_with_layers(
     });
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let plot = physical
+        .then(|| Plot::new(&doc, ctb_path, stb_layers))
+        .transpose()?;
+    let ctb_path = ctb_path.filter(|_| !physical);
     let _pdf_budget = crate::memory_budget::reserve(
         "PDF scene & stream",
         doc.entities().count().saturating_mul(768).max(4 << 20),
@@ -1657,10 +1737,23 @@ pub fn export_pdf_impl_with_layers(
 
     if layout_arg.eq_ignore_ascii_case("all") {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
-        let layer_states = build_layer_states(&doc);
+        let mut layer_states = build_layer_states(&doc);
+        if physical {
+            hide_unplottable(&mut layer_states)
+        }
         let all_layouts = collect_layouts(&doc);
         for (raw_name, br_h) in all_layouts {
+            if physical && raw_name.eq_ignore_ascii_case("model") {
+                continue;
+            }
             let ents = layout_entities(&doc, br_h);
+            if physical
+                && !ents
+                    .iter()
+                    .any(|e| !matches!(e,acadrust::EntityType::Viewport(v) if v.id==1))
+            {
+                continue;
+            }
             let has_vis = ents.iter().any(|e| entity_is_visible(e, &layer_states));
             if !has_vis {
                 continue;
@@ -1691,6 +1784,7 @@ pub fn export_pdf_impl_with_layers(
                 &[],
                 layer_filter.as_ref(),
                 &mut pdf_layers,
+                plot.as_ref(),
             ).map_err(|e| format!("PDF layout {decoded:?}: {e}"))?;
             pages.push(info);
         }
@@ -1698,7 +1792,11 @@ pub fn export_pdf_impl_with_layers(
             return Err("No non-empty layouts found for --layout all".to_string());
         }
     } else {
-        let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_opt.is_none())?;
+        let mut prepared =
+            PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_opt.is_none())?;
+        if physical {
+            hide_unplottable(&mut prepared.layer_states)
+        }
         let label = prepared.decoded_layout.clone();
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
@@ -1715,6 +1813,7 @@ pub fn export_pdf_impl_with_layers(
             &[],
             layer_filter.as_ref(),
             &mut pdf_layers,
+            plot.as_ref(),
         )?;
         pages.push(info);
     }
@@ -1842,6 +1941,7 @@ pub fn export_pdf_frames(
             &[],
             None,
             &mut pdf_layers,
+            None,
         )?;
         pages.push(info);
     }
@@ -1935,6 +2035,7 @@ pub fn export_diff_redline_pdf(
         revcloud_boxes,
         None,
         &mut pdf_layers,
+        None,
     )?;
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,

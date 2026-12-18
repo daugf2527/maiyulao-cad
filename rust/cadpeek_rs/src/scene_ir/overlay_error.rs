@@ -6,6 +6,8 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct OverlayError {
+    #[serde(skip)]
+    pub(super) unresolved_containment: bool,
     pub(super) union_calls: usize,
     max_grid_step: f64,
     curved_groups: usize,
@@ -53,6 +55,7 @@ impl OverlayError {
     }
 
     pub(super) fn merge(&mut self, other: Self, length_scale: f64) {
+        self.unresolved_containment |= other.unresolved_containment;
         if other.union_calls == 0 {
             return;
         }

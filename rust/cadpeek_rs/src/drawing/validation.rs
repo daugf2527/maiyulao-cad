@@ -6,18 +6,24 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
     let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * x.abs().max(y.abs()).max(1.);
     let pt = |x: Vector3, y: Vector3| near(x.x, y.x) && near(x.y, y.y);
     if let (Some(x), Some(y)) = (as_insert(a), as_insert(b)) {
-        return x.block_name == y.block_name
+        return crate::writeback::same_attributes(a, b)
+            && x.block_name == y.block_name
             && pt(x.insert_point, y.insert_point)
             && near(x.rotation, y.rotation)
             && near(x.x_scale(), y.x_scale())
             && near(x.y_scale(), y.y_scale());
     }
     match (a, b) {
-        (Ellipse(_), Ellipse(_)) | (Hatch(_), Hatch(_)) | (Spline(_), Spline(_)) => {
-            crate::writeback::same_geometry_payload(a, b)
-        }
+        (AttributeDefinition(_), AttributeDefinition(_)) => crate::writeback::same_attributes(a, b),
+        (Leader(_), Leader(_))
+        | (MultiLeader(_), MultiLeader(_))
+        | (Table(_), Table(_))
+        | (Ellipse(_), Ellipse(_))
+        | (Hatch(_), Hatch(_))
+        | (Spline(_), Spline(_)) => crate::writeback::same_geometry_payload(a, b),
         (Viewport(x), Viewport(y)) => {
             x.id == y.id
+                && x.is_locked() == y.is_locked()
                 && pt(x.center, y.center)
                 && near(x.width, y.width)
                 && near(x.height, y.height)
@@ -36,11 +42,17 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
             x.is_closed == y.is_closed
                 && x.vertices.len() == y.vertices.len()
                 && x.vertices.iter().zip(&y.vertices).all(|(p, q)| {
-                    near(p.location.x, q.location.x) && near(p.location.y, q.location.y)
+                    near(p.location.x, q.location.x)
+                        && near(p.location.y, q.location.y)
+                        && near(p.bulge, q.bulge)
                 })
         }
         (Text(x), Text(y)) => {
             x.value == y.value
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
+                && x.alignment_point
+                    .is_none_or(|p| y.alignment_point.is_some_and(|q| pt(p, q)))
                 && pt(x.insertion_point, y.insertion_point)
                 && near(x.height, y.height)
                 && near(x.rotation, y.rotation)
@@ -55,13 +67,52 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
                     .zip(read.block_records.get(&y.base.block_name))
                     .is_some_and(|(a, b)| a.handle == b.handle)
                     && x.base.style_name == y.base.style_name
+                    && x.base.text_override().unwrap_or("<>")
+                        == y.base.text_override().unwrap_or("<>")
                     && pt(x.base.text_middle_point, y.base.text_middle_point)
                     && pt(x.first_point, y.first_point)
                     && pt(x.second_point, y.second_point)
                     && pt(x.definition_point, y.definition_point)
                     && near(x.rotation, y.rotation)
             }
-            _ => false,
+            _ => {
+                use acadrust::entities::Dimension as D;
+                let witnesses = match (x.as_ref(), y.as_ref()) {
+                    (D::Angular3Pt(a), D::Angular3Pt(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.first_point, b.first_point)
+                            && pt(a.second_point, b.second_point)
+                            && pt(a.definition_point, b.definition_point)
+                    }
+                    (D::Aligned(a), D::Aligned(b)) => {
+                        pt(a.first_point, b.first_point)
+                            && pt(a.second_point, b.second_point)
+                            && pt(a.definition_point, b.definition_point)
+                    }
+                    (D::Radius(a), D::Radius(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.definition_point, b.definition_point)
+                            && near(a.leader_length, b.leader_length)
+                    }
+                    (D::Diameter(a), D::Diameter(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.definition_point, b.definition_point)
+                            && near(a.leader_length, b.leader_length)
+                    }
+                    _ => false,
+                };
+                witnesses
+                    && near(x.measurement(), y.measurement())
+                    && x.base().style_name == y.base().style_name
+                    && x.base().text_override().unwrap_or("<>")
+                        == y.base().text_override().unwrap_or("<>")
+                    && pt(x.base().text_middle_point, y.base().text_middle_point)
+                    && doc
+                        .block_records
+                        .get(&x.base().block_name)
+                        .zip(read.block_records.get(&y.base().block_name))
+                        .is_some_and(|(a, b)| a.handle == b.handle)
+            }
         },
         (MText(x), MText(y)) => {
             x.value == y.value
@@ -82,16 +133,33 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
 }
 
 pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
+    super::parameters::verify(doc, read)?;
     if read.version != doc.version
         || read.header.insertion_units != doc.header.insertion_units
-        || doc
-            .layers
-            .iter()
-            .any(|l| read.layers.get(&l.name).map(|r| r.color) != Some(l.color))
+        || doc.layers.iter().any(|l| {
+            read.layers.get(&l.name).is_none_or(|r| {
+                r.color != l.color
+                    || r.line_weight != l.line_weight
+                    || !r.line_type.eq_ignore_ascii_case(&l.line_type)
+                    || r.is_plottable != l.is_plottable
+            })
+        })
     {
         return Err("Drawing readback changed version, units or layers".into());
     }
     verify_settings(doc, read)?;
+    for lt in doc.line_types.iter().filter(|l| !l.elements.is_empty()) {
+        let saved = read.line_types.get(&lt.name).ok_or("missing line type")?;
+        if lt.elements.len() != saved.elements.len()
+            || lt
+                .elements
+                .iter()
+                .zip(&saved.elements)
+                .any(|(a, b)| (a.length - b.length).abs() > 1e-12 * a.length.abs())
+        {
+            return Err(format!("line type changed: {}", lt.name));
+        }
+    }
     let by_handle: std::collections::HashMap<_, _> =
         read.block_records.iter().map(|b| (b.handle, b)).collect();
     for block in doc
@@ -117,8 +185,18 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
             let b = read
                 .get_entity(h)
                 .ok_or_else(|| format!("Missing entity {h}"))?;
+            fn lt(s: &str) -> &str {
+                if s.is_empty() {
+                    "ByLayer"
+                } else {
+                    s
+                }
+            }
             if b.common().owner_handle != other.handle
                 || a.common().layer != b.common().layer
+                || a.common().line_weight != b.common().line_weight
+                || a.common().color != b.common().color
+                || !lt(&a.common().linetype).eq_ignore_ascii_case(lt(&b.common().linetype))
                 || !same_geometry(doc, read, a, b)
             {
                 return Err(format!(
@@ -141,7 +219,12 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
             .ok_or("missing dimension style")?;
         if !near(style.dimtxt, saved.dimtxt)
             || !near(style.dimasz, saved.dimasz)
+            || !near(style.dimtsz, saved.dimtsz)
+            || !near(style.dimexe, saved.dimexe)
+            || !near(style.dimexo, saved.dimexo)
+            || !near(style.dimgap, saved.dimgap)
             || style.dimdec != saved.dimdec
+            || style.dimadec != saved.dimadec
         {
             return Err(format!("dimension style changed: {}", style.name));
         }
@@ -161,6 +244,16 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
                 .ok_or("layout missing")?;
             if !near(l.paper_width, saved.paper_width)
                 || !near(l.paper_height, saved.paper_height)
+                || l.plot_paper_units != saved.plot_paper_units
+                || l.plot_type != saved.plot_type
+                || l.plot_rotation != saved.plot_rotation
+                || l.plot_style_sheet != saved.plot_style_sheet
+                || l.plot_flags.print_lineweights != saved.plot_flags.print_lineweights
+                || l.plot_flags.plot_plot_styles != saved.plot_flags.plot_plot_styles
+                || !near(l.plot_origin_x, saved.plot_origin_x)
+                || !near(l.plot_origin_y, saved.plot_origin_y)
+                || !near(l.plot_scale_numerator, saved.plot_scale_numerator)
+                || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
                 || l.block_record != saved.block_record
             {
                 return Err(format!("layout settings changed: {}", l.name));

@@ -101,15 +101,13 @@ impl Mat4 {
 
     /// Autodesk DXF Reference *Arbitrary Axis Algorithm*:
     /// builds right-handed orthonormal basis `M_{OCS -> Parent}(N)` whose columns are `(Ax, Ay, N)`.
-    /// When `|Nx| < 1/64 && |Ny| < 1/64`, `Ax = normalize(Wy x N)`, else `Ax = normalize(Wz x N)`,
-    /// and `Ay = normalize(N x Ax)`.
+    /// Non-zero finite normals `(nx, ny, nz)` (`len > 1e-12`) are first normalized to unit length;
+    /// degenerate zero-length or non-finite normals safely fall back to `+Z` (`Mat4::IDENTITY`).
     #[inline]
     pub fn from_ocs_arbitrary_axis(normal: Vector3) -> Self {
-        let nx = normal.x;
-        let ny = normal.y;
-        let nz = normal.z;
-        if nx.abs() < 1e-12 && ny.abs() < 1e-12 {
-            if nz < -0.5 {
+        let n = normalize_ocs_normal(normal);
+        if n.x.abs() < 1e-12 && n.y.abs() < 1e-12 {
+            if n.z < 0.0 {
                 // Wy x (0, 0, -1) = (-1, 0, 0); (0, 0, -1) x (-1, 0, 0) = (0, 1, 0)
                 return Self([
                     -1.0, 0.0, 0.0, 0.0, //
@@ -120,11 +118,7 @@ impl Mat4 {
             }
             return Self::IDENTITY;
         }
-        let len_sq = nx * nx + ny * ny + nz * nz;
-        if !len_sq.is_finite() || len_sq <= 1e-24 {
-            return Self::IDENTITY;
-        }
-        let m = acadrust::types::Matrix3::arbitrary_axis(normal).m;
+        let m = acadrust::types::Matrix3::arbitrary_axis(n).m;
         Self([
             m[0][0], m[0][1], m[0][2], 0.0, //
             m[1][0], m[1][1], m[1][2], 0.0, //
@@ -177,8 +171,8 @@ impl Mat4 {
             0.0,
             1.0,
         ]);
-        let n = ins.normal;
-        if n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z >= -0.5 {
+        let n = normalize_ocs_normal(ins.normal);
+        if n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z > 0.0 {
             return inner;
         }
         Self::from_ocs_arbitrary_axis(n).mul(&inner)
@@ -344,7 +338,7 @@ impl Mat4 {
         &self, center: Vector3, major: Vector3, ratio: f64, normal: Vector3,
         start: f64, end: f64,
     ) -> Option<PlacedConic> {
-        let minor = normal.normalize().cross(&major) * ratio.abs();
+        let minor = normalize_ocs_normal(normal).cross(&major) * ratio.abs();
         if major.length() == 0.0 || minor.length() == 0.0 {
             return None;
         }
@@ -483,15 +477,63 @@ impl ProjectedArc {
 }
 
 /// Preserve representable arcs, even when their angular span is tiny.
-/// Equal parameters have no span. A nonzero integral turn is a complete circle.
+/// Equal parameters have no span. A nonzero integral turn is a complete circle,
+/// snapping IEEE-754 degree-to-radian ULP drift (`±k * TAU`) cleanly to `TAU`.
 pub fn positive_sweep(start: f64, end: f64) -> Option<f64> {
     use std::f64::consts::TAU;
     let span = end - start;
     if !span.is_finite() || span == 0.0 {
         return None;
     }
+    let abs_span = span.abs();
+    let turns = (abs_span / TAU).round();
+    let turn_eps = 32.0 * f64::EPSILON * abs_span.max(start.abs()).max(end.abs()).max(TAU);
+    if turns >= 1.0 && (abs_span - turns * TAU).abs() <= turn_eps {
+        return Some(TAU);
+    }
     let delta = span.rem_euclid(TAU);
     Some(if delta == 0.0 { TAU } else { delta })
+}
+
+/// Normalize a non-zero finite extrusion/normal vector `(nx, ny, nz)` (`len > 1e-12`) to unit length.
+/// Degenerate zero-length (`len <= 1e-12`) or non-finite vectors safely fall back to `+Z`, never producing `NaN`.
+#[inline]
+pub fn normalize_ocs_normal(normal: Vector3) -> Vector3 {
+    let (nx, ny, nz) = (normal.x, normal.y, normal.z);
+    if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+        return Vector3::UNIT_Z;
+    }
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if len_sq.is_finite() {
+        let len = len_sq.sqrt();
+        if len <= 1e-12 {
+            return Vector3::UNIT_Z;
+        }
+        return Vector3::new(nx / len, ny / len, nz / len);
+    }
+    let m = nx.abs().max(ny.abs()).max(nz.abs());
+    if m <= 1e-12 || !m.is_finite() {
+        return Vector3::UNIT_Z;
+    }
+    let (sx, sy, sz) = (nx / m, ny / m, nz / m);
+    let slen = (sx * sx + sy * sy + sz * sz).sqrt();
+    if !slen.is_finite() || slen == 0.0 {
+        return Vector3::UNIT_Z;
+    }
+    Vector3::new(sx / slen, sy / slen, sz / slen)
+}
+
+/// Unit-normalized Z component of an OCS extrusion normal (`+1.0` fallback for degenerate normals).
+#[inline]
+pub fn normalized_ocs_z(normal: Vector3) -> f64 {
+    normalize_ocs_normal(normal).z
+}
+
+/// Whether `normal` normalizes to the standard `+Z` OCS direction `(0, 0, +1)` within `1e-12`.
+#[inline]
+pub fn is_ocs_normal_standard_z(normal: Vector3) -> bool {
+    let n = normalize_ocs_normal(normal);
+    n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z > 0.0
 }
 
 /// Map a point `(x, y, elevation)` from entity OCS (`normal`) directly into WCS 2D `(wx, wy)`.
@@ -543,6 +585,34 @@ mod tests {
         assert!((q.x - 5.0).abs() < 1e-12);
         assert!((q.y - 3.0).abs() < 1e-12);
         assert!((q.z - 4.0).abs() < 1e-12);
+
+        // Non-unit negative-Z extrusions must all mirror identically (#28)
+        for nz in [-0.1, -1.0, -2.0, -1e-6, -1e6] {
+            let m = Mat4::from_ocs_arbitrary_axis(Vector3::new(0.0, 0.0, nz));
+            assert_eq!(m, flip, "nz={nz} must match unit -Z OCS basis");
+            let mut ins = Insert::new("BLK", Vector3::new(2.0, 3.0, 0.0));
+            ins.normal = Vector3::new(0.0, 0.0, nz);
+            let mc = Mat4::from_insert_cell(&ins, Vector3::ZERO, 0, 0, None);
+            let (wx, wy) = mc.apply_xy(0.0, 0.0);
+            assert!((wx - (-2.0)).abs() < 1e-12 && (wy - 3.0).abs() < 1e-12, "nz={nz}");
+        }
+
+        // Non-unit tilted normal must depend only on direction, never magnitude
+        let t1 = Mat4::from_ocs_arbitrary_axis(Vector3::new(0.01, 0.0, -0.1));
+        let t2 = Mat4::from_ocs_arbitrary_axis(Vector3::new(0.2, 0.0, -2.0));
+        for k in 0..16 {
+            assert!((t1.0[k] - t2.0[k]).abs() < 1e-12);
+        }
+
+        // Degenerate zero or non-finite normals safely fall back to +Z without NaN
+        for deg in [
+            Vector3::ZERO,
+            Vector3::new(0.0, 0.0, -1e-15),
+            Vector3::new(f64::NAN, 0.0, -1.0),
+            Vector3::new(0.0, f64::INFINITY, -1.0),
+        ] {
+            assert_eq!(Mat4::from_ocs_arbitrary_axis(deg), Mat4::IDENTITY);
+        }
     }
 
     #[test]
@@ -566,5 +636,32 @@ mod tests {
         let p1 = m.apply_xy(5011.0, 3020.0);
         assert!((p1.0 - 100.0).abs() < 1e-9);
         assert!((p1.1 - 202.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_positive_sweep_full_circle_and_zero_span_boundaries() {
+        use std::f64::consts::TAU;
+        // Zero-span degenerate arcs must return None
+        assert_eq!(positive_sweep(0.0, 0.0), None);
+        assert_eq!(positive_sweep(45_f64.to_radians(), 45_f64.to_radians()), None);
+
+        // Full-circle 360-degree arcs across ULP boundaries (e.g. 20..380 has +1 ULP > TAU)
+        for (s_deg, e_deg) in [
+            (0.0_f64, 360.0_f64),
+            (20.0, 380.0),
+            (380.0, 20.0),
+            (-180.0, 180.0),
+            (1000.0, 1360.0),
+            (0.0, 720.0),
+        ] {
+            let sw = positive_sweep(s_deg.to_radians(), e_deg.to_radians());
+            assert_eq!(sw, Some(TAU), "({s_deg}, {e_deg}) must snap cleanly to full TAU");
+        }
+
+        // Genuinely tiny non-zero sweeps and open almost-full sweeps remain open (< TAU)
+        let tiny = positive_sweep(0.0, 1e-12).unwrap();
+        assert!((tiny - 1e-12).abs() < 1e-20);
+        let almost_full = positive_sweep(0.0, 359.999_f64.to_radians()).unwrap();
+        assert!(almost_full < TAU - 1e-6);
     }
 }

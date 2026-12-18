@@ -1,8 +1,5 @@
 //! Resolve against a single snapshot. Drop the working copy on any error.
-use super::{
-    new_target,
-    transforms::{Change, Operation},
-};
+use super::{batch::Batch, new_target};
 use crate::{
     cache_version::{check_cancelled, FileVersion},
     writeback,
@@ -15,13 +12,20 @@ use std::{collections::HashSet, path::Path};
 #[serde(deny_unknown_fields)]
 struct Edit {
     snapshot_version: String,
-    operations: Vec<Operation>,
+    operations: Vec<Value>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    assertions: Vec<super::evidence::Assertion>,
 }
 
 pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     let (target, format) = new_target(out)?;
     let source = Path::new(file);
     let request = Edit::deserialize(spec).map_err(|e| format!("InvalidArgs: edit: {e}"))?;
+    if request.assertions.len() > 1024 {
+        return Err("InvalidArgs: edit accepts at most 1024 assertions".into());
+    }
     if request.snapshot_version.trim().is_empty() || !(1..=1024).contains(&request.operations.len())
     {
         return Err("InvalidArgs: edit requires a snapshot_version and 1..1024 operations".into());
@@ -58,35 +62,47 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     }
     let dwg = format == "dwg";
     writeback::check_encoding(original, dwg)?;
-    let mut seen = HashSet::new();
-    let mut actions = Vec::new();
-    for (i, op) in request.operations.into_iter().enumerate() {
-        check_cancelled()?;
-        actions.push(
-            Change::resolve(original, op, &mut seen)
-                .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
-        );
-    }
     let mut members = HashSet::new();
     for e in original.entities() {
         let h = e.common().handle;
-        if seen.contains(&h) && !members.insert(h) {
+        if !members.insert(h) {
             return Err("AmbiguousSource: duplicate entity handle".into());
         }
     }
-    if members != seen {
-        return Err("InvalidArgs: missing entity".into());
-    }
+    drop(members);
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _budget = crate::memory_budget::reserve("edit clone & encode", estimate.saturating_mul(2))?;
     let mut working = (**original).clone();
-    let mut changes = Vec::new();
-    for (i, op) in actions.iter().enumerate() {
-        check_cancelled()?;
-        changes.push(
-            op.apply(&mut working)
-                .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
-        );
+    check_cancelled()?;
+    let mut batch = Batch::new();
+    batch.run(&mut working, request.operations, true)?;
+    super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
+    // Check against the untouched source, after resolving all intra-batch aliases.
+    writeback::check_references(original, &batch.deleted, &batch.modified, &propagated_hatches)?;
+    // The document clone shares immutable entity images. A write to an
+    // unrelated entity (including a COPY source) would detach that image.
+    for entity in original.entities() {
+        let h = entity.common().handle;
+        if !batch.modified.contains(&h)
+            && !working
+                .get_entity(h)
+                .is_some_and(|saved| std::ptr::eq(entity, saved))
+        {
+            return Err(format!("LOSSY_WRITE_REFUSED: unintended edit at {h}"));
+        }
+    }
+    for block in original
+        .block_records
+        .iter()
+        .filter(|b| !b.is_model_space())
+    {
+        if working.block_records.get(&block.name) != Some(block) {
+            return Err(format!(
+                "LOSSY_WRITE_REFUSED: unintended block edit at {}",
+                block.handle
+            ));
+        }
     }
     // Expand the saved bounds for moved geometry without discarding hidden
     // content, Z extents, or the user's current viewport.
@@ -103,32 +119,40 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         max.x = max.x.max(x1);
         max.y = max.y.max(y1);
     }
-    writeback::save_new(
-        target,
-        dwg,
-        &working,
-        |read| {
-            let issues = writeback::writeback_differences(&working, read);
-            if !issues.is_empty() {
-                return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
-            }
-            super::validation::verify_settings(&working, read)
-                .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
-            for op in &actions {
-                op.verify(original, read)?;
-            }
-            Ok(())
-        },
-        || {
-            if !version.same_content(FileVersion::read(source, None)?) {
-                return Err("InputChanged: drawing changed before publication".into());
-            }
-            Ok(())
-        },
-    )?;
+    let mut impact = Value::Null;
+    let staged = writeback::stage_native(target, dwg, &working, |read| {
+        super::parameters::verify(&working, read)?;
+        let issues = writeback::writeback_differences(&working, read);
+        if !issues.is_empty() {
+            return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
+        }
+        super::validation::verify_settings(&working, read)
+            .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
+        for op in &batch.actions {
+            op.verify(read)?;
+        }
+        super::associative::verify_readback(original, read, &batch)?;
+        impact = super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
+        Ok(())
+    })?;
+    let check_source = || {
+        if !version.same_content(FileVersion::read(source, None)?) {
+            return Err("InputChanged: drawing changed before publication".into());
+        }
+        Ok(())
+    };
+    let output_version = if request.dry_run {
+        check_source()?;
+        drop(staged);
+        None
+    } else {
+        Some(writeback::publish_new(staged, target, check_source)?)
+    };
     Ok(
-        json!({"ok":true,"mode":"edit","out_path":out,"format":format,
-        "input_snapshot_version":request.snapshot_version,"changes":changes,
-        "readback_verified":true,"scope":if actions.iter().all(Change::legacy){"model_insert_only"}else{"model_entities"},"associations_updated":false,"executed":true}),
+        json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,
+        "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),
+        "input_snapshot_version":request.snapshot_version,"snapshot_version":output_version,
+        "changes":batch.changes,"entities":batch.entities(&working),
+        "readback_verified":true,"scope":if batch.changes.len()==batch.actions.len() && batch.actions.iter().all(|op|op.legacy()){"model_insert_only"}else{"model_entities"},"associations_updated":batch.associations_updated,"executed":true}),
     )
 }

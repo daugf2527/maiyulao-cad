@@ -361,7 +361,7 @@ fn pieces(entities: &[&SceneEntity], offset: [f64; 2]) -> Check<Vec<Piece>> {
 // Dot the homogeneous Bezier controls with the line equation. Curvo's
 // distance solver may miss an endpoint or return a cloud around a double root.
 pub(super) fn line_curve(line: &Curve, curve: &Curve, eps: f64) -> Check<Vec<(f64, f64)>> {
-    use kurbo::common::{solve_cubic, solve_quadratic};
+    use kurbo::common::{solve_cubic, solve_itp, solve_quadratic};
     let a = line.point_at(0.);
     let d = line.point_at(1.) - a;
     let len = d.norm();
@@ -403,6 +403,21 @@ pub(super) fn line_curve(line: &Curve, curve: &Curve, eps: f64) -> Check<Vec<(f6
         }
         Ok(())
     };
+    // A translated, degree-elevated quadratic can acquire a tiny cubic
+    // coefficient. With one strict Bernstein sign change and positive
+    // weights the root is unique; bracket it on the actual placed curve.
+    if y.len() == 4 && y.iter().all(|v| v.is_finite() && *v != 0.)
+        && y.windows(2).filter(|p| p[0].is_sign_positive() != p[1].is_sign_positive()).count() == 1
+        && curve.control_points().iter().all(|p| p.z.is_finite() && p.z > 0.)
+    {
+        let sign = y[3].signum();
+        let f = |t| sign * normal.dot(&(curve.point_at(if rev { 1. - t } else { t }) - a));
+        let (left, right) = (f(0.), f(1.));
+        if left < 0. && right > 0. && left.is_finite() && right.is_finite() {
+            accept(solve_itp(f, 0., 1., 4. * f64::EPSILON, 1, 0.2, left, right))?;
+            return Ok(out);
+        }
+    }
     match &*y {
         &[a, b, c] => {
             let k = a - 2. * b + c;
@@ -512,6 +527,11 @@ fn solve_intersections(
             first = Some(bounds);
         }
     }
+    let env_budget = super::overlay_budget::has_custom_loop_budget()
+        .then(super::overlay_budget::LoopWorkBudget::from_env);
+    if env_budget.as_ref().is_some_and(|b| b.is_exceeded()) {
+        return Err("loop_budget_exceeded");
+    }
     let mut candidates = Vec::new();
     for j in 1..parts.len() {
         let (before, after) = parts.split_at_mut(j);
@@ -527,6 +547,11 @@ fn solve_intersections(
         for &i in &candidates {
             if before[i].row == b.row && !(b.conic.is_some() && b.curve.degree() == 1) {
                 continue;
+            }
+            if let Some(ref lb) = env_budget {
+                if !lb.charge_work(16, "mixed_curve_intersections") {
+                    return Err("loop_budget_exceeded");
+                }
             }
             let a = &mut before[i];
             pairs += 1;
@@ -945,7 +970,7 @@ fn partition_in(entities: &[&SceneEntity], frame: Option<PartitionFrame>) -> Che
             let mut seg = OpenSeg::straight((a.x, a.y), (b.x, b.y), entities[c.row].layer.clone());
             if let Some(arc) = c.conic {
                 let dt = interval[1] - interval[0];
-                seg.delta_area = 0.5 * arc.det() * (dt - dt.sin());
+                seg.delta_area = super::shallow::segment_area(arc.det(), dt);
             }
             seg.origin = Some(EdgeSource::whole(c.row, edges.len()));
             // Keep local parameters before conversion to possibly tiny knot domains.

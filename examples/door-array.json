@@ -1,0 +1,25 @@
+{
+  "units": "mm",
+  "blocks": [
+    {
+      "name": "DOOR_900",
+      "entities": [
+        {"type": "rect", "from": [0, 0], "to": [40, 900]},
+        {"type": "arc", "center": [0, 0], "radius": 900, "start_deg": 0, "end_deg": 90},
+        {"type": "attdef", "tag": "NUMBER", "at": [180, 220], "height": 115, "default": "D-01"},
+        {"type": "attdef", "tag": "WIDTH", "at": [180, 60], "height": 80, "default": "900"}
+      ]
+    }
+  ],
+  "entities": [
+    {"type": "insert", "id": "seed", "block": "DOOR_900", "at": [0, 0], "attributes": {"NUMBER": "D-01"}}
+  ],
+  "operations": [
+    {"op": "array", "ref": "seed", "id": "doors", "rows": 2, "cols": 3, "spacing": [1500, 1250]},
+    {"op": "set", "ref": "doors.1", "attributes": {"NUMBER": "D-02"}},
+    {"op": "set", "ref": "doors.2", "attributes": {"NUMBER": "D-03"}},
+    {"op": "set", "ref": "doors.3", "attributes": {"NUMBER": "D-04"}},
+    {"op": "set", "ref": "doors.4", "attributes": {"NUMBER": "D-05"}},
+    {"op": "set", "ref": "doors.5", "attributes": {"NUMBER": "D-06"}}
+  ]
+}

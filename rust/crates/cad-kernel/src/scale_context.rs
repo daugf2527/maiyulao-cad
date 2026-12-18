@@ -65,19 +65,21 @@ impl ScaleContext {
         insunits_code: i16,
         insunits_to_mm: Option<f64>,
     ) -> Self {
-        let w = span_w.abs().max(1e-12);
-        let h = span_h.abs().max(1e-12);
-        let diag = w.hypot(h).max(1e-12);
+        let floor = f64::MIN_POSITIVE * 1e16;
+        let w = span_w.abs().max(floor);
+        let h = span_h.abs().max(floor);
+        let diag = w.hypot(h).max(floor);
+        let max_reasonable_th = (diag * 2.0).max(1e7);
         let mut hs: Vec<f64> = text_heights
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && *v > 1e-12 && *v < 1e7)
+            .filter(|v| v.is_finite() && *v > floor && *v <= max_reasonable_th)
             .collect();
         let median_text_h = if !hs.is_empty() {
             hs.sort_by(|a, b| a.total_cmp(b));
             hs[hs.len() / 2]
-        } else if diag.is_finite() && diag > 1e-9 {
-            (diag * 0.004).max(1e-12)
+        } else if diag.is_finite() && diag > floor {
+            (diag * 0.004).max(floor)
         } else {
             insunits_to_mm.map(|s| 3.5 / s).unwrap_or(1e-3)
         };
@@ -89,6 +91,70 @@ impl ScaleContext {
             insunits_code,
             insunits_to_mm,
         }
+    }
+
+    /// Construct a [`ScaleContext`] directly from precomputed sheet span and median text height.
+    #[inline]
+    pub fn from_span_and_text_h(span_w: f64, span_h: f64, median_text_h: f64) -> Self {
+        if median_text_h.is_finite() && median_text_h > 0.0 {
+            Self::new(span_w, span_h, &[median_text_h], 0, None)
+        } else {
+            Self::new(span_w, span_h, &[], 0, None)
+        }
+    }
+
+    /// Positive homogeneous characteristic feature scale in CAD drawing units (`#43`).
+    #[inline]
+    pub fn characteristic_scale(&self) -> f64 {
+        let floor = f64::MIN_POSITIVE * 1e16;
+        let by_unit = self
+            .insunits_to_mm
+            .filter(|&f| f.is_finite() && f > floor)
+            .map(|f| 1.0 / f)
+            .unwrap_or(0.0);
+        self.median_text_h
+            .max(self.sheet_diag * 1e-3)
+            .max(by_unit * 1e-3)
+            .max(floor)
+    }
+
+    /// Scale-adaptive degenerate-geometry threshold (`#43`): minimum non-zero segment length,
+    /// circle/arc radius, arrowhead barb length, or table dimension in CAD units.
+    #[inline]
+    pub fn geom_eps(&self) -> f64 {
+        let floor = f64::MIN_POSITIVE * 1e16;
+        (self.median_text_h * 1e-6)
+            .max(self.sheet_diag * 1e-8)
+            .max(64.0 * f64::EPSILON * self.sheet_diag)
+            .max(floor)
+    }
+
+    /// Scale-adaptive point coincidence / vertex deduplication / distance tie-break tolerance (`#43`).
+    #[inline]
+    pub fn coincident_tol(&self) -> f64 {
+        (self.median_text_h * 1e-4)
+            .max(self.sheet_diag * 1e-7)
+            .max(self.geom_eps())
+    }
+
+    /// Scale-adaptive collinearity / perpendicular offset / bbox containment margin tolerance (`#43`).
+    #[inline]
+    pub fn collinear_tol(&self) -> f64 {
+        (self.median_text_h * 1e-3)
+            .max(self.sheet_diag * 1e-6)
+            .max(self.coincident_tol())
+    }
+
+    /// Scale-adaptive endpoint junction / anchor snapping radius (`#43`).
+    #[inline]
+    pub fn snap_tol(&self) -> f64 {
+        let lo = self.collinear_tol();
+        let hi = (self.median_text_h * 0.6)
+            .max(self.sheet_diag * 2.5e-3)
+            .max(lo);
+        (self.sheet_diag * 2.5e-4)
+            .max(self.median_text_h * 0.05)
+            .clamp(lo, hi)
     }
 
     /// Convert a physical millimeter tolerance into CAD units when a verified unit factor exists.
@@ -226,5 +292,42 @@ mod tests {
         assert!((ctx_mm.default_diff_tol() / ctx_m.default_diff_tol() - 1000.0).abs() < 1e-6);
         assert!((ctx_m.mm_to_cad(PhysicalMm(200.0)).unwrap().value() - 0.2).abs() < 1e-9);
         assert_eq!(ScaleContext::round_sig12(0.0125), 0.0125);
+    }
+
+    #[test]
+    fn scale_context_geom_tolerances_are_linearly_invariant_from_micro_to_gis() {
+        // Base unit drawing: 18 x 12 span, text height 0.25
+        let base = ScaleContext::new(18.0, 12.0, &[0.25], 6, Some(1000.0));
+        // Sweep across micro-precision (1e-4, 1e-3), meter (1.0), mm (1e3), and civil/GIS (1e6, 1e7)
+        for &k in &[1e-4_f64, 1e-3, 1.0, 1e3, 1e6, 1e7] {
+            let ctx = ScaleContext::new(18.0 * k, 12.0 * k, &[0.25 * k], 0, Some(1000.0 / k));
+            let rel_err = |a: f64, b: f64| ((a - b) / b).abs();
+            assert!(
+                rel_err(ctx.characteristic_scale(), base.characteristic_scale() * k) < 1e-9,
+                "characteristic_scale drift at k={k}"
+            );
+            assert!(
+                rel_err(ctx.geom_eps(), base.geom_eps() * k) < 1e-9,
+                "geom_eps drift at k={k}: got {}, expected {}",
+                ctx.geom_eps(),
+                base.geom_eps() * k
+            );
+            assert!(
+                rel_err(ctx.coincident_tol(), base.coincident_tol() * k) < 1e-9,
+                "coincident_tol drift at k={k}"
+            );
+            assert!(
+                rel_err(ctx.collinear_tol(), base.collinear_tol() * k) < 1e-9,
+                "collinear_tol drift at k={k}"
+            );
+            assert!(
+                rel_err(ctx.snap_tol(), base.snap_tol() * k) < 1e-9,
+                "snap_tol drift at k={k}"
+            );
+            // Monotonic tolerance hierarchy: geom_eps <= coincident_tol <= collinear_tol <= snap_tol
+            assert!(ctx.geom_eps() <= ctx.coincident_tol());
+            assert!(ctx.coincident_tol() <= ctx.collinear_tol());
+            assert!(ctx.collinear_tol() <= ctx.snap_tol());
+        }
     }
 }

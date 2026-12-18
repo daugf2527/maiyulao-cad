@@ -3,7 +3,7 @@
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
 ### Draw, edit, measure and review DWG and DXF files with your AI agent
-**No AutoCAD · No ODA · Standalone Rust Binary · 100% Local & Air-Gapped · Native Built-in MCP Server**
+**No AutoCAD · No ODA · Standalone Rust Binary · Local Offline Runtime · Native Built-in MCP Server**
 **免装 AutoCAD / 免 ODA · 一个纯 Rust 单文件 · 原生绘图与编辑 / 算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
@@ -20,9 +20,9 @@
 
 </div>
 
-## What's new in v11.3.1
+## What's new in v11.4.0
 
-**Create an editable CAD drawing from scratch.** From the extracted CLI archive, run the commands below to draw walls, doors, windows, furniture, room labels and dimensions. Measure the exterior outline including walls on the AREA layer. If the binary is outside PATH, use `./maiyulao-cad` on Linux or macOS and `.\maiyulao-cad.exe` in PowerShell.
+**Exact curve-containment topology, associative HATCH writeback, scale-adaptive geometry & full 24-bit True-Color extraction.** Plus all `v11.3.1` scratch-drawing (`annotate --create`) and selective quantity-takeoff (`measure --only blocks|lengths`) capabilities:
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
@@ -40,7 +40,7 @@ Change the output suffix to `.dxf` for DXF. MCP exposes `cad_annotate` and Pytho
 - **Request just the quantities you need.** Use `measure drawing.dwg --only blocks` for block counts or `measure drawing.dwg --layout Model --only lengths` for Model lengths. Both skip area solving.
 - **Reuse geometry on repeated requests.** Default Model measurements, loops and audits can share work in one process. To reuse eligible reports across CLI runs, set `CADPEEK_MEASURE_CACHE_DIR` to a private directory. Disk caching is off by default.
 
-[Full changelog](./CHANGELOG.md#1131---2026-12-16) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
+[Full changelog](./CHANGELOG.md#1140---2026-12-17) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -81,12 +81,12 @@ A **standalone Rust binary** reads DWG and DXF files directly. You can inspect t
 | Dimension | Commercial CAD / SDK<br/>(`AutoCAD / RealDWG`) | Legacy Open-Source Glue<br/>(`ODA + Qt + Python`) | Screenshot-to-VLM<br/>(`GPT-4o / Claude / VL`) | 🐟 **Maiyulao CAD**<br/>(`Pure-Rust Single Binary`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **License & Cost** | 💰 $7,000+ / yr | Free (proprietary ODA bin) | High vision-token cost | ✅ **100% Free MIT Open-Source** |
-| **Footprint & Runtime** | 4–8 GB desktop suite | ~487 MB (Qt + Xvfb + Python) | Cannot open `.dwg` | ✅ **single file (`libc/libm` only)** |
+| **Footprint & Runtime** | 4–8 GB desktop suite | ~487 MB (Qt + Xvfb + Python) | Cannot open `.dwg` | ✅ **<= 23 MiB single CLI file (`libc/libm` only)** |
 | **Takeoff & Area Accuracy** | Exact (manual or custom C++) | Arcs/splines often flattened | ❌ **Guesses areas & misses blocks** | ✅ **Curve measurements with source and precision details** |
 | **Catch Faked Dimensions** | Manual property inspection | No built-in check | ❌ **Completely blind** | ✅ **Instant `audit` catches tampered dims** |
 | **Dirty & Multilingual DWGs** | Native (needs vertical plugins) | Frequent SHX / GBK mojibake | ❌ Tiny text blurs into noise | ✅ **Auto `.shx` rebar, `TArch`, 5-lang title blocks** |
-| **20 MB+ Topographic Plans** | Slow startup | Hangs > 4 minutes | Unreadable after downscaling | ✅ **~3.4 s full parse (median 31 ms/file)** |
-| **Data Security & Privacy** | Local | Local | ❌ **Uploads IP to cloud APIs** | ✅ **100% Air-Gapped Offline + Path Sandbox** |
+| **Latency & Complex Plans** | Slow GUI startup | Hangs > 4 minutes | Unreadable after downscaling | ✅ **`~0.21 s` median (`query` / DXF `measure`); `10–35 s` on 1,000+ loop plans** |
+| **Data Security & Privacy** | Local | Local | ❌ **Uploads IP to cloud APIs** | ✅ **Offline Runtime + Path Sandbox (npm fetches release binary once on install)** |
 | **Cross-Platform / Headless** | Windows / macOS GUI | Painful on headless Linux | Cloud-dependent | ✅ **Win / Mac / Headless Linux / Docker / Android** |
 | **AI Agent Experience** | Fragile Windows COM | Custom Python glue needed | Pixel-only guessing | ✅ **Built-in Pure-Rust MCP + 7 Core Verbs** |
 
@@ -95,7 +95,7 @@ A **standalone Rust binary** reads DWG and DXF files directly. You can inspect t
 ## 🌟 8 Killer Capabilities & Highlights
 
 ### 1️⃣ BOM Takeoff and Closed-Loop Net Area
-- **Deep Nested Block & Pipe Length Takeoff**: Recursively expands nested `INSERT`s, `MINSERT` arrays, and XREFs to count equipment/doors/valves and measure layer lengths — exporting **Excel-ready UTF-8-SIG CSVs** in milliseconds.
+- **Deep Nested Block & Pipe Length Takeoff**: Recursively expands nested `INSERT`s, `MINSERT` arrays, and XREFs to count equipment/doors/valves and measure layer lengths — exporting **Excel-ready UTF-8-SIG CSVs** directly from Model or layout geometry.
 - **"Count by Example" for Exploded Symbols (`--like-bbox`)**: Even when anti-copy scripts explode blocks into raw `LINE`/`ARC` strokes, point at one sample box and `query --like-bbox` counts every matching symbol across the sheet (**rotation-, mirror-, and scale-invariant**)!
 - **Curved areas and gap repair**. Measure arcs, ellipses and splines, inspect hole deductions and select a gap tolerance in drawing units with `measure --loops --gap-tol`.
 - **Never Invents Fake Square Meters**: Separates **dimension-verified physical `total_net_area_m2`** from **header-declared `header_insunits_area_m2`**, and automatically splits multi-scale ModelSpace drawings (`1:1` plan + `10×` detail) into independent `scale_zones`.
@@ -184,26 +184,27 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiy
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**[Download v11.3.1](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.1)**
+**[Download v11.4.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.4.0)**
 
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
 
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-11.3.1.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/SHA256SUMS.txt)
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/SHA256SUMS.txt)
 
 ### Option 2: `npx` / `pip` / `cargo` / `Docker`
 
 ```bash
-# Node.js (run instantly or install globally)
+# Node.js (postinstall downloads & SHA-256-verifies the GitHub Release binary;
+# for air-gapped hosts, pre-set MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad or MAIYULAO_CAD_SKIP_DOWNLOAD=1)
 npx github:daugf2527/maiyulao-cad doctor
 npm install -g github:daugf2527/maiyulao-cad
 
-# Python (includes ultra-thin <=200 LoC PyO3 Python SDK)
+# Python (prebuilt Pure-Rust PyO3 wheels, <=200 LoC shim, 100% offline runtime)
 python -m pip install -U maiyulao-cad
 
 # Rust Cargo
 cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
 
-# Docker (~80 MB pure-Rust image, zero ODA / zero Xvfb)
+# Docker (~195 MB uncompressed: debian:bookworm-slim + ~91 MB fonts-noto-cjk + <= 23 MiB CLI; zero ODA / zero Xvfb)
 docker build -t maiyulao-cad .
 docker run --rm -v "$PWD:/work" maiyulao-cad inspect /work/drawing.dwg --json
 ```
@@ -325,6 +326,12 @@ Before release, we compared two consecutive geometry revisions on 15 public DWGs
 Of 523 historical DXFs, 364 had stable independent area references. In that subset, 300 nonzero comparisons were within tolerance, 46 pairs were both zero, and **18 exceeded tolerance**. The other 159 lacked stable references. For critical quantities, check units, source boundaries and degradation warnings. Output rounding in `net_area_error` covers only the last rounding step. Overall geometric error still needs independent review.
 
 [Evidence and open issues](./docs/scene_ir_worklist.md) · [Review method](./docs/layer_review.md)
+
+### Reproducible performance, offline & container notes
+
+- **Latency & memory scaling**: Across 2,242 evaluated corpus paths (1 thread/process), `inspect` and `query` run at a `~0.21 s` median (`measure --only lengths` `~0.51 s` median; 523-file DXF `measure` `0.21–0.25 s` median). On dense production drawings with thousands of intersecting closed loops (such as `canteen.dwg` with 17,650+ loops), full planar polygonization and Even-Odd boolean area solving take `10–35 s` and `~340–400 MiB` peak RSS per process. Skip area solving with `--only blocks` / `--only lengths` when areas are not needed, and cap batch memory or block expansion with `CADPEEK_WORKING_SET_MB` and `MAIYULAO_CAD_MAX_EXPANDED`. Reproducible benchmark entrypoints: [`scripts/eval/action_sweep.py`](./scripts/eval/action_sweep.py), [`scripts/eval/scale_baseline.py`](./scripts/eval/scale_baseline.py), [`scripts/eval/curve_regression.py`](./scripts/eval/curve_regression.py), and [`scripts/run_public_dwg_suite.py`](./scripts/run_public_dwg_suite.py).
+- **Offline vs. install-time downloads**: Both the standalone Rust CLI binary (`<= 23 MiB` release gate) and prebuilt Python PyO3 wheels run **100% offline at runtime** with zero cloud calls or external CAD converters. By contrast, `npm install` runs `npm/scripts/postinstall.js` once to fetch and SHA-256-verify the matching platform binary from GitHub Releases; in air-gapped environments, pre-provision the binary and set `MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad` (or `MAIYULAO_CAD_SKIP_DOWNLOAD=1`).
+- **Docker image size**: Building [`Dockerfile`](./Dockerfile) produces a `~190–210 MB` uncompressed image (`debian:bookworm-slim` `~75 MB` + `fonts-noto-cjk` `~91 MB` for CJK vector PDF/raster text + `<= 23 MiB` stripped `maiyulao-cad` binary). Omitting `fonts-noto-cjk` reduces the runtime image to `~100 MB` on ASCII-only workloads.
 
 ---
 

@@ -1,13 +1,13 @@
 [package]
 name = "cad-plugin-api"
-version = "11.3.1"
+version = "11.4.1"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
 description = "Dual plugin trait bus, MCP/CLI bidirectional epistemic elicitation engine, .maiyulao-context.toml rule packs & declarative CommandSpec for maiyulao-cad"
 
 [dependencies]
-regex = "1"
+regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"

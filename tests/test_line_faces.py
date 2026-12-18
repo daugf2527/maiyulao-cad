@@ -3,9 +3,9 @@ import json
 import math
 import os
 import subprocess
+from itertools import pairwise
 
 import pytest
-
 from common import cad_bin
 
 ezdxf = pytest.importorskip("ezdxf")
@@ -418,7 +418,7 @@ def test_verified_junctions_and_nested_boundaries(tmp_path, case, reverse):
     def chain(points):
         if reverse:
             points = points[::-1]
-        for a, b in zip(points, points[1:]):
+        for a, b in pairwise(points):
             model.add_line(a, b)
             lines.append(LineString([a, b]))
 
@@ -690,7 +690,7 @@ def test_line_contacts_through_whole_spans(tmp_path, degree, weight, middle, sx,
     block = doc.blocks.new("MULTI")
     breaks = [0.] + [.45 + .1*i/middle for i in range(middle+1)] + [1.]
     points = [(0, 25)]
-    for a, b in zip(breaks, breaks[1:]):
+    for a, b in pairwise(breaks):
         for j in range(1, degree + 1):
             x = a + (b-a)*j/degree
             y = (a-.5)**2 + 2*(a-.5)*(b-a)*j/degree + (b-a)**2*j*(j-1)/(degree*(degree-1))
@@ -1021,8 +1021,7 @@ def test_spline_chord_polygonizer(tmp_path, case):
         space.add_line((1.234, -1), (1.234, 6))
     path = tmp_path / "spline.dxf"
     doc.saveas(path)
-    fallback = {"split": "split_spline",
-                "height": "different_planes"}.get(case)
+    fallback = {"height": "different_planes"}.get(case)
     for command in ("measure", "loops", "audit"):
         trace = tmp_path / f"{command}.jsonl"
         result = invoke(path, "--no-rotate", "--layout", "Model", command=command,
@@ -1051,7 +1050,7 @@ def test_spline_chord_polygonizer(tmp_path, case):
         # Integral of 3*(1-x*x/16) from -4 to 4, plus the lower semicircle.
         expected = 16 + (8 * math.pi if case == "arc" else 0)
         suffix = "_cad" if command == "audit" else ""
-        assert result["total_net_area" + suffix] == pytest.approx(expected, abs=0.01)
+        assert result["total_net_area" + suffix] == pytest.approx(expected, abs=1e-9 if case == "split" else 0.01)
 
 
 @pytest.mark.parametrize("kind", ["lines", "spline", "arc"])
@@ -1204,6 +1203,7 @@ def test_polygonizer_never_flattens_over_budget_bends(tmp_path):
 
 def test_line_partition_known_rectangles(tmp_path):
     from collections import Counter
+
     from shapely.geometry import Polygon
 
     doc = ezdxf.new("R2010", units=4)
@@ -1293,7 +1293,7 @@ def test_no_implicit_gap_closure_and_no_hole_deduction(tmp_path):
     ring(space, [(0, 0), (10, 0), (10, 10), (0, 10)])
     ring(space, [(2, 2), (4, 2), (4, 4), (2, 4)], "inner")
     pts = [(20, 0), (30, 0), (30, 10), (20, 10), (20, 1e-6)]
-    for a, b in zip(pts, pts[1:]):
+    for a, b in pairwise(pts):
         space.add_line(a, b, dxfattribs={"layer": "gap"})
     doc.saveas(path)
     value = invoke(path, "--line-faces", "--gap-tol", "0.01")

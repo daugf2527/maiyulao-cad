@@ -108,7 +108,7 @@ impl Candidate {
                 a: start,
                 b: end,
                 src_arc: Some(sub),
-                delta_area: 0.5 * sub.det() * (sub.sweep - sub.sweep.sin()),
+                delta_area: super::shallow::segment_area(sub.det(), sub.sweep),
                 exact_len: ArcMetric::xy(sub.u, sub.v).length(sub.start, sub.sweep),
                 ..seg.clone()
             });

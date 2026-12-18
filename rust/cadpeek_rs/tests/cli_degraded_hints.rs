@@ -199,8 +199,10 @@ struct McpSession {
 
 impl McpSession {
     fn spawn(tmp: &Path) -> Self {
+        // 输出写在临时目录而图纸来自 fixtures，用 --workspace 放行该临时目录
         let mut child = hermetic_cmd()
-            .args(["mcp", "--profile", "core"])
+            .args(["mcp", "--profile", "core", "--workspace"])
+            .arg(tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -709,7 +711,7 @@ fn object_keys<'a>(tag: &str, v: &'a Value) -> Vec<&'a str> {
         .collect()
 }
 
-/// `schema --json`：顶层键序中 reason_codes 紧跟 agent_invariants（其余键名与顺序不变）；reason_codes 只有
+/// `schema --json`：顶层键序中 reason_codes 紧跟 agent_invariants（其余键名与顺序不变，v11.4 的 mcp_contract 在末尾）；reason_codes 只有
 /// version 与 codes，version 等于注册表版本，codes 与注册表 ALL 等长且逐项相等（键序 code, family, message）；
 /// `schema query|inspect --json` 的 json_output_keys 含 degraded_hints，`schema annotate --json` 含 executed，
 /// `schema schema --json` 含 reason_codes
@@ -732,6 +734,7 @@ fn schema_lists_reason_codes() {
             "agent_invariants",
             "reason_codes",
             "exit_codes",
+            "mcp_contract",
         ],
         "schema --json top-level keys"
     );

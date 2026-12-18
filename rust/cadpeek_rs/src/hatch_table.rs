@@ -375,17 +375,19 @@ pub(crate) fn fit_table_cell_lines(
     base_ch: f64,
     wf: f64,
 ) -> (f64, Vec<String>) {
-    let rh_safe = rh.abs().max(1e-6);
-    let base_safe = if base_ch.is_finite() && base_ch > 1e-6 {
+    let cell_eps = (cw.abs().max(rh.abs()) * 1e-6).max(f64::MIN_POSITIVE * 1e16);
+    let rh_safe = rh.abs().max(cell_eps);
+    let base_safe = if base_ch.is_finite() && base_ch > cell_eps {
         base_ch
     } else {
         rh_safe * 0.35
     };
-    let floor_ch = (rh_safe * 0.04).max(1e-6);
+    let floor_ch = (rh_safe * 0.04).max(cell_eps);
     let mut eff_ch = base_safe.min(rh_safe * 0.44).max(floor_ch);
     let min_ch = (base_safe * 0.28).min(eff_ch).max(floor_ch);
+    let wf_eff = crate::clamp_cad_width_factor(wf);
     let wrap_at = |ch_h: f64| -> Vec<String> {
-        let char_unit = ch_h * wf * 1.10;
+        let char_unit = ch_h * wf_eff * 1.10;
         let mut lines: Vec<String> = Vec::new();
         for para in txt.split('\n') {
             let p = para.trim();
@@ -395,7 +397,7 @@ pub(crate) fn fit_table_cell_lines(
             let mut cur = String::new();
             let mut u_acc = 0.0f64;
             for ch in p.chars() {
-                let cu = if ch.is_ascii() { 0.62 } else { 1.05 };
+                let cu = crate::cad_char_em_advance(ch);
                 if !cur.is_empty() && (u_acc + cu) * char_unit > cw * 0.90 {
                     lines.push(cur);
                     cur = String::new();
@@ -425,12 +427,11 @@ pub(crate) fn fit_table_cell_lines(
     let max_lines = ((rh * 0.92) / (eff_ch * 1.22)).floor().max(1.0) as usize;
     wrapped.truncate(max_lines.min(12));
 
-    let char_unit = eff_ch * wf * 1.10;
-    let max_line_units = wrapped
+    let max_line_w = wrapped
         .iter()
-        .map(|l| l.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.05 }).sum::<f64>())
-        .fold(1.0f64, f64::max);
-    let fit_w = ((cw * 0.90) / (max_line_units * char_unit).max(1e-6)).min(1.0);
+        .map(|l| crate::estimate_cad_text_width(l, eff_ch, wf_eff) * 1.10)
+        .fold(eff_ch * wf_eff * 1.10, f64::max);
+    let fit_w = ((cw * 0.90) / max_line_w.max(cell_eps)).min(1.0);
     eff_ch = (eff_ch * fit_w).max(min_ch * 0.8);
     (eff_ch, wrapped)
 }
@@ -560,8 +561,9 @@ pub(crate) fn generate_hatch_pattern_segments(
         return None;
     }
 
-    let mut lines: Vec<HatchPatternLine> = if !h.pattern.lines.is_empty() {
-        h.pattern.lines.clone()
+    let native = crate::presentation::pattern_lines(h);
+    let mut lines: Vec<HatchPatternLine> = if !native.is_empty() {
+        native.to_vec()
     } else {
         let name = h.pattern.name.trim().to_ascii_uppercase();
         if name == "SOLID" {
@@ -721,28 +723,44 @@ pub(crate) fn build_var_width_quads(
         return Vec::new();
     }
 
+    // Compute scale-adaptive geometric epsilon from the polyline's own spatial & width span (`#43`).
+    let mut px_min = f64::INFINITY;
+    let mut py_min = f64::INFINITY;
+    let mut px_max = f64::NEG_INFINITY;
+    let mut py_max = f64::NEG_INFINITY;
+    let mut max_w = 0.0_f64;
+    for &(x, y, w0, w1) in verts {
+        px_min = px_min.min(x);
+        py_min = py_min.min(y);
+        px_max = px_max.max(x);
+        py_max = py_max.max(y);
+        max_w = max_w.max(w0).max(w1);
+    }
+    let poly_diag = (px_max - px_min).hypot(py_max - py_min).max(max_w);
+    let poly_eps = (poly_diag * 1e-9).max(f64::MIN_POSITIVE * 1e16);
+
     // Inspect width uniformity across active segments.
     let mut first_w: Option<f64> = None;
     let mut all_constant = true;
     let mut any_positive = false;
     for i in 0..segs {
         let (_, _, w0, w1) = verts[i];
-        if w0 > 1e-9 || w1 > 1e-9 {
+        if w0 > poly_eps || w1 > poly_eps {
             any_positive = true;
         }
-        if w0 <= 1e-9 || w1 <= 1e-9 {
+        if w0 <= poly_eps || w1 <= poly_eps {
             all_constant = false;
             continue;
         }
         match first_w {
             None => {
                 first_w = Some(w0);
-                if (w1 - w0).abs() > 1e-6 * w0.max(1.0) {
+                if (w1 - w0).abs() > 1e-6 * w0.abs() {
                     all_constant = false;
                 }
             }
             Some(fw) => {
-                let tol = 1e-6 * fw.max(1.0);
+                let tol = 1e-6 * fw.abs();
                 if (w0 - fw).abs() > tol || (w1 - fw).abs() > tol {
                     all_constant = false;
                 }
@@ -775,7 +793,7 @@ pub(crate) fn build_var_width_quads(
     // path below because `i_overlay`'s `VariableStrokeOffset` is round-cap-only.
     if all_constant {
         if let Some(w) = first_w {
-            if w > 1e-9 {
+            if w > poly_eps {
                 let path: Vec<[f64; 2]> = verts.iter().map(|v| [v.0 - ox, v.1 - oy]).collect();
                 let style = StrokeStyle::new(w)
                     .line_join(LineJoin::Miter(0.2))
@@ -796,13 +814,13 @@ pub(crate) fn build_var_width_quads(
     for i in 0..segs {
         let (x0, y0, w0, w1) = verts[i];
         let (x1, y1, _, _) = verts[(i + 1) % n];
-        if w0 <= 1e-9 && w1 <= 1e-9 {
+        if w0 <= poly_eps && w1 <= poly_eps {
             continue;
         }
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = dx.hypot(dy);
-        if len < 1e-9 {
+        if len < poly_eps {
             continue;
         }
         let nx = -dy / len;

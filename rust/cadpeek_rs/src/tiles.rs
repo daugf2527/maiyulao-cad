@@ -62,13 +62,101 @@ pub struct GeoDataInfo {
 
 #[derive(Clone, Debug, Default)]
 struct RawGeoFields {
+    handle_hex: String,
+    version: i32,
     coordinate_type: i16,
     design_point: [f64; 3],
     reference_point: [f64; 3],
     north_direction: [f64; 2],
+    has_explicit_north: bool,
     scale_factor: f64,
+    has_explicit_scale: bool,
+    vertical_scale_factor: f64,
     definition: String,
+    wkt_304: String,
+    datum_303: String,
     geo_rss_tag: String,
+}
+
+fn lookup_csmap_crs_key(raw_key: &str) -> (Option<u32>, bool) {
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return (None, false);
+    }
+    let upper = key.to_ascii_uppercase();
+    match upper.as_str() {
+        "LL84" | "WGS84" | "WGS 84" | "GCS_WGS_1984" | "EPSG:4326" => return (Some(4326), true),
+        "LL-CGCS2000" | "CGCS2000.LL" | "CGCS2000" | "GCS_CHINA_GEODETIC_COORDINATE_SYSTEM_2000"
+        | "EPSG:4490" => return (Some(4490), true),
+        "LL83" | "NAD83" | "GCS_NORTH_AMERICAN_1983" | "EPSG:4269" => return (Some(4269), true),
+        "ETRS89" | "LL-ETRF89" | "EPSG:4258" => return (Some(4258), true),
+        "WGS84.PSEUDOMERCATOR" | "GOOGLE-MERCATOR" | "WEB-MERCATOR" | "POPULAR VISUALISATION CRS / MERCATOR"
+        | "WGS 84 / PSEUDO-MERCATOR" | "EPSG:3857" => return (Some(3857), false),
+        "OSGB1936.NATIONALGRID" | "BRITISHNATGRID" | "OSGB 1936 / BRITISH NATIONAL GRID"
+        | "EPSG:27700" => return (Some(27700), false),
+        "ESTONIA97" | "EST97" | "EST97 / ESTONIAN NATIONAL GRID" | "EPSG:3301" => {
+            return (Some(3301), false)
+        }
+        _ => {}
+    }
+    // CS-Map UTM84-<zone>N/S or WGS84.UTM-<zone>N/S
+    for prefix in ["UTM84-", "WGS84.UTM-", "UTM-WGS84-"] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if let Some(z_str) = rest.strip_suffix('N') {
+                if let Ok(zone) = z_str.parse::<u32>() {
+                    if (1..=60).contains(&zone) {
+                        return (Some(32600 + zone), false);
+                    }
+                }
+            } else if let Some(z_str) = rest.strip_suffix('S') {
+                if let Ok(zone) = z_str.parse::<u32>() {
+                    if (1..=60).contains(&zone) {
+                        return (Some(32700 + zone), false);
+                    }
+                }
+            }
+        }
+    }
+    // CS-Map CGCS2000 3-degree Gauss-Kruger zone / central meridian keys
+    if let Some(z_str) = upper.strip_prefix("CGCS2000.GAUSSKRUGER-3D-") {
+        if let Ok(zone) = z_str.parse::<u32>() {
+            if (25..=45).contains(&zone) {
+                return (Some(4513 + (zone - 25)), false);
+            }
+        }
+    }
+    if let Some(cm_str) = upper
+        .strip_prefix("CGCS2000.GAUSSKRUGER-CM-")
+        .and_then(|s| s.strip_suffix('E'))
+    {
+        if let Ok(cm) = cm_str.parse::<u32>() {
+            if (75..=135).contains(&cm) && (cm - 75) % 3 == 0 {
+                return (Some(4534 + (cm - 75) / 3), false);
+            }
+        }
+    }
+    (None, false)
+}
+
+fn geodata_units_to_meters(units_code: i32) -> Option<f64> {
+    if !(0..=i16::MAX as i32).contains(&units_code) {
+        return None;
+    }
+    cad_plugin_api::rule_pack::insertion_unit(units_code as i16)
+        .map(|(_, _, len_to_m)| len_to_m)
+        .filter(|s| s.is_finite() && *s > 0.0)
+}
+
+#[inline]
+fn normalize_north_vec(nx: f64, ny: f64) -> Option<[f64; 2]> {
+    if !nx.is_finite() || !ny.is_finite() {
+        return None;
+    }
+    let len = nx.hypot(ny);
+    if len <= 1e-9 || !len.is_finite() {
+        return None;
+    }
+    Some([nx / len, ny / len])
 }
 
 /// Extract EPSG code, CRS name, and geographic-degree flag from MapGuide XML or WKT string.
@@ -223,11 +311,11 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         }
     }
 
-    // 2. WKT CRS Name fallback (for non-XML WKT definitions)
+    // 2. WKT1 (`PROJCS`/`GEOGCS`) and WKT2 (`PROJCRS`/`GEOGCRS`) CRS Name fallback
     if crs_name.is_none() {
         static WKT_NAME_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) =
-            WKT_NAME_RE.get_or_init(|| Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
+        if let Some(re) = WKT_NAME_RE
+            .get_or_init(|| Regex::new(r#"(?i)(?:PROJCRS|PROJCS|GEOGCRS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
         {
             crs_name = re
                 .captures(trimmed)
@@ -237,12 +325,12 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         }
     }
 
-    // WKT outer AUTHORITY["EPSG","xxxx"] (last match in WKT is the top-level CRS authority)
+    // WKT1 outer AUTHORITY["EPSG","xxxx"] and WKT2 ID["EPSG",xxxx] (last match is top-level CRS authority)
     if epsg.is_none() {
         static WKT_AUTH_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) = WKT_AUTH_RE
-            .get_or_init(|| Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"([0-9]{4,5})"\s*\]"#).ok())
-        {
+        if let Some(re) = WKT_AUTH_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:AUTHORITY|ID)\s*\[\s*"EPSG"\s*,\s*"?([0-9]{4,5})"?\s*\]"#).ok()
+        }) {
             for cap in re.captures_iter(trimmed) {
                 if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
                     epsg = Some(code);
@@ -265,11 +353,83 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         }
     }
 
+    // 3. Bare CS-Map / short CRS identifier (common in R2007/R2009 GEODATA v1 group code 301)
+    let is_bare_key = !trimmed.contains('<')
+        && !trimmed.contains('[')
+        && !trimmed.contains('\n')
+        && trimmed.len() <= 80;
+    if is_bare_key && crs_name.is_none() {
+        crs_name = Some(trimmed.to_string());
+    }
+    let mut csmap_geo_deg = false;
+    if epsg.is_none() {
+        if let Some(name) = crs_name.as_deref() {
+            let (mapped_epsg, mapped_deg) = lookup_csmap_crs_key(name);
+            if mapped_epsg.is_some() {
+                epsg = mapped_epsg;
+                csmap_geo_deg = mapped_deg;
+            }
+        }
+    }
+
+    let upper_head: String = trimmed.chars().take(64).collect::<String>().to_ascii_uppercase();
+    let is_wkt_geo = (upper_head.starts_with("GEOGCS[") || upper_head.starts_with("GEOGCRS["))
+        && !trimmed.to_ascii_uppercase().contains("PROJCS[")
+        && !trimmed.to_ascii_uppercase().contains("PROJCRS[");
+
     let is_geo_deg = matches!(epsg, Some(4326 | 4490 | 4269 | 4258 | 4610 | 4214))
+        || csmap_geo_deg
         || (saw_geo_tag && !saw_proj_tag)
-        || (trimmed.starts_with("GEOGCS[") && !trimmed.contains("PROJCS["));
+        || is_wkt_geo;
 
     (epsg, crs_name, is_geo_deg)
+}
+
+/// Resolve CRS metadata across `AcDbGeoData` v1 (`301` key + `304` WKT + `303` datum),
+/// v2 (`303+301` MapGuide XML), and v3 (`303+301` XML / WKT1 / WKT2) without dropping `304`.
+fn resolve_geodata_crs(
+    def_301: &str,
+    wkt_304: &str,
+    datum_303: &str,
+) -> (Option<u32>, Option<String>, bool, String) {
+    let d301 = def_301.trim();
+    let d304 = wkt_304.trim();
+    let d303 = datum_303.trim();
+
+    let (e301, n301, g301) = parse_crs_from_definition(d301);
+    let (e304, n304, g304) = parse_crs_from_definition(d304);
+    let (e303, n303, g303) = if d301.is_empty() && d304.is_empty() {
+        parse_crs_from_definition(d303)
+    } else {
+        (None, None, false)
+    };
+
+    let epsg = e301.or(e304).or(e303);
+    // If 301 was only an unresolved custom key while 304 had a rich WKT CRS name + EPSG,
+    // prefer the structured name when 301 had no EPSG; otherwise preserve 301's canonical ID.
+    let crs_name = if e301.is_none() && e304.is_some() && n304.is_some() {
+        n304.or(n301)
+    } else {
+        n301.or(n304).or(n303)
+    };
+    let is_geo_deg = if e301.is_some() {
+        g301
+    } else if e304.is_some() {
+        g304
+    } else {
+        g301 || g304 || g303
+    };
+    let canonical_def = if !d301.is_empty() && !d304.is_empty() && !d301.contains('<') && !d301.contains('[') {
+        d304.to_string()
+    } else if !d301.is_empty() {
+        def_301.to_string()
+    } else if !d304.is_empty() {
+        wkt_304.to_string()
+    } else {
+        datum_303.to_string()
+    };
+
+    (epsg, crs_name, is_geo_deg, canonical_def)
 }
 
 fn parse_georss_point(tag: &str) -> Option<(f64, f64)> {
@@ -307,14 +467,44 @@ fn parse_georss_point(tag: &str) -> Option<(f64, f64)> {
     }
 }
 
+fn normalize_geographic_ref_point(
+    mut ref_pt: [f64; 3],
+    is_geo_deg: bool,
+    georss_pt: Option<(f64, f64)>,
+) -> [f64; 3] {
+    if !is_geo_deg {
+        return ref_pt;
+    }
+    let (rx, ry) = (ref_pt[0], ref_pt[1]);
+    if !rx.is_finite() || !ry.is_finite() {
+        return ref_pt;
+    }
+    // Unambiguous (lat, lon) swap when |y| > 90 and |x| <= 90 (e.g. R2009 v1 geographic lat/lon order)
+    if ry.abs() > 90.0 && ry.abs() <= 180.0 && rx.abs() <= 90.0 {
+        ref_pt[0] = ry;
+        ref_pt[1] = rx;
+        return ref_pt;
+    }
+    // Cross-check against <georss:point>lat lon</georss:point> when both axes lie in [-90, 90]
+    if let Some((gr_lon, gr_lat)) = georss_pt {
+        let d_direct = (rx - gr_lon).hypot(ry - gr_lat);
+        let d_swapped = (ry - gr_lon).hypot(rx - gr_lat);
+        if d_swapped < 0.05 && d_swapped + 0.5 < d_direct {
+            ref_pt[0] = ry;
+            ref_pt[1] = rx;
+        }
+    }
+    ref_pt
+}
+
 fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
-    let (epsg, crs_name, mut is_geographic_deg) = parse_crs_from_definition(&raw.definition);
+    let (epsg, crs_name, mut is_geographic_deg, canonical_def) =
+        resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
     if raw.coordinate_type == 3 {
         is_geographic_deg = true;
     }
     let clean_snippet = {
-        let collapsed: String = raw
-            .definition
+        let collapsed: String = canonical_def
             .replace("^J", " ")
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -326,24 +516,22 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
             Some(snip)
         }
     };
-    let nx = raw.north_direction[0];
-    let ny = raw.north_direction[1];
-    let north = if nx.is_finite() && ny.is_finite() && nx.hypot(ny) > 1e-9 {
-        [nx, ny]
-    } else {
-        [0.0, 1.0]
-    };
+    let north = normalize_north_vec(raw.north_direction[0], raw.north_direction[1])
+        .unwrap_or([0.0, 1.0]);
     let scale = if raw.scale_factor.is_finite() && raw.scale_factor > 0.0 {
         raw.scale_factor
     } else {
         1.0
     };
+    let georss_pt = parse_georss_point(&raw.geo_rss_tag);
+    let reference_point =
+        normalize_geographic_ref_point(raw.reference_point, is_geographic_deg, georss_pt);
     GeoDataInfo {
         epsg,
         crs_name,
         crs_xml_snippet: clean_snippet,
         design_point: raw.design_point,
-        reference_point: raw.reference_point,
+        reference_point,
         north_direction: north,
         scale_factor: scale,
         is_geographic_deg,
@@ -357,9 +545,24 @@ fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
     let mut in_geodata = false;
     let mut found = false;
     let mut version: i32 = 2;
+    let mut in_mesh_section = false;
+    let mut in_civil_section = false;
+    let mut north_x: Option<f64> = None;
+    let mut north_y: Option<f64> = None;
+    let mut north_angle_deg_52: Option<f64> = None;
+    let mut civil_north_deg_54: Option<f64> = None;
+    let mut civil_north_rad_140: Option<f64> = None;
+    let mut scale_40: Option<f64> = None;
+    let mut scale_46: Option<f64> = None;
+    let mut units_91: Option<i32> = None;
+    let mut chunks_301: Vec<String> = Vec::new();
+    let mut chunks_303: Vec<String> = Vec::new();
+    let mut ordered_301_303: Vec<String> = Vec::new();
     let mut fields = RawGeoFields {
+        version: 2,
         north_direction: [0.0, 1.0],
         scale_factor: 1.0,
+        vertical_scale_factor: 1.0,
         ..Default::default()
     };
 
@@ -391,6 +594,11 @@ fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
         }
         let vtrim = val.trim();
         match code {
+            "5" if fields.handle_hex.is_empty() => fields.handle_hex = vtrim.to_ascii_uppercase(),
+            "3" if vtrim == "CIVIL3D_DATA_BEGIN" => in_civil_section = true,
+            "4" if vtrim == "CIVIL3D_DATA_END" => in_civil_section = false,
+            "93" if !in_civil_section => in_mesh_section = true,
+            "96" => in_mesh_section = true,
             "90" => version = vtrim.parse().unwrap_or(version),
             "70" => fields.coordinate_type = vtrim.parse().unwrap_or(fields.coordinate_type),
             "10" => fields.design_point[0] = vtrim.parse().unwrap_or(fields.design_point[0]),
@@ -399,34 +607,119 @@ fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
             "11" => fields.reference_point[0] = vtrim.parse().unwrap_or(fields.reference_point[0]),
             "21" => fields.reference_point[1] = vtrim.parse().unwrap_or(fields.reference_point[1]),
             "31" => fields.reference_point[2] = vtrim.parse().unwrap_or(fields.reference_point[2]),
-            "12" => fields.north_direction[0] = vtrim.parse().unwrap_or(fields.north_direction[0]),
-            "22" => fields.north_direction[1] = vtrim.parse().unwrap_or(fields.north_direction[1]),
-            "40" => fields.scale_factor = vtrim.parse().unwrap_or(fields.scale_factor),
-            "301" => fields.definition.push_str(val),
+            // In R2009 GEODATA v1, codes 12/22 after code 93 are source mesh points, NOT north_direction!
+            "12" if !in_mesh_section && !in_civil_section => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    north_x = Some(v);
+                }
+            }
+            "22" if !in_mesh_section && !in_civil_section => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    north_y = Some(v);
+                }
+            }
+            "52" if !in_civil_section => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    north_angle_deg_52 = Some(v);
+                }
+            }
+            "54" if in_civil_section => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    civil_north_deg_54 = Some(v);
+                }
+            }
+            "140" if in_civil_section => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    civil_north_rad_140 = Some(v);
+                }
+            }
+            "40" => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    scale_40 = Some(v);
+                }
+            }
+            "46" => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    scale_46 = Some(v);
+                }
+            }
+            "41" => {
+                if let Ok(v) = vtrim.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        fields.vertical_scale_factor = v;
+                    }
+                }
+            }
+            "91" => {
+                if let Ok(v) = vtrim.parse::<i32>() {
+                    units_91 = Some(v);
+                }
+            }
+            "301" => {
+                chunks_301.push(val.to_string());
+                ordered_301_303.push(val.to_string());
+            }
             "303" => {
-                if version != 1
-                    || val.contains('<')
-                    || fields.definition.contains('<')
-                    || fields.definition.is_empty()
-                {
-                    fields.definition.push_str(val);
-                }
+                chunks_303.push(val.to_string());
+                ordered_301_303.push(val.to_string());
             }
-            "304" => {
-                if fields.definition.is_empty() {
-                    fields.definition.push_str(val);
-                }
-            }
+            "304" => fields.wkt_304.push_str(val),
             "302" => fields.geo_rss_tag = vtrim.to_string(),
             _ => {}
         }
     }
 
-    if found {
-        Some(fields)
-    } else {
-        None
+    if !found {
+        return None;
     }
+
+    fields.version = version;
+    if version == 1 {
+        let joined_301 = chunks_301.concat();
+        let joined_303 = chunks_303.concat();
+        // If 303 contains XML chunks (non-standard v1 writer), merge as XML; otherwise keep v1 301/303/304 separate
+        if joined_301.contains('<') || joined_303.contains('<') {
+            fields.definition = ordered_301_303.concat();
+        } else {
+            fields.definition = joined_301;
+            fields.datum_303 = joined_303;
+        }
+    } else {
+        fields.definition = ordered_301_303.concat();
+    }
+
+    // Resolve north_direction across v1/v2/v3 without post-93 mesh clobbering
+    if let Some(nv) = north_x.zip(north_y).and_then(|(x, y)| normalize_north_vec(x, y)) {
+        fields.north_direction = nv;
+        fields.has_explicit_north = true;
+    } else if let Some(deg) = north_angle_deg_52 {
+        if deg.is_finite() {
+            let rad = deg.to_radians();
+            fields.north_direction = [rad.sin(), rad.cos()];
+            fields.has_explicit_north = true;
+        }
+    } else if let Some(rad) = civil_north_rad_140.filter(|r| r.is_finite() && r.abs() > 1e-12) {
+        fields.north_direction = [rad.sin(), rad.cos()];
+        fields.has_explicit_north = true;
+    } else if let Some(deg) = civil_north_deg_54.filter(|d| d.is_finite()) {
+        let rad = deg.to_radians();
+        fields.north_direction = [rad.sin(), rad.cos()];
+        fields.has_explicit_north = true;
+    }
+
+    // Resolve horizontal unit scale across v2+ code 40, v1 legacy code 46, and code 91 InsUnits
+    if let Some(s) = scale_40.filter(|s| s.is_finite() && *s > 0.0) {
+        fields.scale_factor = s;
+        fields.has_explicit_scale = true;
+    } else if let Some(s) = scale_46.filter(|s| s.is_finite() && *s > 0.0) {
+        fields.scale_factor = s;
+        fields.has_explicit_scale = true;
+    } else if let Some(s) = units_91.and_then(geodata_units_to_meters) {
+        fields.scale_factor = s;
+        fields.has_explicit_scale = true;
+    }
+
+    Some(fields)
 }
 
 fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
@@ -442,6 +735,69 @@ fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
     scan_dxf_geodata_reader(BufReader::with_capacity(64 * 1024, f))
 }
 
+fn raw_fields_from_geodata_obj(
+    g: &acadrust::objects::GeoData,
+    v1_dxf_override: Option<&RawGeoFields>,
+) -> RawGeoFields {
+    let mut north = if let Some(raw) = v1_dxf_override.filter(|_| g.version <= 1) {
+        raw.north_direction
+    } else {
+        let len = g.north_direction.x.hypot(g.north_direction.y);
+        let looks_mesh_clobbered = g.version <= 1 && (!len.is_finite() || (len - 1.0).abs() > 0.05);
+        if !looks_mesh_clobbered {
+            if let Some(nv) = normalize_north_vec(g.north_direction.x, g.north_direction.y) {
+                nv
+            } else if g.civil_data_present && g.civil_north_angle_radians.is_finite() && g.civil_north_angle_radians.abs() > 1e-12 {
+                [g.civil_north_angle_radians.sin(), g.civil_north_angle_radians.cos()]
+            } else if g.civil_data_present && g.civil_north_angle_degrees.is_finite() {
+                let rad = g.civil_north_angle_degrees.to_radians();
+                [rad.sin(), rad.cos()]
+            } else {
+                [0.0, 1.0]
+            }
+        } else if g.civil_data_present && g.civil_north_angle_radians.is_finite() && g.civil_north_angle_radians.abs() > 1e-12 {
+            [g.civil_north_angle_radians.sin(), g.civil_north_angle_radians.cos()]
+        } else if g.civil_data_present && g.civil_north_angle_degrees.is_finite() {
+            let rad = g.civil_north_angle_degrees.to_radians();
+            [rad.sin(), rad.cos()]
+        } else {
+            normalize_north_vec(g.north_direction.x, g.north_direction.y).unwrap_or([0.0, 1.0])
+        }
+    };
+    north = normalize_north_vec(north[0], north[1]).unwrap_or([0.0, 1.0]);
+
+    let scale_factor = if let Some(raw) = v1_dxf_override.filter(|r| g.version <= 1 && r.has_explicit_scale) {
+        raw.scale_factor
+    } else if g.horizontal_unit_scale.is_finite() && g.horizontal_unit_scale > 0.0 {
+        // If v1 had horizontal_unit_scale left at default 1.0 while horizontal_units specifies non-meter units
+        // and no raw DXF code 40 was present, check whether v1_dxf_override was absent: in DWG v1 code 40 is always read explicitly.
+        g.horizontal_unit_scale
+    } else {
+        geodata_units_to_meters(g.horizontal_units).unwrap_or(1.0)
+    };
+
+    RawGeoFields {
+        handle_hex: format!("{:X}", g.handle.value()),
+        version: g.version,
+        coordinate_type: g.coordinate_type,
+        design_point: [g.design_point.x, g.design_point.y, g.design_point.z],
+        reference_point: [g.reference_point.x, g.reference_point.y, g.reference_point.z],
+        north_direction: north,
+        has_explicit_north: true,
+        scale_factor,
+        has_explicit_scale: true,
+        vertical_scale_factor: if g.vertical_unit_scale.is_finite() && g.vertical_unit_scale > 0.0 {
+            g.vertical_unit_scale
+        } else {
+            scale_factor
+        },
+        definition: g.coordinate_system_definition.clone(),
+        wkt_304: g.coordinate_system_wkt.clone(),
+        datum_303: g.coordinate_system_datum.clone(),
+        geo_rss_tag: g.geo_rss_tag.clone(),
+    }
+}
+
 fn extract_geodata_with_georss(
     doc: &CadDocument,
     raw_path: Option<&Path>,
@@ -451,6 +807,7 @@ fn extract_geodata_with_georss(
         if let ObjectType::GeoData(g) = obj {
             let score = (!g.coordinate_system_definition.is_empty()) as usize * 4
                 + (!g.coordinate_system_wkt.is_empty()) as usize * 2
+                + (!g.coordinate_system_datum.is_empty()) as usize
                 + (!g.geo_rss_tag.is_empty()) as usize
                 + ((g.reference_point.x != 0.0 || g.reference_point.y != 0.0) as usize);
             if best_obj.map(|(_, s)| score > s).unwrap_or(true) {
@@ -460,27 +817,18 @@ fn extract_geodata_with_georss(
     }
 
     if let Some((g, score)) = best_obj {
-        let def = if !g.coordinate_system_definition.is_empty() {
-            g.coordinate_system_definition.clone()
-        } else if !g.coordinate_system_wkt.is_empty() {
-            g.coordinate_system_wkt.clone()
-        } else {
-            g.coordinate_system_datum.clone()
-        };
-        if score > 0 || !def.is_empty() {
-            let georss_pt = parse_georss_point(&g.geo_rss_tag);
-            let info = build_geodata_info(
-                RawGeoFields {
-                    coordinate_type: g.coordinate_type,
-                    design_point: [g.design_point.x, g.design_point.y, g.design_point.z],
-                    reference_point: [g.reference_point.x, g.reference_point.y, g.reference_point.z],
-                    north_direction: [g.north_direction.x, g.north_direction.y],
-                    scale_factor: g.horizontal_unit_scale,
-                    definition: def,
-                    geo_rss_tag: g.geo_rss_tag.clone(),
-                },
-                "acadrust_geodata",
-            );
+        let has_any_def = !g.coordinate_system_definition.is_empty()
+            || !g.coordinate_system_wkt.is_empty()
+            || !g.coordinate_system_datum.is_empty();
+        if score > 0 || has_any_def {
+            let v1_dxf = if g.version <= 1 {
+                raw_path.and_then(scan_dxf_geodata_file)
+            } else {
+                None
+            };
+            let raw = raw_fields_from_geodata_obj(g, v1_dxf.as_ref());
+            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
+            let info = build_geodata_info(raw, "acadrust_geodata");
             return (Some(info), georss_pt);
         }
     }
@@ -493,6 +841,136 @@ fn extract_geodata_with_georss(
     }
 
     (None, None)
+}
+
+/// Normalize `underlays_and_gis.geodata` JSON summaries across `AcDbGeoData` v1/v2/v3
+/// (bridging `301`/`303`/`304`, WKT1/WKT2/CS-Map EPSG lookup, v1 mesh-safe unit `north_direction`,
+/// and `40`/`46`/`91` unit scale fallbacks) so `inspect` agrees 100% with `tiles`.
+pub(crate) fn normalize_underlays_geodata_json(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+    val: &mut serde_json::Value,
+) -> bool {
+    let mut geo_objs: Vec<(acadrust::Handle, &acadrust::objects::GeoData)> = doc
+        .objects
+        .iter()
+        .filter_map(|(h, obj)| match obj {
+            ObjectType::GeoData(g) => Some((*h, g.as_ref())),
+            _ => None,
+        })
+        .collect();
+    geo_objs.sort_by_key(|(h, _)| h.value());
+
+    let needs_v1_scan = geo_objs.is_empty() || geo_objs.iter().any(|(_, g)| g.version <= 1);
+    let raw_dxf_scan = if needs_v1_scan {
+        raw_path.and_then(scan_dxf_geodata_file)
+    } else {
+        None
+    };
+
+    let Some(root) = val.as_object_mut() else {
+        return false;
+    };
+    let arr = root
+        .entry("geodata".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(items) = arr.as_array_mut() else {
+        return false;
+    };
+
+    if items.is_empty() {
+        if let Some(raw) = raw_dxf_scan {
+            let info = build_geodata_info(raw.clone(), "dxf_raw_scan");
+            let (_, _, _, canonical_def) =
+                resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+            let coord_type_name = match raw.coordinate_type {
+                1 => "local_grid",
+                2 => "projected_grid",
+                3 => "geographic",
+                _ => "unknown",
+            };
+            let north_angle_deg = info.north_direction[0]
+                .atan2(info.north_direction[1])
+                .to_degrees()
+                .rem_euclid(360.0);
+            items.push(serde_json::json!({
+                "handle": if raw.handle_hex.is_empty() { "0".to_string() } else { raw.handle_hex },
+                "version": raw.version,
+                "coordinate_type": raw.coordinate_type,
+                "coordinate_type_name": coord_type_name,
+                "design_point": info.design_point,
+                "reference_point": info.reference_point,
+                "north_direction": info.north_direction,
+                "north_angle_deg": north_angle_deg,
+                "horizontal_unit_scale": info.scale_factor,
+                "vertical_unit_scale": raw.vertical_scale_factor,
+                "coordinate_system_definition": canonical_def,
+                "epsg_code": info.epsg,
+                "crs_id": info.crs_name,
+                "crs_name": info.crs_name,
+                "datum_id": if raw.datum_303.trim().is_empty() { serde_json::Value::Null } else { serde_json::json!(raw.datum_303.trim()) },
+                "projection": serde_json::Value::Null,
+                "crs_units": serde_json::Value::Null,
+            }));
+        }
+        return !items.is_empty();
+    }
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        let Some((_, g)) = geo_objs.get(idx).copied() else {
+            continue;
+        };
+        let raw = raw_fields_from_geodata_obj(g, raw_dxf_scan.as_ref());
+        let info = build_geodata_info(raw.clone(), "acadrust_geodata");
+        let (_, _, _, canonical_def) =
+            resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+        let north_angle_deg = info.north_direction[0]
+            .atan2(info.north_direction[1])
+            .to_degrees()
+            .rem_euclid(360.0);
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("reference_point".into(), serde_json::json!(info.reference_point));
+            obj.insert("north_direction".into(), serde_json::json!(info.north_direction));
+            obj.insert("north_angle_deg".into(), serde_json::json!(north_angle_deg));
+            obj.insert("horizontal_unit_scale".into(), serde_json::json!(info.scale_factor));
+            if !canonical_def.trim().is_empty() {
+                obj.insert(
+                    "coordinate_system_definition".into(),
+                    serde_json::json!(canonical_def),
+                );
+            }
+            if let Some(ep) = info.epsg {
+                obj.insert("epsg_code".into(), serde_json::json!(ep));
+            }
+            if obj.get("crs_name").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
+                if let Some(ref name) = info.crs_name {
+                    obj.insert("crs_name".into(), serde_json::json!(name));
+                }
+            }
+            if obj.get("crs_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
+                let cid = if !g.coordinate_system_definition.trim().is_empty()
+                    && !g.coordinate_system_definition.contains('<')
+                    && !g.coordinate_system_definition.contains('[')
+                {
+                    Some(g.coordinate_system_definition.trim().to_string())
+                } else {
+                    info.crs_name.clone()
+                };
+                if let Some(cid) = cid {
+                    obj.insert("crs_id".into(), serde_json::json!(cid));
+                }
+            }
+            if obj.get("datum_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty())
+                && !g.coordinate_system_datum.trim().is_empty()
+            {
+                obj.insert(
+                    "datum_id".into(),
+                    serde_json::json!(g.coordinate_system_datum.trim()),
+                );
+            }
+        }
+    }
+    !items.is_empty()
 }
 
 /// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
@@ -3271,6 +3749,38 @@ mod tests {
         assert!(detect_geographic_deg_bbox((121.666, 29.942, 121.715, 29.981)));
         assert!(!detect_geographic_deg_bbox((0.0, 0.0, 5000.0, 3000.0)));
         assert!(!detect_geographic_deg_bbox((0.0, 0.0, 1.0, 1.0)));
+
+        // Cross-version GEODATA v1 (R2007/R2009: 301 CS-Map key + 303 datum + 304 WKT + code 46 scale + code 52 north + post-93 mesh points 12/22)
+        let dxf_v1 = concat!(
+            "  0\nSECTION\n  2\nOBJECTS\n  0\nGEODATA\n  5\n2A0\n",
+            " 90\n1\n 70\n2\n",
+            " 10\n10.0\n 20\n20.0\n 30\n0.0\n",
+            " 11\n500000.0\n 21\n3450000.0\n 31\n0.0\n",
+            " 46\n0.001\n 52\n90.0\n",
+            "301\nCUSTOM-LOCAL-KEY\n303\nWGS84\n",
+            "304\nPROJCS[\"WGS 84 / UTM zone 50N\",GEOGCS[\"WGS 84\",AUTHORITY[\"EPSG\",\"4326\"]],AUTHORITY[\"EPSG\",\"32650\"]]\n",
+            " 93\n2\n",
+            " 12\n500100.0\n 22\n3450100.0\n 13\n121.0\n 23\n31.2\n",
+            " 12\n500200.0\n 22\n3450200.0\n 13\n121.1\n 23\n31.3\n",
+            "  0\nENDSEC\n"
+        );
+        let raw_v1 = scan_dxf_geodata_reader(Cursor::new(dxf_v1)).unwrap();
+        let info_v1 = build_geodata_info(raw_v1, "dxf_raw_scan");
+        assert_eq!(info_v1.epsg, Some(32650));
+        assert_eq!(info_v1.crs_name.as_deref(), Some("WGS 84 / UTM zone 50N"));
+        assert!((info_v1.scale_factor - 0.001).abs() < 1e-12);
+        // 90 deg clockwise from +Y North = East [1.0, 0.0], NOT clobbered by mesh (500200, 3450200)
+        assert!((info_v1.north_direction[0] - 1.0).abs() < 1e-9);
+        assert!(info_v1.north_direction[1].abs() < 1e-9);
+
+        // WKT2 (v3 R2018+) & CS-Map alias resolution
+        let wkt2 = r#"PROJCRS["WGS 84 / Pseudo-Mercator",BASEGEOGCRS["WGS 84",ID["EPSG",4326]],ID["EPSG",3857]]"#;
+        let (ep2, nm2, deg2) = parse_crs_from_definition(wkt2);
+        assert_eq!(ep2, Some(3857));
+        assert_eq!(nm2.as_deref(), Some("WGS 84 / Pseudo-Mercator"));
+        assert!(!deg2);
+        assert_eq!(parse_crs_from_definition("UTM84-51N"), (Some(32651), Some("UTM84-51N".into()), false));
+        assert_eq!(parse_crs_from_definition("LL84"), (Some(4326), Some("LL84".into()), true));
     }
 
     #[test]

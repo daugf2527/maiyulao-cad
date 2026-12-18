@@ -2,9 +2,11 @@
 mod conservation;
 mod fidelity;
 mod preflight;
+pub(crate) mod references;
+pub(crate) use references::check_references;
 pub(crate) use preflight::{inspect_dwg_write_losses, check_encoding};
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
-pub(crate) use conservation::same_review;
+pub(crate) use conservation::{same_attributes, same_common, same_review, same_spline_shape};
 pub(crate) fn same_geometry_payload(a:&acadrust::EntityType,b:&acadrust::EntityType)->bool{conservation::same_payload(a,b)}
 pub(crate) use fidelity::writeback_differences;
 use std::{fs, path::Path};
@@ -142,8 +144,18 @@ pub(crate) fn save_new(
     doc: &CadDocument,
     verify: impl FnOnce(&CadDocument) -> Result<(), String>,
     check_source: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let path = stage_drawing(
+) -> Result<String, String> {
+    let path = stage_native(target, dwg, doc, verify)?;
+    publish_new(path, target, check_source)
+}
+
+pub(crate) fn stage_native(
+    target: &Path,
+    dwg: bool,
+    doc: &CadDocument,
+    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+) -> Result<tempfile::TempPath, String> {
+    stage_drawing(
         target,
         dwg,
         |writer| {
@@ -156,9 +168,18 @@ pub(crate) fn save_new(
             }
         },
         verify,
-    )?;
+    )
+}
+
+pub(crate) fn publish_new(
+    path: tempfile::TempPath,
+    target: &Path,
+    check_source: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    let token = crate::cache_version::FileVersion::read(&path, None)?.token();
     check_source()?;
     crate::cache_version::check_cancelled()?;
     path.persist_noclobber(target)
-        .map_err(|e| format!("Drawing publication failed: {}", e.error))
+        .map_err(|e| format!("Drawing publication failed: {}", e.error))?;
+    Ok(token)
 }

@@ -279,3 +279,179 @@ fn grid_cell_text_join_superscript_and_lines() {
         v3["inspect"]["grid_tables"]
     );
 }
+
+/// #55：标题栏底部五行，日期是左上对齐 MTEXT，其余为独立 TEXT。
+fn title_fields_dxf(width: f64, revision: (&str, &str), size: (&str, &str)) -> String {
+    let mut dxf = String::from(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+    );
+    let mut line = |x0, y0, x1, y1| {
+        dxf.push_str(&format!(
+            "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n11\n{x1}\n21\n{y1}\n"
+        ));
+    };
+    line(0, 0, 841, 0);
+    line(841, 0, 841, 594);
+    line(841, 594, 0, 594);
+    line(0, 594, 0, 0);
+    for x in [771, 801, 831] {
+        line(x, 0, x, 40);
+    }
+    for y in [8, 16, 24, 32, 40] {
+        line(771, y, 831, y);
+    }
+    for (label, value, y) in [
+        ("DATE", "", 35),
+        ("SCALE", "1:1000", 27),
+        (size.0, size.1, 19),
+        (revision.0, revision.1, 11),
+        ("DRAWING No.", "E-12", 3),
+    ] {
+        for (x, text) in [(773, label), (803, value)] {
+            if !text.is_empty() {
+                dxf.push_str(&format!("0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n40\n2.6\n1\n{text}\n"));
+            }
+        }
+    }
+    dxf.push_str(&format!(
+        "0\nMTEXT\n8\n0\n10\n803\n20\n37.9\n40\n2.63\n41\n{width}\n71\n1\n1\n31-10-2026\n"
+    ));
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    dxf
+}
+
+#[test]
+fn title_cells_keep_compound_labels_and_narrow_date() {
+    let tmp = hermetic_tempdir();
+    for width in [1.8, 20.0, 0.0] {
+        let dxf = title_fields_dxf(width, ("REVISION No.", "A"), ("SHEET SIZE", "A1"));
+        let v = inspect_dxf(tmp.path(), &format!("title_{width}.dxf"), &dxf, &[]);
+        let tb = &v["inspect"]["title_block"];
+        assert_eq!(tb["source"], "pslg_2cell", "{tb}");
+        assert_eq!(tb["date"], "31-10-2026", "{tb}");
+        assert_eq!(tb["scale"], "1:1000", "{tb}");
+        assert_eq!(tb["drawing_no"], "E-12", "{tb}");
+        assert_eq!(tb["fields"]["REVISION"], "A", "{tb}");
+        assert_eq!(tb["fields"]["SIZE"], "A1", "{tb}");
+        assert!(tb["fields"].get("SHEET").is_none(), "{tb}");
+    }
+}
+
+#[test]
+fn title_aliases_do_not_consume_nearby_labels_or_inline_values() {
+    let tmp = hermetic_tempdir();
+    let dxf = title_fields_dxf(20.0, ("REVISION No.", "SHEET SIZE"), ("Sheet Size:", ""));
+    let v = inspect_dxf(tmp.path(), "empty.dxf", &dxf, &[]);
+    let fields = &v["inspect"]["title_block"]["fields"];
+    assert_eq!(fields["SCALE"], "1:1000", "{fields}");
+    for key in ["REVISION", "SIZE", "SHEET"] {
+        assert!(fields.get(key).is_none(), "{fields}");
+    }
+
+    let dxf = title_fields_dxf(20.0, ("Revision No.: B", ""), ("SHEET SIZE: A2", ""));
+    let v = inspect_dxf(tmp.path(), "inline.dxf", &dxf, &[]);
+    let fields = &v["inspect"]["title_block"]["fields"];
+    assert_eq!(fields["REVISION"], "B", "{fields}");
+    assert_eq!(fields["SIZE"], "A2", "{fields}");
+}
+
+/// 线框标题栏 + 上方修订记录表（列头 `No. | Description | Date`）—— #55。
+/// 表头行在拓扑上形同 短标签→值 相邻，但两格下方都是本列数据行，绝不能进入 fields。
+fn wireframe_tb_with_revision_table_dxf() -> String {
+    let mut dxf = String::from(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+    );
+    // 外框 420×297
+    let mut lines: Vec<(f64, f64, f64, f64)> = vec![
+        (0.0, 0.0, 420.0, 0.0),
+        (420.0, 0.0, 420.0, 297.0),
+        (420.0, 297.0, 0.0, 297.0),
+        (0.0, 297.0, 0.0, 0.0),
+    ];
+    // 标题栏横线 y=0..48 与修订表横线 y=48..80（共享 y=48）
+    for y in [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0, 80.0] {
+        lines.push((250.0, y, 420.0, y));
+    }
+    // 标题栏列线（y 0..48）
+    for x in [250.0, 290.0, 330.0, 370.0, 420.0] {
+        lines.push((x, 0.0, x, 48.0));
+    }
+    // 修订表列线（y 48..80）
+    for x in [250.0, 270.0, 370.0, 420.0] {
+        lines.push((x, 48.0, x, 80.0));
+    }
+    for (x0, y0, x1, y1) in lines {
+        dxf.push_str(&format!(
+            "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+        ));
+    }
+    let texts = [
+        (252.0, 18.0, "SCALE"),
+        (292.0, 18.0, "1:100"),
+        (252.0, 10.0, "DATE"),
+        (292.0, 10.0, "12-05-2024"),
+        (252.0, 26.0, "REV"),
+        (292.0, 26.0, "A"),
+        (332.0, 26.0, "DWG NO"),
+        (372.0, 26.0, "A-101"),
+        (252.0, 34.0, "TITLE"),
+        (292.0, 34.0, "GROUND FLOOR PLAN"),
+        // 修订表表头行
+        (252.0, 74.0, "No."),
+        (272.0, 74.0, "Description"),
+        (372.0, 74.0, "Date"),
+        // 修订表数据行
+        (252.0, 66.0, "A"),
+        (272.0, 66.0, "ISSUED FOR REVIEW"),
+        (372.0, 66.0, "12-05-2024"),
+        (252.0, 58.0, "B"),
+        (272.0, 58.0, "ISSUED FOR CONSTRUCTION"),
+        (372.0, 58.0, "20-06-2024"),
+    ];
+    for (x, y, txt) in texts {
+        dxf.push_str(&format!(
+            "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n2.5\n50\n0\n1\n{txt}\n"
+        ));
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    dxf
+}
+
+#[test]
+fn revision_table_header_row_not_extracted_as_fields() {
+    let tmp = hermetic_tempdir();
+    let v = inspect_dxf(
+        tmp.path(),
+        "tb_rev.dxf",
+        &wireframe_tb_with_revision_table_dxf(),
+        &[],
+    );
+    let tb = &v["inspect"]["title_block"];
+    let fields = tb["fields"]
+        .as_object()
+        .unwrap_or_else(|| panic!("title_block.fields missing: {tb}"));
+    // 修复前：fields 含 "No": "Description" 垃圾对（列头被拓扑配对吞入）
+    for (k, val) in fields {
+        assert_ne!(
+            val.as_str(),
+            Some("Description"),
+            "revision-table header leaked into fields as {k:?}=Description: {fields:?}"
+        );
+    }
+    assert!(
+        !fields.contains_key("No"),
+        "header abbreviation key 'No' must not be a field: {fields:?}"
+    );
+    // 正向断言：真正的标签-值对不受影响
+    assert_eq!(fields.get("SCALE").and_then(|s| s.as_str()), Some("1:100"));
+    assert_eq!(
+        fields.get("DATE").and_then(|s| s.as_str()),
+        Some("12-05-2024")
+    );
+    assert_eq!(fields.get("REV").and_then(|s| s.as_str()), Some("A"));
+    assert_eq!(
+        tb["drawing_no"].as_str(),
+        Some("A-101"),
+        "drawing_no: {tb}"
+    );
+}

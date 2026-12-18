@@ -124,7 +124,7 @@ def test_title_block_iso_xdata_1005_cli_mcp_pyo3_strict_contract(tmp_path: Path)
         },
     }) + "\n"
     cp = subprocess.run(
-        [str(_cli_bin()), "mcp"],
+        [str(_cli_bin()), "mcp", "--workspace", str(tmp_path)],
         input=req,
         capture_output=True,
         text=True,

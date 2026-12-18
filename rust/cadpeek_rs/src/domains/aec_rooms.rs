@@ -15,9 +15,8 @@ use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
 use crate::render::load_cached_doc;
 use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
 use crate::{
-    build_layer_states, check_block_expand, compute_block_bboxes, detect_ucs_deg,
-    entity_is_visible, resolve_active_layout, rot_xy, BlockExpandGuard,
-    DrawingScaleContext, MAX_BLOCK_DEPTH,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
+    resolve_active_layout, rot_xy, DrawingScaleContext, MAX_BLOCK_DEPTH,
 };
 use acadrust::{CadDocument, EntityType};
 use i_overlay::core::fill_rule::FillRule;
@@ -623,6 +622,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         layer_states: &HashMap<String, crate::LayerState>,
         selected: &std::collections::HashSet<String>,
         parent_layer: &str,
+        in_opening_block: bool,
         mat: [f64; 6],
         do_rot: bool,
         cos_a: f64,
@@ -641,14 +641,23 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         room_texts: &mut Vec<RoomText>,
         island_polys: &mut Vec<(Vec<[f64; 2]>, bool)>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || !entity_is_visible(e, layer_states) {
+        if depth > MAX_BLOCK_DEPTH {
             return;
         }
         let raw_ly = e.common().layer.as_str();
-        let layer = if raw_ly == "0" && !parent_layer.is_empty() {
-            parent_layer.to_string()
+        let vis_ly = cad_kernel::effective_child_layer(raw_ly, parent_layer, depth);
+        if e.common().invisible
+            || !layer_states
+                .get(&vis_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let layer = if in_opening_block && depth > 0 && (raw_ly.is_empty() || raw_ly == "0") {
+            "DOOR".to_string()
         } else {
-            raw_ly.to_string()
+            vis_ly.to_string()
         };
         let on_layer = selected.is_empty() || selected.contains(&layer.to_ascii_lowercase());
         if !on_layer && !cad_kernel::is_insert(e) {
@@ -841,11 +850,15 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
-                    let att_layer = match att.common.layer.as_str() {
-                        "" | "0" => layer.as_str(),
-                        other => other,
-                    };
-                    if !att.flags.invisible && !att.common.invisible
+                    let att_vis_ly = cad_kernel::effective_child_layer(&att.common.layer, vis_ly, 1);
+                    let att_layer = cad_kernel::effective_child_layer(&att.common.layer, &layer, 1);
+                    let att_vis = !att.flags.invisible
+                        && !att.common.invisible
+                        && layer_states
+                            .get(&att_vis_ly.to_ascii_lowercase())
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true);
+                    if att_vis
                         && (selected.is_empty() || selected.contains(&att_layer.to_ascii_lowercase())) {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
@@ -865,20 +878,22 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                         bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
                     });
                 }
-                if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
                     return;
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                     let (cells, _) = cad_kernel::expand_insert_cells_se3(
                         ins,
-                        br.base_point,
+                        cad_kernel::block_base_point(doc, &ins.block_name),
                         None,
                         cad_kernel::MAX_MINSERT_DIM,
                     );
                     // If this INSERT is a door/window block, still scan its arcs for door swings
                     // but do NOT push its internal door leaf strokes as wall segments.
                     stack.push(ins.block_name.clone());
-                    let child_parent_layer = if is_open_blk { "DOOR" } else { layer.as_str() };
+                    let next_in_opening = in_opening_block || is_open_blk;
                     for cell in cells.into_iter().take(256) {
                         let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
                         for &bh in &br.entity_handles {
@@ -889,7 +904,8 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                                     be,
                                     layer_states,
                                     selected,
-                                    child_parent_layer,
+                                    vis_ly,
+                                    next_in_opening,
                                     cur,
                                     do_rot,
                                     cos_a,
@@ -928,6 +944,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             &layer_states,
             selected,
             "",
+            false,
             id_mat,
             do_rot,
             cos_a,

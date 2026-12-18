@@ -559,7 +559,7 @@ fn conic_metric(u: acadrust::types::Vector3, v: acadrust::types::Vector3) -> sup
 // Large decoded records stay in the document, never on each INSERT instance.
 fn with_definition<T>(
     file: &str, version: &str, e: &SceneEntity,
-    read: impl FnOnce(&acadrust::EntityType) -> Result<T, String>,
+    read: impl FnOnce(&acadrust::CadDocument, &acadrust::EntityType) -> Result<T, String>,
 ) -> Result<T, String> {
     use crate::fidelity_ext;
     let path = super::scene_host_path(Path::new(file));
@@ -578,7 +578,7 @@ fn with_definition<T>(
         super::ordered_xref_documents(&refs).into_values().nth(e.source_document_id - 1)
             .ok_or("MissingSource: source document unavailable")?
     };
-    read(doc.get_entity(acadrust::Handle::new(e.handle))
+    read(doc, doc.get_entity(acadrust::Handle::new(e.handle))
         .ok_or("MissingSource: entity definition unavailable")?)
 }
 
@@ -627,6 +627,68 @@ fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
         row["invalid_paths_explicit_presence"] = json!("insufficient_evidence");
     }
     Ok(row)
+}
+
+// Resolve once per exact selector, not once per placed instance. The
+// projected bbox and formatted text cannot reconstruct these fields.
+fn presentation_detail(
+    file: &str, version: &str, e: &SceneEntity, result: &mut Value,
+) -> Result<(), String> {
+    if !matches!(e.etype.as_str(), "TEXT" | "MTEXT" | "DIMENSION" | "HATCH")
+        && e.hatch_paths.is_none()
+    {
+        return Ok(());
+    }
+    with_definition(file, version, e, |doc, entity| {
+        let point = |p: acadrust::Vector3| [p.x, p.y, p.z];
+        let Some(style) = crate::presentation::read(entity, |_, v| v) else {
+            return Ok(());
+        };
+        let mut definition = match entity {
+            acadrust::EntityType::Text(t) => json!({
+                "value":t.value, "normal":point(t.normal), "height":t.height,
+                "insertion_ocs":point(t.insertion_point), "alignment_ocs":t.alignment_point.map(point),
+                "rotation_rad":t.rotation,
+            }),
+            acadrust::EntityType::MText(t) => json!({
+                "value":t.value, "normal":point(t.normal), "height":t.height,
+                "insertion_wcs":point(t.insertion_point), "rotation_rad":t.rotation,
+            }),
+            acadrust::EntityType::Dimension(d) => json!({
+                "text_override":d.base().text, "normal":point(d.base().normal),
+                "definition_point":point(d.definition_point()),
+                "geometry":crate::presentation::dimension_geometry(d, std::convert::identity),
+                "insertion_point":point(d.base().insertion_point),
+                "insertion_scale":point(d.base().insertion_scale),
+                "text_middle_point":point(d.base().text_middle_point),
+                "measurement":d.measurement(),
+                "measurement_unit":if d.base().is_angular() { "degrees" } else { "drawing_units" },
+            }),
+            acadrust::EntityType::Hatch(h) => {
+                result["hatch_boundary"] = hatch_boundary(entity)?;
+                let lines = crate::presentation::pattern_lines(h);
+                json!({"pattern_lines":lines.iter().map(|line|
+                    crate::presentation::pattern_line(line, |_, n| n)).collect::<Vec<_>>()})
+            }
+            _ => return Ok(()),
+        };
+        definition["presentation"] = json!(style);
+        if let Some(record) = crate::presentation::text_style(doc, entity, |_, v| v) {
+            definition["text_style"] = json!(record);
+        }
+        let mut fields = serde_json::Map::new();
+        if let Some(object) = definition.as_object() {
+            decoded_fields(object, &mut fields, "");
+        }
+        definition["field_evidence"] = Value::Object(fields);
+        definition["explicit_presence"] = json!("insufficient_evidence");
+        definition["scope"] = json!("decoded_entity_before_placement");
+        result["definition"] = definition;
+        if e.text.is_some() {
+            result["display_text"] = json!(e.text);
+        }
+        Ok(())
+    })
 }
 
 fn proxy_definition(entity: &acadrust::EntityType) -> Result<Value, String> {
@@ -713,6 +775,15 @@ fn proxy_definition(entity: &acadrust::EntityType) -> Result<Value, String> {
     Ok(row)
 }
 
+fn spline_walk_area(e: &SceneEntity, result: &mut Value) {
+    if let Some(map) = e.spline_map.as_deref().filter(|_| e.closed_for_area()) {
+        let area = map.signed_chord_area();
+        result["area_xy"] = json!(area.map(f64::abs));
+        result["area_method"] = json!(if area.is_some() { "absolute_signed_integral" } else { "unavailable" });
+        result["area_scope"] = json!("source_walk_before_union_and_clipping");
+    }
+}
+
 // Viewport geometry lives in paper coordinates. Resolve the native row only
 // on demand, never treating projected Z or cut edges as source measurements.
 fn viewport_action(
@@ -744,6 +815,7 @@ fn viewport_action(
     result["scope"] = json!("viewport_path_paper_units");
     match action {
         Action::Query { .. } => {
+            presentation_detail(file, scene.doc_id().ok_or(stale)?, e, &mut result)?;
             let model = load_or_build_scene_with_rotate(file, "Model", false)?;
             let version = scene.doc_id().ok_or(stale)?;
             if model.doc_id() != Some(version) {
@@ -775,7 +847,16 @@ fn viewport_action(
             }
         }
         Action::Measure => {
-            let length = if e.hatch_paths.is_some() {
+            // append_viewport_fragments drops all source curve maps. A cut
+            // chain must not inherit the whole entity's integral.
+            let intact = e.spline_map.is_some() || e.projected_arc.is_some();
+            let length = if intact {
+                spline_walk_area(e, &mut result);
+                if e.projected_arc.is_some() && e.closed {
+                    result["area_xy"] = json!(e.area * vp.scale * vp.scale);
+                }
+                e.length * vp.scale
+            } else if e.hatch_paths.is_some() {
                 result["area_xy"] = json!(e.area * vp.scale * vp.scale);
                 result["length_scope"] = json!("projected_rings_may_include_cut_edges");
                 e.hatch_rings().map(|r| super::polyline_perimeter(r, true)).sum()
@@ -785,13 +866,15 @@ fn viewport_action(
             if !length.is_finite() {
                 return Err("CurveError: non-finite viewport path length".into());
             }
-            result["method_xy"] = json!("paper_point_sequence");
+            result["method_xy"] = json!(if intact { "placed_curve" } else { "paper_point_sequence" });
             result["length_xy"] = json!(length);
             result["length_3d"] = Value::Null;
             result["length_3d_unavailable_reason"] = json!("viewport_projection");
             result["error_bound"] = Value::Null;
             if e.hatch_paths.is_none() {
-                result["length_scope"] = json!(if e.closed {
+                result["length_scope"] = json!(if intact {
+                    "unclipped_projected_curve"
+                } else if e.closed {
                     "outer_outline_may_include_cut_edges"
                 } else {
                     "open_projected_path"
@@ -874,10 +957,10 @@ pub fn run(
     result["entity"] = evidence(&scene, e, selector);
     if matches!(action, Action::Query { .. }) {
         use super::spatial::Representation::*;
-        if e.hatch_paths.is_some() {
-            result["hatch_boundary"] = with_definition(file, version, e, hatch_boundary)?;
-        } else if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
-            result["proxy_definition"] = with_definition(file, version, e, proxy_definition)?;
+        if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
+            result["proxy_definition"] = with_definition(file, version, e, |_, entity| proxy_definition(entity))?;
+        } else {
+            presentation_detail(file, version, e, &mut result)?;
         }
     }
     let clips: Vec<_> = model_clips(&scene, e).collect();
@@ -916,6 +999,18 @@ pub fn run(
     }
     match action {
         Action::Query { .. } => (),
+        Action::Measure if matches!(e.representation, super::spatial::Representation::Dimension) => {
+            presentation_detail(file, version, e, &mut result)?;
+            if !result["definition"]["measurement"].is_number() {
+                return Err("MissingSource: dimension measurement unavailable".into());
+            }
+            // Angles are not lengths. Even a linear definition can be
+            // non-uniformly scaled, so do not claim an exact placed length.
+            result["scope"] = json!("dimension_definition_before_placement");
+            result["length_xy"] = Value::Null;
+            result["length_3d"] = Value::Null;
+            result["length_3d_unavailable_reason"] = json!("dimension_not_a_curve");
+        }
         Action::Measure if e.hatch_paths.is_some() => {
             result["scope"] = json!(if model { "whole_model_entity_drawing_units" }
                 else { "whole_paper_entity_paper_units" });
@@ -933,6 +1028,7 @@ pub fn run(
                 return Err("CurveError: non-finite length".into());
             }
             result["length_xy"] = json!(e.length);
+            spline_walk_area(e, &mut result);
             result["length_3d"] = json!(length);
             result["method_3d"] = json!(method);
             result["error_bound"] = Value::Null;

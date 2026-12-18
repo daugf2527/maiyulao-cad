@@ -18,9 +18,9 @@ Tier A (Source & Plugin Manifests — MUST all equal `rust/cadpeek_rs/Cargo.toml
 
 Tier B (Published Release Binary Installers & Pinned SHA-256 Checksums):
   1. Formula/maiyulao-cad.rb
-  2. install.sh (FALLBACK_VERSION + 6 builtin SHA-256 entries)
-  3. install.ps1 ($FallbackVersion + 6 builtin SHA-256 entries)
-  4. npm/scripts/postinstall.js (latest key in BUILTIN_SHA256 + 6 entries)
+  2. install.sh (FALLBACK_VERSION + 7 builtin SHA-256 entries incl. windows-x86_64-win7)
+  3. install.ps1 ($FallbackVersion + 7 builtin SHA-256 entries incl. windows-x86_64-win7)
+  4. npm/scripts/postinstall.js (latest key in BUILTIN_SHA256 + 7 entries incl. windows-x86_64-win7)
   5. server.json (`packages[0].identifier` release tag)
 
 Usage:
@@ -66,6 +66,7 @@ ALL_TARGETS = [
     ("linux-aarch64", "tar.gz"),
     ("linux-x86_64", "tar.gz"),
     ("windows-x86_64", "zip"),
+    ("windows-x86_64-win7", "zip"),
 ]
 
 BREW_TARGETS = [
@@ -76,11 +77,22 @@ BREW_TARGETS = [
 ]
 
 
+def _semver_tuple(version: str) -> tuple[int, int, int]:
+    core = version.lstrip("v").split("-", 1)[0].split("+", 1)[0]
+    parts = [int(p) for p in core.split(".")[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
 def release_targets(version: str, targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Intel macOS binaries and wheels were omitted from the 11.2.1 release."""
+    """Intel macOS binaries were omitted in 11.2.1; Win7 legacy zip began in 11.3.0."""
+    out = list(targets)
     if version == "11.2.1":
-        return [pair for pair in targets if pair[0] != "darwin-x86_64"]
-    return targets
+        out = [pair for pair in out if pair[0] != "darwin-x86_64"]
+    if _semver_tuple(version) < (11, 3, 0):
+        out = [pair for pair in out if pair[0] != "windows-x86_64-win7"]
+    return out
 
 
 def _read_toml_package_version(path: Path) -> str:
@@ -327,11 +339,16 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     sh_p = REPO / "install.sh"
     sh_text = sh_p.read_text(encoding="utf-8")
     sh_text = re.sub(r'^FALLBACK_VERSION="[^"]+"', f'FALLBACK_VERSION="v{ver}"', sh_text, count=1, flags=re.M)
-    if f"v{ver}:maiyulao-cad-v{ver}-linux-x86_64.tar.gz)" not in sh_text:
-        cases = "\n".join(
-            f'    v{ver}:maiyulao-cad-v{ver}-{t}.{e})\n      printf \'%s\' "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"\n      ;;'
-            for t, e in release_targets(ver, ALL_TARGETS)
-        )
+    cases = "\n".join(
+        f'    v{ver}:maiyulao-cad-v{ver}-{t}.{e})\n      printf \'%s\' "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"\n      ;;'
+        for t, e in release_targets(ver, ALL_TARGETS)
+    )
+    existing_sh_pat = re.compile(
+        rf'(?:\n    v{re.escape(ver)}:maiyulao-cad-v{re.escape(ver)}-[^\n]+\)\n      printf \'%s\' "[0-9a-f]{{64}}"\n      ;;)+'
+    )
+    if existing_sh_pat.search(sh_text):
+        sh_text = existing_sh_pat.sub("\n" + cases, sh_text, count=1)
+    else:
         sh_text = sh_text.replace(
             '  case "${ver}:${asset_name}" in\n',
             f'  case "${{ver}}:${{asset_name}}" in\n{cases}\n',
@@ -343,14 +360,18 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     ps_p = REPO / "install.ps1"
     ps_text = ps_p.read_text(encoding="utf-8")
     ps_text = re.sub(r'^\$FallbackVersion\s*=\s*"[^"]+"', f'$FallbackVersion = "v{ver}"', ps_text, count=1, flags=re.M)
-    if f'"v{ver}" = @{{' not in ps_text:
-        entries = "\n".join(
-            f'        "maiyulao-cad-v{ver}-{t}.{e}" = "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"'
-            for t, e in release_targets(ver, ALL_TARGETS)
-        )
+    ps_entries = "\n".join(
+        f'        "maiyulao-cad-v{ver}-{t}.{e}" = "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"'
+        for t, e in release_targets(ver, ALL_TARGETS)
+    )
+    ps_block = f'    "v{ver}" = @{{\n{ps_entries}\n    }}'
+    existing_ps_pat = re.compile(rf'    "v{re.escape(ver)}"\s*=\s*@\{{[^}}]+\}}', re.S)
+    if existing_ps_pat.search(ps_text):
+        ps_text = existing_ps_pat.sub(ps_block, ps_text, count=1)
+    else:
         ps_text = ps_text.replace(
             "$BuiltinSha256 = @{\n",
-            f'$BuiltinSha256 = @{{\n    "v{ver}" = @{{\n{entries}\n    }}\n',
+            f"$BuiltinSha256 = @{{\n{ps_block}\n",
             1,
         )
     ps_p.write_text(ps_text, encoding="utf-8")
@@ -358,14 +379,18 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     # 4. Update npm/scripts/postinstall.js
     js_p = REPO / "npm/scripts/postinstall.js"
     js_text = js_p.read_text(encoding="utf-8")
-    if f'"{ver}": {{' not in js_text:
-        entries = "\n".join(
-            f'    "maiyulao-cad-v{ver}-{t}.{e}":\n      "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}",'
-            for t, e in release_targets(ver, ALL_TARGETS)
-        )
+    js_entries = "\n".join(
+        f'    "maiyulao-cad-v{ver}-{t}.{e}":\n      "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}",'
+        for t, e in release_targets(ver, ALL_TARGETS)
+    )
+    js_block = f'  "{ver}": {{\n{js_entries}\n  }},'
+    existing_js_pat = re.compile(rf'  "{re.escape(ver)}":\s*\{{[^}}]+\}},', re.S)
+    if existing_js_pat.search(js_text):
+        js_text = existing_js_pat.sub(js_block, js_text, count=1)
+    else:
         js_text = js_text.replace(
             "const BUILTIN_SHA256 = {\n",
-            f'const BUILTIN_SHA256 = {{\n  "{ver}": {{\n{entries}\n  }},\n',
+            f"const BUILTIN_SHA256 = {{\n{js_block}\n",
             1,
         )
     js_p.write_text(js_text, encoding="utf-8")

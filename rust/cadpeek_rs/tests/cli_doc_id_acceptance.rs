@@ -429,7 +429,8 @@ impl McpSession {
     /// trace 为 Some 时设置 CADPEEK_TRACE_JSONL 与 CADPEEK_VERIFY_CONTENT=1
     fn spawn(trace: Option<&Path>) -> Self {
         let mut cmd = hermetic_cmd();
-        cmd.arg("mcp");
+        // 输出写进各用例自己的临时目录，与 MCP 输出沙箱无关，故放开外部输出
+        cmd.args(["mcp", "--allow-external-output"]);
         if let Some(trace) = trace {
             cmd.env("CADPEEK_TRACE_JSONL", trace).env("CADPEEK_VERIFY_CONTENT", "1");
         }

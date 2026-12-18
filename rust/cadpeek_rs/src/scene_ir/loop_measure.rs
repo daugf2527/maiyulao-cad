@@ -1,5 +1,6 @@
 //! Per-row quantities before union and nesting. Only page rows need serialized evidence.
 use super::{ArcMetric, ClosedLoopRow, LoopOrigins, NormalizedScene};
+use rustc_hash::FxHashSet;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,6 +94,7 @@ struct MovementBounds {
 #[derive(Debug, Clone, Serialize)]
 pub struct LoopMeasurement {
     scope: &'static str,
+    source_plane: &'static str,
     scale: f64,
     sampled_outer_area: f64,
     intrinsic_hole_area: f64,
@@ -137,7 +139,7 @@ impl ClosedLoopRow {
                 length,
             } => {
                 if let Some(arc) = entity
-                    .filter(|e| !joined && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE"))
+                    .filter(|e| !joined && matches!(e.etype.as_str(), "CIRCLE" | "ARC" | "ELLIPSE"))
                     .and_then(|e| e.projected_arc.as_deref())
                 {
                     bounds = ArcMetric::xy(arc.u, arc.v)
@@ -197,7 +199,15 @@ impl ClosedLoopRow {
                 } else {
                     "unresolved_source_ref"
                 });
+        let sources = origins.contours.iter().copied()
+            .chain(origins.edges.iter().map(|(_, edge)| edge.chord[0]))
+            .chain(origins.duplicates.iter().copied());
+        let mut visited = FxHashSet::default();
+        let plane = super::polygonize::plane(sources.filter(|&row| visited.insert(row)).map(|row| {
+            scene.entities.get(row)?.source_z_bounds()
+        }));
         Box::new(LoopMeasurement {
+            source_plane: plane.err().unwrap_or("horizontal"),
             scope: if scene.active_layout.eq_ignore_ascii_case("Model") {
                 "model_xy_before_union"
             } else {

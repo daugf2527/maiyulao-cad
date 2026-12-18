@@ -49,19 +49,24 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - x).hypot(p[1] - y)
 }
 
+/// Transitional Z-only OCS wrapper routed through canonical `cad_kernel::transform::ocs_to_wcs_2d`.
+/// Prefer `cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, elevation)` wherever the full 3D
+/// extrusion `Vector3` is available.
+#[inline]
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    if normal_z < -0.999 {
-        (-x, y)
-    } else {
-        (x, y)
-    }
+    cad_kernel::transform::ocs_to_wcs_2d(
+        acadrust::types::Vector3::new(0.0, 0.0, normal_z),
+        x,
+        y,
+        0.0,
+    )
 }
 
 /// Full AutoCAD Arbitrary Axis Algorithm: map an OCS point `(x, y, elevation)` with
-/// extrusion `normal` to 2D world `(wx, wy)`, delegated to `transform::ocs_to_wcs_2d`.
+/// extrusion `normal` to 2D world `(wx, wy)`, delegated to `cad_kernel::transform::ocs_to_wcs_2d`.
 #[inline]
 pub fn ocs_to_wcs_xy(normal: acadrust::types::Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
-    crate::transform::ocs_to_wcs_2d(normal, x, y, elevation)
+    cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, elevation)
 }
 
 /// Canonical entity type label for text recovered from `ACAD_PROXY_ENTITY` AcGi streams.
@@ -89,7 +94,7 @@ pub fn dimension_text_middle_wcs(base: &acadrust::entities::DimensionBase) -> Op
     {
         return None;
     }
-    let (wx, wy) = ocs_to_wcs_xy(n, p.x, p.y, p.z);
+    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(n, p.x, p.y, p.z);
     (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
 }
 
@@ -108,36 +113,36 @@ pub fn ocs_arc_point_wcs(
 ) -> (f64, f64) {
     let ox = center.x + radius * ocs_angle_rad.cos();
     let oy = center.y + radius * ocs_angle_rad.sin();
-    ocs_to_wcs_xy(normal, ox, oy, center.z)
+    cad_kernel::transform::ocs_to_wcs_2d(normal, ox, oy, center.z)
 }
 
 /// Map an OCS counter-clockwise arc angle span `(start_angle, end_angle)` into WCS XY
-/// counter-clockwise angles when the extrusion normal is parallel to +/-Z.
-/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and should be sampled in OCS).
+/// counter-clockwise angles when the canonical `Mat4::from_ocs_arbitrary_axis(normal)` basis
+/// is conformal in XY (i.e. parallel to `±Z`, regardless of non-unit magnitude).
+/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and sampled via OCS).
 pub fn ocs_arc_wcs_angles_xy(
     normal: acadrust::types::Vector3,
     start_angle: f64,
     end_angle: f64,
 ) -> Option<(f64, f64)> {
-    let nlen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-    if nlen <= 1e-12 || !nlen.is_finite() {
-        return Some((start_angle, end_angle));
+    let tau = std::f64::consts::TAU;
+    let sweep = cad_kernel::transform::positive_sweep(start_angle, end_angle)?;
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal);
+    if !ocs_m.is_conformal_xy() {
+        return None;
     }
-    let nz = normal.z / nlen;
-    if nz >= 0.999 {
-        Some((start_angle, end_angle))
-    } else if nz <= -0.999 {
+    if sweep >= tau {
+        return Some((0.0, tau));
+    }
+    if ocs_m.is_mirrored_2d() {
         // Under arbitrary-axis reflection (-x, y), OCS CCW [start, end] becomes WCS CW,
         // which is equivalent to WCS CCW [PI - end, PI - start].
-        let tau = std::f64::consts::TAU;
-        let sweep = (end_angle - start_angle).rem_euclid(tau);
-        if sweep <= 1e-9 || (tau - sweep).abs() <= 1e-9 {
-            Some((0.0, tau))
-        } else {
-            Some((std::f64::consts::PI - end_angle, std::f64::consts::PI - start_angle))
-        }
+        Some((
+            std::f64::consts::PI - end_angle,
+            std::f64::consts::PI - start_angle,
+        ))
     } else {
-        None
+        Some((start_angle, end_angle))
     }
 }
 
@@ -165,7 +170,8 @@ fn bulge_poly_bounds(
                 start: arc.start_angle,
                 sweep: arc.sweep_angle,
             };
-            if let Some((x0, y0, x1, y1)) = projected.bbox() {
+            let ends = [point(prev.0), point(next.0)].map(|p| [p.x, p.y]);
+            if let Some([x0, y0, x1, y1]) = scene_ir::shallow::bounds(projected, ends) {
                 bounds = bounds.union(kurbo::Rect::new(x0, y0, x1, y1));
             }
         }
@@ -221,14 +227,7 @@ pub(crate) fn hatch_arc(edge: &acadrust::entities::BoundaryEdge) -> Option<kurbo
     if !rx.is_finite() || rx <= 1e-12 || !ry.is_finite() || !start.is_finite() || !end.is_finite() {
         return None;
     }
-    let span = end - start;
-    let tau = std::f64::consts::TAU;
-    // A full turn may differ by a few ulps after DXF ellipse conversion.
-    let sweep = if (span.abs() - tau).abs() <= 8. * f64::EPSILON * tau {
-        tau
-    } else {
-        span.rem_euclid(tau)
-    };
+    let sweep = cad_kernel::transform::positive_sweep(start, end)?;
     let sign = if ccw { 1. } else { -1. };
     Some(kurbo::Arc::new((center.x, center.y), (rx, ry), sign * start, sign * sweep, rotation))
 }
@@ -330,6 +329,21 @@ fn point_bounds(mut pts: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, 
         (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
     });
     is_finite_box(bbox).then_some(bbox)
+}
+
+/// DXF group 39 is signed extrusion distance, independent of plotted lineweight.
+pub(crate) fn extrusion_thickness(e: &EntityType) -> f64 {
+    match e {
+        EntityType::Line(v) => v.thickness,
+        EntityType::LwPolyline(v) => v.thickness,
+        EntityType::Polyline2D(v) => v.thickness,
+        EntityType::Circle(v) => v.thickness,
+        EntityType::Arc(v) => v.thickness,
+        EntityType::Text(v) => v.thickness,
+        EntityType::Point(v) => v.thickness,
+        EntityType::Solid(v) => v.thickness,
+        _ => 0.,
+    }
 }
 
 pub fn dxftype_name(e: &EntityType) -> &'static str {
@@ -672,66 +686,80 @@ pub fn detect_ucs_deg(
     if !(1.0..=359.0).contains(&ang) {
         return 0.0;
     }
+    fn push_world_text_rot(
+        parent_mat: &cad_kernel::transform::Mat4,
+        normal: acadrust::types::Vector3,
+        local_rot: f64,
+        vis_rots: &mut Vec<f64>,
+    ) {
+        let total_m = parent_mat.mul(&cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal));
+        let mir = if total_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+        let d = total_m.transform_vector(acadrust::types::Vector3::new(
+            local_rot.cos(),
+            local_rot.sin(),
+            0.0,
+        ));
+        let (dx, dy) = (mir * d.x, mir * d.y);
+        let deg = if dx.hypot(dy) < 1e-12 {
+            0.0
+        } else {
+            dy.atan2(dx).to_degrees().rem_euclid(360.0).round()
+        };
+        vis_rots.push(deg);
+    }
     fn collect_text_rots(
         doc: &CadDocument,
         e: &EntityType,
         layer_states: &HashMap<String, LayerState>,
-        parent_rot_rad: f64,
-        parent_mirror: f64,
+        parent_layer: &str,
+        parent_mat: cad_kernel::transform::Mat4,
         depth: usize,
         stack: &mut Vec<String>,
         vis_rots: &mut Vec<f64>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || vis_rots.len() >= 2048 || !entity_is_visible(e, layer_states) {
+        if vis_rots.len() >= 2048 || e.common().invisible {
+            return;
+        }
+        let eff_layer = cad_kernel::effective_child_layer(&e.common().layer, parent_layer, depth);
+        if !crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
             return;
         }
         match e {
             EntityType::Text(t) => {
-                let t_mir = if t.normal.z < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * t_mir * t.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, t.normal, t.rotation, vis_rots);
             }
             EntityType::MText(m) => {
-                let m_mir = if m.normal.z < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * m_mir * m.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, m.normal, m.rotation, vis_rots);
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
-                let a_mir = if a.normal.z < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * a_mir * a.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let ins_mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let scale_mir = if ins.x_scale() * ins.y_scale() < 0.0 { -1.0 } else { 1.0 };
-                let eff_rot = parent_rot_rad + parent_mirror * ins_mir * ins.rotation;
-                let child_mirror = parent_mirror * ins_mir * scale_mir;
                 for att in &ins.attributes {
-                    if !att.flags.invisible {
-                        let a_mir = if att.normal.z < -0.999 { -1.0 } else { 1.0 };
-                        vis_rots.push(
-                            (parent_rot_rad + parent_mirror * a_mir * att.rotation)
-                                .to_degrees()
-                                .rem_euclid(360.0)
-                                .round(),
+                    if !att.flags.invisible && !att.common.invisible {
+                        let att_ly = cad_kernel::effective_child_layer(
+                            &att.common.layer,
+                            eff_layer,
+                            depth + 1,
                         );
+                        let att_vis = crate::doc_loader::get_ascii_ci(layer_states, att_ly)
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true);
+                        if att_vis {
+                            push_world_text_rot(&parent_mat, att.normal, att.rotation, vis_rots);
+                        }
                     }
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
+                        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+                        let child_mat = parent_mat.mul(
+                            &cad_kernel::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None),
+                        );
                         stack.push(ins.block_name.clone());
                         for &h in &br.entity_handles {
                             if vis_rots.len() >= 2048 {
@@ -742,8 +770,8 @@ pub fn detect_ucs_deg(
                                     doc,
                                     be,
                                     layer_states,
-                                    eff_rot,
-                                    child_mirror,
+                                    eff_layer,
+                                    child_mat,
                                     depth + 1,
                                     stack,
                                     vis_rots,
@@ -760,7 +788,16 @@ pub fn detect_ucs_deg(
     let mut vis_rots = Vec::new();
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     for e in ents {
-        collect_text_rots(doc, e, layer_states, 0.0, 1.0, 0, &mut stack, &mut vis_rots);
+        collect_text_rots(
+            doc,
+            e,
+            layer_states,
+            "",
+            cad_kernel::transform::Mat4::IDENTITY,
+            0,
+            &mut stack,
+            &mut vis_rots,
+        );
         if vis_rots.len() >= 2048 {
             break;
         }
@@ -864,13 +901,21 @@ pub(crate) fn text_visual_corners_2d(
             (0.0, v_align_default, pt, est_w)
         }
     };
-    let (ox, oy) = ocs_to_wcs_xy(t.normal, anchor.x, anchor.y, anchor.z);
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let cr = t.rotation.cos();
-    let sr = t.rotation.sin();
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal);
+    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let (ux, uy) =
+        cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
+    let ulen = ux.hypot(uy);
+    let (cr, sr) = if ulen > 1e-12 {
+        (mir * ux / ulen, mir * uy / ulen)
+    } else {
+        (t.rotation.cos(), t.rotation.sin())
+    };
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
@@ -945,7 +990,7 @@ pub(crate) fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f6
     } else {
         att.insertion_point
     };
-    ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z)
+    cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
 }
 
 pub(crate) fn attrib_visual_corners_2d(
@@ -978,8 +1023,20 @@ pub(crate) fn attrib_visual_corners_2d(
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let cr = att.rotation.cos();
-    let sr = att.rotation.sin();
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
+    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
+        att.normal,
+        att.rotation.cos(),
+        att.rotation.sin(),
+        0.0,
+    );
+    let ulen = ux.hypot(uy);
+    let (cr, sr) = if ulen > 1e-12 {
+        (mir * ux / ulen, mir * uy / ulen)
+    } else {
+        (att.rotation.cos(), att.rotation.sin())
+    };
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
@@ -1022,8 +1079,33 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            let (x, y) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
+            let (x, y) = cad_kernel::transform::ocs_to_wcs_2d(
+                ins.normal,
+                ins.insert_point.x,
+                ins.insert_point.y,
+                ins.insert_point.z,
+            );
             let b = (x, y, x, y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Solid(s) => {
+            let pts = [
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
+            ];
+            return aabb_of_4(&pts);
+        }
+        EntityType::Shape(shp) => {
+            let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                shp.normal,
+                shp.insertion_point.x,
+                shp.insertion_point.y,
+                shp.insertion_point.z,
+            );
+            let r = (shp.size.abs() * 0.5).max(1e-4);
+            let b = (wx - r, wy - r, wx + r, wy + r);
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Wipeout(w) => {
@@ -1154,7 +1236,7 @@ pub(crate) fn dimension_bbox_points_2d(
     };
 
     // 1. Text middle point (OCS -> WCS)
-    let (tx, ty) = ocs_to_wcs_xy(
+    let (tx, ty) = cad_kernel::transform::ocs_to_wcs_2d(
         base.normal,
         base.text_middle_point.x,
         base.text_middle_point.y,
@@ -1221,8 +1303,9 @@ pub(crate) fn dimension_bbox_points_2d(
     let bname = base.block_name.trim();
     if !bname.is_empty() {
         if let Some(dbr) = doc.block_records.get(bname) {
-            let ox = base.insertion_point.x - dbr.base_point.x;
-            let oy = base.insertion_point.y - dbr.base_point.y;
+            let dbp = cad_kernel::block_base_point(doc, bname);
+            let ox = base.insertion_point.x - dbp.x;
+            let oy = base.insertion_point.y - dbp.y;
             let shift_x = if ox.is_finite() { ox } else { 0.0 };
             let shift_y = if oy.is_finite() { oy } else { 0.0 };
             for &bh in dbr.entity_handles.iter().take(256) {
@@ -1275,7 +1358,9 @@ pub(crate) fn dimension_bbox_points_2d(
                         so.third_corner,
                         so.fourth_corner,
                     ] {
-                        push_valid(v.x, v.y);
+                        let (wx, wy) =
+                            cad_kernel::transform::ocs_to_wcs_2d(so.normal, v.x, v.y, v.z);
+                        push_valid(wx, wy);
                     }
                 }
                 EntityType::Text(t) => {
@@ -1306,16 +1391,75 @@ pub(crate) fn dimension_bbox_points_2d(
     pts
 }
 
-// Layer zero inherits the already-visible INSERT layer inside a block definition.
-fn child_visible(doc: &CadDocument, common: &acadrust::entities::EntityCommon) -> bool {
-    !common.invisible && (common.layer.is_empty() || common.layer == "0" ||
-        doc.layers.get(&common.layer).is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+/// Propagate `"{child_block_lower}|..."` host/parent layer overrides into `child.layer_states`,
+/// restoring clean stripped canonical names so nested XREFs (`XR1|XR2|LAYER`) and non-plottable
+/// layer exclusions share identical effective `LayerState` tables across `scene_ir` and `rich_ir`.
+pub(crate) fn effective_xref_layer_states(
+    parent_layer_states: &HashMap<String, LayerState>,
+    child: &crate::fidelity_ext::ResolvedXref,
+) -> HashMap<String, LayerState> {
+    let prefix = format!("{}|", child.block_name.to_ascii_lowercase());
+    let mut merged = child.layer_states.clone();
+    for (k, ls) in merged.iter_mut() {
+        if let Some(orig) = child.doc.layers.get(k) {
+            ls.canonical_name = orig.name.clone();
+        } else if let Some((_, tail)) = ls.canonical_name.rsplit_once('|') {
+            if tail.eq_ignore_ascii_case(k) {
+                ls.canonical_name = tail.to_string();
+            }
+        }
+    }
+    for (name, state) in parent_layer_states {
+        if let Some(sub_key) = name.strip_prefix(&prefix) {
+            let mut ovr = state.clone();
+            if let Some(existing) = merged.get(sub_key) {
+                ovr.canonical_name = existing.canonical_name.clone();
+            } else if let Some(orig) = child.doc.layers.get(sub_key) {
+                ovr.canonical_name = orig.name.clone();
+            } else if let Some((_, tail)) = state.canonical_name.rsplit_once('|') {
+                if tail.eq_ignore_ascii_case(sub_key) {
+                    ovr.canonical_name = tail.to_string();
+                } else {
+                    ovr.canonical_name = sub_key.to_string();
+                }
+            }
+            merged.insert(sub_key.to_string(), ovr);
+        }
+    }
+    merged
 }
 
-pub(crate) fn transform_insert_local_box_rotated(
+// Layer zero / empty layer inherits the already-visible INSERT layer inside a block definition
+// via canonical `cad_kernel::effective_child_layer`.
+pub(crate) fn child_visible_with_layers(
+    doc: &CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    layer_states: Option<&HashMap<String, LayerState>>,
+) -> bool {
+    const VISIBLE_PARENT_SENTINEL: &str = "\x00__visible_parent__";
+    if common.invisible {
+        return false;
+    }
+    let eff = cad_kernel::effective_child_layer(&common.layer, VISIBLE_PARENT_SENTINEL, 1);
+    if eff == VISIBLE_PARENT_SENTINEL {
+        return true;
+    }
+    if let Some(ls_map) = layer_states {
+        return crate::doc_loader::get_ascii_ci(ls_map, eff)
+            .map(|ls| ls.visible)
+            .unwrap_or(true);
+    }
+    doc.layers
+        .get(eff)
+        .is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transform_insert_local_box_rotated_with_layers(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     blk_box: Option<(f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     cos_a: f64,
     sin_a: f64,
@@ -1389,7 +1533,7 @@ pub(crate) fn transform_insert_local_box_rotated(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible(doc, &att.common) {
+            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
@@ -1414,15 +1558,13 @@ pub(crate) fn transform_insert_local_box_rotated(
     }
 }
 
-pub(crate) fn transform_insert_local_box(
-    doc: &CadDocument,
-    ins: &acadrust::entities::Insert,
-    blk_box: Option<(f64, f64, f64, f64)>,
-    xclip_index: Option<&crate::scene_ir::XClipIndex>,
-) -> Option<(f64, f64, f64, f64)> {
-    transform_insert_local_box_rotated(doc, ins, blk_box, xclip_index, 1.0, 0.0, false)
+#[derive(Clone, Copy)]
+pub(crate) struct CachedBlockBbox {
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub subtree_inserts: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_block_bbox_rec(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
@@ -1430,44 +1572,67 @@ pub(crate) fn compute_block_bbox_rec(
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     depth: usize,
-    visiting: &mut HashSet<String>,
-    memo: &mut HashMap<String, Option<(f64, f64, f64, f64)>>,
-) -> Option<(f64, f64, f64, f64)> {
-    if let Some(&cached) = memo.get(block_name) {
-        return cached;
+    stack: &mut Vec<String>,
+    memo: &mut HashMap<String, CachedBlockBbox>,
+    step_budget: &mut usize,
+) -> (Option<(f64, f64, f64, f64)>, usize, bool) {
+    if check_block_expand(depth, block_name, stack) != BlockExpandGuard::Allow {
+        return (None, 0, true);
     }
-    let visit_key = block_name.to_ascii_lowercase();
-    if depth >= MAX_BLOCK_DEPTH || !visiting.insert(visit_key.clone()) {
-        return None;
+    let memo_key = block_name.to_ascii_lowercase();
+    if let Some(&cached) = memo.get(&memo_key) {
+        if depth.saturating_add(cached.subtree_inserts) < MAX_BLOCK_DEPTH {
+            return (cached.bbox, cached.subtree_inserts, false);
+        }
     }
+    if *step_budget == 0 {
+        return (None, 0, true);
+    }
+    *step_budget -= 1;
+
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
     let mut ymax = f64::NEG_INFINITY;
     let mut count = 0usize;
+    let mut max_sub_inserts = 0usize;
+    let mut incomplete = false;
 
-    if let Some(br) = doc.block_records.get(block_name) {
+    stack.push(block_name.to_string());
+    if let Some(br) = cad_kernel::resolve_block_record(doc, block_name) {
         for h in &br.entity_handles {
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible(doc, e.common()) {
+            if !child_visible_with_layers(doc, e.common(), Some(layer_states)) {
                 continue;
             }
             let bb_opt = match e {
                 other if cad_kernel::is_insert(other) => {
                     let sub = cad_kernel::as_insert(other).unwrap();
-                    let sub_blk_box = compute_block_bbox_rec(
+                    let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
                         doc,
                         decode_ctx,
                         &sub.block_name,
                         layer_states,
                         xclip_index,
                         depth + 1,
-                        visiting,
+                        stack,
                         memo,
+                        step_budget,
                     );
-                    transform_insert_local_box(doc, sub, sub_blk_box, xclip_index)
+                    max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
+                    incomplete |= sub_inc;
+                    transform_insert_local_box_rotated_with_layers(
+                        doc,
+                        sub,
+                        sub_blk_box,
+                        Some(layer_states),
+                        xclip_index,
+                        1.0,
+                        0.0,
+                        false,
+                    )
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => {
@@ -1503,14 +1668,22 @@ pub(crate) fn compute_block_bbox_rec(
             }
         }
     }
-    visiting.remove(&visit_key);
+    stack.pop();
     let res = if count > 0 && is_finite_box((xmin, ymin, xmax, ymax)) {
         Some((xmin, ymin, xmax, ymax))
     } else {
         None
     };
-    memo.insert(block_name.to_string(), res);
-    res
+    if !incomplete {
+        memo.insert(
+            memo_key,
+            CachedBlockBbox {
+                bbox: res,
+                subtree_inserts: max_sub_inserts,
+            },
+        );
+    }
+    (res, max_sub_inserts, incomplete)
 }
 
 pub(crate) fn compute_block_bboxes_with_xclip(
@@ -1519,23 +1692,26 @@ pub(crate) fn compute_block_bboxes_with_xclip(
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let mut memo: HashMap<String, Option<(f64, f64, f64, f64)>> = HashMap::new();
-    let mut visiting: HashSet<String> = HashSet::new();
+    let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
+    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    let mut step_budget = 65_536usize;
     let mut out = HashMap::new();
     for br in doc.block_records.iter() {
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
             continue;
         }
-        if let Some(bb) = compute_block_bbox_rec(
+        let (bb_opt, _, _) = compute_block_bbox_rec(
             doc,
             &decode_ctx,
             &br.name,
             layer_states,
             xclip_index,
             0,
-            &mut visiting,
+            &mut stack,
             &mut memo,
-        ) {
+            &mut step_budget,
+        );
+        if let Some(bb) = bb_opt {
             out.insert(br.name.clone(), bb);
         }
     }
@@ -1570,11 +1746,13 @@ pub(crate) fn insert_xclip_box_wcs(
     Some((arr[0], arr[1], arr[2], arr[3]))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_insert_boxes_rec(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
+    parent_layer: &str,
     parent_mat: [f64; 6], // [a, b, c, d, tx, ty]
     cos_a: f64,
     sin_a: f64,
@@ -1589,86 +1767,103 @@ pub(crate) fn expand_insert_boxes_rec(
     let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
         return;
     };
-    let local_mat =
-        crate::transform::Mat4::from_insert_cell(ins, br.base_point, 0, 0, None).to_affine2d();
+    let eff_ins_layer = cad_kernel::effective_child_layer(&ins.common.layer, parent_layer, depth);
+    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+    let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+        ins,
+        base_pt,
+        None,
+        cad_kernel::MAX_MINSERT_DIM,
+    );
     let [pa, pb, pc, pd, ptx, pty] = parent_mat;
-    let cur = cad_kernel::compose_mat2d(parent_mat, local_mat);
-    let xform = |lx: f64, ly: f64| -> (f64, f64) {
-        let wx = cur[0] * lx + cur[1] * ly + cur[4];
-        let wy = cur[2] * lx + cur[3] * ly + cur[5];
-        if do_rot {
-            rot_xy(wx, wy, cos_a, sin_a)
-        } else {
-            (wx, wy)
-        }
-    };
     stack.push(ins.block_name.clone());
-    for h in &br.entity_handles {
-        let Some(be) = doc.get_entity(*h) else {
-            continue;
-        };
-        if !child_visible(doc, be.common()) {
-            continue;
-        }
-        match be {
-            other if cad_kernel::is_insert(other) => {
-                let sub = cad_kernel::as_insert(other).unwrap();
-                expand_insert_boxes_rec(
-                    doc,
-                    decode_ctx,
-                    sub,
-                    layer_states,
-                    cur,
-                    cos_a,
-                    sin_a,
-                    do_rot,
-                    depth + 1,
-                    stack,
-                    out,
-                );
+    for cell in corner_cells {
+        let cur = cad_kernel::compose_mat2d(parent_mat, cell.mat4.to_affine2d());
+        let xform = |lx: f64, ly: f64| -> (f64, f64) {
+            let wx = cur[0] * lx + cur[1] * ly + cur[4];
+            let wy = cur[2] * lx + cur[3] * ly + cur[5];
+            if do_rot {
+                rot_xy(wx, wy, cos_a, sin_a)
+            } else {
+                (wx, wy)
             }
-            EntityType::AttributeDefinition(_) => {}
-            _ => {
-                let raw_bb = match be {
-                    EntityType::Dimension(d) => {
-                        let pts = dimension_bbox_points_2d(doc, be, d);
-                        if pts.is_empty() {
-                            None
-                        } else {
-                            let mut x0 = f64::INFINITY;
-                            let mut y0 = f64::INFINITY;
-                            let mut x1 = f64::NEG_INFINITY;
-                            let mut y1 = f64::NEG_INFINITY;
-                            for (px, py) in pts {
-                                x0 = x0.min(px);
-                                y0 = y0.min(py);
-                                x1 = x1.max(px);
-                                y1 = y1.max(py);
-                            }
-                            if is_finite_box((x0, y0, x1, y1)) {
-                                Some((x0, y0, x1, y1))
-                            } else {
+        };
+        for h in &br.entity_handles {
+            let Some(be) = doc.get_entity(*h) else {
+                continue;
+            };
+            if be.common().invisible {
+                continue;
+            }
+            let be_ly =
+                cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
+            if !crate::doc_loader::get_ascii_ci(layer_states, be_ly)
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            match be {
+                other if cad_kernel::is_insert(other) => {
+                    let sub = cad_kernel::as_insert(other).unwrap();
+                    expand_insert_boxes_rec(
+                        doc,
+                        decode_ctx,
+                        sub,
+                        layer_states,
+                        eff_ins_layer,
+                        cur,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        depth + 1,
+                        stack,
+                        out,
+                    );
+                }
+                EntityType::AttributeDefinition(_) => {}
+                _ => {
+                    let raw_bb = match be {
+                        EntityType::Dimension(d) => {
+                            let pts = dimension_bbox_points_2d(doc, be, d);
+                            if pts.is_empty() {
                                 None
+                            } else {
+                                let mut x0 = f64::INFINITY;
+                                let mut y0 = f64::INFINITY;
+                                let mut x1 = f64::NEG_INFINITY;
+                                let mut y1 = f64::NEG_INFINITY;
+                                for (px, py) in pts {
+                                    x0 = x0.min(px);
+                                    y0 = y0.min(py);
+                                    x1 = x1.max(px);
+                                    y1 = y1.max(py);
+                                }
+                                if is_finite_box((x0, y0, x1, y1)) {
+                                    Some((x0, y0, x1, y1))
+                                } else {
+                                    None
+                                }
                             }
                         }
-                    }
-                    _ => entity_raw_bbox_2d_with_ctx(be, decode_ctx),
-                };
-                if let Some((bx0, by0, bx1, by1)) = raw_bb {
-                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                    let mut xmin = f64::INFINITY;
-                    let mut ymin = f64::INFINITY;
-                    let mut xmax = f64::NEG_INFINITY;
-                    let mut ymax = f64::NEG_INFINITY;
-                    for (cx, cy) in corners {
-                        let (wx, wy) = xform(cx, cy);
-                        xmin = xmin.min(wx);
-                        ymin = ymin.min(wy);
-                        xmax = xmax.max(wx);
-                        ymax = ymax.max(wy);
-                    }
-                    if is_finite_box((xmin, ymin, xmax, ymax)) {
-                        out.push((xmin, ymin, xmax, ymax));
+                        _ => entity_raw_bbox_2d_with_ctx(be, decode_ctx),
+                    };
+                    if let Some((bx0, by0, bx1, by1)) = raw_bb {
+                        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                        let mut xmin = f64::INFINITY;
+                        let mut ymin = f64::INFINITY;
+                        let mut xmax = f64::NEG_INFINITY;
+                        let mut ymax = f64::NEG_INFINITY;
+                        for (cx, cy) in corners {
+                            let (wx, wy) = xform(cx, cy);
+                            xmin = xmin.min(wx);
+                            ymin = ymin.min(wy);
+                            xmax = xmax.max(wx);
+                            ymax = ymax.max(wy);
+                        }
+                        if is_finite_box((xmin, ymin, xmax, ymax)) {
+                            out.push((xmin, ymin, xmax, ymax));
+                        }
                     }
                 }
             }
@@ -1679,15 +1874,13 @@ pub(crate) fn expand_insert_boxes_rec(
         if att.flags.invisible || att.common.invisible {
             continue;
         }
-        let att_ly = if att.common.layer.is_empty() || att.common.layer == "0" {
-            ins.common.layer.as_str()
-        } else {
-            att.common.layer.as_str()
-        };
-        if let Some(st) = layer_states.get(&att_ly.to_ascii_lowercase()) {
-            if !st.visible {
-                continue;
-            }
+        let att_ly =
+            cad_kernel::effective_child_layer(&att.common.layer, eff_ins_layer, depth + 1);
+        if !crate::doc_loader::get_ascii_ci(layer_states, att_ly)
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            continue;
         }
         if let Some(corners) = attrib_visual_corners_2d(att, decode_ctx) {
             let mut xmin = f64::INFINITY;
@@ -1728,6 +1921,7 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
         &decode_ctx,
         ins,
         layer_states,
+        "",
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         cos_a,
         sin_a,
@@ -1736,6 +1930,31 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
         &mut stack,
         out,
     );
+}
+
+// The native multi-leader bounds only include control points. Include the
+// displayed text as visual extents, never as additional leader vertices.
+pub(crate) fn leader_text_box(
+    ml: &acadrust::entities::MultiLeader,
+    text: &str,
+) -> Option<[(f64, f64); 4]> {
+    let h = ml.context.text_height.abs();
+    if text.is_empty() || h == 0. || !h.is_finite() {
+        return None;
+    }
+    let p = ml.context.text_location;
+    let w = text
+        .lines()
+        .map(|s| estimate_cad_text_width(s, h, 1.))
+        .fold(h, f64::max)
+        .max(ml.context.text_width);
+    let half = h * text.lines().count() as f64 * 0.85;
+    Some([
+        (p.x, p.y - half),
+        (p.x + w, p.y - half),
+        (p.x + w, p.y + half),
+        (p.x, p.y + half),
+    ])
 }
 
 pub(crate) fn entity_bbox_rotated(
@@ -1789,6 +2008,29 @@ pub(crate) fn entity_bbox_rotated_indexed(
     sin_a: f64,
     do_rot: bool,
 ) -> Option<(f64, f64, f64, f64)> {
+    entity_bbox_rotated_indexed_with_layers(
+        doc,
+        e,
+        blk_bboxes,
+        None,
+        xclip_index,
+        cos_a,
+        sin_a,
+        do_rot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entity_bbox_rotated_indexed_with_layers(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
     let apply_r = |x: f64, y: f64| -> (f64, f64) {
         if do_rot {
             rot_xy(x, y, cos_a, sin_a)
@@ -1808,6 +2050,24 @@ pub(crate) fn entity_bbox_rotated_indexed(
         EntityType::MText(m) => {
             return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
         }
+        EntityType::MultiLeader(ml) if ml.context.has_text_contents => {
+            let text = decode_ctx.strip_mtext(&ml.context.text_string, "");
+            if let Some(bounds) = leader_text_box(ml, &text) {
+                let mut pts = bounds.to_vec();
+                for root in &ml.context.leader_roots {
+                    let p = root.connection_point;
+                    pts.push((p.x, p.y));
+                    pts.push((
+                        p.x + root.direction.x * root.landing_distance,
+                        p.y + root.direction.y * root.landing_distance,
+                    ));
+                    for line in &root.lines {
+                        pts.extend(line.points.iter().map(|p| (p.x, p.y)))
+                    }
+                }
+                return box_of_pts(&pts);
+            }
+        }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);
             return box_of_pts(&pts);
@@ -1823,23 +2083,34 @@ pub(crate) fn entity_bbox_rotated_indexed(
                 crate::transform::Mat4::IDENTITY
             };
             let mut visited_leaf_budget = 2048usize;
-            let mut visiting_exact: HashSet<String> = HashSet::new();
-            if let Some(exact_bb) = exact_insert_bbox_mat4(
+            let mut exact_stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+            match exact_insert_bbox_mat4_with_clips(
                 doc,
                 ins,
                 &base_rot,
+                layer_states,
                 xclip_index,
-                &mut visiting_exact,
+                &[],
+                &mut exact_stack,
                 &mut visited_leaf_budget,
                 0,
             ) {
-                return Some(exact_bb);
+                ExactInsertBbox::Computed(opt) => return opt,
+                ExactInsertBbox::Fallback => {}
             }
-            let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
-            return transform_insert_local_box_rotated(
+            let blk_box_opt = blk_bboxes
+                .get(&ins.block_name)
+                .or_else(|| {
+                    blk_bboxes
+                        .iter()
+                        .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
+                })
+                .copied();
+            return transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
                 blk_box_opt,
+                layer_states,
                 xclip_index,
                 cos_a,
                 sin_a,
@@ -1888,10 +2159,10 @@ pub(crate) fn entity_bbox_rotated_indexed(
         }
         EntityType::Solid(s) if do_rot => {
             let pts = [
-                ocs_to_wcs_xy(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
-                ocs_to_wcs_xy(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
-                ocs_to_wcs_xy(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
-                ocs_to_wcs_xy(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
             ];
             return box_of_pts(&pts);
         }
@@ -2295,35 +2566,52 @@ pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
     crate::curves::eval_spline_2d(sp)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ExactInsertBbox {
+    /// Traversal completed within budget: `Some(bb)` when at least one entity/ATTRIB survived
+    /// visibility & active `XCLIP`s, `None` when genuinely empty / all frozen / all clipped out.
+    Computed(Option<(f64, f64, f64, f64)>),
+    /// Exceeded leaf/grid/depth budget, hit a cycle/XREF, or encountered complex leaf types
+    /// (`TEXT`, `TABLE`, etc.) requiring cached `blk_bboxes` fallback.
+    Fallback,
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
-/// Returns `None` if the hierarchy exceeds `leaf_budget` (signaling caller to use cached block AABBs)
-/// or contains unsupported/empty geometry.
-pub(crate) fn exact_insert_bbox_mat4(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
+    layer_states: Option<&HashMap<String, LayerState>>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
-    visiting: &mut HashSet<String>,
+    clips: &[crate::scene_ir::ActiveClip],
+    stack: &mut Vec<String>,
     leaf_budget: &mut usize,
     depth: usize,
-) -> Option<(f64, f64, f64, f64)> {
-    if depth >= MAX_BLOCK_DEPTH || *leaf_budget == 0 {
-        return None;
+) -> ExactInsertBbox {
+    if *leaf_budget == 0 {
+        return ExactInsertBbox::Fallback;
     }
-    let br = cad_kernel::resolve_insert_block(doc, ins)?;
+    match check_block_expand(depth, &ins.block_name, stack) {
+        BlockExpandGuard::Allow => {}
+        BlockExpandGuard::EmptyName
+        | BlockExpandGuard::DepthExceeded
+        | BlockExpandGuard::CycleDetected => {
+            return ExactInsertBbox::Computed(None);
+        }
+    }
+    let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
+        return ExactInsertBbox::Computed(None);
+    };
     if crate::fidelity_ext::is_xref_block(br) {
-        return None;
-    }
-    let key = ins.block_name.to_ascii_lowercase();
-    if !visiting.insert(key.clone()) {
-        return None;
+        return ExactInsertBbox::Fallback;
     }
 
     let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
     if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
-        visiting.remove(&key);
-        return None;
+        return ExactInsertBbox::Fallback;
     }
+    stack.push(ins.block_name.clone());
 
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
@@ -2332,7 +2620,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     let mut any = false;
     let mut overflowed = false;
 
-    macro_rules! push_box {
+    macro_rules! push_raw_box {
         ($b:expr) => {{
             let b = $b;
             if is_finite_box(b) {
@@ -2344,10 +2632,30 @@ pub(crate) fn exact_insert_bbox_mat4(
             }
         }};
     }
-    macro_rules! push_xy {
-        ($x:expr, $y:expr) => {{
+    macro_rules! push_clipped_box {
+        ($b:expr, $clips:expr) => {{
+            let mut cur = $b;
+            if is_finite_box(cur) {
+                let mut ok = true;
+                for c in $clips {
+                    match c.clamp_box(cur) {
+                        Some(nb) => cur = nb,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    push_raw_box!(cur);
+                }
+            }
+        }};
+    }
+    macro_rules! push_clipped_xy {
+        ($x:expr, $y:expr, $clips:expr) => {{
             let (x, y) = ($x, $y);
-            if x.is_finite() && y.is_finite() {
+            if x.is_finite() && y.is_finite() && $clips.iter().all(|c: &crate::scene_ir::ActiveClip| c.passes(x, y)) {
                 xmin = xmin.min(x);
                 ymin = ymin.min(y);
                 xmax = xmax.max(x);
@@ -2357,177 +2665,214 @@ pub(crate) fn exact_insert_bbox_mat4(
         }};
     }
 
+    let owned_single_clip = if xclip_index.is_none() && ins.common.xdictionary_handle.is_some() {
+        crate::scene_ir::XClipIndex::resolve_single_clip(doc, ins)
+    } else {
+        None
+    };
+    let local_clip = xclip_index
+        .and_then(|idx| idx.get(ins))
+        .or(owned_single_clip.as_ref());
+
+    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
-        cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, cad_kernel::MAX_MINSERT_DIM);
+        cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
+    let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
+        cell_clips.truncate(clips.len());
+        if let Some(clip) = local_clip {
+            cell_clips.push(crate::scene_ir::ActiveClip::new(
+                clip.placed(|x, y| cell_m.apply_xy(x, y)),
+                clip.inverted,
+            ));
+        }
         for h in &br.entity_handles {
-                if *leaf_budget == 0 {
-                    overflowed = true;
-                    break;
-                }
-                let Some(e) = doc.get_entity(*h) else {
-                    continue;
-                };
-                if !child_visible(doc, e.common()) {
-                    continue;
-                }
-                match e {
-                    EntityType::AttributeDefinition(_) => {}
-                    other if cad_kernel::is_insert(other) => {
-                        let sub = cad_kernel::as_insert(other).unwrap();
-                        if let Some(sub_bb) = exact_insert_bbox_mat4(
-                            doc,
-                            sub,
-                            &cell_m,
-                            xclip_index,
-                            visiting,
-                            leaf_budget,
-                            depth + 1,
-                        ) {
-                            push_box!(sub_bb);
-                        } else if *leaf_budget == 0 {
-                            overflowed = true;
-                            break;
-                        }
-                    }
-                    EntityType::Circle(ci) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Arc(ar) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_arc_bbox_xy(
-                            ar.center,
-                            ar.radius,
-                            ar.start_angle,
-                            ar.end_angle,
-                            ar.normal,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Ellipse(el) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_ellipse_bbox_xy(
-                            el.center,
-                            el.major_axis,
-                            el.minor_axis_ratio,
-                            el.normal,
-                            el.start_parameter,
-                            el.end_parameter,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let plane = hatch_plane(hatch, &cell_m);
-                        for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
-                            push_xy!(x, y);
-                        }
-                    }
-                    EntityType::Line(l) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
-                        let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
-                        push_xy!(x0, y0);
-                        push_xy!(x1, y1);
-                    }
-                    EntityType::LwPolyline(pl) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = bulge_poly_bounds(
-                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                            pl.is_closed, pl.normal, pl.elevation, &cell_m,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Polyline2D(pl) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = bulge_poly_bounds(
-                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                            pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Spline(sp) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(bounds) = spline_bbox(sp, cell_m) {
-                            push_box!(bounds);
-                        }
-                    }
-                    EntityType::Point(p) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
-                        push_xy!(wx, wy);
-                    }
-                    _ => {
-                        // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
-                        // so block_bboxes path handles full visual corners & layer visibility.
-                        visiting.remove(&key);
-                        return None;
-                    }
-                }
-            }
-            if overflowed {
+            if *leaf_budget == 0 {
+                overflowed = true;
                 break;
             }
+            let Some(e) = doc.get_entity(*h) else {
+                continue;
+            };
+            if !child_visible_with_layers(doc, e.common(), layer_states) {
+                continue;
+            }
+            match e {
+                EntityType::AttributeDefinition(_) => {}
+                other if cad_kernel::is_insert(other) => {
+                    let sub = cad_kernel::as_insert(other).unwrap();
+                    match exact_insert_bbox_mat4_with_clips(
+                        doc,
+                        sub,
+                        &cell_m,
+                        layer_states,
+                        xclip_index,
+                        &cell_clips,
+                        stack,
+                        leaf_budget,
+                        depth + 1,
+                    ) {
+                        ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
+                        ExactInsertBbox::Computed(None) => {}
+                        ExactInsertBbox::Fallback => {
+                            stack.pop();
+                            return ExactInsertBbox::Fallback;
+                        }
+                    }
+                }
+                EntityType::Circle(ci) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Arc(ar) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_arc_bbox_xy(
+                        ar.center,
+                        ar.radius,
+                        ar.start_angle,
+                        ar.end_angle,
+                        ar.normal,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Ellipse(el) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_ellipse_bbox_xy(
+                        el.center,
+                        el.major_axis,
+                        el.minor_axis_ratio,
+                        el.normal,
+                        el.start_parameter,
+                        el.end_parameter,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let plane = hatch_plane(hatch, &cell_m);
+                    let mut hx0 = f64::INFINITY;
+                    let mut hy0 = f64::INFINITY;
+                    let mut hx1 = f64::NEG_INFINITY;
+                    let mut hy1 = f64::NEG_INFINITY;
+                    for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
+                        if x.is_finite() && y.is_finite() {
+                            hx0 = hx0.min(x);
+                            hy0 = hy0.min(y);
+                            hx1 = hx1.max(x);
+                            hy1 = hy1.max(y);
+                        }
+                    }
+                    push_clipped_box!((hx0, hy0, hx1, hy1), &cell_clips);
+                }
+                EntityType::Line(l) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
+                    let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+                    if cell_clips.is_empty() {
+                        push_raw_box!((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+                    } else if let Some(sb) =
+                        crate::scene_ir::ActiveClip::clip_segments_bbox(&cell_clips, (x0, y0), (x1, y1))
+                    {
+                        push_raw_box!(sb);
+                    }
+                }
+                EntityType::LwPolyline(pl) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = bulge_poly_bounds(
+                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                        pl.is_closed, pl.normal, pl.elevation, &cell_m,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Polyline2D(pl) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = bulge_poly_bounds(
+                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                        pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Spline(sp) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(bounds) = spline_bbox(sp, cell_m) {
+                        push_clipped_box!(bounds, &cell_clips);
+                    }
+                }
+                EntityType::Point(p) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
+                    push_clipped_xy!(wx, wy, &cell_clips);
+                }
+                EntityType::Solid(s) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let mut sx0 = f64::INFINITY;
+                    let mut sy0 = f64::INFINITY;
+                    let mut sx1 = f64::NEG_INFINITY;
+                    let mut sy1 = f64::NEG_INFINITY;
+                    for c in [s.first_corner, s.second_corner, s.third_corner, s.fourth_corner] {
+                        let (wx, wy) = cell_m.apply_ocs_xy(s.normal, c.x, c.y, c.z);
+                        if wx.is_finite() && wy.is_finite() {
+                            sx0 = sx0.min(wx);
+                            sy0 = sy0.min(wy);
+                            sx1 = sx1.max(wx);
+                            sy1 = sy1.max(wy);
+                        }
+                    }
+                    push_clipped_box!((sx0, sy0, sx1, sy1), &cell_clips);
+                }
+                _ => {
+                    // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
+                    // so block_bboxes path handles full visual corners & layer visibility.
+                    stack.pop();
+                    return ExactInsertBbox::Fallback;
+                }
+            }
         }
-    visiting.remove(&key);
-    if overflowed || !any {
-        return None;
+        if overflowed {
+            break;
+        }
+    }
+    stack.pop();
+    if overflowed {
+        return ExactInsertBbox::Fallback;
     }
 
-    // Apply XCLIP if present
-    let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
-    if let Some((cx0, cy0, cx1, cy1)) = xclip {
-        // Transform xclip corners by parent_mat
-        let mut tcx0 = f64::INFINITY;
-        let mut tcy0 = f64::INFINITY;
-        let mut tcx1 = f64::NEG_INFINITY;
-        let mut tcy1 = f64::NEG_INFINITY;
-        for (px, py) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
-            let (wx, wy) = parent_mat.apply_xy(px, py);
-            tcx0 = tcx0.min(wx);
-            tcy0 = tcy0.min(wy);
-            tcx1 = tcx1.max(wx);
-            tcy1 = tcy1.max(wy);
-        }
-        xmin = xmin.max(tcx0);
-        ymin = ymin.max(tcy0);
-        xmax = xmax.min(tcx1);
-        ymax = ymax.min(tcy1);
-        if xmin > xmax || ymin > ymax {
-            return None;
-        }
-    }
-
-    // Include attached attributes (in parent space OCS)
+    // Include attached attributes (in parent space OCS; NOT clipped by local_clip, only ancestor `clips`)
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible(doc, &att.common) {
+            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+                let mut ax0 = f64::INFINITY;
+                let mut ay0 = f64::INFINITY;
+                let mut ax1 = f64::NEG_INFINITY;
+                let mut ay1 = f64::NEG_INFINITY;
                 for (ax, ay) in pts {
                     let (wx, wy) = parent_mat.apply_xy(ax, ay);
                     if wx.is_finite() && wy.is_finite() {
-                        xmin = xmin.min(wx);
-                        ymin = ymin.min(wy);
-                        xmax = xmax.max(wx);
-                        ymax = ymax.max(wy);
+                        ax0 = ax0.min(wx);
+                        ay0 = ay0.min(wy);
+                        ax1 = ax1.max(wx);
+                        ay1 = ay1.max(wy);
                     }
                 }
+                push_clipped_box!((ax0, ay0, ax1, ay1), clips);
             }
         }
     }
 
-    is_finite_box((xmin, ymin, xmax, ymax)).then_some((xmin, ymin, xmax, ymax))
+    ExactInsertBbox::Computed(
+        (any && is_finite_box((xmin, ymin, xmax, ymax))).then_some((xmin, ymin, xmax, ymax)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2590,6 +2935,8 @@ pub struct TextItem {
     pub etype: String,
     pub layer: String,
     pub aci: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
@@ -2630,4 +2977,3 @@ pub(crate) fn visual_corners_aabb_xf(
         None
     }
 }
-

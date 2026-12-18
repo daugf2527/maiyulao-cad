@@ -1,0 +1,211 @@
+//! Group placements and two-line corners, working only on native XY sources.
+use super::{coords, insert, line, point, replace, segment, target, Batch, Point};
+use crate::expander::as_insert_mut;
+use acadrust::{entities::Arc, types::Transform, CadDocument, EntityType, Handle};
+use kurbo::{Line, Point as P, Vec2};
+use std::collections::HashSet;
+
+fn weight(doc: &CadDocument, batch: &Batch, e: &EntityType) -> Result<usize, String> {
+    if let Some(ins) = cad_kernel::as_insert(e) {
+        return batch
+            .costs
+            .get(&ins.block_name.to_lowercase())
+            .copied()
+            .or_else(|| {
+                doc.block_records
+                    .get(&ins.block_name)
+                    .map(|b| b.entity_handles.len())
+            })
+            .ok_or("missing block definition".into());
+    }
+    match e {
+        EntityType::Line(_) | EntityType::Circle(_) | EntityType::Arc(_) => Ok(1),
+        EntityType::LwPolyline(p) => Ok(p.vertices.len()),
+        _ => Err("placement requires LINE, ARC, CIRCLE, LWPOLYLINE or static INSERT".into()),
+    }
+}
+
+pub(super) fn array(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    h: Handle,
+    rows: usize,
+    cols: usize,
+    [dx, dy]: Point,
+) -> Result<Vec<Handle>, String> {
+    let n = rows.saturating_mul(cols);
+    if !(2..=50000).contains(&n) || (rows > 1 && dy == 0.) || (cols > 1 && dx == 0.) {
+        return Err(
+            "array requires 2..50000 cells and nonzero spacing on each repeated axis".into(),
+        );
+    }
+    let source = super::super::attributes::placement(doc, h)?.clone();
+    batch.reserve(n - 1, weight(doc, batch, &source)?)?;
+    let mut out = Vec::with_capacity(n);
+    out.push(h);
+    for i in 1..n {
+        if i % 128 == 0 {
+            crate::cache_version::check_cancelled()?;
+        }
+        let offset = point([(i % cols) as f64 * dx, (i / cols) as f64 * dy]);
+        let mut copy = source.clone();
+        if let Some(ins) = as_insert_mut(&mut copy) {
+            // A translation must not decompose the signed scale or rotation.
+            ins.insert_point = ins.insert_point + offset;
+            for a in &mut ins.attributes {
+                a.insertion_point = a.insertion_point + offset;
+                if a.horizontal_alignment.to_value() != 0 || a.vertical_alignment.to_value() != 0 {
+                    a.alignment_point = a.alignment_point + offset;
+                }
+            }
+        } else {
+            copy.apply_transform(&Transform::from_translation(offset));
+        }
+        if crate::writeback::same_geometry_payload(&source, &copy) {
+            return Err("array spacing below coordinate precision".into());
+        }
+        out.push(insert(doc, copy)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn mirror(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    ids: Vec<Handle>,
+    [a, b]: [Point; 2],
+    keep: bool,
+) -> Result<Vec<Handle>, String> {
+    if ids.is_empty()
+        || ids.len() > 1024
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        || a == b
+    {
+        return Err("mirror needs 1..1024 distinct sources and two distinct axis points".into());
+    }
+    let transform = Transform::from_mirror_line(point(a), point(b));
+    if transform.is_identity() {
+        return Err("invalid mirror axis".into());
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for h in ids {
+        let source = super::super::attributes::placement(doc, h)?;
+        let cost = weight(doc, batch, source)?;
+        let mut image = source.clone();
+        image.apply_mirror(&transform);
+        if keep {
+            batch.reserve(1, cost)?;
+            out.push(insert(doc, image)?);
+        } else {
+            replace(doc, h, image)?;
+            batch.modified.insert(h);
+            out.push(h);
+        }
+    }
+    Ok(out)
+}
+
+// Direct the ray away from the corner, toward the part the user wants to keep.
+fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> {
+    let u = (l.p1 - l.p0).normalize();
+    let along = |p: P| (p - vertex).dot(u);
+    let tol = 64. * f64::EPSILON * l.length();
+    let side = match pick {
+        Some([x, y]) => along(P::new(x, y)),
+        None if along(l.p0) >= -tol => 1.,
+        None if along(l.p1) <= tol => -1.,
+        None => return Err("AMBIGUOUS_CORNER: specify picks on both retained sides".into()),
+    };
+    if !side.is_finite() || (pick.is_some() && side.abs() <= tol) {
+        return Err("ambiguous corner pick".into());
+    }
+    Ok(if side > 0. { (u, true) } else { (-u, false) })
+}
+
+pub(super) fn corner(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    ids: [Handle; 2],
+    picks: Option<[Point; 2]>,
+    radius: f64,
+    bevel: Option<f64>,
+) -> Result<Option<Handle>, String> {
+    let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
+    let lines = [line(sources[0])?, line(sources[1])?];
+    let vertex = lines[0]
+        .crossing_point(lines[1])
+        .filter(|p| p.is_finite())
+        .ok_or("no unique corner")?;
+    let (u, first) = ray(lines[0], vertex, picks.map(|p| p[0]))?;
+    let (v, second) = ray(lines[1], vertex, picks.map(|p| p[1]))?;
+    let cross = u.cross(v);
+    if cross.abs() <= 64. * f64::EPSILON
+        || radius < 0.
+        || bevel.is_some_and(|d| d <= 0. || radius <= 0.)
+    {
+        return Err("invalid corner angle, radius or chamfer distance".into());
+    }
+    let mut connector = None;
+    let mut ends = [vertex; 2];
+    if radius > 0. {
+        if sources[0].common().layer != sources[1].common().layer
+            || sources
+                .iter()
+                .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
+        {
+            return Err("connector requires two unextruded lines on the same layer".into());
+        }
+        batch.reserve(1, 1)?;
+        let mut shape = if let Some(distance2) = bevel {
+            ends = [vertex + u * radius, vertex + v * distance2];
+            segment(sources[0], Line::new(ends[0], ends[1]))?
+        } else {
+            // Intersect the two inward parallels. Their normal offsets give
+            // the tangent points without approximating the arc with chords.
+            let a = u.turn_90() * (radius * cross.signum());
+            let b = v.turn_90() * (-radius * cross.signum());
+            let offset = |l: Line, n: Vec2| Line::new(l.p0 + n, l.p1 + n);
+            let center = offset(lines[0], a)
+                .crossing_point(offset(lines[1], b))
+                .filter(|p| p.is_finite())
+                .ok_or("unrepresentable fillet center")?;
+            ends = [center - a, center - b];
+            let mut angles =
+                [(-a).angle(), (-b).angle()].map(|x| x.rem_euclid(std::f64::consts::TAU));
+            if cross > 0. {
+                angles.swap(0, 1);
+            }
+            EntityType::Arc(Arc::from_center_radius_angles(
+                point(coords(center)),
+                radius,
+                angles[0],
+                angles[1],
+            ))
+        };
+        *shape.common_mut() = sources[0].common().clone();
+        connector = Some(shape);
+    }
+    let mut parts = Vec::new();
+    for (i, (dir, change_start)) in [(u, first), (v, second)].into_iter().enumerate() {
+        let mut l = lines[i];
+        let far = if change_start { l.p1 } else { l.p0 };
+        let residual = (far - ends[i]).dot(dir);
+        if !residual.is_finite()
+            || residual <= 64. * f64::EPSILON * l.length()
+            || (radius > 0. && ends[i] == vertex)
+        {
+            return Err("corner exceeds available line or coordinate precision".into());
+        }
+        if change_start {
+            l.p0 = ends[i]
+        } else {
+            l.p1 = ends[i]
+        }
+        parts.push(segment(sources[i], l)?);
+    }
+    for (id, part) in ids.into_iter().zip(parts) {
+        replace(doc, id, part)?;
+        batch.modified.insert(id);
+    }
+    connector.map(|e| insert(doc, e)).transpose()
+}

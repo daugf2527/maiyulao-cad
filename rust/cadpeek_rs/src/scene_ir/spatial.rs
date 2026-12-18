@@ -91,9 +91,10 @@ pub enum Geometry {
     },
 }
 
-/// Raw decoded values, before constant or default widths are applied.
+/// Width values as exposed by the reader, before applying a lightweight
+/// constant width. A reader can materialize inherited widths in the vertices.
 /// Indices refer to xy_bulge, including coincident vertices. A zero here
-/// does not establish whether the source file contained the field.
+/// does not establish whether the source file contained a DXF field.
 #[derive(Debug, Serialize)]
 pub struct PlanarAttributes {
     #[serde(flatten)]
@@ -107,6 +108,17 @@ pub struct PlanarAttributes {
 pub enum Widths {
     Lightweight { constant_width: f64 },
     Classic { default_widths: [f64; 2] },
+}
+
+/// Compact query projection of the native width information. Values have
+/// not been transformed by block placement or viewport scale.
+#[derive(Serialize)]
+pub(super) struct PolylineWidthSummary {
+    const_width: Option<f64>,
+    has_varying_width: Option<bool>,
+    width_space: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width_unavailable_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +143,56 @@ impl PlanarAttributes {
             })
             .collect();
         Self { widths, plinegen, vertex_overrides }
+    }
+
+    fn width_summary(&self, vertex_count: usize, closed: bool) -> PolylineWidthSummary {
+        let summary = |const_width, has_varying_width, width_unavailable_reason| PolylineWidthSummary {
+            const_width,
+            has_varying_width,
+            width_space: "source_entity",
+            width_unavailable_reason,
+        };
+        if vertex_count < 2 {
+            return summary(None, None, Some("no_polyline_segments"));
+        }
+
+        // A vertex controls the width of its outgoing segment. The final
+        // vertex only has an outgoing segment on a closed polyline.
+        let segments = vertex_count - usize::from(!closed);
+        let overrides = &self.vertex_overrides[
+            ..self.vertex_overrides.partition_point(|v| v.index < segments)
+        ];
+        let constant = match self.widths {
+            Widths::Lightweight { constant_width } => constant_width,
+            Widths::Classic { .. } => 0.0,
+        };
+        let valid = |w: f64| w.is_finite() && w >= 0.0;
+        if !valid(constant) || overrides.iter().flat_map(|v| v.widths).any(|w| !valid(w)) {
+            return summary(None, None, Some("invalid_polyline_width"));
+        }
+        if constant > 0.0 {
+            // The decoder does not preserve the presence of zero-valued
+            // vertex widths. If the two width modes disagree, do not guess
+            // which one was meant to take precedence.
+            if overrides.iter().any(|v| v.widths != [0.0; 2])
+                && (overrides.len() != segments || overrides.iter().any(|v| v.widths != [constant; 2]))
+            {
+                return summary(None, None, Some("conflicting_constant_and_vertex_widths"));
+            }
+            return summary(Some(constant), Some(false), None);
+        }
+
+        // DWG stores effective endpoint widths on each classic 2D vertex.
+        // DXF already resolves omitted endpoints against its parent defaults
+        // during decoding. In both formats a decoded zero stays zero.
+        let mut widths = overrides
+            .iter()
+            .map(|vertex| vertex.widths)
+            .chain((overrides.len() < segments).then_some([0.0; 2]))
+            .flatten();
+        let first = widths.next().unwrap();
+        let varying = widths.any(|w| w != first);
+        summary((!varying).then_some(first), Some(varying), None)
     }
 }
 
@@ -220,7 +282,8 @@ impl Definitions {
 
 #[derive(Default)]
 pub(super) struct SpatialBytes {
-    placement: Option<*const [f64; 16]>,
+    placement: Option<*const Placement>,
+    basis: Option<*const [f64; 16]>,
     definitions: HashSet<*const NativeSpline>,
     shared: HashSet<*const Geometry>,
     last: Option<*const Geometry>,
@@ -229,30 +292,56 @@ pub(super) struct SpatialBytes {
 #[derive(Clone, Debug, Serialize)]
 pub struct SpatialSource {
     /// Row-major, including the scene's optional XY rotation. None is identity.
-    pub placement: Option<Arc<[f64; 16]>>,
+    pub placement: Option<Arc<Placement>>,
     pub geometry: Arc<Geometry>,
 }
 
-/// Leaves of one INSERT usually arrive together. Retain only the most recent
-/// placement so a drawing full of unique transforms needs no extra index.
+/// Cells of an array differ by translation. Keep the remaining matrix bits
+/// unchanged, including reflections, shear, OCS axes and signed zero.
+#[derive(Clone, Debug)]
+pub struct Placement {
+    basis: Option<Arc<[f64; 16]>>,
+    origin: [f64; 3],
+}
+
+impl Placement {
+    pub fn matrix(&self) -> Mat4 {
+        let mut m = self.basis.as_deref().copied().unwrap_or(Mat4::IDENTITY.0);
+        [m[3], m[7], m[11]] = self.origin;
+        Mat4(m)
+    }
+}
+
+impl Serialize for Placement {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.matrix().0.serialize(serializer)
+    }
+}
+
+/// Keep only the last placement; unique transforms need no lookup table.
 #[derive(Default)]
-pub(super) struct Placements(Option<Arc<[f64; 16]>>);
+pub(super) struct Placements(Option<Arc<Placement>>);
 
 impl Placements {
-    fn share(&mut self, m: Mat4) -> Option<Arc<[f64; 16]>> {
+    fn share(&mut self, m: Mat4) -> Option<Arc<Placement>> {
         if m == Mat4::IDENTITY {
             return None;
         }
-        if let Some(last) = &self.0 {
-            if last
-                .iter()
-                .zip(&m.0)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-            {
+        let mut linear = m.0;
+        let origin = [linear[3], linear[7], linear[11]];
+        [linear[3], linear[7], linear[11]] = [0.; 3];
+        let same = |a: &[f64; 16]| a.iter().zip(linear).all(|(x,y)| x.to_bits() == y.to_bits());
+        let basis = if let Some(last) = self.0.as_ref().filter(|p| {
+            same(p.basis.as_deref().unwrap_or(&Mat4::IDENTITY.0))
+        }) {
+            if last.origin.map(f64::to_bits) == origin.map(f64::to_bits) {
                 return Some(Arc::clone(last));
             }
-        }
-        let placement = Arc::new(m.0);
+            last.basis.clone()
+        } else {
+            (!same(&Mat4::IDENTITY.0)).then(|| Arc::new(linear))
+        };
+        let placement = Arc::new(Placement { basis, origin });
         self.0 = Some(Arc::clone(&placement));
         Some(placement)
     }
@@ -419,12 +508,15 @@ impl SpatialSource {
         })
     }
 
+    pub(super) fn polyline_width_summary(&self) -> Option<PolylineWidthSummary> {
+        let Geometry::Planar { closed, xy_bulge, attributes, .. } = self.geometry.as_ref() else {
+            return None;
+        };
+        Some(attributes.width_summary(xy_bulge.len(), *closed))
+    }
+
     pub fn matrix(&self) -> Mat4 {
-        self.placement
-            .as_deref()
-            .copied()
-            .map(Mat4)
-            .unwrap_or_default()
+        self.placement.as_deref().map(Placement::matrix).unwrap_or_default()
     }
 
     pub fn line(&self) -> Option<[Point; 2]> {
@@ -540,7 +632,10 @@ impl SpatialSource {
             if seen.placement.replace(ptr) == Some(ptr) {
                 0
             } else {
-                size_of_val(&**m) + counters
+                size_of_val(&**m) + counters + m.basis.as_ref().map_or(0, |basis| {
+                    let ptr = Arc::as_ptr(basis);
+                    if seen.basis.replace(ptr) == Some(ptr) { 0 } else { size_of_val(&**basis) + counters }
+                })
             }
         });
         let addr = Arc::as_ptr(&self.geometry);
@@ -629,7 +724,7 @@ mod tests {
         assert_eq!(other.line().unwrap()[1][0], 8.);
         assert_eq!(repeated.line().unwrap()[1][0], 4.);
         let mut bytes = SpatialBytes::default();
-        let matrix = size_of::<[f64; 16]>() + 2 * size_of::<usize>();
+        let matrix = size_of::<Placement>() + 2 * size_of::<usize>();
         let geometry = size_of::<Geometry>() + 2 * size_of::<usize>();
         assert_eq!(first.bytes(&mut bytes), geometry + matrix);
         assert_eq!(other.bytes(&mut bytes), geometry);
@@ -775,8 +870,16 @@ mod tests {
         let first = a.bytes(&mut last);
         assert_eq!(
             first - b.bytes(&mut last),
-            size_of::<[f64; 16]>() + 2 * size_of::<usize>()
+            size_of::<Placement>() + 2 * size_of::<usize>()
         );
         assert_eq!(first, c.bytes(&mut last));
+        let affine = m.mul(&Mat4::scale(-2., 0.75, 3.)).mul(&Mat4::rotation_z(0.2));
+        let shifted = Mat4::translation(50., 20., 7.).mul(&affine);
+        let d = make(placements.share(affine));
+        let e = make(placements.share(shifted));
+        assert_eq!(e.matrix().0.map(f64::to_bits), shifted.0.map(f64::to_bits));
+        assert_eq!(serde_json::to_value(&e.placement).unwrap(), serde_json::json!(shifted.0));
+        assert_eq!(d.bytes(&mut last), first + size_of::<[f64; 16]>() + 2 * size_of::<usize>());
+        assert_eq!(e.bytes(&mut last), first);
     }
 }

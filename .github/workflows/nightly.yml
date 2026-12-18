@@ -5,6 +5,9 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   l4-public-oracle:
     name: L4 Public 15-DWG Gate & CI Eval Suite
@@ -20,22 +23,52 @@ jobs:
           workspaces: rust/cadpeek_rs
       - name: Install dependencies & build release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils time util-linux
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
           cd rust/cadpeek_rs && cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Check 1008 paired geometry cases
+        timeout-minutes: 20
+        run: .venv/bin/python scripts/eval/geometry_oracle.py --out verification/geometry
+      - name: Check million-row measure admission and geometry thread parity
+        timeout-minutes: 15
+        env:
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: |
+          status=0
+          for mode in flat tiled; do
+            .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/$mode" \
+              --mode "$mode" --counts 1000000 || status=1
+          done
+          .venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" verification/matrix || status=1
+          exit "$status"
+      - name: Retain geometry measurements and failed reproducers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: geometry-oracle
+          path: |
+            verification/geometry
+            verification/*/results.ndjson
+          if-no-files-found: warn
       - name: Run L1-L3 eval gates
         run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Optional L4 ODA oracle on public 15 DWGs (when ODA_APPIMAGE_URL secret is configured)
         env:
           ODA_APPIMAGE_URL: ${{ secrets.ODA_APPIMAGE_URL }}
+          ODA_APPIMAGE_SHA256: ${{ secrets.ODA_APPIMAGE_SHA256 }}
         run: |
           if [ -z "$ODA_APPIMAGE_URL" ]; then
             echo "ODA_APPIMAGE_URL secret not set; skipping ODA oracle step (L1-L3 already passed)."
             exit 0
           fi
+          if ! [[ "$ODA_APPIMAGE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::ODA_APPIMAGE_SHA256 secret (64-char hex SHA-256) is required whenever ODA_APPIMAGE_URL is set."
+            exit 1
+          fi
           curl -fsSL "$ODA_APPIMAGE_URL" -o /tmp/oda.AppImage
+          printf '%s  /tmp/oda.AppImage\n' "${ODA_APPIMAGE_SHA256,,}" | sha256sum -c -
           chmod +x /tmp/oda.AppImage
           mkdir -p /tmp/oda && cd /tmp/oda && /tmp/oda.AppImage --appimage-extract >/dev/null
           cd "$GITHUB_WORKSPACE"

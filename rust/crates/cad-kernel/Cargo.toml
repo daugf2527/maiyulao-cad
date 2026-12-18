@@ -1,6 +1,6 @@
 [package]
 name = "cad-kernel"
-version = "11.3.1"
+version = "11.4.1"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
@@ -10,7 +10,7 @@ description = "Pure domain-agnostic CAD geometry, SE(3) transforms, analytic cur
 acadrust = { workspace = true }
 kurbo = "0.13.1"
 polycool = "0.4"
-regex = "1"
+regex = { workspace = true }
 rstar = "0.14"
 serde = { version = "1", features = ["derive", "rc"] }
 

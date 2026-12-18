@@ -75,7 +75,30 @@ def entity_classes(oracle):
     return classes
 
 
-def compare(record, other, refs=None, classes=None):
+def add_vertex_widths(reference, values):
+    """Require a bijection before enriching an independent JSON export."""
+    widths = {}
+    for handle, start, end in values:
+        if type(handle) is not int or handle <= 0 or handle in widths or not all(
+            type(x) in (float, int) and math.isfinite(x) for x in (start, end)
+        ):
+            raise ValueError("invalid or duplicate width record")
+        widths[handle] = start, end
+    for obj in reference["OBJECTS"]:
+        if obj.get("entity") != "VERTEX_2D":
+            continue
+        pair = widths.pop(obj["handle"][-1], None)
+        if pair is None:
+            raise ValueError("missing vertex width")
+        for key, value in zip(("start_width", "end_width"), pair, strict=True):
+            if key in obj and not equal(obj[key], value):
+                raise ValueError("conflicting vertex width")
+            obj[key] = value
+    if widths:
+        raise ValueError("unbound vertex width")
+
+
+def compare(record, other, refs=None, classes=None, version=None):
     kind = record["type"]
     raw = next(iter(record["entity"].values()))
     if not other:
@@ -149,6 +172,13 @@ def compare(record, other, refs=None, classes=None):
                 other["default_widths"] = [other["start_width"], other["end_width"]]
             if children and all(v.get("bulge") is not None for v in children):
                 other["bulges"] = [v["bulge"] for v in children]
+            for items, target in ((vertices, pairs), (children, other)):
+                if not items:
+                    continue
+                if all(v.get("start_width") is not None and v.get("end_width") is not None for v in items):
+                    target["widths"] = [[v["start_width"], v["end_width"]] for v in items]
+                if all(v.get("id") is not None for v in items):
+                    target["vertexids"] = [v["id"] for v in items]
         else:
             pairs.update(is_closed=raw["flags"]["closed"],
                          vertices=[v["position"] for v in vertices])
@@ -171,12 +201,13 @@ def compare(record, other, refs=None, classes=None):
         if other.get("widths"):
             other["widths"] = [[v["start"], v["end"]] for v in other["widths"]]
     if kind == "SPLINE":
+        original_keys = other.keys()
         other = dict(other)
-        aliases = dict(knot_tolerance="knot_tol", control_tolerance="ctrl_tol",
-                       fit_tolerance="fit_tol", dwg_flags1="splineflags",
-                       knot_parameterization="knotparam")
+        aliases = {"knot_tolerance": "knot_tol", "control_tolerance": "ctrl_tol",
+                       "fit_tolerance": "fit_tol", "dwg_flags1": "splineflags",
+                       "knot_parameterization": "knotparam"}
         names.update(aliases)
-        pairs.update({k: raw[k] for k in (*aliases, "weights", "cv_frame_visible") if k in raw})
+        pairs.update({k: raw[k] for k in (*aliases, "weights", "cv_frame_visible", "dxf_flags") if k in raw})
         pairs.update(raw.get("flags", {}))
         if type(other.get("splineflags")) is int:
             other["cv_frame_visible"] = bool(other["splineflags"] & 2)
@@ -184,6 +215,12 @@ def compare(record, other, refs=None, classes=None):
             bit = other.pop("closed_b" if key == "closed" else key, None)
             if type(bit) is int and bit in (0, 1):
                 other[key] = bool(bit)
+        if (other.get("scenario") == 2 and version in ("AC1027", "AC1032")
+                and type(other.get("splineflags")) is int and "closed_b" not in original_keys
+                and "closed" not in original_keys
+                and len(other.get("fit_pts", [])) >= 3
+                and not equal(other["fit_pts"][0], other["fit_pts"][-1])):
+            other["closed"] = bool(other["splineflags"] & 4)
         ctrl = other.get("ctrl_pts", [])
         if ctrl and all(isinstance(v, dict) and "w" in v for v in ctrl):
             other["weights"] = [v["w"] for v in ctrl]
@@ -281,6 +318,24 @@ def compare(record, other, refs=None, classes=None):
             result[k] = "omitted_in_file" if equal(value, default) else "default_review"
         elif target in other:
             result[k] = "agree" if equal(value, other[target]) else "reader_review"
+        elif (kind == "POLYLINE" and other["entity"] == "POLYLINE_2D" and children and k == "vertexids"
+              and version in ("AC1014", "AC1015", "AC1018", "AC1021")
+              and all("id" not in v for v in children)):
+            result[k] = "pre_2010_default" if all(equal(v, 0) for v in value) else "default_review"
+        elif (kind == "SPLINE" and version in ("AC1014", "AC1015", "AC1018", "AC1021", "AC1024")
+              and k in ("dwg_flags1", "cv_frame_visible", "knot_parameterization")
+              and not {"splineflags", "knotparam"}.intersection(other)):
+            default = False if k == "cv_frame_visible" else 0
+            result[k] = "pre_2013_default" if equal(value, default) else "default_review"
+        elif (kind == "SPLINE" and other.get("scenario") == 2 and k in ("rational", "periodic")
+              and other.get("fit_pts") and k not in original_keys):
+            result[k] = "fit_default" if value is False else "default_review"
+        elif (kind == "SPLINE" and version in ("AC1014", "AC1015", "AC1018", "AC1021",
+                                               "AC1024", "AC1027", "AC1032")
+              and other.get("scenario") in (1, 2) and k in ("normal", "planar", "linear", "dxf_flags")):
+            # Decoder-side defaults, not a proof about the curve's plane.
+            default = {"normal": [0, 0, 1], "planar": False, "linear": False, "dxf_flags": 0}[k]
+            result[k] = "decoder_default" if equal(value, default) else "default_review"
         else:
             result[k] = "unverified"
     return result
@@ -311,7 +366,7 @@ def compare_attribute(a, original, metadata):
     return checks, tags
 
 
-def inspect(drawing, raw, reader, out, edges):
+def inspect(drawing, raw, reader, out, edges, vertex_reader=None):
     d = raw / drawing.name
     doc = json.loads((d / "document.json").read_text())
     if not doc["stats"]["stream_completed"] or doc["truncated"]:
@@ -331,6 +386,11 @@ def inspect(drawing, raw, reader, out, edges):
     refs = {}
     metadata = {}
     reference = json.loads(oracle.read_bytes())
+    version = reference.get("FILEHEADER", {}).get("version")
+    if vertex_reader and any(o.get("entity") == "VERTEX_2D" for o in reference["OBJECTS"]):
+        widths = subprocess.run([vertex_reader, drawing], check=True, stdout=subprocess.PIPE, timeout=90)
+        add_vertex_widths(reference, map(json.loads, widths.stdout.splitlines()))
+        (target / "vertex-widths.jsonl").write_bytes(widths.stdout)
     classes = entity_classes(reference)
     for obj in reference["OBJECTS"]:
         if obj.get("object") in ("DICTIONARY", "XRECORD") and obj.get("handle"):
@@ -347,7 +407,7 @@ def inspect(drawing, raw, reader, out, edges):
     with (target / "fields.jsonl").open("x") as log:
         for e in rows(d / "entities.jsonl"):
             h = e["handle"]
-            fields = compare(e, refs.pop(h, None), vertices, classes)
+            fields = compare(e, refs.pop(h, None), vertices, classes, version)
             counts.update(fields.values())
             counts["decoded"] += 1
             if e["type"] == "INSERT":
@@ -451,7 +511,7 @@ def inspect(drawing, raw, reader, out, edges):
     return counts
 
 
-def run(fixtures, raw, reader, lineage, out):
+def run(fixtures, raw, reader, lineage, out, vertex_reader=None):
     out.mkdir()
     edges = defaultdict(list)
     for edge in rows(lineage):
@@ -460,7 +520,7 @@ def run(fixtures, raw, reader, lineage, out):
     total = Counter()
     for drawing in sorted(fixtures.rglob("*.dwg")):
         sha = hashlib.sha256(drawing.read_bytes()).hexdigest()
-        counts = inspect(drawing, raw, reader, out, edges.pop(sha, []))
+        counts = inspect(drawing, raw, reader, out, edges.pop(sha, []), vertex_reader)
         summary[drawing.name] = {"sha256": sha, "counts": counts}
         total.update(counts)
         print(drawing.name, counts["decoded"], counts["reader_review"], flush=True)
@@ -474,6 +534,7 @@ def run(fixtures, raw, reader, lineage, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vertex-reader", type=Path)
     for field in ("fixtures", "raw", "reader", "lineage", "out"):
         parser.add_argument(field, type=Path)
     run(**vars(parser.parse_args()))

@@ -120,12 +120,7 @@ pub(crate) fn extract_grid_tables_rs(
         if depth > MAX_BLOCK_DEPTH || out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
             return;
         }
-        let raw_ly = &e.common().layer;
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_ly.as_str()
-        };
+        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
         if e.common().invisible
             || !layer_states
                 .get(&eff_ly.to_ascii_lowercase())
@@ -189,8 +184,18 @@ pub(crate) fn extract_grid_tables_rs(
                         if v0.bulge.abs() > 0.05 {
                             continue;
                         }
-                        let (ox0, oy0) = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                        let (ox1, oy1) = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                            lp.normal,
+                            v0.location.x,
+                            v0.location.y,
+                            lp.elevation,
+                        );
+                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                            lp.normal,
+                            v1.location.x,
+                            v1.location.y,
+                            lp.elevation,
+                        );
                         push_seg(xf(ox0, oy0), xf(ox1, oy1));
                     }
                 }
@@ -202,15 +207,27 @@ pub(crate) fn extract_grid_tables_rs(
                     for i in 0..count {
                         let v0 = &p2.vertices[i];
                         let v1 = &p2.vertices[(i + 1) % n];
-                        let (ox0, oy0) = ocs_xy(p2.normal.z, v0.location.x, v0.location.y);
-                        let (ox1, oy1) = ocs_xy(p2.normal.z, v1.location.x, v1.location.y);
+                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                            p2.normal,
+                            v0.location.x,
+                            v0.location.y,
+                            p2.elevation,
+                        );
+                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                            p2.normal,
+                            v1.location.x,
+                            v1.location.y,
+                            p2.elevation,
+                        );
                         push_seg(xf(ox0, oy0), xf(ox1, oy1));
                     }
                 }
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
                     return;
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
@@ -219,7 +236,7 @@ pub(crate) fn extract_grid_tables_rs(
                             * (cad_kernel::MAX_MINSERT_DIM as usize);
                         let (cells, _) = cad_kernel::expand_insert_cells_se3_capped(
                             ins,
-                            br.base_point,
+                            cad_kernel::block_base_point(doc, &ins.block_name),
                             None,
                             cad_kernel::MAX_MINSERT_DIM,
                             max_cells,
@@ -315,17 +332,23 @@ pub(crate) fn extract_grid_tables_rs(
         s_xmax = s_xmax.max(t.x);
         s_ymax = s_ymax.max(t.y);
     }
+    let floor = f64::MIN_POSITIVE * 1e16;
     let raw_sheet_w = (s_xmax - s_xmin)
         .max(smart_bbox.map(|b| b.width).unwrap_or(0.0))
-        .max(1e-6);
+        .max(floor);
     let raw_sheet_h = (s_ymax - s_ymin)
         .max(smart_bbox.map(|b| b.height).unwrap_or(0.0))
-        .max(1e-6);
+        .max(floor);
+    let sctx = cad_kernel::ScaleContext::from_span_and_text_h(raw_sheet_w, raw_sheet_h, med_th);
+    let geom_eps = sctx.geom_eps();
+    let col_tol = sctx.collinear_tol();
     let raw_sheet_area = raw_sheet_w * raw_sheet_h;
     lens.sort_by(|a, b| a.total_cmp(b));
     let p10_len = lens[lens.len() / 10];
-    let max_snap = (raw_sheet_w.max(raw_sheet_h) * 0.002).max(med_th * 0.6).max(1e-5);
-    let snap_tol = (p10_len * 0.025).clamp(1e-6, max_snap);
+    let max_snap = (raw_sheet_w.max(raw_sheet_h) * 0.002)
+        .max(med_th * 0.6)
+        .max(geom_eps);
+    let snap_tol = (p10_len * 0.025).clamp(geom_eps, max_snap);
 
     // Connected components of orthogonal segments via R*-tree
     let n_segs = ortho_segs.len();
@@ -447,7 +470,7 @@ pub(crate) fn extract_grid_tables_rs(
             && sorted_areas[sorted_areas.len() - 1] > med_area * 6.0);
 
     let cell_has_any_text = |cx0: f64, cy0: f64, cx1: f64, cy1: f64| -> bool {
-        let pad = (med_th * 0.5).max(1e-4);
+        let pad = (med_th * 0.5).max(col_tol);
         texts.iter().any(|t| {
             t.cx >= cx0 - pad && t.cx <= cx1 + pad && t.cy >= cy0 - pad && t.cy <= cy1 + pad
         })
@@ -541,7 +564,7 @@ pub(crate) fn extract_grid_tables_rs(
             pos
         }
     };
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r2 = cad_kernel::ScaleContext::round_sig12;
     let mut tables_out = Vec::new();
 
     // Split off internal drawing-frame cavities inside each connected component purely by
@@ -581,7 +604,7 @@ pub(crate) fn extract_grid_tables_rs(
                 let has_scattered_texts = if is_huge_vs_peers {
                     false
                 } else {
-                    let tpad = (med_th * 0.25).max(1e-4);
+                    let tpad = (med_th * 0.25).max(col_tol);
                     texts
                         .iter()
                         .filter(|t| {
@@ -707,7 +730,7 @@ pub(crate) fn extract_grid_tables_rs(
         }
         let tw = tx1 - tx0;
         let th = ty1 - ty0;
-        if tw <= 1e-3 || th <= 1e-3 || tw.max(th) / tw.min(th).max(1e-6) > 15.0 {
+        if tw <= geom_eps || th <= geom_eps || tw.max(th) / tw.min(th).max(geom_eps) > 15.0 {
             continue;
         }
         // Skip if overlaps native ACAD_TABLE
@@ -723,7 +746,7 @@ pub(crate) fn extract_grid_tables_rs(
             let uni = tw * th
                 + (nt.bbox[2] - nt.bbox[0]).max(0.0) * (nt.bbox[3] - nt.bbox[1]).max(0.0)
                 - inter;
-            inter / uni.max(1e-6) > 0.45
+            inter / uni.max(geom_eps * geom_eps) > 0.45
         });
         if overlaps_native {
             continue;
@@ -731,8 +754,10 @@ pub(crate) fn extract_grid_tables_rs(
 
         // Assign each text inside table bbox to at most ONE cell using its TRUE visual center (cx, cy)
         // so left-aligned texts whose insertion anchor slightly touches a vertical border never shift left!
-        let pad = (min_cw.min(min_ch) * 0.15)
-            .clamp((med_th * 0.2).max(1e-5), (min_cw.min(min_ch) * 0.35).max(med_th * 1.5));
+        let pad = (min_cw.min(min_ch) * 0.15).clamp(
+            (med_th * 0.2).max(geom_eps),
+            (min_cw.min(min_ch) * 0.35).max(med_th * 1.5).max(geom_eps),
+        );
         let mut cell_txts: Vec<Vec<&TextItem>> = vec![Vec::new(); comp.len()];
         let mut unassigned_in_tbl: Vec<&TextItem> = Vec::new();
         let comp_cell_tree = RTree::bulk_load(
@@ -1093,8 +1118,9 @@ pub(crate) fn extract_grid_tables_rs(
                 rot_smart_bbox.as_ref(),
                 med_th,
             );
-            let r2 = |v: f64| (v * 100.0).round() / 100.0;
-            let ang_deg = r2(theta.to_degrees());
+            let r2_deg = |v: f64| (v * 100.0).round() / 100.0;
+            let r2 = cad_kernel::ScaleContext::round_sig12;
+            let ang_deg = r2_deg(theta.to_degrees());
             for mut gt in rot_tables {
                 let corners = [
                     rot_xy(gt.bbox[0], gt.bbox[1], cp, sp),
@@ -1122,7 +1148,7 @@ pub(crate) fn extract_grid_tables_rs(
     // Detect groups of >= 3 horizontal parallel rules sharing a matching X-span (without vertical
     // borders) enclosing >= 2 visual text rows across >= 2 aligned text columns.
     {
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let r2 = cad_kernel::ScaleContext::round_sig12;
         let iou_bb = |a: [f64; 4], b: [f64; 4]| -> f64 {
             let ix0 = a[0].max(b[0]);
             let iy0 = a[1].max(b[1]);
@@ -1137,7 +1163,14 @@ pub(crate) fn extract_grid_tables_rs(
                 - inter;
             inter / uni.max(1e-6)
         };
-        let min_rule_len = (med_th * 6.0).max(1e-3);
+        let sctx_3l = if let Some(bb) = smart_bbox {
+            cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, med_th)
+        } else {
+            cad_kernel::ScaleContext::from_span_and_text_h(med_th * 250.0, med_th * 250.0, med_th)
+        };
+        let eps_3l = sctx_3l.geom_eps();
+        let col_3l = sctx_3l.collinear_tol();
+        let min_rule_len = (med_th * 6.0).max(eps_3l);
         let mut h_rules: Vec<(f64, f64, f64)> = Vec::new();
         for &(p0, p1, is_h) in &ortho_segs {
             if !is_h {
@@ -1184,7 +1217,7 @@ pub(crate) fn extract_grid_tables_rs(
             let y_bot = *uniq_ys.last().unwrap();
             let tw = gx1 - gx0;
             let th = y_top - y_bot;
-            if th < med_th * 3.5 || tw / th.max(1e-6) > 20.0 || th / tw.max(1e-6) > 20.0 {
+            if th < med_th * 3.5 || tw / th.max(eps_3l) > 20.0 || th / tw.max(eps_3l) > 20.0 {
                 continue;
             }
             let cand_bb = [r2(gx0), r2(y_bot), r2(gx1), r2(y_top)];
@@ -1193,7 +1226,7 @@ pub(crate) fn extract_grid_tables_rs(
             {
                 continue;
             }
-            let pad = (med_th * 0.6).max(1e-4);
+            let pad = (med_th * 0.6).max(col_3l);
             let mut inside: Vec<&TextItem> = texts
                 .iter()
                 .filter(|t| {
@@ -1211,7 +1244,7 @@ pub(crate) fn extract_grid_tables_rs(
             // Group into horizontal text rows by baseline y
             let mut row_groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
             for t in inside {
-                let row_tol = (t.height.abs().max(med_th) * 0.75).max(1e-4);
+                let row_tol = (t.height.abs().max(med_th) * 0.75).max(col_3l);
                 if let Some(rg) = row_groups.iter_mut().find(|(ry, _)| (*ry - t.y).abs() <= row_tol)
                 {
                     rg.1.push(t);
@@ -1330,13 +1363,14 @@ pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
     if items.len() <= 1 {
         return items.first().map(|t| t.text.clone()).unwrap_or_default();
     }
+    let floor = f64::MIN_POSITIVE * 1e16;
     let mut hs: Vec<f64> = items
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > floor)
         .collect();
     hs.sort_by(f64::total_cmp);
-    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(floor).max(floor);
     items.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut lines: Vec<Vec<&TextItem>> = Vec::new();
     for &it in items.iter() {
@@ -1372,21 +1406,7 @@ pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
                 let prev_h = prev.height.abs().max(med_h);
                 let cur_h = it.height.abs();
                 let prev_end_x = prev.visual_bbox.map(|vb| vb[2]).unwrap_or_else(|| {
-                    let est_w: f64 = prev
-                        .text
-                        .trim()
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_whitespace() {
-                                prev_h * 0.35
-                            } else if c.is_ascii() {
-                                prev_h * 0.62
-                            } else {
-                                prev_h * 0.95
-                            }
-                        })
-                        .sum();
-                    prev.x + est_w
+                    prev.x + estimate_cad_text_width(prev.text.trim(), prev_h, 1.0)
                 });
                 let is_sup_digit = matches!(t, "2" | "3")
                     && (cur_h <= prev_h * 0.82 || it.y > prev.y + prev_h * 0.12)
@@ -1829,21 +1849,6 @@ pub(crate) fn extract_title_block_rs(
 ) -> Option<TitleBlockInfo> {
     let bb = bbox?;
     let ablated = crate::cad_protocol::tb_ablated();
-    let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
-        crate::cad_protocol::tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
-    };
-    let is_any_key_label = |raw: &str| -> bool {
-        if exact_key_label(raw).is_some() {
-            return true;
-        }
-        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
-            if exact_key_label(lhs).is_some() {
-                return true;
-            }
-        }
-        false
-    };
-
     // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
     //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
@@ -1896,6 +1901,23 @@ pub(crate) fn extract_title_block_rs(
             best_gt = Some(gt);
         }
     }
+
+    let exact_key_label = if best_gt.is_some() {
+        cad_protocol::exact_grid_tb_label
+    } else {
+        cad_protocol::exact_tb_label
+    };
+    let is_any_key_label = |raw: &str| -> bool {
+        if exact_key_label(raw).is_some() {
+            return true;
+        }
+        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
+            if exact_key_label(lhs).is_some() {
+                return true;
+            }
+        }
+        false
+    };
 
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_cells: Vec<(String, String)> = Vec::new();
@@ -1986,9 +2008,14 @@ pub(crate) fn extract_title_block_rs(
                         filled_left = true;
                         break;
                     }
-                    // Also check vertical top-label neighbor (r_idx, c) -> (r_idx + 1, c)
-                    if !filled_left && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
-                        && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
+                    // Only canonical labels may borrow a value vertically. A grid-only
+                    // alias at a row end is not evidence of a stacked form.
+                    if !filled_left
+                        && r_idx + 1 < gt.grid.len()
+                        && c < gt.grid[r_idx + 1].len()
+                        && cad_protocol::exact_tb_label(cell_txt).is_some()
+                        && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
+                    {
                         let below = gt.grid[r_idx + 1][c].trim();
                         if !below.is_empty()
                             && !is_any_key_label(below)
@@ -2011,7 +2038,8 @@ pub(crate) fn extract_title_block_rs(
             .filter(|t| t.x >= rx0 && t.y <= ry1 && t.etype != "ACAD_TABLE_CELL")
             .collect();
         if br_texts.len() < 4 && texts.len() <= 40 {
-            let pad = (bb.width.max(bb.height) * 0.002).max(1e-4);
+            let sctx_tb = cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, 0.0);
+            let pad = (bb.width.max(bb.height) * 0.002).max(sctx_tb.collinear_tol());
             let in_bb: Vec<&TextItem> = texts
                 .iter()
                 .filter(|t| {
@@ -2046,7 +2074,7 @@ pub(crate) fn extract_title_block_rs(
             bx1 = bx1.max(t.x);
             by1 = by1.max(t.y);
         }
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let r2 = cad_kernel::ScaleContext::round_sig12;
         tb_bbox = [r2(bx0), r2(by0), r2(bx1), r2(by1)];
         let br_owned: Vec<TextItem> = br_texts.into_iter().cloned().collect();
         raw_rows = build_text_rows_rs(&br_owned).into_iter().map(|r| r.line).collect();
@@ -2267,33 +2295,38 @@ pub(crate) fn extract_design_notes_rs(
     ole_tables: &[advanced_tables::OleTableItem],
     title_block: Option<&TitleBlockInfo>,
 ) -> Vec<DesignNoteBlock> {
+    let floor = f64::MIN_POSITIVE * 1e16;
     let mut hs: Vec<f64> = texts
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > floor)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
+    let (mut sx0, mut sy0, mut sx1, mut sy1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for t in texts {
+        sx0 = sx0.min(t.x);
+        sy0 = sy0.min(t.y);
+        sx1 = sx1.max(t.x);
+        sy1 = sy1.max(t.y);
+    }
+    let span_w = if sx0.is_finite() && sx1 >= sx0 { sx1 - sx0 } else { 0.0 };
+    let span_h = if sy0.is_finite() && sy1 >= sy0 { sy1 - sy0 } else { 0.0 };
     let med_th = hs.get(hs.len() / 2).copied().unwrap_or_else(|| {
-        let (mut x0, mut y0, mut x1, mut y1) =
-            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for t in texts {
-            x0 = x0.min(t.x);
-            y0 = y0.min(t.y);
-            x1 = x1.max(t.x);
-            y1 = y1.max(t.y);
-        }
-        let span = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
-            (x1 - x0).max(y1 - y0)
-        } else {
-            0.0
-        };
-        if span.is_finite() && span > 1e-12 {
+        let span = span_w.max(span_h);
+        if span.is_finite() && span > floor {
             span * 0.005
         } else {
             1e-6
         }
     });
-    let table_pad = (med_th * 0.4).max(1e-4);
+    let notes_sctx = cad_kernel::ScaleContext::from_span_and_text_h(
+        span_w.max(med_th * 100.0),
+        span_h.max(med_th * 100.0),
+        med_th,
+    );
+    let notes_eps = notes_sctx.geom_eps();
+    let table_pad = (med_th * 0.4).max(notes_sctx.collinear_tol());
     let in_box = |x: f64, y: f64, b: [f64; 4], pad: f64| -> bool {
         x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
     };
@@ -2306,7 +2339,7 @@ pub(crate) fn extract_design_notes_rs(
                 .unwrap_or(false)
     };
 
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r2 = cad_kernel::ScaleContext::round_sig12;
     let mut out: Vec<DesignNoteBlock> = Vec::new();
     let mut used: Vec<bool> = vec![false; texts.len()];
 
@@ -2400,7 +2433,7 @@ pub(crate) fn extract_design_notes_rs(
         let (x0, y0, x1, y1) = if let Some(vb) = item.visual_bbox {
             (vb[0], vb[1], vb[2], vb[3])
         } else {
-            let th = if item.height.is_finite() && item.height.abs() > 1e-6 {
+            let th = if item.height.is_finite() && item.height.abs() > notes_eps {
                 item.height.abs()
             } else {
                 med_th
@@ -2452,7 +2485,7 @@ pub(crate) fn extract_design_notes_rs(
     let mut rows: Vec<LineRow> = Vec::new();
     let mut prefix_max_h = med_th;
     for (_idx, t) in remaining {
-        let th = if t.height.is_finite() && t.height.abs() > 1e-6 {
+        let th = if t.height.is_finite() && t.height.abs() > notes_eps {
             t.height.abs()
         } else {
             med_th
@@ -2507,9 +2540,9 @@ pub(crate) fn extract_design_notes_rs(
             continue;
         }
         let anchor_x = rows[i].x;
-        let x_tol = (med_th * 1.5).max(1e-4);
-        let step_min = (med_th * 0.8).max(1e-4);
-        let step_max = (med_th * 3.0).max(1e-3);
+        let x_tol = (med_th * 1.5).max(notes_eps);
+        let step_min = (med_th * 0.8).max(notes_eps);
+        let step_max = (med_th * 3.0).max(step_min * 2.0);
 
         let mut cluster_indices = vec![i];
         let mut prev_y = rows[i].y;

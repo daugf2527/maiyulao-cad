@@ -454,8 +454,7 @@ def test_union_sampling_spline_provenance(tmp_path, monkeypatch, case):
     rows = [e["data"] for e in map(json.loads, trace.read_text().splitlines())
             if e["node"] == "area.union_sampling"]
     assert rows
-    reason = {"split": "unverified_spline_interval",
-              "tiny_bulge": "missing_arc_interval"}.get(case)
+    reason = {"split": "unverified_spline_interval"}.get(case)
     stats = data["net_area_error"]["same_depth_union"]
     monkeypatch.delenv("CADPEEK_TRACE_JSONL")
     for action in ("measure", "audit"):
@@ -476,7 +475,11 @@ def test_union_sampling_spline_provenance(tmp_path, monkeypatch, case):
         def point(t):
             a, b, c = (1-t)**2, 2*w*t*(1-t), t**2
             return (4*(c-a)/(a+b+c), h*b/(a+b+c))
-        cap = geom.Polygon([point(i/n) for i in range(n + 1)])
+        boundary = [point(i/n) for i in range(n + 1)]
+        if case == "tiny_bulge":
+            # Parabolic limit of the shallow return arc. Relative error O(bulge^2).
+            boundary.extend((4-8*t, 16*bulge*t*(1-t)) for t in (i/n for i in range(1, n)))
+        cap = geom.Polygon(boundary)
         disk = geom.Point(4, 1).buffer(2, quad_segs=n//4)
         return cap.union(disk).area * abs(sx)
 
@@ -1354,7 +1357,7 @@ def test_xclip_rotated_array_keeps_every_visible_cell(tmp_path: Path, nested: bo
     assert sorted(tuple(round(v, 8) for v in t["points"][0]) for t in rows) == expected
     inspect = call("inspect", "--full")["inspect"]
     assert [t["text"] for t in inspect["texts"]] == [label] * 6
-    assert sorted((t["x"], t["y"]) for t in inspect["texts"]) == expected
+    assert sorted((round(t["x"], 8), round(t["y"], 8)) for t in inspect["texts"]) == expected
 
     loops = call("measure", "--loops", "--limit", "0")
     assert loops["total"] == 6
@@ -1932,4 +1935,3 @@ def test_conic_containment_between_samples(tmp_path, ratio, sign, scale, gap, in
         suffix = "_cad" if action == "audit" else ""
         assert data["total_net_area" + suffix] == pytest.approx(area, rel=1e-6)
         assert data["total_gross_area" + suffix] == pytest.approx(max(area, frame), rel=1e-6)
-

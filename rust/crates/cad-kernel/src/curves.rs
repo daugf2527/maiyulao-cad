@@ -20,6 +20,10 @@ use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
 mod crossings;
+mod branches;
+pub use branches::CommonProjection;
+mod graph;
+pub use graph::SplineContact;
 mod prepared;
 pub use prepared::SplinePlans;
 mod sections;
@@ -27,9 +31,10 @@ pub use sections::SplineSection;
 pub use crossings::{ArcCrossing, ArcLens};
 
 use kurbo::{
-    CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathEl,
+    CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveExtrema, ParamCurveNearest, PathEl,
     PathSeg, Point, QuadBez, Shape,
 };
+use polycool::Poly;
 
 const MAX_POINTS: usize = 131_072;
 const MAX_DEGREE: usize = 16;
@@ -114,6 +119,8 @@ pub enum FitBoundary {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SplineMap {
     pub basis: SplineBasis,
+    #[serde(skip)]
+    integral: Option<f64>,
     /// Untranslated controls for metric evaluation when placement loses precision.
     #[serde(skip)]
     pub metric_controls: Option<Box<[[f64; 4]]>>,
@@ -139,6 +146,12 @@ pub struct SplineInterval {
 }
 
 impl SplineMap {
+    /// Green integral of the continuous part closed by its end-to-start
+    /// chord. Topology must establish coverage before consuming this value.
+    pub fn signed_chord_area(&self) -> Option<f64> {
+        self.integral.filter(|a| a.is_finite() && self.metric_error.is_none())
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.spans.capacity() * std::mem::size_of::<SplineSpan>()
             + self.metric_controls.as_deref().map_or(0, std::mem::size_of_val)
@@ -200,11 +213,18 @@ pub struct SplineTrace {
     display_only: bool,
     contour_tol: f64,
     basis: SplineBasis,
+    integral_origin: Point,
+    integral_end: Point,
 }
 
 /// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
 /// weights normalized per span. Used for revision checks and spatial provenance.
 pub type SplineControls = Vec<Vec<[f64; 4]>>;
+
+/// A pen-up knot break never creates a closing stroke between parts.
+pub fn spline_closed(sp: &Spline, parts: usize) -> bool {
+    parts == 1 && (sp.flags.closed || sp.flags.periodic)
+}
 
 type CurveResult<T> = Result<T, &'static str>;
 
@@ -234,11 +254,14 @@ impl SplineTrace {
     }
 
     fn start(&mut self, point: Vector3) -> CurveResult<()> {
+        self.integral_origin = xy(point);
+        self.integral_end = xy(point);
         self.parts.push(SplinePart {
             points: Vec::new(),
             length_xy: 0.0,
             parameters: SplineMap {
                 basis: self.basis,
+                integral: (!self.display_only).then_some(0.),
                 part_index: self.parts.len(),
                 ..Default::default()
             },
@@ -288,7 +311,9 @@ impl SplineTrace {
                                 0.
                             } else {
                                 let t = piece.nearest(prev, 1e-12).t;
-                                if near_end && t == 1.0 {
+                                // Equal coordinates inside this monotone
+                                // extrema interval cannot form another chord.
+                                if near_end && (prev == p || t == 1.0) {
                                     return;
                                 }
                                 lerp_parameter(range.start, range.end, t)
@@ -355,6 +380,16 @@ impl SplineTrace {
             && polygon_xy - chord_xy <= limit.max(polygon_xy * 1e-6)
         {
             self.parts.last_mut().unwrap().length_xy += (polygon_xy + chord_xy) * 0.5;
+            // Flat enough for length does not imply containment in the
+            // endpoint box. Keep extrema in both the display and scene walk.
+            if !self.metric_only && (3..=4).contains(&controls.len())
+                && controls[1..controls.len()-1].iter().any(|p| {
+                    p.0.x < a.x.min(b.x) || p.0.x > a.x.max(b.x)
+                        || p.0.y < a.y.min(b.y) || p.0.y > a.y.max(b.y)
+                })
+            {
+                self.rational_extrema(controls, range)?;
+            }
             return self.append(b, range[1], false);
         }
         if depth == MAX_DEPTH {
@@ -373,6 +408,49 @@ impl SplineTrace {
         let mid = (range[0] + range[1]) * 0.5;
         self.rational(&left[..n], depth + 1, allowance * 0.5, [range[0], mid])?;
         self.rational(&right[..n], depth + 1, allowance * 0.5, [mid, range[1]])
+    }
+
+    fn rational_extrema(&mut self, controls: &[Weighted], [lo, hi]: [f64; 2]) -> CurveResult<()> {
+        let scale = controls.iter().map(|p| p.1).fold(0., f64::max);
+        let power = |f: fn(Vector3) -> f64| {
+            let base = f(controls[0].0);
+            let value = |i: usize| (f(controls[i].0) - base) * (controls[i].1 / scale);
+            bezier_power(controls.len(), value)
+        };
+        let w = bezier_power(controls.len(), |i| controls[i].1 / scale);
+        let mut roots = Vec::new();
+        for n in [power(|p| p.x), power(|p| p.y)] {
+            // For N/W, the numerator of the derivative is N'W - NW'.
+            // The two degree-five terms cancel identically.
+            let mut coeff = [0.; 5];
+            for i in 1..4 {
+                for j in 0..i {
+                    coeff[i+j-1] += (i-j) as f64 * (n[i]*w[j] - w[i]*n[j]);
+                }
+            }
+            let poly = Poly::new(coeff);
+            if poly.is_finite() && poly.max_abs_coefficient() > 0. {
+                roots.extend(poly.roots_between(0., 1., 16. * f64::EPSILON));
+            }
+        }
+        roots.sort_by(f64::total_cmp);
+        let mut prev = lo;
+        for t in roots {
+            let u = lerp_parameter(lo, hi, t);
+            if !(prev < u && u < hi) {
+                continue;
+            }
+            let mut net = [Weighted::default(); 4];
+            net[..controls.len()].copy_from_slice(controls);
+            for k in (1..controls.len()).rev() {
+                for i in 0..k {
+                    net[i] = net[i].blend(net[i+1], t)?;
+                }
+            }
+            self.append(net[0].0, u, false)?;
+            prev = u;
+        }
+        Ok(())
     }
 
     fn bezier(
@@ -404,7 +482,14 @@ impl SplineTrace {
         if split || self.parts.is_empty() {
             self.start(first.0)?;
         }
-        let map = &mut self.parts.last_mut().unwrap().parameters;
+        let part = self.parts.last_mut().unwrap();
+        let map = &mut part.parameters;
+        let a = xy(first.0);
+        let b = xy(controls[controls.len()-1].0);
+        if self.integral_end != a {
+            map.integral = None;
+        }
+        self.integral_end = b;
         if !self.metric_only && !self.display_only {
             map.spans.push(SplineSpan {
                 index,
@@ -418,11 +503,30 @@ impl SplineTrace {
                 .iter()
                 .any(|p| p.1 != first.1 || p.0.z != first.0.z)
         {
-            if !self.metric_only && !self.display_only && controls.len() <= 4 {
+            let previous = part.length_xy;
+            let verified = if !self.display_only && controls.len() <= 4 {
                 let net = controls.iter().map(|p| [p.0.x, p.0.y, p.1]).collect();
-                map.spans.last_mut().unwrap().geometry = SpanGeometry::Weighted(net);
+                let span = SplineSpan {
+                    index, domain, first_chord: map.ends.len(), geometry: SpanGeometry::Weighted(net),
+                };
+                let metrics = span.measure_piece(0., 1.);
+                if !self.metric_only {
+                    *map.spans.last_mut().unwrap() = span;
+                }
+                metrics
+            } else { None };
+            // Keep subdivision and its limits unchanged. Only replace the
+            // chord/polygon estimate when both quadratures agreed.
+            self.rational(controls, 0, 0.0, [0., 1.])?;
+            let part = self.parts.last_mut().unwrap();
+            if let Some((_, delta, length)) = verified {
+                part.length_xy = previous + length;
+                let o = self.integral_origin;
+                part.parameters.integral = part.parameters.integral.map(|v| v + delta + (a-o).cross(b-o)*0.5);
+            } else {
+                part.parameters.integral = None;
             }
-            return self.rational(controls, 0, 0.0, [0., 1.]);
+            return Ok(());
         }
         let scale = controls
             .windows(2)
@@ -440,6 +544,10 @@ impl SplineTrace {
             [a, b, c, d] => PathSeg::Cubic(CubicBez::new(xy(a.0), xy(b.0), xy(c.0), xy(d.0))),
             _ => unreachable!(),
         };
+        if let Some(sum) = &mut map.integral {
+            // With the first point as origin, the closing chord contributes zero.
+            *sum += (kurbo::Affine::translate(-self.integral_origin.to_vec2()) * seg).signed_area();
+        }
         if self.metric_only {
             return self.polynomial(seg, first.0.z, scale);
         }
@@ -472,6 +580,16 @@ impl SplineTrace {
             // A flat point list cannot represent pen-up moves.
             Vec::new()
         }
+    }
+}
+
+fn bezier_power(n: usize, f: impl Fn(usize) -> f64) -> [f64; 4] {
+    let (a, b, c) = (f(0), f(1), f(2));
+    let (ab, bc) = (b-a, c-b);
+    if n == 3 {
+        [a, 2.*ab, bc-ab, 0.]
+    } else {
+        [a, 3.*ab, 3.*(bc-ab), (f(3)-c) - 2.*bc + ab]
     }
 }
 
@@ -595,6 +713,7 @@ fn attach_metrics(
     }
     for ((part, local), net) in trace.parts.iter_mut().zip(metric.parts).zip(nets) {
         part.length_xy = local.length_xy;
+        part.parameters.integral = local.parameters.integral;
         part.parameters.metric_controls = Some(net.into_boxed_slice());
     }
     Ok(())

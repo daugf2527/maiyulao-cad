@@ -172,8 +172,67 @@ def xref():
     d.modelspace().add_line((0, 2), (1, 2))
     xref.attach(d, block_name="PART", filename="part.dxf", insert=(0, 0))
     d.saveas(main)
-    with subprocess.Popen(
+    # Issue #31: default MCP server ceiling (`--allow-external-xrefs` omitted)
+    # must reject per-call widening (`allow_external_xrefs=True`).
+    ceiling_req = "\n".join(
+        [
+            json.dumps(
+                dict(
+                    jsonrpc="2.0",
+                    id=0,
+                    method="initialize",
+                    params=dict(
+                        protocolVersion="2024-11-05",
+                        capabilities={},
+                        clientInfo={"name": "check", "version": "1"},
+                    ),
+                )
+            ),
+            json.dumps(dict(jsonrpc="2.0", method="notifications/initialized", params={})),
+            json.dumps(
+                dict(
+                    jsonrpc="2.0",
+                    id=1,
+                    method="tools/call",
+                    params=dict(
+                        name="cad_query",
+                        arguments=dict(
+                            file=str(main),
+                            layout="Model",
+                            limit=10,
+                            allow_external_xrefs=True,
+                        ),
+                    ),
+                )
+            ),
+        ]
+    ).encode() + b"\n"
+    ceiling_cp = subprocess.run(
         [B, "mcp"],
+        cwd=W,
+        input=ceiling_req,
+        capture_output=True,
+        timeout=15,
+        env=dict(
+            os.environ,
+            CADPEEK_MCP_WORKERS="1",
+            CADPEEK_XREF_SANDBOX="strict",
+            CADPEEK_XREF_ROOT="",
+        ),
+        check=True,
+    )
+    ceiling_frames = {
+        obj["id"]: obj["result"]
+        for line in ceiling_cp.stdout.splitlines()
+        if line.strip()
+        for obj in [json.loads(line)]
+        if "id" in obj
+    }
+    if ceiling_frames.get(1, {}).get("isError") is not True:
+        raise RuntimeError("default MCP server failed to enforce allow_external_xrefs ceiling")
+
+    with subprocess.Popen(
+        [B, "--allow-external-xrefs", "mcp"],
         cwd=W,
         stdin=-1,
         stdout=-1,

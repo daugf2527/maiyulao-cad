@@ -1,6 +1,6 @@
 [package]
 name = "cad-standards"
-version = "11.3.1"
+version = "11.4.1"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
@@ -9,7 +9,7 @@ description = "Zero-code AutoCAD standards ingestion & compliance engine (.dws/.
 [dependencies]
 acadrust = { workspace = true }
 encoding_rs = "0.8"
-regex = "1"
+regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 

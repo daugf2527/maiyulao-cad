@@ -1794,12 +1794,13 @@ pub fn attach_inspect_native_enrichments_with_opts(
     // 2. PDF/DGN/DWF Underlays, GeoData, and Map 3D ObjectData extraction
     if wants("underlays_and_gis") {
         let ug = extract_underlays_and_gis(doc);
-        if !ug.underlays.is_empty()
-            || !ug.geodata.is_empty()
-            || !ug.object_data_tables.is_empty()
-            || !ug.object_data_records.is_empty()
-        {
-            if let Ok(v) = serde_json::to_value(&ug) {
+        if let Ok(mut v) = serde_json::to_value(&ug) {
+            let has_geodata = crate::tiles::normalize_underlays_geodata_json(doc, dwg_path, &mut v);
+            if !ug.underlays.is_empty()
+                || has_geodata
+                || !ug.object_data_tables.is_empty()
+                || !ug.object_data_records.is_empty()
+            {
                 ins_obj.insert("underlays_and_gis".into(), v);
             }
         }

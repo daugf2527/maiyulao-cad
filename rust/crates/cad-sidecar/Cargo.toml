@@ -1,6 +1,6 @@
 [package]
 name = "cad-sidecar"
-version = "11.3.1"
+version = "11.4.1"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
@@ -9,7 +9,7 @@ description = "L3 sidecar orchestration for maiyulao-cad: multi-sheet ProjectIR 
 [dependencies]
 acadrust = { workspace = true }
 cad-kernel = { path = "../cad-kernel" }
-regex = "1"
+regex = { workspace = true }
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

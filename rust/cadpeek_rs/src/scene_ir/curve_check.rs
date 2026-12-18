@@ -61,7 +61,7 @@ impl ClosedLoopRow {
 
 // Fractions must meet exactly on the same chord or traverse an adjacent
 // sample boundary in the same direction. Never bridge missing samples.
-fn continues(prev: super::EdgeSource, next: super::EdgeSource) -> bool {
+pub(super) fn continues(prev: super::EdgeSource, next: super::EdgeSource) -> bool {
     let forward = prev.interval[1] > prev.interval[0];
     if prev.chord[0] != next.chord[0] || forward != (next.interval[1] > next.interval[0]) {
         return false;

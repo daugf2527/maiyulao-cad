@@ -47,7 +47,7 @@ def _stats(path, binary):
         for i, name in enumerate(("cad_measure", "cad_stats"))
     ]
     result = subprocess.run(
-        [binary, "mcp"], input=b"".join(json.dumps(c).encode() + b"\n" for c in calls),
+        [binary, "mcp", "--workspace", str(path)], input=b"".join(json.dumps(c).encode() + b"\n" for c in calls),
         capture_output=True, check=True, timeout=30,
     )
     frames = [json.loads(line) for line in result.stdout.splitlines()]

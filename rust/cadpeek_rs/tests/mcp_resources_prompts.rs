@@ -707,7 +707,7 @@ fn resources_read_errors() {
     let data = &error["data"];
     assert_eq!(keys(data), ["uri", "error"], "non-CAD drawing: data");
     assert!(data["uri"] == json!(uri), "non-CAD drawing: data.uri does not echo the request URI");
-    assert_eq!(keys(&data["error"]), ["ok", "error_code", "message"], "non-CAD drawing: data.error");
+    assert_eq!(keys(&data["error"]), ["ok", "error_code", "error", "message"], "non-CAD drawing: data.error");
     assert_eq!(data["error"]["ok"], false, "non-CAD drawing: data.error.ok");
     assert!(data["error"]["error_code"].is_string(), "non-CAD drawing: data.error.error_code");
 

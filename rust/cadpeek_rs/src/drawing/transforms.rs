@@ -1,6 +1,7 @@
 //! Native operations never write flattened geometry back to the document.
 use super::{entities::point, schema::Point};
 use crate::expander::{as_insert_mut, resolve_insert_block};
+use crate::geometry_core::extrusion_thickness;
 use acadrust::{types::Transform, EntityType};
 use acadrust::{CadDocument, Handle, Vector3};
 use serde::Deserialize;
@@ -51,6 +52,7 @@ pub(super) enum Operation {
 pub(super) struct Change {
     handle: Handle,
     action: Operation,
+    before: std::sync::Arc<EntityType>,
 }
 
 impl Operation {
@@ -91,6 +93,23 @@ impl Operation {
             } => (handle_hex, etype, block.as_deref()),
         }
     }
+    fn similarity(&self) -> Option<super::associative::Similarity> {
+        use Operation::*;
+        match *self {
+            MoveInsert { delta, .. } | Move { delta, .. } if delta != [0., 0.] => {
+                Some(super::associative::Similarity::translate(delta))
+            }
+            Rotate {
+                angle_deg, center, ..
+            } if angle_deg % 360. != 0. => {
+                Some(super::associative::Similarity::rotate(center, angle_deg))
+            }
+            Scale { factor, center, .. } if factor > 0. && factor != 1. => {
+                Some(super::associative::Similarity::scale(center, factor))
+            }
+            _ => None,
+        }
+    }
     fn matrix(&self) -> Result<Option<Transform>, String> {
         use Operation::*;
         Ok(Some(match *self {
@@ -121,11 +140,54 @@ impl Operation {
         }))
     }
 }
-fn validate(
+pub(super) fn validate(
     doc: &CadDocument,
     e: &EntityType,
     etype: &str,
     block: Option<&str>,
+) -> Result<(), String> {
+    validate_action(doc, e, etype, block, false)
+}
+fn validate_action(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
+) -> Result<(), String> {
+    if cad_kernel::as_insert(e).is_some_and(|ins| ins.has_attributes()) {
+        return Err(
+            "expected a static XY INSERT with exact block name and no attributes or array".into(),
+        );
+    }
+    placement(doc, e, etype, block, in_place)
+}
+pub(super) fn validate_placement(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+) -> Result<(), String> {
+    placement(doc, e, etype, block, false)
+}
+
+pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    let ins = cad_kernel::as_insert(e);
+    validate_action(
+        doc,
+        e,
+        e.as_entity().entity_type(),
+        ins.map(|i| i.block_name.as_str()),
+        true,
+    )
+}
+
+fn placement(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
 ) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
@@ -134,11 +196,33 @@ fn validate(
             .get("*Model_Space")
             .ok_or("missing Model")?
             .handle
-        || c.xdictionary_handle.is_some()
-        || !c.reactors.is_empty()
-        || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
     {
-        return Err("expected an unlocked independent top-level Model entity".into());
+        return Err("expected a top-level Model entity".into());
+    }
+    if doc.layers.get(&c.layer).is_none_or(|l| l.is_locked()) {
+        return Err(format!("locked or missing layer {}", c.layer));
+    }
+    if let Some(id) = c.xdictionary_handle {
+        return Err(format!("protected extension dictionary {id}"));
+    }
+    for &id in &c.reactors {
+        // A GROUP stores membership, not geometry. Copies and replacements
+        // must never inherit its reactor without updating the reverse link.
+        if in_place
+            && (doc
+                .get_group_by_handle(id)
+                .is_some_and(|g| g.entities.contains(&c.handle))
+                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id))
+        {
+            continue;
+        }
+        return Err(format!(
+            "protected reactor {:X} ({}) on {:X}; query --dependencies {:X}",
+            id.value(),
+            super::dependencies::reactor_kind(doc, id),
+            c.handle.value(),
+            c.handle.value()
+        ));
     }
     if let Some(ins) = cad_kernel::as_insert(e) {
         let br = resolve_insert_block(doc, ins).ok_or("missing block definition")?;
@@ -148,7 +232,6 @@ fn validate(
             || crate::fidelity_ext::is_xref_block(br)
             || doc.is_dynamic_block(br.handle)
             || ins.is_minsert()
-            || ins.has_attributes()
             || ins.normal != Vector3::UNIT_Z
         {
             return Err(
@@ -174,11 +257,13 @@ fn validate(
             .chain(&v.fit_points)
             .all(|p| p.z == 0.),
         EntityType::Hatch(v) => {
-            v.normal == Vector3::UNIT_Z
+            !v.is_mpolygon
+                && v.normal == Vector3::UNIT_Z
                 && v.elevation == 0.
-                && v.is_solid
-                && !v.is_associative
-                && v.paths.iter().all(|p| p.boundary_handles.is_empty())
+                && ((!v.is_associative && v.paths.iter().all(|p| p.boundary_handles.is_empty()))
+                    || (in_place
+                        && super::associative::local_associative_hatch_boundaries(doc, c.handle)
+                            .is_some()))
         }
         _ => false,
     };
@@ -188,6 +273,18 @@ fn validate(
     Ok(())
 }
 impl Change {
+    pub(super) fn deletion(&self) -> Option<Handle> {
+        matches!(self.action, Operation::Delete { .. }).then_some(self.handle)
+    }
+
+    pub(super) fn modifies_original(&self) -> Option<Handle> {
+        (!matches!(self.action, Operation::Copy { .. })).then_some(self.handle)
+    }
+
+    pub(super) fn similarity(&self) -> Option<super::associative::Similarity> {
+        self.action.similarity()
+    }
+
     pub(super) fn legacy(&self) -> bool {
         matches!(self.action, Operation::MoveInsert { .. })
     }
@@ -204,10 +301,15 @@ impl Change {
         if handle.is_null() || !seen.insert(handle) {
             return Err("null or repeated handle".into());
         }
-        let entity = doc.get_entity(handle).ok_or("unknown entity")?;
-        validate(doc, entity, etype, block)?;
+        let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
+        let in_place = !matches!(action, Operation::Copy { .. } | Operation::Delete { .. });
+        validate_action(doc, &before, etype, block, in_place)?;
         action.matrix()?;
-        Ok(Self { handle, action })
+        Ok(Self {
+            handle,
+            action,
+            before,
+        })
     }
     pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<Value, String> {
         use Operation::*;
@@ -220,7 +322,36 @@ impl Change {
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
-        next.apply_transform(&matrix);
+        if matches!(old, EntityType::Hatch(_)) {
+            let translation = match self.action {
+                MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. } => Some(delta),
+                _ => None,
+            };
+            super::associative::apply_hatch_transform(old, &mut next, translation, &matrix);
+        } else {
+            next.apply_transform(&matrix);
+        }
+        if let (EntityType::Spline(a), EntityType::Spline(b)) = (old, &next) {
+            if !crate::writeback::same_spline_shape(a, b, |p| matrix.apply(p)) {
+                return Err("LOSSY_WRITE_REFUSED: transformed spline control net mismatch".into());
+            }
+        }
+        if let Scale { factor, .. } = self.action {
+            // The pinned reader's transform updates the planar geometry only.
+            // Derive from the source so a future upstream fix cannot double-scale.
+            let thickness = extrusion_thickness(old) * factor;
+            if !thickness.is_finite() || (thickness == 0. && extrusion_thickness(old) != 0.) {
+                return Err("unrepresentable extrusion thickness".into());
+            }
+            match &mut next {
+                EntityType::Line(v) => v.thickness = thickness,
+                EntityType::LwPolyline(v) => v.thickness = thickness,
+                EntityType::Circle(v) => v.thickness = thickness,
+                EntityType::Arc(v) => v.thickness = thickness,
+                EntityType::Text(v) => v.thickness = thickness,
+                _ => {}
+            }
+        }
         if crate::text_decode::entity_has_invalid_coords(&next)
             || crate::writeback::same_geometry_payload(old, &next)
         {
@@ -268,16 +399,36 @@ impl Change {
         }
         Ok(result)
     }
-    pub(super) fn verify(&self, original: &CadDocument, read: &CadDocument) -> Result<(), String> {
+    pub(super) fn verify(&self, read: &CadDocument) -> Result<(), String> {
+        if let Operation::Scale { factor, .. } = self.action {
+            let before = self.before.as_ref();
+            let after = read.get_entity(self.handle).ok_or("missing scale target")?;
+            let scaled = |a: f64, b: f64| {
+                let expected = a * factor;
+                expected.is_finite()
+                    && b.is_finite()
+                    && (expected - b).abs() <= 64. * f64::EPSILON * expected.abs()
+            };
+            let planar = match (before, after) {
+                (EntityType::Circle(a), EntityType::Circle(b)) => scaled(a.radius, b.radius),
+                (EntityType::Arc(a), EntityType::Arc(b)) => scaled(a.radius, b.radius),
+                (EntityType::Text(a), EntityType::Text(b)) => scaled(a.height, b.height),
+                (EntityType::MText(a), EntityType::MText(b)) => scaled(a.height, b.height),
+                (EntityType::LwPolyline(a), EntityType::LwPolyline(b)) => {
+                    scaled(a.constant_width, b.constant_width)
+                }
+                _ => true,
+            };
+            if !planar || !scaled(extrusion_thickness(before), extrusion_thickness(after)) {
+                return Err("LOSSY_WRITE_REFUSED: output dimensions do not match scale".into());
+            }
+        }
         if matches!(self.action, Operation::Delete { .. }) && read.get_entity(self.handle).is_some()
         {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());
         }
         if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
-            if let Some(i) = original
-                .get_entity(self.handle)
-                .and_then(cad_kernel::as_insert)
-            {
+            if let Some(i) = cad_kernel::as_insert(&self.before) {
                 let p = i.insert_point;
                 let q = read
                     .get_entity(self.handle)

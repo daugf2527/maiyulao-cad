@@ -187,6 +187,98 @@ pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dime
     f_opt.filter(|&f| f.is_finite() && f > 0.0)
 }
 
+/// Extract raw finite CAD measurement from a [`acadrust::entities::Dimension`], returning
+/// `f64::NAN` ("empty measurement") when defpoints are non-finite or when DXF group 42 carries
+/// AutoCAD's negative unmeasured sentinel (`actual_measurement < 0.0`) with zero defpoint span.
+fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
+    use acadrust::entities::Dimension;
+    let base = d.base();
+    if !base.actual_measurement.is_finite() {
+        return f64::NAN;
+    }
+    if let Dimension::Linear(dl) = d {
+        if !(dl.first_point.x.is_finite()
+            && dl.first_point.y.is_finite()
+            && dl.first_point.z.is_finite()
+            && dl.second_point.x.is_finite()
+            && dl.second_point.y.is_finite()
+            && dl.second_point.z.is_finite()
+            && dl.rotation.is_finite())
+        {
+            return f64::NAN;
+        }
+    }
+    let m = d.measurement();
+    if !m.is_finite() || (base.actual_measurement < 0.0 && m == 0.0) {
+        f64::NAN
+    } else {
+        m
+    }
+}
+
+/// Canonical numeric formatter for dimension measurements (`#48`):
+/// rounds to 4 decimal places with trailing-zero / decimal-point stripping, snaps near-integers,
+/// normalizes `-0`, and returns `""` for non-finite (empty) measurements.
+pub(crate) fn format_dimension_number(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let r = (value * 10_000.0).round() / 10_000.0;
+    let r = if r.abs() < 1e-12 { 0.0 } else { r };
+    if (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
+        format!("{}", r.round() as i64)
+    } else {
+        let s = format!("{:.4}", r);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+/// Canonical `<>` placeholder and `DIMPOST` interpolation (`#48`).
+///
+/// Empty/non-finite measurements produce `""` for `base_num` and replace every `<>` token with
+/// `""` (never leaving literal `"<>"` or `"NaN"` in output).
+pub(crate) fn resolve_dimension_override_text(
+    override_clean: &str,
+    shown_numeric: f64,
+    dimpost_eff: &str,
+) -> String {
+    let base_num = format_dimension_number(shown_numeric);
+    let post_clean = dimpost_eff.trim();
+    let with_post = if !post_clean.is_empty() && post_clean != "." && !base_num.is_empty() {
+        if post_clean.contains("<>") {
+            post_clean.replace("<>", &base_num)
+        } else {
+            format!("{base_num}{post_clean}")
+        }
+    } else {
+        base_num
+    };
+    if override_clean.is_empty() {
+        with_post
+    } else if override_clean.contains("<>") {
+        override_clean.replace("<>", &with_post)
+    } else {
+        override_clean.to_string()
+    }
+}
+
+/// Single canonical dimension display-text resolver (`#48`):
+/// owns measurement computation × `insert_scale` × linear `DIMLFAC` (angular dimensions never
+/// multiply linear `DIMLFAC`), precision/rounding, `DIMPOST`, and `<>` substitution including
+/// empty-measurement `""` semantics.
+pub(crate) fn resolve_dimension_text(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    insert_scale: f64,
+) -> String {
+    effective_dim(doc, d, insert_scale).shown_text
+}
+
 pub(crate) fn effective_dim(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
@@ -196,7 +288,7 @@ pub(crate) fn effective_dim(
     let angular = base.is_angular();
     let sc = insert_scale.abs().max(1e-12);
     // Note: acadrust `Dimension::measurement()` ALREADY returns degrees for angular dimensions.
-    let raw_meas = d.measurement();
+    let raw_meas = raw_dimension_measurement(d);
     let measured_cad = if angular {
         raw_meas
     } else if raw_meas.is_finite() {
@@ -227,7 +319,7 @@ pub(crate) fn effective_dim(
     let mut blk_shown = String::new();
     let bname = base.block_name.trim();
     if !bname.is_empty() {
-        if let Some(dbr) = doc.block_records.get(bname) {
+        if let Some(dbr) = cad_kernel::resolve_block_record(doc, bname) {
             for &dh in &dbr.entity_handles {
                 if let Some(de) = doc.get_entity(dh) {
                     match de {
@@ -252,31 +344,15 @@ pub(crate) fn effective_dim(
         }
     }
 
-    let formatted_from_formula = {
-        let base_num = format_dim_override_text("", shown_numeric);
-        let post_clean = dimpost_eff.trim();
-        let with_post = if !post_clean.is_empty() && post_clean != "." && !base_num.is_empty() {
-            if post_clean.contains("<>") {
-                post_clean.replace("<>", &base_num)
-            } else {
-                format!("{base_num}{post_clean}")
-            }
-        } else {
-            base_num
-        };
-        if override_clean.is_empty() {
-            with_post
-        } else if override_clean.contains("<>") {
-            override_clean.replace("<>", &with_post)
-        } else {
-            override_clean.clone()
-        }
-    };
+    let formatted_from_formula =
+        resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
     let shown_text = if is_explicit_override {
         override_clean.clone()
-    } else if !blk_shown.is_empty() {
+    } else if !blk_shown.is_empty() && !blk_shown.contains("<>") {
         blk_shown.clone()
+    } else if blk_shown.contains("<>") {
+        resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
     } else {
         formatted_from_formula
     };
@@ -708,7 +784,12 @@ pub(crate) fn push_geom_anchors_for_entity(
                 .vertices
                 .iter()
                 .filter_map(|v| {
-                    let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                    let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
+                        lp.normal,
+                        v.location.x,
+                        v.location.y,
+                        lp.elevation,
+                    );
                     xf(ox, oy)
                 })
                 .collect();
@@ -719,14 +800,19 @@ pub(crate) fn push_geom_anchors_for_entity(
                 .vertices
                 .iter()
                 .filter_map(|v| {
-                    let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                    let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
+                        p2.normal,
+                        v.location.x,
+                        v.location.y,
+                        p2.elevation,
+                    );
                     xf(ox, oy)
                 })
                 .collect();
             push_poly_pts("POLYLINE", &pts, p2.flags.is_closed());
         }
         EntityType::Circle(c) => {
-            let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+            let (ox, oy) = cad_kernel::ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
             if let Some(cp) = xf(ox, oy) {
                 out.push(GeomAnchorEntry {
                     handle: handle.to_string(),
@@ -737,7 +823,7 @@ pub(crate) fn push_geom_anchors_for_entity(
             }
         }
         EntityType::Arc(a) => {
-            let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+            let (ox, oy) = cad_kernel::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
             if let Some(cp) = xf(ox, oy) {
                 out.push(GeomAnchorEntry {
                     handle: handle.to_string(),
@@ -750,10 +836,11 @@ pub(crate) fn push_geom_anchors_for_entity(
                 if out.len() >= MAX_GEOM_ANCHORS {
                     break;
                 }
-                let (epx, epy) = ocs_xy(
-                    a.normal.z,
+                let (epx, epy) = cad_kernel::ocs_to_wcs_2d(
+                    a.normal,
                     a.center.x + a.radius * ang.cos(),
                     a.center.y + a.radius * ang.sin(),
+                    a.center.z,
                 );
                 if let Some(ep) = xf(epx, epy) {
                     out.push(GeomAnchorEntry {
@@ -784,22 +871,12 @@ pub(crate) fn bind_dim_targets_rs(
     if dims.is_empty() || anchors.is_empty() {
         return;
     }
-    let diag = bbox
-        .map(|b| b.width.hypot(b.height))
-        .unwrap_or(1.0)
-        .max(1e-6);
-    let mut hs: Vec<f64> = texts
-        .iter()
-        .map(|t| t.height.abs())
-        .filter(|h| *h > 1e-6)
-        .collect();
-    let med_h = if hs.is_empty() {
-        0.0
-    } else {
-        hs.sort_by(f64::total_cmp);
-        hs[hs.len() / 2]
-    };
-    let snap_tol = (diag * 0.0025).max(med_h * 0.25).max(1e-5);
+    let (sw, sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
+    let hs: Vec<f64> = texts.iter().map(|t| t.height.abs()).collect();
+    let sctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
+    let snap_tol = (sctx.sheet_diag * 0.0025)
+        .max(sctx.median_text_h * 0.25)
+        .max(sctx.snap_tol());
 
     let items: Vec<GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> = anchors
         .iter()
@@ -1031,25 +1108,95 @@ pub struct GridTableItem {
     pub table_style: Option<&'static str>,
 }
 
-pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
-    let wf = if width_factor.is_finite() && width_factor > 0.1 {
-        width_factor.clamp(0.35, 1.8)
+/// Clamp a CAD text style / entity `width_factor` into a safe positive drafting range (`#46`).
+#[inline]
+pub(crate) fn clamp_cad_width_factor(width_factor: f64) -> f64 {
+    if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor.clamp(0.25, 2.5)
     } else {
         0.85
-    };
+    }
+}
+
+/// Script- and glyph-class normalized em-advance for a single Unicode character (`#46`).
+///
+/// Fullwidth CJK ideographs, Kana, Hangul, and fullwidth forms advance by `1.0` em
+/// (`1.0 * height * width_factor`); halfwidth ASCII/Latin characters use proportional
+/// SHX/TrueType class advances (`0.34 .. 0.82` em); control/zero-width codepoints advance `0.0`.
+#[inline]
+pub(crate) fn cad_char_em_advance(ch: char) -> f64 {
+    if ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FEFF}') {
+        return 0.0;
+    }
+    if matches!(
+        ch,
+        '\u{1100}'..='\u{115F}'
+            | '\u{2E80}'..='\u{33FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{20000}'..='\u{2FA1F}'
+    ) {
+        return 1.0;
+    }
+    if matches!(ch, '\u{FF61}'..='\u{FFDC}') {
+        return 0.55;
+    }
+    match ch {
+        ' ' => 0.34,
+        '\t' => 1.36,
+        'i' | 'l' | 'I' | '1' | '!' | '|' | ':' | ';' | '.' | ',' | '\'' | '`' | '[' | ']'
+        | '(' | ')' => 0.36,
+        'W' | 'M' | '@' | '%' => 0.82,
+        'm' | 'w' | '&' | 'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' => 0.70,
+        '0'..='9' | 'a'..='z' | 'A'..='Z' => 0.58,
+        ch if ch.is_ascii() => 0.54,
+        '\u{00B0}' | '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{2070}' => 0.45,
+        '\u{00D8}' | '\u{00F8}' | '\u{03A6}' | '\u{03C6}' | '\u{2205}' | '\u{2300}'
+        | '\u{00B1}' | '\u{00D7}' => 0.75,
+        _ => 0.65,
+    }
+}
+
+/// Estimate multi-line CAD text width in drawing units, optionally using a pre-measured font
+/// em-advance (`font_em_advance`) when glyph metrics are available (`#46`).
+pub(crate) fn estimate_cad_text_width_with_metrics(
+    text: &str,
+    height: f64,
+    width_factor: f64,
+    font_em_advance: Option<f64>,
+) -> f64 {
+    if text.is_empty() || !height.is_finite() || height == 0.0 {
+        return 0.0;
+    }
+    let h = height.abs();
+    let wf = clamp_cad_width_factor(width_factor);
+    if let Some(em) = font_em_advance.filter(|v| v.is_finite() && *v >= 0.0) {
+        return em * h * wf;
+    }
     let mut max_line_units = 0.0f64;
     let mut cur = 0.0f64;
     for ch in text.chars() {
         if ch == '\n' || ch == '\r' {
             max_line_units = max_line_units.max(cur);
             cur = 0.0;
-        } else if ch.is_ascii() {
-            cur += 0.58;
+        } else if ch == '\t' {
+            cur += cad_char_em_advance(ch);
         } else {
-            cur += 0.96;
+            cur += cad_char_em_advance(ch);
         }
     }
-    max_line_units.max(cur) * height.abs() * wf
+    max_line_units.max(cur) * h * wf
+}
+
+/// Canonical 3-parameter CAD text width estimator shared across `inspect`, `scene_ir`, `render`,
+/// `batch_frames`, `titleblock_tables`, `hatch_table`, `topology`, `tiles`, and domain packs (`#46`).
+pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
+    estimate_cad_text_width_with_metrics(text, height, width_factor, None)
 }
 
 pub(crate) fn text_entity_visual_center_ocs(
@@ -1086,7 +1233,7 @@ pub(crate) fn text_entity_visual_center_ocs(
             let p0 = t.insertion_point;
             let p1 = t.alignment_point.unwrap_or(p0);
             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-            let w = if span > 1e-3 {
+            let w = if span > h.abs() * 1e-3 {
                 span
             } else {
                 estimate_cad_text_width(txt, h, eff_wf)
@@ -1105,12 +1252,27 @@ pub(crate) fn text_entity_visual_center_ocs(
             (0.0, v_align_default, pt, estimate_cad_text_width(txt, h, eff_wf))
         }
     };
-    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
     let dx = (0.5 - align_x) * est_w;
     let dy = (0.5 - align_y) * h;
     let cr = t.rotation.cos();
     let sr = t.rotation.sin();
-    (ox + dx * cr - dy * sr, oy + dx * sr + dy * cr)
+    let ocs_cx = anchor.x + dx * cr - dy * sr;
+    let ocs_cy = anchor.y + dx * sr + dy * cr;
+    cad_kernel::ocs_to_wcs_2d(t.normal, ocs_cx, ocs_cy, anchor.z)
+}
+
+/// Only plain, unbreakable tokens may overflow a stale reference width
+/// without adding lines. Keep the existing estimator for all other layouts.
+fn plain_mtext_tokens(m: &acadrust::entities::MText, txt: &str) -> bool {
+    m.drawing_direction == acadrust::entities::mtext::DrawingDirection::LeftToRight
+        && !m.is_annotative
+        && m.common.xdictionary_handle.is_none()
+        && m.column_data.column_type == 0
+        && txt.lines().all(|line| {
+            !line.is_empty()
+                && line.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'{' | b'}'))
+        })
+        && m.value.split("\\P").eq(txt.lines())
 }
 
 pub(crate) fn mtext_entity_visual_center_wcs(
@@ -1137,10 +1299,17 @@ pub(crate) fn mtext_entity_visual_center_wcs(
     } else {
         raw_w
     };
-    let n_lines = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        ((raw_w / m.rectangle_width).ceil() as usize).max(txt.lines().count().max(1))
+    // An oversized single token (e.g. a date) does not wrap character by
+    // character. Inventing rows here moves the center into another cell (#55).
+    let explicit_lines = txt.lines().count().max(1);
+    let n_lines = if m.rectangle_width.is_finite()
+        && m.rectangle_width > h * 0.5
+        && raw_w > m.rectangle_width
+        && !plain_mtext_tokens(m, txt)
+    {
+        ((raw_w / m.rectangle_width).ceil() as usize).max(explicit_lines)
     } else {
-        txt.lines().count().max(1)
+        explicit_lines
     };
     let total_h = (n_lines as f64) * h * 1.25;
     let dx = (0.5 - align_x) * vis_w;
@@ -1154,8 +1323,9 @@ pub(crate) fn mtext_entity_visual_center_wcs(
 }
 
 pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option<String> {
-    let [tx0, _ty0, tx1, ty1] = bbox;
-    let tw = (tx1 - tx0).max(1e-6);
+    let [tx0, ty0, tx1, ty1] = bbox;
+    let tbl_sctx = cad_kernel::ScaleContext::from_span_and_text_h(tx1 - tx0, ty1 - ty0, row_h);
+    let tw = (tx1 - tx0).max(tbl_sctx.geom_eps());
     let mid_x = 0.5 * (tx0 + tx1);
     let mut best: Option<(f64, String)> = None;
     for t in texts {
@@ -1169,7 +1339,7 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
         let max_gap = (row_h * 3.8)
             .max(t.height.abs() * 3.8)
             .max(row_h * 0.5)
-            .max(1e-4);
+            .max(tbl_sctx.collinear_tol());
         let dy = t.cy - ty1;
         if dy <= 0.0 || dy > max_gap {
             continue;
@@ -1304,7 +1474,7 @@ pub struct ScaleZoneRow {
     pub bbox: [f64; 4],
     pub dimlfac: f64,
     pub dim_count: usize,
-    pub net_area_cad: f64,
+    pub net_area_cad: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_area_m2: Option<f64>,
 }
@@ -1455,10 +1625,9 @@ pub(crate) fn compute_scale_zones_for_loops(
         .enumerate()
         .map(|(cid, cm)| {
             // Compute true Even-Odd nested net area per cluster (holes subtracted, never summed, `P0-5`).
-            let net_cad =
-                crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
-                    * area_scale;
-            let m2 = base_to_m.map(|bm| {
+            let net_cad = crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
+                .map(|area| area * area_scale);
+            let m2 = base_to_m.zip(net_cad).map(|(bm, net_cad)| {
                 let eff_m = bm * cm.dimlfac;
                 round_sig12(net_cad * eff_m * eff_m)
             });
@@ -1472,7 +1641,7 @@ pub(crate) fn compute_scale_zones_for_loops(
                 ],
                 dimlfac: round_sig12(cm.dimlfac),
                 dim_count: cm.dim_count,
-                net_area_cad: round_sig12(net_cad),
+                net_area_cad: net_cad.map(round_sig12),
                 net_area_m2: m2,
             }
         })
@@ -1578,12 +1747,14 @@ pub(crate) enum DegradedReasonKind {
     MissingXrefs,
     XrefBlockedBySandbox,
     DwgSkippedUnknownObjects,
+    UnresolvedBlockRecords,
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
     LoopNodingBudgetExceeded,
     LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
+    UnresolvedCurveContainment,
     NonPlanViewport,
     PerspectiveViewport,
     Other,
@@ -1597,6 +1768,8 @@ impl DegradedReasonKind {
             Self::XrefBlockedBySandbox
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
+        } else if raw.starts_with("unresolved_block_records(") {
+            Self::UnresolvedBlockRecords
         } else if raw.contains("ResourceLimitExceeded") {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
@@ -1607,6 +1780,8 @@ impl DegradedReasonKind {
             || raw.starts_with("minsert_grid_clamped(")
         {
             Self::SceneTruncated
+        } else if raw.contains("unresolved_curve_containment") {
+            Self::UnresolvedCurveContainment
         } else if raw.contains("conic_overlay_point_budget") {
             Self::ConicOverlayPointBudget
         } else if raw.contains("loop_noding_budget_exceeded")
@@ -1628,7 +1803,10 @@ impl DegradedReasonKind {
     #[allow(dead_code)]
     pub(crate) fn scope(self) -> DegradedScope {
         match self {
-            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects => {
+            Self::MissingXrefs
+            | Self::XrefBlockedBySandbox
+            | Self::DwgSkippedUnknownObjects
+            | Self::UnresolvedBlockRecords => {
                 DegradedScope::Document
             }
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
@@ -1638,6 +1816,7 @@ impl DegradedReasonKind {
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
+            | Self::UnresolvedCurveContainment
             | Self::Other => DegradedScope::Scene,
         }
     }
@@ -1646,7 +1825,10 @@ impl DegradedReasonKind {
     pub(crate) fn is_doc_completeness(self) -> bool {
         matches!(
             self,
-            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects
+            Self::MissingXrefs
+                | Self::XrefBlockedBySandbox
+                | Self::DwgSkippedUnknownObjects
+                | Self::UnresolvedBlockRecords
         )
     }
 
@@ -1656,12 +1838,14 @@ impl DegradedReasonKind {
             Self::MissingXrefs => Some("missing_xrefs"),
             Self::XrefBlockedBySandbox => Some("xref_blocked_by_sandbox"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
+            Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
             Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
+            Self::UnresolvedCurveContainment => Some("unresolved_curve_containment"),
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
         }
     }
@@ -1671,13 +1855,14 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
-            Self::DwgSkippedUnknownObjects => 2,
+            Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
+            Self::UnresolvedCurveContainment => 9,
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
         }
     }
@@ -1687,12 +1872,14 @@ impl DegradedReasonKind {
             Self::MissingXrefs => format!("missing_xrefs({count})"),
             Self::XrefBlockedBySandbox => format!("xref_blocked_by_sandbox({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
+            Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
             Self::LoopCycleStepLimitReached => "loop_cycle_step_limit_reached".to_string(),
             Self::ConicOverlayPointBudget => "conic_overlay_point_budget".to_string(),
+            Self::UnresolvedCurveContainment => "unresolved_curve_containment".to_string(),
             Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
             Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
             Self::Other => "degraded".to_string(),
@@ -1726,6 +1913,13 @@ pub(crate) fn append_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
 }
 
 /// Append full document & render-fidelity degradation reasons shared across `render`, `pdf`, and `svg`
@@ -1746,8 +1940,19 @@ pub(crate) fn append_render_doc_degraded_reasons(
             reasons.push(tag);
         }
     };
+    let missing_xrefs = xref_status
+        .iter()
+        .filter(|x| !x.found && !x.blocked_by_sandbox)
+        .count();
+    if missing_xrefs > 0 {
+        push_unique(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs));
+    }
     if probe.invalid_entities > 0 {
         push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
     if cycle_refs_count > 0 {
         push_unique(format!("block_cycle_refs({cycle_refs_count})"));
@@ -1795,6 +2000,20 @@ pub(crate) fn append_scene_doc_degraded_reasons(
     }
     if probe.minsert_clamped_count > 0 {
         let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        let tag = format!("degenerate_entities_dropped({degen_dropped})");
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1898,12 +2117,16 @@ pub(crate) fn resolve_m_per_cad_with_vote(
     let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
     let note_m = declared_unit_vote.verified_len_to_m().or(declared_to_m);
     let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
-    let dimpost_m = median_f64(
-        &samples
-            .iter()
-            .filter_map(|s| s.dimpost_unit_to_m)
-            .collect::<Vec<_>>(),
-    );
+    // Unit suffixes are discrete declarations. Averaging mm and inches
+    // would manufacture a conversion factor present in neither dimension.
+    let mut suffixes = samples.iter().filter_map(|s| s.dimpost_unit_to_m);
+    let dimpost_m = suffixes.next();
+    if suffixes.any(|m| Some(m) != dimpost_m) {
+        if let Some(cal) = &mut cal_opt {
+            cal.confidence = "low";
+        }
+        return (None, cal_opt, "conflict".into(), Some("mixed_dimpost_units".into()), true);
+    }
     let explicit_em = median_f64(
         &samples
             .iter()
@@ -2130,7 +2353,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 };
                 cal.confidence = if note_corroborates { "high" } else { "medium" };
                 return (
-                    Some(em),
+                    Some(hm),
                     cal_opt,
                     "insunits+dimlfac_evidence".to_string(),
                     None,
@@ -2296,9 +2519,12 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         }
         return (Some(dimlfac * nm), cal_opt, "note".to_string(), None, false);
     }
-    if let Some(em) = explicit_em {
-        cal.confidence = "medium";
-        return (Some(em), cal_opt, "note".to_string(), None, false);
+    if explicit_em.is_some() {
+        // Both *D graphics and overrides can contain rounded display text.
+        // Their ratio to geometry can corroborate a unit, never define one.
+        cal.confidence = "low";
+        return (None, cal_opt, "uncalibrated".into(),
+                Some("dimension_text_requires_explicit_unit".into()), false);
     }
     cal.confidence = "low";
     (
@@ -2339,12 +2565,24 @@ pub fn detect_unit_mismatch_for_doc(
     fn collect_unit_texts_rec(
         doc: &CadDocument,
         decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+        layer_states: &HashMap<String, LayerState>,
+        parent_layer: &str,
         e: &EntityType,
         depth: usize,
         stack: &mut Vec<String>,
         out: &mut Vec<String>,
     ) {
         if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
+            return;
+        }
+        let eff_ly =
+            cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
             return;
         }
         match e {
@@ -2363,6 +2601,16 @@ pub fn detect_unit_mismatch_for_doc(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
+                    let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                    if att.flags.invisible
+                        || att.common.invisible
+                        || !layer_states
+                            .get(&att_ly.to_ascii_lowercase())
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
                     let s = decode_ctx.decode_text(&att.value, "");
                     if !s.is_empty() {
                         out.push(s);
@@ -2373,7 +2621,16 @@ pub fn detect_unit_mismatch_for_doc(
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
                             if let Some(be) = doc.get_entity(bh) {
-                                collect_unit_texts_rec(doc, decode_ctx, be, depth + 1, stack, out);
+                                collect_unit_texts_rec(
+                                    doc,
+                                    decode_ctx,
+                                    layer_states,
+                                    eff_ly,
+                                    be,
+                                    depth + 1,
+                                    stack,
+                                    out,
+                                );
                             }
                         }
                         stack.pop();
@@ -2385,10 +2642,20 @@ pub fn detect_unit_mismatch_for_doc(
     }
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let layer_states = build_layer_states(doc);
     let mut snippets: Vec<String> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     for &e in ents {
-        collect_unit_texts_rec(doc, &decode_ctx, e, 0, &mut stack, &mut snippets);
+        collect_unit_texts_rec(
+            doc,
+            &decode_ctx,
+            &layer_states,
+            "",
+            e,
+            0,
+            &mut stack,
+            &mut snippets,
+        );
     }
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
@@ -2570,6 +2837,10 @@ pub struct StatsOutput {
     pub total_inserts: usize,
     pub total_linear_length: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub length_basis: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meters_per_scaled_unit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub xclip: Option<serde_json::Value>,
     pub total_closed_area: Option<f64>,
     pub net_area_error: crate::scene_ir::NetAreaError,
@@ -2690,12 +2961,12 @@ pub(crate) fn rot_bbox_aabb(bb: [f64; 4], cos_a: f64, sin_a: f64) -> [f64; 4] {
 }
 
 pub(crate) fn rotate_text_item_copy(t: &TextItem, cos_a: f64, sin_a: f64) -> TextItem {
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
     let (nx, ny) = rot_xy(t.x, t.y, cos_a, sin_a);
     let (ncx, ncy) = rot_xy(t.cx, t.cy, cos_a, sin_a);
     let mut out = t.clone();
-    out.x = r2(nx);
-    out.y = r2(ny);
+    out.x = norm(nx);
+    out.y = norm(ny);
     out.cx = ncx;
     out.cy = ncy;
     out.visual_bbox = t.visual_bbox.map(|vb| rot_bbox_aabb(vb, cos_a, sin_a));
@@ -2739,12 +3010,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
         if out.len() >= 4000 {
             return;
         }
-        let raw_ly = &e.common().layer;
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_ly.as_str()
-        };
+        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
         if e.common().invisible
             || !layer_states
                 .get(&eff_ly.to_ascii_lowercase())
@@ -2824,25 +3090,38 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                        let next_mat = compose_insert_mat_2d(mat, ins, br);
+                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                            ins,
+                            cad_kernel::block_base_point(doc, &ins.block_name),
+                            None,
+                            cad_kernel::MAX_MINSERT_DIM,
+                        );
                         stack.push(ins.block_name.clone());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                walk_angles(
-                                    doc,
-                                    decode_ctx,
-                                    be,
-                                    layer_states,
-                                    next_mat,
-                                    eff_ly,
-                                    do_rot,
-                                    ucs_offset,
-                                    ucs_cos,
-                                    ucs_sin,
-                                    depth + 1,
-                                    stack,
-                                    out,
-                                );
+                        for cell in cells.into_iter().take(256) {
+                            let next_mat = compose_insert_mat_2d(mat, ins, doc);
+                            let next_mat = if cell.row == 0 && cell.col == 0 {
+                                next_mat
+                            } else {
+                                cad_kernel::compose_mat2d(mat, cell.mat2d())
+                            };
+                            for &bh in &br.entity_handles {
+                                if let Some(be) = doc.get_entity(bh) {
+                                    walk_angles(
+                                        doc,
+                                        decode_ctx,
+                                        be,
+                                        layer_states,
+                                        next_mat,
+                                        eff_ly,
+                                        do_rot,
+                                        ucs_offset,
+                                        ucs_cos,
+                                        ucs_sin,
+                                        depth + 1,
+                                        stack,
+                                        out,
+                                    );
+                                }
                             }
                         }
                         stack.pop();
@@ -3287,3 +3566,136 @@ pub(crate) fn validate_title_scale(val: &str) -> Option<&'static str> {
     Some("invalid_scale_format")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionLinear};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+
+    #[test]
+    fn inspect_mtext_center_preserves_explicit_paragraphs() {
+        let styles = HashMap::new();
+        for (raw, lines) in [("31-10-2026", 1), (r"31-10-2026\P1:1000", 2)] {
+            let mut m = acadrust::entities::MText::new();
+            m.value = raw.to_owned();
+            m.height = 2.63;
+            m.rectangle_width = 1.8;
+            let txt = strip_mtext_formatting(raw);
+            let (x, y) = mtext_entity_visual_center_wcs(&m, &txt, &styles);
+            assert_eq!(x, 0.9, "keep the existing horizontal estimate");
+            assert!((y + 0.5 * lines as f64 * m.height * 1.25).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn inspect_mtext_center_keeps_other_layouts_on_original_path() {
+        use acadrust::entities::mtext::DrawingDirection;
+        let mut m = acadrust::entities::MText::new();
+        m.height = 4.0;
+        m.rectangle_width = 5.0;
+        let check_wrapped = |m: &acadrust::entities::MText| {
+            let txt = strip_mtext_formatting(&m.value);
+            let (_, y) = mtext_entity_visual_center_wcs(m, &txt, &HashMap::new());
+            assert!(y < -0.5 * m.height * 1.25, "unexpected single line: {}", m.value);
+        };
+        for raw in ["WW WW WW", "标题文字", r"{\C1;31-10-2026}"] {
+            m.value = raw.into();
+            check_wrapped(&m);
+        }
+        m.value = "31-10-2026".into();
+        m.drawing_direction = DrawingDirection::TopToBottom;
+        check_wrapped(&m);
+        m.drawing_direction = DrawingDirection::LeftToRight;
+        m.column_data.column_type = 1;
+        check_wrapped(&m);
+        m.column_data.column_type = 0;
+        m.is_annotative = true;
+        check_wrapped(&m);
+    }
+
+    #[test]
+    fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("SCALE_2_5".to_string());
+        ds.dimlfac = 2.5;
+        doc.dim_styles.add(ds).unwrap();
+
+        // 1. Plain `<>` with dimlfac = 2.5 (40.0 * 2.5 = 100)
+        let mut d_plain = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(40.0, 0.0, 0.0),
+        );
+        d_plain.base.style_name = "SCALE_2_5".to_string();
+        d_plain.base.text = "<>".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_plain), 1.0),
+            "100"
+        );
+
+        // 2. `A<>B` with fractional scaled value and trailing-zero trimming (12.3 * 2.5 = 30.75)
+        let mut d_wrap = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(12.3, 0.0, 0.0),
+        );
+        d_wrap.base.style_name = "SCALE_2_5".to_string();
+        d_wrap.base.text = "A<>B".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_wrap), 1.0),
+            "A30.75B"
+        );
+
+        // 3. Empty measurement (NaN defpoint AND negative group-42 unmeasured sentinel):
+        //    `<>` -> `""` (never literal `"<>"`), `A<>B` -> `"AB"`
+        let mut d_nan = DimensionLinear::horizontal(
+            Vector3::new(f64::NAN, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        );
+        d_nan.base.text = "<>".to_string();
+        assert_eq!(resolve_dimension_text(&doc, &Dimension::Linear(d_nan), 1.0), "");
+
+        let mut d_sentinel = DimensionLinear::default();
+        d_sentinel.base.actual_measurement = -1.0;
+        d_sentinel.base.text = "<>".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_sentinel.clone()), 1.0),
+            ""
+        );
+        d_sentinel.base.text = "A<>B".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_sentinel), 1.0),
+            "AB"
+        );
+
+        // 4. Angular dimension NEVER multiplies linear `DIMLFAC`
+        let mut d_ang = DimensionAngular3Pt::new(
+            Vector3::ZERO,
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(10.0, 10.0, 0.0),
+        );
+        d_ang.definition_point = Vector3::new(8.0, 3.0, 0.0);
+        d_ang.base.style_name = "SCALE_2_5".to_string();
+        d_ang.base.text = "<> deg".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Angular3Pt(d_ang), 1.0),
+            "45 deg"
+        );
+    }
+
+    #[test]
+    fn estimate_cad_text_width_distinguishes_cjk_narrow_wide_and_clamps_wf() {
+        // 4 CJK ideographs -> exact 4 * 1.0 * h * wf
+        let w_cjk = estimate_cad_text_width("\u{8BBE}\u{8BA1}\u{8BF4}\u{660E}", 10.0, 1.0);
+        assert!((w_cjk - 40.0).abs() < 1e-9);
+
+        // Narrow ASCII glyphs ('1', 'I', '.') are strictly narrower than wide glyphs ('W', 'M')
+        let w_narrow = estimate_cad_text_width("1111", 10.0, 1.0);
+        let w_std = estimate_cad_text_width("2345", 10.0, 1.0);
+        let w_wide = estimate_cad_text_width("WWWW", 10.0, 1.0);
+        assert!(w_narrow < w_std && w_std < w_wide);
+
+        // Multi-line takes max line width, invalid wf falls back safely to 0.85
+        let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
+        assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
+    }
+}

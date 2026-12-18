@@ -10,7 +10,12 @@ pub(super) struct Drawing {
     pub(super) layers: Vec<LayerSpec>,
     #[serde(default)]
     pub(super) blocks: Vec<Block>,
-    pub(super) entities: Vec<Item>,
+    #[serde(default)]
+    pub(super) entities: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) operations: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) linetypes: Vec<LineTypeSpec>,
     #[serde(default)]
     pub(super) dimension_styles: Vec<Style>,
     #[serde(default)]
@@ -23,6 +28,18 @@ pub(super) struct Drawing {
 pub(super) struct LayerSpec {
     pub(super) name: String,
     pub(super) color: u8,
+    pub lineweight: Option<super::properties::Weight>,
+    pub linetype: Option<String>,
+    pub plot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LineTypeSpec {
+    pub name: String,
+    pub pattern: Vec<f64>,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +52,9 @@ pub(super) struct Block {
 #[derive(Deserialize)]
 pub(super) struct Item {
     pub(super) layer: Option<String>,
+    pub lineweight: Option<super::properties::Weight>,
+    pub color: Option<u8>,
+    pub linetype: Option<String>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }
@@ -52,6 +72,7 @@ pub(super) enum Shape {
     },
     Polyline {
         points: Vec<Point>,
+        bulges: Option<Vec<f64>>,
         #[serde(default)]
         closed: bool,
     },
@@ -71,9 +92,25 @@ pub(super) enum Shape {
         height: f64,
         #[serde(default)]
         rotation_deg: f64,
+        #[serde(alias = "align")]
+        justify: Option<String>,
+    },
+    Attdef {
+        tag: String,
+        at: Point,
+        height: f64,
+        #[serde(default, alias = "default_value")]
+        default: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        invisible: bool,
     },
     Insert {
         block: String,
+        #[serde(default)]
+        attributes: super::attributes::Values,
         at: Point,
         #[serde(default)]
         rotation_deg: f64,
@@ -92,6 +129,10 @@ pub(super) enum Shape {
         points: Vec<Point>,
         #[serde(default)]
         holes: Vec<Vec<Point>>,
+        pattern: Option<String>,
+        pattern_scale: Option<f64>,
+        pattern_angle: Option<f64>,
+        origin: Option<Point>,
     },
     Mtext {
         at: Point,
@@ -101,13 +142,46 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
     },
+    Leader {
+        points: Vec<Point>,
+        style: Option<String>,
+        arrow: Option<bool>,
+    },
+    Multileader {
+        points: Vec<Point>,
+        at: Point,
+        value: String,
+        height: f64,
+        arrow_size: Option<f64>,
+    },
+    Table {
+        at: Point,
+        cells: Vec<Vec<String>>,
+        row_height: f64,
+        column_width: f64,
+    },
     Dimension {
+        vertex: Option<Point>,
+        text_override: Option<String>,
         style: Option<String>,
         from: Point,
         to: Point,
-        axis: Axis,
+        axis: Option<Axis>,
+        #[serde(default)]
+        mode: DimensionMode,
         offset: f64,
     },
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DimensionMode {
+    #[default]
+    Linear,
+    Aligned,
+    Radius,
+    Diameter,
+    Angular,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -123,6 +197,10 @@ pub(super) struct Style {
     pub name: String,
     pub text_height: f64,
     pub arrow_size: Option<f64>,
+    pub arrow_type: Option<String>,
+    pub extension_offset: Option<f64>,
+    pub extension_length: Option<f64>,
+    pub text_gap: Option<f64>,
     pub decimals: Option<i16>,
 }
 #[derive(Deserialize)]
@@ -130,13 +208,20 @@ pub(super) struct Style {
 pub(super) struct Sheet {
     pub name: String,
     pub paper_mm: Point,
+    pub plot_lineweights: Option<bool>,
+    pub plot_scale: Option<String>,
+    pub plot_style: Option<String>,
+    pub plot_offset_mm: Option<Point>,
     pub viewports: Vec<View>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
+    #[serde(default)]
+    pub locked: bool,
     pub center: Point,
     pub size: Point,
     pub view_center: Point,
-    pub view_height: f64,
+    pub view_height: Option<f64>,
+    pub scale: Option<f64>,
 }

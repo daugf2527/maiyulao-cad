@@ -37,7 +37,7 @@ pub enum CanonicalTbSlot {
 /// Optional domain-registered hook table keeping `cad_protocol.rs` and `titleblock_tables.rs`
 /// strictly zero-lexicon and zero-import from `domains::*`.
 ///
-/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`tb_hooks()`]
+/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`registered_tb_hooks()`]
 /// so individual provider functions never scatter ablation checks and cannot forget to honor it.
 #[derive(Clone, Copy)]
 pub struct TitleBlockDomainHooks {
@@ -58,19 +58,31 @@ pub struct TitleBlockDomainHooks {
     pub is_seismic_grade_note: fn(&str) -> bool,
 }
 
-static TB_DOMAIN_HOOKS: std::sync::OnceLock<TitleBlockDomainHooks> = std::sync::OnceLock::new();
+type TbLabelLookup = fn(&str) -> Option<(&'static str, bool)>;
+static TB_DOMAIN_HOOKS: std::sync::OnceLock<(TitleBlockDomainHooks, TbLabelLookup)> =
+    std::sync::OnceLock::new();
 
 pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
-    let _ = TB_DOMAIN_HOOKS.set(hooks);
+    // Preserve the public hook bundle and existing providers' canonical matching.
+    register_titleblock_hooks_with_grid(hooks, hooks.match_canonical_label);
+}
+
+pub(crate) fn register_titleblock_hooks_with_grid(hooks: TitleBlockDomainHooks, grid: TbLabelLookup) {
+    let _ = TB_DOMAIN_HOOKS.set((hooks, grid));
 }
 
 #[inline]
-pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+fn registered_tb_hooks() -> Option<&'static (TitleBlockDomainHooks, TbLabelLookup)> {
     if cad_kernel::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
     TB_DOMAIN_HOOKS.get()
+}
+
+#[inline]
+pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+    registered_tb_hooks().map(|(hooks, _)| hooks)
 }
 
 #[inline]
@@ -962,7 +974,7 @@ pub fn extract_protocol_title_block(
     sin_a: f64,
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
 
     struct CandidateBlock {
         attribute_bbox: [f64; 4],
@@ -1078,7 +1090,13 @@ pub fn extract_protocol_title_block(
 
         // 2. Include constant ATTDEFs defined in BlockRecord (transformed via Mat4::from_insert_cell)
         if !const_attdefs.is_empty() {
-            let child_mat = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+            let child_mat = Mat4::from_insert_cell(
+                ins,
+                cad_kernel::block_base_point(doc, &ins.block_name),
+                0,
+                0,
+                None,
+            );
             for ad in const_attdefs {
                 let tag = ad.tag.trim().to_string();
                 if seen_tags_lower.contains(&tag.to_ascii_uppercase()) {
@@ -1195,7 +1213,7 @@ pub fn extract_protocol_title_block(
             x1 = x1.max(ja.xy.0);
             y1 = y1.max(ja.xy.1);
         }
-        let attribute_bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
+        let attribute_bbox = [norm(x0), norm(y0), norm(x1), norm(y1)];
         let ins_area_ratio = if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
             let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
             let m = Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
@@ -1234,7 +1252,7 @@ pub fn extract_protocol_title_block(
             + ins_area_ratio * 3.0
             + if has_title_or_no { 1.5 } else { 0.0 };
 
-        let bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
+        let bbox = [norm(x0), norm(y0), norm(x1), norm(y1)];
         if best_cand.as_ref().is_none_or(|b| score > b.score) {
             best_cand = Some(CandidateBlock {
                 attribute_bbox,
@@ -1648,6 +1666,12 @@ pub(crate) fn exact_tb_label(raw: &str) -> Option<(&'static str, bool)> {
     tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
 }
 
+/// Used only after a linework title block wins selection. Native tables and
+/// candidate scoring must not treat revision-history headings as extra hits.
+pub(crate) fn exact_grid_tb_label(raw: &str) -> Option<(&'static str, bool)> {
+    registered_tb_hooks().and_then(|(_, lookup)| lookup(raw))
+}
+
 /// Purely geometric/structural predicate for an unlisted short label cell (enables
 /// lexicon-free topological key->value pairing for any custom label such as `施工单位`,
 /// `监理单位`, `审定人`, or foreign-language fields).
@@ -1680,7 +1704,35 @@ fn looks_like_topological_label_cell(
     }
 }
 
-fn is_label_or_kv(raw: &str) -> bool {
+/// Text-only shape check mirroring `looks_like_topological_label_cell`'s non-geometric
+/// constraints: short alphanumeric label-like cell (2..=12 non-space chars, not a pure
+/// number/scale/date). Used to distinguish table-header rows from genuine label->value rows.
+fn looks_like_short_label_text(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .trim_end_matches([':', '：', ';', '；', '.'])
+        .trim();
+    let char_cnt = clean.chars().filter(|c| !c.is_whitespace()).count();
+    if !(2..=12).contains(&char_cnt) {
+        return false;
+    }
+    if parse_scale_bnf(clean).is_some()
+        || is_valid_date_bnf(clean)
+        || clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'))
+    {
+        return false;
+    }
+    true
+}
+
+/// A cell is data-shaped when it carries content but is neither a canonical label nor a
+/// short label-shaped token (e.g. revision marks `A`/`1`, long descriptions, company names).
+fn looks_like_data_cell_text(raw: &str, lookup: TbLabelLookup) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && lookup(t).is_none() && !looks_like_short_label_text(t)
+}
+
+fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
     let trimmed = raw.trim();
     // Structural form-prompt marker (language-agnostic): a cell ending in a trailing colon
     // (e.g. "Client:", "Company (Logo):", "Drawing Title:", "施工单位：") is an empty field
@@ -1688,11 +1740,11 @@ fn is_label_or_kv(raw: &str) -> bool {
     if trimmed.ends_with(':') || trimmed.ends_with('：') {
         return true;
     }
-    if exact_tb_label(trimmed).is_some() {
+    if lookup(trimmed).is_some() {
         return true;
     }
     if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
-        if exact_tb_label(lhs).is_some() {
+        if lookup(lhs).is_some() {
             return true;
         }
     }
@@ -2380,7 +2432,7 @@ pub fn extract_pslg_title_block(
             .iter()
             .filter(|&&idx| {
                 let f = &faces[idx];
-                if f.lines.iter().any(|l| is_label_or_kv(l)) {
+                if f.lines.iter().any(|l| is_label_or_kv(l, exact_tb_label)) {
                     return true;
                 }
                 // Vertical single-character column cells (h/w >= 2.2) joined top-to-bottom
@@ -2388,7 +2440,7 @@ pub fn extract_pslg_title_block(
                 let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
                 if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
                     let joined: String = f.lines.iter().map(|s| s.trim()).collect();
-                    return is_label_or_kv(&joined);
+                    return is_label_or_kv(&joined, exact_tb_label);
                 }
                 false
             })
@@ -2458,7 +2510,7 @@ pub fn extract_pslg_title_block(
     let comp_set: HashSet<usize> = comp_idxs.iter().copied().collect();
 
     // Compute complex bbox
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
     let mut cx0 = f64::INFINITY;
     let mut cy0 = f64::INFINITY;
     let mut cx1 = f64::NEG_INFINITY;
@@ -2469,7 +2521,7 @@ pub fn extract_pslg_title_block(
         cx1 = cx1.max(faces[idx].bbox[2]);
         cy1 = cy1.max(faces[idx].bbox[3]);
     }
-    let tb_bbox = [r2(cx0), r2(cy0), r2(cx1), r2(cy1)];
+    let tb_bbox = [norm(cx0), norm(cy0), norm(cx1), norm(cy1)];
     let complex_area = ((cx1 - cx0) * (cy1 - cy0)).max(1e-9);
 
     // Directed adjacency helpers: right-neighbor and bottom-neighbor inside the same complex
@@ -2532,6 +2584,7 @@ pub fn extract_pslg_title_block(
         by.total_cmp(&ay).then_with(|| ax.total_cmp(&bx))
     });
 
+    let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
     for &fi in &ordered {
         let f = &faces[fi];
         if f.lines.is_empty() {
@@ -2540,20 +2593,22 @@ pub fn extract_pslg_title_block(
         // Case A: Single-line label face -> match right-adjacent or bottom-adjacent face
         if f.lines.len() == 1 {
             let line = f.lines[0].trim();
-            if let Some((kl, is_dt)) = exact_tb_label(line) {
+            if let Some((kl, is_dt)) = exact_grid_tb_label(line) {
                 used_as_kv_face.insert(fi);
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                    if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
                     }
-                } else {
+                } else if exact_tb_label(line).is_some() {
+                    // An added grid-only alias at the end of a row must not steal
+                    // an unrelated value from the following row.
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
-                            && !is_label_or_kv(&v)
+                            && !is_grid_label_or_kv(&v)
                             && (!is_dt || is_valid_date_bnf(&v))
                         {
                             fields.entry(kl.to_string()).or_insert_with(|| v.clone());
@@ -2572,7 +2627,7 @@ pub fn extract_pslg_title_block(
                 let kp_t = kp.trim();
                 let vp_t = vp.trim();
                 if !vp_t.is_empty() {
-                    if let Some((kl, is_dt)) = exact_tb_label(kp_t) {
+                    if let Some((kl, is_dt)) = exact_grid_tb_label(kp_t) {
                         if !is_dt || is_valid_date_bnf(vp_t) {
                             fields.entry(kl.to_string()).or_insert_with(|| vp_t.to_string());
                             raw_cells.push((kl.to_string(), vp_t.to_string()));
@@ -2628,7 +2683,22 @@ pub fn extract_pslg_title_block(
                             looks_like_topological_label_cell(line, f.bbox, faces[rj].bbox)
                         {
                             let v = faces[rj].lines.join(" ").trim().to_string();
-                            if !v.is_empty() && !is_label_or_kv(&v) && exact_tb_label(&v).is_none() {
+                            // Table-header-row rejection (#55): in a revision/record table the
+                            // header row (`No. | Description | Date`) mimics label->value
+                            // adjacency, but unlike a genuine label->value row both cells sit
+                            // directly above data rows in their own columns. Require both
+                            // bottom-neighbors to be data-shaped before rejecting, so stacked
+                            // label columns (`SCALE` over `DATE`) never false-trigger.
+                            let header_row = {
+                                let below_key_is_data = find_bottom_neighbor(fi)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                let below_val_is_data = find_bottom_neighbor(rj)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                below_key_is_data && below_val_is_data
+                            };
+                            if !v.is_empty() && !is_grid_label_or_kv(&v) && !header_row {
                                 fields.entry(key_str.clone()).or_insert_with(|| v.clone());
                                 raw_cells.push((key_str, v));
                                 used_as_kv_face.insert(fi);
@@ -2654,7 +2724,7 @@ pub fn extract_pslg_title_block(
                 used_as_kv_face.insert(fi);
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                    if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
@@ -2663,7 +2733,7 @@ pub fn extract_pslg_title_block(
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
-                            && !is_label_or_kv(&v)
+                            && !is_grid_label_or_kv(&v)
                             && (!is_dt || is_valid_date_bnf(&v))
                         {
                             fields.entry(kl.to_string()).or_insert_with(|| v.clone());
@@ -2675,7 +2745,7 @@ pub fn extract_pslg_title_block(
             } else if let Some((kl, is_dt)) = exact_tb_label(&f.lines[0]) {
                 // Case C: Multi-line cell whose top line is an exact label (e.g. "drawing no." above "A-05")
                 let v = f.lines[1..].join(" ").trim().to_string();
-                if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                     fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                     raw_cells.push((kl.to_string(), v));
                     used_as_kv_face.insert(fi);
@@ -2686,7 +2756,7 @@ pub fn extract_pslg_title_block(
                     if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
                         let vp = vp.trim();
                         if !vp.is_empty() {
-                            if let Some((kl, is_dt)) = exact_tb_label(kp) {
+                            if let Some((kl, is_dt)) = exact_grid_tb_label(kp) {
                                 if !is_dt || is_valid_date_bnf(vp) {
                                     fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                                     raw_cells.push((kl.to_string(), vp.to_string()));

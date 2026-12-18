@@ -15,8 +15,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build-linux:
@@ -159,9 +158,13 @@ jobs:
         include:
           - rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
-            os: macos-15
+            lipo_arch: arm64
+            native_exec: false
+            os: macos-15-intel
           - rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
+            lipo_arch: x86_64
+            native_exec: true
             os: macos-15-intel
     runs-on: ${{ matrix.os }}
     env:
@@ -181,10 +184,13 @@ jobs:
         working-directory: rust/cadpeek_rs
         shell: bash
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
-      - name: Verify Mach-O minos <= 11.0 (covers macOS 11 Big Sur, 12 Monterey 2021, 13 Ventura 2022+)
+      - name: Verify Mach-O architecture (${{ matrix.lipo_arch }}) & minos <= 11.0
         shell: bash
-        run: python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" --max-minos 11.0
+        run: |
+          lipo "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" -verify_arch "${{ matrix.lipo_arch }}"
+          python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" --max-minos 11.0
       - name: Exercise standalone macOS CLI
+        if: ${{ matrix.native_exec }}
         run: python3 scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad"
       - name: Package macOS CLI archive
         shell: bash
@@ -209,9 +215,11 @@ jobs:
         include:
           - rust_target: aarch64-apple-darwin
             maturin_target: aarch64
-            os: macos-15
+            lipo_arch: arm64
+            os: macos-15-intel
           - rust_target: x86_64-apple-darwin
             maturin_target: x86_64
+            lipo_arch: x86_64
             os: macos-15-intel
     runs-on: ${{ matrix.os }}
     env:
@@ -230,12 +238,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
+      - name: Build macOS abi3 wheel and verify Mach-O architecture (${{ matrix.lipo_arch }})
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-        with:
-          target: ${{ matrix.maturin_target }}
-          args: --release --out dist -i python3.12
+        run: |
+          python -m pip install --quiet 'maturin>=1.7,<2'
+          maturin build --locked --release --target "${{ matrix.rust_target }}" --out dist
+          rm -rf unpacked && unzip -q dist/*.whl -d unpacked
+          lipo unpacked/cadpeek/_rust_core*.so -verify_arch "${{ matrix.lipo_arch }}"
+          rm -rf unpacked
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.maturin_target }}
@@ -363,9 +374,14 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
           gh release download "$TAG" -p SHA256SUMS.txt -p "maiyulao_cad-${TAG#v}-*.whl" -p "maiyulao_cad-${TAG#v}.tar.gz"
+          shopt -s nullglob
+          files=(maiyulao_cad-*.whl maiyulao_cad-*.tar.gz)
+          test "${#files[@]}" -gt 0
           mkdir dist
-          for file in maiyulao_cad-*.whl maiyulao_cad-*.tar.gz; do
-            awk -v name="$file" '$2 == name {print}' SHA256SUMS.txt | sha256sum -c -
+          for file in "${files[@]}"; do
+            line="$(awk -v name="$file" '{f=$2; sub(/^\*/, "", f); if (f == name) {print $1 "  " name; exit}}' SHA256SUMS.txt)"
+            test -n "$line"
+            printf '%s\n' "$line" | sha256sum -c -
             mv "$file" dist/
           done
           if ! compgen -G 'dist/*macosx*arm64.whl' > /dev/null; then
@@ -427,6 +443,9 @@ jobs:
     needs: [recover-arm-wheel, publish-recovered-python]
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -453,6 +472,8 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -479,13 +500,24 @@ jobs:
           jq --arg version "${TAG#v}" '.version = $version' .github/mcpb-manifest.json > bundle/manifest.json
           cd bundle
           zip -qr "../release-artifacts/maiyulao-cad-${TAG#v}.mcpb" manifest.json icon.png server
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS and append to release notes
         working-directory: release-artifacts
         run: |
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           python3 ../scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "$(jq -r .version ../package.json)"
           python3 ../scripts/ci/sync_versions.py --check --require-tag-match
+          {
+            printf '\n### SHA-256 Checksums\n\n```text\n'
+            cat SHA256SUMS.txt
+            printf '```\n'
+          } >> ../release-notes.md
+          grep -q '^### SHA-256 Checksums$' ../release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-sha256sums
+          path: release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -510,15 +542,15 @@ jobs:
           pattern: "{wheels-*,sdist}"
           path: dist
           merge-multiple: true
-      - name: Publish via Trusted Publishing (OIDC) or PYPI_API_TOKEN
+      - name: Publish via Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
 
   publish-npm:
     name: Publish to npm
     needs: [publish-github-release]
-    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -528,6 +560,22 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+      - name: Embed verified release SHA256SUMS into npm package & verify postinstall download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" -p SHA256SUMS.txt --clobber
+          python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
+          python3 scripts/ci/sync_versions.py --check --require-tag-match
+          cp SHA256SUMS.txt npm/scripts/SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          VERIFY_VENDOR="$(mktemp -d)"
+          MAIYULAO_CAD_VENDOR_DIR="$VERIFY_VENDOR" node npm/scripts/postinstall.js
+          "$VERIFY_VENDOR/maiyulao-cad" --version
+          rm -rf "$VERIFY_VENDOR"
       - name: Verify NPM_TOKEN is configured
         shell: bash
         env:

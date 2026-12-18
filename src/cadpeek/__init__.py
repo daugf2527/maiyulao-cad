@@ -37,14 +37,15 @@ def inspect_cad(
 def query_entities(
     path: str | Path, *, layout: str = "auto", bbox: tuple[float, float, float, float] | None = None,
     layers: list[str] | None = None, types: list[str] | None = None, block_name: str | None = None,
-    include_points: bool = False, offset: int = 0, limit: int = 200, auto_rotate: bool = True,
-    include_occluded: bool = False,
+    include_points: bool = False, offset: int = 0, limit: int = 200, auto_rotate: bool = True, include_occluded: bool = False,
+    source: str | None = None, count_only: bool = False, group_by: str | None = None, suggest_links: str | None = None, dependencies: str | None = None,
 ) -> dict[str, Any]:
-    """Query exact entity coordinates, handles, and properties within a CAD file."""
+    """Query rows, counts or the direct dependencies of a Model handle without filters."""
     return _call_json(
         _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=layers,
         types=types, block_name=block_name, include_points=include_points, limit=limit,
-        auto_rotate=auto_rotate, offset=offset, include_occluded=include_occluded,
+        auto_rotate=auto_rotate, offset=offset, include_occluded=include_occluded, source=source,
+        count_only=count_only, group_by=group_by, suggest_links=suggest_links, dependencies=dependencies,
     )
 
 
@@ -80,13 +81,13 @@ def stats_drawing(
     path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     layer_filter: str | None = None, region_bbox: tuple[float, float, float, float] | None = None,
     unit: str | None = None, scale: float | None = None, include_nonplot_layers: bool = False,
-    gap_tol: float | None = None, include_occluded: bool = False,
+    gap_tol: float | None = None, include_occluded: bool = False, source: str | None = None,
 ) -> dict[str, Any]:
-    """Compute entity, polyline length, block, and closed-area statistics."""
+    """Compute drawing statistics or measure an exact source_ref from query_entities."""
     return _call_json(
         _rust_core.stats_file, str(path), layout=layout, auto_rotate=auto_rotate,
         layer_filter=layer_filter, region_bbox=region_bbox, unit=unit, scale=scale,
-        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded,
+        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded, source=source,
     )
 
 
@@ -108,12 +109,12 @@ def export_pdf(
     path: str | Path, out_path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     theme: str = "color", bbox: tuple[float, float, float, float] | None = None,
     font_path: str | None = None, ctb_path: str | None = None, coord_grid: bool = False,
+    plot: bool = False, stb_layers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Export drawing to multi-layer vector PDF."""
-    return _call_json(
-        _rust_core.export_pdf_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
+    """Export a vector PDF, optionally at native paper size."""
+    return _call_json(_rust_core.export_pdf_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
         theme=theme, bbox=bbox, font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
-    )
+        plot=plot, stb_layers=None if stb_layers is None else json.dumps(stb_layers))
 
 
 def export_svg(
