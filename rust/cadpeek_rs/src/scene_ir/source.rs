@@ -667,8 +667,12 @@ fn presentation_detail(
             acadrust::EntityType::Hatch(h) => {
                 result["hatch_boundary"] = hatch_boundary(entity)?;
                 let lines = crate::presentation::pattern_lines(h);
-                json!({"pattern_lines":lines.iter().map(|line|
-                    crate::presentation::pattern_line(line, |_, n| n)).collect::<Vec<_>>()})
+                // A definition-line base point is not evidence of a stored origin.
+                json!({
+                    "pattern_origin_ocs":h.stored_pattern_origin().map(|p| [p.x, p.y]),
+                    "pattern_lines":lines.iter().map(|line|
+                        crate::presentation::pattern_line(line, |_, n| n)).collect::<Vec<_>>(),
+                })
             }
             _ => return Ok(()),
         };
