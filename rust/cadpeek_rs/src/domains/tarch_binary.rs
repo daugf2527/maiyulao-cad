@@ -621,6 +621,21 @@ pub fn scan_point_triples(data: &[u8]) -> Vec<TchPointTriple> {
 }
 
 pub fn scan_point_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTriple> {
+    scan_point_triples_impl(data, limit_bits, false)
+}
+
+/// Inline-generation (AC1018) strict variant: both plan ordinates horizontal and
+/// Z exactly zero. The loose shared shape accepts a zero in any slot, which admits
+/// the fixed template artifact seen across the AC1018 corpus — X=template-constant,
+/// Y=0, Z=annotation-scale — and that artifact then out-magnitudes every genuine
+/// coordinate in the drawing. The 2007+ trailing-stream generation never exhibited
+/// it, so the loose shape stays the shared default and only inline payloads scan
+/// strict.
+pub fn scan_point_triples_strict_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTriple> {
+    scan_point_triples_impl(data, limit_bits, true)
+}
+
+fn scan_point_triples_impl(data: &[u8], limit_bits: i64, strict_inline: bool) -> Vec<TchPointTriple> {
     let mut out = Vec::new();
     let bits = limit_bits.min(data.len() as i64 * 8);
     for start in 0..bits.saturating_sub(8) {
@@ -638,16 +653,26 @@ pub fn scan_point_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTr
             continue;
         };
         let plausible = [a, b, c].iter().all(|v| v.is_finite() && v.abs() < 1.0e8);
-        let horizontal_count = [a, b]
-            .iter()
-            .filter(|v| plausible_horizontal(**v))
-            .count();
-        // A stored plan position carries an exactly-zero Z encoded as a two-bit
-        // compressed BitDouble, and non-zero plan ordinates. Accepting a zero in
-        // any slot instead admits the fixed template artifact seen across the
-        // AC1018 corpus — X=template-constant, Y=0, Z=annotation-scale — which
-        // then out-magnitudes every genuine coordinate in the drawing.
-        if plausible && horizontal_count == 2 && c == 0.0 {
+        let accept = if strict_inline {
+            let horizontal_count = [a, b]
+                .iter()
+                .filter(|v| plausible_horizontal(**v))
+                .count();
+            plausible && horizontal_count == 2 && c == 0.0
+        } else {
+            // Shared 2007+ shape, unchanged: at least two of the three slots are
+            // horizontal-plausible and at least one slot is exactly zero. A stored
+            // plan position carries an exactly-zero Z encoded as a two-bit
+            // compressed BitDouble; requiring that shape removes the much larger
+            // family of accidental triples produced by scanning strings one bit off.
+            let horizontal_count = [a, b, c]
+                .iter()
+                .filter(|v| plausible_horizontal(**v))
+                .count();
+            let exact_zero_count = [a, b, c].iter().filter(|v| **v == 0.0).count();
+            plausible && horizontal_count >= 2 && exact_zero_count > 0
+        };
+        if accept {
             // Capture the triple end before probing the trailing height: consumers
             // compare end_bit against stream boundaries, and the height probe must
             // not shift it.
@@ -901,7 +926,11 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
             .map(|s| s.start_bit)
             .unwrap_or(data.len() as i64 * 8)
     };
-    let mut point_triples = scan_point_triples_before(data, scan_end);
+    let mut point_triples = if inline_generation {
+        scan_point_triples_strict_before(data, scan_end)
+    } else {
+        scan_point_triples_before(data, scan_end)
+    };
     if inline_generation {
         // Inline layout interleaves strings with geometry: string bytes scanned
         // one bit off produce accidental triples with huge or junk ordinates.
