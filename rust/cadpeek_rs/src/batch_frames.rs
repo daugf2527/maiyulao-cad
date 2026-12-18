@@ -2717,6 +2717,8 @@ pub fn export_frames_unified_rs(
             grid,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
+        let mut pdf_missing_glyphs = split.pdf_missing_glyphs.clone();
+        let mut pdf_degraded_reasons = split.pdf_degraded_reasons.clone();
         if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
             let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
                 .items
@@ -2731,8 +2733,8 @@ pub fn export_frames_unified_rs(
                     (label, (x0, y0, x1, y1))
                 })
                 .collect();
-            if !pdf_args.is_empty()
-                && export_pdf_frames(
+            if !pdf_args.is_empty() {
+                if let Ok(outcome) = export_pdf_frames(
                     path_str,
                     custom_pdf,
                     layout_arg,
@@ -2741,10 +2743,13 @@ pub fn export_frames_unified_rs(
                     &pdf_args,
                     font_path,
                     ctb_path,
-                )
-                .is_ok()
-            {
-                combined_pdf_path = Some(custom_pdf.to_string());
+                ) {
+                    combined_pdf_path = Some(custom_pdf.to_string());
+                    // The reported PDF path is now the custom file: diagnostics must
+                    // come from this export, not the default frames_all.pdf one.
+                    pdf_missing_glyphs = outcome.missing_glyphs.clone();
+                    pdf_degraded_reasons = outcome.degraded_reasons.clone();
+                }
             }
         }
         let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
@@ -2760,8 +2765,8 @@ pub fn export_frames_unified_rs(
             out_dir: Some(split.out_dir),
             frames_json_path: Some(split.frames_json_path),
             combined_pdf_path,
-            pdf_missing_glyphs: split.pdf_missing_glyphs.clone(),
-            pdf_degraded_reasons: split.pdf_degraded_reasons.clone(),
+            pdf_missing_glyphs,
+            pdf_degraded_reasons,
             items: split.items,
         });
     }
