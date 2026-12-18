@@ -29,7 +29,7 @@ pub const OUTSIDE_KEY: &str = "<outside>";
 pub const MISSING_KEY: &str = "<missing>";
 /// Whether a v1 composite token is still accepted as an expected version or cursor
 /// binding. Only releases before 11.5 accept it; later releases report changed input.
-pub const ACCEPTS_LEGACY_V1_CURSORS: bool = true;
+pub const ACCEPTS_LEGACY_V1_CURSORS: bool = false;
 
 /// XREF sandbox policy class. Only the class enters the digest, never the
 /// directory carried by a strict policy.
@@ -421,8 +421,11 @@ mod tests {
         // 无闭包文档：无前缀值与宿主 token 比较
         assert!(doc_id_accepts(HOST_TOKEN, HOST_TOKEN, None));
         assert!(!doc_id_accepts(other_token, HOST_TOKEN, None));
-        // 含闭包文档：无前缀值按 v1 复合 token 比较
-        assert!(doc_id_accepts(legacy, &v2, Some(legacy)));
+        // 含闭包文档：11.4.x 窗口内接受 v1 复合 token，11.5+ 拒绝并报 InputChanged
+        assert_eq!(
+            doc_id_accepts(legacy, &v2, Some(legacy)),
+            ACCEPTS_LEGACY_V1_CURSORS
+        );
         assert!(!doc_id_accepts(other_token, &v2, Some(legacy)));
         assert!(!doc_id_accepts(legacy, &v2, None));
         // 闭包消失后，旧 v2 值不再匹配宿主 token

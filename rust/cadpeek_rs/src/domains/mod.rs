@@ -27,13 +27,16 @@ pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
     reg
 }
 
-/// Build the deterministic default [`cad_plugin_api::EnablerRegistry`] with the
-/// built-in custom object enabler plugins. Tianzheng (`TCH_*` / `TDb*`) decoding
-/// is implemented entirely inside the plugin (`domains/tarch.rs`); the kernel
-/// only ever talks to the registry facade.
+/// Build the single production [`cad_plugin_api::EnablerRegistry`] with all 4
+/// vertical custom-object enabler plugins (TArch native binary/DXF decoder +
+/// AutoCAD Architecture + Civil 3D + Map 3D). Both kernel `protocol.rs` and
+/// `v7_bridge.rs` dispatch through this single registry truth.
 pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
     let mut reg = cad_plugin_api::EnablerRegistry::new();
     reg.register(tarch::TarchEnabler);
+    reg.register(cad_enablers::AcadArchEnabler);
+    reg.register(cad_enablers::Civil3dEnabler);
+    reg.register(cad_enablers::Map3dEnabler);
     reg
 }
 

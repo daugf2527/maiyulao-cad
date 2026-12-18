@@ -39,7 +39,7 @@ pub struct TarchDecodedEntity {
     pub kind: TarchEntityKind,
     pub layer: String,
     pub has_proxy_graphics: bool,
-    #[serde(skip)]
+    #[serde(skip_deserializing, default)]
     pub decoded_from: &'static str,
     pub experimental_heuristic: bool,
     pub start: Option<[f64; 2]>,
@@ -124,99 +124,14 @@ fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
 }
 
 /// Hydrate the rich kernel decode record an enabler embeds in its output under
-/// the `tarch_rich` semantic key.
+/// the domain-agnostic [`cad_plugin_api::ENABLER_RICH_RECORD_KEY`] semantic key.
 fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<TarchDecodedEntity> {
-    let v = out.semantic_props.get("tarch_rich")?;
+    let v = out.semantic_props.get(cad_plugin_api::ENABLER_RICH_RECORD_KEY)?;
     serde_json::from_value(v.clone()).ok()
 }
 
-fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
-    codes
-        .iter()
-        .find(|(c, _)| *c == target)
-        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-}
-
-fn parse_str_code(codes: &[(i32, String)], targets: &[i32]) -> Option<String> {
-    for &t in targets {
-        if let Some((_, v)) = codes.iter().find(|(c, v)| *c == t && !v.trim().is_empty()) {
-            let trimmed = v.trim();
-            if t == 100 || trimmed.starts_with("AcDb") || trimmed.starts_with("TDb") {
-                continue;
-            }
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-pub fn decode_from_dxf_codes(
-    handle: String,
-    dxf_class: String,
-    kind: TarchEntityKind,
-    layer: String,
-    has_proxy_graphics: bool,
-    codes: &[(i32, String)],
-    _unit_scale: f64,
-) -> Option<TarchDecodedEntity> {
-    let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let p1 = match (parse_f64_code(codes, 11), parse_f64_code(codes, 21)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
-    let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
-    let thickness = parse_f64_code(codes, 43)
-        .or_else(|| parse_f64_code(codes, 40));
-    let rotation_deg = parse_f64_code(codes, 50);
-    let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
-
-    if p0.is_none() && p1.is_none() && label.is_none() {
-        return None;
-    }
-
-    let (start, end, center) = match kind {
-        TarchEntityKind::Axis | TarchEntityKind::Wall => (p0, p1, None),
-        TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
-            (None, None, p0)
-        }
-        TarchEntityKind::Text
-        | TarchEntityKind::Pipe
-        | TarchEntityKind::PipeFitting
-        | TarchEntityKind::Equipment
-        | TarchEntityKind::Dimension
-        | TarchEntityKind::Symbol
-        | TarchEntityKind::Other => (p0, p1, p0),
-    };
-
-    Some(TarchDecodedEntity {
-        handle,
-        dxf_class,
-        kind,
-        layer,
-        has_proxy_graphics,
-        decoded_from: "dxf_group_codes",
-        experimental_heuristic: false,
-        start,
-        end,
-        center,
-        width: w,
-        height: h,
-        thickness,
-        rotation_deg,
-        label,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-    })
-}
-
-/// Deterministically decode a single custom (`TCH_*` / `TDb*`) entity from DXF group codes
-/// (`Unknown.raw_dxf_codes` or `Extended(Proxy).dxf_data`) for kernel SceneIR/normalize use.
+/// Deterministically decode a single custom entity via the registered [`cad_plugin_api::EnablerRegistry`]
+/// for kernel SceneIR/normalize use.
 pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
     decode_single_tarch_dxf_entity_scaled(ent, 1.0)
 }

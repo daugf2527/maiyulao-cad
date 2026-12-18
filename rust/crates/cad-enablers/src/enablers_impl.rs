@@ -314,20 +314,20 @@ fn geometry_status_from_flags(has_native_geom: bool, usable_primitives: usize) -
 /// 2. **Semantics**: extracting structured business/GIS attributes (e.g. Map3D ObjectData).
 /// 3. **Geometry**: extracting exact native geometry or drawable proxy primitives that can be
 ///    rendered or measured.
-struct EnablerOutputSpec<'a> {
-    enabler_name: &'a str,
-    enabler_id: &'a str,
-    vendor: &'a str,
-    kind_field: &'a str,
-    kind_value: &'a str,
-    cpp_fallback: Option<&'a str>,
-    xdata_payload_key: &'a str,
-    has_semantics: bool,
-    semantics_source: Option<&'a str>,
-    has_native_geometry: bool,
+pub struct EnablerOutputSpec<'a> {
+    pub enabler_name: &'a str,
+    pub enabler_id: &'a str,
+    pub vendor: &'a str,
+    pub kind_field: &'a str,
+    pub kind_value: &'a str,
+    pub cpp_fallback: Option<&'a str>,
+    pub xdata_payload_key: &'a str,
+    pub has_semantics: bool,
+    pub semantics_source: Option<&'a str>,
+    pub has_native_geometry: bool,
 }
 
-fn build_enabler_output(
+pub fn build_enabler_output(
     raw: &CustomEntityRawView,
     spec: EnablerOutputSpec<'_>,
     mut extra_props: BTreeMap<String, Value>,
@@ -426,7 +426,7 @@ fn merge_structured_xdata(raw: &CustomEntityRawView, xdata_key: &str, props: &mu
     }
 }
 
-fn classify_tarch_kind(dxf_up: &str, cpp_up: &str) -> &'static str {
+pub fn classify_tarch_kind(dxf_up: &str, cpp_up: &str) -> &'static str {
     let combined = if !dxf_up.is_empty() { dxf_up } else { cpp_up };
     if combined.contains("WALL") {
         "wall"
@@ -738,6 +738,25 @@ pub fn decode_document_custom_entities(
     max_entities: usize,
     max_samples: usize,
 ) -> DocumentEnablersReport {
+    let reg = default_enabler_registry();
+    decode_document_custom_entities_with_registry(
+        doc,
+        &reg,
+        extra_tarch_props,
+        max_entities,
+        max_samples,
+    )
+}
+
+/// Decode all vertical custom entities in `doc` using a caller-supplied [`EnablerRegistry`]
+/// so production hosts can inject domain-complete enabler implementations (single registry truth).
+pub fn decode_document_custom_entities_with_registry(
+    doc: &CadDocument,
+    reg: &EnablerRegistry,
+    extra_tarch_props: &HashMap<u64, Value>,
+    max_entities: usize,
+    max_samples: usize,
+) -> DocumentEnablersReport {
     let od_tables = doc.object_data_tables();
     let table_map: HashMap<acadrust::types::Handle, &acadrust::objects::ObjectDataTable> =
         od_tables.iter().map(|(h, t)| (*h, t)).collect();
@@ -940,8 +959,8 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: prims,
                         xdata,
                         raw_bytes: Vec::new(),
-                    ..Default::default()
-                });
+                        ..Default::default()
+                    });
                     sources.push("extended_arch");
                     map3d_sidecars.push(attached_od);
                 }
@@ -965,8 +984,10 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: prims,
                         xdata,
                         raw_bytes: proxy_bytes[..raw_bytes_cap].to_vec(),
-                    ..Default::default()
-                });
+                        dxf_codes: p.dxf_data.clone(),
+                        dim_scale: Some(doc.header.dim_scale),
+                        entity_mode: ent.common().entity_mode,
+                    });
                     sources.push("extended_proxy");
                     map3d_sidecars.push(attached_od);
                 }
@@ -989,8 +1010,8 @@ pub fn decode_document_custom_entities(
                             raw_graphics_primitives: common_proxy_prims,
                             xdata,
                             raw_bytes: Vec::new(),
-                    ..Default::default()
-                });
+                            ..Default::default()
+                        });
                         sources.push("extended_registered_class");
                         map3d_sidecars.push(attached_od);
                     }
@@ -1005,8 +1026,8 @@ pub fn decode_document_custom_entities(
                             raw_graphics_primitives: common_proxy_prims,
                             xdata,
                             raw_bytes: Vec::new(),
-                    ..Default::default()
-                });
+                            ..Default::default()
+                        });
                         sources.push("object_data_attachment");
                         map3d_sidecars.push(None);
                     }
@@ -1020,8 +1041,10 @@ pub fn decode_document_custom_entities(
                     layer,
                     raw_graphics_primitives: common_proxy_prims,
                     xdata,
-                    raw_bytes: Vec::new(),
-                    ..Default::default()
+                    raw_bytes: u.raw_dwg_data.clone().unwrap_or_default(),
+                    dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
+                    dim_scale: Some(doc.header.dim_scale),
+                    entity_mode: u.common.entity_mode,
                 });
                 sources.push("unknown_entity");
                 map3d_sidecars.push(attached_od);
@@ -1036,8 +1059,8 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: Vec::new(),
                         xdata,
                         raw_bytes: Vec::new(),
-                    ..Default::default()
-                });
+                        ..Default::default()
+                    });
                     sources.push("object_data_attachment");
                     map3d_sidecars.push(None);
                 }
@@ -1045,7 +1068,6 @@ pub fn decode_document_custom_entities(
         }
     }
 
-    let reg = default_enabler_registry();
     let decoded = reg.decode_batch(&raw_views);
     let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples: Vec<DecodedCustomEntitySample> = Vec::new();
@@ -1407,8 +1429,8 @@ mod tests {
             xdata,
             raw_graphics_primitives: Vec::new(),
             raw_bytes: Vec::new(),
-                    ..Default::default()
-                };
+            ..Default::default()
+        };
         let rec = reg.decode_entity(&raw);
         assert_eq!(rec.enabler_id.as_deref(), Some("enabler-map3d"));
         let caps = &rec.output.semantic_props["capabilities"];
