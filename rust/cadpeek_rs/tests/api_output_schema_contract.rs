@@ -428,6 +428,31 @@ fn output_schema_declares_agent_fields() {
 }
 
 #[test]
+fn project_graph_and_consistency_descriptions_state_the_contract() {
+    let description = |tool: &str, key: &str| -> String {
+        let schema = schema_of(tool);
+        properties(&schema)
+            .get(key)
+            .and_then(|p| p.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tool}: {key} has a description"))
+            .to_owned()
+    };
+    for tool in ["cad_inspect", "cad_audit"] {
+        let graph = description(tool, "project_graph");
+        assert!(graph.contains("automatic layout"), "{tool}: project_graph names the automatic layout");
+        assert!(
+            graph.contains("agree between inspect and audit"),
+            "{tool}: project_graph states that inspect and audit agree"
+        );
+    }
+    let consistency = description("cad_audit", "project_consistency");
+    for level in ["E1", "E2", "E3"] {
+        assert!(consistency.contains(level), "cad_audit: project_consistency explains {level}");
+    }
+}
+
+#[test]
 fn output_schema_covers_json_output_keys() {
     for spec in COMMAND_SPECS {
         let schema = schema_of(spec.mcp_tool_name);
