@@ -39,7 +39,14 @@ def test_area_path_guard_rejects_bypasses(tmp_path):
     guard = runpy.run_path(str(ROOT / "scripts/ci/verify_architecture_gates.py"))["check_area_paths"]
     src = ROOT / "rust/cadpeek_rs/src"
     (tmp_path / "scene_ir").mkdir()
-    for name in ("scene_ir.rs", "scene_ir/stitch.rs", "topology.rs", "measure_search.rs"):
+    for name in (
+        "scene_ir.rs",
+        "scene_ir/area_engine.rs",
+        "scene_ir/paperspace_measure.rs",
+        "scene_ir/stitch.rs",
+        "topology.rs",
+        "measure_search.rs",
+    ):
         (tmp_path / name).write_bytes((src / name).read_bytes())
     assert not guard(tmp_path)
     stitch = tmp_path / "scene_ir/stitch.rs"
@@ -48,8 +55,8 @@ def test_area_path_guard_rejects_bypasses(tmp_path):
         stitch.write_text(original + f"\nfn duplicate() {{ extract_cycles_from_open_segments_local{suffix}(); }}\n")
         assert any("AREA-STITCH" in error for error in guard(tmp_path))
     stitch.write_text(original)
-    scene = tmp_path / "scene_ir.rs"
-    scene.write_text(scene.read_text().replace(
+    ps_measure = tmp_path / "scene_ir/paperspace_measure.rs"
+    ps_measure.write_text(ps_measure.read_text().replace(
         "let stitched = stitch_open_segments_for_space(",
         "let stitched = extract_cycles_from_open_segments_local(",
     ))
