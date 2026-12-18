@@ -16,6 +16,8 @@ One small file of about 21 MB. No AutoCAD, no ODA, no license fee — MIT, free 
 
 ## See it in action
 
+![One sentence: AI splits a motorcycle engine into engineering drawings, running locally](./docs/m125-deepseek.gif)
+
 - **One sentence → a 180 m² three-bedroom floor plan**, drawn and measured by AI: [Zhihu video](https://www.zhihu.com/pin/2116471745997809290)
 - **One sentence → a motorcycle engine split into 6 engineering drawings**: [Xiaohongshu video](https://www.xiaohongshu.com/explore/6b21f6cc000000000f03074a)
 

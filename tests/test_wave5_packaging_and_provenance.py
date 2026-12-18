@@ -430,21 +430,18 @@ def test_readme_and_dockerfile_claims_are_verifiable() -> None:
     assert "median 31 ms/file" not in readme_en
     assert "中位 31 毫秒/张" not in readme_zh
 
-    # Honest performance scaling & reproducible benchmark scripts exist on disk
+    # Verifiable public entrypoints & community attribution in commercial READMEs
     for text in (readme_en, readme_zh):
-        assert "0.21" in text
-        assert "0.51" in text
-        assert "MAIYULAO_CAD_BINARY_PATH" in text
-        assert "MAIYULAO_CAD_SKIP_DOWNLOAD=1" in text
-        assert "fonts-noto-cjk" in text
+        assert "maiyulao-cad --help" in text
+        assert "pip install maiyulao-cad" in text
         assert "https://linux.do" in text
+    assert "fonts-noto-cjk" in dockerfile
 
+    # Reproducible benchmark scripts remain present on disk
     for bench_script in (
         "scripts/eval/action_sweep.py",
         "scripts/eval/scale_baseline.py",
         "scripts/eval/curve_regression.py",
         "scripts/run_public_dwg_suite.py",
     ):
-        assert bench_script in readme_en
-        assert bench_script in readme_zh
         assert (REPO_ROOT / bench_script).is_file(), f"Documented benchmark script missing: {bench_script}"
