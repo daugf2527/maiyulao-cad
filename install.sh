@@ -386,7 +386,7 @@ fi
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMP_DIR}/maiyulao-cad" "${INSTALL_DIR}/maiyulao-cad"
-ln -sf "${INSTALL_DIR}/maiyulao-cad" "${INSTALL_DIR}/cadpeek-rs"
+ln -sf maiyulao-cad "${INSTALL_DIR}/cadpeek-rs"
 
 echo "✅ Installed to ${INSTALL_DIR}/maiyulao-cad (alias: cadpeek-rs)"
 if ! command -v maiyulao-cad >/dev/null 2>&1; then
