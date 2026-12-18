@@ -310,13 +310,8 @@ impl ShxFont {
             convert_acadrust_shx_strokes(ns, self.above)
         } else {
             let raw = self.glyphs.get(&code)?;
-            let width_hdr = self.bigfont_width_header(code, raw).map(|w| w as f64);
             let bytecode = self.prepare_glyph_bytecode(code, raw);
-            let mut strokes = self.interpret_bigfont_bytecode(bytecode, false, 0);
-            if let Some(w) = width_hdr {
-                strokes.advance = w;
-            }
-            strokes
+            self.interpret_bigfont_bytecode(bytecode, false, 0)
         };
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
@@ -344,14 +339,6 @@ impl ShxFont {
         })
     }
 
-    fn bigfont_width_header(&self, code: u16, data: &[u8]) -> Option<u8> {
-        if self.is_bigfont && code > 0xFF && data.len() > 2 && data[1] == 0 && data[0] >= 0x10 {
-            Some(data[0])
-        } else {
-            None
-        }
-    }
-
     fn prepare_glyph_bytecode<'a>(&self, code: u16, data: &'a [u8]) -> &'a [u8] {
         if self.is_bigfont && code > 0xFF && data.len() >= 2 {
             let hi = (code >> 8) as u8;
@@ -362,9 +349,6 @@ impl ShxFont {
                     start += 1;
                 }
                 return &data[start..];
-            }
-            if self.bigfont_width_header(code, data).is_some() {
-                return &data[2..];
             }
         }
         data
@@ -1947,64 +1931,6 @@ mod tests {
         assert!(reg
             .layout_shx_text("A", "nonexistent.shx", "", 10.0, 1.0)
             .is_none());
-    }
-
-    #[test]
-    fn test_bigfont_width_header_record_decodes_strokes() {
-        // Real-world HZTXT.SHX (AutoCAD-86 bigfont) glyph records do NOT carry the
-        // [hi, lo, 0] code prefix; they start with a uniform [width, 0x00] header
-        // (0x30 = 48 font units, the monospace full-width advance). Before the fix,
-        // the width byte was interpreted as a draw vector and the 0x00 as shape
-        // terminator, so every glyph decoded to empty geometry and CJK text using
-        // these fonts silently vanished from renders.
-        let glyph_bytes: &[u8] = &[
-            0x30, 0x00, // width header: advance 48 font units
-            0x08, 20, 0, // pen-up move east 20 (centers the stroke horizontally)
-            0x01, // pen down
-            0x84, // north 8
-            0x02, // pen up
-            0x00,
-        ];
-        let bin = build_bigfont_shx("Test WidthHdr", 10, 0, 0, &[(0xD2BB, glyph_bytes)]);
-        let font = ShxFont::parse("hztxt", &bin).expect("parse width-header bigfont");
-        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
-        assert!(
-            !g.polylines.is_empty(),
-            "width-header glyph must produce strokes, not empty geometry"
-        );
-        assert!(
-            (g.advance - 48.0).abs() < 1e-6,
-            "advance must come from the width header (48 units), got {}",
-            g.advance
-        );
-    }
-
-    #[test]
-    fn test_bigfont_leading_displacement_opcode_is_not_width_header() {
-        // BigFont glyph records without a width header may legitimately start with
-        // opcode 0x08 (signed x/y displacement) whose first operand byte is 0x00.
-        // Such a record must NOT be mistaken for a [width, 0x00] header, otherwise
-        // the displacement is eaten and the rest of the bytecode misaligns.
-        let glyph_bytes: &[u8] = &[
-            0x08, 0x00, 40, // pen-up move (0, 40)
-            0x01, // pen down
-            0x84, // north 8
-            0x02, // pen up
-            0x00,
-        ];
-        let bin = build_bigfont_shx("Test DispHdr", 10, 0, 0, &[(0xD2BB, glyph_bytes)]);
-        let font = ShxFont::parse("hztxt", &bin).expect("parse displacement-first bigfont");
-        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
-        assert!(
-            !g.polylines.is_empty(),
-            "displacement-first glyph must keep its strokes"
-        );
-        // Advance must come from the cursor travel, not from a phantom width byte.
-        assert!(
-            (g.advance - 48.0).abs() > 1e-6,
-            "opcode 0x08 must not be read as width header, got advance {}",
-            g.advance
-        );
     }
 
     #[test]
