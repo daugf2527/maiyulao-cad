@@ -235,9 +235,11 @@ pub(crate) fn is_plausible_dwg_magic(buf: &[u8]) -> bool {
             || buf.starts_with(b"MC0."))
 }
 
-pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64, bool) {
+const MAX_FILE_HEADER_BYTES: usize = 262_144;
+
+fn scan_file_header(path: &Path) -> (Option<String>, Vec<u8>, u64, bool) {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut buf = vec![0u8; size.min(262_144) as usize];
+    let mut buf = vec![0u8; size.min(MAX_FILE_HEADER_BYTES as u64) as usize];
     if let Ok(mut f) = File::open(path) {
         let _ = f.read_exact(&mut buf);
     }
@@ -247,9 +249,7 @@ pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String
     } else {
         None
     };
-    let markers = scan_header_markers_via_hook(&buf);
-    let tz = !markers.is_empty();
-    (version_code, tz, markers, size, dwg_magic_ok)
+    (version_code, buf, size, dwg_magic_ok)
 }
 
 /// Default ceiling on the number of entities that INSERT/MINSERT expansion may produce for a
@@ -493,6 +493,44 @@ pub(crate) struct DxfPreflightInfo {
     pub saw_geodata: bool,
     pub dynamic_block_true_names: HashMap<u64, String>,
     pub entities_section_owners: Vec<(u64, u64)>,
+    unused_class_name_spans: Vec<std::ops::Range<usize>>,
+}
+
+/// Collect only name fields of complete ASCII DXF CLASS records with one explicit zero
+/// instance count. Keep ambiguous or incomplete records as raw signature evidence.
+#[derive(Default)]
+struct DxfClassHeaderSpans {
+    names: [Option<std::ops::Range<usize>>; 3],
+    seen_count: bool,
+    zero_instances: bool,
+    ambiguous: bool,
+}
+
+impl DxfClassHeaderSpans {
+    fn record(&mut self, code: i32, val: &str, span: std::ops::Range<usize>) {
+        match code {
+            1..=3 => {
+                let prior = self.names[(code - 1) as usize].replace(span);
+                self.ambiguous |= prior.is_some() || val.is_empty();
+            }
+            91 => {
+                self.ambiguous |= self.seen_count;
+                self.seen_count = true;
+                self.zero_instances = val.parse::<u32>() == Ok(0);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, record_end: usize, spans: &mut Vec<std::ops::Range<usize>>) {
+        if record_end <= MAX_FILE_HEADER_BYTES
+            && self.zero_instances
+            && !self.ambiguous
+            && self.names.iter().all(Option::is_some)
+        {
+            spans.extend(self.names.into_iter().flatten());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -510,6 +548,7 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
         Tables,
         AwaitTableName,
         BlockRecordTable,
+        Classes,
         Entities,
     }
 
@@ -538,6 +577,10 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
     let mut cur_kind = String::new();
     let mut cur_ole_bytes: usize = 0;
     let mut val_buf = Vec::with_capacity(256);
+    let mut offset = n;
+    let mut class_header = None::<DxfClassHeaderSpans>;
+    let mut pending_class_spans = Vec::new();
+    let mut malformed_classes = false;
 
     // Active BLOCK_RECORD tracking for R14 dynamic-block `ACDBDYNAMICBLOCKTRUENAME2` indirection.
     let mut br_active = false;
@@ -588,11 +631,29 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
         if vn == 0 {
             break;
         }
+        let value_start = offset;
+        offset = offset.saturating_add(vn);
         let code_str = std::str::from_utf8(&code_buf).unwrap_or("").trim();
         if let Ok(code) = code_str.parse::<i32>() {
             let val_cow = String::from_utf8_lossy(&val_buf);
             let val = val_cow.trim();
             if code == 0 {
+                if sec == ScanSec::Classes {
+                    let is_class = val.eq_ignore_ascii_case("CLASS");
+                    let is_end = val.eq_ignore_ascii_case("ENDSEC");
+                    malformed_classes |= !is_class && !is_end;
+                    if let Some(record) = class_header.take() {
+                        if !malformed_classes {
+                            record.finish(offset, &mut pending_class_spans);
+                        }
+                    }
+                    if is_end && !malformed_classes {
+                        info.unused_class_name_spans.append(&mut pending_class_spans);
+                    }
+                    if is_class && !malformed_classes && offset < MAX_FILE_HEADER_BYTES {
+                        class_header = Some(DxfClassHeaderSpans::default());
+                    }
+                }
                 flush_br(
                     &mut br_active,
                     &mut br_handle,
@@ -636,11 +697,18 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
                     _ => {}
                 }
             } else {
+                if let Some(record) = class_header.as_mut() {
+                    record.record(code, val, value_start..offset);
+                }
                 if sec == ScanSec::AwaitSectionName && code == 2 {
                     sec = if val.eq_ignore_ascii_case("TABLES") {
                         ScanSec::Tables
                     } else if val.eq_ignore_ascii_case("ENTITIES") {
                         ScanSec::Entities
+                    } else if val.eq_ignore_ascii_case("CLASSES") {
+                        pending_class_spans.clear();
+                        malformed_classes = false;
+                        ScanSec::Classes
                     } else {
                         ScanSec::Other
                     };
@@ -736,11 +804,13 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
                     }
                 }
             }
+        } else if sec == ScanSec::Classes {
+            malformed_classes = true;
         }
         code_buf.clear();
         match reader.read_until(b'\n', &mut code_buf) {
             Ok(0) | Err(_) => break,
-            Ok(_) => {}
+            Ok(n) => offset = offset.saturating_add(n),
         }
     }
     flush_br(
@@ -1052,7 +1122,8 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     if !path.exists() {
         return Err(format!("FileNotFound: {}", path.display()));
     }
-    let (ver, tz, markers, size, dwg_magic_ok) = scan_file_header(path);
+    let (ver, mut header, size, dwg_magic_ok) = scan_file_header(path);
+    let header_markers = scan_header_markers_via_hook(&header);
     if size == 0 {
         return Err(format!("EmptyFile: {}", path.display()));
     }
@@ -1159,8 +1230,39 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
             let unresolved_block_records =
                 reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
-            let mut tz = tz;
-            let mut markers = markers;
+            let mut markers = header_markers;
+            // A class directory is not an active custom entity. Discard its zero-instance
+            // name fields from signature evidence only after a complete, unambiguous ASCII
+            // DXF read. In particular, keep the hint for legacy proxies whose subclass
+            // may only be known through the class table, and preserve binary scanning.
+            if let Some(pf) = dxf_preflight.as_ref().filter(|pf| {
+                !markers.is_empty() && !pf.unused_class_name_spans.is_empty()
+            }) {
+                if skipped == 0
+                    && recovered == 0
+                    && diag_count == 0
+                    && !doc.entities().any(|e| {
+                        matches!(e, EntityType::Unknown(_) | EntityType::Extended(_))
+                    })
+                    && !doc.objects.values().any(|obj| {
+                        matches!(
+                            obj,
+                            ObjectType::ProxyObject(_)
+                                | ObjectType::Unknown { .. }
+                                | ObjectType::Arch(_)
+                                | ObjectType::ClassObject(_)
+                        )
+                    })
+                {
+                    for range in &pf.unused_class_name_spans {
+                        if let Some(value) = header.get_mut(range.clone()) {
+                            value.fill(b' ');
+                        }
+                    }
+                    markers = scan_header_markers_via_hook(&header);
+                }
+            }
+            let mut tz = !markers.is_empty();
             let mut seen_markers: HashSet<String> = markers.iter().cloned().collect();
             let mut unknown_entities = 0usize;
             let mut extended_entities = 0usize;
