@@ -323,35 +323,44 @@ fn validate_candidate_with_ext(
 }
 
 /// Lexically resolve `.`/`..` in an absolute path and test containment within `root`
-/// without touching the filesystem (never leaks target existence).
+/// without touching the filesystem for the candidate (never leaks target existence).
+/// The root is canonicalized first — mirroring `validate_candidate_with_ext` — so a
+/// relative root (e.g. `.` when the host drawing was opened via a relative path) is
+/// anchored to the process cwd instead of comparing as an empty prefix, and UNC
+/// prefix components (server/share) participate in the comparison.
 fn absolute_path_within_root(abs_normalized: &str, root: &Path) -> bool {
     use std::path::Component;
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    for comp in Path::new(abs_normalized).components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return false;
+    let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    fn normalized_components(p: &Path) -> Option<Vec<std::ffi::OsString>> {
+        let mut stack: Vec<std::ffi::OsString> = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(pre) => stack.push(pre.as_os_str().to_os_string()),
+                Component::RootDir => {}
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    // `..` may only consume a Normal segment; hitting the bottom
+                    // (or a bare UNC prefix) means the path escapes any fixed root.
+                    if stack.pop().is_none() {
+                        return None;
+                    }
+                    if stack.is_empty() {
+                        return None;
+                    }
                 }
+                Component::Normal(seg) => stack.push(seg.to_os_string()),
             }
-            Component::Normal(seg) => stack.push(seg.to_os_string()),
-            Component::Prefix(_) => {}
         }
+        Some(stack)
     }
-    let mut root_segs: Vec<std::ffi::OsString> = Vec::new();
-    for comp in root.components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                root_segs.pop();
-            }
-            Component::Normal(seg) => root_segs.push(seg.to_os_string()),
-            Component::Prefix(_) => {}
-        }
-    }
-    let root_count = root_segs.len();
-    stack.len() >= root_count && stack[..root_count] == root_segs[..]
+
+    let cand = normalized_components(Path::new(abs_normalized));
+    let root_segs = normalized_components(&abs_root);
+    let (Some(cand), Some(root_segs)) = (cand, root_segs) else {
+        return false;
+    };
+    cand.len() >= root_segs.len() && cand[..root_segs.len()] == root_segs[..]
 }
 
 fn resolve_external_path_inner(
@@ -1884,6 +1893,19 @@ pub fn for_each_polyline_chunk<T: Copy, F>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_absolute_path_within_root_relative_root_anchored() {
+        // Review finding: opening the host drawing via a relative path makes the
+        // sandbox root relative (e.g. `.`); without anchoring, absolute xref paths
+        // compared against an empty/relative prefix and escapes were mislabeled as
+        // plain missing. Canonicalizing the root pins it to the process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel_root = std::path::PathBuf::from(".");
+        let inside = cwd.join("some_xref.dxf");
+        assert!(super::absolute_path_within_root(&inside.to_string_lossy(), &rel_root));
+        assert!(!super::absolute_path_within_root("/definitely/elsewhere/x.dxf", &rel_root));
+    }
+
     #[test]
     fn test_absolute_path_within_root_lexical() {
         use std::path::PathBuf;
