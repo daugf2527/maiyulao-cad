@@ -2516,6 +2516,28 @@ pub fn split_frames_export_with_shx_rs(
     grid: bool,
     shx_dir: Option<&str>,
 ) -> Result<SplitFramesOutcome, String> {
+    split_frames_export_impl(
+        path_str, out_dir, layout_arg, auto_rotate, theme, max_px, max_kb, export_pdf,
+        ctb_path, font_path, grid, shx_dir, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_frames_export_impl(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    export_pdf: bool,
+    ctb_path: Option<&str>,
+    font_path: Option<&str>,
+    grid: bool,
+    shx_dir: Option<&str>,
+    require_default_combined_pdf: bool,
+) -> Result<SplitFramesOutcome, String> {
     let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
     let fallback_frames: Vec<FrameInfo>;
     let export_frames: &[FrameInfo] = if detected.frames.is_empty() {
@@ -2531,6 +2553,20 @@ pub fn split_frames_export_with_shx_rs(
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
+
+    // A directory at either mandatory file destination makes the requested
+    // output impossible. Reject it before rendering any per-frame artifacts.
+    let frames_json = out_root.join("frames.json");
+    let all_pdf = out_root.join("frames_all.pdf");
+    let combined_pdf_expected = require_default_combined_pdf && export_pdf && !export_frames.is_empty();
+    for target in std::iter::once(&frames_json).chain(combined_pdf_expected.then_some(&all_pdf)) {
+        if target.is_dir() {
+            return Err(format!(
+                "InvalidArgs: split-frame output '{}' must be a file, but is a directory",
+                target.display()
+            ));
+        }
+    }
 
     let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
@@ -2628,7 +2664,6 @@ pub fn split_frames_export_with_shx_rs(
     }
 
     let combined_pdf_path = if export_pdf && !pdf_frame_args.is_empty() {
-        let all_pdf = out_root.join("frames_all.pdf");
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         if export_pdf_frames(
             path_str,
@@ -2650,7 +2685,6 @@ pub fn split_frames_export_with_shx_rs(
         None
     };
 
-    let frames_json = out_root.join("frames.json");
     let frames_json_str = frames_json.to_string_lossy().into_owned();
     let outcome = SplitFramesOutcome {
         ok: true,
@@ -2690,7 +2724,10 @@ pub fn export_frames_unified_rs(
     grid: bool,
 ) -> Result<UnifiedFramesOutcome, String> {
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
-        let split = split_frames_export_rs(
+        // A caller asking for a custom combined PDF does not require the
+        // legacy frames_all.pdf copy in the per-frame output directory.
+        let default_combined_required = export_pdf_path.is_none_or(|s| s.trim().is_empty());
+        let split = split_frames_export_impl(
             path_str,
             dir,
             layout_arg,
@@ -2702,6 +2739,8 @@ pub fn export_frames_unified_rs(
             ctb_path,
             font_path,
             grid,
+            None,
+            default_combined_required,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
         if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {

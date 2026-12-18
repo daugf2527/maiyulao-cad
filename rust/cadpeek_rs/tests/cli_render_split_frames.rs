@@ -154,3 +154,76 @@ fn split_frames_uses_dir_and_format_pdf_and_rejects_pdf_file_as_out() {
         "expected InvalidFormat error: {fmt_err}"
     );
 }
+
+#[test]
+fn split_frames_rejects_directory_at_expected_file_before_writing_artifacts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let dxf = dir.path().join("two-sheets.dxf");
+    build_two_sheet_fixture(&dxf);
+
+    let run = |out: &Path, format: &str| {
+        run_raw(&[
+            "render",
+            dxf.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--split-frames",
+            "--format",
+            format,
+            "--max-px",
+            "300",
+            "--json",
+        ])
+    };
+
+    for (out_name, target_name, format) in [
+        ("blocked_jpg", "frames.json", "jpg"),
+        ("blocked_pdf_manifest", "frames.json", "pdf"),
+        ("blocked_pdf_combined", "frames_all.pdf", "pdf"),
+    ] {
+        let out = dir.path().join(out_name);
+        let target = out.join(target_name);
+        std::fs::create_dir_all(&target).expect("blocked output path");
+        let keep = target.join("keep.txt");
+        std::fs::write(&keep, b"preserve").expect("existing file");
+        let res = run(&out, format);
+        let written: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(written, [std::ffi::OsString::from(target_name)]);
+        assert_eq!(std::fs::read(&keep).unwrap(), b"preserve");
+        assert!(!res.status.success(), "unexpected success: {res:?}");
+        let err: Value = serde_json::from_slice(&res.stdout).expect("error json");
+        assert_eq!(err["error_code"], "INVALID_ARGS", "{err}");
+        assert!(
+            err["message"].as_str().unwrap().contains(target_name),
+            "{err}"
+        );
+    }
+
+    // JPG does not reserve the combined PDF name; an ordinary old manifest can be updated.
+    let jpg = dir.path().join("jpg_only");
+    std::fs::create_dir_all(jpg.join("frames_all.pdf")).unwrap();
+    std::fs::write(jpg.join("frames.json"), b"old manifest").unwrap();
+    let jpg_out = run(&jpg, "jpg");
+    assert!(jpg_out.status.success(), "{jpg_out:?}");
+    let jpg_result: Value = serde_json::from_slice(&jpg_out.stdout).expect("jpg result");
+    assert_eq!(jpg_result["ok"], true);
+    assert!(jpg_result["combined_pdf_path"].is_null());
+    assert!(jpg.join("frames_all.pdf").is_dir());
+    let manifest: Value = serde_json::from_slice(&std::fs::read(jpg.join("frames.json")).unwrap())
+        .expect("replaced manifest");
+    assert!(manifest["frame_count"].as_u64().unwrap() >= 1);
+    assert_eq!(manifest["frame_count"], jpg_result["frame_count"]);
+
+    let pdf = dir.path().join("pdf_overwrite");
+    std::fs::create_dir(&pdf).unwrap();
+    std::fs::write(pdf.join("frames.json"), b"old manifest").unwrap();
+    std::fs::write(pdf.join("frames_all.pdf"), b"old pdf").unwrap();
+    let pdf_out = run(&pdf, "pdf");
+    assert!(pdf_out.status.success(), "{pdf_out:?}");
+    let combined = std::fs::read(pdf.join("frames_all.pdf")).unwrap();
+    assert!(combined.starts_with(b"%PDF-"));
+}
