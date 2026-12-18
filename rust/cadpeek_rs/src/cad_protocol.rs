@@ -2686,13 +2686,35 @@ pub fn extract_pslg_title_block(
     // faces in the row above it, while a genuine columnar data cell has exactly one parent.
     // This indegree test is purely topological (no width heuristics) and also works for
     // single-column chain walks that have no sibling column to intersect with.
-    let mut below_indegree: HashMap<usize, usize> = HashMap::new();
+    let mut below_parents: HashMap<usize, Vec<usize>> = HashMap::new();
     for &fi in &comp_idxs {
         if let Some(bj) = find_bottom_neighbor(fi) {
-            *below_indegree.entry(bj).or_insert(0) += 1;
+            below_parents.entry(bj).or_default().push(fi);
         }
     }
-    let is_merged_row = |bj: usize| below_indegree.get(&bj).copied().unwrap_or(0) >= 2;
+    // A merged row that spans the ENTIRE row above (every face in the parents' y-band is one of
+    // its parents, e.g. the full-width drawing-title cell) interrupts the columnar structure, so
+    // chain walks stop there. A PARTIAL merge (e.g. an index-table data cell merged over only the
+    // spec+remark columns while sibling columns carry their own data) is still columnar data and
+    // must count normally - the parents' row then contains faces that are not its parents.
+    let y_overlap = |a: usize, b: usize| -> bool {
+        let (ay0, ay1) = (faces[a].bbox[1], faces[a].bbox[3]);
+        let (by0, by1) = (faces[b].bbox[1], faces[b].bbox[3]);
+        let overlap = ay1.min(by1) - ay0.max(by0);
+        let min_h = (ay1 - ay0).min(by1 - by0).max(1e-6);
+        overlap / min_h > 0.5
+    };
+    let is_full_width_merge = |bj: usize, cur: usize| -> bool {
+        let Some(parents) = below_parents.get(&bj) else {
+            return false;
+        };
+        if parents.len() < 2 {
+            return false;
+        }
+        !comp_idxs.iter().any(|&fj| {
+            fj != bj && !parents.contains(&fj) && y_overlap(fj, cur)
+        })
+    };
     let pslg_chain_below = |start: usize, max_steps: usize| -> Vec<usize> {
         let mut cur = start;
         let mut chain = Vec::new();
@@ -2700,7 +2722,7 @@ pub fn extract_pslg_title_block(
             let Some(bj) = find_bottom_neighbor(cur) else {
                 break;
             };
-            if is_merged_row(bj) {
+            if is_full_width_merge(bj, cur) {
                 break;
             }
             let txt = faces[bj].lines.join(" ");
