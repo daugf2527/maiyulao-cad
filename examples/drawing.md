@@ -50,6 +50,22 @@ spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
 print(create_drawing(spec, "apartment.dxf"))
 ```
 
+## Rotated linear dimensions
+
+Add an explicit rotated dimension to the create specification's entities:
+
+```json
+{"type":"dimension","mode":"rotated","from":[10,20],"to":[60,20],
+ "rotation_deg":30,"dim_line_point":[30,55],"text_middle_point":[38,65]}
+```
+
+The angle is the measurement direction, not the angle between the two
+witnesses. The line and text coordinates are planar model coordinates. Omit
+`text_middle_point` for default placement; `[0,0]` is an explicit center.
+Use neither `axis` nor `offset` nor chaining options with this mode. The
+file preserves the native positions and this tool's cached display geometry;
+CAD applications may apply their style rules when regenerating the dimension.
+
 ## Draw an opening and edit it without a query
 
 ```sh

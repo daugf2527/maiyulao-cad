@@ -189,7 +189,10 @@ pub(super) enum Shape {
         axis: Option<Axis>,
         #[serde(default)]
         mode: DimensionMode,
-        offset: f64,
+        offset: Option<f64>,
+        rotation_deg: Option<f64>,
+        dim_line_point: Option<Point>,
+        text_middle_point: Option<Point>,
     },
 }
 
@@ -198,6 +201,7 @@ pub(super) enum Shape {
 pub(super) enum DimensionMode {
     #[default]
     Linear,
+    Rotated,
     Aligned,
     Radius,
     Diameter,

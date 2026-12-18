@@ -13,6 +13,13 @@ use acadrust::{
 };
 use serde_json::{json, Value};
 
+pub(super) struct DimensionPlacement {
+    pub offset: Option<f64>,
+    pub rotation_deg: Option<f64>,
+    pub dim_line_point: Option<Point>,
+    pub text_middle_point: Option<Point>,
+}
+
 pub(super) fn resolve(
     doc: &CadDocument,
     batch: &super::batch::Batch,
@@ -60,7 +67,7 @@ pub(super) fn dimension(
     from: Point,
     to: Point,
     axis: Option<Axis>,
-    offset: f64,
+    placement: DimensionPlacement,
     index: usize,
     layer: &str,
     style: &str,
@@ -76,8 +83,20 @@ pub(super) fn dimension(
     if a == b {
         return Err("coincident dimension points".into());
     }
-    let mut dim = match (mode, axis) {
-        (DimensionMode::Angular, None) => {
+    let is_rotated = matches!(mode, DimensionMode::Rotated);
+    if !is_rotated
+        && (placement.rotation_deg.is_some()
+            || placement.dim_line_point.is_some()
+            || placement.text_middle_point.is_some())
+    {
+        return Err("rotation_deg, dim_line_point and text_middle_point require mode rotated".into());
+    }
+    let mut dim = match (mode, axis, placement.offset) {
+        (DimensionMode::Rotated, None, None) => rotated_linear(a, b, &placement)?,
+        (DimensionMode::Rotated, _, _) => {
+            return Err("rotated dimensions do not accept axis or offset".into());
+        }
+        (DimensionMode::Angular, None, Some(offset)) => {
             let v = point(vertex.ok_or("missing angle vertex")?);
             if a == v || b == v || offset <= 0. {
                 return Err("angular requires nonzero rays and positive arc radius offset".into());
@@ -103,8 +122,8 @@ pub(super) fn dimension(
             }
             Dimension::Angular3Pt(d)
         }
-        (DimensionMode::Linear, Some(axis)) => linear(from, to, axis, offset, height)?,
-        (DimensionMode::Aligned, None) => {
+        (DimensionMode::Linear, Some(axis), Some(offset)) => linear(from, to, axis, offset, height)?,
+        (DimensionMode::Aligned, None, Some(offset)) => {
             if offset == 0. {
                 return Err("aligned requires nonzero offset".into());
             }
@@ -114,7 +133,7 @@ pub(super) fn dimension(
             d.base.text_middle_point = (a + b) * 0.5 + normal * (offset.abs() + height);
             Dimension::Aligned(d)
         }
-        (DimensionMode::Radius | DimensionMode::Diameter, None) => {
+        (DimensionMode::Radius | DimensionMode::Diameter, None, Some(offset)) => {
             if offset < 0. {
                 return Err("negative radial offset".into());
             }
@@ -135,10 +154,11 @@ pub(super) fn dimension(
             } + Vector3::new(-dir.y, dir.x, 0.) * height;
             radial
         }
+        (_, _, None) => return Err("dimension requires offset".into()),
         _ => return Err("axis is required only for linear dimensions".into()),
     };
     let base = dim.base_mut();
-    base.text_user_positioned = true;
+    base.text_user_positioned = !is_rotated || placement.text_middle_point.is_some();
     base.style_name = style.name.clone();
     base.common.layer = layer.into();
     if let Some(text) = text_override {
@@ -193,6 +213,54 @@ fn linear(
             Axis::Y => 2.0,
         };
     dim.base.text_middle_point = point(end);
+    Ok(Dimension::Linear(dim))
+}
+
+fn rotated_linear(
+    a: Vector3,
+    b: Vector3,
+    placement: &DimensionPlacement,
+) -> Result<Dimension, String> {
+    let degrees = placement
+        .rotation_deg
+        .filter(|angle| angle.is_finite())
+        .ok_or("rotated dimensions require finite rotation_deg")?
+        .rem_euclid(360.);
+    // Floating-point remainder can round a tiny negative input to 360.
+    let rotation = if degrees > 0. && degrees < 360. {
+        degrees.to_radians()
+    } else {
+        0.
+    };
+    let line = point(
+        placement
+            .dim_line_point
+            .ok_or("rotated dimensions require dim_line_point")?,
+    );
+    let direction = Vector3::new(rotation.cos(), rotation.sin(), 0.);
+    let delta = b - a;
+    let span = delta.x.hypot(delta.y);
+    let width = delta.dot(&direction);
+    // Perpendicular witnesses can have a tiny nonzero dot product from trig roundoff.
+    if !span.is_finite() || !width.is_finite() || width.abs() <= 8. * f64::EPSILON * span {
+        return Err("rotated dimension needs a nonzero witness projection".into());
+    }
+    let project = |p: Vector3| line + direction * (p - line).dot(&direction);
+    let (first, second) = (project(a), project(b));
+    let text = placement
+        .text_middle_point
+        .map(point)
+        .unwrap_or(first * 0.5 + second * 0.5);
+    if first == second
+        || ![first.x, first.y, second.x, second.y, text.x, text.y]
+            .into_iter()
+            .all(f64::is_finite)
+    {
+        return Err("rotated dimension geometry cannot be represented".into());
+    }
+    let mut dim = DimensionLinear::rotated(a, b, rotation);
+    dim.definition_point = line;
+    dim.base.text_middle_point = text;
     Ok(Dimension::Linear(dim))
 }
 

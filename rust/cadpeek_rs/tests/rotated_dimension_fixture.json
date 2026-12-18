@@ -1,0 +1,30 @@
+{
+  "units": "mm",
+  "dimension_height": 3,
+  "entities": [
+    {
+      "type": "dimension",
+      "mode": "rotated",
+      "from": [10, 20],
+      "to": [60, 20],
+      "rotation_deg": -330,
+      "dim_line_point": [30, 55],
+      "text_middle_point": [0, 0]
+    },
+    {
+      "type": "dimension",
+      "mode": "rotated",
+      "from": [10, 100],
+      "to": [60, 100],
+      "rotation_deg": 150,
+      "dim_line_point": [42, 140]
+    },
+    {
+      "type": "dimension",
+      "from": [10, 180],
+      "to": [60, 180],
+      "axis": "x",
+      "offset": 20
+    }
+  ]
+}

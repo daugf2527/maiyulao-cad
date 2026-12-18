@@ -1008,7 +1008,10 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
             "properties":{"type":{"enum":["point","line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
-                "mode":{"enum":["linear","aligned","radius","diameter","angular"],"description":"angular: vertex, from, to, offset (positive minor-sector radius)"},
+                "mode":{"enum":["linear","rotated","aligned","radius","diameter","angular"],"description":"rotated: from, to, rotation_deg and dim_line_point; optional text_middle_point. Do not mix with axis, offset or chain options. angular: vertex, from, to, offset (positive minor-sector radius)."},
+                "rotation_deg":{"type":"number","description":"Rotation in degrees. For rotated dimensions, the measurement direction in Model XY."},
+                "dim_line_point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Required for mode rotated: an explicit point on the dimension line (Model XY)."},
+                "text_middle_point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Optional for mode rotated: explicit text center (Model XY). Omit for default placement."},
                 "baseline_from":{"type":"integer","minimum":0,"description":"Earlier linear dimension index; reuse first witness and set a new offset."},
                 "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value."},
                 "arrow":{"type":"boolean"},"arrow_size":{"type":"number","exclusiveMinimum":0},

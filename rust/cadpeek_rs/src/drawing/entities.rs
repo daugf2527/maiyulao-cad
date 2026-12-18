@@ -1,5 +1,5 @@
 use super::{
-    dimensions::dimension,
+    dimensions::{dimension, DimensionPlacement},
     schema::{Item, Point, Shape},
 };
 use crate::expander::{insert_entity, resolve_block_record};
@@ -339,6 +339,9 @@ pub(super) fn add_item(
             to,
             axis,
             offset,
+            rotation_deg,
+            dim_line_point,
+            text_middle_point,
         } => dimension(
             doc,
             mode,
@@ -346,7 +349,12 @@ pub(super) fn add_item(
             from,
             to,
             axis,
-            offset,
+            DimensionPlacement {
+                offset,
+                rotation_deg,
+                dim_line_point,
+                text_middle_point,
+            },
             index,
             &layer,
             style.as_deref().unwrap_or("Standard"),
