@@ -26,6 +26,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - MCP: `resources/read` without a string `params.uri` now returns -32602 (Invalid params) instead of -32002. -32002 (Resource not found) is kept for a URI that matches no template, a target the template does not read and a missing file.
 - When `inspect` prunes a result to fit `budget_tokens`, the remaining keys now keep their original order; 11.3.1 could move the last key into the place of a pruned one.
 
+## [11.4.1] - 2026-12-17
+
+- Report unit conflicts in lengths-only measurement, report source widths for 2D polylines, and correct line-frame title-block labels, narrow MTEXT dates, and table-header row pairing.
+
 ## [11.4.0] - 2026-12-17
 
 **精准构面、原生关联编辑与全管线安全加固 · Exact Curve Topology, Associative Editing & Cross-Pipeline Hardening**

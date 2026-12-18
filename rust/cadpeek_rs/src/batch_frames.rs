@@ -640,6 +640,320 @@ fn block_looks_like_border_rec(
     matched_full || hits.iter().filter(|&&b| b).count() >= 3
 }
 
+/// Remove large rectangles that merely concatenate several same-size sheet frames.
+///
+/// Some exported Chinese multi-sheet DWGs keep one loose cyan boundary around a 2xN
+/// arrangement of real drawing frames. Treating that outer convenience boundary as a
+/// sheet makes every real frame look like a nested detail and collapses the export to
+/// one unreadable overview. Only demote the container when at least three similar-size
+/// inner rectangles tile a substantial part of it; ordinary title blocks/detail boxes
+/// inside one legitimate sheet do not meet either threshold.
+fn tiled_multi_sheet_container_members(
+    cands: &[FrameCandidate],
+    texts: &[TextItem],
+) -> (HashSet<usize>, HashSet<usize>) {
+    fn normalized_size(bbox: (f64, f64, f64, f64)) -> (f64, f64) {
+        let w = bbox.2 - bbox.0;
+        let h = bbox.3 - bbox.1;
+        if w >= h {
+            (w, h)
+        } else {
+            (h, w)
+        }
+    }
+
+    fn size_similar_dims(a: (f64, f64), b: (f64, f64)) -> bool {
+        if a.0 <= 1e-9 || a.1 <= 1e-9 || b.0 <= 1e-9 || b.1 <= 1e-9 {
+            return false;
+        }
+        let close = |x: f64, y: f64| {
+            let ratio = x.max(y) / x.min(y).max(1e-9);
+            (0.86..=1.16).contains(&ratio)
+        };
+        close(a.0, b.0) && close(a.1, b.1)
+    }
+
+    let mut sorted_text_heights: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .collect();
+    sorted_text_heights.sort_by(f64::total_cmp);
+    let median_text_h = (!sorted_text_heights.is_empty())
+        .then(|| sorted_text_heights[sorted_text_heights.len() / 2]);
+    let plausible_sheet_member = |bbox: (f64, f64, f64, f64)| -> bool {
+        let Some(text_h) = median_text_h else {
+            return true;
+        };
+        let short_side = (bbox.2 - bbox.0).abs().min((bbox.3 - bbox.1).abs());
+        // Across paper scales, frame short sides cluster around 100-200x annotation
+        // height, but an A4 sheet annotated with 3-5 mm text is only ~42-70x.
+        // Keep this as a conservative strip rejection floor; continuous-cover checks
+        // above are what reject segmented table rows.
+        let ratio = short_side / text_h;
+        ratio >= 30.0
+    };
+
+    // Group same-size rectangles once up front. Keep representative-centered groups in
+    // a small log-size grid so an unrelated detail rectangle sorted between sheet sizes
+    // cannot split the sheet group. Doing this per outer rectangle makes detail/table-heavy
+    // drawings cubic in the number of candidate rectangles.
+    let sizes: Vec<(f64, f64)> = cands.iter().map(|c| normalized_size(c.bbox)).collect();
+    let ln_tol = 1.16_f64.ln();
+    let qdim = |v: f64| -> i64 { ((v.ln() / ln_tol).floor()).clamp(-1e9, 1e9) as i64 };
+    let mut rep_cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut cluster_reps: Vec<usize> = Vec::new();
+    let mut cluster_id = vec![usize::MAX; cands.len()];
+    let mut cluster_sizes: Vec<usize> = Vec::new();
+    for (idx, &size) in sizes.iter().enumerate() {
+        let key = if size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0 {
+            (qdim(size.0), qdim(size.1))
+        } else {
+            (i64::MAX, i64::MAX)
+        };
+        let mut assigned = usize::MAX;
+        'cell_search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(reps) = rep_cells.get(&(key.0.saturating_add(dx), key.1.saturating_add(dy))) else {
+                    continue;
+                };
+                for &cid in reps {
+                    if size_similar_dims(sizes[cluster_reps[cid]], size) {
+                        assigned = cid;
+                        break 'cell_search;
+                    }
+                }
+            }
+        }
+        let cid = if assigned != usize::MAX {
+            assigned
+        } else {
+            let cid = cluster_sizes.len();
+            cluster_sizes.push(0);
+            cluster_reps.push(idx);
+            rep_cells.entry(key).or_default().push(cid);
+            cid
+        };
+        cluster_id[idx] = cid;
+        cluster_sizes[cid] += 1;
+    }
+
+    let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = cands
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            GeomWithData::new(
+                Rectangle::from_corners([c.bbox.0, c.bbox.1], [c.bbox.2, c.bbox.3]),
+                idx,
+            )
+        })
+        .collect();
+    let rt = RTree::bulk_load(rt_items);
+    let text_rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = texts
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| GeomWithData::new(Rectangle::from_corners([t.cx, t.cy], [t.cx, t.cy]), idx))
+        .collect();
+    let text_rt = RTree::bulk_load(text_rt_items);
+
+    let mut containers = HashSet::new();
+    let mut members = HashSet::new();
+    for (outer_idx, outer) in cands.iter().enumerate() {
+        let outer_area = bbox_area(outer.bbox).max(1e-12);
+        let outer_pad = (outer.bbox.2 - outer.bbox.0).max(outer.bbox.3 - outer.bbox.1) * 0.01;
+        let outer_env = AABB::from_corners(
+            [outer.bbox.0 - outer_pad, outer.bbox.1 - outer_pad],
+            [outer.bbox.2 + outer_pad, outer.bbox.3 + outer_pad],
+        );
+        let mut nested_by_cluster: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut nested_sheet_candidates: Vec<usize> = Vec::new();
+        for hit in rt.locate_in_envelope_intersecting(outer_env) {
+            let inner_idx = hit.data;
+            if inner_idx == outer_idx {
+                continue;
+            }
+            let inner = &cands[inner_idx];
+            let cid = cluster_id[inner_idx];
+            let cluster_valid = cid != usize::MAX && cluster_sizes[cid] >= 3;
+            if !plausible_sheet_member(inner.bbox) {
+                continue;
+            }
+            let inner_area = bbox_area(inner.bbox);
+            let area_ratio = inner_area / outer_area;
+            if !(0.005..0.72).contains(&area_ratio) {
+                continue;
+            }
+            let inter = intersection_area(outer.bbox, inner.bbox);
+            let inside_outer = inner.bbox.0 >= outer.bbox.0 - outer_pad
+                && inner.bbox.1 >= outer.bbox.1 - outer_pad
+                && inner.bbox.2 <= outer.bbox.2 + outer_pad
+                && inner.bbox.3 <= outer.bbox.3 + outer_pad;
+            if inside_outer && inter / inner_area.max(1e-12) > 0.88 {
+                nested_sheet_candidates.push(inner_idx);
+                if cluster_valid {
+                    nested_by_cluster.entry(cid).or_default().push(inner_idx);
+                }
+            }
+        }
+
+        let mut best_members: Vec<usize> = Vec::new();
+        let mut best_nonoverlap_area = 0.0;
+        for nested in nested_by_cluster.values() {
+            if nested.len() < 3 {
+                continue;
+            }
+            let mut ordered = nested.clone();
+            ordered.sort_by(|&a, &b| bbox_area(cands[b].bbox).total_cmp(&bbox_area(cands[a].bbox)));
+            let mut selected: Vec<usize> = Vec::new();
+            let mut covered_area = 0.0;
+            for idx in ordered {
+                let area = bbox_area(cands[idx].bbox);
+                let mut overlap = 0.0;
+                let mut duplicate = false;
+                for &prior in &selected {
+                    let prior_area = bbox_area(cands[prior].bbox);
+                    let inter = intersection_area(cands[idx].bbox, cands[prior].bbox);
+                    if inter / area.min(prior_area).max(1e-12) > 0.35 {
+                        duplicate = true;
+                        break;
+                    }
+                    overlap += inter;
+                }
+                if !duplicate {
+                    covered_area += (area - overlap).max(0.0);
+                    selected.push(idx);
+                }
+            }
+            if selected.len() >= 3 && covered_area > best_nonoverlap_area {
+                best_members = selected;
+                best_nonoverlap_area = covered_area;
+            }
+        }
+        if best_members.len() >= 3 && best_nonoverlap_area / outer_area >= 0.25 {
+            // The three-member similar-size cluster proves that this is a tiled set,
+            // but mixed paper sizes can add smaller or larger sheets outside that
+            // cluster. Include non-overlapping plausible nested sheets in ownership
+            // and tiled-member filtering without letting them weaken the proof.
+            let mut tiling_members = best_members.clone();
+            let mut extra_members: Vec<usize> = nested_sheet_candidates
+                .iter()
+                .copied()
+                .filter(|idx| !best_members.contains(idx))
+                .collect();
+            extra_members
+                .sort_by(|&a, &b| bbox_area(cands[b].bbox).total_cmp(&bbox_area(cands[a].bbox)));
+            for idx in extra_members {
+                let area = bbox_area(cands[idx].bbox);
+                let duplicate = tiling_members.iter().any(|&prior| {
+                    let prior_area = bbox_area(cands[prior].bbox);
+                    let inter = intersection_area(cands[idx].bbox, cands[prior].bbox);
+                    inter / area.min(prior_area).max(1e-12) > 0.35
+                });
+                if !duplicate {
+                    tiling_members.push(idx);
+                }
+            }
+
+            // A real sheet can contain several large detail rectangles, but then its
+            // title-block and notes remain outside those details. A loose container
+            // around independently tiled sheets has nearly all annotation inside the
+            // member sheets. Treat repeated annotation outside the members as proof
+            // that the parent still carries content which must not be cropped away.
+            let mut outside_member_texts = 0usize;
+            for hit in text_rt.locate_in_envelope_intersecting(outer_env) {
+                let t = &texts[hit.data];
+                let inside_outer = t.cx >= outer.bbox.0
+                    && t.cy >= outer.bbox.1
+                    && t.cx <= outer.bbox.2
+                    && t.cy <= outer.bbox.3;
+                if !inside_outer {
+                    continue;
+                }
+                let inside_member = tiling_members.iter().any(|&member_idx| {
+                    let b = cands[member_idx].bbox;
+                    t.cx >= b.0 && t.cy >= b.1 && t.cx <= b.2 && t.cy <= b.3
+                });
+                if !inside_member {
+                    outside_member_texts += 1;
+                }
+            }
+            if outside_member_texts >= 3 {
+                continue;
+            }
+            containers.insert(outer_idx);
+            members.extend(tiling_members);
+        }
+    }
+    (containers, members)
+}
+
+fn frame_collection_min_side(min_side: f64, text_heights: &[f64], insunits: i16) -> f64 {
+    let mut floor = min_side;
+    let mut heights: Vec<f64> = text_heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .collect();
+    if !heights.is_empty() {
+        heights.sort_by(f64::total_cmp);
+        let median_h = heights[heights.len() / 2];
+        // Sheet short sides are typically ~150-200x median annotation height. Use a
+        // deliberately conservative lower multiple only for candidate discovery; the
+        // stricter global-size filter still applies below unless a tiled-sheet cluster
+        // independently confirms the candidate.
+        let text_scaled_side = median_h * 100.0;
+        if text_scaled_side.is_finite() && text_scaled_side > 0.0 {
+            floor = floor.min(text_scaled_side);
+        }
+    }
+    if let Some(conv) = cad_plugin_api::rule_pack::unit_conversion_from_insunits(insunits) {
+        // Even an A5 sheet is 148 mm short-side; 100 mm is only a discovery floor,
+        // not an acceptance threshold. It keeps distant survey geometry from making
+        // ordinary paper-size line frames invisible when no usable text height exists.
+        let physical_floor = 0.1 / conv.len_to_m;
+        if physical_floor.is_finite() && physical_floor > 0.0 {
+            floor = floor.min(physical_floor);
+        }
+    }
+    floor
+}
+
+fn passes_frame_geometry_filter(
+    cand: &FrameCandidate,
+    min_side: f64,
+    smart_area: f64,
+    tiled_member_bboxes: &[(f64, f64, f64, f64)],
+) -> bool {
+    let w = cand.bbox.2 - cand.bbox.0;
+    let h = cand.bbox.3 - cand.bbox.1;
+    let tiled_member = tiled_member_bboxes.contains(&cand.bbox);
+    if !tiled_member && (w < min_side || h < min_side) {
+        return false;
+    }
+    let asp_long = w.max(h) / w.min(h).max(1e-9);
+    if !(1.0..=10.0).contains(&asp_long) {
+        return false;
+    }
+    if tiled_member {
+        return true;
+    }
+    let area = w * h;
+    smart_area <= 0.0 || area >= smart_area * 0.002
+}
+
+#[cfg(test)]
+fn drop_tiled_multi_sheet_containers(cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> {
+    let (containers, _) = tiled_multi_sheet_container_members(&cands, &[]);
+    if containers.is_empty() {
+        return cands;
+    }
+    cands
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cand)| (!containers.contains(&idx)).then_some(cand))
+        .collect()
+}
+
 /// Deduplicate concentric double-border frames (inner/outer ratio > 0.72 -> keep outer)
 /// and skip small inner sub-rectangles completely nested inside a larger frame.
 fn deduplicate_nested_frames_with_stats(
@@ -1177,7 +1491,8 @@ fn collect_raw_frame_candidates(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    min_side: f64,
+    collection_min_side: f64,
+    stitch_min_side: f64,
 ) -> Vec<FrameCandidate> {
     let apply_r = |x: f64, y: f64| -> (f64, f64) {
         if do_rot {
@@ -1191,7 +1506,7 @@ fn collect_raw_frame_candidates(
     let mut raw_cands: Vec<FrameCandidate> = Vec::new();
     let mut h_lines: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut v_lines: Vec<(f64, f64, f64, String)> = Vec::new();
-    let seg_min = (min_side * 0.20).max(1e-4);
+    let seg_min = (collection_min_side * 0.20).max(1e-4);
 
     let mut push_hv_seg = |p0: (f64, f64), p1: (f64, f64), ly: &str| {
         let dx = (p1.0 - p0.0).abs();
@@ -1230,7 +1545,7 @@ fn collect_raw_frame_candidates(
                         || (pts.len() >= 5
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= min_side.max(1e-3) * 0.05);
+                                <= stitch_min_side.max(1e-3) * 0.05);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1273,7 +1588,7 @@ fn collect_raw_frame_candidates(
                         || (pts.len() >= 5
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= min_side.max(1e-3) * 0.05);
+                                <= stitch_min_side.max(1e-3) * 0.05);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1306,7 +1621,7 @@ fn collect_raw_frame_candidates(
                         || (pts.len() >= 5
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= min_side.max(1e-3) * 0.05);
+                                <= stitch_min_side.max(1e-3) * 0.05);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1371,30 +1686,59 @@ fn collect_raw_frame_candidates(
 
     // Stitch closed rectangular frames from 4 independent (or collinearly-broken) H/V edges.
     if h_lines.len() >= 2 && v_lines.len() >= 2 {
-        let coord_tol = (min_side * 0.015).max(1e-3);
-        let gap_tol = (min_side * 0.08).max(1e-2);
+        let coord_tol = (stitch_min_side * 0.015).max(1e-3);
+        let gap_tol = (stitch_min_side * 0.08).max(1e-2);
+        let raw_v_lines = v_lines.clone();
         let merged_h = merge_collinear_axis_segments(h_lines, coord_tol, gap_tol);
         let merged_v = merge_collinear_axis_segments(v_lines, coord_tol, gap_tol);
         let mut h_lines: Vec<(f64, f64, f64, String)> = merged_h
             .into_iter()
-            .filter(|&(_, xa, xb, _)| (xb - xa) >= min_side * 0.85)
+            .filter(|&(_, xa, xb, _)| (xb - xa) >= collection_min_side * 0.85)
             .collect();
         let mut v_lines: Vec<(f64, f64, f64, String)> = merged_v
             .into_iter()
-            .filter(|&(_, ya, yb, _)| (yb - ya) >= min_side * 0.85)
+            .filter(|&(_, ya, yb, _)| (yb - ya) >= collection_min_side * 0.85)
             .collect();
         h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
         // Sort vertical lines by `vx` ascending so `has_l` / `has_r` use O(log V) binary search
         // instead of O(V) linear scans inside the O(H^2) pair loop!
         v_lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let raw_v_endpoint_near = |x_target: f64, y_target: f64, tol: f64| -> bool {
+            raw_v_lines.iter().any(|&(vx, vy0, vy1, _)| {
+                (vx - x_target).abs() <= tol
+                    && ((vy0 - y_target).abs() <= tol || (vy1 - y_target).abs() <= tol)
+            })
+        };
         let has_v_covering = |x_target: f64, ymin: f64, ymax: f64, tol: f64| -> bool {
             let lo = v_lines.partition_point(|v| v.0 < x_target - tol);
             for &(vx, vy0, vy1, _) in &v_lines[lo..] {
                 if vx > x_target + tol {
                     break;
                 }
-                if vy0 <= ymin + tol && vy1 >= ymax - tol {
-                    return true;
+                // A frame edge may stitch into a longer collinear line when an outside
+                // segment touches it, so the merged segment only has to cover the pair.
+                // Requiring original endpoint witnesses at both horizontal boundaries keeps
+                // a continuous full-height table rail from validating every row pair.
+                if vy0 <= ymin + tol
+                    && vy1 >= ymax - tol
+                    && raw_v_endpoint_near(x_target, ymin, tol)
+                    && raw_v_endpoint_near(x_target, ymax, tol)
+                {
+                    let merged_edge_ends_here = vy0 >= ymin - tol && vy1 <= ymax + tol;
+                    let longest_raw_cover = raw_v_lines
+                        .iter()
+                        .filter(|&&(rx, ry0, ry1, _)| {
+                            (rx - x_target).abs() <= tol && ry0 < ymax && ry1 > ymin
+                        })
+                        .fold(0.0_f64, |best, &(_, ry0, ry1, _)| {
+                            best.max(ry1.min(ymax) - ry0.max(ymin))
+                        });
+                    // Row-segmented table rails have an endpoint at every row, but no
+                    // single segment covers a multi-row span. Broken sheet borders either
+                    // merge back to the exact edge or contain one substantial segment.
+                    if merged_edge_ends_here || longest_raw_cover >= (ymax - ymin) * 0.45 {
+                        return true;
+                    }
                 }
             }
             false
@@ -1417,7 +1761,7 @@ fn collect_raw_frame_candidates(
                     let ymax = y1.max(y2);
                     let h = ymax - ymin;
                     let w = 0.5 * (w1 + w2);
-                    if h < min_side || w < min_side {
+                    if h < collection_min_side || w < collection_min_side {
                         continue;
                     }
                     let asp = w.max(h) / w.min(h).max(1e-9);
@@ -1559,6 +1903,9 @@ pub fn detect_frames_from_loaded(
         1e-3
     };
 
+    let text_heights: Vec<f64> = inspect.texts.iter().map(|t| t.height).collect();
+    let collection_min_side =
+        frame_collection_min_side(min_side, &text_heights, doc.header.insertion_units);
     let raw_cands = collect_raw_frame_candidates(
         doc,
         &ents,
@@ -1567,25 +1914,30 @@ pub fn detect_frames_from_loaded(
         cos_a,
         sin_a,
         do_rot,
+        collection_min_side,
         min_side,
     );
+
+    let (tiled_containers, tiled_members) =
+        tiled_multi_sheet_container_members(&raw_cands, &inspect.texts);
+    let tiled_member_bboxes: Vec<(f64, f64, f64, f64)> = tiled_members
+        .iter()
+        .map(|&idx| raw_cands[idx].bbox)
+        .collect();
+    let raw_cands: Vec<FrameCandidate> = if tiled_containers.is_empty() {
+        raw_cands
+    } else {
+        raw_cands
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, cand)| (!tiled_containers.contains(&idx)).then_some(cand))
+            .collect()
+    };
 
     // Filter geometric aspect ratio & minimum size (allow slightly smaller frames if they carry a full title block)
     let geom_filtered: Vec<FrameCandidate> = raw_cands
         .into_iter()
-        .filter(|c| {
-            let w = c.bbox.2 - c.bbox.0;
-            let h = c.bbox.3 - c.bbox.1;
-            if w < min_side || h < min_side {
-                return false;
-            }
-            let asp_long = w.max(h) / w.min(h).max(1e-9);
-            if !(1.0..=10.0).contains(&asp_long) {
-                return false;
-            }
-            let area = w * h;
-            smart_area <= 0.0 || area >= smart_area * 0.002
-        })
+        .filter(|c| passes_frame_geometry_filter(c, min_side, smart_area, &tiled_member_bboxes))
         .collect();
 
     let (deduped, total_frames_detected_raw, frames_truncated) =
@@ -1712,6 +2064,7 @@ pub fn detect_frames_from_loaded(
             && border_source_counts.get(&cand.source).copied().unwrap_or(0) >= 2
             && (smart_area <= 0.0 || area >= smart_area * 0.10);
         let passes_area = smart_area <= 0.0
+            || tiled_member_bboxes.contains(&cand.bbox)
             || area >= smart_area * 0.015
             || (matched_tb.is_some() && area >= smart_area * 0.002);
         let passes_content =
@@ -4277,6 +4630,14 @@ pub fn search_dir_or_catalog_paged_rs(
 mod tests {
     use super::*;
 
+    fn text_at(x: f64, y: f64, height: f64) -> TextItem {
+        let mut text = TextItem::default();
+        text.cx = x;
+        text.cy = y;
+        text.height = height;
+        text
+    }
+
     fn mk_entry(idx: usize, no: &str, title: &str, table_titles: Vec<&str>) -> CatalogEntry {
         let mut fields = std::collections::BTreeMap::new();
         fields.insert("设计".to_string(), "张三".to_string());
@@ -4360,6 +4721,284 @@ mod tests {
         assert_eq!(deduped[0].source, "lwpolyline");
         assert_eq!(deduped[1].bbox, (1000.0, 0.0, 1841.0, 594.0));
         assert_eq!(deduped[1].source, "insert:A1");
+    }
+
+    #[test]
+    fn test_tiled_multi_sheet_container_is_not_a_frame() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 700.0, 700.0),
+            source: "lwpolyline".to_string(),
+            layer: "0".to_string(),
+        }];
+        for row in 0..3 {
+            for col in 0..2 {
+                let x = 35.0 + col as f64 * 330.0;
+                let y = 35.0 + row as f64 * 220.0;
+                cands.push(FrameCandidate {
+                    bbox: (x, y, x + 300.0, y + 190.0),
+                    source: "lwpolyline".to_string(),
+                    layer: "TK".to_string(),
+                });
+            }
+        }
+
+        let filtered = drop_tiled_multi_sheet_containers(cands);
+        assert_eq!(filtered.len(), 6);
+        assert!(filtered.iter().all(|c| c.layer == "TK"));
+        let deduped = deduplicate_nested_frames(filtered);
+        assert_eq!(deduped.len(), 6);
+    }
+
+    #[test]
+    fn test_a4_sheets_with_small_annotation_text_remain_tiled_members() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 1000.0, 300.0),
+            source: "lwpolyline".to_string(),
+            layer: "0".to_string(),
+        }];
+        for col in 0..3 {
+            let x = 30.0 + col as f64 * 310.0;
+            cands.push(FrameCandidate {
+                bbox: (x, 50.0, x + 297.0, 260.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            });
+        }
+
+        let mut annotation = TextItem::default();
+        annotation.cx = 100.0;
+        annotation.cy = 100.0;
+        annotation.height = 3.0;
+        let (containers, members) = tiled_multi_sheet_container_members(&cands, &[annotation]);
+        assert!(containers.contains(&0));
+        assert_eq!(members.len(), 3);
+    }
+
+    #[test]
+    fn test_mixed_size_tiled_sheets_include_singleton_size_in_annotation_ownership() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 720.0, 500.0),
+            source: "lwpolyline".to_string(),
+            layer: "0".to_string(),
+        }];
+        for (x, y) in [(30.0, 260.0), (370.0, 260.0), (30.0, 30.0)] {
+            cands.push(FrameCandidate {
+                bbox: (x, y, x + 300.0, y + 210.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            });
+        }
+        cands.push(FrameCandidate {
+            bbox: (370.0, 60.0, 582.0, 210.0),
+            source: "lwpolyline".to_string(),
+            layer: "TK".to_string(),
+        });
+        let mut texts = vec![
+            text_at(40.0, 270.0, 3.0),
+            text_at(380.0, 270.0, 3.0),
+            text_at(40.0, 40.0, 3.0),
+        ];
+        for row in 0..3 {
+            texts.push(text_at(380.0, 70.0 + row as f64 * 10.0, 3.0));
+        }
+
+        let (containers, members) = tiled_multi_sheet_container_members(&cands, &texts);
+        assert!(containers.contains(&0));
+        assert_eq!(members.len(), 4);
+    }
+
+    #[test]
+    fn test_detail_boxes_with_sheet_annotation_outside_do_not_demote_parent() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 841.0, 594.0),
+            source: "lwpolyline".to_string(),
+            layer: "TK".to_string(),
+        }];
+        for col in 0..3 {
+            let x = 50.0 + col as f64 * 260.0;
+            cands.push(FrameCandidate {
+                bbox: (x, 200.0, x + 220.0, 400.0),
+                source: "line_rect".to_string(),
+                layer: "detail".to_string(),
+            });
+        }
+        let mut texts = Vec::new();
+        for col in 0..3 {
+            let x = 60.0 + col as f64 * 260.0;
+            for row in 0..20 {
+                texts.push(text_at(x, 205.0 + row as f64 * 9.0, 3.0));
+            }
+        }
+        // The parent sheet still carries its title block and notes outside the details.
+        for idx in 0..4 {
+            texts.push(text_at(650.0, 40.0 + idx as f64 * 12.0, 3.0));
+        }
+
+        let (containers, members) = tiled_multi_sheet_container_members(&cands, &texts);
+        assert!(containers.is_empty());
+        assert!(members.is_empty());
+    }
+
+    #[test]
+    fn test_interleaved_detail_sizes_do_not_split_tiled_sheet_cluster() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 700.0, 450.0),
+            source: "lwpolyline".to_string(),
+            layer: "0".to_string(),
+        }];
+        for (row, col, w) in [
+            (0, 0, 298.0),
+            (0, 1, 312.0),
+            (1, 0, 312.0),
+            (1, 1, 298.0),
+        ] {
+            let x = 35.0 + col as f64 * 330.0;
+            let y = 35.0 + row as f64 * 210.0;
+            cands.push(FrameCandidate {
+                bbox: (x, y, x + w, y + 190.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            });
+        }
+        // These narrow detail boxes sort between the slightly different sheet widths but
+        // must not split the compatible sheet-size cluster.
+        for x in [90.0, 420.0] {
+            cands.push(FrameCandidate {
+                bbox: (x, 250.0, x + 305.0, 300.0),
+                source: "line_rect".to_string(),
+                layer: "detail".to_string(),
+            });
+        }
+
+        let filtered = drop_tiled_multi_sheet_containers(cands);
+        assert!(!filtered.iter().any(|c| c.bbox == (0.0, 0.0, 700.0, 450.0)));
+        assert_eq!(filtered.iter().filter(|c| c.layer == "TK").count(), 4);
+    }
+
+    #[test]
+    fn test_tiled_member_survives_inflated_extent_filter() {
+        let member = FrameCandidate {
+            bbox: (35.0, 35.0, 335.0, 225.0),
+            source: "lwpolyline".to_string(),
+            layer: "TK".to_string(),
+        };
+        let tiled = [member.bbox];
+        assert!(passes_frame_geometry_filter(&member, 500.0, 4_000_000.0, &tiled));
+        assert!(!passes_frame_geometry_filter(&member, 500.0, 4_000_000.0, &[]));
+    }
+
+    #[test]
+    fn test_dense_detail_table_rectangles_do_not_demote_parent_sheet() {
+        use acadrust::entities::{Line, LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let mut sheet = LwPolyline::new();
+        sheet.is_closed = true;
+        sheet.vertices = vec![
+            LwVertex::from_coords(0.0, 0.0),
+            LwVertex::from_coords(841.0, 0.0),
+            LwVertex::from_coords(841.0, 594.0),
+            LwVertex::from_coords(0.0, 594.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(sheet)).unwrap();
+
+        let x0 = 80.0;
+        let x1 = 330.0;
+        let y0 = 300.0;
+        let row_h = 1.8;
+        for i in 0..100 {
+            let y = y0 + i as f64 * row_h;
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y, 0.0, x1, y, 0.0)))
+                .unwrap();
+        }
+        for x in [x0, x1] {
+            for i in 0..99 {
+                let ya = y0 + i as f64 * row_h;
+                let yb = ya + row_h;
+                doc.add_entity(EntityType::Line(Line::from_coords(x, ya, 0.0, x, yb, 0.0)))
+                    .unwrap();
+            }
+        }
+        for text_idx in 0..3 {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(
+                    format!("T{text_idx}"),
+                    Vector3::new(500.0, 100.0 + text_idx as f64 * 20.0, 0.0),
+                )
+                .with_height(3.0),
+            ))
+            .unwrap();
+        }
+
+        let probe = crate::ProbeInfo::default();
+        let ins = inspect_doc_rs("dense_table_test.dxf", &doc, probe, "Model", false).unwrap();
+        let fr =
+            detect_frames_from_loaded("dense_table_test.dxf", &doc, &ins, "Model", false).unwrap();
+        assert_eq!(fr.frame_count, 1);
+        assert_eq!(fr.frames[0].width, 841.0);
+        assert_eq!(fr.frames[0].height, 594.0);
+    }
+
+    #[test]
+    fn test_double_line_detail_rectangles_do_not_count_as_extra_sheets() {
+        let mut cands = vec![FrameCandidate {
+            bbox: (0.0, 0.0, 841.0, 594.0),
+            source: "lwpolyline".to_string(),
+            layer: "TK".to_string(),
+        }];
+        for x in [80.0, 380.0] {
+            cands.push(FrameCandidate {
+                bbox: (x, 300.0, x + 250.0, 480.0),
+                source: "line_rect".to_string(),
+                layer: "0".to_string(),
+            });
+            cands.push(FrameCandidate {
+                bbox: (x + 5.0, 305.0, x + 245.0, 475.0),
+                source: "line_rect".to_string(),
+                layer: "0".to_string(),
+            });
+        }
+
+        let filtered = drop_tiled_multi_sheet_containers(cands);
+        assert_eq!(filtered.len(), 5);
+        let deduped = deduplicate_nested_frames(filtered);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].bbox, (0.0, 0.0, 841.0, 594.0));
+    }
+
+    #[test]
+    fn test_text_scaled_collection_floor_ignores_distant_outliers() {
+        assert_eq!(frame_collection_min_side(91_316.0, &[324.7], 0), 32_470.0);
+        assert_eq!(frame_collection_min_side(91_316.0, &[], 0), 91_316.0);
+        assert_eq!(frame_collection_min_side(91_316.0, &[], 4), 100.0);
+    }
+
+    #[test]
+    fn test_two_detail_rectangles_do_not_demote_parent_sheet() {
+        let cands = vec![
+            FrameCandidate {
+                bbox: (0.0, 0.0, 841.0, 594.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            },
+            FrameCandidate {
+                bbox: (80.0, 300.0, 300.0, 500.0),
+                source: "line_rect".to_string(),
+                layer: "0".to_string(),
+            },
+            FrameCandidate {
+                bbox: (380.0, 300.0, 600.0, 500.0),
+                source: "line_rect".to_string(),
+                layer: "0".to_string(),
+            },
+        ];
+        let filtered = drop_tiled_multi_sheet_containers(cands);
+        assert_eq!(filtered.len(), 3);
+        let deduped = deduplicate_nested_frames(filtered);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].bbox, (0.0, 0.0, 841.0, 594.0));
     }
 
     #[test]
@@ -4643,6 +5282,78 @@ mod tests {
 
         let _ = fs::remove_file(&src_dxf);
         let _ = fs::remove_dir_all(&out_dwg_dir);
+    }
+
+    #[test]
+    fn test_line_frames_survive_distant_survey_geometry() {
+        use acadrust::entities::{Line, LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let mut outer = LwPolyline::new();
+        outer.is_closed = true;
+        outer.vertices = vec![
+            LwVertex::from_coords(0.0, 0.0),
+            LwVertex::from_coords(3300.0, 0.0),
+            LwVertex::from_coords(3300.0, 700.0),
+            LwVertex::from_coords(0.0, 700.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(outer)).unwrap();
+
+        for (sheet_idx, x0) in [50.0, 1200.0, 2350.0].into_iter().enumerate() {
+            let x1 = x0 + 841.0;
+            let y0 = 50.0;
+            let y1 = 644.0;
+            let xmid = x0 + 400.0;
+            let xresume = xmid + 30.0;
+            for (a, b) in [
+                ((x0, y0), (xmid, y0)),
+                ((xresume, y0), (x1, y0)),
+                ((x0, y1), (xmid, y1)),
+                ((xresume, y1), (x1, y1)),
+                ((x0, y0), (x0, y1)),
+                ((x1, y0), (x1, y1)),
+            ] {
+                doc.add_entity(EntityType::Line(Line::from_coords(
+                    a.0, a.1, 0.0, b.0, b.1, 0.0,
+                )))
+                .unwrap();
+            }
+            for text_idx in 0..3 {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(
+                        format!("S{}-{text_idx}", sheet_idx + 1),
+                        Vector3::new(x0 + 100.0, y0 + 100.0 + text_idx as f64 * 30.0, 0.0),
+                    )
+                    .with_height(3.0),
+                ))
+                .unwrap();
+            }
+        }
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            50.0, 644.0, 0.0, 50.0, 790.0, 0.0,
+        )))
+        .unwrap();
+        for (a, b) in [
+            ((100_000.0, 0.0), (200_000.0, 0.0)),
+            ((200_000.0, 0.0), (200_000.0, 10_000.0)),
+            ((200_000.0, 10_000.0), (100_000.0, 0.0)),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(
+                a.0, a.1, 0.0, b.0, b.1, 0.0,
+            )))
+            .unwrap();
+        }
+
+        let probe = crate::ProbeInfo::default();
+        let ins = inspect_doc_rs("line_frames_test.dxf", &doc, probe, "Model", false).unwrap();
+        assert!(ins.bbox.as_ref().map(|b| b.width).unwrap_or(0.0) > 100_000.0);
+        let fr =
+            detect_frames_from_loaded("line_frames_test.dxf", &doc, &ins, "Model", false).unwrap();
+        assert_eq!(fr.frame_count, 3);
+        assert!(fr.frames.iter().all(|f| (f.width - 841.0).abs() < 0.01));
+        assert!(fr.frames.iter().all(|f| (f.height - 594.0).abs() < 0.01));
     }
 
     #[test]

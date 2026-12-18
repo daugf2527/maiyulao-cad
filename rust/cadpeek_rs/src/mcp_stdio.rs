@@ -22,7 +22,7 @@ use crate::scene_ir::{
     query_layouts_paged, QueryPage,
 };
 use crate::svg_labels::export_svg_with_font;
-use crate::symbol_match::match_symbol_file_rs;
+use crate::symbol_match::match_symbol_file_paged_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use crate::v7_bridge;
 use crate::{
@@ -996,16 +996,21 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
     if let Some(s) = obj.get("format").and_then(Value::as_str) {
         let low = s.trim().to_ascii_lowercase();
         let is_tiles = tool_name == "cad_tile" || opt_bool(args, "tiles", false);
+        let is_split = opt_bool(args, "split_frames", false);
         let valid = if is_tiles {
             matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson")
+        } else if is_split {
+            matches!(low.as_str(), "jpg" | "jpeg" | "pdf")
         } else {
             matches!(low.as_str(), "png" | "jpg" | "jpeg")
         };
         if !valid {
             return Err(format!(
-                "InvalidArgs: invalid 'format' '{s}' (expected {})",
+                "InvalidFormat: invalid 'format' '{s}' (expected {})",
                 if is_tiles {
                     "'png', 'jpg', 'jpeg', or 'geojson'"
+                } else if is_split {
+                    "'jpg', 'jpeg', or 'pdf'"
                 } else {
                     "'png', 'jpg', or 'jpeg'"
                 }
@@ -1152,7 +1157,7 @@ fn dispatch_tool(
         // 7 orthogonal core tools
         "cad_inspect" => tool_cad_inspect(args, config).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
-        "cad_match_symbol" => tool_cad_match_symbol(args).map(|v| (v, None)),
+        "cad_match_symbol" => tool_cad_match_symbol(args, None).map(|v| (v, None)),
         "cad_axes" => tool_cad_axes(args).map(|v| (v, None)),
         "cad_cross_check" => tool_cad_cross_check(args).map(|v| (v, None)),
         "cad_overlay_check" => tool_cad_overlay_check(args).map(|v| (v, None)),
@@ -1668,7 +1673,7 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&out).map_err(|e| format!("Failed serializing search result: {e}"))
 }
 
-fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
+fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1683,7 +1688,7 @@ fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let res = match_symbol_file_rs(
+    let page = match_symbol_file_paged_rs(
         file,
         [sample_bb.0, sample_bb.1, sample_bb.2, sample_bb.3],
         layout,
@@ -1692,9 +1697,15 @@ fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
         allow_scale,
         allow_mirror,
         &layers,
+        offset.unwrap_or_default(),
         limit,
     )?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing symbol_match result: {e}"))
+    let result = if offset.is_some() {
+        serde_json::to_value(&page)
+    } else {
+        serde_json::to_value(&page.outcome)
+    };
+    result.map_err(|e| format!("Failed serializing symbol_match result: {e}"))
 }
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value,String> {
@@ -1781,7 +1792,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
             offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
         })?
     } else if has_like {
-        tool_cad_match_symbol(args)?
+        tool_cad_match_symbol(args, Some(opt_usize(args, "offset", 0)))?
     } else {
         tool_cad_query_inner(args, types, has_instances, aggregate)?
     };
@@ -2299,6 +2310,18 @@ fn tool_cad_crop(
     policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
 
     if split_frames {
+        let export_pdf = match opt_str(args, "format")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("jpg") | Some("jpeg") => false,
+            Some("pdf") => true,
+            Some(other) => {
+                return Err(format!(
+                    "InvalidFormat: split_frames supports 'format' jpg|jpeg|pdf (got '{other}')"
+                ));
+            }
+        };
         let res = split_frames_export_with_shx_rs(
             file,
             out,
@@ -2307,7 +2330,7 @@ fn tool_cad_crop(
             theme,
             max_px,
             max_kb,
-            false,
+            export_pdf,
             ctb,
             font,
             grid,
@@ -2586,6 +2609,18 @@ fn tool_cad_render(
                     .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
                 None,
             )
+        } else if opt_bool(args, "split_frames", false) {
+            let out = req_str(args, "out")?;
+            let ext = Path::new(out)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")) {
+                return Err(format!(
+                    "InvalidArgs: split_frames expects 'out' to be an output directory, not a file path '{out}'; pass an output directory and format='pdf' for per-frame PDFs and <out>/frames_all.pdf"
+                ));
+            }
+            tool_cad_crop(args, config)?
         } else {
             let out = req_str(args, "out")?;
             let ext = Path::new(out)
@@ -2621,12 +2656,6 @@ fn tool_cad_render(
                     // extension so it matches the encoded bytes instead of
                     // silently ignoring `format`.
                     match opt_str(args, "format") {
-                        Some(_) if opt_bool(args, "split_frames", false) => {
-                            return Err(
-                                "InvalidFormat: 'format' does not apply to split_frames output (per-frame JPEG/PDF); omit it"
-                                    .to_string(),
-                            );
-                        }
                         Some(format) => {
                             policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                             let resolved = resolve_raster_out_path(out, Some(format))?;
