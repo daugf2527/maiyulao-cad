@@ -1188,6 +1188,10 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
         if let Ok(v) = serde_json::to_value(&decoded) {
             semantic_props.insert("tarch_rich".to_string(), v);
         }
+        semantic_props.insert(
+            "decoded_from".to_string(),
+            serde_json::Value::String(decoded.decoded_from.to_string()),
+        );
         let mut warnings = Vec::new();
         if decoded.experimental_heuristic {
             warnings.push(

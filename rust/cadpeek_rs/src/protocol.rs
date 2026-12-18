@@ -273,7 +273,10 @@ pub fn decode_single_tarch_dxf_entity_scaled(
     let out = enabler.decode_entity(&view);
     let mut dec = hydrate_rich_decode(&out)?;
     dec.handle = handle;
-    dec.decoded_from = "enabler_registry";
+    dec.decoded_from = match out.semantic_props.get("decoded_from").and_then(|v| v.as_str()) {
+        Some("dxf_group_codes") => "dxf_group_codes",
+        _ => "dwg_binary_payload",
+    };
     Some(dec)
 }
 
