@@ -14,7 +14,7 @@ pub mod format_units;
 pub mod scale_context;
 pub mod transform;
 
-pub use ablation::domain_lexicons_disabled;
+pub use ablation::{domain_lexicons_disabled, project_consistency_disabled};
 pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
     CanonicalVisualStyle,

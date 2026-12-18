@@ -284,11 +284,12 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             if VENDOR_RE.search(code):
                 errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
 
-    # 3. Single unified ablation switch check (only cad-kernel/src/ablation.rs may read ablation env vars)
+    # 3. Single ablation source check (only cad-kernel/src/ablation.rs may read ablation env vars)
     ablation_env_tokens = (
         "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
         "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
         "MAIYULAO_NO_TITLEBLOCK_LEXICON",
+        "MAIYULAO_DISABLE_PROJECT_CONSISTENCY",
     )
     for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SIDECAR_SRC_ROOT):
         for p in sorted(root_dir.rglob("*.rs")):
@@ -301,7 +302,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
                 if any(tok in code for tok in ablation_env_tokens):
                     errors.append(
-                        f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of cad_kernel::domain_lexicons_disabled()"
+                        f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of the cad_kernel ablation helpers"
                     )
                 if "lexicon_ablation_enabled" in code and rel.startswith("rust/cadpeek_rs/src/domains/"):
                     if '"lexicon_ablation_enabled"' not in code:

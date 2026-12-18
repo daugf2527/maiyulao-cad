@@ -252,6 +252,120 @@ fn trimmed(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn bbox_contains([xmin, ymin, xmax, ymax]: [f64; 4], x: f64, y: f64) -> bool {
+    x >= xmin && x <= xmax && y >= ymin && y <= ymax
+}
+
+/// Gather the facts of one loaded member from its public inspect output, its title-block
+/// candidates and the INSERT attributes of every layout (model space and paper layouts).
+/// Catalog tables, field codes and texts come from the active layout only. A member without
+/// any title-block candidate still yields one all-`None` sheet, so it stays visible in
+/// `sheets`, `coverage` and `not_evaluated`.
+pub(crate) fn collect_member_facts(
+    rel_path: &str,
+    doc: &acadrust::CadDocument,
+    inspect: &crate::InspectOutput,
+    candidates: &[crate::project_audit::SheetTitleCandidate],
+) -> ProjectFacts {
+    let layout = &inspect.active_layout;
+    let mut facts = ProjectFacts::default();
+
+    facts.sheets = candidates
+        .iter()
+        .map(|c| SheetTitleFacts {
+            key: c.key.clone(),
+            drawing_no: c.drawing_no.clone(),
+            drawing_title: c.drawing_title.clone(),
+            project: c.project.clone(),
+            company: c.company.clone(),
+        })
+        .collect();
+    if candidates.is_empty() {
+        facts.sheets.push(SheetTitleFacts {
+            key: SheetKey { file: rel_path.to_owned(), layout: layout.clone(), frame_index: None },
+            drawing_no: None,
+            drawing_title: None,
+            project: None,
+            company: None,
+        });
+    }
+
+    let table = |handle: &Option<String>, grid: &Vec<Vec<String>>| TableFacts {
+        file: rel_path.to_owned(),
+        layout: layout.clone(),
+        handle: handle.clone(),
+        grid: grid.clone(),
+    };
+    facts.tables.extend(inspect.native_tables.iter().map(|t| table(&t.handle, &t.grid)));
+    facts.tables.extend(inspect.grid_tables.iter().map(|t| table(&t.handle, &t.grid)));
+    facts.tables.extend(inspect.stitched_tables.iter().map(|t| table(&None, &t.grid)));
+
+    // Texts inside the title block or a table are cell contents, not references.
+    let mut excluded: Vec<[f64; 4]> = inspect.title_block.iter().map(|tb| tb.text_bbox()).collect();
+    excluded.extend(inspect.native_tables.iter().map(|t| t.bbox));
+    excluded.extend(inspect.grid_tables.iter().map(|t| t.bbox));
+    excluded.extend(inspect.stitched_tables.iter().flat_map(|t| t.part_bboxes.iter().copied()));
+    for t in &inspect.texts {
+        if excluded.iter().any(|b| bbox_contains(*b, t.x, t.y)) {
+            continue;
+        }
+        match e3_fraction(&t.text) {
+            Some((_, token)) => facts.references.push(RefCandidate {
+                file: rel_path.to_owned(),
+                layout: layout.clone(),
+                handle: t.handle.clone(),
+                evidence: Evidence::E3,
+                values: vec![token],
+                raw_text: t.text.clone(),
+            }),
+            None => facts.bare_texts.push(BareText { file: rel_path.to_owned(), text: t.text.clone() }),
+        }
+    }
+
+    for f in &inspect.dynamic_fields {
+        let handle = Some(f.owner_handle.clone().unwrap_or_else(|| f.handle.clone()));
+        match e1_sheet_field(&f.code, &f.value) {
+            Some(Ok(value)) => facts.references.push(RefCandidate {
+                file: rel_path.to_owned(),
+                layout: layout.clone(),
+                handle,
+                evidence: Evidence::E1,
+                values: vec![value],
+                raw_text: f.value.clone(),
+            }),
+            Some(Err(())) => facts.unparsed_fields.push(UnparsedField {
+                file: rel_path.to_owned(),
+                layout: layout.clone(),
+                handle,
+            }),
+            None => {}
+        }
+    }
+
+    for (name, block) in crate::collect_layouts(doc) {
+        for ins in crate::layout_entities(doc, block).into_iter().filter_map(cad_kernel::as_insert) {
+            let values: Vec<String> = ins
+                .attributes
+                .iter()
+                .map(|a| a.value.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if (2..=3).contains(&values.len()) {
+                facts.references.push(RefCandidate {
+                    file: rel_path.to_owned(),
+                    layout: name.clone(),
+                    handle: Some(format!("{:X}", ins.common.handle.value())),
+                    evidence: Evidence::E2,
+                    raw_text: values.join(" "),
+                    values,
+                });
+            }
+        }
+    }
+    facts
+}
+
 /// Run all checks with the default catalog thresholds.
 pub fn check(facts: &ProjectFacts) -> ProjectConsistency {
     check_with_thresholds(facts, CatalogThresholds::default())

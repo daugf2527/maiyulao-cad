@@ -88,6 +88,8 @@ pub(crate) struct ProjectAuditResult {
     pub members_total: usize,
     /// Member drawings actually read, whether they loaded or failed.
     pub members_checked: usize,
+    /// Consistency facts of the loaded members; `None` when the checks are not run.
+    pub facts: Option<crate::domains::project_consistency::ProjectFacts>,
 }
 
 /// Size limits of a project audit, named and defaulted like `inspect <dir>`.
@@ -326,10 +328,11 @@ pub(crate) fn reduce_member(
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
 pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Result<Value, String> {
     crate::ensure_domain_hooks_registered();
+    let collect_facts = !cad_kernel::project_consistency_disabled();
     let result = if path.is_dir() {
-        build_directory_project(path, opts)?
+        build_directory_project(path, opts, collect_facts)?
     } else if crate::v7_bridge::is_dst_path(path) {
-        build_sheet_set_project(path, opts)?
+        build_sheet_set_project(path, opts, collect_facts)?
     } else {
         return Err(format!(
             "InvalidArgs: '{}' is neither a directory nor a .dst sheet set",
@@ -342,11 +345,15 @@ pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Re
 /// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.
 pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, String> {
     crate::ensure_domain_hooks_registered();
-    build_sheet_set_project(path, &ProjectAuditOptions::default())
+    build_sheet_set_project(path, &ProjectAuditOptions::default(), false)
 }
 
 fn audit_root_value(result: &ProjectAuditResult) -> Value {
     let graph = &result.graph;
+    let (consistency, unavailable_reason) = match &result.facts {
+        Some(facts) => (json!(crate::domains::project_consistency::check(facts)), Value::Null),
+        None => (Value::Null, json!("disabled")),
+    };
     json!({
         "ok": true,
         "mode": "project_graph",
@@ -359,6 +366,8 @@ fn audit_root_value(result: &ProjectAuditResult) -> Value {
         "degraded": graph.degraded,
         "degraded_reasons": graph.degraded_reasons,
         "project_graph": project_graph_value(result),
+        "project_consistency": consistency,
+        "project_consistency_unavailable_reason": unavailable_reason,
     })
 }
 
@@ -387,7 +396,11 @@ fn cap_members(members: &mut Vec<(String, PathBuf)>, max_files: Option<usize>) -
     Some(format!("max_files_truncated(limit={limit},total={total})"))
 }
 
-fn build_directory_project(root: &Path, opts: &ProjectAuditOptions) -> Result<ProjectAuditResult, String> {
+fn build_directory_project(
+    root: &Path,
+    opts: &ProjectAuditOptions,
+    collect_facts: bool,
+) -> Result<ProjectAuditResult, String> {
     let canon_root = root.canonicalize().map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
     let found =
         batch_frames::discover_project_files(&root.to_string_lossy(), opts.recursive, MAX_PROJECT_DIR_DEPTH)
@@ -425,10 +438,14 @@ fn build_directory_project(root: &Path, opts: &ProjectAuditOptions) -> Result<Pr
     }
     let members_total = members.len();
     reasons.extend(cap_members(&mut members, opts.max_files));
-    assemble_project(&members, members_total, &dst_sheets, reasons)
+    assemble_project(&members, members_total, &dst_sheets, reasons, collect_facts)
 }
 
-fn build_sheet_set_project(dst_path: &Path, opts: &ProjectAuditOptions) -> Result<ProjectAuditResult, String> {
+fn build_sheet_set_project(
+    dst_path: &Path,
+    opts: &ProjectAuditOptions,
+    collect_facts: bool,
+) -> Result<ProjectAuditResult, String> {
     let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let sandbox = parent.canonicalize().map_err(|e| format!("{DST_ERROR_PREFIX}{e}"))?;
     let index = read_dst_index(dst_path, &sandbox).map_err(|e| {
@@ -440,17 +457,20 @@ fn build_sheet_set_project(dst_path: &Path, opts: &ProjectAuditOptions) -> Resul
         index.members.into_iter().filter(|(_, canonical)| seen.insert(canonical.clone())).collect();
     let members_total = members.len();
     let reasons = cap_members(&mut members, opts.max_files).into_iter().collect();
-    assemble_project(&members, members_total, &index.sheets, reasons)
+    assemble_project(&members, members_total, &index.sheets, reasons, collect_facts)
 }
 
 /// Read members one at a time (each document is dropped before the next is opened), then
 /// join the summaries with the sheet-set entries and append the degraded reasons in order:
 /// discovery and limit reasons, `frame_detection_failed(N)`, `project_graph_failed_files(N)`.
+/// With `collect_facts`, every loaded member also contributes its consistency facts; failed
+/// members contribute nothing.
 fn assemble_project(
     members: &[(String, PathBuf)],
     members_total: usize,
     dst_sheets: &[DstSheet],
     mut reasons: Vec<String>,
+    collect_facts: bool,
 ) -> Result<ProjectAuditResult, String> {
     let dst_by_key: BTreeMap<&str, &DstSheet> =
         dst_sheets.iter().map(|s| (s.file_key.as_str(), s)).collect();
@@ -458,13 +478,17 @@ fn assemble_project(
     let mut loaded = Vec::new();
     let mut failed = Vec::new();
     let mut frame_errors = 0usize;
+    let mut facts = collect_facts.then(crate::domains::project_consistency::ProjectFacts::default);
     for (rel, path) in members {
         crate::cache_version::check_cancelled()?;
-        match read_member(rel, path, dst_by_key.get(rel.as_str()).copied()) {
-            Ok((summary, member, frame_failed)) => {
+        match read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts) {
+            Ok((summary, member, frame_failed, member_facts)) => {
                 summaries.push(summary);
                 loaded.push(member);
                 frame_errors += usize::from(frame_failed);
+                if let (Some(all), Some(one)) = (facts.as_mut(), member_facts) {
+                    all.extend(one);
+                }
             }
             Err(error) => failed.push(FailedSheetFile { file_path: rel.clone(), error }),
         }
@@ -487,15 +511,22 @@ fn assemble_project(
         graph.degraded_reasons.extend(reasons);
     }
     graph.failed_files = failed;
-    Ok(ProjectAuditResult { graph, members: loaded, members_total, members_checked: members.len() })
+    Ok(ProjectAuditResult { graph, members: loaded, members_total, members_checked: members.len(), facts })
 }
 
-type MemberRead = (SheetSummary, ProjectMember, bool);
+type MemberRead =
+    (SheetSummary, ProjectMember, bool, Option<crate::domains::project_consistency::ProjectFacts>);
 
 /// Load, inspect and reduce one member; the member carries the identity derived inside the
-/// request scope and the boolean reports a frame-detection failure.
+/// request scope, the boolean reports a frame-detection failure, and the facts are collected
+/// from the loaded document when `collect_facts` is set.
 /// Errors never contain the member's host path (it is replaced by `rel`).
-fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<MemberRead, String> {
+fn read_member(
+    rel: &str,
+    path: &Path,
+    dst: Option<&DstSheet>,
+    collect_facts: bool,
+) -> Result<MemberRead, String> {
     let file_str = path.to_string_lossy().into_owned();
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<MemberRead, String> {
         crate::cache_version::check_cancelled()?;
@@ -511,12 +542,15 @@ fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<MemberR
         let candidates = member_title_candidates(rel, &file_str, &doc, &inspect, frames.as_ref().ok())?;
         crate::cache_version::check_cancelled()?;
         let summary = reduce_member(rel, &doc, &inspect.active_layout, &candidates, dst);
+        let facts = collect_facts.then(|| {
+            crate::domains::project_consistency::collect_member_facts(rel, &doc, &inspect, &candidates)
+        });
         let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
         let visible = inspect.visible_entities;
         drop(inspect);
         drop(doc);
         crate::maybe_trim_heap(visible);
-        Ok((summary, member, frames.is_err()))
+        Ok((summary, member, frames.is_err(), facts))
     }));
     match res {
         Ok(result) => result.map_err(|e| e.replace(&file_str, rel)),

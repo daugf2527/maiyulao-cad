@@ -1888,6 +1888,8 @@ fn mcp_tools_list(profile: McpProfile, output_schema: bool) -> Value {
 
 const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Each project graph member (an entry of project_graph.sheets in directory and sheet-set results) carries its own doc_id as its first key; sheet-set entries without a loaded drawing have null.";
 
+const PROJECT_CONSISTENCY_DESC: &str = "Directory and .dst audits only: structural checks over the provided drawings (scope provided_inputs) - sheet index vs provided sheets, dangling references backed by field codes, attribute blocks or fraction texts, and title block project/company values grouped by value. Null when disabled.";
+
 const DIFF_DOC_ID_DESC: &str = "Identity of file_b, the revised drawing, in the same format as other tools. The identity of file_a is not reported.";
 
 /// Agent-facing fields shared by every core tool, in declaration order.
@@ -2037,6 +2039,17 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             );
             put(json!({ "type": "boolean" }), &["dim_anomalies_truncated"]);
             put(json!({ "type": "object" }), &["health", "project_graph"]);
+            put(
+                json!({ "type": ["object", "null"], "description": PROJECT_CONSISTENCY_DESC }),
+                &["project_consistency"],
+            );
+            put(
+                json!({
+                    "type": ["string", "null"],
+                    "description": "disabled when MAIYULAO_DISABLE_PROJECT_CONSISTENCY=1 turned the checks off; null otherwise.",
+                }),
+                &["project_consistency_unavailable_reason"],
+            );
         }
         "cad_diff" => {
             put(json!({ "type": "string" }), &["file_a", "file_b", "layout"]);
