@@ -53,6 +53,10 @@ pub struct TarchDecodedEntity {
     pub properties: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_items: Vec<String>,
+    /// Ordered polyline vertices for linear objects (pipes). Populated only after the
+    /// class layout and point ordering have been validated against network connectivity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f64; 2]>,
 }
 
 impl TarchDecodedEntity {
@@ -206,6 +210,7 @@ pub fn decode_from_dxf_codes(
         label,
         properties: BTreeMap::new(),
         text_items: Vec::new(),
+        points: Vec::new(),
     })
 }
 
