@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "11.4.1"
+version = "11.5.0"
 description = "Maiyulao CAD (卖鱼佬看图王) — DWG/DXF viewer, editor & quantity takeoff (BOM) MCP server: fake dimension audit, vector PDF/SVG export, pure Rust, no AutoCAD or ODA."
 readme = "README.md"
 requires-python = ">=3.10"

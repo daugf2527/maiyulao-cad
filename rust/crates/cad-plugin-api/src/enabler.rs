@@ -139,6 +139,10 @@ pub struct CustomEntityRawView {
     pub entity_mode: Option<u8>,
 }
 
+/// Standardized domain-agnostic key in [`EnablerOutput::semantic_props`] used by
+/// custom object enablers to carry their structured decoded record for kernel hydration.
+pub const ENABLER_RICH_RECORD_KEY: &str = "decoded_record";
+
 /// Deterministic decoded output returned by a [`CustomObjectEnabler`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct EnablerOutput {

@@ -569,12 +569,11 @@ pub fn scan_raw_xy_positions_before(data: &[u8], limit_bits: i64) -> Vec<TchRawP
 }
 
 /// Scan for a contiguous run of raw y,x double pairs spaced exactly 128 bits
-/// apart, the storage shape of a Tianzheng point list (validated against the
-/// cemetery reference drawing: a multileader's leader path decodes as such a
-/// run whose vertices land exactly on the viewer-rendered leader geometry, in
-/// the drawing's local coordinates). Returns the longest run of at least two
-/// points; overlap-misread windows essentially never keep the stride-128
-/// contiguity for more than one pair.
+/// apart, the storage shape of a Tianzheng point list (a multileader's leader
+/// path decodes as such a run whose vertices land on the rendered leader
+/// geometry in the drawing's local coordinates). Returns the longest run of at
+/// least two points; overlap-misread windows essentially never keep the
+/// stride-128 contiguity for more than one pair.
 pub fn scan_contiguous_xy_run_before(data: &[u8], limit_bits: i64) -> Vec<[f64; 2]> {
     let bits = limit_bits.min(data.len() as i64 * 8);
     let mut best: Vec<[f64; 2]> = Vec::new();
