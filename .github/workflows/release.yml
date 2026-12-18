@@ -68,7 +68,7 @@ jobs:
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
           tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.*
@@ -103,7 +103,7 @@ jobs:
           Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
           Copy-Item -Recurse examples dist_bin/
           Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64.zip" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-windows-x86_64
           path: maiyulao-cad-*.*
@@ -144,7 +144,7 @@ jobs:
           Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
           Copy-Item -Recurse examples dist_bin/
           Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64-win7.zip" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-windows-x86_64-win7
           path: maiyulao-cad-*.zip
@@ -201,7 +201,7 @@ jobs:
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
           tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.tar.gz
@@ -247,7 +247,7 @@ jobs:
           rm -rf unpacked && unzip -q dist/*.whl -d unpacked
           lipo unpacked/cadpeek/_rust_core*.so -verify_arch "${{ matrix.lipo_arch }}"
           rm -rf unpacked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.maturin_target }}
           path: dist/*.whl
@@ -289,7 +289,7 @@ jobs:
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
           tar -czf "maiyulao-cad-${TAG}-android-aarch64.tar.gz" -C dist_bin .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-android-aarch64
           path: maiyulao-cad-*.tar.gz
@@ -328,7 +328,7 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist -i ${{ matrix.py }}
           manylinux: ${{ matrix.manylinux }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
           path: dist/*.whl
@@ -351,7 +351,7 @@ jobs:
           tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
           test -s unpacked/examples/apartment.json
           cargo metadata --locked --format-version 1 --manifest-path unpacked/rust/cadpeek_rs/Cargo.toml > /dev/null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -387,7 +387,7 @@ jobs:
           if ! compgen -G 'dist/*macosx*arm64.whl' > /dev/null; then
             echo "missing_arm=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-release
           path: dist/*
@@ -417,7 +417,7 @@ jobs:
           maturin build --locked --release --target aarch64-apple-darwin --out dist
           unzip -q dist/*macosx*arm64.whl -d unpacked
           lipo unpacked/cadpeek/_rust_core*.so -verify_arch arm64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-arm64
           path: dist/*macosx*arm64.whl
@@ -513,7 +513,7 @@ jobs:
             printf '```\n'
           } >> ../release-notes.md
           grep -q '^### SHA-256 Checksums$' ../release-notes.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-sha256sums
           path: release-artifacts/SHA256SUMS.txt

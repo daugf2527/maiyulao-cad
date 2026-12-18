@@ -77,7 +77,7 @@ jobs:
           digest="${{ steps.build_ghcr.outputs.digest }}"
           touch "/tmp/digests-ghcr/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digests-ghcr-${{ matrix.arch_slug }}
           path: /tmp/digests-ghcr/*
@@ -110,7 +110,7 @@ jobs:
           digest="${{ steps.build_hub.outputs.digest }}"
           touch "/tmp/digests-hub/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
         with:
           name: digests-hub-${{ matrix.arch_slug }}
