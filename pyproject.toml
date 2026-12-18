@@ -43,7 +43,7 @@ dev = [
     "ezdxf>=1.4.0",
     "shapely>=2",
     "networkx>=3",
-    "pymupdf>=1.24.0",
+    "pymupdf>=1.28.2",
     "Pillow>=10.0.0",
     "numpy>=1.26.0",
 ]
