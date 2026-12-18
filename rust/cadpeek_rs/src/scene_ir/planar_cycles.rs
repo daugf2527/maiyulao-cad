@@ -136,6 +136,10 @@ impl FacePolicy<'_> {
     }
 }
 
+// Split-parameter scratch is reserved for a fixed worker count so the memory
+// budget verdict does not depend on the rayon pool size.
+const NODING_SCRATCH_WORKERS: usize = 8;
+
 // Stitch uses one millionth of the local diagonal as its drafting tolerance.
 pub(crate) fn local_roundoff(tol: f64) -> f64 {
     tol * 1e6 * (512.0 * f64::EPSILON)
@@ -339,7 +343,7 @@ pub(super) fn node_open_segments_local_with_limits(
     let pairs = AtomicU64::new(0);
     let raw = AtomicUsize::new(0);
     let unique = AtomicUsize::new(0);
-    let workers = rayon::current_num_threads().min(n);
+    let workers = NODING_SCRATCH_WORKERS.min(n);
     let scratch = max_total_splits.min(n.saturating_mul(n.saturating_sub(1)).saturating_mul(2))
         .saturating_mul(std::mem::size_of::<f64>())
         .saturating_add(workers.saturating_mul(n).saturating_mul(4 * std::mem::size_of::<f64>()));
@@ -347,14 +351,26 @@ pub(super) fn node_open_segments_local_with_limits(
         Ok(guard) => guard,
         Err(reason) => return (Vec::new(), Some(reason)),
     };
-    let gather = |(i, sp): (usize, &mut Vec<f64>)| -> Result<(), String> {
-        if seg_lens[i] <= min_seg { return Ok(()); }
+    // Gather and the pair recount walk the same candidates, so their filters cannot drift.
+    let pair_candidates = |i: usize| {
         let bb = seg_bb[i];
         let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+        let lens = &seg_lens;
+        tree.locate_in_envelope_intersecting(env)
+            .map(|c| c.data)
+            .filter(move |&j| j != i && lens[j] > min_seg)
+    };
+    let capped_pair_count = |i: usize| -> u64 {
+        if seg_lens[i] <= min_seg {
+            return 0;
+        }
+        let cap = usize::try_from(eff_max_pair_checks).unwrap_or(usize::MAX).saturating_add(1);
+        pair_candidates(i).filter(|&j| j > i).take(cap).count() as u64
+    };
+    let gather = |(i, sp): (usize, &mut Vec<f64>)| -> Result<(), String> {
+        if seg_lens[i] <= min_seg { return Ok(()); }
         let mut checks = 0;
-        for cand in tree.locate_in_envelope_intersecting(env) {
-            let j = cand.data;
-            if j == i || seg_lens[j] <= min_seg { continue; }
+        for j in pair_candidates(i) {
             if j > i {
                 checks += 1;
                 if checks > eff_max_pair_checks {
@@ -400,7 +416,27 @@ pub(super) fn node_open_segments_local_with_limits(
         crate::cad_trace!("topo.split_counts", "raw" => raw, "unique" => total_splits,
             "pairs" => pairs.into_inner());
     }
-    if let Err(reason) = collected {
+    if collected.is_err() {
+        // Which budget a worker hit first depends on scheduling. Decide from the
+        // input instead: gather's pair count never exceeds this capped sum, so a
+        // sum over the budget means the pair budget overflowed (it wins when both
+        // do). The sum runs in index order and stops once it exceeds the budget,
+        // so the recount costs at most eff_max_pair_checks + 1 counted candidates.
+        let pair_over = (0..n)
+            .try_fold(0u64, |acc, i| {
+                let sum = acc.saturating_add(capped_pair_count(i));
+                if sum > eff_max_pair_checks {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(sum)
+                }
+            })
+            .is_break();
+        let reason = if pair_over {
+            format!("loop_noding_budget_exceeded(n_segments={n}, pair_limit={eff_max_pair_checks})")
+        } else {
+            format!("loop_noding_budget_exceeded(n_segments={n}, split_limit={max_total_splits})")
+        };
         return (Vec::new(), Some(reason));
     }
     let _output = match crate::memory_budget::reserve(

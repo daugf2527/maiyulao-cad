@@ -2572,6 +2572,66 @@ fn repeated_contacts_charge_only_distinct_splits() {
     assert!(reason.unwrap().contains("split_limit=1"));
 }
 
+/// k horizontal lines crossing k vertical lines: every horizontal edge has k
+/// higher-index candidates, so the pair total is k * k.
+fn straight_noding_grid(k: usize) -> Vec<OpenSeg> {
+    let end = k as f64;
+    (0..k)
+        .map(|y| OpenSeg::straight((-1.0, y as f64), (end, y as f64), "A"))
+        .chain((0..k).map(|x| OpenSeg::straight((x as f64, -1.0), (x as f64, end), "A")))
+        .collect()
+}
+
+fn noding_reason_with_threads(
+    threads: usize, segs: &[OpenSeg], budget_ms: Option<u64>,
+) -> Option<String> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(|| {
+            node_open_segments_local_with_limits(segs, 1e-7, 1e-8, budget_ms, 1, None, None, false).1
+        })
+}
+
+#[test]
+fn noding_budget_reason_is_thread_count_independent() {
+    // Both budgets overflow (1100 * 1100 pairs > 50 ms * 200 checks, and the
+    // first edge alone has 1100 cuts > 1), so the pair budget must win no matter
+    // which worker fails first.
+    let segs = straight_noding_grid(1100);
+    for threads in [1, 2, 8] {
+        assert_eq!(
+            noding_reason_with_threads(threads, &segs, Some(50)).as_deref(),
+            Some("loop_noding_budget_exceeded(n_segments=2200, pair_limit=10000)"),
+            "threads={threads}",
+        );
+    }
+}
+
+#[test]
+fn noding_split_only_overflow_is_thread_count_independent() {
+    // 1100 * 1100 pairs stay under the 6_000_000 check cap, so only the split
+    // budget overflows.
+    let segs = straight_noding_grid(1100);
+    for threads in [1, 2, 8] {
+        assert_eq!(
+            noding_reason_with_threads(threads, &segs, Some(30_000)).as_deref(),
+            Some("loop_noding_budget_exceeded(n_segments=2200, split_limit=1)"),
+            "threads={threads}",
+        );
+    }
+}
+
+#[test]
+fn serial_noding_reports_pair_limit_when_both_budgets_overflow() {
+    let segs = straight_noding_grid(30);
+    let (_, reason) = node_open_segments_local_with_limits(
+        &segs, 1e-7, 1e-8, None, 1, Some(50), None, false,
+    );
+    assert_eq!(reason, Some("loop_noding_budget_exceeded(n_segments=60, pair_limit=50)".to_string()));
+}
+
 #[test]
 fn batched_union_keeps_holes_and_overlaps() {
     let rect = |x: f64, y: f64, w: f64, h: f64| {
