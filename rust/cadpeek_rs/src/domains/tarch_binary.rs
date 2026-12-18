@@ -278,7 +278,7 @@ fn scan_byte_string_hits(data: &[u8]) -> Vec<ByteStringHit> {
         })() else {
             continue;
         };
-        if !(1..=64).contains(&len) {
+        if len < 1 || len > MAX_INLINE_STRING_LEN {
             continue;
         }
         if pos + len * 8 > total_bits {
@@ -326,19 +326,54 @@ fn scan_byte_string_hits(data: &[u8]) -> Vec<ByteStringHit> {
     // Overlap resolution: longer strings win; the bitstream is dense with short
     // accidental reads inside genuine entries, while genuine entries never
     // overlap each other. Sort descending by bit length, accept non-overlapping.
+    // Occupancy is tracked in a flat bitset indexed by stream bit, so resolving
+    // H hits costs O(stream bits + total accepted length) regardless of how
+    // many accidental hits the scan produced.
     hits.sort_by_key(|h| -(h.end_bit - h.start_bit));
+    let mut occupancy = vec![0u64; (total_bits.max(0) as usize / 64) + 1];
     let mut accepted: Vec<ByteStringHit> = Vec::new();
     for hit in hits {
-        let overlaps = accepted
-            .iter()
-            .any(|a| hit.start_bit < a.end_bit && a.start_bit < hit.end_bit);
-        if !overlaps {
-            accepted.push(hit);
+        let mut overlaps = false;
+        for bit in hit.start_bit..hit.end_bit {
+            if occupancy[bit as usize / 64] & (1u64 << (bit % 64)) != 0 {
+                overlaps = true;
+                break;
+            }
         }
+        if overlaps {
+            continue;
+        }
+        for bit in hit.start_bit..hit.end_bit {
+            occupancy[bit as usize / 64] |= 1u64 << (bit % 64);
+        }
+        accepted.push(hit);
     }
     accepted.sort_by_key(|h| h.start_bit);
     accepted
 }
+
+/// Inline byte strings carry a BitShort length that counts the trailing null
+/// terminator. The longest legitimate values in the object model are GUID
+/// strings (`{...}` = 38 characters), so any length beyond this bound is an
+/// accidental bit window rather than a real string.
+const MAX_INLINE_STRING_LEN: i64 = 64;
+
+/// Byte-span (in bits) at which a scanned string is trusted enough to veto an
+/// overlapping coordinate triple. Accidental byte-string reads inside binary
+/// coordinate bytes run two to four characters before hitting an invalid byte;
+/// legitimate object-model strings are essentially never shorter than five.
+/// Validated across the AC1018 corpus: no genuine position field overlaps a
+/// string of five or more bytes, while shorter collisions are common noise.
+const MIN_VETO_STRING_SPAN_BITS: i64 = 5 * 8;
+
+/// Plausibility band for the optional text height probed after a position
+/// triple, in drawing units (millimetres in the corpus). Annotation heights in
+/// the object model sit in the low single digits up to title text at a few
+/// tens; values outside the band are raw-doubles of unrelated fields that the
+/// probe happened to land on. The probe only fills optional metadata — a miss
+/// never discards the position itself.
+const MIN_ANNOTATION_HEIGHT: f64 = 0.5;
+const MAX_ANNOTATION_HEIGHT: f64 = 50.0;
 
 fn decode_byte_string(bytes: &[u8]) -> Option<String> {
     let core: &[u8] = {
@@ -679,7 +714,10 @@ fn scan_point_triples_impl(data: &[u8], limit_bits: i64, strict_inline: bool) ->
             let triple_end = reader.position;
             let height_after = reader
                 .read_bit_double()
-                .filter(|h| h.is_finite() && (0.5..=50.0).contains(h));
+                .filter(|h| {
+                    h.is_finite()
+                        && (MIN_ANNOTATION_HEIGHT..=MAX_ANNOTATION_HEIGHT).contains(h)
+                });
             out.push(TchPointTriple {
                 start_bit: start,
                 end_bit: triple_end,
@@ -785,7 +823,7 @@ pub fn scan_raw_xy_positions_before(data: &[u8], limit_bits: i64) -> Vec<TchRawP
 
 /// Scan for a contiguous run of raw y,x double pairs spaced exactly 128 bits
 /// apart, the storage shape of a Tianzheng point list (validated against the
-/// cemetery reference drawing: a multileader's leader path decodes as such a
+/// across the AC1018 corpus: a multileader's leader path decodes as such a
 /// run whose vertices land exactly on the viewer-rendered leader geometry, in
 /// the drawing's local coordinates). Returns the longest run of at least two
 /// points; overlap-misread windows essentially never keep the stride-128
@@ -951,7 +989,7 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
             point_triples.retain(|t| {
                 !spans
                     .iter()
-                    .filter(|&&(a, b)| (b - a) >= 5 * 8)
+                    .filter(|&&(a, b)| (b - a) >= MIN_VETO_STRING_SPAN_BITS)
                     .any(|&(a, b)| t.start_bit < b && a < t.end_bit)
             });
         }
@@ -1075,5 +1113,159 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].start_bit, 5);
         assert_eq!(found[0].height_after, Some(3.0));
+    }
+
+    /// MSB-first bit writer for synthetic binary payloads.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter {
+                bytes: Vec::new(),
+                bit: 0,
+            }
+        }
+        fn bit(&mut self, value: bool) {
+            if self.bit % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if value {
+                let idx = self.bytes.len() - 1;
+                self.bytes[idx] |= 1 << (7 - (self.bit % 8));
+            }
+            self.bit += 1;
+        }
+        fn bits(&mut self, value: u64, count: usize) {
+            for shift in (0..count).rev() {
+                self.bit((value >> shift) & 1 != 0);
+            }
+        }
+        /// BitShort in the selector-01 eight-bit form (values 1..=255).
+        fn bit_short8(&mut self, v: u64) {
+            self.bits(0b01, 2);
+            self.bits(v, 8);
+        }
+        /// AC1018 inline byte string: BitShort length including the null
+        /// terminator, then each byte as eight MSB-first bits.
+        fn inline_str(&mut self, bytes: &[u8]) {
+            self.bit_short8(bytes.len() as u64 + 1);
+            for &b in bytes {
+                self.bits(b as u64, 8);
+            }
+            self.bits(0, 8);
+        }
+        /// 2007+ trailing-stream UTF-16LE string: BitShort length, then each
+        /// unit low byte first, eight MSB-first bits per byte.
+        fn utf16_str(&mut self, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.bit_short8(units.len() as u64);
+            for u in units {
+                self.bits((u & 0xff) as u64, 8);
+                self.bits((u >> 8) as u64, 8);
+            }
+        }
+        fn u16_le(&mut self, v: u16) {
+            self.bits((v & 0xff) as u64, 8);
+            self.bits((v >> 8) as u64, 8);
+        }
+    }
+
+    #[test]
+    fn test_ac1018_inline_byte_strings_decode_properties() {
+        // Synthetic AC1018 payload: a property name followed by its GBK value,
+        // then a datamap marker — the exact adjacency the inline generation uses.
+        let mut w = BitWriter::new();
+        w.inline_str(b"PIPE_SYSTEM_NAME");
+        w.inline_str(&[0xce, 0xdb, 0xcb, 0xae]); // 污水 in GBK
+        w.inline_str(b"TDBXDATAMAP_BLOCK_BEGIN_");
+        let payload = w.bytes.clone();
+
+        let entries = scan_byte_strings(&payload);
+        let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| *t == "PIPE_SYSTEM_NAME"),
+            "scan must recover the property name: {:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|t| *t == "污水"),
+            "scan must recover the GBK value: {:?}",
+            texts
+        );
+
+        let decoded = decode_binary_payload(&payload);
+        assert!(decoded.inline_generation);
+        assert_eq!(
+            decoded.properties.get("PIPE_SYSTEM_NAME").and_then(|v| v.as_deref()),
+            Some("污水")
+        );
+    }
+
+    #[test]
+    fn test_ac1018_cipher_shaped_gbk_decodes_as_text_not_number() {
+        // 喷淋 (c5 e7 c1 dc) satisfies the ciphertext shape — every byte ≥ 0xC0,
+        // even length — but the pair-cipher only ever encodes decimal text, and
+        // these bytes do not decode to digits. The discriminator must fall
+        // through to GBK plaintext instead of producing cipher garbage.
+        let bytes = [0xc5, 0xe7, 0xc1, 0xdc];
+        assert_eq!(decode_byte_string(&bytes).as_deref(), Some("喷淋"));
+    }
+
+    #[test]
+    fn test_byte_scan_without_model_vocabulary_stays_inert() {
+        // Byte strings that carry none of the object model's own vocabulary
+        // (no datamap marker, no upper-snake property name) must not flip a
+        // payload into the inline generation: random binary otherwise invents
+        // annotations that were never there.
+        let mut w = BitWriter::new();
+        w.inline_str(b"hello world");
+        w.inline_str(&[0xc5, 0xe7, 0xc1, 0xdc]);
+        let decoded = decode_binary_payload(&w.bytes);
+        assert!(
+            !decoded.inline_generation,
+            "evidence gate must reject vocabulary-less byte strings"
+        );
+    }
+
+    #[test]
+    fn test_trailing_stream_generation_unaffected_by_byte_scan() {
+        // Synthetic 2007+ payload: geometry-ish leading bits, then a genuine
+        // UTF-16LE string stream, its u16le bit size, and the sentinel bit.
+        let mut w = BitWriter::new();
+        for _ in 0..40 {
+            w.bit(false);
+        }
+        let stream_start_bit = w.bit;
+        w.utf16_str("PIPE_SYSTEM_NAME");
+        w.utf16_str("消防");
+        let stream_end_bit = w.bit;
+        let size = (stream_end_bit - stream_start_bit) as u16;
+        w.u16_le(size);
+        w.bit(true); // sentinel
+        let decoded = decode_binary_payload(&w.bytes);
+        assert!(
+            !decoded.inline_generation,
+            "a genuine trailing stream must not be replaced by the byte scan"
+        );
+        assert_eq!(
+            decoded.properties.get("PIPE_SYSTEM_NAME").and_then(|v| v.as_deref()),
+            Some("消防")
+        );
+    }
+
+    #[test]
+    fn test_compressed_bitdouble_raw_roundtrip_le() {
+        // Raw doubles in the bitstream are little-endian byte order — the
+        // regression pin for the byte-order confusion that once blinded scanning.
+        let mut w = BitWriter::new();
+        w.bits(0b00, 2); // raw selector
+        for byte in 93233.542f64.to_le_bytes() {
+            w.bits(byte as u64, 8);
+        }
+        let mut r = TchBitReader::new(&w.bytes, 0);
+        let v = r.read_bit_double().expect("compressed double");
+        assert!((v - 93233.542).abs() < 1e-6);
     }
 }

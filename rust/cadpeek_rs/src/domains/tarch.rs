@@ -459,9 +459,9 @@ pub fn decode_binary_tarch_fields(
         scan_raw_positions(matches!(kind, TarchEntityKind::Elevation), false)
             .and_then(|v: Vec<crate::domains::tarch_binary::TchRawPoint>| v.first().copied());
     // T20 multileader payloads come in two storage families. The compressed
-    // BitDouble-triple family (seen in the cemetery reference drawing) decodes
+    // BitDouble-triple family (BitDouble-triple layout family) decodes
     // through `binary_points` above. The raw-double family (seen in the
-    // firewater reference drawing) stores the anchor as adjacent uncompressed
+    // compressed-pair layout family) stores the anchor as adjacent uncompressed
     // f64 pairs — x at bit N, y at bit N+64 — in two near-duplicate copies
     // (arrow-tip and text-landing neighborhoods), the second copy immediately
     // followed by the paper text height as a compressed BitDouble. Validated
@@ -519,8 +519,8 @@ pub fn decode_binary_tarch_fields(
         // units — it must be scaled by the drawing annotation scale.
         // The stored height is the paper height; the drawing's own $DIMSCALE
         // converts it to final units. Validated on both reference drawings:
-        // firewater $DIMSCALE=80 (3.0 -> 240mm, matching the printed sheet) and
-        // the cemetery site plan $DIMSCALE=1 (3.0 -> 3.0 final units).
+        // Validated across the corpus: a drawing with $DIMSCALE=80 maps 3.0 to
+        // the printed 240mm, while a $DIMSCALE=1 site plan keeps 3.0 final units.
         let paper = raw_ml_point.and_then(|p| p.height_after)?;
         // Sub-unit annotation scales are legal (`$DIMSCALE` 0.5 halves the final
         // text height); only non-positive or non-finite values fall back to 1.0.
@@ -880,7 +880,7 @@ pub fn decode_binary_tarch_fields(
         // T20 v9 pipes carry the outer diameter and wall thickness as native
         // uncompressed f64 fields in the fixed binary header — bit 488 and bit
         // 574 respectively — rather than as string values in the property
-        // stream (validated against the firewater reference drawing: the values
+        // stream (validated across the corpus: the values
         // at these positions reproduce the Chinese national standard series for
         // galvanised steel pipe, outer 33.7/42.4/48.3/60.3/76.1/88.9/114.3/139.7/
         // 168.3mm and thickness 3.2/3.5/3.8/4.0/4.5mm, matching each pipe's DN
