@@ -40,7 +40,7 @@ Documentation = "https://github.com/daugf2527/maiyulao-cad#readme"
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "ezdxf>=1.4.0",
+    "ezdxf>=1.4.5",
     "shapely>=2",
     "networkx>=3",
     "pymupdf>=1.24.0",
