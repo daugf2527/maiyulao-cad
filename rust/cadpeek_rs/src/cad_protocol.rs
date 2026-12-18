@@ -1574,8 +1574,7 @@ pub fn extract_native_table_title_block(
                 bnf_date = Some(cell.to_string());
             }
             if let Some((kl, is_dt)) = exact_tb_label(cell) {
-                // Right-adjacent cell in same row (reject table-header-row pairs whose columns
-                // carry data rows directly beneath them, e.g. index/revision tables, #117).
+                // Right-adjacent cell in same row
                 let mut matched = false;
                 for nc in (c + 1)..row.len() {
                     let v = row[nc].trim();
@@ -1585,9 +1584,6 @@ pub fn extract_native_table_title_block(
                     if exact_tb_label(v).is_some() {
                         break;
                     }
-                    if grid_is_header_row_pair(&nt.grid, r, c, nc, exact_tb_label) {
-                        break;
-                    }
                     if !is_dt || is_valid_date_bnf(v) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
                         raw_cells.push((kl.to_string(), v.to_string()));
@@ -1595,13 +1591,8 @@ pub fn extract_native_table_title_block(
                     }
                     break;
                 }
-                // Bottom-adjacent cell `(r + 1, c)` — skip when this column holds >= 2 stacked
-                // data rows (multi-row schedule/directory list rather than a single-value title cell).
-                if !matched
-                    && r + 1 < nt.grid.len()
-                    && c < nt.grid[r + 1].len()
-                    && !grid_col_has_multi_data_rows(&nt.grid, r, c, exact_tb_label)
-                {
+                // Bottom-adjacent cell `(r + 1, c)`
+                if !matched && r + 1 < nt.grid.len() && c < nt.grid[r + 1].len() {
                     let v = nt.grid[r + 1][c].trim();
                     if !v.is_empty() && exact_tb_label(v).is_none() && (!is_dt || is_valid_date_bnf(v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
@@ -1715,8 +1706,7 @@ fn looks_like_topological_label_cell(
 
 /// Text-only shape check mirroring `looks_like_topological_label_cell`'s non-geometric
 /// constraints: short alphanumeric label-like cell (2..=12 non-space chars, not a pure
-/// number/scale/date, and containing no ASCII digits). Used to distinguish table-header rows
-/// from genuine label->value rows.
+/// number/scale/date). Used to distinguish table-header rows from genuine label->value rows.
 fn looks_like_short_label_text(raw: &str) -> bool {
     let clean = raw
         .trim()
@@ -1728,7 +1718,7 @@ fn looks_like_short_label_text(raw: &str) -> bool {
     }
     if parse_scale_bnf(clean).is_some()
         || is_valid_date_bnf(clean)
-        || clean.chars().any(|c| c.is_ascii_digit())
+        || clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'))
     {
         return false;
     }
@@ -1736,93 +1726,10 @@ fn looks_like_short_label_text(raw: &str) -> bool {
 }
 
 /// A cell is data-shaped when it carries content but is neither a canonical label nor a
-/// short label-shaped token (e.g. revision marks `A`/`1`, sheet sizes `A2+1/2`, drawing codes
-/// `WS-01`, long CJK/English descriptions).
-pub(crate) fn looks_like_data_cell_text(raw: &str, lookup: TbLabelLookup) -> bool {
+/// short label-shaped token (e.g. revision marks `A`/`1`, long descriptions, company names).
+fn looks_like_data_cell_text(raw: &str, lookup: TbLabelLookup) -> bool {
     let t = raw.trim();
-    if t.is_empty() || lookup(t).is_some() {
-        return false;
-    }
-    if t.ends_with(':') || t.ends_with('：') || t.ends_with(';') || t.ends_with('；') {
-        return false;
-    }
-    if !looks_like_short_label_text(t) {
-        return true;
-    }
-    // Unlisted descriptive body text in schedule/index columns (e.g. 5+ CJK-char drawing names
-    // or multi-word English descriptions >= 10 chars) is data, whereas 2..=4 CJK-char prompts
-    // (`施工单位`, `监理单位`) and short ASCII labels (`CLIENT`, `DRAWN BY`) remain label-shaped.
-    let non_ws: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_non_ascii = non_ws.iter().any(|c| !c.is_ascii());
-    if has_non_ascii {
-        non_ws.len() >= 5
-    } else {
-        non_ws.len() >= 10 && t.split_whitespace().count() >= 2
-    }
-}
-
-/// Count how many rows directly below `(r, c)` in a 2D table grid carry non-label data content
-/// (scanning up to `max_scan` rows below `r`, stopping only on another recognized label cell).
-pub(crate) fn grid_col_data_rows_below(
-    grid: &[Vec<String>],
-    r: usize,
-    c: usize,
-    lookup: TbLabelLookup,
-    max_scan: usize,
-) -> usize {
-    let mut count = 0usize;
-    let end = grid.len().min(r.saturating_add(1).saturating_add(max_scan));
-    for row in grid.iter().take(end).skip(r.saturating_add(1)) {
-        let Some(cell) = row.get(c) else {
-            continue;
-        };
-        let t = cell.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if lookup(t).is_some() {
-            break;
-        }
-        if looks_like_data_cell_text(t, lookup) {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// True when `(r, c)` is a column header over a multi-row data list (`>= 2` data rows beneath it
-/// in the same column), distinguishing drawing-index / schedule / revision tables from single-row
-/// stacked title-block cells (#117).
-pub(crate) fn grid_col_has_multi_data_rows(
-    grid: &[Vec<String>],
-    r: usize,
-    c: usize,
-    lookup: TbLabelLookup,
-) -> bool {
-    grid_col_data_rows_below(grid, r, c, lookup, 4) >= 2
-}
-
-/// True when two horizontally adjacent cells `(r, c)` and `(r, nc)` form adjacent column headers
-/// of a data table (both columns hold data cells beneath row `r`, #55/#117).
-pub(crate) fn grid_is_header_row_pair(
-    grid: &[Vec<String>],
-    r: usize,
-    c: usize,
-    nc: usize,
-    lookup: TbLabelLookup,
-) -> bool {
-    let immediate_both = r + 1 < grid.len()
-        && grid[r + 1]
-            .get(c)
-            .is_some_and(|s| looks_like_data_cell_text(s, lookup))
-        && grid[r + 1]
-            .get(nc)
-            .is_some_and(|s| looks_like_data_cell_text(s, lookup));
-    if immediate_both {
-        return true;
-    }
-    grid_col_data_rows_below(grid, r, c, lookup, 4) >= 2
-        && grid_col_data_rows_below(grid, r, nc, lookup, 4) >= 1
+    !t.is_empty() && lookup(t).is_none() && !looks_like_short_label_text(t)
 }
 
 fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
@@ -2678,39 +2585,6 @@ pub fn extract_pslg_title_block(
     });
 
     let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
-    let pslg_data_rows_below = |start: usize, max_steps: usize| -> usize {
-        let mut cur = start;
-        let mut count = 0usize;
-        for _ in 0..max_steps {
-            let Some(bj) = find_bottom_neighbor(cur) else {
-                break;
-            };
-            let txt = faces[bj].lines.join(" ");
-            let trimmed = txt.trim();
-            if !trimmed.is_empty() {
-                if exact_grid_tb_label(trimmed).is_some() {
-                    break;
-                }
-                if looks_like_data_cell_text(trimmed, exact_grid_tb_label) {
-                    count += 1;
-                }
-            }
-            cur = bj;
-        }
-        count
-    };
-    let is_pslg_header_row_pair = |left_fi: usize, right_fi: usize| -> bool {
-        let below_key_is_data = find_bottom_neighbor(left_fi)
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        let below_val_is_data = find_bottom_neighbor(right_fi)
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        if below_key_is_data && below_val_is_data {
-            return true;
-        }
-        pslg_data_rows_below(left_fi, 4) >= 2 && pslg_data_rows_below(right_fi, 4) >= 1
-    };
     for &fi in &ordered {
         let f = &faces[fi];
         if f.lines.is_empty() {
@@ -2721,31 +2595,16 @@ pub fn extract_pslg_title_block(
             let line = f.lines[0].trim();
             if let Some((kl, is_dt)) = exact_grid_tb_label(line) {
                 used_as_kv_face.insert(fi);
-                let mut matched_right = false;
-                let mut rejected_as_header_pair = false;
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if is_pslg_header_row_pair(fi, rj) {
-                        rejected_as_header_pair = true;
-                    } else if !v.is_empty()
-                        && !is_grid_label_or_kv(&v)
-                        && (!is_dt || is_valid_date_bnf(&v))
-                    {
+                    if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
-                        matched_right = true;
                     }
-                }
-                if !matched_right
-                    && exact_tb_label(line).is_some()
-                    && (find_right_neighbor(fi).is_none() || rejected_as_header_pair)
-                    && pslg_data_rows_below(fi, 4) < 2
-                {
+                } else if exact_tb_label(line).is_some() {
                     // An added grid-only alias at the end of a row must not steal
-                    // an unrelated value from the following row, and a multi-row list
-                    // column header (>= 2 data rows beneath it) must not promote row 1
-                    // to a sheet-level title-block field (#117).
+                    // an unrelated value from the following row.
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
@@ -2830,7 +2689,15 @@ pub fn extract_pslg_title_block(
                             // directly above data rows in their own columns. Require both
                             // bottom-neighbors to be data-shaped before rejecting, so stacked
                             // label columns (`SCALE` over `DATE`) never false-trigger.
-                            let header_row = is_pslg_header_row_pair(fi, rj);
+                            let header_row = {
+                                let below_key_is_data = find_bottom_neighbor(fi)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                let below_val_is_data = find_bottom_neighbor(rj)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                below_key_is_data && below_val_is_data
+                            };
                             if !v.is_empty() && !is_grid_label_or_kv(&v) && !header_row {
                                 fields.entry(key_str.clone()).or_insert_with(|| v.clone());
                                 raw_cells.push((key_str, v));
