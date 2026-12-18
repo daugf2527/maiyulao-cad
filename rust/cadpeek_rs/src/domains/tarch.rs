@@ -364,6 +364,23 @@ fn decode_text_height(
     stream_start: Option<i64>,
 ) -> Option<f64> {
     let up = class_name.to_ascii_uppercase();
+    if up == "TCH_MULTILEADER" {
+        // T20 multileader field layout validated on 21/21 samples of a real T20 v9
+        // drawing: the paper text height sits exactly 278 bits before the insertion
+        // point triple (consistently 3.0 in the reference drawing). The value is the
+        // final height in drawing units — model-site annotations in the reference
+        // drawing measure the same order of magnitude (2.0-3.0 units) — so unlike
+        // TCH_TEXT no annotation-scale multiplication applies.
+        let bit = point.start_bit - 278;
+        if bit < 0 {
+            return None;
+        }
+        let paper_height = read_bit_double_at(raw, bit)?;
+        if !paper_height.is_finite() || !(0.5..=500.0).contains(&paper_height) {
+            return None;
+        }
+        return Some(paper_height);
+    }
     if !(up == "TCH_TEXT" || up == "TCH_MTEXT") {
         return None;
     }
