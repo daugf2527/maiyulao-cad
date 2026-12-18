@@ -1809,12 +1809,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
     pub(crate) fn fill_contours(
         &mut self,
         contours: &[Vec<[f64; 2]>],
-        rgb: (u8, u8, u8),
-        alpha: u8,
+        rgba: (u8, u8, u8, u8),
+        blend_mode: BlendMode,
         rule: RichFillRule,
         gradient: Option<&crate::rich_ir::GradientFillMeta>,
         clip_mask: Option<&Mask>,
     ) {
+        let (red, green, blue, alpha) = rgba;
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
@@ -1858,6 +1859,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
+            paint.blend_mode = blend_mode;
             let mut used_grad = false;
             if let Some(g) = gradient {
                 if gx0 < gx1 && gy0 < gy1 {
@@ -1891,7 +1893,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 }
             }
             if !used_grad {
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+                paint.set_color(SkColor::from_rgba8(red, green, blue, alpha));
             }
             let sk_rule = match rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
@@ -2543,24 +2545,33 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     self.lut.resolve_resolved(style.color)
                 };
                 let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(contours, rgb, alpha, *fill_rule, gradient.as_deref(), clip_mask);
+                self.fill_contours(
+                    contours,
+                    (rgb.0, rgb.1, rgb.2, alpha),
+                    BlendMode::SourceOver,
+                    *fill_rule,
+                    gradient.as_deref(),
+                    clip_mask,
+                );
             }
             RichPrimitive::WipeoutMask { polygon, .. } => {
-                if !self.transparent_bg {
-                    let bg_rgb = if self.lut.theme == ThemeMode::Dark {
-                        (0, 0, 0)
-                    } else {
-                        (255, 255, 255)
-                    };
-                    self.fill_contours(
-                        std::slice::from_ref(polygon),
-                        bg_rgb,
-                        255,
-                        RichFillRule::EvenOdd,
-                        None,
-                        clip_mask,
-                    );
-                }
+                // A transparent tile has no background color to paint over
+                // previous entities. Remove their covered pixels instead.
+                let (rgba, blend_mode) = if self.transparent_bg {
+                    ((0, 0, 0, 255), BlendMode::DestinationOut)
+                } else if self.lut.theme == ThemeMode::Dark {
+                    ((0, 0, 0, 255), BlendMode::SourceOver)
+                } else {
+                    ((255, 255, 255, 255), BlendMode::SourceOver)
+                };
+                self.fill_contours(
+                    std::slice::from_ref(polygon),
+                    rgba,
+                    blend_mode,
+                    RichFillRule::EvenOdd,
+                    None,
+                    clip_mask,
+                );
             }
             RichPrimitive::RasterQuad(rq) => {
                 self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);
