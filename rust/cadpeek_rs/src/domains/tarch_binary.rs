@@ -229,6 +229,160 @@ pub fn read_string_stream(data: &[u8]) -> Option<TchStringStream> {
     })
 }
 
+/// One scanned single-byte-generation (DWG 2004/AC1018-era) bitstream string,
+/// before decoding. Tianzheng objects written into a pre-2007 container use the
+/// same object model but store strings as a `BitShort` character count followed
+/// by one byte per character (the 2007+ generation uses UTF-16LE units), inline
+/// in the object bitstream rather than in a trailing string stream. Keys are
+/// plaintext ASCII, localized values are plaintext GBK, and numbers keep the
+/// usual pair cipher.
+#[derive(Debug, Clone)]
+struct ByteStringHit {
+    start_bit: i64,
+    end_bit: i64,
+    bytes: Vec<u8>,
+}
+
+fn scan_byte_string_hits(data: &[u8]) -> Vec<ByteStringHit> {
+    let total_bits = data.len() as i64 * 8;
+    let mut hits: Vec<ByteStringHit> = Vec::new();
+    for start in 0..total_bits.saturating_sub(20) {
+        let mut pos = start;
+        let Some(len) = (|| {
+            let sel = peek_bits(data, pos, 2)?;
+            pos += 2;
+            match sel {
+                0 => {
+                    let v = peek_bits(data, pos, 16)?;
+                    pos += 16;
+                    Some(v as i64)
+                }
+                1 => {
+                    let v = peek_bits(data, pos, 8)?;
+                    pos += 8;
+                    Some(v as i64)
+                }
+                2 => Some(0),
+                _ => Some(256),
+            }
+        })() else {
+            continue;
+        };
+        if !(1..=64).contains(&len) {
+            continue;
+        }
+        if pos + len * 8 > total_bits {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        let mut ok = true;
+        for _ in 0..len {
+            let Some(b) = peek_bits(data, pos, 8) else {
+                ok = false;
+                break;
+            };
+            bytes.push(b as u8);
+            pos += 8;
+        }
+        if !ok {
+            continue;
+        }
+        let core: Vec<u8> = bytes
+            .iter()
+            .copied()
+            .skip_while(|&b| b == 0)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .skip_while(|&b| b == 0)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if core.len() < 2 {
+            continue;
+        }
+        let printable = core.iter().filter(|&&b| (32..127).contains(&b)).count();
+        let high = core.iter().filter(|&&b| b >= 0x80).count();
+        if printable + high != core.len() || printable == 0 && high < 2 {
+            continue;
+        }
+        hits.push(ByteStringHit {
+            start_bit: start,
+            end_bit: pos,
+            bytes,
+        });
+    }
+    // Overlap resolution: longer strings win; the bitstream is dense with short
+    // accidental reads inside genuine entries, while genuine entries never
+    // overlap each other. Sort descending by bit length, accept non-overlapping.
+    hits.sort_by_key(|h| -(h.end_bit - h.start_bit));
+    let mut accepted: Vec<ByteStringHit> = Vec::new();
+    for hit in hits {
+        let overlaps = accepted
+            .iter()
+            .any(|a| hit.start_bit < a.end_bit && a.start_bit < hit.end_bit);
+        if !overlaps {
+            accepted.push(hit);
+        }
+    }
+    accepted.sort_by_key(|h| h.start_bit);
+    accepted
+}
+
+fn decode_byte_string(bytes: &[u8]) -> Option<String> {
+    let core: &[u8] = {
+        let mut start = 0;
+        let mut end = bytes.len();
+        while start < end && bytes[start] == 0 {
+            start += 1;
+        }
+        while end > start && bytes[end - 1] == 0 {
+            end -= 1;
+        }
+        &bytes[start..end]
+    };
+    if core.len() < 2 {
+        return None;
+    }
+    if core.iter().all(|&b| (32..127).contains(&b)) {
+        return Some(String::from_utf8_lossy(core).to_string());
+    }
+    // Pair ciphertext: every byte carries a low-byte value of 0xC0 or more, the
+    // same shape as the 2007+ generation. The cipher reads byte pairs directly.
+    if core.len() % 2 == 0 && core.iter().all(|&b| b >= 0xc0) {
+        let as_text: String = core.iter().map(|&b| b as char).collect();
+        if crate::domains::tarch_binary::is_ciphertext(&as_text) {
+            return Some(as_text);
+        }
+    }
+    // Localized plaintext: GBK/GB18030 in the pre-2007 single-byte generation.
+    if core.iter().any(|&b| b >= 0x80) {
+        let (decoded, _, had_errors) = encoding_rs::GB18030.decode(core);
+        if !had_errors {
+            return Some(decoded.to_string());
+        }
+    }
+    None
+}
+
+/// Scan a detached pre-2007 payload for single-byte bitstream strings. Returns
+/// entries in bit order, shaped like the trailing-stream entries of the 2007+
+/// generation so the shared property/text consumers apply unchanged.
+pub fn scan_byte_strings(data: &[u8]) -> Vec<TchStringEntry> {
+    scan_byte_string_hits(data)
+        .into_iter()
+        .filter_map(|hit| {
+            let text = decode_byte_string(&hit.bytes)?;
+            Some(TchStringEntry {
+                start_bit: hit.start_bit,
+                end_bit: hit.end_bit,
+                text,
+            })
+        })
+        .collect()
+}
+
 pub fn is_ciphertext(value: &str) -> bool {
     value.len() >= 2 && value.len() % 2 == 0 && value.chars().all(|c| (c as u32) & 0xff >= 0xc0)
 }
@@ -655,7 +809,30 @@ pub fn points_from_triples(
 
 /// Decode the stable, geometry-independent part of a raw Tianzheng object payload.
 pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
-    let stream = read_string_stream(data);
+    let mut stream = read_string_stream(data);
+    // Pre-2007 containers (AC1018 and earlier) store the same object model with
+    // single-byte strings inline in the object bitstream; there is no trailing
+    // UTF-16 stream to find, so scan the payload for byte-oriented entries.
+    // The scan is only a fallback: 2007+ payloads keep their validated stream.
+    if stream.is_none() {
+        let entries = scan_byte_strings(data);
+        // Structural evidence gate: the scan only speaks for a genuine pre-2007
+        // payload when it recovers the object model's own vocabulary — a datamap
+        // marker or an upper-snake property name. Random binary reads in a
+        // stream-less 2007+ payload practically never produce those, which keeps
+        // the fallback from inventing annotations that were never there.
+        let has_evidence = entries.iter().any(|e| {
+            let t = e.text.trim();
+            t.starts_with("TDBXDATAMAP") || is_property_name(t)
+        });
+        if has_evidence {
+            stream = Some(TchStringStream {
+                start_bit: entries.first().map(|e| e.start_bit).unwrap_or(0),
+                end_bit: entries.last().map(|e| e.end_bit).unwrap_or(0),
+                entries,
+            });
+        }
+    }
     let properties = stream
         .as_ref()
         .map(|s| parse_properties(&s.entries))
