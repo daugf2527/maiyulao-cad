@@ -329,18 +329,20 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         stack: &mut Vec<String>,
         steps: &mut usize,
     ) -> (u64, usize, Option<usize>) {
-        if name.is_empty() {
-            return (0, 0, None);
-        }
-        if depth >= MAX_BLOCK_DEPTH {
-            // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
-            // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
-            return (1, 0, None);
+        match check_block_expand(depth, name, stack) {
+            BlockExpandGuard::Allow => {}
+            BlockExpandGuard::EmptyName => return (0, 0, None),
+            BlockExpandGuard::DepthExceeded => {
+                // Truncation at zero remaining depth is independent of ancestors.
+                return (1, 0, None);
+            }
+            BlockExpandGuard::CycleDetected => {
+                // An ancestor outside this subtree prevents caching a context-dependent cost.
+                let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(name));
+                return (1, 0, cycle_idx);
+            }
         }
         let key = name.to_ascii_lowercase();
-        if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
-            return (1, 0, Some(cycle_idx));
-        }
         let rem = MAX_BLOCK_DEPTH - depth;
         if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
             return (v, c, None);
@@ -1899,6 +1901,33 @@ mod tests {
         assert!(!is_plausible_dwg_magic(b"AC10"));
         assert!(!is_plausible_dwg_magic(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02]));
         assert!(!is_plausible_dwg_magic(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn block_expansion_estimate_preserves_case_folded_cycles_and_reuse() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("Cycle");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        doc.block_records.add(block).unwrap();
+
+        let mut edge = Insert::new("cYcLe", Vector3::ZERO);
+        edge.common.owner_handle = owner;
+        doc.add_entity(EntityType::Insert(edge)).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+
+        for name in ["Cycle", "cYcLe"] {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                .unwrap();
+        }
+        // Each root INSERT sees one line and a recursive child charged as INSERT + fallback.
+        assert_eq!(estimate_expanded_entities_with_clamped(&doc), (8, 8, 0));
     }
 
     #[test]
