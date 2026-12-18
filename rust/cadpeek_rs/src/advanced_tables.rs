@@ -289,24 +289,104 @@ fn detect_diagonal_headers_with_layers(
 
     let pad = tw.min(th) * 0.03;
     let mut segs = Vec::new();
-    let mut stack = Vec::new();
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for &e in ents {
-        collect_segments_in_bbox(
-            doc,
-            e,
-            layer_states,
-            "",
-            id_mat,
-            do_rot,
-            cos_a,
-            sin_a,
-            0,
-            &mut stack,
-            (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad),
-            &mut segs,
-        );
-    }
+    let clip = (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad);
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        ents,
+        layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        (),
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 256,
+            max_block_entities: 4000,
+            ..Default::default()
+        },
+        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
+            if segs.len() >= 16_384 {
+                return (cad_kernel::WalkControl::Stop, ());
+            }
+            let mat = mat4.to_affine2d();
+            let xf = |lx: f64, ly: f64| -> (f64, f64) {
+                let wx = mat[0] * lx + mat[1] * ly + mat[4];
+                let wy = mat[2] * lx + mat[3] * ly + mat[5];
+                if do_rot {
+                    rot_xy(wx, wy, cos_a, sin_a)
+                } else {
+                    (wx, wy)
+                }
+            };
+            let mut push_if_inside = |p0: (f64, f64), p1: (f64, f64)| {
+                let smin_x = p0.0.min(p1.0);
+                let smin_y = p0.1.min(p1.1);
+                let smax_x = p0.0.max(p1.0);
+                let smax_y = p0.1.max(p1.1);
+                if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
+                    return;
+                }
+                segs.push((p0, p1));
+            };
+            match e {
+                EntityType::Line(ln) => {
+                    push_if_inside(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
+                }
+                EntityType::LwPolyline(lp) => {
+                    let n = lp.vertices.len();
+                    if n >= 2 {
+                        let count = if lp.is_closed { n } else { n - 1 };
+                        for i in 0..count {
+                            let v0 = &lp.vertices[i];
+                            let v1 = &lp.vertices[(i + 1) % n];
+                            if v0.bulge.abs() > 0.05 {
+                                continue;
+                            }
+                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                                lp.normal,
+                                v0.location.x,
+                                v0.location.y,
+                                lp.elevation,
+                            );
+                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                                lp.normal,
+                                v1.location.x,
+                                v1.location.y,
+                                lp.elevation,
+                            );
+                            push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
+                        }
+                    }
+                }
+                EntityType::Polyline2D(p2) => {
+                    let n = p2.vertices.len();
+                    if n >= 2 {
+                        let count = if p2.flags.is_closed() { n } else { n - 1 };
+                        for i in 0..count {
+                            let v0 = &p2.vertices[i];
+                            let v1 = &p2.vertices[(i + 1) % n];
+                            if v0.bulge.abs() > 0.05 {
+                                continue;
+                            }
+                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                                p2.normal,
+                                v0.location.x,
+                                v0.location.y,
+                                p2.elevation,
+                            );
+                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                                p2.normal,
+                                v1.location.x,
+                                v1.location.y,
+                                p2.elevation,
+                            );
+                            push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (cad_kernel::WalkControl::Continue, ())
+        },
+    );
     if segs.is_empty() {
         return None;
     }
@@ -375,153 +455,7 @@ fn infer_corner_cell_bbox(
     (tx0, cy0.max(ty0), cx1.min(tx1), ty1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_segments_in_bbox(
-    doc: &CadDocument,
-    e: &EntityType,
-    layer_states: &HashMap<String, LayerState>,
-    parent_layer: &str,
-    mat: [f64; 6],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-    depth: usize,
-    stack: &mut Vec<String>,
-    clip: (f64, f64, f64, f64),
-    out: &mut Vec<((f64, f64), (f64, f64))>,
-) {
-    if out.len() >= 16_384 {
-        return;
-    }
-    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-    if e.common().invisible
-        || !layer_states
-            .get(&eff_ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    {
-        return;
-    }
-    let xf = |lx: f64, ly: f64| -> (f64, f64) {
-        let wx = mat[0] * lx + mat[1] * ly + mat[4];
-        let wy = mat[2] * lx + mat[3] * ly + mat[5];
-        if do_rot {
-            rot_xy(wx, wy, cos_a, sin_a)
-        } else {
-            (wx, wy)
-        }
-    };
-    let mut push_if_inside = |p0: (f64, f64), p1: (f64, f64)| {
-        let smin_x = p0.0.min(p1.0);
-        let smin_y = p0.1.min(p1.1);
-        let smax_x = p0.0.max(p1.0);
-        let smax_y = p0.1.max(p1.1);
-        if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
-            return;
-        }
-        out.push((p0, p1));
-    };
 
-    match e {
-        EntityType::Line(ln) => {
-            push_if_inside(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
-        }
-        EntityType::LwPolyline(lp) => {
-            let n = lp.vertices.len();
-            if n >= 2 {
-                let count = if lp.is_closed { n } else { n - 1 };
-                for i in 0..count {
-                    let v0 = &lp.vertices[i];
-                    let v1 = &lp.vertices[(i + 1) % n];
-                    if v0.bulge.abs() > 0.05 {
-                        continue;
-                    }
-                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                        lp.normal,
-                        v0.location.x,
-                        v0.location.y,
-                        lp.elevation,
-                    );
-                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                        lp.normal,
-                        v1.location.x,
-                        v1.location.y,
-                        lp.elevation,
-                    );
-                    push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                }
-            }
-        }
-        EntityType::Polyline2D(p2) => {
-            let n = p2.vertices.len();
-            if n >= 2 {
-                let count = if p2.flags.is_closed() { n } else { n - 1 };
-                for i in 0..count {
-                    let v0 = &p2.vertices[i];
-                    let v1 = &p2.vertices[(i + 1) % n];
-                    if v0.bulge.abs() > 0.05 {
-                        continue;
-                    }
-                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                        p2.normal,
-                        v0.location.x,
-                        v0.location.y,
-                        p2.elevation,
-                    );
-                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                        p2.normal,
-                        v1.location.x,
-                        v1.location.y,
-                        p2.elevation,
-                    );
-                    push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                }
-            }
-        }
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                != cad_kernel::BlockExpandGuard::Allow
-            {
-                return;
-            }
-            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                if br.entity_handles.len() <= 4000 {
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        cad_kernel::block_base_point(doc, &ins.block_name),
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
-                    stack.push(ins.block_name.clone());
-                    for cell in cells.into_iter().take(256) {
-                        let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                collect_segments_in_bbox(
-                                    doc,
-                                    be,
-                                    layer_states,
-                                    eff_ly,
-                                    cur,
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                    depth + 1,
-                                    stack,
-                                    clip,
-                                    out,
-                                );
-                            }
-                        }
-                    }
-                    stack.pop();
-                }
-            }
-        }
-        _ => {}
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 2. Multi-Column Wrapped Long-Table Stitcher (跨栏长表)
@@ -871,80 +805,31 @@ pub fn extract_ole_tables_for_layout_rs(
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut out = Vec::new();
-    let mut stack = Vec::new();
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for e in ents {
-        collect_ole_tables_rec(
-            doc,
-            &decode_ctx,
-            e,
-            layer_states,
-            "",
-            id_mat,
-            0,
-            &mut stack,
-            &mut out,
-        );
-    }
-    out
-}
-
-fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> [f64; 4] {
-    let corners = [
-        (bb_min.0, bb_min.1),
-        (bb_max.0, bb_min.1),
-        (bb_max.0, bb_max.1),
-        (bb_min.0, bb_max.1),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (lx, ly) in corners {
-        let wx = mat[0] * lx + mat[1] * ly + mat[4];
-        let wy = mat[2] * lx + mat[3] * ly + mat[5];
-        xmin = xmin.min(wx);
-        ymin = ymin.min(wy);
-        xmax = xmax.max(wx);
-        ymax = ymax.max(wy);
-    }
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_ole_tables_rec(
-    doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-    e: &EntityType,
-    layer_states: &HashMap<String, LayerState>,
-    parent_layer: &str,
-    mat: [f64; 6],
-    depth: usize,
-    stack: &mut Vec<String>,
-    out: &mut Vec<OleTableItem>,
-) {
-    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-    if e.common().invisible
-        || !layer_states
-            .get(&eff_ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    {
-        return;
-    }
-    match e {
-        EntityType::Ole2Frame(ole) => {
+    cad_kernel::walk_entity_dag_with_mat4(
+        doc,
+        &ents,
+        layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 256,
+            ..Default::default()
+        },
+        &mut |_d, e, mat4, eff_ly, _depth| {
+            let EntityType::Ole2Frame(ole) = e else {
+                return;
+            };
+            let mat = mat4.to_affine2d();
             let bb = ole.bounding_box();
             let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
             let layer = eff_ly.to_string();
             let raw_payload_for_type = ole.encoded_payload();
-    let app_raw = if ole.source_application.trim().is_empty() {
-        acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
-    } else {
-        ole.source_application.clone()
-    };
-    let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, decode_ctx);
+            let app_raw = if ole.source_application.trim().is_empty() {
+                acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
+            } else {
+                ole.source_application.clone()
+            };
+            let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, &decode_ctx);
 
             if ole.ole_object_type == OleObjectType::Link {
                 out.push(unreadable_ole_item(layer, src_app, bbox));
@@ -953,7 +838,7 @@ fn collect_ole_tables_rec(
 
             let raw_payload = ole.encoded_payload();
             let payload = unwrap_ole_frame_payload(&raw_payload);
-            let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, decode_ctx);
+            let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, &decode_ctx);
             if sheets.is_empty() {
                 match extract_ole_visual_fallback(ole) {
                     Some(OleVisualPayload::Raster(_)) => {
@@ -1015,45 +900,32 @@ fn collect_ole_tables_rec(
                     });
                 }
             }
-        }
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                != cad_kernel::BlockExpandGuard::Allow
-            {
-                return;
-            }
-            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                    ins,
-                    cad_kernel::block_base_point(doc, &ins.block_name),
-                    None,
-                    cad_kernel::MAX_MINSERT_DIM,
-                );
-                stack.push(ins.block_name.clone());
-                for cell in cells.into_iter().take(256) {
-                    let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                    for &bh in &br.entity_handles {
-                        if let Some(be) = doc.get_entity(bh) {
-                            collect_ole_tables_rec(
-                                doc,
-                                decode_ctx,
-                                be,
-                                layer_states,
-                                eff_ly,
-                                cur,
-                                depth + 1,
-                                stack,
-                                out,
-                            );
-                        }
-                    }
-                }
-                stack.pop();
-            }
-        }
-        _ => {}
+        },
+    );
+    out
+}
+
+fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> [f64; 4] {
+    let corners = [
+        (bb_min.0, bb_min.1),
+        (bb_max.0, bb_min.1),
+        (bb_max.0, bb_max.1),
+        (bb_min.0, bb_max.1),
+    ];
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for (lx, ly) in corners {
+        let wx = mat[0] * lx + mat[1] * ly + mat[4];
+        let wy = mat[2] * lx + mat[3] * ly + mat[5];
+        xmin = xmin.min(wx);
+        ymin = ymin.min(wy);
+        xmax = xmax.max(wx);
+        ymax = ymax.max(wy);
     }
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
 }
 
 fn unreadable_ole_item(layer: String, source_application: String, bbox: [f64; 4]) -> OleTableItem {

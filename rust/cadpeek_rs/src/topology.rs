@@ -712,82 +712,46 @@ pub(crate) fn audit_doc_filtered_with_source(
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
     let mut dim_geom_records: Vec<crate::dim_audit::DimGeomRecord> = Vec::new();
-    let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
-        ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
-    while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
-        if e.common().invisible {
-            continue;
-        }
-        let raw_ly = cad_kernel::effective_child_layer(
-            &e.common().layer,
-            parent_ly.as_deref().unwrap_or(""),
-            depth,
-        );
-        let ly = if raw_ly.is_empty() {
-            "0".to_string()
-        } else {
-            raw_ly.to_string()
-        };
-        if !layer_states
-            .get(&ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        match e {
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                if crate::check_block_expand(depth, &ins.block_name, &ancestors)
-                    != crate::BlockExpandGuard::Allow
-                {
-                    continue;
-                }
-                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        base_pt,
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        &ents,
+        &layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        1.0_f64,
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 256,
+            ..Default::default()
+        },
+        &mut |doc, e, mat4, raw_ly, _depth, sc_avg| {
+            let ly = if raw_ly.is_empty() {
+                "0".to_string()
+            } else {
+                raw_ly.to_string()
+            };
+            let mat = mat4.to_affine2d();
+            match e {
+                other if cad_kernel::is_insert(other) => {
+                    let ins = cad_kernel::as_insert(other).unwrap();
                     let nsc = sc_avg * (0.5 * (ins.x_scale().abs() + ins.y_scale().abs()));
-                    let mut next_ancestors = ancestors;
-                    next_ancestors.push(ins.block_name.clone());
-                    for cell in cells.into_iter().take(256) {
-                        let nmat = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                stack_mats.push((
-                                    be,
-                                    nmat,
-                                    nsc,
-                                    depth + 1,
-                                    Some(ly.clone()),
-                                    next_ancestors.clone(),
-                                ));
-                            }
+                    return (cad_kernel::WalkControl::Continue, nsc);
+                }
+                EntityType::Dimension(d) => {
+                    if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
+                        return (cad_kernel::WalkControl::Continue, sc_avg);
+                    }
+                    let base = d.base();
+                    let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) else {
+                        return (cad_kernel::WalkControl::Continue, sc_avg);
+                    };
+                    let wx = mat[0] * mw_x + mat[1] * mw_y + mat[4];
+                    let wy = mat[2] * mw_x + mat[3] * mw_y + mat[5];
+                    let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                    if let Some(nb) = norm_bbox {
+                        if rx < nb[0] || rx > nb[2] || ry < nb[1] || ry > nb[3] {
+                            return (cad_kernel::WalkControl::Continue, sc_avg);
                         }
                     }
-                }
-            }
-            EntityType::Dimension(d) => {
-                if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
-                    continue;
-                }
-                let base = d.base();
-                let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) else {
-                    continue;
-                };
-                let wx = mat[0] * mw_x + mat[1] * mw_y + mat[4];
-                let wy = mat[2] * mw_x + mat[3] * mw_y + mat[5];
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                if let Some(nb) = norm_bbox {
-                    if rx < nb[0] || rx > nb[2] || ry < nb[1] || ry > nb[3] {
-                        continue;
-                    }
-                }
                 total_dims += 1;
                 let h_hex = format!("{:X}", e.common().handle.value());
                 // Compute true directional scale factor `||M * d||_2` along the dimension's measurement
@@ -921,10 +885,12 @@ pub(crate) fn audit_doc_filtered_with_source(
                         is_explicit_override: is_explicit,
                     });
                 }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    }
+            (cad_kernel::WalkControl::Continue, sc_avg)
+        },
+    );
 
     // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
     let std_scales = [

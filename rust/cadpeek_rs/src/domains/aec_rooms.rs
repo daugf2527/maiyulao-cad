@@ -621,14 +621,13 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         e: &EntityType,
         layer_states: &HashMap<String, crate::LayerState>,
         selected: &std::collections::HashSet<String>,
-        parent_layer: &str,
+        vis_ly: &str,
         in_opening_block: bool,
         mat: [f64; 6],
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
         depth: usize,
-        stack: &mut Vec<String>,
         w_min: f64,
         g_min: f64,
         g_max: f64,
@@ -640,17 +639,8 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         opening_hints: &mut Vec<OpeningHint>,
         room_texts: &mut Vec<RoomText>,
         island_polys: &mut Vec<(Vec<[f64; 2]>, bool)>,
-    ) {
+    ) -> bool {
         let raw_ly = e.common().layer.as_str();
-        let vis_ly = cad_kernel::effective_child_layer(raw_ly, parent_layer, depth);
-        if e.common().invisible
-            || !layer_states
-                .get(&vis_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
         let layer = if in_opening_block && depth > 0 && (raw_ly.is_empty() || raw_ly == "0") {
             "DOOR".to_string()
         } else {
@@ -658,7 +648,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         };
         let on_layer = selected.is_empty() || selected.contains(&layer.to_ascii_lowercase());
         if !on_layer && !cad_kernel::is_insert(e) {
-            return;
+            return in_opening_block;
         }
         let xform = |x: f64, y: f64| -> [f64; 2] {
             let wx = mat[0] * x + mat[1] * y + mat[4];
@@ -813,7 +803,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                         b: xform(pair[1][0], pair[1][1]),
                         layer: layer.clone(), is_wall_layer: true, from_line: false, curved_wall: true,
                     }));
-                    return;
+                    return in_opening_block;
                 }
                 if r >= g_min * 0.4 && r <= g_max * 1.25 && (25.0..=190.0).contains(&sweep_deg) {
                     door_arcs.push(DoorArc {
@@ -875,92 +865,55 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                         bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
                     });
                 }
-                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                    != cad_kernel::BlockExpandGuard::Allow
-                {
-                    return;
-                }
-                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        cad_kernel::block_base_point(doc, &ins.block_name),
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
-                    // If this INSERT is a door/window block, still scan its arcs for door swings
-                    // but do NOT push its internal door leaf strokes as wall segments.
-                    stack.push(ins.block_name.clone());
-                    let next_in_opening = in_opening_block || is_open_blk;
-                    for cell in cells.into_iter().take(256) {
-                        let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                visit_aec_entity(
-                                    doc,
-                                    decode_ctx,
-                                    be,
-                                    layer_states,
-                                    selected,
-                                    vis_ly,
-                                    next_in_opening,
-                                    cur,
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                    depth + 1,
-                                    stack,
-                                    w_min,
-                                    g_min,
-                                    g_max,
-                                    min_island_area,
-                                    max_island_area,
-                                    all_segs,
-                                    col_segs,
-                                    door_arcs,
-                                    opening_hints,
-                                    room_texts,
-                                    island_polys,
-                                );
-                            }
-                        }
-                    }
-                    stack.pop();
-                }
+                // Propagate `in_opening_block` to nested children via `walk_entity_dag_with_ctx`
+                // so door/window arcs are scanned while internal door leaf strokes stay excluded.
+                return in_opening_block || is_open_blk;
             }
             _ => {}
         }
+        in_opening_block
     }
 
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack = Vec::with_capacity(8);
-    for &e in &ents {
-        visit_aec_entity(
-            doc,
-            &decode_ctx,
-            e,
-            &layer_states,
-            selected,
-            "",
-            false,
-            id_mat,
-            do_rot,
-            cos_a,
-            sin_a,
-            0,
-            &mut stack,
-            w_min,
-            g_min,
-            g_max,
-            min_island_area_cad,
-            max_island_area_cad,
-            &mut all_segs,
-            &mut col_segs,
-            &mut door_arcs,
-            &mut opening_hints,
-            &mut room_texts,
-            &mut island_polys,
-        );
-    }
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        &ents,
+        &layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        false,
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 256,
+            ..Default::default()
+        },
+        &mut |d, e, mat4, eff_ly, depth, in_opening_block| {
+            let next_in_opening = visit_aec_entity(
+                d,
+                &decode_ctx,
+                e,
+                &layer_states,
+                selected,
+                eff_ly,
+                in_opening_block,
+                mat4.to_affine2d(),
+                do_rot,
+                cos_a,
+                sin_a,
+                depth,
+                w_min,
+                g_min,
+                g_max,
+                min_island_area_cad,
+                max_island_area_cad,
+                &mut all_segs,
+                &mut col_segs,
+                &mut door_arcs,
+                &mut opening_hints,
+                &mut room_texts,
+                &mut island_polys,
+            );
+            (cad_kernel::WalkControl::Continue, next_in_opening)
+        },
+    );
 
     // Also incorporate native TArch walls/openings if decoded (reusing caller's predecoded report when provided)
     let owned_tarch;

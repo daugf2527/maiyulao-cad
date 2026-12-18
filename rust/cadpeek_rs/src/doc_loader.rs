@@ -1739,20 +1739,6 @@ pub fn rot_xy(x: f64, y: f64, cos_a: f64, sin_a: f64) -> (f64, f64) {
     (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
 }
 
-/// Canonical 2D affine matrix composition for an `Insert` entity inside a parent `[a, b, c, d, tx, ty]`
-/// frame, delegated directly to the single SE(3) `transform::Mat4` chain.
-#[inline]
-pub(crate) fn compose_insert_mat_2d(
-    parent: [f64; 6],
-    ins: &acadrust::entities::Insert,
-    doc: &CadDocument,
-) -> [f64; 6] {
-    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-    crate::transform::Mat4::from_affine2d(parent)
-        .child_insert_matrix(ins, base_pt, 0, 0, None)
-        .to_affine2d()
-}
-
 /// Compute scale-adaptive GD&T `TOLERANCE` (FCF) text height from `$DIMTXT * $DIMSCALE`
 /// (falling back to `$INSUNITS`-scaled 2.5 mm without any hardcoded millimeter floor).
 #[inline]

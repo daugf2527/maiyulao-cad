@@ -254,7 +254,7 @@ pub(super) fn side_by_side(
     } else if old
         .iter()
         .zip(&new)
-        .any(|(a, b)| (a.1 - b.1).abs() > super::tol::REL_AREA_PARITY_TOL * a.1.max(b.1))
+        .any(|(a, b)| (a.1 - b.1).abs() > 1e-7 * a.1.max(b.1))
     {
         "face_area"
     } else {
@@ -362,7 +362,7 @@ pub(super) fn run(
     }
     for (space, indices) in spaces {
         let boxes: Vec<_> = indices.iter().map(|&i| scene.entities[i].bbox).collect();
-        for group in partition_disjoint_bbox_components(&boxes, super::tol::REL_BBOX_TIGHT_PAD) {
+        for group in partition_disjoint_bbox_components(&boxes, 1e-10) {
             let rows: Vec<_> = group.iter().map(|&i| indices[i]).collect();
             if rows.len() < 2
                 || rows

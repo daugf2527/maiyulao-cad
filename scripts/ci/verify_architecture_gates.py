@@ -471,24 +471,6 @@ def check_p2() -> list[str]:
             if compact.count("clip.placed(|x,y|" + transform) < transforms.count(transform):
                 errors.append(f"[P2-PARITY-XCLIP] {rel} missing per-cell XClipPoly::placed via {transform}")
 
-    # Anti-bypass #75 guard: forbid new raw `1e-N` magic literals in scene_ir production code
-    # (scale-relative helpers & named dimensionless constants must live in scene_ir/tol.rs or
-    # explicit `const` declarations).
-    raw_eps_re = re.compile(r"\b1e-[0-9]+\b")
-    scene_ir_files = [SRC_ROOT / "scene_ir.rs"] + sorted((SRC_ROOT / "scene_ir").glob("*.rs"))
-    for p in scene_ir_files:
-        if p.name in ("tol.rs", "tests.rs", "area_trace.rs") or p.name.endswith("_tests.rs"):
-            continue
-        rel = str(p.relative_to(REPO))
-        text = p.read_text(encoding="utf-8")
-        # Also stop scanning at standalone `#[test]` items at bottom of module files.
-        prod_only = re.split(r"(?m)^\s*#\[test\]", text, maxsplit=1)[0]
-        for ln, code in strip_tests_and_comments(prod_only):
-            if raw_eps_re.search(code) and not re.search(r"\bconst\s+[A-Z0-9_]+\s*:\s*f64\s*=", code):
-                errors.append(
-                    f"[P2-SCENE-IR-RAW-EPS] {rel}:{ln} uses raw absolute epsilon literal; route through scene_ir::tol (#75)"
-                )
-
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)

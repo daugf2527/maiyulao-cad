@@ -100,203 +100,128 @@ pub(crate) fn extract_grid_tables_rs(
     let mut ortho_segs: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
     let mut oblique_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_ortho_recursive(
-        doc: &CadDocument,
-        e: &EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        parent_mat: [f64; 6],
-        parent_layer: &str,
-        default_min_len: f64,
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-        depth: usize,
-        stack: &mut Vec<String>,
-        text_filter: Option<(&RTree<[f64; 2]>, f64, f64)>,
-        out: &mut Vec<((f64, f64), (f64, f64), bool)>,
-        out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
-    ) {
-        if out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
-            return;
-        }
-        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        let min_len = text_filter.map(|(_, _, ml)| ml).unwrap_or(default_min_len);
-        let xf = |lx: f64, ly: f64| -> (f64, f64) {
-            let wx = parent_mat[0] * lx + parent_mat[1] * ly + parent_mat[4];
-            let wy = parent_mat[2] * lx + parent_mat[3] * ly + parent_mat[5];
-            if do_rot {
-                rot_xy(wx, wy, cos_a, sin_a)
-            } else {
-                (wx, wy)
-            }
-        };
-        let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
-            if out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT { return; }
-            let dx = (p1.0 - p0.0).abs();
-            let dy = (p1.1 - p0.1).abs();
-            let len = dx.hypot(dy);
-            if len < min_len {
-                return;
-            }
-            let is_h = dy <= len * 0.015 && dx >= min_len;
-            let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
-            if let Some((ttree, pad, _)) = text_filter {
-                let env = AABB::from_corners(
-                    [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
-                    [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
-                );
-                if ttree.locate_in_envelope_intersecting(env).next().is_none() {
-                    return;
-                }
-            }
-            if !is_h && !is_v {
-                out_oblique.push((p0, p1));
-                return;
-            }
-            if is_h {
-                let y = 0.5 * (p0.1 + p1.1);
-                out.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
-            } else {
-                let x = 0.5 * (p0.0 + p1.0);
-                out.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
-            }
-        };
-        match e {
-            EntityType::Line(ln) => {
-                push_seg(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
-            }
-            EntityType::LwPolyline(lp) => {
-                let n = lp.vertices.len();
-                if n >= 2 && (text_filter.is_none() || n <= 16) {
-                    let count = if lp.is_closed { n } else { n - 1 };
-                    for i in 0..count {
-                        let v0 = &lp.vertices[i];
-                        let v1 = &lp.vertices[(i + 1) % n];
-                        if v0.bulge.abs() > 0.05 {
-                            continue;
-                        }
-                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                            lp.normal,
-                            v0.location.x,
-                            v0.location.y,
-                            lp.elevation,
-                        );
-                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                            lp.normal,
-                            v1.location.x,
-                            v1.location.y,
-                            lp.elevation,
-                        );
-                        push_seg(xf(ox0, oy0), xf(ox1, oy1));
-                    }
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                let n = p2.vertices.len();
-                if n >= 2 && (text_filter.is_none() || n <= 16) {
-                    let count = if p2.flags.is_closed() { n } else { n - 1 };
-                    for i in 0..count {
-                        let v0 = &p2.vertices[i];
-                        let v1 = &p2.vertices[(i + 1) % n];
-                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                            p2.normal,
-                            v0.location.x,
-                            v0.location.y,
-                            p2.elevation,
-                        );
-                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                            p2.normal,
-                            v1.location.x,
-                            v1.location.y,
-                            p2.elevation,
-                        );
-                        push_seg(xf(ox0, oy0), xf(ox1, oy1));
-                    }
-                }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                    != cad_kernel::BlockExpandGuard::Allow
-                {
-                    return;
-                }
-                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                    if br.entity_handles.len() <= 4000 {
-                        let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                            * (cad_kernel::MAX_MINSERT_DIM as usize);
-                        let (cells, _) = cad_kernel::expand_insert_cells_se3_capped(
-                            ins,
-                            cad_kernel::block_base_point(doc, &ins.block_name),
-                            None,
-                            cad_kernel::MAX_MINSERT_DIM,
-                            max_cells,
-                        );
-                        stack.push(ins.block_name.clone());
-                        for cell in cells {
-                            let next_mat = cad_kernel::compose_mat2d(parent_mat, cell.mat2d());
-                            for &bh in &br.entity_handles {
-                                if let Some(be) = doc.get_entity(bh) {
-                                    collect_ortho_recursive(
-                                        doc,
-                                        be,
-                                        layer_states,
-                                        next_mat,
-                                        eff_ly,
-                                        default_min_len,
-                                        do_rot,
-                                        cos_a,
-                                        sin_a,
-                                        depth + 1,
-                                        stack,
-                                        text_filter,
-                                        out,
-                                        out_oblique,
-                                    );
-                                }
-                            }
-                        }
-                        stack.pop();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     // One extra qualifying segment distinguishes overflow from a full, complete table.
     const SEGMENT_LIMIT: usize = 120_000;
     let tf_ref = text_tree_opt.as_ref().map(|(t, p, ml)| (t, *p, *ml));
-    let mut ortho_stack: Vec<String> = Vec::new();
-    for &e in ents {
-        collect_ortho_recursive(
-            doc,
-            e,
-            layer_states,
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            "",
-            min_seg_len,
-            do_rot,
-            cos_a,
-            sin_a,
-            0,
-            &mut ortho_stack,
-            tf_ref,
-            &mut ortho_segs,
-            &mut oblique_segs,
-        );
-        if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
-            return (Vec::new(), 0, true, Some("segment_budget_exhausted".into()));
-        }
+    let min_len = tf_ref.map(|(_, _, ml)| ml).unwrap_or(min_seg_len);
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        ents,
+        layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        (),
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_block_entities: 4000,
+            ..Default::default()
+        },
+        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
+            if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
+                return (cad_kernel::WalkControl::Stop, ());
+            }
+            let parent_mat = mat4.to_affine2d();
+            let xf = |lx: f64, ly: f64| -> (f64, f64) {
+                let wx = parent_mat[0] * lx + parent_mat[1] * ly + parent_mat[4];
+                let wy = parent_mat[2] * lx + parent_mat[3] * ly + parent_mat[5];
+                if do_rot {
+                    rot_xy(wx, wy, cos_a, sin_a)
+                } else {
+                    (wx, wy)
+                }
+            };
+            let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
+                if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
+                    return;
+                }
+                let dx = (p1.0 - p0.0).abs();
+                let dy = (p1.1 - p0.1).abs();
+                let len = dx.hypot(dy);
+                if len < min_len {
+                    return;
+                }
+                let is_h = dy <= len * 0.015 && dx >= min_len;
+                let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
+                if let Some((ttree, pad, _)) = tf_ref {
+                    let env = AABB::from_corners(
+                        [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
+                        [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
+                    );
+                    if ttree.locate_in_envelope_intersecting(env).next().is_none() {
+                        return;
+                    }
+                }
+                if !is_h && !is_v {
+                    oblique_segs.push((p0, p1));
+                    return;
+                }
+                if is_h {
+                    let y = 0.5 * (p0.1 + p1.1);
+                    ortho_segs.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
+                } else {
+                    let x = 0.5 * (p0.0 + p1.0);
+                    ortho_segs.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
+                }
+            };
+            match e {
+                EntityType::Line(ln) => {
+                    push_seg(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
+                }
+                EntityType::LwPolyline(lp) => {
+                    let n = lp.vertices.len();
+                    if n >= 2 && (tf_ref.is_none() || n <= 16) {
+                        let count = if lp.is_closed { n } else { n - 1 };
+                        for i in 0..count {
+                            let v0 = &lp.vertices[i];
+                            let v1 = &lp.vertices[(i + 1) % n];
+                            if v0.bulge.abs() > 0.05 {
+                                continue;
+                            }
+                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                                lp.normal,
+                                v0.location.x,
+                                v0.location.y,
+                                lp.elevation,
+                            );
+                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                                lp.normal,
+                                v1.location.x,
+                                v1.location.y,
+                                lp.elevation,
+                            );
+                            push_seg(xf(ox0, oy0), xf(ox1, oy1));
+                        }
+                    }
+                }
+                EntityType::Polyline2D(p2) => {
+                    let n = p2.vertices.len();
+                    if n >= 2 && (tf_ref.is_none() || n <= 16) {
+                        let count = if p2.flags.is_closed() { n } else { n - 1 };
+                        for i in 0..count {
+                            let v0 = &p2.vertices[i];
+                            let v1 = &p2.vertices[(i + 1) % n];
+                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                                p2.normal,
+                                v0.location.x,
+                                v0.location.y,
+                                p2.elevation,
+                            );
+                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                                p2.normal,
+                                v1.location.x,
+                                v1.location.y,
+                                p2.elevation,
+                            );
+                            push_seg(xf(ox0, oy0), xf(ox1, oy1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (cad_kernel::WalkControl::Continue, ())
+        },
+    );
+    if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
+        return (Vec::new(), 0, true, Some("segment_budget_exhausted".into()));
     }
     if ortho_segs.len() < 3 && oblique_segs.len() < 6 {
         return (Vec::new(), 0, false, None);
@@ -1676,6 +1601,15 @@ pub(crate) fn score_title_block_candidate_unified(
         None
     };
 
+    let grid_structure = crate::cad_protocol::classify_grid_structure(
+        tb_grid,
+        gt_opt.map(|gt| gt.cells.as_slice()),
+        crate::cad_protocol::exact_grid_tb_label,
+    );
+    if grid_structure.is_pure_columnar_record_table {
+        return None;
+    }
+
     let mut best: Option<(TitleCandidate, f64, f64)> = None;
     for (r, c, rs, cs, area_ratio, hint_h, txt) in cells {
         let trimmed = txt.trim();
@@ -1791,21 +1725,12 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
-        // 6. Multi-row column-header rejection (#117): an unmerged cell sitting directly above
-        //    >= 2 aligned data rows in the same column (e.g. drawing-index / schedule table
-        //    headers such as `图纸规格`, `备注`, `SHEET SIZE`) is a column header, never a
-        //    sheet drawing title.
-        if rs == 1
-            && cs == 1
-            && crate::cad_protocol::grid_col_has_multi_data_rows(
-                tb_grid,
-                r,
-                c,
-                crate::cad_protocol::exact_grid_tb_label,
-            )
-        {
+        // 6. Columnar record band rejection (#117): cells belonging to a homogeneous multi-row
+        //    columnar record band (e.g. an attached revision/schedule/index table) are never
+        //    sheet-level drawing title candidates.
+        if rs == 1 && cs == 1 && grid_structure.row_in_columnar_band(r) {
             score -= 4.5;
-            reasons.push("penalize_column_header_above_data_rows".to_string());
+            reasons.push("penalize_columnar_record_band".to_string());
         }
 
         // Clean whitespace inside candidate text while preserving meaningful spaces;
@@ -1883,6 +1808,14 @@ pub(crate) fn extract_title_block_rs(
         if !covers_most_of_bbox && in_center_only {
             continue;
         }
+        let gt_struct = crate::cad_protocol::classify_grid_structure(
+            &gt.grid,
+            Some(gt.cells.as_slice()),
+            crate::cad_protocol::exact_grid_tb_label,
+        );
+        if gt_struct.is_pure_columnar_record_table {
+            continue;
+        }
         let sc = if !ablated {
             let kw = crate::cad_protocol::count_tb_label_hits_via_hook(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
@@ -1944,10 +1877,18 @@ pub(crate) fn extract_title_block_rs(
 
     let mut tb_grid: Vec<Vec<String>> = Vec::new();
     if let Some(gt) = best_gt {
+        let gt_structure = crate::cad_protocol::classify_grid_structure(
+            &gt.grid,
+            Some(gt.cells.as_slice()),
+            exact_key_label,
+        );
         tb_bbox = gt.bbox;
         raw_rows = gt.rows.clone();
         tb_grid = gt.grid.clone();
         for r_idx in 0..gt.grid.len() {
+            if gt_structure.row_in_columnar_band(r_idx) {
+                continue;
+            }
             let row = &gt.grid[r_idx];
             let mut c = 0usize;
             while c < row.len() {
@@ -2017,7 +1958,7 @@ pub(crate) fn extract_title_block_rs(
                         if is_any_key_label(v) {
                             break;
                         }
-                        if crate::cad_protocol::grid_is_header_row_pair(
+                        if crate::cad_protocol::is_stacked_grid_header_pair(
                             &gt.grid,
                             r_idx,
                             c,
@@ -2034,19 +1975,13 @@ pub(crate) fn extract_title_block_rs(
                         filled_left = true;
                         break;
                     }
-                    // Only canonical labels may borrow a value vertically. A grid-only
-                    // alias at a row end is not evidence of a stacked form, and a multi-row
-                    // list column header (>= 2 data rows beneath it) must not steal row 1 (#117).
+                    // Only canonical labels may borrow a value vertically, and never across a
+                    // multi-row columnar record band.
                     if !filled_left
                         && r_idx + 1 < gt.grid.len()
                         && c < gt.grid[r_idx + 1].len()
                         && cad_protocol::exact_tb_label(cell_txt).is_some()
-                        && !crate::cad_protocol::grid_col_has_multi_data_rows(
-                            &gt.grid,
-                            r_idx,
-                            c,
-                            exact_key_label,
-                        )
+                        && !gt_structure.row_in_columnar_band(r_idx + 1)
                         && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
                     {
                         let below = gt.grid[r_idx + 1][c].trim();

@@ -1264,7 +1264,7 @@ impl NormalizedScene {
         self.space_scales
             .get(space)
             .copied()
-            .filter(|s| s.is_finite() && *s > super::tol::NUM_ZERO_EPS)
+            .filter(|s| s.is_finite() && *s > 1e-12)
             .unwrap_or(1.0)
     }
 

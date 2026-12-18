@@ -1356,14 +1356,12 @@ pub fn extract_pmi_from_doc(
         decode_ctx: &crate::decode_ctx::DocDecodeCtx,
         e: &EntityType,
         layer_states: &std::collections::HashMap<String, crate::LayerState>,
-        parent_layer: &str,
+        eff_ly: &str,
         mat: [f64; 6], // [a, b, c, d, tx, ty]
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
         insunits_to_mm: Option<f64>,
-        depth: usize,
-        stack: &mut Vec<String>,
         space: &mut McadLayoutSpace,
         proxy_entities_decoded: &mut usize,
     ) {
@@ -1375,16 +1373,6 @@ pub fn extract_pmi_from_doc(
         let stroke_segs = &mut space.stroke_segs;
         let extracted_dims = &mut space.extracted_dims;
         let source_layout = space.source_layout.clone();
-        let eff_ly =
-            cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
         let layer = eff_ly.to_string();
         let h_hex = format!("{:X}", e.common().handle.value());
         let xform_raw = |x: f64, y: f64| -> [f64; 2] {
@@ -1614,7 +1602,8 @@ pub fn extract_pmi_from_doc(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                // 1. Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`)
+                // Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`);
+                // block child recursion is handled by `cad_kernel::walk_entity_dag_with_mat4`.
                 for att in &ins.attributes {
                     let att_ly = cad_kernel::effective_child_layer(&att.common.layer, &layer, 1);
                     let att_vis = !att.flags.invisible
@@ -1631,45 +1620,6 @@ pub fn extract_pmi_from_doc(
                             text_items.push((txt, xy, att_ly.to_string(), false, false));
                         }
                     }
-                }
-                // 2. Recurse into block definition for nested Text/MText/Tolerance/Dimension/Proxy/Insert
-                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                    != cad_kernel::BlockExpandGuard::Allow
-                {
-                    return;
-                }
-                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        cad_kernel::block_base_point(doc, &ins.block_name),
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
-                    stack.push(ins.block_name.clone());
-                    for cell in cells.into_iter().take(256) {
-                        let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                visit_mcad_entity(
-                                    doc,
-                                    decode_ctx,
-                                    be,
-                                    layer_states,
-                                    &layer,
-                                    cur,
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                    insunits_to_mm,
-                                    depth + 1,
-                                    stack,
-                                    space,
-                                    proxy_entities_decoded,
-                                );
-                            }
-                        }
-                    }
-                    stack.pop();
                 }
             }
             EntityType::Leader(ld) => {
@@ -1772,31 +1722,39 @@ pub fn extract_pmi_from_doc(
     }
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(std::path::Path::new(file_str)));
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut blk_stack = Vec::with_capacity(8);
+    let walk_opts = cad_kernel::DagWalkOpts {
+        max_entities: usize::MAX,
+        max_minsert_cells: 256,
+        ..Default::default()
+    };
     let mut spaces: Vec<McadLayoutSpace> = Vec::new();
     let mut primary_space = McadLayoutSpace {
         source_layout: None,
         ..Default::default()
     };
-    for &e in &ents {
-        visit_mcad_entity(
-            doc,
-            &decode_ctx,
-            e,
-            &layer_states,
-            "",
-            id_mat,
-            do_rot,
-            cos_a,
-            sin_a,
-            insunits_to_mm,
-            0,
-            &mut blk_stack,
-            &mut primary_space,
-            &mut proxy_entities_decoded,
-        );
-    }
+    cad_kernel::walk_entity_dag_with_mat4(
+        doc,
+        &ents,
+        &layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        walk_opts,
+        &mut |d, e, mat4, eff_ly, _depth| {
+            visit_mcad_entity(
+                d,
+                &decode_ctx,
+                e,
+                &layer_states,
+                eff_ly,
+                mat4.to_affine2d(),
+                do_rot,
+                cos_a,
+                sin_a,
+                insunits_to_mm,
+                &mut primary_space,
+                &mut proxy_entities_decoded,
+            );
+        },
+    );
     let primary_empty = primary_space.extracted_dims.is_empty()
         && primary_space.raw_gdt.is_empty()
         && !primary_space
@@ -1837,24 +1795,29 @@ pub fn extract_pmi_from_doc(
                 source_layout: Some(decoded_lname.clone()),
                 ..Default::default()
             };
-            for &pe in &ps_ents {
-                visit_mcad_entity(
-                    doc,
-                    &decode_ctx,
-                    pe,
-                    &layer_states,
-                    "",
-                    id_mat,
-                    false,
-                    1.0,
-                    0.0,
-                    insunits_to_mm,
-                    0,
-                    &mut blk_stack,
-                    &mut ps_space,
-                    &mut proxy_entities_decoded,
-                );
-            }
+            cad_kernel::walk_entity_dag_with_mat4(
+                doc,
+                &ps_ents,
+                &layer_states,
+                cad_kernel::transform::Mat4::IDENTITY,
+                walk_opts,
+                &mut |d, pe, mat4, eff_ly, _depth| {
+                    visit_mcad_entity(
+                        d,
+                        &decode_ctx,
+                        pe,
+                        &layer_states,
+                        eff_ly,
+                        mat4.to_affine2d(),
+                        false,
+                        1.0,
+                        0.0,
+                        insunits_to_mm,
+                        &mut ps_space,
+                        &mut proxy_entities_decoded,
+                    );
+                },
+            );
             if !ps_space.extracted_dims.is_empty()
                 || !ps_space.raw_gdt.is_empty()
                 || !ps_space.text_items.is_empty()

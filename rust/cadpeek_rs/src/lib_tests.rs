@@ -2962,6 +2962,98 @@ fn test_issue117_index_table_header_not_promoted_to_drawing_title() {
 }
 
 #[test]
+fn test_2d_table_structure_classifier_general_invariants() {
+    let no_lexicon: cad_protocol::TbLabelLookup = |_| None;
+
+    // 1. Short 4-char CJK drawing names ("总平面图", "大样详图") & 1-word English titles ("PLAN", "ROOF")
+    //    must still be classified as pure columnar record tables WITHOUT character-length heuristics.
+    let short_cjk_index: Vec<Vec<String>> = vec![
+        vec!["序号".into(), "图号".into(), "图名".into(), "图纸规格".into()],
+        vec!["1".into(), "水施-01".into(), "总平面图".into(), "A2".into()],
+        vec!["2".into(), "水施-02".into(), "大样详图".into(), "A2".into()],
+    ];
+    let p_cjk = cad_protocol::classify_grid_structure(
+        &short_cjk_index,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(p_cjk.is_pure_columnar_record_table, "4-char CJK index must be columnar");
+    assert!(p_cjk.columnar_header_rows[0] && p_cjk.columnar_body_rows[1] && p_cjk.columnar_body_rows[2]);
+    // Same classification must hold even under lexicon ablation!
+    assert!(
+        cad_protocol::classify_grid_structure(&short_cjk_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-char CJK index must remain columnar even under zero-lexicon ablation"
+    );
+
+    let short_en_index: Vec<Vec<String>> = vec![
+        vec!["NO.".into(), "DWG NO".into(), "TITLE".into(), "SIZE".into(), "REMARKS".into()],
+        vec!["1".into(), "A-01".into(), "PLAN".into(), "A1".into(), "".into()],
+        vec!["2".into(), "A-02".into(), "ROOF".into(), "A1".into(), "".into()],
+    ];
+    assert!(
+        cad_protocol::classify_grid_structure(&short_en_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "short 1-word English index must be columnar"
+    );
+
+    // 2. Even-column alternating KV form (2-col and 4-col, even under zero-lexicon ablation)
+    //    must NOT be misclassified as a columnar record table.
+    let kv_2col_unlisted: Vec<Vec<String>> = vec![
+        vec!["施工图审查".into(), "中建一局".into()],
+        vec!["工程总承包单位".into(), "华东监理".into()],
+        vec!["合同编号".into(), "HT-2026-01".into()],
+        vec!["建筑面积".into(), "12500m2".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_2col_unlisted, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "2-col unlisted KV form must never be classified as columnar record table"
+    );
+
+    let kv_4col_ablated: Vec<Vec<String>> = vec![
+        vec!["PROJECT".into(), "Alpha".into(), "CLIENT".into(), "Beta".into()],
+        vec!["DWG NO".into(), "E-101".into(), "REV".into(), "A".into()],
+        vec!["SCALE".into(), "1:100".into(), "DATE".into(), "2026-01-01".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_4col_ablated, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col alternating KV form under ablation must remain a form, not a record table"
+    );
+
+    // 3. 4-col GB signature grid (all plain text, no typed-column contrast) must remain a form.
+    let sig_grid: Vec<Vec<String>> = vec![
+        vec!["给排水".into(), "张三".into(), "暖通".into(), "李四".into()],
+        vec!["电气".into(), "王五".into(), "结构".into(), "赵六".into()],
+        vec!["建筑".into(), "陈七".into(), "景观".into(), "刘八".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&sig_grid, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col signature grid must not be misclassified as columnar record table"
+    );
+
+    // 4. Composite table (revision band stacked directly above title-block form):
+    //    NOT pure columnar, ONLY the revision band rows are flagged as columnar.
+    let composite: Vec<Vec<String>> = vec![
+        vec!["No.".into(), "Description".into(), "Date".into()],
+        vec!["A".into(), "ISSUED FOR REVIEW".into(), "12-05-2024".into()],
+        vec!["B".into(), "ISSUED FOR CONSTRUCTION".into(), "20-06-2024".into()],
+        vec!["DWG NO".into(), "A-101".into(), "1:100".into()],
+    ];
+    let p_comp = cad_protocol::classify_grid_structure(
+        &composite,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(!p_comp.is_pure_columnar_record_table);
+    assert!(p_comp.columnar_header_rows[0]);
+    assert!(p_comp.columnar_body_rows[1] && p_comp.columnar_body_rows[2]);
+    assert!(!p_comp.row_in_columnar_band(3));
+}
+
+#[test]
 fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
     use acadrust::entities::{EntityType, Line, Text};
     use acadrust::types::Vector3;
