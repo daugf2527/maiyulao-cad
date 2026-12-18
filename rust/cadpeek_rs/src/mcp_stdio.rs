@@ -793,6 +793,21 @@ fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) 
     Ok(())
 }
 
+// Match the MCP enum policy without changing case-sensitive drawing data or CLI flags.
+fn canonical_measure_only(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    ["blocks", "lengths"]
+        .into_iter()
+        .find(|mode| mode.eq_ignore_ascii_case(value))
+}
+
+fn canonical_query_group(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    ["layer", "type", "block_name"]
+        .into_iter()
+        .find(|group| group.eq_ignore_ascii_case(value))
+}
+
 fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), String> {
     let Some(obj) = args.as_object() else {
         return Ok(());
@@ -845,14 +860,14 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
         }
     }
     if let Some(s) = obj.get("only").and_then(Value::as_str) {
-        if !matches!(s.trim(), "blocks" | "lengths") {
+        if canonical_measure_only(s).is_none() {
             return Err(format!(
                 "InvalidArgs: invalid 'only' '{s}' (expected 'blocks' or 'lengths')"
             ));
         }
     }
     if let Some(s) = obj.get("group_by").and_then(Value::as_str) {
-        if !matches!(s.trim(), "layer" | "type" | "block_name") {
+        if canonical_query_group(s).is_none() {
             return Err(format!(
                 "InvalidArgs: invalid 'group_by' '{s}' (expected 'layer', 'type', or 'block_name')"
             ));
@@ -1574,7 +1589,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
     let types = ["types","type","entity_types","entity_type"].iter()
         .map(|key| opt_string_list(args,key)).find(|v| !v.is_empty()).unwrap_or_default();
-    let group = opt_str(args,"group_by");
+    let group = opt_str(args, "group_by").and_then(canonical_query_group);
     let aggregate = group.is_some() || opt_bool(args,"count_only",false);
     let has_instances = crate::scene_ir::instance_mode(&types, opt_bool(args,"instances",false),group)?;
     if aggregate && (has_text || has_like || args.get("source").is_some_and(|v| !v.is_null()) || opt_usize(args,"offset",0)!=0) {
@@ -1609,7 +1624,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else if has_like {
         tool_cad_match_symbol(args, Some(opt_usize(args, "offset", 0)))?
     } else {
-        tool_cad_query_inner(args, types, has_instances, aggregate)?
+        tool_cad_query_inner(args, types, has_instances, aggregate, group)?
     };
     if let Some(ref tok) = snap_token {
         crate::verify_file_snapshot_version(Path::new(file), Some(tok.as_str()))?;
@@ -1640,7 +1655,13 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_query_inner(args: &Value, mut types: Vec<String>, is_instances: bool, aggregate: bool) -> Result<Value, String> {
+fn tool_cad_query_inner(
+    args: &Value,
+    mut types: Vec<String>,
+    is_instances: bool,
+    aggregate: bool,
+    group: Option<&str>,
+) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1657,7 +1678,7 @@ fn tool_cad_query_inner(args: &Value, mut types: Vec<String>, is_instances: bool
         let bbox = resolve_bbox_or_norm_cached_opts(args,file,layout,!no_rotate,true)?
             .map(|(x,y,u,v)| [x,y,u,v]);
         return QueryPage::counts(file,layout,!no_rotate,bbox,&layers,&types,block_name,
-            is_instances,include_occluded,opt_str(args,"group_by"));
+            is_instances, include_occluded, group);
     }
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
@@ -1941,7 +1962,7 @@ fn measure_with_context(
     file: &str,
     config: &McpServerConfig,
 ) -> Result<Value, String> {
-    let only = opt_str(args, "only");
+    let only = opt_str(args, "only").and_then(canonical_measure_only);
     if args.get("only").is_some_and(|v| !v.is_null()) && (only.is_none()
         || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
         || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
@@ -3257,6 +3278,54 @@ mod tests {
         assert_eq!(inner["ok"], false);
         assert!(inner["error_code"].is_string());
         assert!(inner["message"].is_string());
+    }
+
+    #[test]
+    fn test_mcp_measure_and_query_enum_values_are_case_insensitive() {
+        use acadrust::{entities::Line, CadDocument, DxfWriter, EntityType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("enums.dxf");
+        let mut doc = CadDocument::new();
+        let line = Line::from_coords(0., 0., 0., 30., 40., 0.);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&doc).write_to_file(&file).unwrap();
+
+        let call = |name: &str, mut args: Value| -> Value {
+            args["file"] = json!(file);
+            let req = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let raw = handle_mcp_message(&req.to_string()).unwrap();
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let lengths = call("cad_measure", json!({"only": " LeNgThS "}));
+        assert_eq!(lengths["only"], "lengths", "{lengths}");
+        assert_eq!(lengths["total_linear_length"], 50.);
+        let blocks = call("cad_measure", json!({"only": "BLOCKS"}));
+        assert_eq!(blocks["only"], "blocks");
+        assert_eq!(blocks["total_inserts"], 0);
+
+        let types = call("cad_query", json!({"group_by": " TyPe "}));
+        assert_eq!(types["group_by"], "type", "{types}");
+        assert_eq!(types["groups"], json!([{"type": "LINE", "count": 1}]));
+        let layers = call("cad_query", json!({"group_by": "LaYer"}));
+        assert_eq!(layers["group_by"], "layer");
+        let inserts = call("cad_query", json!({"group_by": "BlOcK_NaMe"}));
+        assert_eq!(inserts["group_by"], "block_name");
+        assert_eq!(inserts["scope"], "instances");
+        assert_eq!(inserts["total"], 0);
+
+        for (tool, key) in [("cad_measure", "only"), ("cad_query", "group_by")] {
+            assert_eq!(call(tool, json!({(key): null}))["ok"], true);
+            for bad in [json!(" "), json!("UNKNOWN"), json!(false)] {
+                let error = call(tool, json!({(key): bad}));
+                assert_eq!(error["error_code"], "INVALID_ARGS", "{error}");
+            }
+        }
     }
 
     #[test]
