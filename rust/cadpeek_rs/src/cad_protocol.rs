@@ -2678,52 +2678,76 @@ pub fn extract_pslg_title_block(
     });
 
     let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
-    let face_width = |fi: usize| (faces[fi].bbox[2] - faces[fi].bbox[0]).abs();
-    // True when `bj` is a full-width spanning row relative to the column face `col_fi`
-    // (e.g. a drawing-title cell merged across columns): not columnar data, and the column
-    // structure below it realigns, so chain walks must stop rather than borrow counts (#117).
-    let spans_beyond = |col_fi: usize, bj: usize| face_width(bj) > face_width(col_fi) * 1.3;
-    let pslg_data_rows_below = |start: usize, max_steps: usize| -> usize {
+    // Collect the chain of distinct columnar faces directly beneath `start` (up to `max_steps`),
+    // stopping at another recognized label cell. Width heuristics are deliberately NOT used:
+    // revision-table data cells can be wider than their subdivided header cell, and merged
+    // full-width rows are instead detected purely topologically below via chain intersection.
+    let pslg_chain_below = |start: usize, max_steps: usize| -> Vec<usize> {
         let mut cur = start;
-        let mut count = 0usize;
+        let mut chain = Vec::new();
         for _ in 0..max_steps {
             let Some(bj) = find_bottom_neighbor(cur) else {
                 break;
             };
-            if bj != start && spans_beyond(start, bj) {
-                break;
-            }
             let txt = faces[bj].lines.join(" ");
             let trimmed = txt.trim();
-            if !trimmed.is_empty() {
-                if exact_grid_tb_label(trimmed).is_some() {
-                    break;
-                }
-                if looks_like_data_cell_text(trimmed, exact_grid_tb_label) {
-                    count += 1;
-                }
+            if !trimmed.is_empty() && exact_grid_tb_label(trimmed).is_some() {
+                break;
             }
+            chain.push(bj);
             cur = bj;
         }
-        count
+        chain
+    };
+    let pslg_data_rows_below = |start: usize, max_steps: usize| -> usize {
+        pslg_chain_below(start, max_steps)
+            .iter()
+            .filter(|&&bj| {
+                let txt = faces[bj].lines.join(" ");
+                let trimmed = txt.trim();
+                !trimmed.is_empty() && looks_like_data_cell_text(trimmed, exact_grid_tb_label)
+            })
+            .count()
     };
     let is_pslg_header_row_pair = |left_fi: usize, right_fi: usize| -> bool {
-        let below_key = find_bottom_neighbor(left_fi);
-        let below_val = find_bottom_neighbor(right_fi);
-        // A full-width spanning row (e.g. the drawing-title cell merged across both columns)
-        // gives the label and value cells the SAME bottom neighbor; a shared single face is not
-        // independent columnar data and must not count as table-header evidence.
-        let same_spanning_face = matches!((below_key, below_val), (Some(a), Some(b)) if a == b);
-        let below_key_is_data = below_key
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        let below_val_is_data = below_val
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        if !same_spanning_face && below_key_is_data && below_val_is_data {
+        // Columnar data evidence must be independent per column. When the row beneath is a
+        // full-width merged cell (e.g. the drawing-title row spanning both columns), both
+        // chains pass through the SAME face: a shared face is not columnar data, and the
+        // column structure realigns beneath it, so both chains truncate there (#117).
+        let left_chain = pslg_chain_below(left_fi, 4);
+        let right_chain = pslg_chain_below(right_fi, 4);
+        let truncate_at_shared = |chain: &[usize], other: &[usize]| -> Vec<usize> {
+            let mut out = Vec::new();
+            for &f in chain {
+                if other.contains(&f) {
+                    break;
+                }
+                out.push(f);
+            }
+            out
+        };
+        let left_col = truncate_at_shared(&left_chain, &right_chain);
+        let right_col = truncate_at_shared(&right_chain, &left_chain);
+        let count_data = |col: &[usize]| -> usize {
+            col.iter()
+                .filter(|&&bj| {
+                    let txt = faces[bj].lines.join(" ");
+                    let trimmed = txt.trim();
+                    !trimmed.is_empty() && looks_like_data_cell_text(trimmed, exact_grid_tb_label)
+                })
+                .count()
+        };
+        let left_data = count_data(&left_col);
+        let right_data = count_data(&right_col);
+        let first_is_data = |col: &[usize]| {
+            col.first().is_some_and(|&bj| {
+                looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label)
+            })
+        };
+        if first_is_data(&left_col) && first_is_data(&right_col) {
             return true;
         }
-        pslg_data_rows_below(left_fi, 4) >= 2 && pslg_data_rows_below(right_fi, 4) >= 1
+        left_data >= 2 && right_data >= 1
     };
     for &fi in &ordered {
         let f = &faces[fi];
