@@ -67,10 +67,23 @@ impl TarchDecodedEntity {
 
     /// Parameters and anchors decoded from DXF are already in drawing units.
     pub fn bbox_2d_scaled(&self, _unit_scale: f64) -> Option<(f64, f64, f64, f64)> {
-        let outline = self.outline()?;
-        let [x,y] = *outline.points.first()?;
-        Some(outline.points.iter().fold((x,y,x,y), |(x0,y0,x1,y1), &[px,py]|
-            (x0.min(px),y0.min(py),x1.max(px),y1.max(py))))
+        let mut acc: Option<(f64, f64, f64, f64)> = None;
+        let mut fold = |pts: &[[f64; 2]]| {
+            for &[px, py] in pts {
+                acc = Some(match acc {
+                    Some((x0, y0, x1, y1)) => (x0.min(px), y0.min(py), x1.max(px), y1.max(py)),
+                    None => (px, py, px, py),
+                });
+            }
+        };
+        if let Some(outline) = self.outline() {
+            fold(&outline.points);
+        }
+        // Decoded point sequences (pipe runs, multileader leader paths) contribute
+        // to the frame even when the entity has no proxy graphics or outline;
+        // otherwise auto-framing crops leader lines that reach past the text box.
+        fold(&self.points);
+        acc
     }
 
     /// Compute a conservative 2D world bounding box for this decoded custom entity.
@@ -103,7 +116,7 @@ pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
 
 /// Optional domain-registered decoder for bit-packed binary custom-object payloads.
 /// Kept behind a hook so this kernel module does not import vertical-domain code.
-pub type CustomBinaryDecoderFn = fn(&EntityType) -> Option<TarchDecodedEntity>;
+pub type CustomBinaryDecoderFn = fn(&EntityType, f64) -> Option<TarchDecodedEntity>;
 
 static CUSTOM_BINARY_DECODER: std::sync::OnceLock<CustomBinaryDecoderFn> =
     std::sync::OnceLock::new();
@@ -112,12 +125,12 @@ pub fn register_custom_binary_decoder(f: CustomBinaryDecoderFn) {
     let _ = CUSTOM_BINARY_DECODER.set(f);
 }
 
-fn decode_custom_binary_via_hook(ent: &EntityType) -> Option<TarchDecodedEntity> {
+fn decode_custom_binary_via_hook(ent: &EntityType, dim_scale: f64) -> Option<TarchDecodedEntity> {
     if cad_kernel::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
-    CUSTOM_BINARY_DECODER.get().and_then(|f| f(ent))
+    CUSTOM_BINARY_DECODER.get().and_then(|f| f(ent, dim_scale))
 }
 
 #[inline]
@@ -217,6 +230,17 @@ pub fn decode_from_dxf_codes(
 /// Deterministically decode a single custom (`TCH_*` / `TDb*`) entity from DXF group codes
 /// (`Unknown.raw_dxf_codes` or `Extended(Proxy).dxf_data`) for kernel SceneIR/normalize use.
 pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    decode_single_tarch_dxf_entity_scaled(ent, 1.0)
+}
+
+/// Scale-aware variant: `dim_scale` is the drawing's own $DIMSCALE. Raw-family
+/// multileader heights are stored as paper millimetres and must be scaled by it;
+/// every other decode path is scale-independent, so passing 1.0 only affects
+/// those raw-family multileaders.
+pub fn decode_single_tarch_dxf_entity_scaled(
+    ent: &EntityType,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
     let handle = format!("{:X}", ent.common().handle.value());
     let layer = ent.common().layer.clone();
     match ent {
@@ -235,7 +259,7 @@ pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEn
                     return Some(dec);
                 }
             }
-            decode_custom_binary_via_hook(ent)
+            decode_custom_binary_via_hook(ent, dim_scale)
         }
         EntityType::Extended(ext) => {
             let ExtendedEntityData::Proxy(p) = &ext.data else {

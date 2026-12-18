@@ -364,6 +364,27 @@ fn decode_text_height(
     stream_start: Option<i64>,
 ) -> Option<f64> {
     let up = class_name.to_ascii_uppercase();
+    if up == "TCH_MULTILEADER" {
+        // T20 multileader field layout validated on 21/21 samples of a real T20 v9
+        // drawing: the paper text height sits exactly 278 bits before the insertion
+        // point triple (consistently 3.0 in the reference drawing). The value is the
+        // final height in drawing units — model-site annotations in the reference
+        // drawing measure the same order of magnitude (2.0-3.0 units) — so unlike
+        // TCH_TEXT no annotation-scale multiplication applies.
+        let bit = point.start_bit - 278;
+        if bit < 0 {
+            return None;
+        }
+        let paper_height = read_bit_double_at(raw, bit)?;
+        // The height is in final drawing units, so its magnitude scales with the
+        // drawing's print scale: a 3mm paper label in a 1:1000 millimetre drawing
+        // is 3000 units. The generous range still rejects bit-misaligned garbage
+        // (typically denormal or astronomical) without dropping real annotations.
+        if !paper_height.is_finite() || !(0.05..=10000.0).contains(&paper_height) {
+            return None;
+        }
+        return Some(paper_height);
+    }
     if !(up == "TCH_TEXT" || up == "TCH_MTEXT") {
         return None;
     }
@@ -396,11 +417,35 @@ fn decode_text_height(
 /// the reverse-engineered compressed point triple shape and is therefore marked as
 /// experimental until every class layout is mapped field-by-field.
 pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    decode_binary_tarch_entity_scaled(ent, 1.0)
+}
+
+pub fn decode_binary_tarch_entity_scaled(
+    ent: &EntityType,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
     let EntityType::Unknown(u) = ent else {
         return None;
     };
-    let kind = classify_tarch_class(&u.dxf_name)?;
     let raw = u.raw_dwg_data.as_ref()?;
+    let mut decoded =
+        decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale)?;
+    decoded.handle = format!("{:X}", u.common.handle.value());
+    decoded.layer = u.common.layer.clone();
+    Some(decoded)
+}
+
+/// Plugin-internal binary decode core: depends only on the raw payload bytes and the
+/// class name, never on the host application's entity representation, so the same
+/// code path serves both the kernel hook adapter and the `CustomObjectEnabler` plugin
+/// interface. Handle and layer are left empty; the caller stamps them on.
+pub fn decode_binary_tarch_fields(
+    dxf_name: &str,
+    raw: &[u8],
+    entity_mode: Option<u8>,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    let kind = classify_tarch_class(dxf_name)?;
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
     let stream_start = payload.stream.as_ref().map(|s| s.start_bit);
     if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
@@ -408,27 +453,150 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
-    let raw_elevation_point = if points.is_empty() && matches!(kind, TarchEntityKind::Elevation) {
-        crate::domains::tarch_binary::scan_raw_xy_positions_before(
+    let scan_raw_positions = |kind_matches: bool, even_if_triples: bool| {
+        if (!points.is_empty() && !even_if_triples) || !kind_matches {
+            return None;
+        }
+        Some(crate::domains::tarch_binary::scan_raw_xy_positions_before(
             raw,
             stream_start.unwrap_or(raw.len() as i64 * 8),
-        )
-        .first()
-        .copied()
-    } else {
-        None
+        ))
     };
-    let first = points
-        .first()
+    let raw_elevation_point: Option<crate::domains::tarch_binary::TchRawPoint> =
+        scan_raw_positions(matches!(kind, TarchEntityKind::Elevation), false)
+            .and_then(|v: Vec<crate::domains::tarch_binary::TchRawPoint>| v.first().copied());
+    // T20 multileader payloads come in two storage families. The compressed
+    // BitDouble-triple family (seen in the cemetery reference drawing) decodes
+    // through `binary_points` above. The raw-double family (seen in the
+    // firewater reference drawing) stores the anchor as adjacent uncompressed
+    // f64 pairs — x at bit N, y at bit N+64 — in two near-duplicate copies
+    // (arrow-tip and text-landing neighborhoods), the second copy immediately
+    // followed by the paper text height as a compressed BitDouble. Validated
+    // by bit-diffing same-text copies: all varying bits cluster in the two
+    // coordinate blocks, and the second copy's start+128 reads exactly 3.0.
+    // Prefer the last large-magnitude candidate whose trailing height is a
+    // plausible paper height; small-value scan artifacts in the string stream
+    // fail either the magnitude or the height gate.
+    let raw_ml_sel: Option<(crate::domains::tarch_binary::TchRawPoint, bool)> =
+        scan_raw_positions(dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER"), true).and_then(
+            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| -> Option<(crate::domains::tarch_binary::TchRawPoint, bool)> {
+                let mut large: Vec<_> = v
+                    .into_iter()
+                    .filter(|p| {
+                        p.x.abs().max(p.y.abs()) > 1.0e4
+                            && p.height_after
+                                .is_some_and(|h| (0.5..=20.0).contains(&h))
+                    })
+                    .collect();
+                if let Some(max_mag) = large
+                    .iter()
+                    .map(|p| p.x.abs().max(p.y.abs()))
+                    .reduce(f64::max)
+                {
+                    let floor = max_mag * 1.0e-3;
+                    large.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
+                }
+                // Axis-swap artifact rejection: a bit-shifted overlap window can
+                // re-read the position's ordinates in swapped (y,x) order. Such a
+                // candidate is identified because swapping its ordinates back
+                // reproduces a compressed-triple read of the true position; a
+                // genuine position never matches its own swap (x != y in practice).
+                large.retain(|p| {
+                    !points.iter().any(|c| {
+                        c.x != 0.0
+                            && c.y != 0.0
+                            && (c.x - p.y).abs() < 1.0
+                            && (c.y - p.x).abs() < 1.0
+                            && (p.x - p.y).abs() > 1.0
+                    })
+                });
+                // Cross-validate against the compressed-triple overlap reads:
+                // both scans read the same native storage, so the true position
+                // agrees within sub-millimetre tolerance (validated: 0.2mm on
+                // every agreeing sample). Axis-swapped overlap artifacts (a
+                // shifted bit window re-reading the ordinates in swapped order)
+                // never agree with any compressed read, while the correct
+                // candidate does — prefer the last corroborated candidate.
+                // Where the compressed scan only hits format constants (the
+                // 48236554/8834 fake anchors) no candidate is corroborated and
+                // the last large candidate still wins.
+                let corroborated: Vec<_> = large
+                    .iter()
+                    .filter(|p| {
+                        points.iter().any(|c| {
+                            (c.x - p.x).abs() < 1.0 && (c.y - p.y).abs() < 1.0
+                        })
+                    })
+                    .copied()
+                    .collect();
+                if let Some(p) = corroborated.last() {
+                    return Some((*p, true));
+                }
+                large.last().map(|p| (*p, false))
+            },
+        );
+    let _raw_ml_corroborated = raw_ml_sel.map(|(_, c)| c).unwrap_or(false);
+    let raw_ml_point = raw_ml_sel.map(|(p, _)| p);
+    // The raw-double pair is the position's native storage (validated by
+    // bit-diffing identical-text copies: every varying bit lives in the two
+    // coordinate blocks). Compressed-triple scan hits in these payloads are
+    // overlap misreads of that same storage or of format constants — the
+    // constant 8834/149024 fields decode into fake anchors — so the validated
+    // raw candidate wins whenever both exist.
+    // A compressed triple with an exactly-zero ordinate is a format-constant
+    // misread (the firewater 48236554/0.0 fake anchor), never a real position;
+    // genuine positions in these site drawings have both ordinates non-zero.
+    let valid_comp = points
+        .iter()
+        .find(|c| c.x != 0.0 && c.y != 0.0)
+        .map(|p| [p.x, p.y]);
+    // When the raw candidate lacks compressed corroboration it may be an
+    // axis-swapped overlap artifact (observed: a (y,x) window elected over the
+    // correct (x,y) position). A valid compressed read independent of the raw
+    // scan is the safer position in that case; raw-first otherwise.
+    let first = raw_ml_point
         .map(|p| [p.x, p.y])
+        .or(valid_comp)
+        .or_else(|| points.first().map(|p| [p.x, p.y]))
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
-    let label =
-        choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s));
-    let height = points
-        .first()
-        .and_then(|p| decode_text_height(raw, &u.dxf_name, u.common.entity_mode, *p, stream_start))
-        .or_else(|| raw_elevation_point.and_then(|p| p.height_after));
+    let label = if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") && payload.text_items.len() > 1 {
+        // Multileader annotations are multi-line callouts (e.g. "挡墙1H=4M" over
+        // "L=33.95m"); keep every payload line instead of only the longest one.
+        Some(normalize_tarch_label_text(&payload.text_items.join("\n")))
+    } else {
+        choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
+    };
+    let raw_ml_height = || {
+        // Raw-family multileader: the stored height is the paper height in
+        // millimetres (3.0 in every validated sample), so unlike the
+        // compressed-triple family — whose field is already in final drawing
+        // units — it must be scaled by the drawing annotation scale.
+        // The stored height is the paper height; the drawing's own $DIMSCALE
+        // converts it to final units. Validated on both reference drawings:
+        // firewater $DIMSCALE=80 (3.0 -> 240mm, matching the printed sheet) and
+        // the cemetery site plan $DIMSCALE=1 (3.0 -> 3.0 final units).
+        let paper = raw_ml_point.and_then(|p| p.height_after)?;
+        // Sub-unit annotation scales are legal (`$DIMSCALE` 0.5 halves the final
+        // text height); only non-positive or non-finite values fall back to 1.0.
+        let scale = if entity_mode == Some(1) {
+            1.0
+        } else if dim_scale.is_finite() && dim_scale > 0.0 {
+            dim_scale
+        } else {
+            1.0
+        };
+        let h = paper * scale;
+        (h.is_finite() && h > 0.0 && h < 1.0e7).then_some(h)
+    };
+    let height = if raw_ml_point.is_some() {
+        raw_ml_height()
+    } else {
+        points
+            .first()
+            .and_then(|p| decode_text_height(raw, dxf_name, entity_mode, *p, stream_start))
+            .or_else(|| raw_elevation_point.and_then(|p| p.height_after))
+    };
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
         TarchEntityKind::Pipe => {
@@ -548,6 +716,43 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
                 (None, None, first)
             }
         }
+        _ if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") => {
+            // T20 multileader leader paths store their vertices as a contiguous
+            // run of raw y,x double pairs spaced exactly 128 bits apart, in the
+            // drawing's local coordinates — validated against the commercial
+            // viewer: a vertex decoded this way lands exactly on the rendered
+            // leader geometry. Misaligned scan noise collapses to the same fixed
+            // ±4..6 constant values in every payload (format boilerplate bytes
+            // read at a shifted bit offset); those exact constants are rejected
+            // pointwise so genuine vertices near the drawing origin survive.
+            let scan_limit = stream_start.unwrap_or(raw.len() as i64 * 8);
+            let run = crate::domains::tarch_binary::scan_contiguous_xy_run_before(raw, scan_limit);
+            const BOILERPLATE: [f64; 6] = [4.000081, 4.187572, 5.750077, 5.875073, 4.375064, 3.781277];
+            let is_boilerplate = |v: f64| BOILERPLATE.iter().any(|&c| (v.abs() - c).abs() < 1e-3);
+            let mut verts: Vec<[f64; 2]> = run
+                .into_iter()
+                .filter(|p| !(is_boilerplate(p[0]) && is_boilerplate(p[1])))
+                .collect();
+            verts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+            if verts.len() >= 2 {
+                let span = {
+                    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for v in &verts {
+                        x0 = x0.min(v[0]); y0 = y0.min(v[1]);
+                        x1 = x1.max(v[0]); y1 = y1.max(v[1]);
+                    }
+                    (x1 - x0).hypot(y1 - y0)
+                };
+                if span > 1e-6 {
+                    polyline = verts.clone();
+                    (verts.first().copied(), verts.last().copied(), first)
+                } else {
+                    (None, None, first)
+                }
+            } else {
+                (None, None, first)
+            }
+        }
         TarchEntityKind::Text
         | TarchEntityKind::Elevation
         | TarchEntityKind::Equipment
@@ -556,11 +761,89 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
         | TarchEntityKind::Symbol => (None, None, first),
         _ => (first, second, first),
     };
+    let mut properties = payload.properties;
+    if kind == TarchEntityKind::Pipe {
+        // T20 v9 pipes carry the outer diameter and wall thickness as native
+        // uncompressed f64 fields in the fixed binary header — bit 488 and bit
+        // 574 respectively — rather than as string values in the property
+        // stream (validated against the firewater reference drawing: the values
+        // at these positions reproduce the Chinese national standard series for
+        // galvanised steel pipe, outer 33.7/42.4/48.3/60.3/76.1/88.9/114.3/139.7/
+        // 168.3mm and thickness 3.2/3.5/3.8/4.0/4.5mm, matching each pipe's DN
+        // label). Range gates keep misaligned families from reporting garbage.
+        // The field pair shifts by family (observed 488/574 and 344/430 — a constant
+        // 144-bit header-length difference), but the outer→thick spacing is always 86
+        // bits. Scan the pre-stream header for the pair instead of fixed positions.
+        let read_native = |bit: i64| {
+            crate::domains::tarch_binary::TchBitReader::new(raw, bit).read_raw_double()
+        };
+        let stream_bits = stream_start.unwrap_or(raw.len() as i64 * 8);
+        let scan_end = stream_bits.min(2048) - 64;
+        // Collect every candidate pair instead of taking the first hit: bit-overlap
+        // windows can pass either range gate alone, so a lone first match is not
+        // trustworthy when a genuine pair also exists. Both reads must finish before
+        // the string stream, or the thickness would be read out of text data.
+        let mut candidates: Vec<(f64, f64)> = Vec::new();
+        let mut bit = 0i64;
+        while bit < scan_end {
+            if bit + 86 + 64 >= stream_bits {
+                break;
+            }
+            // The genuine field pair sits at a fixed small distance before the
+            // string stream across all observed layout families (measured
+            // stream_pos - outer_bit = 921 in four families, 1041-1049 in the
+            // longest-header one). Vertex data lives far earlier in the payload,
+            // so this positional window removes the overlap-misread candidates
+            // that range gates alone cannot distinguish.
+            let stream_rel = stream_bits - bit;
+            if !(850..=1150).contains(&stream_rel) {
+                bit += 1;
+                continue;
+            }
+            // 100.0 is the documented format constant of this payload family, never a real outer diameter.
+            if let Some(outer) = read_native(bit).filter(|v| (20.0..=2000.0).contains(v) && (*v - 100.0).abs() > 1e-9) {
+                if let Some(thick) = read_native(bit + 86).filter(|v| (1.0..=20.0).contains(v)) {
+                    if !candidates.iter().any(|(o, t)| (*o - outer).abs() < 1e-6 && (*t - thick).abs() < 1e-6) {
+                        candidates.push((outer, thick));
+                    }
+                }
+            }
+            bit += 1;
+        }
+        // Standard outer-diameter series (galvanised + seamless steel, mm). When
+        // several candidates survive, the genuine field pair is the one matching
+        // the series; a noise window essentially never reproduces these values.
+        const STANDARD_OUTER: &[f64] = &[
+            21.3, 26.9, 33.7, 42.4, 48.3, 60.3, 76.1, 88.9, 114.3, 139.7, 168.3,
+            108.0, 133.0, 159.0, 219.0, 273.0, 325.0, 377.0, 426.0, 480.0, 530.0, 630.0,
+        ];
+        let standard_hit = candidates.iter().find(|(o, _)| {
+            STANDARD_OUTER.iter().any(|s| (s - o).abs() < 0.05)
+        });
+        let found = match (standard_hit, candidates.len()) {
+            (Some(pair), _) => Some(*pair),
+            // Fallback for non-standard pipe series (plastic De, copper): the
+            // lone candidate must not be a small integer, or it is the nominal
+            // DN number field being misread as an outer diameter. Integer
+            // steel sizes (108/133/159/219...) are already claimed by the
+            // standard-series match above.
+            (None, 1) => candidates.first().copied().filter(|(o, _)| {
+                o.fract().abs() > 1e-9 || *o > 300.0
+            }),
+            // Multiple non-standard candidates: no way to separate the genuine
+            // pair from noise, so report nothing rather than a wrong size.
+            _ => None,
+        };
+        if let Some((outer, thick)) = found {
+            properties.insert("PIPE_OUTER_DN".to_string(), Some(trim_float(outer)));
+            properties.insert("PIPE_THICK".to_string(), Some(trim_float(thick)));
+        }
+    }
     Some(TarchDecodedEntity {
-        handle: format!("{:X}", u.common.handle.value()),
-        dxf_class: u.dxf_name.clone(),
+        handle: String::new(),
+        dxf_class: dxf_name.to_string(),
         kind,
-        layer: u.common.layer.clone(),
+        layer: String::new(),
         has_proxy_graphics: false,
         decoded_from: "dwg_binary_payload",
         experimental_heuristic: first.is_some(),
@@ -572,7 +855,7 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
         thickness: None,
         rotation_deg: None,
         label,
-        properties: payload.properties,
+        properties,
         text_items: payload.text_items,
         points: polyline,
     })
@@ -582,6 +865,7 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
 /// their core geometric & semantic records (especially when `PROXYGRAPHICS=0`).
 pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     let unit_scale = mm_to_doc_scale(doc);
+    let dim_scale = doc.header.dim_scale;
     let mut entities: Vec<TarchDecodedEntity> = Vec::new();
     let mut total_tarch_entities = 0usize;
     let mut proxy_graphics_missing = 0usize;
@@ -621,7 +905,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                if let Some(dec) = decode_binary_tarch_entity(ent) {
+                if let Some(dec) = decode_binary_tarch_entity_scaled(ent, dim_scale) {
                     entities.push(dec);
                 }
             }
@@ -824,6 +1108,142 @@ pub fn synthesize_tarch_primitives(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// `CustomObjectEnabler` plugin interface
+// ---------------------------------------------------------------------------
+//
+// Every piece of Tianzheng decoding lives inside this domain module; the kernel
+// only knows the plugin through the registered `CustomObjectEnabler` trait object.
+// `TarchEnabler` is that plugin facade: it recognises Tianzheng custom classes and
+// decodes their raw payloads into canonical primitives plus structured properties.
+
+/// The Tianzheng custom object enabler plugin (`enabler-tarch`).
+///
+/// Decode notes for this API surface: the plugin interface carries no document
+/// context, so `$DIMSCALE` scaling defaults to 1.0 and `entity_mode` is unknown;
+/// annotations sizes in `semantic_props` are the unscaled paper-space values.
+/// The kernel hook adapter (`decode_binary_tarch_entity_scaled`) remains the
+/// document-aware path and shares the exact same decode core.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TarchEnabler;
+
+impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
+    fn id(&self) -> &'static str {
+        "enabler-tarch"
+    }
+
+    fn matches_dxf_class(&self, dxf_name: &str, cpp_class_name: &str) -> bool {
+        cad_enablers::is_tarch_class_name(dxf_name)
+            || cad_enablers::is_tarch_class_name(cpp_class_name)
+    }
+
+    fn decode_entity(
+        &self,
+        raw: &cad_plugin_api::CustomEntityRawView,
+    ) -> cad_plugin_api::EnablerOutput {
+        use cad_plugin_api::{CanonicalPrimitiveDto, EnablerOutput};
+        if raw.raw_bytes.is_empty() {
+            return EnablerOutput {
+                warnings: vec!["tarch entity carries no binary payload".to_string()],
+                ..Default::default()
+            };
+        }
+        let Some(decoded) =
+            decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, None, 1.0)
+        else {
+            return EnablerOutput {
+                warnings: vec![
+                    "tarch payload has no readable string stream or properties".to_string()
+                ],
+                ..Default::default()
+            };
+        };
+        let mut primitives = Vec::new();
+        let layer = if raw.layer.is_empty() {
+            None
+        } else {
+            Some(raw.layer.clone())
+        };
+        if decoded.points.len() >= 2 {
+            primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                points: decoded.points.clone(),
+                bulges: Vec::new(),
+                closed: false,
+                layer: layer.clone(),
+                aci_color: None,
+                lineweight_mm: None,
+                linetype: None,
+            });
+        }
+        if let (Some(label), Some(center)) = (&decoded.label, decoded.center) {
+            primitives.push(CanonicalPrimitiveDto::Text {
+                position: center,
+                content: label.clone(),
+                height: decoded.height.unwrap_or(0.0),
+                rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
+                layer: layer.clone(),
+                aci_color: None,
+            });
+        } else if let (Some(label), Some(start)) = (&decoded.label, decoded.start) {
+            primitives.push(CanonicalPrimitiveDto::Text {
+                position: start,
+                content: label.clone(),
+                height: decoded.height.unwrap_or(0.0),
+                rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
+                layer: layer.clone(),
+                aci_color: None,
+            });
+        }
+        let mut semantic_props = std::collections::BTreeMap::new();
+        semantic_props.insert(
+            "tarch_kind".to_string(),
+            serde_json::Value::String(format!("{:?}", decoded.kind)),
+        );
+        semantic_props.insert(
+            "dxf_class".to_string(),
+            serde_json::Value::String(decoded.dxf_class.clone()),
+        );
+        if let Some(label) = &decoded.label {
+            semantic_props.insert(
+                "label".to_string(),
+                serde_json::Value::String(label.clone()),
+            );
+        }
+        if let Some(height) = decoded.height {
+            semantic_props.insert(
+                "paper_height".to_string(),
+                serde_json::json!(height),
+            );
+        }
+        for (key, value) in &decoded.properties {
+            semantic_props.insert(
+                format!("prop:{key}"),
+                match value {
+                    Some(v) => serde_json::Value::String(v.clone()),
+                    None => serde_json::Value::Null,
+                },
+            );
+        }
+        if !decoded.text_items.is_empty() {
+            semantic_props.insert(
+                "text_items".to_string(),
+                serde_json::json!(decoded.text_items),
+            );
+        }
+        let mut warnings = Vec::new();
+        if decoded.experimental_heuristic {
+            warnings.push(
+                "position recovery uses reverse-engineered scan heuristics".to_string()
+            );
+        }
+        EnablerOutput {
+            primitives,
+            semantic_props,
+            warnings,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1140,4 +1560,65 @@ mod tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod enabler_tests {
+    use super::*;
+    use cad_plugin_api::{CustomEntityRawView, CustomObjectEnabler};
+
+    #[test]
+    fn tarch_enabler_matches_tarch_classes_only() {
+        let enabler = TarchEnabler;
+        assert!(enabler.matches_dxf_class("TCH_MULTILEADER", ""));
+        assert!(enabler.matches_dxf_class("TCH_PIPE", ""));
+        assert!(enabler.matches_dxf_class("", "TDbText"));
+        assert!(!enabler.matches_dxf_class("LINE", ""));
+        assert!(!enabler.matches_dxf_class("ACDBPLACEHOLDER", ""));
+    }
+
+    #[test]
+    fn tarch_enabler_is_registered_in_default_registry() {
+        let reg = crate::domains::default_enabler_registry();
+        assert!(reg.ids().contains(&"enabler-tarch"));
+        assert!(reg.lookup("TCH_WALL", "").is_some());
+        assert!(reg.lookup("INSERT", "").is_none());
+    }
+
+    #[test]
+    fn tarch_enabler_empty_payload_warns_not_panics() {
+        let reg = crate::domains::default_enabler_registry();
+        let raw = CustomEntityRawView {
+            handle: 0x1F,
+            dxf_name: "TCH_TEXT".to_string(),
+            cpp_class_name: String::new(),
+            layer: "0".to_string(),
+            ..Default::default()
+        };
+        let record = reg.decode_entity(&raw);
+        assert_eq!(record.enabler_id.as_deref(), Some("enabler-tarch"));
+        assert!(record.output.primitives.is_empty());
+        assert!(!record.output.warnings.is_empty());
+    }
+
+    #[test]
+    fn tarch_enabler_garbage_payload_warns_not_panics() {
+        let reg = crate::domains::default_enabler_registry();
+        let raw = CustomEntityRawView {
+            handle: 0x20,
+            dxf_name: "TCH_PIPE".to_string(),
+            cpp_class_name: String::new(),
+            layer: "PIPE".to_string(),
+            raw_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04],
+            ..Default::default()
+        };
+        let record = reg.decode_entity(&raw);
+        assert_eq!(record.enabler_id.as_deref(), Some("enabler-tarch"));
+    }
+}
+
+fn trim_float(v: f64) -> String {
+    let s = format!("{:.4}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_string()
 }

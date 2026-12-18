@@ -27,6 +27,16 @@ pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
     reg
 }
 
+/// Build the deterministic default [`cad_plugin_api::EnablerRegistry`] with the
+/// built-in custom object enabler plugins. Tianzheng (`TCH_*` / `TDb*`) decoding
+/// is implemented entirely inside the plugin (`domains/tarch.rs`); the kernel
+/// only ever talks to the registry facade.
+pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
+    let mut reg = cad_plugin_api::EnablerRegistry::new();
+    reg.register(tarch::TarchEnabler);
+    reg
+}
+
 use crate::render::load_cached_doc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -467,12 +477,25 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     let us = tr.unit_scale;
                     tr.entities.retain(|te| {
-                        te.bbox_2d_scaled(us)
-                            .map(|bb| keep_bbox_layer(bb, &te.layer))
-                            .unwrap_or_else(|| {
-                                layer_set.is_empty()
-                                    || layer_set.contains(&te.layer.to_ascii_lowercase())
+                        if !layer_set.is_empty() && !layer_set.contains(&te.layer.to_ascii_lowercase()) {
+                            return false;
+                        }
+                        let bb = te.bbox_2d_scaled(us);
+                        if bb.map(|b| keep_bbox_layer(b, &te.layer)).unwrap_or(norm_bbox.is_none()) {
+                            return true;
+                        }
+                        // A callout whose geometry (leader) misses the region still
+                        // belongs to it when an anchor — the text insertion or an
+                        // endpoint — falls inside: text extent is not part of the
+                        // geometry bbox, so point anchors are the region test of
+                        // last resort.
+                        if let Some(nb) = norm_bbox {
+                            [te.start, te.end, te.center].into_iter().flatten().any(|[x, y]| {
+                                x >= nb[0] && x <= nb[2] && y >= nb[1] && y <= nb[3]
                             })
+                        } else {
+                            false
+                        }
                     });
                     tr.decoded_count = tr.entities.len();
                     tr.walls = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Wall).count();
