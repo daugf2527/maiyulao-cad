@@ -12,6 +12,7 @@ use acadrust::objects::ObjectType;
 use acadrust::types::Vector2;
 use acadrust::CadDocument;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 
 /// A vertical ObjectDBX class entry registered in `doc.classes`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +195,11 @@ pub struct VerticalClassesReport {
     pub registered_civil_classes: Vec<RegisteredVerticalClass>,
     pub registered_map3d_classes: Vec<RegisteredVerticalClass>,
     pub arch_entities: Vec<ArchEntitySummary>,
+    /// Document-wide counts by retained source class for opaque Architecture
+    /// entities only. These names do not indicate that geometry or semantic
+    /// fields were decoded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opaque_arch_entities_by_class: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuous_wall_chains: Vec<ContinuousWallChainSummary>,
     pub civil_entities: Vec<CivilEntitySummary>,
@@ -207,9 +213,18 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
     let mut registered_arch_classes = Vec::new();
     let mut registered_civil_classes = Vec::new();
     let mut registered_map3d_classes = Vec::new();
+    let mut proxy_class_names = HashMap::new();
 
     for cls in doc.classes.iter() {
         let dxf = cls.dxf_name.as_str();
+        // acadrust resolves DXF group 91 into the document's class numbers
+        // while loading. An object-only or ambiguous class ID is not a name.
+        if cls.class_number >= 500 {
+            proxy_class_names
+                .entry(i32::from(cls.class_number))
+                .and_modify(|name| *name = None)
+                .or_insert(cls.is_an_entity.then_some(dxf));
+        }
         if civil::is_civil_name(dxf) {
             registered_civil_classes.push(RegisteredVerticalClass {
                 domain: "civil3d".to_string(),
@@ -262,8 +277,32 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
 
     let mut arch_entities = Vec::new();
     let mut civil_entities = Vec::new();
+    let mut opaque_arch_entities_by_class = BTreeMap::new();
 
     for entity in doc.entities() {
+        let opaque_class = match entity {
+            EntityType::Unknown(unknown) => Some(unknown.dxf_name.as_str()),
+            EntityType::Extended(ext) => match &ext.data {
+                ExtendedEntityData::Proxy(proxy) => {
+                    let stored_name = proxy.dxf_subclass.trim();
+                    if stored_name.is_empty() {
+                        proxy_class_names.get(&proxy.class_id).copied().flatten()
+                    } else {
+                        Some(stored_name)
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = opaque_class.map(str::trim).filter(|name| {
+            arch::is_architecture_name(name) && !civil::is_civil_name(name)
+        }) {
+            *opaque_arch_entities_by_class
+                .entry(name.to_string())
+                .or_insert(0) += 1;
+        }
+
         let handle = format!("{:X}", entity.common().handle.value());
         let layer = entity.common().layer.clone();
 
@@ -544,6 +583,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
     // Require real entity/object instances (or `instance_count > 0`) so stale 0-instance
     // template class registrations in non-AEC drawings never cause false-positive domain flags.
     let has_arch = !arch_entities.is_empty()
+        || !opaque_arch_entities_by_class.is_empty()
         || vertical_objects.iter().any(|o| o.domain == "arch")
         || registered_arch_classes.iter().any(|c| c.instance_count > 0);
     let has_civil3d = !civil_entities.is_empty()
@@ -584,6 +624,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
         registered_civil_classes,
         registered_map3d_classes,
         arch_entities,
+        opaque_arch_entities_by_class,
         continuous_wall_chains,
         civil_entities,
         vertical_objects,
