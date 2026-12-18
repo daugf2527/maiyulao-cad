@@ -398,8 +398,8 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 16700:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 16700 (monotonic split ratchet)")
+    if scene_ir_lines > 15300:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 15300 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
