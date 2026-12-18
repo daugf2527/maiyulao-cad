@@ -8,13 +8,14 @@ Tier A (Source & Plugin Manifests — MUST all equal `rust/cadpeek_rs/Cargo.toml
   4.  rust/crates/cad-standards/Cargo.toml
   5.  rust/crates/cad-sidecar/Cargo.toml
   6.  pyproject.toml
-  7.  package.json
-  8.  server.json (top-level `version`)
-  9.  gemini-extension.json
-  10. .claude-plugin/plugin.json
-  11. .claude-plugin/marketplace.json (`plugins[0].version`)
-  12. .codex-plugin/plugin.json
-  13. .cursor-plugin/plugin.json
+  7.  rust/cadpeek_rs/pyproject.toml
+  8.  package.json
+  9.  server.json (top-level `version`)
+  10. gemini-extension.json
+  11. .claude-plugin/plugin.json
+  12. .claude-plugin/marketplace.json (`plugins[0].version`)
+  13. .codex-plugin/plugin.json
+  14. .cursor-plugin/plugin.json
 
 Tier B (Published Release Binary Installers & Pinned SHA-256 Checksums):
   1. Formula/maiyulao-cad.rb
@@ -235,7 +236,8 @@ def check_versions(require_tag_match: bool = False) -> int:
     tier_a: dict[str, str] = {}
     for rel in CARGO_MANIFESTS:
         tier_a[rel] = _read_toml_package_version(REPO / rel)
-    tier_a["pyproject.toml"] = _read_toml_package_version(REPO / "pyproject.toml")
+    for rel in ("pyproject.toml", "rust/cadpeek_rs/pyproject.toml"):
+        tier_a[rel] = _read_toml_package_version(REPO / rel)
 
     for rel in JSON_TOP_VERSION_MANIFESTS:
         data = json.loads((REPO / rel).read_text(encoding="utf-8"))
@@ -288,7 +290,7 @@ def bump_tier_a(new_ver: str) -> int:
     if not SEMVER_RE.match(new_ver):
         print(f"Invalid semver: {new_ver!r}", file=sys.stderr)
         return 2
-    for rel in [*CARGO_MANIFESTS, "pyproject.toml"]:
+    for rel in [*CARGO_MANIFESTS, "pyproject.toml", "rust/cadpeek_rs/pyproject.toml"]:
         _write_toml_package_version(REPO / rel, new_ver)
     for rel in JSON_TOP_VERSION_MANIFESTS:
         p = REPO / rel
@@ -299,7 +301,7 @@ def bump_tier_a(new_ver: str) -> int:
     cm_data = json.loads(cm.read_text(encoding="utf-8"))
     cm_data["plugins"][0]["version"] = new_ver
     cm.write_text(json.dumps(cm_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Bumped all 13 Tier-A manifests to {new_ver}")
+    print(f"Bumped all {len(CARGO_MANIFESTS) + 2 + len(JSON_TOP_VERSION_MANIFESTS) + 1} Tier-A manifests to {new_ver}")
     return check_versions(require_tag_match=False)
 
 

@@ -2333,7 +2333,10 @@ mod tests {
         let dir = fs::canonicalize(make_temp_dir("legacy_window")).unwrap();
         let (doc_id, legacy) = closure_identity(&write_closure(&dir));
         assert!(doc_id.starts_with("v2:"), "{doc_id}");
-        assert!(crate::doc_identity::doc_id_accepts(&legacy, &doc_id, Some(&legacy)));
+        assert_eq!(
+            crate::doc_identity::doc_id_accepts(&legacy, &doc_id, Some(&legacy)),
+            crate::doc_identity::ACCEPTS_LEGACY_V1_CURSORS
+        );
         let tampered = format!("v2:{}", "0".repeat(32));
         assert!(!crate::doc_identity::doc_id_accepts(&tampered, &doc_id, Some(&legacy)));
         let _ = fs::remove_dir_all(&dir);
@@ -2403,21 +2406,33 @@ mod tests {
         let doc_id = deps.doc_id(version, &policy, &host_path);
         assert!(doc_id.starts_with("v2:"), "{doc_id}");
         assert_ne!(legacy, doc_id);
+        let assert_legacy_result = |res: Result<String, String>| {
+            if crate::doc_identity::ACCEPTS_LEGACY_V1_CURSORS {
+                assert_eq!(res, Ok(doc_id.clone()));
+            } else {
+                let err = res.unwrap_err();
+                assert!(err.starts_with("InputChanged:"), "{err}");
+            }
+        };
         // Cold path: no cached scene for this drawing yet.
-        assert_eq!(verify_file_snapshot_version(&host, Some(&legacy)), Ok(doc_id.clone()));
+        assert_legacy_result(verify_file_snapshot_version(&host, Some(&legacy)));
+        assert_eq!(verify_file_snapshot_version(&host, Some(&doc_id)), Ok(doc_id.clone()));
         // Scene cache hint path.
         crate::scene_ir::load_or_build_scene_with_rotate(&host_str, "Model", false).unwrap();
-        assert_eq!(verify_file_snapshot_version(&host, Some(&legacy)), Ok(doc_id.clone()));
+        assert_legacy_result(verify_file_snapshot_version(&host, Some(&legacy)));
+        assert_eq!(verify_file_snapshot_version(&host, Some(&doc_id)), Ok(doc_id.clone()));
         // Request slot recorded by the scene load.
         let tampered = format!("v2:{}", "0".repeat(32));
-        let (accepted, rejected) = crate::doc_loader::with_request_snapshot(&host_str, || {
+        let (legacy_res, v2_res, rejected) = crate::doc_loader::with_request_snapshot(&host_str, || {
             crate::scene_ir::load_or_build_scene_with_rotate(&host_str, "Model", false).unwrap();
             (
                 verify_request_snapshot_version(&host, Some(&legacy)),
+                verify_request_snapshot_version(&host, Some(&doc_id)),
                 verify_request_snapshot_version(&host, Some(&tampered)),
             )
         });
-        assert_eq!(accepted, Ok(doc_id));
+        assert_legacy_result(legacy_res);
+        assert_eq!(v2_res, Ok(doc_id));
         let rejected = rejected.unwrap_err();
         assert!(rejected.starts_with("InputChanged:"), "{rejected}");
         let rejected = verify_file_snapshot_version(&host, Some(&tampered)).unwrap_err();

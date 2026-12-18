@@ -29,7 +29,7 @@ pub use elicitation::{
 };
 pub use enabler::{
     BatchDecodeRecord, CanonicalPrimitiveDto, CustomEntityRawView, CustomObjectEnabler,
-    EnablerOutput, EnablerRegistry,
+    EnablerOutput, EnablerRegistry, ENABLER_RICH_RECORD_KEY,
 };
 pub use reason_codes::{classify, ReasonCode, ReasonFamily};
 pub use rule_pack::{

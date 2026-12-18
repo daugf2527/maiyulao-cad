@@ -3230,6 +3230,20 @@ pub fn attach_frames_to_inspect_obj(
     }
 }
 
+// Recovery hints are copyable across shells. Only print conventional layout
+// names literally; uncommon names need the user's shell-specific quoting.
+fn inspect_recovery_layout_arg(layout: &str) -> String {
+    if !layout.starts_with('-')
+        && layout.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '(' | ')' | '\'')
+        })
+    {
+        format!(" --layout \"{layout}\"")
+    } else {
+        " --layout \"REPLACE WITH EXACT LAYOUT NAME\"".to_string()
+    }
+}
+
 /// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON object without altering
 /// default JSON field types when `--budget-tokens` is omitted. Prunes in reverse agent priority:
 /// duplicate frame payloads / dynamic_fields -> dims -> texts -> callouts/verticals -> tables ->
@@ -3243,6 +3257,16 @@ pub fn apply_inspect_token_budget(
     if budget_tokens == 0 {
         return;
     }
+    // Explicit-layout recovery must not switch to the default tab. Leave auto
+    // recovery alone: auto Model may also collect certain paper-layout fields.
+    let explicit_layout = obj.get("layout_selection_reason").and_then(serde_json::Value::as_str)
+        == Some("explicit_arg");
+    let layout_arg = obj
+        .get("active_layout")
+        .filter(|_| explicit_layout)
+        .and_then(serde_json::Value::as_str)
+        .filter(|layout| !layout.is_empty() && !layout.eq_ignore_ascii_case("all"))
+        .map_or_else(String::new, inspect_recovery_layout_arg);
     let max_bytes = budget_tokens.saturating_mul(4).max(1024);
     let cur_len = |m: &serde_json::Map<String, serde_json::Value>| -> usize {
         json_byte_len(m)
@@ -3446,7 +3470,7 @@ pub fn apply_inspect_token_budget(
                 if let Some(tpl) = hint_tpl {
                     hints.insert(
                         field.to_string(),
-                        format!("maiyulao-cad {}", tpl.replace("{file}", file_hint)),
+                        format!("maiyulao-cad {}{layout_arg}", tpl.replace("{file}", file_hint)),
                     );
                 }
             }
@@ -3670,7 +3694,7 @@ pub fn apply_inspect_token_budget(
                     compact_hints.insert(
                         "reload".to_string(),
                         format!(
-                            "inspect \"{short_file}\" --fields {} --full --json",
+                            "inspect \"{short_file}\" --fields {} --full --json{layout_arg}",
                             fields_csv.join(",")
                         ),
                     );

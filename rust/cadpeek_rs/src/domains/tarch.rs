@@ -20,8 +20,93 @@ use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 
 pub use crate::protocol::{
-    decode_from_dxf_codes, decode_single_tarch_dxf_entity, TarchDecodedEntity, TarchEntityKind,
+    decode_single_tarch_dxf_entity, TarchDecodedEntity, TarchEntityKind,
 };
+
+fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
+    codes
+        .iter()
+        .find(|(c, _)| *c == target)
+        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn parse_str_code(codes: &[(i32, String)], targets: &[i32]) -> Option<String> {
+    for &t in targets {
+        if let Some((_, v)) = codes.iter().find(|(c, v)| *c == t && !v.trim().is_empty()) {
+            let trimmed = v.trim();
+            if t == 100 || trimmed.starts_with("AcDb") || trimmed.starts_with("TDb") {
+                continue;
+            }
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Deterministically decode a TianZheng custom entity from raw DXF group codes.
+pub fn decode_from_dxf_codes(
+    handle: String,
+    dxf_class: String,
+    kind: TarchEntityKind,
+    layer: String,
+    has_proxy_graphics: bool,
+    codes: &[(i32, String)],
+    _unit_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
+        (Some(x), Some(y)) => Some([x, y]),
+        _ => None,
+    };
+    let p1 = match (parse_f64_code(codes, 11), parse_f64_code(codes, 21)) {
+        (Some(x), Some(y)) => Some([x, y]),
+        _ => None,
+    };
+    let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
+    let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
+    let thickness = parse_f64_code(codes, 43).or_else(|| parse_f64_code(codes, 40));
+    let rotation_deg = parse_f64_code(codes, 50);
+    let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
+
+    if p0.is_none() && p1.is_none() && label.is_none() {
+        return None;
+    }
+
+    let (start, end, center) = match kind {
+        TarchEntityKind::Axis | TarchEntityKind::Wall => (p0, p1, None),
+        TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
+            (None, None, p0)
+        }
+        TarchEntityKind::Text
+        | TarchEntityKind::Pipe
+        | TarchEntityKind::PipeFitting
+        | TarchEntityKind::Equipment
+        | TarchEntityKind::Dimension
+        | TarchEntityKind::Symbol
+        | TarchEntityKind::Other => (p0, p1, p0),
+    };
+
+    Some(TarchDecodedEntity {
+        handle,
+        dxf_class,
+        kind,
+        layer,
+        has_proxy_graphics,
+        decoded_from: "dxf_group_codes",
+        experimental_heuristic: false,
+        start,
+        end,
+        center,
+        width: w,
+        height: h,
+        thickness,
+        rotation_deg,
+        label,
+        properties: std::collections::BTreeMap::new(),
+        text_items: Vec::new(),
+        points: Vec::new(),
+    })
+}
 
 /// Classify a TianZheng (`TCH_*` / `TDb*` / `TArch`) DXF/DWG class or subclass name into a
 /// parametric custom-object family (strictly inside `domains/tarch.rs`, outside core `protocol.rs`).
@@ -470,9 +555,9 @@ pub fn decode_binary_tarch_fields(
     // Prefer the last large-magnitude candidate whose trailing height is a
     // plausible paper height; small-value scan artifacts in the string stream
     // fail either the magnitude or the height gate.
-    let raw_ml_sel: Option<(crate::domains::tarch_binary::TchRawPoint, bool)> =
+    let raw_ml_point: Option<crate::domains::tarch_binary::TchRawPoint> =
         scan_raw_positions(dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER"), true).and_then(
-            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| -> Option<(crate::domains::tarch_binary::TchRawPoint, bool)> {
+            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| {
                 let mut large: Vec<_> = v
                     .into_iter()
                     .filter(|p| {
@@ -489,11 +574,9 @@ pub fn decode_binary_tarch_fields(
                     let floor = max_mag * 1.0e-3;
                     large.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
                 }
-                large.last().map(|p| (*p, false))
+                large.last().copied()
             },
         );
-    let _raw_ml_corroborated = raw_ml_sel.map(|(_, c)| c).unwrap_or(false);
-    let raw_ml_point = raw_ml_sel.map(|(p, _)| p);
     // The raw-double pair is the position's native storage (validated by
     // bit-diffing identical-text copies: every varying bit lives in the two
     // coordinate blocks). Compressed-triple scan hits in these payloads are
@@ -506,8 +589,8 @@ pub fn decode_binary_tarch_fields(
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
     let label = if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") && payload.text_items.len() > 1 {
-        // Multileader annotations are multi-line callouts (e.g. "挡墙1H=4M" over
-        // "L=33.95m"); keep every payload line instead of only the longest one.
+        // Multileader annotations are multi-line callouts (stacked top/bottom lines);
+        // keep every payload line instead of only the longest one.
         Some(normalize_tarch_label_text(&payload.text_items.join("\n")))
     } else {
         choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
@@ -1235,11 +1318,11 @@ pub fn synthesize_tarch_primitives(
 
 /// The Tianzheng custom object enabler plugin (`enabler-tarch`).
 ///
-/// Decode notes for this API surface: the plugin interface carries no document
-/// context, so `$DIMSCALE` scaling defaults to 1.0 and `entity_mode` is unknown;
-/// annotations sizes in `semantic_props` are the unscaled paper-space values.
-/// The kernel hook adapter (`decode_binary_tarch_entity_scaled`) remains the
-/// document-aware path and shares the exact same decode core.
+/// Consumes `CustomEntityRawView` (DXF group codes or raw DWG binary bytes,
+/// optional `$DIMSCALE` and `entity_mode`) and emits canonical primitives plus
+/// standardized three-axis capabilities and structured `semantic_props`
+/// (including [`cad_plugin_api::ENABLER_RICH_RECORD_KEY`] and `decoded_from`)
+/// through the single production `EnablerRegistry` dispatch path.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TarchEnabler;
 
@@ -1257,16 +1340,19 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
         &self,
         raw: &cad_plugin_api::CustomEntityRawView,
     ) -> cad_plugin_api::EnablerOutput {
-        use cad_plugin_api::{CanonicalPrimitiveDto, EnablerOutput};
+        use cad_enablers::enablers_impl::{
+            build_enabler_output, classify_tarch_kind, EnablerOutputSpec,
+        };
+        use cad_plugin_api::CanonicalPrimitiveDto;
         let dim_scale = raw.dim_scale.unwrap_or(1.0);
         let decoded = if !raw.dxf_codes.is_empty() {
             classify_tarch_class(&raw.dxf_name).and_then(|kind| {
-                crate::protocol::decode_from_dxf_codes(
+                decode_from_dxf_codes(
                     format!("{:X}", raw.handle),
                     raw.dxf_name.clone(),
                     kind,
                     raw.layer.clone(),
-                    false,
+                    !raw.raw_graphics_primitives.is_empty(),
                     &raw.dxf_codes,
                     1.0,
                 )
@@ -1280,79 +1366,70 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             }
             decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, raw.entity_mode, dim_scale)
         });
+
+        let d_up = raw.dxf_name.to_ascii_uppercase();
+        let c_up = raw.cpp_class_name.to_ascii_uppercase();
+        let kind_label = classify_tarch_kind(&d_up, &c_up);
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "xdata_apps".to_string(),
+            serde_json::json!(raw.xdata.keys().cloned().collect::<Vec<_>>()),
+        );
+        extra.insert(
+            "raw_bytes_len".to_string(),
+            serde_json::json!(raw.raw_bytes.len()),
+        );
+
         let Some(mut decoded) = decoded else {
-            return EnablerOutput {
-                warnings: vec![
-                    "tarch payload has no readable string stream or properties".to_string()
-                ],
-                ..Default::default()
-            };
+            let has_xdata_native = raw.xdata.contains_key("__tarch_decoded__");
+            let mut out = build_enabler_output(
+                raw,
+                EnablerOutputSpec {
+                    enabler_name: "TarchEnabler",
+                    enabler_id: self.id(),
+                    vendor: "tarch",
+                    kind_field: "entity_kind",
+                    kind_value: kind_label,
+                    cpp_fallback: None,
+                    xdata_payload_key: "__tarch_decoded__",
+                    has_semantics: has_xdata_native,
+                    semantics_source: has_xdata_native.then_some("tarch_dxf_groups"),
+                    has_native_geometry: has_xdata_native,
+                },
+                extra,
+            );
+            if out.warnings.is_empty() && raw.raw_graphics_primitives.is_empty() {
+                out.warnings.push(
+                    "tarch payload has no readable string stream or properties".to_string(),
+                );
+            }
+            return out;
         };
+
         if decoded.handle.is_empty() {
             decoded.handle = format!("{:X}", raw.handle);
         }
         if decoded.layer.is_empty() {
             decoded.layer = raw.layer.clone();
         }
-        let mut primitives = Vec::new();
-        let layer = if raw.layer.is_empty() {
-            None
-        } else {
-            Some(raw.layer.clone())
-        };
-        if decoded.points.len() >= 2 {
-            primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                points: decoded.points.clone(),
-                bulges: Vec::new(),
-                closed: false,
-                layer: layer.clone(),
-                aci_color: None,
-                lineweight_mm: None,
-                linetype: None,
-            });
-        }
-        if let (Some(label), Some(center)) = (&decoded.label, decoded.center) {
-            primitives.push(CanonicalPrimitiveDto::Text {
-                position: center,
-                content: label.clone(),
-                height: decoded.height.unwrap_or(0.0),
-                rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
-                layer: layer.clone(),
-                aci_color: None,
-            });
-        } else if let (Some(label), Some(start)) = (&decoded.label, decoded.start) {
-            primitives.push(CanonicalPrimitiveDto::Text {
-                position: start,
-                content: label.clone(),
-                height: decoded.height.unwrap_or(0.0),
-                rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
-                layer: layer.clone(),
-                aci_color: None,
-            });
-        }
-        let mut semantic_props = std::collections::BTreeMap::new();
-        semantic_props.insert(
+        let has_native_geom =
+            decoded.start.is_some() || decoded.center.is_some() || !decoded.points.is_empty();
+        extra.insert(
             "tarch_kind".to_string(),
             serde_json::Value::String(format!("{:?}", decoded.kind)),
         );
-        semantic_props.insert(
+        extra.insert(
             "dxf_class".to_string(),
             serde_json::Value::String(decoded.dxf_class.clone()),
         );
         if let Some(label) = &decoded.label {
-            semantic_props.insert(
-                "label".to_string(),
-                serde_json::Value::String(label.clone()),
-            );
+            extra.insert("label".to_string(), serde_json::Value::String(label.clone()));
         }
         if let Some(height) = decoded.height {
-            semantic_props.insert(
-                "paper_height".to_string(),
-                serde_json::json!(height),
-            );
+            extra.insert("paper_height".to_string(), serde_json::json!(height));
         }
         for (key, value) in &decoded.properties {
-            semantic_props.insert(
+            extra.insert(
                 format!("prop:{key}"),
                 match value {
                     Some(v) => serde_json::Value::String(v.clone()),
@@ -1361,31 +1438,78 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             );
         }
         if !decoded.text_items.is_empty() {
-            semantic_props.insert(
+            extra.insert(
                 "text_items".to_string(),
                 serde_json::json!(decoded.text_items),
             );
         }
-        // The full rich decode rides along so kernel consumers hydrating from
-        // this output receive every field without a second dispatch path.
         if let Ok(v) = serde_json::to_value(&decoded) {
-            semantic_props.insert("tarch_rich".to_string(), v);
+            extra.insert(cad_plugin_api::ENABLER_RICH_RECORD_KEY.to_string(), v);
         }
-        semantic_props.insert(
+        extra.insert(
             "decoded_from".to_string(),
             serde_json::Value::String(decoded.decoded_from.to_string()),
         );
-        let mut warnings = Vec::new();
+
+        let mut out = build_enabler_output(
+            raw,
+            EnablerOutputSpec {
+                enabler_name: "TarchEnabler",
+                enabler_id: self.id(),
+                vendor: "tarch",
+                kind_field: "entity_kind",
+                kind_value: kind_label,
+                cpp_fallback: None,
+                xdata_payload_key: "__tarch_decoded__",
+                has_semantics: true,
+                semantics_source: Some(decoded.decoded_from),
+                has_native_geometry: has_native_geom,
+            },
+            extra,
+        );
+
+        if out.primitives.is_empty() {
+            let layer = if raw.layer.is_empty() {
+                None
+            } else {
+                Some(raw.layer.clone())
+            };
+            if decoded.points.len() >= 2 {
+                out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                    points: decoded.points.clone(),
+                    bulges: Vec::new(),
+                    closed: false,
+                    layer: layer.clone(),
+                    aci_color: None,
+                    lineweight_mm: None,
+                    linetype: None,
+                });
+            }
+            if let (Some(label), Some(center)) = (&decoded.label, decoded.center) {
+                out.primitives.push(CanonicalPrimitiveDto::Text {
+                    position: center,
+                    content: label.clone(),
+                    height: decoded.height.unwrap_or(0.0),
+                    rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
+                    layer: layer.clone(),
+                    aci_color: None,
+                });
+            } else if let (Some(label), Some(start)) = (&decoded.label, decoded.start) {
+                out.primitives.push(CanonicalPrimitiveDto::Text {
+                    position: start,
+                    content: label.clone(),
+                    height: decoded.height.unwrap_or(0.0),
+                    rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
+                    layer: layer.clone(),
+                    aci_color: None,
+                });
+            }
+        }
         if decoded.experimental_heuristic {
-            warnings.push(
-                "position recovery uses reverse-engineered scan heuristics".to_string()
-            );
+            out.warnings
+                .push("position recovery uses reverse-engineered scan heuristics".to_string());
         }
-        EnablerOutput {
-            primitives,
-            semantic_props,
-            warnings,
-        }
+        out
     }
 }
 

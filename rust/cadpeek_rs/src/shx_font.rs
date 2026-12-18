@@ -63,6 +63,17 @@ pub struct ShxFont {
     /// Raw BigFont glyph bytecode definitions (only populated when `is_bigfont == true`).
     glyphs: HashMap<u16, Vec<u8>>,
     names: HashMap<String, u16>,
+    /// File-level uniform BigFont record-prefix byte pair `[prefix, 0x00]`
+    /// (e.g. HZTXT.SHX: all 7023 glyph records start with `30 00`). Stripped
+    /// before bytecode interpretation; the horizontal advance still comes from
+    /// the interpreter's own cursor / subshape-2 cell-advance mechanism, NOT
+    /// from the prefix byte (verified against real HZTXT.SHX: glyph strokes span
+    /// ~107 font units while the prefix byte reads 48).
+    /// Detected only when the font's glyph records unanimously share the same
+    /// first byte followed by 0x00 — never guessed per-glyph, so a 1-stroke
+    /// glyph beginning `[vector, 0x00]` in a non-uniform font can never be
+    /// misclassified.
+    bigfont_width_header: Option<u8>,
 }
 
 fn convert_acadrust_shx_strokes(ns: acadrust::shx::ShxStrokes, above: f64) -> ShxGlyphStrokes {
@@ -162,6 +173,7 @@ impl ShxFont {
                     native: Some(native),
                     glyphs: HashMap::new(),
                     names,
+                    bigfont_width_header: None,
                 })
             }
             ShxFontKind::Bigfont => parse_bigfont_body(name, bytes, body_offset),
@@ -349,6 +361,18 @@ impl ShxFont {
                     start += 1;
                 }
                 return &data[start..];
+            }
+            if let Some(w) = self.bigfont_width_header {
+                if data.len() > 2 && data[0] == w && data[1] == 0 {
+                    return &data[2..];
+                }
+            }
+        }
+        if self.is_bigfont && code <= 0xFF && data.len() > 2 {
+            if let Some(w) = self.bigfont_width_header {
+                if data[0] == w && data[1] == 0 {
+                    return &data[2..];
+                }
             }
         }
         data
@@ -1092,6 +1116,48 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
         glyphs.insert(code, raw.to_vec());
     }
 
+    // File-level width-header detection: real-world bigfont files either carry a
+    // uniform `[width, 0x00]` record header on every CJK glyph (HZTXT.SHX /
+    // AllInOneBig.shx: 7023/7023 records start `30 00`) or none at all. Require
+    // unanimity across a minimum sample so per-glyph coincidences can never
+    // trigger stripping.
+    let mut voters = 0usize;
+    let mut width_byte: Option<u8> = None;
+    let mut unanimous = true;
+    for (&code, raw) in glyphs.iter() {
+        if code <= 0xFF || raw.len() < 3 {
+            continue;
+        }
+        voters += 1;
+        match width_byte {
+            None => {
+                // Only vector bytes (0x10+) are single-byte complete instructions:
+                // a 0x00 after them is unambiguously shape end, and a glyph truly
+                // consisting of `[vector, 0x00]` is inkless either way. Opcode bytes
+                // (0x00-0x0F) carry operand bytes, so e.g. a glyph starting with a
+                // vertical pen-up displacement `08 00 yy` must never be mistaken
+                // for a record prefix.
+                if raw[1] == 0 && raw[0] >= 0x10 {
+                    width_byte = Some(raw[0]);
+                } else {
+                    unanimous = false;
+                    break;
+                }
+            }
+            Some(w) => {
+                if raw[0] != w || raw[1] != 0 {
+                    unanimous = false;
+                    break;
+                }
+            }
+        }
+    }
+    let bigfont_width_header = if unanimous && voters >= 8 {
+        width_byte
+    } else {
+        None
+    };
+
     Ok(ShxFont {
         name,
         kind: ShxFontKind::Bigfont,
@@ -1105,6 +1171,7 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
         native: None,
         glyphs,
         names: HashMap::new(),
+        bigfont_width_header,
     })
 }
 
@@ -1977,6 +2044,113 @@ mod tests {
         assert_eq!(layout.missing_glyphs, 1);
         assert_eq!(layout.missing_chars, vec!['四']);
         assert_eq!(layout.total_width, 30.0);
+    }
+
+    #[test]
+    fn test_bigfont_width_header_uniform_file_decodes_strokes() {
+        // Real-world HZTXT.SHX: every glyph record unanimously starts with the
+        // same `[0x30, 0x00]` record prefix. File-level unanimity gates the strip,
+        // so decode must yield the strokes following the prefix.
+        let stroke: &[u8] = &[0x01, 0x84, 0x02, 0x00]; // pen down, north 8, pen up, end
+        let mut glyphs: Vec<(u16, &[u8])> = Vec::new();
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        for i in 0..8u16 {
+            let mut rec = vec![0x30, 0x00];
+            rec.extend_from_slice(stroke);
+            owned.push(rec);
+            let _ = i;
+        }
+        for (i, rec) in owned.iter().enumerate() {
+            glyphs.push((0xD2BB + i as u16, rec.as_slice()));
+        }
+        let bin = build_bigfont_shx("Test WidthHdr", 10, 0, 0, &glyphs);
+        let font = ShxFont::parse("hztxt", &bin).expect("parse uniform width-header bigfont");
+        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
+        assert!(
+            !g.polylines.is_empty(),
+            "uniform width-header glyph must produce strokes, not empty geometry"
+        );
+        assert!(
+            g.advance > 0.0,
+            "advance must come from cursor travel / subshape mechanism, got {}",
+            g.advance
+        );
+    }
+
+    #[test]
+    fn test_bigfont_width_header_not_guessed_in_nonuniform_file() {
+        // A font whose glyph records do NOT unanimously share a width header must
+        // never have `[vector, 0x00]`-leading glyphs stripped: a 1-stroke glyph
+        // starting with vector byte 0x1A followed by more bytecode is legitimate
+        // drawing data, and even a `[0x10, 0x00]` start must survive intact.
+        let plain: &[u8] = &[0x01, 0x84, 0x02, 0x00];
+        let tricky: &[u8] = &[0x10, 0x00, 0x01, 0x84, 0x02, 0x00];
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..7 {
+            owned.push(plain.to_vec());
+        }
+        owned.push(tricky.to_vec());
+        let glyphs: Vec<(u16, &[u8])> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
+            .collect();
+        let bin = build_bigfont_shx("Test NonUniform", 10, 0, 0, &glyphs);
+        let font = ShxFont::parse("mixed", &bin).expect("parse non-uniform bigfont");
+        assert!(
+            font.bigfont_width_header.is_none(),
+            "non-uniform file must not acquire a width-header flag"
+        );
+    }
+
+    #[test]
+    fn test_bigfont_width_header_unanimity_broken_by_one_dissenter() {
+        // 7 records with `[0x30, 0x00]` + 1 without: unanimity is broken, so the
+        // file must not be treated as width-headed even though most records match.
+        let hdr_stroke: &[u8] = &[0x30, 0x00, 0x01, 0x84, 0x02, 0x00];
+        let bare_stroke: &[u8] = &[0x01, 0x84, 0x02, 0x00];
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..7 {
+            owned.push(hdr_stroke.to_vec());
+        }
+        owned.push(bare_stroke.to_vec());
+        let glyphs: Vec<(u16, &[u8])> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
+            .collect();
+        let bin = build_bigfont_shx("Test Dissenter", 10, 0, 0, &glyphs);
+        let font = ShxFont::parse("dissenter", &bin).expect("parse dissenter bigfont");
+        assert!(
+            font.bigfont_width_header.is_none(),
+            "one dissenting record must disable the file-level width header"
+        );
+    }
+
+    #[test]
+    fn test_bigfont_opcode_first_glyphs_never_acquire_prefix() {
+        // Review scenario: a font where every glyph legitimately starts with a
+        // vertical pen-up displacement `08 00 yy` (opcode 0x08 with x operand 0x00).
+        // The 0x00 is an operand byte, not a shape terminator — treating `08 00` as
+        // a record prefix would eat the displacement and misalign all bytecode.
+        let vert_move: &[u8] = &[0x08, 0x00, 40, 0x01, 0x84, 0x02, 0x00];
+        let owned: Vec<Vec<u8>> = (0..8).map(|_| vert_move.to_vec()).collect();
+        let glyphs: Vec<(u16, &[u8])> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
+            .collect();
+        let bin = build_bigfont_shx("Test OpcodeFirst", 10, 0, 0, &glyphs);
+        let font = ShxFont::parse("opcode_first", &bin).expect("parse opcode-first bigfont");
+        assert!(
+            font.bigfont_width_header.is_none(),
+            "opcode-first glyph records must never be read as a record prefix"
+        );
+        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
+        assert!(
+            !g.polylines.is_empty(),
+            "opcode-first glyph must keep its strokes"
+        );
     }
 
     #[test]
