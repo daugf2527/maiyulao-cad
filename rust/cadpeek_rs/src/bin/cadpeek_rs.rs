@@ -5580,6 +5580,7 @@ mod tests {
             layout_selection_reason: "explicit_arg".to_string(),
             ucs_deg: 0.0,
             visible_entities: 1,
+            entity_count_basis: String::new(),
             bbox: Some(BBoxDict {
                 xmin: 0.0,
                 ymin: 0.0,

@@ -3052,6 +3052,7 @@ pub fn format_inspect_obj_value(
             let cap = if full { usize::MAX } else { max_texts };
             let mut value = serde_json::json!({
                 "ok": true,
+                "entity_count_basis": res.entity_count_basis,
                 "texts_total": res.texts.len(), "texts_truncated": res.texts.len() > cap,
                 "dims_total": res.dims.len(), "dims_truncated": res.dims.len() > cap,
                 "callout_clusters_total": res.callout_clusters.len(),

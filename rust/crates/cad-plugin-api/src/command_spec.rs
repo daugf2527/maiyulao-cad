@@ -1086,6 +1086,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "ok", "doc_id", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
             "native_tables", "grid_tables", "frames", "texts", "dims", "geodata",
             "xref_status", "needs_oda_fallback", "elicitation", "degraded_hints",
+            "entity_count_basis",
         ],
         examples: &[
             "maiyulao-cad inspect drawing.dwg --json",
