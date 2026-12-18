@@ -310,8 +310,19 @@ impl ShxFont {
             convert_acadrust_shx_strokes(ns, self.above)
         } else {
             let raw = self.glyphs.get(&code)?;
+            let width_hdr = if self.is_bigfont && code > 0xFF && raw.len() >= 2
+                && raw[0] != 0 && raw[1] == 0
+            {
+                Some(raw[0] as f64)
+            } else {
+                None
+            };
             let bytecode = self.prepare_glyph_bytecode(code, raw);
-            self.interpret_bigfont_bytecode(bytecode, false, true, 0)
+            let mut strokes = self.interpret_bigfont_bytecode(bytecode, false, true, 0);
+            if let Some(w) = width_hdr {
+                strokes.advance = w;
+            }
+            strokes
         };
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
@@ -349,6 +360,9 @@ impl ShxFont {
                     start += 1;
                 }
                 return &data[start..];
+            }
+            if data[0] != 0 && data[1] == 0 && data.len() > 2 {
+                return &data[2..];
             }
         }
         data
@@ -1938,6 +1952,36 @@ mod tests {
         assert!(reg
             .layout_shx_text("A", "nonexistent.shx", "", 10.0, 1.0)
             .is_none());
+    }
+
+    #[test]
+    fn test_bigfont_width_header_record_decodes_strokes() {
+        // Real-world HZTXT.SHX (AutoCAD-86 bigfont) glyph records do NOT carry the
+        // [hi, lo, 0] code prefix; they start with a uniform [width, 0x00] header
+        // (0x30 = 48 font units, the monospace full-width advance). Before the fix,
+        // the width byte was interpreted as a draw vector and the 0x00 as shape
+        // terminator, so every glyph decoded to empty geometry and CJK text using
+        // these fonts silently vanished from renders.
+        let glyph_bytes: &[u8] = &[
+            0x30, 0x00, // width header: advance 48 font units
+            0x08, 20, 0, // pen-up move east 20 (centers the stroke horizontally)
+            0x01, // pen down
+            0x84, // north 8
+            0x02, // pen up
+            0x00,
+        ];
+        let bin = build_bigfont_shx("Test WidthHdr", 10, 0, 0, &[(0xD2BB, glyph_bytes)]);
+        let font = ShxFont::parse("hztxt", &bin).expect("parse width-header bigfont");
+        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
+        assert!(
+            !g.polylines.is_empty(),
+            "width-header glyph must produce strokes, not empty geometry"
+        );
+        assert!(
+            (g.advance - 48.0).abs() < 1e-6,
+            "advance must come from the width header (48 units), got {}",
+            g.advance
+        );
     }
 
     #[test]
