@@ -1840,29 +1840,42 @@ impl<'a> RichBuildCtx<'a> {
                 return false;
             };
             let (wx, wy) = mat.apply(center[0], center[1]);
-            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                crate::rich_ir::PositionedTextData {
-                    text: text.clone(),
-                    anchor_world: [wx, wy],
-                    height_world: base_h * mat.scale_est(),
-                    width_factor: 0.85,
-                    rotation_rad: 0.0,
-                    align_x: 0.0,
-                    align_y: 0.0,
-                    underlined: false,
-                    primary_font: String::new(),
-                    big_font: String::new(),
-                    etype: "TEXT",
-                    handle: Some(dec.handle.clone()),
-                    is_label: true,
-                    label_group: None,
-                    group_full_text: None,
-                    group_anchor_world: None,
-                    style: style_id,
-                    clip_id,
-                },
-            )));
-            return true;
+            // Multi-line callouts (T20 multileader joins payload lines with '\n'):
+            // the glyph drawing loop is single-line only, so emit one positioned
+            // text per line stacked downward at 1.5x the text height.
+            let height_world = base_h * mat.scale_est();
+            let line_step = height_world * 1.5;
+            let mut emitted = false;
+            for (line_idx, line) in text.split('\n').enumerate() {
+                let line = line.trim_end();
+                if line.is_empty() {
+                    continue;
+                }
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                    crate::rich_ir::PositionedTextData {
+                        text: line.to_string(),
+                        anchor_world: [wx, wy - line_idx as f64 * line_step],
+                        height_world,
+                        width_factor: 0.85,
+                        rotation_rad: 0.0,
+                        align_x: 0.0,
+                        align_y: 0.0,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "TEXT",
+                        handle: Some(dec.handle.clone()),
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: style_id,
+                        clip_id,
+                    },
+                )));
+                emitted = true;
+            }
+            return emitted;
         }
         let Some(shape) = dec.outline() else {
             self.skip_entity(e, "missing_custom_geometry");
