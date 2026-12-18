@@ -1845,12 +1845,22 @@ impl<'a> RichBuildCtx<'a> {
             // text per line stacked downward at 1.5x the text height.
             let height_world = base_h * mat.scale_est();
             let line_step = height_world * 1.5;
+            let lines: Vec<&str> = text.split('\n').collect();
+            let non_empty = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+            let grp = if non_empty > 1 {
+                self.next_label_group = self.next_label_group.wrapping_add(1);
+                Some(self.next_label_group)
+            } else {
+                None
+            };
             let mut emitted = false;
-            for (line_idx, line) in text.split('\n').enumerate() {
+            let mut first_emitted = false;
+            for (line_idx, line) in lines.iter().enumerate() {
                 let line = line.trim_end();
                 if line.is_empty() {
                     continue;
                 }
+                let first = grp.is_some() && !first_emitted;
                 self.primitives.push(RichPrimitive::PositionedText(Box::new(
                     crate::rich_ir::PositionedTextData {
                         text: line.to_string(),
@@ -1866,14 +1876,15 @@ impl<'a> RichBuildCtx<'a> {
                         etype: "TEXT",
                         handle: Some(dec.handle.clone()),
                         is_label: true,
-                        label_group: None,
-                        group_full_text: None,
-                        group_anchor_world: None,
+                        label_group: grp,
+                        group_full_text: first.then(|| text.clone()),
+                        group_anchor_world: first.then_some([wx, wy]),
                         style: style_id,
                         clip_id,
                     },
                 )));
                 emitted = true;
+                first_emitted = true;
             }
             return emitted;
         }
