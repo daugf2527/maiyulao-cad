@@ -91,7 +91,7 @@ struct HatchMetric {
 
 fn measure_hatch(
     h: &acadrust::entities::Hatch, plane: &Mat4,
-) -> (Vec<[f64; 2]>, Box<HatchPaths>, f64) {
+) -> (Vec<[f64; 2]>, Box<HatchPaths>, Box<crate::entity_geom::hatch::HatchGeometry>, f64) {
     use kurbo::Shape;
     use std::cell::Cell;
     let mut indices = Vec::new();
@@ -106,6 +106,9 @@ fn measure_hatch(
         n
     }, |i| indices.push(i));
     let sampled = compute_hatch_area_by_style(&rings, h.style);
+    let hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
+        h, plane, &rings, &indices,
+    ));
     let (points, mut paths) = pack_hatch(rings, h.style);
     let xy = plane.to_affine2d();
     let [a, b, c, d, _, _] = xy;
@@ -141,7 +144,7 @@ fn measure_hatch(
     paths.metric = Some(HatchMetric {
         indices: indices.into_boxed_slice(), sampled, method, fallback, xy,
     });
-    (points, paths, area)
+    (points, paths, hatch_geom, area)
 }
 
 /// Exclusive ends of projected rings in the shared point buffer.
@@ -246,6 +249,7 @@ pub struct SceneEntity {
     pub text: Option<String>,
     pub points: Vec<[f64; 2]>,
     pub hatch_paths: Option<Box<HatchPaths>>,
+    pub hatch: Option<Box<crate::entity_geom::hatch::HatchGeometry>>,
     pub multileader: Option<Box<MultiLeaderGeometry>>,
     pub dimension: Option<Box<crate::entity_geom::dimension::DimensionGeometry>>,
     pub length: f64,
@@ -378,6 +382,8 @@ impl Serialize for QueryEntity<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             hatch_paths: Option<&'a HatchPaths>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            hatch: Option<&'a crate::entity_geom::hatch::HatchGeometry>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             multileader: Option<&'a MultiLeaderGeometry>,
             #[serde(skip_serializing_if = "Option::is_none")]
             dimension: Option<&'a crate::entity_geom::dimension::DimensionGeometry>,
@@ -411,6 +417,7 @@ impl Serialize for QueryEntity<'_> {
             text: e.text.as_deref(),
             points: if include_points { &e.points } else { &[] },
             hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
+            hatch: if include_points { e.hatch.as_deref() } else { None },
             multileader: if include_points { e.multileader.as_deref() } else { None },
             dimension: if include_points { e.dimension.as_deref() } else { None },
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
@@ -2781,7 +2788,7 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Hatch(h) => {
                 let plane = crate::hatch_plane(h, &world);
-                let (all_pts, paths, area) = measure_hatch(h, &plane);
+                let (all_pts, paths, hatch_geom, area) = measure_hatch(h, &plane);
                 let bbox = bbox_from_points(&all_pts)?;
                 self.push_entity(
                     SceneEntity {
@@ -2796,6 +2803,7 @@ impl<'a> BuildCtx<'a> {
                         text: None,
                         points: all_pts,
                         hatch_paths: Some(paths),
+                        hatch: Some(hatch_geom),
                         length: 0.0,
                         area,
                         closed: true,
@@ -5701,6 +5709,7 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 text: src.text.clone(),
                 points: Vec::new(),
                 hatch_paths: None,
+                hatch: None,
                 multileader: None,
                 dimension: None,
                 length: src.length,

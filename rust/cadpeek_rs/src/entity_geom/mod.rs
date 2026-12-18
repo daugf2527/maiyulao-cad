@@ -5,4 +5,5 @@
 //! cursor anchors, query structures, and render primitives are mathematically conserved.
 
 pub(crate) mod dimension;
+pub(crate) mod hatch;
 pub(crate) mod leader;

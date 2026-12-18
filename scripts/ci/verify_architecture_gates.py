@@ -515,6 +515,15 @@ def check_p2() -> list[str]:
                     f"[P2-SINGLE-DIMENSION-GEOM] {rel} must consume crate::entity_geom::dimension::extract_dimension_geometry"
                 )
 
+    # Single-source Hatch structured metadata guard (Phase 2.3):
+    scene_prod = "\n".join(
+        code for _, code in strip_tests_and_comments((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8"))
+    )
+    if "entity_geom::hatch::extract_hatch_geometry" not in scene_prod:
+        errors.append(
+            "[P2-SINGLE-HATCH-GEOM] scene_ir.rs must consume crate::entity_geom::hatch::extract_hatch_geometry"
+        )
+
     return errors
 
 
