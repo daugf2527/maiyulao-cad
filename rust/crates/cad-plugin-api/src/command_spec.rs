@@ -1883,7 +1883,7 @@ fn mcp_tools_list(profile: McpProfile, output_schema: bool) -> Value {
 // MCP `outputSchema` of the 7 Core Tools (hand-written; checked against real CLI output)
 // ---------------------------------------------------------------------------
 
-const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Project graph members (sheets of a sheet set, drawings in a directory or sheet-set audit) do not carry doc_id.";
+const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Each project graph member (an entry of project_graph.sheets in directory and sheet-set results) carries its own doc_id as its first key; sheet-set entries without a loaded drawing have null.";
 
 const DIFF_DOC_ID_DESC: &str = "Identity of file_b, the revised drawing, in the same format as other tools. The identity of file_a is not reported.";
 

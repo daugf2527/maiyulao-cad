@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::batch_frames::{self, FramesOutput};
-use crate::doc_identity::{normalize_closure_key, MISSING_KEY, OUTSIDE_KEY};
+use crate::doc_identity::{normalize_closure_key, DOC_ID_FIELD, MISSING_KEY, OUTSIDE_KEY};
 use crate::{InspectOutput, TitleBlockInfo};
 
 /// Hard cap on `.dwg`/`.dxf`/`.dst` files discovered under an audited directory.
@@ -71,6 +71,48 @@ fn non_empty(value: &Option<String>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+/// A member drawing that was reduced into the project graph, with the `doc_id` derived by its
+/// own request-scoped inspect (`file_path` of its sheet record equals `rel_path`).
+pub(crate) struct ProjectMember {
+    pub rel_path: String,
+    pub doc_id: Option<String>,
+}
+
+/// A project graph plus the identities of the members it was reduced from.
+pub(crate) struct ProjectAuditResult {
+    pub graph: ProjectGraph,
+    pub members: Vec<ProjectMember>,
+}
+
+/// Serialize `graph.sheets` with each member's `doc_id` as its first key: the identity of the
+/// loaded member whose path equals `file_path`, or null for sheet-set entries and members
+/// without one. Members never get `degraded_hints`, so this does not use `attach_agent_fields`.
+pub(crate) fn project_graph_sheets_value(graph: &ProjectGraph, members: &[ProjectMember]) -> Value {
+    let ids: BTreeMap<&str, Option<&str>> =
+        members.iter().map(|m| (m.rel_path.as_str(), m.doc_id.as_deref())).collect();
+    let sheets = graph.sheets.iter().map(|sheet| {
+        let doc_id = if sheet.role == "dst_entry" {
+            None
+        } else {
+            ids.get(sheet.file_path.as_str()).copied().flatten()
+        };
+        let doc_id = doc_id.map_or(Value::Null, |id| Value::String(id.to_owned()));
+        let mut value = json!(sheet);
+        if let Some(obj) = value.as_object_mut() {
+            obj.shift_insert(0, DOC_ID_FIELD.to_owned(), doc_id);
+        }
+        value
+    });
+    Value::Array(sheets.collect())
+}
+
+/// The serialized `project_graph` whose `sheets` carry member identities.
+pub(crate) fn project_graph_value(result: &ProjectAuditResult) -> Value {
+    let mut value = json!(result.graph);
+    value["sheets"] = project_graph_sheets_value(&result.graph, &result.members);
+    value
 }
 
 /// A `.dst` sheet entry with a non-empty number or title; `file_key` is the sandbox-relative
@@ -266,7 +308,7 @@ pub(crate) fn reduce_member(
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
 pub(crate) fn audit_project_value(path: &Path) -> Result<Value, String> {
     crate::ensure_domain_hooks_registered();
-    let graph = if path.is_dir() {
+    let result = if path.is_dir() {
         build_directory_project(path)?
     } else if crate::v7_bridge::is_dst_path(path) {
         build_sheet_set_project(path)?
@@ -276,16 +318,17 @@ pub(crate) fn audit_project_value(path: &Path) -> Result<Value, String> {
             path.display()
         ));
     };
-    Ok(audit_root_value(graph))
+    Ok(audit_root_value(&result))
 }
 
 /// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.
-pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectGraph, String> {
+pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, String> {
     crate::ensure_domain_hooks_registered();
     build_sheet_set_project(path)
 }
 
-fn audit_root_value(graph: ProjectGraph) -> Value {
+fn audit_root_value(result: &ProjectAuditResult) -> Value {
+    let graph = &result.graph;
     json!({
         "ok": true,
         "mode": "project_graph",
@@ -295,7 +338,7 @@ fn audit_root_value(graph: ProjectGraph) -> Value {
         "dangling_callouts_count": graph.dangling_callout_refs.len(),
         "degraded": graph.degraded,
         "degraded_reasons": graph.degraded_reasons,
-        "project_graph": graph,
+        "project_graph": project_graph_value(result),
     })
 }
 
@@ -316,7 +359,7 @@ fn cap_project_files(files: &mut Vec<(String, PathBuf)>, cap: usize) -> bool {
     over
 }
 
-fn build_directory_project(root: &Path) -> Result<ProjectGraph, String> {
+fn build_directory_project(root: &Path) -> Result<ProjectAuditResult, String> {
     let canon_root = root.canonicalize().map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
     let found = batch_frames::discover_project_files(&root.to_string_lossy(), true, MAX_PROJECT_DIR_DEPTH)
         .map_err(|e| prefixed(DIRECTORY_ERROR_PREFIX, e))?;
@@ -354,7 +397,7 @@ fn build_directory_project(root: &Path) -> Result<ProjectGraph, String> {
     assemble_project(&members, &dst_sheets, reasons)
 }
 
-fn build_sheet_set_project(dst_path: &Path) -> Result<ProjectGraph, String> {
+fn build_sheet_set_project(dst_path: &Path) -> Result<ProjectAuditResult, String> {
     let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let sandbox = parent.canonicalize().map_err(|e| format!("{DST_ERROR_PREFIX}{e}"))?;
     let index = read_dst_index(dst_path, &sandbox).map_err(|e| {
@@ -374,17 +417,19 @@ fn assemble_project(
     members: &[(String, PathBuf)],
     dst_sheets: &[DstSheet],
     mut reasons: Vec<String>,
-) -> Result<ProjectGraph, String> {
+) -> Result<ProjectAuditResult, String> {
     let dst_by_key: BTreeMap<&str, &DstSheet> =
         dst_sheets.iter().map(|s| (s.file_key.as_str(), s)).collect();
     let mut summaries = Vec::new();
+    let mut loaded = Vec::new();
     let mut failed = Vec::new();
     let mut frame_errors = 0usize;
     for (rel, path) in members {
         crate::cache_version::check_cancelled()?;
         match read_member(rel, path, dst_by_key.get(rel.as_str()).copied()) {
-            Ok((summary, frame_failed)) => {
+            Ok((summary, member, frame_failed)) => {
                 summaries.push(summary);
+                loaded.push(member);
                 frame_errors += usize::from(frame_failed);
             }
             Err(error) => failed.push(FailedSheetFile { file_path: rel.clone(), error }),
@@ -408,14 +453,17 @@ fn assemble_project(
         graph.degraded_reasons.extend(reasons);
     }
     graph.failed_files = failed;
-    Ok(graph)
+    Ok(ProjectAuditResult { graph, members: loaded })
 }
 
-/// Load, inspect and reduce one member; the boolean reports a frame-detection failure.
+type MemberRead = (SheetSummary, ProjectMember, bool);
+
+/// Load, inspect and reduce one member; the member carries the identity derived inside the
+/// request scope and the boolean reports a frame-detection failure.
 /// Errors never contain the member's host path (it is replaced by `rel`).
-fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<(SheetSummary, bool), String> {
+fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<MemberRead, String> {
     let file_str = path.to_string_lossy().into_owned();
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(SheetSummary, bool), String> {
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<MemberRead, String> {
         crate::cache_version::check_cancelled()?;
         let version = crate::cache_version::FileVersion::read(path, None)?;
         let (doc, probe) = crate::load_cad_doc(path)?;
@@ -429,11 +477,12 @@ fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<(SheetS
         let candidates = member_title_candidates(rel, &file_str, &doc, &inspect, frames.as_ref().ok())?;
         crate::cache_version::check_cancelled()?;
         let summary = reduce_member(rel, &doc, &inspect.active_layout, &candidates, dst);
+        let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
         let visible = inspect.visible_entities;
         drop(inspect);
         drop(doc);
         crate::maybe_trim_heap(visible);
-        Ok((summary, frames.is_err()))
+        Ok((summary, member, frames.is_err()))
     }));
     match res {
         Ok(result) => result.map_err(|e| e.replace(&file_str, rel)),

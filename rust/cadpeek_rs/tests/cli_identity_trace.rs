@@ -1262,10 +1262,10 @@ fn audit_doc_id_follows_ok() {
 }
 
 /// 目录 audit（项目图）：临时目录放两张无外参公开样本，CLI --json 与 MCP cad_audit 的根对象含 doc_id 键、
-/// 值为 JSON null、紧跟 ok；根对象之外的全部对象（project_graph 及其成员、数组元素）都不含 doc_id 键：
-/// 项目图成员不加 doc_id 键，也不写 null
+/// 值为 JSON null、紧跟 ok；project_graph.sheets 的每个成员对象以 doc_id 为首键，取值等于该成员文件的内容
+/// token；含 doc_id 键的对象恰为根与这些成员
 #[test]
-fn audit_directory_root_doc_id_is_null() {
+fn audit_directory_members_carry_doc_id() {
     let tmp = hermetic_tempdir();
     let sheets = stage_sheets(&tmp.path().join("sheets"));
     let dir = path_str(&sheets);
@@ -1282,12 +1282,24 @@ fn audit_directory_root_doc_id_is_null() {
             .as_array()
             .unwrap_or_else(|| panic!("{tag}: project_graph.sheets is not an array"));
         assert_eq!(members.len(), SHEET_SAMPLES.len(), "{tag}: one project graph member per staged drawing");
-        assert!(members.iter().all(Value::is_object), "{tag}: project graph members are objects");
+        let mut expected = Vec::new();
+        for (i, member) in members.iter().enumerate() {
+            let obj = member
+                .as_object()
+                .unwrap_or_else(|| panic!("{tag}: project graph member {i} is not an object"));
+            assert_eq!(obj.keys().next().map(String::as_str), Some("doc_id"), "{tag}: member {i} first key");
+            let file_path = obj["file_path"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tag}: member {i} file_path is not a string"));
+            let token = file_token(&sheets.join(file_path));
+            assert_eq!(obj["doc_id"], json!(token), "{tag}: member {file_path} doc_id != file token");
+            expected.push(format!("/project_graph/sheets/{i}"));
+        }
         let mut found = Vec::new();
         for (key, item) in root {
             objects_with_doc_id(item, &format!("/{key}"), &mut found);
         }
-        assert!(found.is_empty(), "{tag}: objects below the root carry doc_id: {found:?}");
+        assert_eq!(found, expected, "{tag}: objects below the root carrying doc_id");
     }
     let rest = session.finish();
     assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());

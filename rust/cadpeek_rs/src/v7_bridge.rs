@@ -1925,17 +1925,22 @@ pub fn stage_or_run_accore_plugin(
 pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
     let tree =
         read_dst_file(path).map_err(|e| format!("Failed reading .dst sheet set: {e}"))?;
-    let graph = crate::project_audit::dst_project_graph(path)?;
+    let result = crate::project_audit::dst_project_graph(path)?;
     Ok(json!({
         "ok": true,
         "format": "dst",
         "sheet_set": tree,
-        "project_graph": graph,
+        "project_graph": crate::project_audit::project_graph_value(&result),
     }))
 }
 
 /// Summarize the selected documents only. Missing targets may be outside this selection.
-pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Value {
+/// `sheets` lists every member with its own `doc_id` first.
+pub(crate) fn directory_graph_summary(
+    graph: ProjectGraph,
+    members: &[crate::project_audit::ProjectMember],
+    failed: usize,
+) -> Value {
     json!({
         "scope": "selected_files",
         "failed_files": failed,
@@ -1945,6 +1950,7 @@ pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Val
         "detail_links_count": graph.detail_callout_links.len(),
         "cross_sheet_contradictions": graph.cross_sheet_contradictions,
         "dangling_callout_refs": graph.dangling_callout_refs,
+        "sheets": crate::project_audit::project_graph_sheets_value(&graph, members),
     })
 }
 

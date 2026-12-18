@@ -5,6 +5,8 @@
 //! - 目录与 .dst 结果中的 file_path 是相对路径；.dst 指向文件夹外的条目记 <outside>、未解析的记
 //!   <missing>，这些图纸不加载，输出不含主机绝对路径；相对路径给出的 .dst 同样应用其图号。
 //! - 目录遍历深度上限与坏文件计数写入根 degraded_reasons，degraded_hints 同下标对齐。
+//! - 项目图成员以 doc_id 为首键（未加载的图纸集条目为 null，根 doc_id 为 null）；inspect <dir> 与
+//!   audit <dir> 给出相同的图号与成员 doc_id。
 //! 合成图纸为全 ASCII 的 R12 DXF（各含一条 LINE）与内容为垃圾字节的 DWG；.dst 由 acadrust 的
 //! SheetSetDatabase 在临时目录内生成。不使用 --context / --save-context；断言不依赖宿主路径，
 //! 失败消息中的 stderr 以 <tmp> 占位临时目录。
@@ -559,4 +561,88 @@ fn audit_directory_counts_unreadable_members() {
         .map(|s| (s["file_path"].as_str().expect("file_path string"), s))
         .collect();
     assert_eq!(by_path.keys().copied().collect::<Vec<_>>(), ["a.dxf"], "sheet paths");
+}
+
+/// 无外参图纸的 doc_id：文件字节的 xxh3-128（32 位小写十六进制）+ "-" + 字节数
+fn file_token(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    format!("{:032x}-{}", xxhash_rust::xxh3::xxh3_128(&bytes), bytes.len())
+}
+
+/// 断言 project_graph.sheets 每个成员以 doc_id 为首键，返回 file_path → doc_id
+fn member_doc_ids<'a>(tag: &str, v: &'a Value) -> BTreeMap<&'a str, &'a Value> {
+    sheets(v)
+        .iter()
+        .map(|s| {
+            let first = s.as_object().and_then(|o| o.keys().next()).map(String::as_str);
+            assert_eq!(first, Some("doc_id"), "{tag}: member first key: {s}");
+            (s["file_path"].as_str().expect("file_path string"), &s["doc_id"])
+        })
+        .collect()
+}
+
+#[test]
+fn sheet_set_members_carry_doc_id() {
+    let tmp = hermetic_tempdir();
+    let proj = stage_sheet_set(tmp.path());
+    let dst = proj.join("project.dst");
+    let (_, audited) = audit(tmp.path(), "audit_dst_ids", path_str(&dst), None);
+    let (_, inspected) =
+        run_cli_json(tmp.path(), "inspect_dst_ids", &["inspect", path_str(&dst), "--json"], None);
+    for (tag, v) in [("audit .dst", &audited), ("inspect .dst", &inspected)] {
+        let keys: Vec<&str> = v.as_object().expect("root object").keys().map(String::as_str).collect();
+        assert_eq!(keys.get(..2), Some(&["ok", "doc_id"][..]), "{tag}: doc_id directly follows ok");
+        assert_eq!(v["doc_id"], Value::Null, "{tag}: root doc_id is null");
+        let ids = member_doc_ids(tag, v);
+        for name in ["plan.dxf", "detail.dxf"] {
+            assert_eq!(ids.get(name), Some(&&json!(file_token(&proj.join(name)))), "{tag}: {name} doc_id");
+        }
+        for s in sheets(v).iter().filter(|s| s["role"] == "dst_entry") {
+            assert_eq!(s["doc_id"], Value::Null, "{tag}: unloaded sheet-set entry has a doc_id: {s}");
+        }
+        for name in ["<outside>", "<missing>"] {
+            assert_eq!(ids.get(name), Some(&&Value::Null), "{tag}: {name} entry doc_id");
+        }
+    }
+}
+
+#[test]
+fn inspect_and_audit_directories_agree_on_drawing_numbers() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_office(tmp.path());
+    let out = tmp.path().join("cat");
+    let (_, inspected) = run_cli_json(
+        tmp.path(),
+        "inspect_dir",
+        &["inspect", path_str(&dir), "--out", path_str(&out), "--json"],
+        None,
+    );
+    let (_, audited) = audit(tmp.path(), "audit_dir", path_str(&dir), None);
+    let drawing_numbers = |v: &Value| -> BTreeMap<String, Value> {
+        sheets(v)
+            .iter()
+            .map(|s| (s["file_path"].as_str().expect("file_path string").to_owned(), s["drawing_no"].clone()))
+            .collect()
+    };
+    let numbers = drawing_numbers(&inspected);
+    assert_eq!(numbers.len(), XREF_OFFICE.len(), "one inspect member per drawing");
+    assert_eq!(numbers, drawing_numbers(&audited), "inspect and audit drawing numbers agree");
+    assert_eq!(numbers.get("new-office-layout-with-xref.dwg"), Some(&json!("OFFICE_001")), "office number");
+
+    let catalog: Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join("catalog.json")).expect("read catalog.json"),
+    )
+    .expect("catalog.json is JSON");
+    let catalog_ids: BTreeMap<&str, &Value> = catalog["entries"]
+        .as_array()
+        .expect("catalog entries")
+        .iter()
+        .map(|e| (e["rel_path"].as_str().expect("rel_path string"), &e["doc_id"]))
+        .collect();
+    let inspect_ids = member_doc_ids("inspect directory", &inspected);
+    for (path, id) in &inspect_ids {
+        assert!(id.is_string(), "inspect member {path} has no doc_id");
+        assert_eq!(catalog_ids.get(path), Some(id), "inspect member {path} doc_id != catalog entry doc_id");
+    }
+    assert_eq!(member_doc_ids("audit directory", &audited), inspect_ids, "audit and inspect member doc_ids agree");
 }

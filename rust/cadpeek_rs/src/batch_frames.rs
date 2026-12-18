@@ -437,7 +437,7 @@ fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// Optional domain hooks for localized border names and title-block CSV role columns,
-/// keeping `batch_frames.rs` strictly zero-lexicon and zero-import from `domains::*`.
+/// keeping `batch_frames.rs` strictly zero-lexicon and with no imports from the domain modules.
 pub type BorderNameHintFn = fn(&str) -> bool;
 pub type FrameTbCsvRolesFn = fn(Option<&TitleBlockInfo>) -> [String; 8];
 
@@ -3647,7 +3647,13 @@ fn build_search_record(
     }
 }
 
-type CatalogRow = (CatalogEntry, CatalogSearchRecord, Option<cad_sidecar::project_graph::SheetSummary>);
+/// The third item is `None` without a project graph; `Some(Err)` means the member could not be
+/// reduced into the graph while its catalog entry stays unchanged.
+type CatalogRow = (
+    CatalogEntry,
+    CatalogSearchRecord,
+    Option<Result<(cad_sidecar::project_graph::SheetSummary, crate::project_audit::ProjectMember), String>>,
+);
 
 fn process_single_catalog_file(
     idx: usize,
@@ -3677,22 +3683,35 @@ fn process_single_catalog_file(
         let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
             inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)
         })?;
-        let (frame_count, frame_error) =
-            match detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate) {
-                Ok(f) => (Some(f.frame_count), None),
-                Err(err) => (None, Some(err)),
-            };
+        let frames = detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate);
+        let (frame_count, frame_error) = match &frames {
+            Ok(f) => (Some(f.frame_count), None),
+            Err(err) => (None, Some(err.clone())),
+        };
         let vis = inspect.visible_entities;
         crate::cache_version::check_cancelled()?;
-        let summary = with_graph.then(|| cad_sidecar::project_graph::SheetSummary::from_document(rel_path, &doc));
+        // A failed reduction only keeps this member out of the project graph.
+        let member = with_graph.then(|| {
+            crate::project_audit::member_title_candidates(rel_path, &file_str, &doc, &inspect, frames.as_ref().ok())
+                .map(|cands| {
+                    let summary =
+                        crate::project_audit::reduce_member(rel_path, &doc, &inspect.active_layout, &cands, None);
+                    let member = crate::project_audit::ProjectMember {
+                        rel_path: rel_path.to_owned(),
+                        doc_id: inspect.doc_id.clone(),
+                    };
+                    (summary, member)
+                })
+        });
+        drop(frames);
         drop(doc);
         maybe_trim_heap(vis);
-        Ok((inspect, frame_count, frame_error, summary))
+        Ok((inspect, frame_count, frame_error, member))
     }));
 
     let elapsed_ms: Option<u64> = None;
     match res {
-        Ok(Ok((inspect, frame_count, frame_error, summary))) => {
+        Ok(Ok((inspect, frame_count, frame_error, member))) => {
             let mut table_titles: Vec<String> = Vec::new();
             for gt in &inspect.grid_tables {
                 if let Some(t) = &gt.table_title {
@@ -3747,7 +3766,7 @@ fn process_single_catalog_file(
                 elapsed_ms,
                 keywords: build_keywords_for_inspect(&inspect),
             };
-            (entry, search_rec, summary)
+            (entry, search_rec, member)
         }
         Ok(Err(err_msg)) => {
             let entry = CatalogEntry {
@@ -3906,6 +3925,8 @@ fn catalog_impl(
     let batch_size = pool.as_ref().map_or(1, |pool| pool.current_num_threads());
     let mut entries = Vec::with_capacity(files.len());
     let mut sheets = Vec::new();
+    let mut members = Vec::new();
+    let mut graph_failed = 0usize;
 
     // Discovery already sorted and truncated the list. Collect only one worker
     // window, preserving indexed Rayon order even when a later file finishes first.
@@ -3933,14 +3954,21 @@ fn catalog_impl(
         } else {
             vec![process(0)]
         };
-        for (entry, record, sheet) in rows {
+        for (entry, record, member) in rows {
             check_cancelled()?;
             serde_json::to_writer(&mut search_out, &record)
                 .map_err(|e| format!("Failed writing search record: {e}"))?;
             search_out.write_all(b"\n")
                 .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
             entries.push(entry);
-            sheets.extend(sheet);
+            match member {
+                Some(Ok((sheet, member))) => {
+                    sheets.push(sheet);
+                    members.push(member);
+                }
+                Some(Err(_)) => graph_failed += 1,
+                None => {}
+            }
         }
     }
     search_out.flush().map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
@@ -4021,7 +4049,8 @@ fn catalog_impl(
     drop(index_file);
     check_cancelled()?;
     let project_graph = with_graph.then(|| {
-        crate::v7_bridge::directory_graph_summary(cad_sidecar::ProjectGraph::from_summaries(sheets), failed)
+        let graph = cad_sidecar::ProjectGraph::from_summaries(sheets);
+        crate::v7_bridge::directory_graph_summary(graph, &members, failed + graph_failed)
     });
 
     // Stage all output before publication. Serialize competing writers in this
@@ -5848,6 +5877,39 @@ mod tests {
         assert_eq!(hits2.total_hits, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_catalog_has_no_project_graph() {
+        use acadrust::entities::{EntityType, Text};
+        use acadrust::types::Vector3;
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(in_dir.join("sheet.dxf")).unwrap();
+        let input = in_dir.to_str().unwrap();
+
+        let batch_out = dir.path().join("batch");
+        let outcome = batch_catalog_rs(input, batch_out.to_str().unwrap(), true, "auto", true, Some(10))
+            .expect("batch catalog");
+        assert_eq!(outcome.succeeded, 1);
+        assert!(outcome.project_graph.is_none(), "batch catalogs never build a project graph");
+
+        // Directory inspect of the same input lists the member with its own doc_id first.
+        let inspect_out = dir.path().join("inspect");
+        let outcome = inspect_directory_rs(input, inspect_out.to_str().unwrap(), true, "auto", true, Some(10))
+            .expect("inspect directory");
+        let graph = outcome.project_graph.expect("directory inspect builds a project graph");
+        let sheets = graph["sheets"].as_array().expect("project_graph.sheets");
+        assert_eq!(sheets.len(), 1);
+        let first_key = sheets[0].as_object().and_then(|o| o.keys().next()).map(String::as_str);
+        assert_eq!(first_key, Some("doc_id"));
+        assert!(sheets[0]["doc_id"].is_string(), "member doc_id: {}", sheets[0]);
     }
 
     #[test]

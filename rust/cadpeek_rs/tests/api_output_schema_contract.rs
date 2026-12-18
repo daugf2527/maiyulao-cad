@@ -404,8 +404,8 @@ fn output_schema_declares_agent_fields() {
         );
         if matches!(tool, "cad_inspect" | "cad_audit") {
             assert!(
-                description.contains("do not carry doc_id"),
-                "{tool}: project graph members are documented without doc_id"
+                description.contains("carries its own doc_id"),
+                "{tool}: project graph members are documented with their own doc_id"
             );
         }
         let hint_item = props["degraded_hints"]
