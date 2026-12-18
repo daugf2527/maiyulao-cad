@@ -376,7 +376,11 @@ fn decode_text_height(
             return None;
         }
         let paper_height = read_bit_double_at(raw, bit)?;
-        if !paper_height.is_finite() || !(0.5..=500.0).contains(&paper_height) {
+        // The height is in final drawing units, so its magnitude scales with the
+        // drawing's print scale: a 3mm paper label in a 1:1000 millimetre drawing
+        // is 3000 units. The generous range still rejects bit-misaligned garbage
+        // (typically denormal or astronomical) without dropping real annotations.
+        if !paper_height.is_finite() || !(0.05..=10000.0).contains(&paper_height) {
             return None;
         }
         return Some(paper_height);
@@ -440,8 +444,13 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
         .map(|p| [p.x, p.y])
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
-    let label =
-        choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s));
+    let label = if u.dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") && payload.text_items.len() > 1 {
+        // Multileader annotations are multi-line callouts (e.g. "挡墙1H=4M" over
+        // "L=33.95m"); keep every payload line instead of only the longest one.
+        Some(normalize_tarch_label_text(&payload.text_items.join("\n")))
+    } else {
+        choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
+    };
     let height = points
         .first()
         .and_then(|p| decode_text_height(raw, &u.dxf_name, u.common.entity_mode, *p, stream_start))
