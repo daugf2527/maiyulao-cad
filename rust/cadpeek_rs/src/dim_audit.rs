@@ -1457,7 +1457,6 @@ fn audit_dim_chains(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::topology::audit_doc;
     use acadrust::entities::{
         Arc as CadArc, Circle, Dimension, DimensionAligned, DimensionLinear, Line, LwPolyline,
