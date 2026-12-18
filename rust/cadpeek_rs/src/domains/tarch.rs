@@ -435,9 +435,31 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
             // candidates 2/3 coincide with other pipes' endpoints in 84%/65% of cases,
             // and 81% of pipe fittings land exactly on shared vertices, while the final
-            // point is never shared (label anchor). Overlapping bit windows produce
-            // artifact triples inside a real vertex's bit span, so accept candidates in
-            // bit order only when their span does not overlap an accepted vertex.
+            // point is never shared (label anchor). The start vertex carries an exactly
+            // zero Z while later vertices store their real elevation, so pipes scan with
+            // the elevation-aware triple shape instead of the exact-zero mandate.
+            let scan_limit = stream_start.unwrap_or(raw.len() as i64 * 8);
+            let triples = crate::domains::tarch_binary::scan_pipe_vertex_triples_before(raw, scan_limit);
+            let mut pts = crate::domains::tarch_binary::points_from_triples(&triples, None, 0.0);
+            pts.retain(|p| p.order == "xyz");
+            pts.sort_by_key(|p| p.start_bit);
+            if let Some(max_mag) = pts.iter().map(|p| p.x.abs().max(p.y.abs())).reduce(f64::max) {
+                if max_mag > 1.0e4 {
+                    let floor = max_mag * 1.0e-3;
+                    pts.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
+                }
+            }
+            // The same vertex is stored in several copies (plan z=0, elevation-carrying,
+            // repeated references). Collapse exact (x,y) duplicates keeping the first in
+            // bit order so the polyline sequence is not corrupted.
+            let mut uniq: Vec<crate::domains::tarch_binary::TchPoint> = Vec::new();
+            for p in pts {
+                if uniq.iter().any(|q| (q.x - p.x).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6) {
+                    continue;
+                }
+                uniq.push(p);
+            }
+            let points = uniq;
             // Artifact rejection is delegated to the ordinate-sharing filter below:
             // overlap-misread windows re-decode a real vertex's ordinates in swapped
             // positions (artifact X equals real Y), so they never share a same-axis
@@ -461,11 +483,29 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
                 let extent = (x1 - x0).hypot(y1 - y0);
                 if extent > 1e-9 {
                     let last = *verts.last().unwrap();
-                    let near = verts[..verts.len() - 1]
-                        .iter()
-                        .map(|v| (v[0] - last[0]).hypot(v[1] - last[1]))
-                        .fold(f64::INFINITY, f64::min);
-                    if near < extent * 0.15 {
+                    // The label anchor lies on or near the polyline the real vertices
+                    // already form (often mid-segment on straight runs), while a real end
+                    // vertex extends the run beyond it. Distance-to-polyline separates the
+                    // two where vertex proximity cannot: a coaxial anchor midway along a
+                    // straight pipe is far from both endpoints yet still on the run.
+                    let seg_dist = |p: &[f64; 2], a: &[f64; 2], b: &[f64; 2]| {
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let len2 = dx * dx + dy * dy;
+                        if len2 < 1e-12 {
+                            return (p[0] - a[0]).hypot(p[1] - a[1]);
+                        }
+                        let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                        (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+                    };
+                    let head = &verts[..verts.len() - 1];
+                    let on_run = if head.len() >= 2 {
+                        head.windows(2)
+                            .map(|w| seg_dist(&last, &w[0], &w[1]))
+                            .fold(f64::INFINITY, f64::min)
+                    } else {
+                        (head[0][0] - last[0]).hypot(head[0][1] - last[1])
+                    };
+                    if on_run < extent * 0.15 {
                         verts.pop();
                     }
                 }
