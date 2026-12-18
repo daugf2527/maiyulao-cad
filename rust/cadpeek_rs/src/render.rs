@@ -557,6 +557,7 @@ fn cjk_face_index_for_path(path: &str) -> u32 {
     }
 }
 
+#[derive(Clone)]
 struct FontSource {
     path: String,
     index: u32,
@@ -639,11 +640,11 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
     // `fc-match ':lang=zh'` is only a hint: fontconfig may answer a Latin-only
     // font (e.g. DejaVuSans) when no CJK font is registered system-wide, which
     // would shadow user-installed or embedded CJK fonts. Verify glyph coverage.
-    if let Some(source) = discover_linux_cjk_font_via_fc_match()
-        .and_then(FontSource::file)
-        .filter(|s| s.covers_cjk())
-    {
-        return Some(source);
+    // A Latin-only answer is still kept as a last-resort fallback so Latin text
+    // and digits keep rendering on hosts without any CJK font.
+    let fc_match_fallback = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file);
+    if let Some(source) = fc_match_fallback.as_ref().filter(|s| s.covers_cjk()) {
+        return Some(source.clone());
     }
     if let Some(source) = discover_user_cjk_font().and_then(FontSource::file) {
         return Some(source);
@@ -662,6 +663,9 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
                 path: "<embedded-cjk-font>".to_string(),
             });
         }
+    }
+    if let Some(source) = fc_match_fallback {
+        return Some(source);
     }
     for cand in [
         // Latin fallbacks
