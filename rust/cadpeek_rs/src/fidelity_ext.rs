@@ -745,6 +745,7 @@ impl XrefFailures {
     pub(crate) fn child(&self, name: &str) -> Option<&Self> {
         self.children.get(name)
     }
+
 }
 
 pub(crate) fn resolve_xrefs_tracked(

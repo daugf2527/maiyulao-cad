@@ -1782,6 +1782,10 @@ fn inspect_with_rows(
     // both WIPEOUT occlusion and external-reference (XREF) texts without duplicating XREF loading.
     crate::cache_version::check_cancelled()?;
     let mut occluded_entities_count = 0usize;
+    // circular XREF chains are a nested-resolution failure invisible to the
+    // top-level status scan; they surface through the same scene build inspect
+    // already performs, at zero extra resolution cost
+    let mut xref_cycle_cnt = 0usize;
     let xref_names_lower: HashSet<String> = doc
         .block_records
         .iter()
@@ -1799,6 +1803,12 @@ fn inspect_with_rows(
             &mut deps,
         ) {
             occluded_entities_count = scene.occluded_entities_count;
+            xref_cycle_cnt = scene
+                .xref_issues
+                .iter()
+                .filter(|i| i.reason == "cycle")
+                .map(|i| i.count)
+                .sum();
             if !include_occluded && occluded_entities_count > 0 {
                 let occ_ents: Vec<&scene_ir::SceneEntity> = scene
                     .entities
@@ -2827,6 +2837,9 @@ fn inspect_with_rows(
     if missing_xrefs_cnt > 0 {
         warning_counts.insert("missing_xrefs".to_string(), missing_xrefs_cnt);
     }
+    if xref_cycle_cnt > 0 {
+        warning_counts.insert("xref_cycle_truncated".to_string(), xref_cycle_cnt);
+    }
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
@@ -2890,6 +2903,9 @@ fn inspect_with_rows(
     }
     if missing_xrefs_cnt > 0 {
         degraded_reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs_cnt));
+    }
+    if xref_cycle_cnt > 0 {
+        degraded_reasons.push(DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_cnt));
     }
     if depth_truncated_count > 0 {
         degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));

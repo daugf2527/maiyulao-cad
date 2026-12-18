@@ -1616,7 +1616,9 @@ pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<S
         .map(|i| i.count)
         .sum::<usize>();
     if xref_cycle_count > 0 {
-        reasons.push(format!("xref_cycle_truncated({xref_cycle_count})"));
+        reasons.push(
+            crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
+        );
     }
     if scene.truncated {
         reasons.push("scene_entity_limit_truncated".to_string());
