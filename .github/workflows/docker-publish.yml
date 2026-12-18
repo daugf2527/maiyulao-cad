@@ -62,7 +62,7 @@ jobs:
 
       - name: Build & push GHCR digest (${{ matrix.platform }})
         id: build_ghcr
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -95,7 +95,7 @@ jobs:
       - name: Build & push Docker Hub digest (${{ matrix.platform }})
         id: build_hub
         if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
