@@ -273,20 +273,26 @@ fn bbox_contains([xmin, ymin, xmax, ymax]: [f64; 4], x: f64, y: f64) -> bool {
 }
 
 /// Tables of one member, each attributed to its own layout (`space`, or the active layout when
-/// unset), plus the table areas whose texts are cell contents of the active layout. Tables of
-/// paper layouts merged into a model-space inspect never exclude model-space texts. A stitched
-/// table belongs to the layout of the table whose bbox equals its first part's bbox.
-fn member_tables(
+/// unset or when `space` is a viewport of the active layout, `"{active_layout}:VP<id>"`), plus
+/// the table areas whose texts are cell contents of the active layout. Tables of paper layouts
+/// merged into a model-space inspect never exclude model-space texts. A stitched table belongs
+/// to the layout of the table whose bbox equals its first part's bbox.
+fn member_tables<'a>(
     rel_path: &str,
-    active_layout: &str,
-    native: &[crate::NativeTableItem],
-    grid: &[crate::GridTableItem],
+    active_layout: &'a str,
+    native: &'a [crate::NativeTableItem],
+    grid: &'a [crate::GridTableItem],
     stitched: &[crate::advanced_tables::StitchedTableItem],
 ) -> (Vec<TableFacts>, Vec<[f64; 4]>) {
+    let viewport_prefix = format!("{active_layout}:VP");
+    let owner = |space: Option<&'a str>| match space {
+        Some(s) if !s.starts_with(&viewport_prefix) => s,
+        _ => active_layout,
+    };
     let parts: Vec<(&Option<String>, &Vec<Vec<String>>, [f64; 4], &str)> = native
         .iter()
-        .map(|t| (&t.handle, &t.grid, t.bbox, t.space.as_deref().unwrap_or(active_layout)))
-        .chain(grid.iter().map(|t| (&t.handle, &t.grid, t.bbox, t.space.as_deref().unwrap_or(active_layout))))
+        .map(|t| (&t.handle, &t.grid, t.bbox, owner(t.space.as_deref())))
+        .chain(grid.iter().map(|t| (&t.handle, &t.grid, t.bbox, owner(t.space.as_deref()))))
         .collect();
     let table = |layout: &str, handle: &Option<String>, grid: &Vec<Vec<String>>| TableFacts {
         file: rel_path.to_owned(),
@@ -831,6 +837,20 @@ mod tests {
         );
         assert!(tables.iter().all(|t| t.layout == "Model"));
         assert_eq!(excluded, vec![MODEL, NAMED_MODEL]);
+    }
+
+    #[test]
+    fn viewport_projected_model_table_belongs_to_the_active_paper_layout() {
+        let (tables, excluded) = member_tables(
+            "a.dwg",
+            "A1",
+            &[native(PAPER, Some("A1:VP2"))],
+            &[grid(PAPER_PART, Some("Index"))],
+            &[stitched(vec![PAPER])],
+        );
+        let layouts: Vec<&str> = tables.iter().map(|t| t.layout.as_str()).collect();
+        assert_eq!(layouts, ["A1", "Index", "A1"]);
+        assert_eq!(excluded, vec![PAPER, PAPER]);
     }
 
     #[test]
