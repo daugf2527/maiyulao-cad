@@ -311,7 +311,7 @@ impl ShxFont {
         } else {
             let raw = self.glyphs.get(&code)?;
             let bytecode = self.prepare_glyph_bytecode(code, raw);
-            self.interpret_bigfont_bytecode(bytecode, false, true, 0)
+            self.interpret_bigfont_bytecode(bytecode, false, 0)
         };
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
@@ -358,10 +358,9 @@ impl ShxFont {
         &self,
         data: &[u8],
         initial_pen_down: bool,
-        flush_on_end: bool,
         depth: usize,
     ) -> ShxGlyphStrokes {
-        let mut st = InterpState::new(initial_pen_down, flush_on_end);
+        let mut st = InterpState::new(initial_pen_down);
         let mut i = 0usize;
         while i < data.len() {
             let cb = data[i];
@@ -395,11 +394,7 @@ impl ShxFont {
             0x00 => {
                 // End of shape definition
                 st.finalize_advance();
-                if st.flush_on_end {
-                    st.flush_polyline();
-                } else {
-                    st.current_polyline.clear();
-                }
+                st.flush_polyline();
                 st.pen_down = false;
                 return data.len(); // terminate loop cleanly
             }
@@ -677,7 +672,7 @@ impl ShxFont {
             return i;
         };
         let sub_bytes = self.prepare_glyph_bytecode(sub_code, sub_raw);
-        let sub = self.interpret_bigfont_bytecode(sub_bytes, false, false, depth + 1);
+        let sub = self.interpret_bigfont_bytecode(sub_bytes, false, depth + 1);
         let (min_x, min_y, max_x, max_y) = polylines_bbox(&sub.polylines);
         let bw = (max_x - min_x).max(0.0);
         let bh = (max_y - min_y).max(0.0);
@@ -775,7 +770,6 @@ struct InterpState {
     cur_y: f64,
     scale: f64,
     pen_down: bool,
-    flush_on_end: bool,
     current_polyline: Vec<(f64, f64)>,
     polylines: Vec<Vec<(f64, f64)>>,
     stack: Vec<(f64, f64)>,
@@ -784,7 +778,7 @@ struct InterpState {
 }
 
 impl InterpState {
-    fn new(initial_pen_down: bool, flush_on_end: bool) -> Self {
+    fn new(initial_pen_down: bool) -> Self {
         let mut current_polyline = Vec::new();
         if initial_pen_down {
             current_polyline.push((0.0, 0.0));
@@ -794,7 +788,6 @@ impl InterpState {
             cur_y: 0.0,
             scale: 1.0,
             pen_down: initial_pen_down,
-            flush_on_end,
             current_polyline,
             polylines: Vec::new(),
             stack: Vec::new(),
@@ -1938,6 +1931,52 @@ mod tests {
         assert!(reg
             .layout_shx_text("A", "nonexistent.shx", "", 10.0, 1.0)
             .is_none());
+    }
+
+    #[test]
+    fn test_bigfont_subshapes_keep_strokes_at_shape_end() {
+        // GB2312 一 and 二 both draw an equivalent primitive. The first
+        // primitive ends the shape with the pen down; the second explicitly
+        // lifts the pen first. Both forms have completed the same stroke.
+        let one = [0x07, 0x03, 0x02, 0x08, 10, 0, 0x00];
+        let two = [0x07, 0x04, 0x02, 0x08, 10, 0, 0x00];
+        let pen_down_at_end = [0x01, 0x80, 0x84, 0x00];
+        let pen_up_at_end = [0x01, 0x80, 0x84, 0x02, 0x00];
+        let bytes = build_bigfont_shx(
+            "Synthetic GB2312",
+            10,
+            0,
+            0,
+            &[
+                (0x03, &pen_down_at_end),
+                (0x04, &pen_up_at_end),
+                (0xD2BB, &one),
+                (0xB6FE, &two),
+            ],
+        );
+        let font = ShxFont::parse("synthetic_gb2312", &bytes).expect("parse BigFont");
+
+        let one = font
+            .decode_glyph(font.encode_char('一').expect("GB2312 一"), 10.0, 1.0)
+            .expect("decode 一");
+        let two = font
+            .decode_glyph(font.encode_char('二').expect("GB2312 二"), 10.0, 1.0)
+            .expect("decode 二");
+        assert_eq!(
+            two.polylines,
+            vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]]
+        );
+        assert_eq!(one, two);
+
+        let mut registry = ShxFontRegistry::default();
+        registry.register_font(font);
+        let layout = registry
+            .layout_shx_text_ex("一二四", "", "SYNTHETIC_GB2312.SHX", 10.0, 1.0)
+            .expect("layout BigFont");
+        assert_eq!(layout.polylines.len(), 2);
+        assert_eq!(layout.missing_glyphs, 1);
+        assert_eq!(layout.missing_chars, vec!['四']);
+        assert_eq!(layout.total_width, 30.0);
     }
 
     #[test]
