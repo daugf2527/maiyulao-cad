@@ -1566,7 +1566,15 @@ const AXES_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
     ARG_LAYOUT,
     ARG_NO_ROTATE,
-    flg("locate", "--locate", None, ArgType::Bbox, false, None, &[], "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates"),
+    ArgSpec {
+        mcp_schema_json: Some(r#"{
+            "type": ["string", "array"],
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+        }"#),
+        ..flg("locate", "--locate", None, ArgType::Bbox, false, None, &[], "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates")
+    },
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
     ARG_JSON_CLI_ONLY,
