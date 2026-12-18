@@ -313,13 +313,7 @@ fn is_guid(value: &str) -> bool {
     value.len() == 38 && value.starts_with('{') && value.ends_with('}')
 }
 
-pub fn is_text_content(value: &str) -> bool {
-    if value.len() < 2 || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
-        return false;
-    }
-    if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") || is_property_name(value) {
-        return false;
-    }
+fn text_charset_core(value: &str) -> Option<usize> {
     let mut core = 0usize;
     for c in value.chars() {
         let o = c as u32;
@@ -343,13 +337,37 @@ pub fn is_text_content(value: &str) -> bool {
                     | 0xb1
             );
         if !allowed {
-            return false;
+            return None;
         }
         if c.is_alphanumeric() {
             core += 1;
         }
     }
-    core >= 2
+    Some(core)
+}
+
+pub fn is_text_content(value: &str) -> bool {
+    if value.len() < 2 || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+        return false;
+    }
+    if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") || is_property_name(value) {
+        return false;
+    }
+    text_charset_core(value).is_some_and(|core| core >= 2)
+}
+
+/// Text after the sparse property map is in the object's payload tail rather than
+/// the key/value section. In that position uppercase words and one-character labels
+/// are valid annotation text, even though the same shape before the map would be a
+/// property name.
+fn is_payload_tail_text(value: &str) -> bool {
+    if value.is_empty() || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+        return false;
+    }
+    if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") {
+        return false;
+    }
+    text_charset_core(value).is_some_and(|core| core >= 1)
 }
 
 /// Parse sparse Tianzheng property records from decoded stream entries. Numeric
@@ -386,12 +404,30 @@ pub fn parse_properties(entries: &[TchStringEntry]) -> BTreeMap<String, Option<S
 }
 
 pub fn text_items(entries: &[TchStringEntry]) -> Vec<String> {
-    entries
+    // In measured T8/T20 streams the property map is terminated by
+    // `TDBXDATAMAP_BLOCK_END_`; readable annotation payloads come after it. Keeping
+    // property values out of this list is as important as keeping short/uppercase
+    // payload text in it. Streams without that terminator fall back to the stricter
+    // lexical filter for compatibility with older payloads.
+    if let Some(start) = entries
         .iter()
-        .map(|e| e.text.trim())
-        .filter(|s| is_text_content(s))
-        .map(str::to_string)
-        .collect()
+        .rposition(|e| e.text.trim().starts_with("TDBXDATAMAP_BLOCK_END"))
+        .map(|idx| idx + 1)
+    {
+        entries[start..]
+            .iter()
+            .map(|e| e.text.trim())
+            .filter(|s| is_payload_tail_text(s))
+            .map(str::to_string)
+            .collect()
+    } else {
+        entries
+            .iter()
+            .map(|e| e.text.trim())
+            .filter(|s| is_text_content(s))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 fn plausible_horizontal(v: f64) -> bool {
@@ -606,6 +642,25 @@ mod tests {
         assert!(is_property_name("T20V9_dRealDist2DimLine"));
         assert!(!is_property_name("DN25"));
         assert!(!is_property_name("消防"));
+    }
+
+    #[test]
+    fn test_payload_tail_text_keeps_short_uppercase_and_drops_properties() {
+        let entry = |text: &str| TchStringEntry {
+            start_bit: 0,
+            end_bit: 0,
+            text: text.to_string(),
+        };
+        let entries = vec![
+            entry("PIPE_SYSTEM_NAME"),
+            entry("消防"),
+            entry("TDBXDATAMAP_BLOCK_END_"),
+            entry("{209943AA-4212-4AFA-BB0C-AB88470D5E81}"),
+            entry("EXIT"),
+            entry("X"),
+        ];
+        assert_eq!(text_items(&entries), vec!["EXIT".to_string(), "X".to_string()]);
+        assert!(!text_items(&entries).iter().any(|s| s == "消防"));
     }
 
     #[test]
