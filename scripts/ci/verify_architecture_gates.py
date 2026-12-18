@@ -401,8 +401,8 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 5300:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 5300 (monotonic split ratchet)")
+    if scene_ir_lines > 3300:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 3300 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
@@ -476,8 +476,8 @@ def check_p2() -> list[str]:
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if re.search(r"\bstruct\s+XClipMap\b", code):
                 errors.append(f"[P2-NO-XCLIPMAP] {rel}:{ln} resurrects legacy XClipMap (must use scene_ir::XClipIndex)")
-            if rel != "rust/cadpeek_rs/src/scene_ir.rs" and "vp.view_target.x + vp.view_center.x" in code:
-                errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir.rs")
+            if rel != "rust/cadpeek_rs/src/scene_ir/viewport_anno.rs" and "vp.view_target.x + vp.view_center.x" in code:
+                errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir/viewport_anno.rs")
 
     # Anti-bypass plugin-wiring guard: all 6 core plugin capabilities must be invoked in production cadpeek_rs
     prod_cadpeek_blob = "\n".join(
@@ -519,12 +519,15 @@ def check_p2() -> list[str]:
                 )
 
     # Single-source Hatch structured metadata guard (Phase 2.3):
-    scene_prod = "\n".join(
-        code for _, code in strip_tests_and_comments((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8"))
+    hatch_prod = "\n".join(
+        code
+        for rel in ("scene_ir.rs", "scene_ir/types.rs")
+        if (SRC_ROOT / rel).exists()
+        for _, code in strip_tests_and_comments((SRC_ROOT / rel).read_text(encoding="utf-8"))
     )
-    if "entity_geom::hatch::extract_hatch_geometry" not in scene_prod:
+    if "entity_geom::hatch::extract_hatch_geometry" not in hatch_prod:
         errors.append(
-            "[P2-SINGLE-HATCH-GEOM] scene_ir.rs must consume crate::entity_geom::hatch::extract_hatch_geometry"
+            "[P2-SINGLE-HATCH-GEOM] scene_ir must consume crate::entity_geom::hatch::extract_hatch_geometry"
         )
 
     return errors
