@@ -545,12 +545,160 @@ pub fn decode_binary_tarch_fields(
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
         TarchEntityKind::Pipe if payload.inline_generation => {
-            // Pipe vertex scanning is validated against network connectivity on the
-            // 2007+ generation only. Inline-generation pipe payloads are dense binary
-            // whose accidental triples draw multi-sheet junk diagonals; until the
-            // class layout is mapped field-by-field the pipe keeps its attributes
-            // but reconstructs no geometry.
-            (None, None, None)
+            // AC1018 inline-generation pipes are single straight segments whose
+            // payload carries exactly three compressed-bitdouble triples in bit
+            // order: start (x,y,z=0), start again (x,y,z=elevation), end (x,y,z).
+            // The duplicated start with identical ordinates under two different Z
+            // copies is a structural signature overlap artifacts cannot forge:
+            // a misaligned window decodes to garbage that never reproduces bit-exact
+            // ordinates in two independent reads. Validated on the office_water
+            // corpus: pipe endpoints so extracted coincide bit-exactly with pipe
+            // fitting positions decoded the same way (fitting payloads carry the
+            // same position-twice layout, e.g. fitting C0F0 sits exactly on pipe
+            // C0C9's start vertex).
+            let scan_limit = raw.len() as i64 * 8;
+            let triples = crate::domains::tarch_binary::scan_pipe_vertex_triples_before(raw, scan_limit);
+            let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
+                .iter()
+                .map(|t| (t.start_bit, t.end_bit, [t.values[0], t.values[1]], t.values[2]))
+                .collect();
+            seq.sort_by_key(|t| t.0);
+            // Two validated storage families exist in the inline corpus:
+            //
+            // A) Vertex-chain family (the majority): vertices are consecutive
+            //    triples in one uninterrupted compressed-double chain — each
+            //    triple's end bit is exactly the next triple's start bit, every
+            //    Z is the two-bit compressed zero, and consecutive vertices share
+            //    one ordinate (axis-aligned runs). A trailing isolated triple
+            //    after the chain break is the label anchor (near mid-segment,
+            //    slightly offset) and is not part of the run. Cross-pipe
+            //    validation: pipe 177E7's first chain vertex coincides bit-exactly
+            //    with pipe 177E5's second chain vertex.
+            //
+            // B) Elevation-pair family: the start vertex is stored twice in a
+            //    contiguous pair — (x,y,z=0) then (x,y,z=elevation) — and the end
+            //    vertex follows as a later isolated triple. The bit-exact
+            //    duplicated start under two different Z copies is a structural
+            //    signature overlap artifacts cannot forge; validated by pipe
+            //    fittings landing exactly on the extracted endpoints.
+            //
+            // Overlap artifacts reuse chain values at shifted window offsets, so
+            // they never participate in exact end==start adjacency — chain
+            // contiguity is the noise gate for both families.
+            let same_xy = |a: [f64; 2], b: [f64; 2]| {
+                (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+            };
+            // Build chain runs over the adjacency graph: a triple links forward
+            // when another triple starts exactly at its end bit. Overlap artifacts
+            // sit inside the genuine chain at shifted offsets, so greedy sequential
+            // chaining breaks at the first artifact; following exact end==start
+            // links skips over them. Each triple has at most one genuine successor
+            // in practice — branches resolve toward the longer run.
+            let mut chains: Vec<Vec<(i64, [f64; 2], f64)>> = Vec::new();
+            let mut used = vec![false; seq.len()];
+            for start in 0..seq.len() {
+                if used[start] {
+                    continue;
+                }
+                let mut chain: Vec<(i64, [f64; 2], f64)> = Vec::new();
+                let mut cur = start;
+                loop {
+                    if used[cur] {
+                        break;
+                    }
+                    used[cur] = true;
+                    chain.push((seq[cur].0, seq[cur].2, seq[cur].3));
+                    // longest forward link wins when several triples start at the
+                    // same bit (nested overlap windows)
+                    let mut next: Option<usize> = None;
+                    for cand in 0..seq.len() {
+                        if cand != cur && !used[cand] && seq[cand].0 == seq[cur].1 {
+                            next = Some(match next {
+                                Some(prev) if seq[prev].1 - seq[prev].0 >= seq[cand].1 - seq[cand].0 => prev,
+                                _ => cand,
+                            });
+                        }
+                    }
+                    match next {
+                        Some(n) => cur = n,
+                        None => break,
+                    }
+                }
+                chains.push(chain);
+            }
+            // Family A: longest chain whose consecutive vertices are distinct and
+            // axis-aligned. Family B chains collapse to a single distinct vertex.
+            let mut best: Vec<[f64; 2]> = Vec::new();
+            for chain in &chains {
+                let mut verts: Vec<[f64; 2]> = Vec::new();
+                let mut zs: Vec<f64> = Vec::new();
+                for c in chain {
+                    if verts.last().map_or(true, |l| !same_xy(*l, c.1)) {
+                        verts.push(c.1);
+                        zs.push(c.2);
+                    }
+                }
+                if verts.len() >= 2 {
+                    let axis_ok = verts.windows(2).all(|w| {
+                        (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6
+                    });
+                    // A genuine vertex chain carries one consistent elevation —
+                    // every Z equal. Overlap-artifact chains re-window genuine
+                    // ordinates into the Z slot, so their Z values are the pipe's
+                    // own coordinates (tens of thousands) and never consistent.
+                    let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
+                    if axis_ok && z_consistent && verts.len() > best.len() {
+                        best = verts;
+                    }
+                }
+            }
+            if best.len() >= 2 {
+                polyline = best.clone();
+                (best.first().copied(), best.last().copied(), best.first().copied())
+            } else {
+                // Family B fallback: duplicated start in a contiguous pair with
+                // different Z, then the last axis-aligned distinct triple is the end.
+                let mut start_xy: Option<[f64; 2]> = None;
+                let mut start_end_bit: i64 = 0;
+                for i in 0..seq.len() {
+                    for j in (i + 1)..seq.len() {
+                        let same = same_xy(seq[i].2, seq[j].2);
+                        let diff_z = (seq[i].3 - seq[j].3).abs() > 1e-9;
+                        let adjacent = seq[i].1 == seq[j].0;
+                        if same && diff_z && adjacent {
+                            start_xy = Some(seq[i].2);
+                            start_end_bit = seq[j].1;
+                            break;
+                        }
+                    }
+                    if start_xy.is_some() {
+                        break;
+                    }
+                }
+                let end_xy = start_xy.and_then(|s| {
+                    seq.iter()
+                        .filter(|t| t.0 > start_end_bit)
+                        .filter(|t| {
+                            let distinct = !same_xy(t.2, s);
+                            let axis = (t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6;
+                            distinct && axis
+                        })
+                        .max_by_key(|t| t.0)
+                        .map(|t| t.2)
+                });
+                match (start_xy, end_xy) {
+                    (Some(s), Some(e)) => {
+                        let len = (e[0] - s[0]).hypot(e[1] - s[1]);
+                        if len > 1.0 && len < 100_000.0 {
+                            polyline = vec![s, e];
+                            (Some(s), Some(e), Some(s))
+                        } else {
+                            (None, None, None)
+                        }
+                    }
+                    _ => (None, None, None),
+                }
+            }
         }
         TarchEntityKind::Pipe => {
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
