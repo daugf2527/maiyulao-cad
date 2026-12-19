@@ -339,9 +339,11 @@ DIMENSION `text_override` or INSERT `attributes` (tags are case-insensitive):
 Declare only fields the same `set` changes. Each value is compared before
 the operation runs, against the entity as it stands at that point of the
 batch: an earlier operation in the same batch on the same handle is already
-applied. A DIMENSION without an override compares as `""`; some source
-drawings store `"<>"`, so use the value read back from `impact` or `query`.
-A mismatch refuses the whole batch with
+applied. `""` and `"<>"` are equivalent for `text_override`. `value`
+matches either the stored string or the decoded text `query` returns (for
+example `%%c100` or `Ø100`); FIELD text and custom SHX fonts next to the
+drawing are not decoded, so use the stored value from `impact` there. A
+mismatch refuses the whole batch with
 `InvalidArgs: operations[i]: expected_old mismatch: <field> expected ... got ...`
 and publishes nothing. `impact.details` before/after entries now include
 TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
@@ -349,17 +351,24 @@ TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
 
 ### Closed-world check with `expected_changes`
 
-Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level Model entity the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `diff` compares the source with the staged file in Model. A handle present in both files counts as modified, only in the staged file as added, and only in the source as removed. If any set differs from the declaration, nothing is published, including for `dry_run`, and the error starts with `LOSSY_WRITE_REFUSED: expected_changes mismatch`.
+Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level Model entity the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `added` and `removed` must equal the top-level Model handles only in the staged file and only in the source. This is a handle-set difference and does not depend on geometry: deleting an entity and redrawing it in place, `join`, `explode` and entities on invisible layers all count by handle. `modified` must equal the handles that both the readback (`impact.modified`) and `diff` report as modified; a far move that diff lists as removed plus added under the same handle still counts as modified.
 
-The result then carries `"closed_world": {"basis": "diff", "modified": [...], "added": [...], "removed": [...], "representation_only": N, "unresolved": N}`. `representation_only` and `unresolved` are reported but not compared.
+If a set differs from the declaration, nothing is published, including for `dry_run`. The error code is `EXPECTED_CHANGES_MISMATCH` and one message lists all three sets, for example `ExpectedChangesMismatch: modified expected [] got [32]; added expected [] got []; removed expected [] got []`.
 
-Linked updates are changes too: dimensions, hatches and other dependents updated by association propagation must be listed in `expected_changes`. Run the edit with `dry_run` first and read `impact` or `closed_world` to obtain the complete set.
+When the check cannot confirm the edit, nothing is published either and the error code is `CLOSED_WORLD_UNVERIFIED` (`ClosedWorldUnverified: ...`), whatever was declared:
 
-diff does not see everything. It does not compare lineweight or linetype. Entities on invisible (off or frozen) layers are not compared. Exploding or joining straight segments is a representation-only change and is not listed. A move smaller than diff's scale-adaptive tolerance counts as unchanged. Declaring such an entity as modified refuses the edit; leave `expected_changes` out and use `changed_handles` for those edits.
+- diff does not see a modification the readback reports (`ClosedWorldUnverified: readback modified [33] but diff modified []`): entities on off or frozen layers, lineweight or linetype changes, moves smaller than diff's scale-adaptive tolerance, and edits that make diff pair coincident entities crosswise;
+- diff could not resolve some curves;
+- diff lists at most 500 changes: more than 500 modified entities, or a readback/diff disagreement while the list is truncated, refuse with `split the batch`; added and removed entities are not limited;
+- diff itself fails, for example on drawings close to the memory budget.
 
-On drawings close to the memory budget, the extra diff can fail; the edit is then refused with `LOSSY_WRITE_REFUSED: closed-world diff failed` rather than published unchecked.
+Leave `expected_changes` out and use `changed_handles` for those edits.
 
-The closed-world check reuses diff, which shares the reader with the writer; it is an invariant, not an independent oracle (see scripts/eval/edit_oracle.py).
+On success the result carries `"closed_world": {"basis": "readback+diff", "modified": [...], "added": [...], "removed": [...], "representation_only": N}`. `representation_only` is reported but not compared.
+
+Linked updates are changes too: dimensions, hatches and other dependents updated by association propagation must be listed in `expected_changes`. Run the edit with `dry_run` and without `expected_changes` first, and read `impact` to obtain the complete set.
+
+The closed-world check reuses the readback and diff, which share the reader with the writer; it is an invariant, not an independent oracle (see scripts/eval/edit_oracle.py).
 
 ```json
 {"snapshot_version": "...",

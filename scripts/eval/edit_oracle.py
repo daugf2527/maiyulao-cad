@@ -19,8 +19,9 @@ single-entity edit reports dozens of handles whose default values merely became 
                         torture_master.dxf itself needs audit fixes)
 
 These checks are the independent oracle (basis "independent_ezdxf"). The editor's own
-closed-world result is computed by `diff`, which shares the reader with the writer; it is
-only an invariant and is reported separately under `invariants` (edit_published).
+closed-world result comes from readback handle sets cross-checked with `diff`, which share the
+reader with the writer; it is only an invariant and is reported separately under `invariants`
+(edit_published).
 
 The default mode runs every sample as DXF. ezdxf cannot read DWG, so --dwg runs only the
 samples whose `formats` contain "dwg": the source and the output are written as DWG, the ODA
