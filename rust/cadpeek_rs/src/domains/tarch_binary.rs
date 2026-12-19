@@ -1404,11 +1404,24 @@ pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
         }
         segments
     };
+    // Two structural constraints keep misaligned windows from winning: field
+    // boundaries are always even bit offsets (every field is a bit double of
+    // either 2 or 66 bits, both even, so compression shifts preserve parity),
+    // and equal-length candidates resolve toward the canonical start — the
+    // uncompressed layout dominates the corpus and compression shifts are
+    // small. Corpus distribution after these rules: 314 objects at bit 576,
+    // 47 at 578, two documented outliers.
     let mut segments: Vec<f64> = Vec::new();
-    for start_bit in 560..=644 {
+    let mut segments_start = 576i64;
+    for start_bit in (560..=644).step_by(2) {
         let candidate = read_run(start_bit);
-        if candidate.len() > segments.len() {
+        let better = candidate.len() > segments.len()
+            || (candidate.len() == segments.len()
+                && !candidate.is_empty()
+                && (start_bit - 576).abs() < (segments_start - 576).abs());
+        if better {
             segments = candidate;
+            segments_start = start_bit;
         }
     }
     if segments.is_empty() {
