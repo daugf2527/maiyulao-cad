@@ -2741,6 +2741,10 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
         rule_pack_ctx::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
 
     if Path::new(file).is_dir() || project_audit::is_dst_path(Path::new(file)) {
+        project_audit::validate_project_audit_region(
+            args.get("bbox").is_some_and(|v| !v.is_null()),
+            args.get("norm").is_some_and(|v| !v.is_null()),
+        )?;
         let opts = crate::project_audit::ProjectAuditOptions {
             recursive: opt_bool(args, "recursive", true),
             max_files: args.get("max_files").and_then(|v| v.as_u64()).map(|n| n as usize),

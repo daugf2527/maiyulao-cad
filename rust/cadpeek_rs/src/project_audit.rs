@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::batch_frames::{self, FramesOutput};
 use crate::doc_identity::{normalize_closure_key, DOC_ID_FIELD, MISSING_KEY, OUTSIDE_KEY};
+use crate::error_classify::CadError;
 use crate::{InspectOutput, TitleBlockInfo};
 
 /// Hard cap on `.dwg`/`.dxf`/`.dst` files discovered under an audited directory.
@@ -434,6 +435,16 @@ pub(crate) fn directory_graph_summary(
         "dangling_callout_refs": graph.dangling_callout_refs,
         "sheets": project_graph_sheets_value(&graph, members),
     })
+}
+
+/// Project-level checks always use complete member drawings, not a drawing viewport.
+pub fn validate_project_audit_region(has_bbox: bool, has_norm: bool) -> Result<(), CadError> {
+    if has_bbox || has_norm {
+        return Err(CadError::invalid_args(
+            "directory and .dst audits do not support bbox or norm; audit a drawing file to filter by region",
+        ));
+    }
+    Ok(())
 }
 
 /// Run multi-sheet `ProjectGraph` audit on a directory or `.dst` Sheet Set file.

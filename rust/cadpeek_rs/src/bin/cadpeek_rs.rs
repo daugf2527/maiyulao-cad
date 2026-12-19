@@ -4475,6 +4475,7 @@ fn run() -> Result<(), CadError> {
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
+                project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
                 let mut val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
                 let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {

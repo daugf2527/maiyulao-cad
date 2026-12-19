@@ -728,3 +728,85 @@ fn inspect_directory_project_graph_ignores_caller_layout() {
     let office = entries["new-office-layout-with-xref.dwg"];
     assert_eq!(office["active_layout"], "ISO A3", "catalog row uses the caller layout");
 }
+
+#[test]
+fn project_audit_rejects_explicit_region_filters() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).expect("create project directory");
+    let drawing = dir.join("plan.dxf");
+    write_line_dxf(&drawing, "10");
+
+    let dst = dir.join("project.dst");
+    let mut db = SheetSetDatabase::new("Synthetic Set", "Synthetic sheet set");
+    db.path = Some(path_str(&dst).to_owned());
+    let root = db.sheet_set().id().to_string();
+    let sheet = db.add_sheet(&root, "P-01", "Plan", "").expect("add sheet");
+    let reference = LayoutReference {
+        file_name: path_str(&drawing).to_owned(),
+        name: "Model".to_owned(),
+        handle: String::new(),
+    };
+    assert!(db.set_layout_reference(&sheet, "Layout", &reference));
+    db.write(path_str(&dst)).expect("write sheet set");
+
+    let mut mcp = McpSession::spawn(tmp.path());
+    mcp.initialize();
+    let mut id = 1;
+    for (tag, path) in [("dir", &dir), ("dst", &dst)] {
+        let file = path_str(path);
+        let (_, unfiltered) = audit(tmp.path(), &format!("{tag}_unfiltered"), file, None);
+        assert_eq!(unfiltered["mode"], "project_graph");
+        assert_eq!(unfiltered["members_checked"], 1);
+
+        let mut args = json!({"file": file, "bbox": null, "norm": null});
+        let with_nulls = mcp.call_tool(id, "cad_audit", args.clone());
+        assert_eq!(with_nulls["project_graph"], unfiltered["project_graph"]);
+        id += 1;
+
+        for (key, cli_value, mcp_value) in [
+            ("bbox", "100,100,200,200", json!([100, 100, 200, 200])),
+            ("norm", "0.7,0.7,0.95,0.95", json!("0.7,0.7,0.95,0.95")),
+        ] {
+            let flag = format!("--{key}");
+            let (exit, stdout, stderr) = run_cli(
+                tmp.path(), &format!("{tag}_{key}"),
+                &["audit", file, "--json", &flag, cli_value], None,
+            );
+            assert!(!exit.success(), "{tag} audit silently ignored {flag}: {stdout}");
+            let cli_error: Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|_| panic!("expected CLI audit error: {stderr}"));
+            assert_eq!(cli_error["error_code"], "INVALID_ARGS");
+            let guidance = "directory and .dst audits do not support bbox or norm";
+            assert!(cli_error["message"].as_str().unwrap_or_default().contains(guidance));
+
+            args[key] = mcp_value;
+            let reply = mcp.call(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "cad_audit", "arguments": args}
+            }));
+            id += 1;
+            let result = &reply["result"];
+            assert_eq!(result["isError"], true, "{tag} audit silently ignored {key}: {result}");
+            let err_text = result["content"][0]["text"].as_str().expect("MCP error text");
+            let mcp_error: Value = serde_json::from_str(err_text).expect("JSON error text");
+            assert_eq!(mcp_error["error_code"], cli_error["error_code"]);
+            assert!(mcp_error["message"].as_str().unwrap_or_default().contains(guidance));
+            args[key] = Value::Null;
+        }
+    }
+
+    let (_, single) = run_cli_json(
+        tmp.path(), "single_audit_bbox",
+        &["audit", path_str(&drawing), "--bbox", "100,100,200,200", "--json"], None,
+    );
+    assert_eq!(single["ok"], true);
+    let single = mcp.call_tool(id, "cad_audit", json!({
+        "file": path_str(&drawing),
+        "norm": [0.7, 0.7, 0.95, 0.95],
+    }));
+    assert_eq!(single["active_layout"], "Model");
+    mcp.finish();
+}
