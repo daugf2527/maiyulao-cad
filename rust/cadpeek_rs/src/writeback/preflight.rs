@@ -72,11 +72,85 @@ pub(crate) fn doc_has_non_ascii_text(doc: &CadDocument) -> bool {
     false
 }
 
+fn doc_has_unencodable_legacy_text(doc: &CadDocument) -> bool {
+    let cp_idx = acadrust::io::dxf::code_page::dwg_code_page_index(&doc.header.code_page);
+    let encoding = acadrust::io::dxf::code_page::encoding_from_dwg_code_page(cp_idx);
+    let has_unencodable = |s: &str| !s.is_ascii() && s.chars().any(|ch| !encoding.can_encode(ch));
+    if doc.layers.iter().any(|l| has_unencodable(&l.name))
+        || doc.block_records.iter().any(|b| has_unencodable(&b.name))
+        || doc.text_styles.iter().any(|s| has_unencodable(&s.name))
+        || doc.dim_styles.iter().any(|s| has_unencodable(&s.name))
+    {
+        return true;
+    }
+    for e in doc.entities() {
+        let c = e.common();
+        if has_unencodable(&c.layer) || has_unencodable(&c.linetype) {
+            return true;
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if has_unencodable(&ins.block_name) {
+                return true;
+            }
+            for attr in &ins.attributes {
+                if has_unencodable(&attr.tag)
+                    || has_unencodable(&attr.value)
+                    || attr
+                        .embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| has_unencodable(&m.value))
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let bad = match e {
+            EntityType::Text(t) => has_unencodable(&t.value) || has_unencodable(&t.style),
+            EntityType::MText(m) => has_unencodable(&m.value) || has_unencodable(&m.style),
+            EntityType::Dimension(d) => {
+                has_unencodable(&d.base().text) || has_unencodable(&d.base().style_name)
+            }
+            EntityType::MultiLeader(ml) => ml.text().is_some_and(has_unencodable),
+            EntityType::AttributeEntity(a) => {
+                has_unencodable(&a.tag)
+                    || has_unencodable(&a.value)
+                    || a.embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| has_unencodable(&m.value))
+            }
+            EntityType::AttributeDefinition(a) => {
+                has_unencodable(&a.tag)
+                    || has_unencodable(&a.default_value)
+                    || has_unencodable(&a.prompt)
+                    || a.embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| has_unencodable(&m.value))
+            }
+            EntityType::Table(tb) => (0..tb.row_count()).any(|r| {
+                (0..tb.column_count())
+                    .any(|c| tb.cell_text(r, c).is_some_and(has_unencodable))
+            }),
+            _ => false,
+        };
+        if bad {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String> {
     if doc.version == DxfVersion::Unknown {
         return Err("LOSSY_WRITE_REFUSED: unknown CAD version requires version upgrade".into());
     }
-    if doc.version < DxfVersion::AC1021 && doc_has_non_ascii_text(doc) {
+    // Legacy DXF (< AC1021) cannot encode arbitrary UTF-8 strings without a version upgrade
+    // to AC1027, and R12 (AC1009) DWG lacks R13+ CIF escape decoding. Native R13..R2004
+    // (AC1012..AC1018) DWG encodes strings via DWGCODEPAGE + CIF escapes and relies on
+    // post-write `writeback_differences` readback conservation for exact fidelity.
+    if (!dwg && doc.version < DxfVersion::AC1021 && doc_has_non_ascii_text(doc))
+        || (dwg && doc.version == DxfVersion::AC1009 && doc_has_unencodable_legacy_text(doc))
+    {
         return Err(format!(
             "LOSSY_WRITE_REFUSED: non-ASCII text cannot be losslessly encoded in legacy {:?} without version upgrade",
             doc.version

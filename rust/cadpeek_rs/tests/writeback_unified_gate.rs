@@ -441,25 +441,24 @@ fn sanitize_doc_for_dwg_write_purges_all_dangling_handle_holders() {
 }
 
 #[test]
-fn drawing_edit_rechecks_encoding_when_adding_non_ascii_to_legacy_dwg() {
+fn drawing_edit_rechecks_encoding_when_adding_non_ascii_to_legacy_dxf() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_dwg = dir.path().join("legacy_ac1018.dwg");
-    let out_dwg = dir.path().join("edited_ac1018.dwg");
+    let legacy_dxf = dir.path().join("legacy_ac1018.dxf");
+    let out_dxf = dir.path().join("edited_ac1018.dxf");
 
     let mut doc = CadDocument::with_version(DxfVersion::AC1018);
     doc.add_entity(EntityType::Line(Line::from_coords(
         0.0, 0.0, 0.0, 100.0, 0.0, 0.0,
     )))
     .expect("add line");
-    DwgWriter::write_to_file(&legacy_dwg, &doc).expect("write legacy dwg");
+    DxfWriter::new(&doc)
+        .write_to_file(&legacy_dxf)
+        .expect("write legacy dxf");
 
-    // Obtain valid snapshot_version via CLI inspect/query or FileVersion:
-    // Use `drawing::edit` with dry_run? Easier: query via CLI or compute token via `annotate`?
-    // Use CLI `query --instances --json` to get exact snapshot_version!
     let q_out = hermetic_cmd()
         .args([
             "query",
-            legacy_dwg.to_str().expect("utf8"),
+            legacy_dxf.to_str().expect("utf8"),
             "--instances",
             "--json",
         ])
@@ -489,19 +488,109 @@ fn drawing_edit_rechecks_encoding_when_adding_non_ascii_to_legacy_dwg() {
         ]
     });
     let err = drawing::edit(
-        legacy_dwg.to_str().expect("utf8"),
+        legacy_dxf.to_str().expect("utf8"),
         &edit_spec,
-        out_dwg.to_str().expect("utf8"),
+        out_dxf.to_str().expect("utf8"),
     )
-    .expect_err("adding non-ASCII text to AC1018 DWG must be refused by post-edit check_encoding");
+    .expect_err("adding non-ASCII text to AC1018 DXF must be refused by post-edit check_encoding");
     assert!(
         err.contains("LOSSY_WRITE_REFUSED"),
         "expected LOSSY_WRITE_REFUSED, got: {err}"
     );
     assert!(
-        !out_dwg.exists(),
+        !out_dxf.exists(),
         "refused edit must not publish output file"
     );
+}
+
+#[test]
+fn drawing_edit_native_ac1018_dwg_reaches_reactor_and_readback_gates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/sample_AC1018.dwg");
+    assert!(
+        sample.is_file(),
+        "public fixture missing: {}",
+        sample.display()
+    );
+
+    let q_out = hermetic_cmd()
+        .args([
+            "query",
+            sample.to_str().expect("utf8"),
+            "--layout",
+            "Model",
+            "--instances",
+            "--limit",
+            "10000",
+            "--json",
+        ])
+        .output()
+        .expect("run query instances");
+    assert!(
+        q_out.status.success(),
+        "query failed: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    let q_json: Value = serde_json::from_slice(&q_out.stdout).expect("parse query json");
+    let snap = q_json["snapshot_version"]
+        .as_str()
+        .or_else(|| q_json["doc_id"].as_str())
+        .expect("snapshot_version");
+
+    // 1. Moving handle 372 must reach the associative reactor blocker, not a false non-ASCII refusal.
+    let out_reactor = dir.path().join("reactor.dwg");
+    let reactor_spec = json!({
+        "snapshot_version": snap,
+        "operations": [
+            {"op": "move", "handle_hex": "372", "etype": "LWPOLYLINE", "delta": [1.0, 0.0]}
+        ]
+    });
+    let err_reactor = drawing::edit(
+        sample.to_str().expect("utf8"),
+        &reactor_spec,
+        out_reactor.to_str().expect("utf8"),
+    )
+    .expect_err("moving 372 must be refused by protected reactor gate");
+    assert!(
+        err_reactor.contains("protected reactor") && err_reactor.contains("HATCH") && err_reactor.contains("372"),
+        "expected protected reactor (HATCH) on 372, got: {err_reactor}"
+    );
+    assert!(!out_reactor.exists());
+
+    // 2. Moving my_block_v2 must reach readback conservation and report entity_attributes.
+    let instances = q_json["instances"].as_array().expect("instances array");
+    let selected = instances
+        .iter()
+        .find(|i| {
+            i["raw_block_name"].as_str() == Some("my_block_v2")
+                && i["insert_handle_path"]
+                    .as_array()
+                    .is_some_and(|p| p.len() == 1)
+                && i["is_dynamic_block"].as_bool() == Some(false)
+                && i["attribs"].as_object().is_none_or(|a| a.is_empty())
+                && i["source_document_id"].as_u64() == Some(0)
+        })
+        .expect("my_block_v2 instance");
+    let handle_hex = selected["handle_hex"].as_str().expect("handle_hex");
+    let out_attr = dir.path().join("attr_loss.dwg");
+    let attr_spec = json!({
+        "snapshot_version": snap,
+        "operations": [
+            {"op": "move_insert", "handle_hex": handle_hex, "block": "my_block_v2", "delta": [1.0, 0.0]}
+        ]
+    });
+    let err_attr = drawing::edit(
+        sample.to_str().expect("utf8"),
+        &attr_spec,
+        out_attr.to_str().expect("utf8"),
+    )
+    .expect_err("moving my_block_v2 must be refused by readback conservation");
+    assert!(
+        err_attr.contains("LOSSY_WRITE_REFUSED") && err_attr.contains("entity_attributes"),
+        "expected LOSSY_WRITE_REFUSED.*entity_attributes, got: {err_attr}"
+    );
+    assert!(!out_attr.exists());
 }
 
 #[test]
