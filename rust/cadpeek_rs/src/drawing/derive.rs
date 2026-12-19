@@ -84,6 +84,7 @@ enum Command {
         offset: Option<f64>,
         from: Option<Point>,
         to: Option<Point>,
+        expected_old: Option<super::expected::ExpectedOld>,
     },
 }
 
@@ -420,8 +421,21 @@ pub(super) fn apply(
             offset,
             from,
             to,
+            expected_old,
         } => {
             let h = handle(&handle_hex)?;
+            if let Some(expected) = &expected_old {
+                super::expected::check(
+                    doc,
+                    h,
+                    expected,
+                    super::expected::Declared {
+                        value: value.is_some(),
+                        text_override: text_override.is_some(),
+                        attributes: attributes.as_ref(),
+                    },
+                )?;
+            }
             if let Some(attributes) = attributes {
                 if layer.is_some()
                     || lineweight.is_some()

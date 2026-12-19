@@ -328,6 +328,25 @@ selected before/after fields. It is a same-transaction receipt, not an
 identity assumption for `diff` on arbitrary drawings. Without assertions,
 readback verifies fidelity, not compliance with an unstated design goal.
 
+`snapshot_version` guards the whole document. To also guard the exact text a
+`set` replaces, add `expected_old` with the current TEXT `value`, linear
+DIMENSION `text_override` or INSERT `attributes` (tags are case-insensitive):
+
+```json
+{"op": "set", "handle_hex": "A3", "value": "ROOM_102", "expected_old": {"value": "ROOM_101"}}
+```
+
+Declare only fields the same `set` changes. Each value is compared before
+the operation runs, against the entity as it stands at that point of the
+batch: an earlier operation in the same batch on the same handle is already
+applied. A DIMENSION without an override compares as `""`; some source
+drawings store `"<>"`, so use the value read back from `impact` or `query`.
+A mismatch refuses the whole batch with
+`InvalidArgs: operations[i]: expected_old mismatch: <field> expected ... got ...`
+and publishes nothing. `impact.details` before/after entries now include
+TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
+`text_override` (null when none).
+
 For Model `measure` and `measure --only lengths`, `length_basis.by_reason`
 separates linear geometry, projected geometry, multiline and excluded rows
 using the same selection as `total_linear_length` (before XCLIP). Counts

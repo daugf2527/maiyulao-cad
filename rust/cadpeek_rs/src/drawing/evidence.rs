@@ -76,7 +76,12 @@ fn facts(e: &EntityType) -> Value {
             v["from"] = json!([l.start.x, l.start.y, l.start.z]);
             v["to"] = json!([l.end.x, l.end.y, l.end.z]);
         }
-        EntityType::Dimension(d) => v["measurement"] = json!(d.measurement()),
+        EntityType::Text(t) => v["text"] = json!(t.value),
+        EntityType::MText(m) => v["text"] = json!(m.value),
+        EntityType::Dimension(d) => {
+            v["measurement"] = json!(d.measurement());
+            v["text_override"] = json!(d.base().text_override());
+        }
         EntityType::Hatch(h) => {
             v["associative"] = json!(h.is_associative);
             if let Some(area) = h.area().filter(|a| a.is_finite()) {
@@ -84,6 +89,13 @@ fn facts(e: &EntityType) -> Value {
             }
         }
         _ => {}
+    }
+    if let Some(ins) = cad_kernel::as_insert(e).filter(|i| !i.attributes.is_empty()) {
+        v["attributes"] = json!(ins
+            .attributes
+            .iter()
+            .map(|a| (a.tag.clone(), a.value.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>());
     }
     v
 }
