@@ -1062,7 +1062,10 @@ fn try_read_outline_at(data: &[u8], offset: i64, limit: i64) -> Option<TchOutlin
     }
     let flags = reader.read_bits(8)? as u8;
     let count = reader.read_bits(8)? as usize;
-    if count < 2 || count > 64 {
+    // A polygon section needs at least three vertices: a two-vertex "outline"
+    // is a line segment, and accepting one turns a partially scanned rectangle
+    // (e.g. an edge exactly on a coordinate axis) into a falsely drawn line.
+    if count < 3 || count > 64 {
         return None;
     }
     let mut vertices = Vec::with_capacity(count);
@@ -1211,11 +1214,10 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     match (start_xy, end_xy) {
         (Some(s), Some(e)) => {
             let len = (e[0] - s[0]).hypot(e[1] - s[1]);
-            // Degenerate or sheet-spanning runs contradict the pipe abstraction —
-            // a segment is bounded by the building it serves. The structural
-            // duplicated-start signature is the real evidence; these bounds only
-            // reject accidents that coincidally reproduce it.
-            if len > 1.0 && len < 100_000.0 {
+            // Only degenerate coincidence is rejected: the duplicated-start
+            // structural signature is the evidence, and vertex-chain runs carry
+            // no length ceiling — a real riser can span a whole plant.
+            if len > 1.0 {
                 Some(vec![s, e])
             } else {
                 None
