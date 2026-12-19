@@ -15,6 +15,7 @@ pub mod format_units;
 pub mod geom2d;
 pub mod layer_table;
 pub mod mat2d;
+pub mod mtext;
 pub mod scale_context;
 pub mod sort_order;
 pub mod transform;
@@ -39,6 +40,12 @@ pub use layer_table::{
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
     KernelMat2D,
+};
+pub use mtext::{
+    cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
+    estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
+    map_unicode_subscript, map_unicode_superscript, parse_mtext_spans_with_decoder, plain_mtext,
+    preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes, MTextStackMappers,
 };
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use sort_order::SortOrderIndex;

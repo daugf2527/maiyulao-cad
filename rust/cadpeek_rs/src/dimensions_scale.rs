@@ -104,62 +104,19 @@ pub(crate) fn resolve_dim_style_overrides(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16) {
-    let (dimlfac, dimpost, dimlunit, _) = resolve_dim_style_overrides_with_source(doc, d);
-    (dimlfac, dimpost, dimlunit)
+    cad_kernel::entity_geom::dimension::resolve_dim_style_overrides(doc, d)
 }
 
 pub(crate) fn resolve_dim_style_overrides_with_source(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16, bool) {
-    use acadrust::tables::DimStyle;
-    let base = d.base();
-    let style = doc.dim_styles.get(&base.style_name);
-
-    // Delegate all `ACAD`/`DSTYLE` overrides (including `DIMLFAC` 144, `DIMLUNIT` 277,
-    // `DIMSCALE` 40, `DIMDEC` 271, and string `DIMPOST` code 3) to official
-    // `acadrust::tables::DimStyle::with_overrides()`.
-    let base_style = style.cloned().unwrap_or_else(|| {
-        let mut s = DimStyle::standard();
-        if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
-            s.dimlfac = doc.header.dim_linear_scale;
-        }
-        s
-    });
-    let eff_style = base_style
-        .with_overrides(&base.common.extended_data)
-        .unwrap_or(base_style);
-
-    let normalize_dimpost = |raw: &str| -> String {
-        let t = raw.trim();
-        if t.is_empty() || t == "." || t == "<>" {
-            String::new()
-        } else {
-            raw.to_string()
-        }
-    };
-
-    let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
-        .then_some(eff_style.dimlfac);
-    let (dimpost, dimpost_from_header) = if style.is_some() {
-        // Style exists: honor ONLY the style (plus any DSTYLE XData override); never fall back
-        // to header `$DIMPOST` (which is merely the active-style default for newly created dims).
-        (normalize_dimpost(&eff_style.dimpost), false)
-    } else if !eff_style.dimpost.trim().is_empty() {
-        // Missing style, but DSTYLE XData explicitly specified/cleared DIMPOST (code 3).
-        (normalize_dimpost(&eff_style.dimpost), false)
-    } else {
-        let hp = normalize_dimpost(&doc.header.dim_post);
-        let from_header = !hp.is_empty();
-        (hp, from_header)
-    };
-    let dimlunit = eff_style.dimlunit;
-    (dimlfac, dimpost, dimlunit, dimpost_from_header)
+    cad_kernel::entity_geom::dimension::resolve_dim_style_overrides_with_source(doc, d)
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
-    let (f_opt, _, _) = resolve_dim_style_overrides(doc, d);
-    f_opt.filter(|&f| f.is_finite() && f > 0.0)
+    cad_kernel::entity_geom::dimension::resolve_dimlfac(doc, d)
 }
 
 /// Extract raw finite CAD measurement from a [`acadrust::entities::Dimension`], returning
@@ -970,55 +927,13 @@ pub struct GridTableItem {
 /// Clamp a CAD text style / entity `width_factor` into a safe positive drafting range (`#46`).
 #[inline]
 pub(crate) fn clamp_cad_width_factor(width_factor: f64) -> f64 {
-    if width_factor.is_finite() && width_factor > 0.05 {
-        width_factor.clamp(0.25, 2.5)
-    } else {
-        0.85
-    }
+    cad_kernel::mtext::clamp_cad_width_factor(width_factor)
 }
 
 /// Script- and glyph-class normalized em-advance for a single Unicode character (`#46`).
-///
-/// Fullwidth CJK ideographs, Kana, Hangul, and fullwidth forms advance by `1.0` em
-/// (`1.0 * height * width_factor`); halfwidth ASCII/Latin characters use proportional
-/// SHX/TrueType class advances (`0.34 .. 0.82` em); control/zero-width codepoints advance `0.0`.
 #[inline]
 pub(crate) fn cad_char_em_advance(ch: char) -> f64 {
-    if ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FEFF}') {
-        return 0.0;
-    }
-    if matches!(
-        ch,
-        '\u{1100}'..='\u{115F}'
-            | '\u{2E80}'..='\u{33FF}'
-            | '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{AC00}'..='\u{D7AF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{FE30}'..='\u{FE6F}'
-            | '\u{FF01}'..='\u{FF60}'
-            | '\u{FFE0}'..='\u{FFE6}'
-            | '\u{20000}'..='\u{2FA1F}'
-    ) {
-        return 1.0;
-    }
-    if matches!(ch, '\u{FF61}'..='\u{FFDC}') {
-        return 0.55;
-    }
-    match ch {
-        ' ' => 0.34,
-        '\t' => 1.36,
-        'i' | 'l' | 'I' | '1' | '!' | '|' | ':' | ';' | '.' | ',' | '\'' | '`' | '[' | ']'
-        | '(' | ')' => 0.36,
-        'W' | 'M' | '@' | '%' => 0.82,
-        'm' | 'w' | '&' | 'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' => 0.70,
-        '0'..='9' | 'a'..='z' | 'A'..='Z' => 0.58,
-        ch if ch.is_ascii() => 0.54,
-        '\u{00B0}' | '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{2070}' => 0.45,
-        '\u{00D8}' | '\u{00F8}' | '\u{03A6}' | '\u{03C6}' | '\u{2205}' | '\u{2300}'
-        | '\u{00B1}' | '\u{00D7}' => 0.75,
-        _ => 0.65,
-    }
+    cad_kernel::mtext::cad_char_em_advance(ch)
 }
 
 /// Estimate multi-line CAD text width in drawing units, optionally using a pre-measured font
@@ -1029,27 +944,7 @@ pub(crate) fn estimate_cad_text_width_with_metrics(
     width_factor: f64,
     font_em_advance: Option<f64>,
 ) -> f64 {
-    if text.is_empty() || !height.is_finite() || height == 0.0 {
-        return 0.0;
-    }
-    let h = height.abs();
-    let wf = clamp_cad_width_factor(width_factor);
-    if let Some(em) = font_em_advance.filter(|v| v.is_finite() && *v >= 0.0) {
-        return em * h * wf;
-    }
-    let mut max_line_units = 0.0f64;
-    let mut cur = 0.0f64;
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\r' {
-            max_line_units = max_line_units.max(cur);
-            cur = 0.0;
-        } else if ch == '\t' {
-            cur += cad_char_em_advance(ch);
-        } else {
-            cur += cad_char_em_advance(ch);
-        }
-    }
-    max_line_units.max(cur) * h * wf
+    cad_kernel::mtext::estimate_cad_text_width_with_metrics(text, height, width_factor, font_em_advance)
 }
 
 /// Canonical 3-parameter CAD text width estimator shared across `inspect`, `scene_ir`, `render`,

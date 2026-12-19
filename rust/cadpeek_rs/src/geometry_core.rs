@@ -83,19 +83,7 @@ pub(crate) fn proxy_text_etype(class_name: &str) -> &'static str {
 /// Convert a DIMENSION entity's OCS `text_middle_point` (DXF group 11/21/31) to WCS XY.
 /// Returns `None` when coordinates or extrusion normal are non-finite.
 pub fn dimension_text_middle_wcs(base: &acadrust::entities::DimensionBase) -> Option<(f64, f64)> {
-    let p = base.text_middle_point;
-    let n = base.normal;
-    if !(p.x.is_finite()
-        && p.y.is_finite()
-        && p.z.is_finite()
-        && n.x.is_finite()
-        && n.y.is_finite()
-        && n.z.is_finite())
-    {
-        return None;
-    }
-    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(n, p.x, p.y, p.z);
-    (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
+    cad_kernel::entity_geom::dimension::dimension_text_middle_wcs(base)
 }
 
 /// Convert an ATTRIB entity's effective OCS anchor (alignment point when aligned, else
@@ -1921,27 +1909,12 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
 
 // The native multi-leader bounds only include control points. Include the
 // displayed text as visual extents, never as additional leader vertices.
+#[allow(dead_code)]
 pub(crate) fn leader_text_box(
     ml: &acadrust::entities::MultiLeader,
     text: &str,
 ) -> Option<[(f64, f64); 4]> {
-    let h = ml.context.text_height.abs();
-    if text.is_empty() || h == 0. || !h.is_finite() {
-        return None;
-    }
-    let p = ml.context.text_location;
-    let w = text
-        .lines()
-        .map(|s| estimate_cad_text_width(s, h, 1.))
-        .fold(h, f64::max)
-        .max(ml.context.text_width);
-    let half = h * text.lines().count() as f64 * 0.85;
-    Some([
-        (p.x, p.y - half),
-        (p.x + w, p.y - half),
-        (p.x + w, p.y + half),
-        (p.x, p.y + half),
-    ])
+    cad_kernel::entity_geom::leader::leader_text_box(ml, text)
 }
 
 pub(crate) fn entity_bbox_rotated(
