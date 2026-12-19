@@ -1093,6 +1093,7 @@ fn test_scene_cache_byte_budget_lru_eviction() {
             dependencies: std::sync::Arc::default(),
             est_bytes,
             scene: std::sync::Arc::new(scene),
+            source_doc: std::sync::Weak::new(),
         }
     };
 
