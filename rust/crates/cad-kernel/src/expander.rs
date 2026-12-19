@@ -814,6 +814,7 @@ pub enum WalkSkipReason {
     EntityHidden,
     LayerHidden,
     ViewportFrozen,
+    SpatialCulled,
     AnnotationScale,
     BlockDepthExceeded,
     BlockCycleDetected,
@@ -836,6 +837,10 @@ pub struct WalkOptions {
     pub track_paths: bool,
     /// Emit `INSERT.attributes` even when `on_insert_enter` returns `WalkControl::SkipChildren`.
     pub emit_attribs_on_skip_children: bool,
+    /// When `true`, emit `INSERT.attributes` after cell `(0, 0)`'s block children (and after
+    /// popping cell `(0, 0)`'s own `XCLIP`), preserving AutoCAD painter's order & wipeout
+    /// non-occlusion for `scene_ir` and `rich_ir`. Defaults to `false` (pre-cell emission).
+    pub attribs_after_children: bool,
 }
 
 impl Default for WalkOptions {
@@ -848,6 +853,7 @@ impl Default for WalkOptions {
             max_block_entities: usize::MAX,
             track_paths: true,
             emit_attribs_on_skip_children: true,
+            attribs_after_children: false,
         }
     }
 }
@@ -957,6 +963,23 @@ pub struct XClipQuery<'a, 'b> {
     pub space: &'b str,
 }
 
+/// Context delivered to [`SceneSink::on_insert_cell_enter`] and [`SceneSink::on_insert_cell_leave`]
+/// around each expanded `INSERT` / `MINSERT` grid cell.
+pub struct InsertCellVisit<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub insert: &'a Insert,
+    pub cell: &'b InsertCellSe3,
+    pub base_point: Vector3,
+    pub parent_mat: Mat4,
+    pub child_world: Mat4,
+    pub effective_layer: &'b str,
+    pub color: ResolvedEntityColor,
+    pub depth: usize,
+    pub space: &'b str,
+    pub block_path: &'b [String],
+    pub insert_handle_path: &'b [String],
+}
+
 /// Context delivered to [`SceneSink::on_viewport_pre_visibility`] before checking the viewport
 /// entity's own layer visibility (AutoCAD `V6-06`).
 pub struct ViewportPreVisit<'a, 'b> {
@@ -977,6 +1000,19 @@ pub trait WalkHooks<'a> {
     /// Cooperative cancellation probe checked before visiting entities and MINSERT cells.
     fn is_cancelled(&mut self) -> bool {
         false
+    }
+
+    /// Optional spatial pre-filter checked after visibility and before annotative/block descent.
+    /// Returning `false` skips the entity with [`WalkSkipReason::SpatialCulled`].
+    fn should_visit_entity(
+        &mut self,
+        _doc: &'a CadDocument,
+        _entity: &'a EntityType,
+        _mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        true
     }
 
     /// Evaluate annotative visibility and full 2D affine placement override for `entity`.
@@ -1069,6 +1105,15 @@ pub trait SceneSink<'a> {
     fn on_insert_enter(&mut self, _visit: &InsertVisit<'a, '_>) -> WalkControl {
         WalkControl::Continue
     }
+
+    /// Invoked immediately before descending into one expanded `INSERT` / `MINSERT` cell.
+    fn on_insert_cell_enter(&mut self, _visit: &InsertCellVisit<'a, '_>) -> WalkControl {
+        WalkControl::Continue
+    }
+
+    /// Invoked immediately after finishing one expanded `INSERT` / `MINSERT` cell (paired with
+    /// [`Self::on_insert_cell_enter`], after popping the cell's own `XCLIP`).
+    fn on_insert_cell_leave(&mut self, _visit: &InsertCellVisit<'a, '_>) {}
 
     /// Invoked for each visible `ATTRIB` attached to an `INSERT`, in the parent coordinate frame
     /// and outside the `INSERT`'s own `XCLIP`.
@@ -1529,6 +1574,11 @@ impl<'a> SceneWalker<'a> {
             }
         }
 
+        if !hooks.should_visit_entity(env.doc, e, &inherit.mat, inherit.depth, env.space) {
+            sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::SpatialCulled);
+            return;
+        }
+
         // Annotative visibility & full 2D affine matrix evaluation (top-level, blocks, PaperSpace, VP).
         let Some(anno_mat) = hooks.eval_annotative(env.doc, e, inherit.depth, env.space) else {
             sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::AnnotationScale);
@@ -1638,7 +1688,9 @@ impl<'a> SceneWalker<'a> {
 
         // AutoCAD protocol: attached ATTRIBs live in the parent coordinate frame and are NEVER
         // clipped by this INSERT's own XCLIP (outer enclosing clips still apply).
-        if enter_ctrl == WalkControl::Continue || self.opts.emit_attribs_on_skip_children {
+        if !self.opts.attribs_after_children
+            && (enter_ctrl == WalkControl::Continue || self.opts.emit_attribs_on_skip_children)
+        {
             self.emit_insert_attribs(
                 env,
                 insert_entity,
@@ -1655,6 +1707,21 @@ impl<'a> SceneWalker<'a> {
         }
 
         if enter_ctrl == WalkControl::SkipChildren {
+            if self.opts.attribs_after_children && self.opts.emit_attribs_on_skip_children {
+                self.emit_insert_attribs(
+                    env,
+                    insert_entity,
+                    ins,
+                    eff_mat,
+                    eff_layer,
+                    ins_color,
+                    ins_layer_color,
+                    ins_nonplot,
+                    depth,
+                    rt,
+                    sink,
+                );
+            }
             sink.on_insert_leave(ins, depth);
             return;
         }
@@ -1718,7 +1785,6 @@ impl<'a> SceneWalker<'a> {
 
         let xref_target = hooks.resolve_xref(env.doc, ins, br);
         let base_pt = block_base_point(env.doc, &ins.block_name);
-        let xref_insbase = xref_target.as_ref().map(|x| x.insbase);
 
         let (cells, grid_truncated) =
             if let Some(selected) = hooks.select_insert_cells(env.doc, ins, br, eff_mat, depth) {
@@ -1727,7 +1793,7 @@ impl<'a> SceneWalker<'a> {
                 expand_insert_cells_se3_capped(
                     ins,
                     base_pt,
-                    xref_insbase,
+                    None,
                     self.opts.max_minsert_dim,
                     self.opts.max_minsert_cells,
                 )
@@ -1738,6 +1804,23 @@ impl<'a> SceneWalker<'a> {
             rt.outcome.minsert_cells_truncated += 1;
             sink.on_minsert_truncated(ins, depth);
         }
+
+        let child_xref_vp_frozen: Option<HashSet<String>> = if xref_target.is_some() {
+            env.vp_frozen.and_then(|vf| {
+                if vf.is_empty() {
+                    None
+                } else {
+                    let prefix = format!("{}|", ins.block_name.to_ascii_lowercase());
+                    Some(
+                        vf.iter()
+                            .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+                            .collect(),
+                    )
+                }
+            })
+        } else {
+            None
+        };
 
         if self.opts.track_paths {
             rt.block_path.push(ins.block_name.clone());
@@ -1754,55 +1837,128 @@ impl<'a> SceneWalker<'a> {
             }
 
             let child_mat = eff_mat.mul(&cell.mat4);
-            let xclip_pushed = if let Some(xclip) = hooks.resolve_xclip(&XClipQuery {
-                doc: env.doc,
-                insert: ins,
-                cell: &cell,
-                parent_mat: eff_mat,
-                next_mat: child_mat,
-                anno_mat,
-                depth,
-                space: env.space,
-            }) {
-                sink.on_push_xclip(xclip);
-                true
-            } else {
-                false
-            };
-
             if self.opts.track_paths {
                 rt.insert_handle_path.push(cell.instance_key(ins));
             }
 
-            let child_inherit = WalkInheritCtx {
-                mat: child_mat,
-                parent_layer: eff_layer,
-                parent_color: ins_color,
-                parent_layer_color: ins_layer_color,
-                parent_nonplot: ins_nonplot,
-                depth: depth + 1,
+            let cell_visit = InsertCellVisit {
+                doc: env.doc,
+                insert: ins,
+                cell: &cell,
+                base_point: base_pt,
+                parent_mat: eff_mat,
+                child_world: child_mat,
+                effective_layer: eff_layer,
+                color: ins_color,
+                depth,
+                space: env.space,
+                block_path: &rt.block_path,
+                insert_handle_path: &rt.insert_handle_path,
             };
-
-            if let Some(ref xref) = xref_target {
-                sink.on_xref_enter(xref.source_id, &ins.block_name);
-                let xref_env = WalkDocEnv {
-                    doc: xref.doc,
-                    layer_states: xref.layer_states,
-                    vp_frozen: env.vp_frozen,
-                    sort_index: xref.sort_index,
-                    space: env.space,
-                };
-                self.walk_block_body(&xref_env, xref.block_name, child_inherit, rt, hooks, sink);
-                sink.on_xref_leave(xref.source_id);
-            } else {
-                self.walk_block_body(env, &ins.block_name, child_inherit, rt, hooks, sink);
+            let cell_ctrl = sink.on_insert_cell_enter(&cell_visit);
+            if cell_ctrl == WalkControl::Stop {
+                rt.stopped = true;
+                sink.on_insert_cell_leave(&cell_visit);
+                if self.opts.track_paths {
+                    rt.insert_handle_path.pop();
+                }
+                break;
             }
 
+            if cell_ctrl == WalkControl::Continue {
+                let xclip_pushed = if let Some(xclip) = hooks.resolve_xclip(&XClipQuery {
+                    doc: env.doc,
+                    insert: ins,
+                    cell: &cell,
+                    parent_mat: eff_mat,
+                    next_mat: child_mat,
+                    anno_mat,
+                    depth,
+                    space: env.space,
+                }) {
+                    sink.on_push_xclip(xclip);
+                    true
+                } else {
+                    false
+                };
+
+                if let Some(ref xref) = xref_target {
+                    let ib = xref.insbase;
+                    let xref_mat = if ib.x != 0.0 || ib.y != 0.0 || ib.z != 0.0 {
+                        child_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z))
+                    } else {
+                        child_mat
+                    };
+                    let child_inherit = WalkInheritCtx {
+                        mat: xref_mat,
+                        parent_layer: eff_layer,
+                        parent_color: ins_color,
+                        parent_layer_color: ins_layer_color,
+                        parent_nonplot: ins_nonplot,
+                        depth: depth + 1,
+                    };
+                    sink.on_xref_enter(xref.source_id, &ins.block_name);
+                    let xref_env = WalkDocEnv {
+                        doc: xref.doc,
+                        layer_states: xref.layer_states,
+                        vp_frozen: child_xref_vp_frozen.as_ref(),
+                        sort_index: xref.sort_index,
+                        space: env.space,
+                    };
+                    // External XREF owns its own block namespace for cycle detection.
+                    let saved_stack = std::mem::take(&mut rt.stack);
+                    self.walk_block_body(&xref_env, xref.block_name, child_inherit, rt, hooks, sink);
+                    rt.stack = saved_stack;
+                    sink.on_xref_leave(xref.source_id);
+                } else {
+                    let child_inherit = WalkInheritCtx {
+                        mat: child_mat,
+                        parent_layer: eff_layer,
+                        parent_color: ins_color,
+                        parent_layer_color: ins_layer_color,
+                        parent_nonplot: ins_nonplot,
+                        depth: depth + 1,
+                    };
+                    self.walk_block_body(env, &ins.block_name, child_inherit, rt, hooks, sink);
+                }
+
+                if xclip_pushed {
+                    sink.on_pop_xclip();
+                }
+            }
+
+            if self.opts.attribs_after_children && !rt.stopped && cell.row == 0 && cell.col == 0 {
+                self.emit_insert_attribs(
+                    env,
+                    insert_entity,
+                    ins,
+                    eff_mat,
+                    eff_layer,
+                    ins_color,
+                    ins_layer_color,
+                    ins_nonplot,
+                    depth,
+                    rt,
+                    sink,
+                );
+            }
+
+            sink.on_insert_cell_leave(&InsertCellVisit {
+                doc: env.doc,
+                insert: ins,
+                cell: &cell,
+                base_point: base_pt,
+                parent_mat: eff_mat,
+                child_world: child_mat,
+                effective_layer: eff_layer,
+                color: ins_color,
+                depth,
+                space: env.space,
+                block_path: &rt.block_path,
+                insert_handle_path: &rt.insert_handle_path,
+            });
             if self.opts.track_paths {
                 rt.insert_handle_path.pop();
-            }
-            if xclip_pushed {
-                sink.on_pop_xclip();
             }
         }
 

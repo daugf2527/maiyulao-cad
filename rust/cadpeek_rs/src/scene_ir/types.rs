@@ -1077,9 +1077,40 @@ impl NormalizedScene {
     pub(crate) fn doc_id(&self) -> Option<&str> {
         self.doc_id.as_deref()
     }
+}
 
+/// Lightweight shared constructor for [`cad_kernel::CanonicalScene`] used by both
+/// [`NormalizedScene`] and [`crate::rich_ir::RichSceneIR`] so canonical diagnostics and
+/// R*-Tree index wiring live in one single place.
+pub(crate) struct CanonicalProjectionSpec<'a> {
+    pub(crate) path: String,
+    pub(crate) active_layout: String,
+    pub(crate) ucs_deg: f64,
+    pub(crate) styles: Vec<cad_kernel::CanonicalVisualStyle>,
+    pub(crate) clips: Vec<cad_kernel::CanonicalClipRegion>,
+    pub(crate) entities: Vec<cad_kernel::CanonicalEntity>,
+    pub(crate) diagnostics: cad_kernel::CanonicalDiagnostics,
+    pub(crate) shared_rtree: Option<&'a Arc<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>>>,
+}
+
+pub(crate) fn build_canonical_scene_shared(
+    spec: CanonicalProjectionSpec<'_>,
+) -> cad_kernel::CanonicalScene {
+    cad_kernel::CanonicalScene::from_indexed_entities(
+        spec.path,
+        spec.active_layout,
+        spec.ucs_deg,
+        spec.styles,
+        spec.clips,
+        spec.entities,
+        spec.diagnostics,
+        spec.shared_rtree,
+    )
+}
+
+impl NormalizedScene {
     /// Project this [`NormalizedScene`] into the domain-agnostic [`cad_kernel::CanonicalScene`]
-    /// contract (compact `style_id`/`clip_id`/`flags` + bulk-loaded R*-Tree + unified diagnostics).
+    /// contract (compact `style_id`/`clip_id`/`flags` + shared bulk-loaded R*-Tree + unified diagnostics).
     pub fn to_canonical_scene(&self) -> cad_kernel::CanonicalScene {
         let mut style_idx: HashMap<String, u32> = HashMap::new();
         let mut exact_layers: HashMap<&str, u32> = HashMap::new();
@@ -1095,8 +1126,10 @@ impl NormalizedScene {
                     styles.push(cad_kernel::CanonicalVisualStyle {
                         layer_name: ent.layer.clone(),
                         aci: Some(layer.map(|ls| ls.aci).unwrap_or(7).clamp(0, 255) as u8),
-                        rgb: layer.and_then(|ls| ls.true_color)
-                            .map(|(r, g, b)| [r, g, b]).unwrap_or([255, 255, 255]),
+                        rgb: layer
+                            .and_then(|ls| ls.true_color)
+                            .map(|(r, g, b)| [r, g, b])
+                            .unwrap_or([255, 255, 255]),
                         lineweight_mm: None,
                         linetype_name: "Continuous".to_string(),
                         world_lt_scale: 1.0,
@@ -1132,23 +1165,28 @@ impl NormalizedScene {
                 flags,
             });
         }
-        cad_kernel::CanonicalScene::from_indexed_entities(
-            self.path.clone(),
-            self.active_layout.clone(),
-            self.ucs_deg,
+        build_canonical_scene_shared(CanonicalProjectionSpec {
+            path: self.path.clone(),
+            active_layout: self.active_layout.clone(),
+            ucs_deg: self.ucs_deg,
             styles,
-            Vec::new(),
+            clips: Vec::new(),
             entities,
-            cad_kernel::CanonicalDiagnostics {
+            diagnostics: cad_kernel::CanonicalDiagnostics {
                 depth_truncated_count: self.depth_truncated_count,
                 cycle_refs_count: self.cycle_refs_count,
                 invalid_entities_skipped: self.invalid_entities_skipped,
                 occluded_entities_count: self.occluded_entities_count,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: self.spline_errors.iter().chain(&self.projection_errors).cloned().collect(),
+                degraded_reasons: self
+                    .spline_errors
+                    .iter()
+                    .chain(&self.projection_errors)
+                    .cloned()
+                    .collect(),
             },
-            Some(&self.entity_rtree),
-        )
+            shared_rtree: Some(&self.entity_rtree),
+        })
     }
 
     pub(super) fn estimate_canonical_pre_bytes(&self) -> usize {

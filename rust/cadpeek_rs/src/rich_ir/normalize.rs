@@ -1068,6 +1068,7 @@ fn resolve_lineweight_mm_x100(
 // ============================================================================
 
 struct PreparedRichXref<'a> {
+    prep_id: usize,
     xref: &'a ResolvedXref,
     eff_layer_states: Arc<HashMap<String, LayerState>>,
     sort_index: Arc<SortOrderIndex<'a>>,
@@ -1086,10 +1087,14 @@ impl<'a> PreparedRichXref<'a> {
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
         merged_linetypes: &mut HashMap<String, Vec<f64>>,
+        next_prep_id: &mut usize,
     ) -> Arc<HashMap<String, Arc<Self>>> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
-            let eff_layer_states = Arc::new(crate::effective_xref_layer_states(parent_layer_states, xr));
+            let prep_id = *next_prep_id;
+            *next_prep_id += 1;
+            let eff_layer_states =
+                Arc::new(crate::effective_xref_layer_states(parent_layer_states, xr));
             let (child_lt, child_lt_h) = build_linetype_tables(&xr.doc);
             for (k, v) in child_lt {
                 merged_linetypes.entry(k).or_insert(v);
@@ -1101,10 +1106,12 @@ impl<'a> PreparedRichXref<'a> {
                 .filter(|lt| linetype::is_complex_linetype(lt))
                 .map(|lt| (lt.name.to_ascii_lowercase(), lt))
                 .collect();
-            let children = Self::build_map(&eff_layer_states, &xr.children, merged_linetypes);
+            let children =
+                Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
             out.insert(
                 xr.block_name.to_ascii_lowercase(),
                 Arc::new(Self {
+                    prep_id,
                     xref: xr,
                     eff_layer_states,
                     sort_index: Arc::new(SortOrderIndex::build(&xr.doc)),
@@ -1120,6 +1127,19 @@ impl<'a> PreparedRichXref<'a> {
             );
         }
         Arc::new(out)
+    }
+
+    fn collect_flat<'b>(
+        map: &'b HashMap<String, Arc<Self>>,
+        by_id: &mut Vec<Option<&'b Arc<Self>>>,
+    ) {
+        for prep in map.values() {
+            if prep.prep_id >= by_id.len() {
+                by_id.resize(prep.prep_id + 1, None);
+            }
+            by_id[prep.prep_id] = Some(prep);
+            Self::collect_flat(&prep.children, by_id);
+        }
     }
 }
 
@@ -2430,16 +2450,20 @@ impl<'a> RichBuildCtx<'a> {
             depth,
         };
 
-        match e {
+        self.dispatch_emit_ctx(&ctx, stack);
+    }
+
+    fn dispatch_emit_ctx(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
+        match ctx.e {
             EntityType::Line(_)
             | EntityType::LwPolyline(_)
             | EntityType::Polyline2D(_)
             | EntityType::Polyline3D(_)
             | EntityType::Polyline(_)
             | EntityType::Spline(_)
-            | EntityType::MLine(_) => self.emit_linear_or_polyline(&ctx, stack),
+            | EntityType::MLine(_) => self.emit_linear_or_polyline(ctx, stack),
             EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
-                self.emit_conic_entity(&ctx)
+                self.emit_conic_entity(ctx)
             }
             EntityType::Solid(_)
             | EntityType::Wipeout(_)
@@ -2450,22 +2474,22 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Solid3D(_)
             | EntityType::Region(_)
             | EntityType::Surface(_)
-            | EntityType::Body(_) => self.emit_solid_or_surface(&ctx),
-            EntityType::Hatch(h) => self.emit_hatch_entity(h, &ctx),
+            | EntityType::Body(_) => self.emit_solid_or_surface(ctx),
+            EntityType::Hatch(h) => self.emit_hatch_entity(h, ctx),
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
-                self.emit_leader_or_multileader(&ctx)
+                self.emit_leader_or_multileader(ctx)
             }
             EntityType::Dimension(_) | EntityType::Table(_) => {
-                self.emit_dimension_or_table(&ctx, stack)
+                self.emit_dimension_or_table(ctx, stack)
             }
             EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
-            | EntityType::AttributeDefinition(_) => self.emit_text_or_attrib(&ctx),
-            EntityType::Tolerance(tol) => self.emit_tolerance_entity(tol, &ctx),
+            | EntityType::AttributeDefinition(_) => self.emit_text_or_attrib(ctx),
+            EntityType::Tolerance(tol) => self.emit_tolerance_entity(tol, ctx),
             other if cad_kernel::is_insert(other) => {
                 if let Some(ins) = cad_kernel::as_insert(other) {
-                    self.emit_insert_entity(ins, &ctx, stack);
+                    self.emit_insert_entity(ins, ctx, stack);
                 }
             }
             EntityType::Point(_)
@@ -2478,9 +2502,224 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Helix(_)
             | EntityType::Shape(_)
             | EntityType::Extended(_)
-            | EntityType::Unknown(_) => self.emit_misc_or_proxy(&ctx, stack),
+            | EntityType::Unknown(_) => self.emit_misc_or_proxy(ctx, stack),
             _ => {}
         }
+    }
+
+    fn emit_walked_leaf(
+        &mut self,
+        visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        parent_color: ResolvedColor,
+        parent_lt: &str,
+        clip_id: Option<u32>,
+        stack: &mut Vec<String>,
+    ) {
+        let e = visit.entity;
+        let c = e.common();
+        let start = self.primitives.len();
+        let n = self.origins.ranges.len();
+        let eff_layer = visit.effective_layer;
+        let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if let Some(ref lf) = self.layer_filter {
+            if !lf.contains(&eff_layer_lower) {
+                self.skip_entity(e, "layer_filter");
+                return;
+            }
+        }
+        if self.text_only
+            && !matches!(
+                e,
+                EntityType::Text(_)
+                    | EntityType::MText(_)
+                    | EntityType::AttributeEntity(_)
+                    | EntityType::Dimension(_)
+                    | EntityType::Table(_)
+                    | EntityType::MultiLeader(_)
+                    | EntityType::Tolerance(_)
+            )
+        {
+            self.skip_entity(e, "text_only");
+            return;
+        }
+        let world = visit.world_mat;
+        let mat = SceneMat2D::from(visit.mat2d);
+        let eff_layer_states: &HashMap<String, LayerState> = if self.vp_layer_overrides.is_empty() {
+            &self.layer_states
+        } else {
+            &self.vp_layer_overrides
+        };
+        let eff_color = if self.in_xref && !self.vp_layer_overrides.is_empty() {
+            resolve_entity_color(c.color, &eff_layer_lower, eff_layer_states, parent_color)
+        } else {
+            kernel_color_to_rich(visit.color)
+        };
+        let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, eff_layer_states);
+        let mat_scale = mat.scale_est().max(1e-9);
+        let px_scale = self.px_per_unit * mat_scale;
+        let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
+        let alpha_u8 = resolve_entity_alpha(
+            c.transparency,
+            &eff_layer_lower,
+            eff_layer_states,
+            self.parent_alpha,
+        );
+        let world_lt_scale = (c.linetype_scale.abs().max(1e-4)
+            * self.global_lt_scale
+            * self.vp_lt_scale)
+            .clamp(1e-4, 1e6);
+        let style_id = self.styles.intern_ref(
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            lw_mm_x100,
+            &lt_name,
+            (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
+        );
+        let emit_ctx = EmitCtx {
+            e,
+            c,
+            world,
+            mat,
+            mat_scale,
+            px_scale,
+            eff_layer,
+            eff_layer_lower,
+            parent_color,
+            eff_color,
+            lw_mm_x100,
+            lt_name,
+            alpha_u8,
+            style_id,
+            clip_id,
+            depth: visit.depth,
+        };
+        self.dispatch_emit_ctx(&emit_ctx, stack);
+        let end = self.primitives.len();
+        crate::cad_trace!("render.visit", "handle"=>format!("{:X}", c.handle.value()),
+            "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
+        if self.track_origins
+            && start < end
+            && n == self.origins.ranges.len()
+            && !c.handle.is_null()
+        {
+            self.origins
+                .ranges
+                .push((start..end, c.handle.value(), self.origin_path));
+        }
+    }
+
+    fn emit_walked_attrib(
+        &mut self,
+        visit: &cad_kernel::expander::AttribVisit<'a, '_>,
+        parent_color: ResolvedColor,
+        parent_alpha: u8,
+        clip_id: Option<u32>,
+    ) {
+        let att = visit.attrib;
+        let a_layer = visit.effective_layer;
+        let a_layer_lower = a_layer.to_ascii_lowercase();
+        if let Some(ref lf) = self.layer_filter {
+            if !lf.contains(&a_layer_lower) {
+                self.skipped(att.common.handle.value(), "ATTRIB", "layer_filter");
+                return;
+            }
+        }
+        let underlined = cad_text_has_underline(&att.value);
+        let txt = self.decode_ctx.extract_attrib_text(
+            self.doc,
+            att,
+            self.style_font_name(&att.text_style),
+        );
+        if txt.is_empty() {
+            self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
+            return;
+        }
+        let mat = SceneMat2D::from(visit.mat2d);
+        let mat_scale = mat.scale_est().max(1e-9);
+        let (wf, eff_h) = resolve_style_wf_h(
+            &self.text_styles,
+            &att.text_style,
+            Some(att.width_factor),
+            att.height,
+            0.88,
+        );
+        let v_align = match att.vertical_alignment {
+            AttVAlign::Top => 1.0f32,
+            AttVAlign::Middle => 0.5f32,
+            _ => 0.0f32,
+        };
+        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
+            AttHAlign::Center => (0.5f32, v_align, true),
+            AttHAlign::Middle => (0.5f32, 0.5f32, true),
+            AttHAlign::Right => (1.0f32, v_align, true),
+            _ => (
+                0.0f32,
+                v_align,
+                matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
+            ),
+        };
+        let ap_ok = use_ap
+            && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+        let pt = if ap_ok {
+            att.alignment_point
+        } else {
+            att.insertion_point
+        };
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z);
+        let a_color = if self.in_xref && !self.vp_layer_overrides.is_empty() {
+            resolve_entity_color(
+                att.common.color,
+                &a_layer_lower,
+                &self.layer_states,
+                parent_color,
+            )
+        } else {
+            kernel_color_to_rich(visit.color)
+        };
+        let a_style = self.styles.intern(StyleEntry {
+            layer_name: a_layer.to_string(),
+            color: a_color,
+            alpha: resolve_entity_alpha(
+                att.common.transparency,
+                &a_layer_lower,
+                &self.layer_states,
+                parent_alpha,
+            ),
+            lineweight_mm_x100: None,
+            linetype_name: "continuous".to_string(),
+            linetype_scale_x1000: 1000,
+        });
+        let (wx, wy) = mat.apply(ox, oy);
+        let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);
+        let (pf, bf) = self.style_font_pair(&att.text_style);
+        let a_handle = if att.common.handle.is_null() {
+            None
+        } else {
+            Some(format!("{:X}", att.common.handle.value()))
+        };
+        self.primitives.push(RichPrimitive::PositionedText(Box::new(
+            crate::rich_ir::PositionedTextData {
+                text: txt,
+                anchor_world: [wx, wy],
+                height_world: eff_h * mat_scale,
+                width_factor: wf,
+                rotation_rad: arot,
+                align_x,
+                align_y,
+                underlined,
+                primary_font: pf,
+                big_font: bf,
+                etype: "ATTRIB",
+                handle: a_handle,
+                is_label: true,
+                label_group: None,
+                group_full_text: None,
+                group_anchor_world: None,
+                style: a_style,
+                clip_id,
+            },
+        )));
     }
 
     fn emit_linear_or_polyline(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
@@ -4726,11 +4965,15 @@ fn normalize_layout<'a>(
         .map(|lt| (lt.name.to_ascii_lowercase(), lt))
         .collect();
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
+    let mut next_prep_id = 1usize;
     let xref_map = PreparedRichXref::build_map(
         &prepared.layer_states,
         &prepared.resolved_xrefs,
         &mut linetypes,
+        &mut next_prep_id,
     );
+    let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
+    PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
     let shx_reg = if opts.expand_complex_linetypes {
         Some(cached_shx_registry(
             opts.shx_dir
@@ -4751,7 +4994,7 @@ fn normalize_layout<'a>(
         sort_index: Arc::new(SortOrderIndex::build(doc)),
         text_styles: Arc::new(build_text_style_map(doc)),
         text_style_fonts: Arc::new(build_text_style_font_map(doc)),
-        xref_map,
+        xref_map: Arc::clone(&xref_map),
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
@@ -4810,39 +5053,80 @@ fn normalize_layout<'a>(
 
     let mut stack = Vec::with_capacity(16);
 
+    let walk_opts = cad_kernel::expander::WalkOptions {
+        max_depth: crate::MAX_BLOCK_DEPTH,
+        max_entities: usize::MAX,
+        max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
+        max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
+            * (cad_kernel::MAX_MINSERT_DIM as usize),
+        max_block_entities: usize::MAX,
+        track_paths: false,
+        emit_attribs_on_skip_children: false,
+        attribs_after_children: true,
+    };
+    let root_sort_index = Arc::clone(&ctx.sort_index);
+    let root_xclip_index = Arc::clone(&ctx.xclip_index);
+    let root_xref_map = Arc::clone(&ctx.xref_map);
+    let root_anno_scale = ctx.anno_active_scale_name.clone();
+    let active_prep = std::cell::Cell::new(0usize);
+
     // 1. PaperSpace Viewports (ModelSpace rendered through each active VPCLIP + VPFROZEN)
+    // Driven by the single workspace `SceneWalker` with shared Layer 1 `ModelBBoxIndex` culling.
     if !prepared.raw_layout.eq_ignore_ascii_case("Model") && !prepared.ps_viewports.is_empty() {
         let layer_name_by_handle: HashMap<Handle, String> = doc
             .layers
             .iter()
             .map(|ly| (ly.handle, ly.name.clone()))
             .collect();
-        let msp_ents: Vec<&EntityType> = doc
+        let msp_ent_count = doc
             .block_records
             .get("*Model_Space")
-            .map(|br| {
-                ctx.sort_index.handle_view(br.handle, &br.entity_handles)
-                    .iter()
-                    .filter_map(|&h| doc.get_entity(h))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map(|br| br.entity_handles.len())
+            .unwrap_or(0);
+        let mut model_bbox_by_anno: HashMap<String, crate::scene_ir::model_vp_cache::ModelBBoxIndex> =
+            HashMap::new();
 
         for &vpe in &prepared.ps_viewports {
             let hw = vpe.width * 0.5;
             let hh = vpe.height * 0.5;
+            let rect_box = [
+                vpe.center.x - hw,
+                vpe.center.y - hh,
+                vpe.center.x + hw,
+                vpe.center.y + hh,
+            ];
             if let Some(cb) = opts.cull_bbox {
-                if vpe.center.x + hw < cb[0]
-                    || vpe.center.x - hw > cb[2]
-                    || vpe.center.y + hh < cb[1]
-                    || vpe.center.y - hh > cb[3]
+                if rect_box[2] < cb[0]
+                    || rect_box[0] > cb[2]
+                    || rect_box[3] < cb[1]
+                    || rect_box[1] > cb[3]
                 {
                     continue;
                 }
             }
-            let clip_id = if let Some(poly) =
-                raster_vpclip::extract_viewport_clip_polygon(doc, vpe).filter(|p| p.len() >= 3)
+            let vp_clip_poly =
+                raster_vpclip::extract_viewport_clip_polygon(doc, vpe).filter(|p| p.len() >= 3);
+            let mut vp_box = match vp_clip_poly
+                .as_deref()
+                .and_then(cad_kernel::geom2d::bbox_from_points)
             {
+                Some(pb) => [
+                    rect_box[0].max(pb[0]),
+                    rect_box[1].max(pb[1]),
+                    rect_box[2].min(pb[2]),
+                    rect_box[3].min(pb[3]),
+                ],
+                None => rect_box,
+            };
+            if let Some(cb) = opts.cull_bbox {
+                vp_box = [
+                    vp_box[0].max(cb[0]),
+                    vp_box[1].max(cb[1]),
+                    vp_box[2].min(cb[2]),
+                    vp_box[3].min(cb[3]),
+                ];
+            }
+            let clip_id = if let Some(poly) = vp_clip_poly {
                 ctx.nonrect_vpclips += 1;
                 let id = ctx.clips.len() as u32;
                 ctx.clips.push(ClipRegion {
@@ -4855,10 +5139,10 @@ fn normalize_layout<'a>(
                 let id = ctx.clips.len() as u32;
                 ctx.clips.push(ClipRegion {
                     polygon_world: vec![
-                        [vpe.center.x - hw, vpe.center.y - hh],
-                        [vpe.center.x + hw, vpe.center.y - hh],
-                        [vpe.center.x + hw, vpe.center.y + hh],
-                        [vpe.center.x - hw, vpe.center.y + hh],
+                        [rect_box[0], rect_box[1]],
+                        [rect_box[2], rect_box[1]],
+                        [rect_box[2], rect_box[3]],
+                        [rect_box[0], rect_box[3]],
                     ],
                     inverted: false,
                     parent_clip: None,
@@ -4916,7 +5200,11 @@ fn normalize_layout<'a>(
                         .find(|(h, _)| *h == vp_h)
                         .and_then(|(_, v)| v.as_handle())
                         .and_then(|lth| ctx.lt_by_handle.get(&lth).cloned());
-                    if color_ovr.is_some() || alpha_ovr.is_some() || lw_ovr.is_some() || lt_ovr.is_some() {
+                    if color_ovr.is_some()
+                        || alpha_ovr.is_some()
+                        || lw_ovr.is_some()
+                        || lt_ovr.is_some()
+                    {
                         any_ovr = true;
                         let map = cloned_layers.get_or_insert_with(|| (*ctx.layer_states).clone());
                         if let Some(entry) = map.get_mut(lname_lower) {
@@ -4968,6 +5256,7 @@ fn normalize_layout<'a>(
                     }
                 }
             }
+            let vp_anno_scale = ctx.anno_active_scale_name.clone();
             let vp_mat = crate::scene_ir::viewport_placement(vpe);
             let old_subpixel = ctx.subpixel_cull;
             let old_mega = ctx.mega_guard;
@@ -4977,21 +5266,66 @@ fn normalize_layout<'a>(
             } else {
                 vp_mat.linear_scale_est().max(1e-4)
             };
-            ctx.subpixel_cull = opts.allow_subpixel_cull && msp_ents.len() > 60_000;
-            ctx.mega_guard = opts.allow_mega_guard && msp_ents.len() > 250_000;
+            ctx.subpixel_cull = opts.allow_subpixel_cull && msp_ent_count > 60_000;
+            ctx.mega_guard = opts.allow_mega_guard && msp_ent_count > 250_000;
             let before = ctx.primitives.len();
-            for &me in &msp_ents {
-                ctx.visit_entity(
-                    me,
-                    &vp_mat,
-                    ResolvedColor::Aci(7),
-                    "continuous",
-                    "",
-                    clip_id,
-                    0,
-                    &mut stack,
-                );
-            }
+            let vp_frozen_owned = ctx.vp_frozen_layers.clone();
+            let eff_vp_layers_owned = if ctx.vp_layer_overrides.is_empty() {
+                None
+            } else {
+                Some(ctx.vp_layer_overrides.clone())
+            };
+            let eff_vp_layers = eff_vp_layers_owned
+                .as_ref()
+                .unwrap_or(&prepared.layer_states);
+            let planar_vp = crate::scene_ir::model_vp_cache::is_planar_2d_viewport(&vp_mat);
+            let cull_boxes = planar_vp.then(|| {
+                crate::scene_ir::model_vp_cache::PaperSpaceCullBoxes::single(vp_box)
+            });
+            let bbox_idx = if planar_vp {
+                Some(model_bbox_by_anno.entry(vp_anno_scale.clone()).or_insert_with(|| {
+                    crate::scene_ir::model_vp_cache::ModelBBoxIndex::build(
+                        doc,
+                        &prepared.layer_states,
+                        &vp_anno_scale,
+                    )
+                }))
+            } else {
+                None
+            };
+            let mut walker = cad_kernel::expander::SceneWalker::new(walk_opts)
+                .with_sort_index(root_sort_index.as_ref());
+            let mut hooks = RichWalkHooks {
+                root_xclip: root_xclip_index.as_ref(),
+                root_xref_map: root_xref_map.as_ref(),
+                root_anno_scale: &vp_anno_scale,
+                xref_by_id: &xref_by_id,
+                active_prep: &active_prep,
+                model_bbox_index: bbox_idx.map(|b| &*b),
+                cull_boxes: cull_boxes.as_ref(),
+                top_cull: None,
+            };
+            let mut sink = RichWalkSink::new(
+                &mut ctx,
+                &xref_by_id,
+                &active_prep,
+                clip_id,
+                &mut stack,
+            );
+            let vp_space = format!("{}:VP{}", prepared.raw_layout, vpe.id);
+            walker.walk_block(
+                doc,
+                "*Model_Space",
+                eff_vp_layers,
+                Some(&vp_frozen_owned),
+                vp_mat,
+                "",
+                (7, None),
+                0,
+                &vp_space,
+                &mut hooks,
+                &mut sink,
+            );
             if ctx.primitives.len() > before {
                 ctx.viewport_rendered = true;
             }
@@ -5004,76 +5338,48 @@ fn normalize_layout<'a>(
         }
     }
 
-    // 2. Top-level layout entities (in SORTENTSTABLE draw order, with viewport & subpixel culling)
+    // 2. Top-level layout entities (in SORTENTSTABLE draw order, via `SceneWalker`)
     let do_rot = prepared.ucs_deg.abs() > 1.0;
     let rad = -prepared.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    for &e in &prepared.ordered_ents {
-        if !entity_is_visible(e, &prepared.layer_states) {
-            ctx.skip_entity(e, if e.common().invisible { "entity_hidden" } else { "layer_hidden" });
-            continue;
-        }
-        let is_top_xref_insert = cad_kernel::as_insert(e)
-            .is_some_and(|ins| ctx.xref_map.contains_key(&ins.block_name.to_ascii_lowercase()));
-        if !is_top_xref_insert && (opts.cull_bbox.is_some() || ctx.subpixel_cull) {
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &prepared.blk_bboxes,
-                Some(&prepared.xclip_index),
-                cos_a,
-                sin_a,
-                do_rot,
-            ) {
-                // This is a geometric centerline bbox. A top-level LWPOLYLINE
-                // with vertex widths is rendered as a fill that can extend
-                // outside it, especially at miter joins. Pad only the render
-                // cull bounds, not the public geometry or layout bounds.
-                let eb = match e {
-                    EntityType::LwPolyline(lp) => lwpolyline_filled_vertex_width(lp)
-                        .map(vertex_width_stroke_pad)
-                        .filter(|pad| pad.is_finite())
-                        .map(|pad| (eb.0 - pad, eb.1 - pad, eb.2 + pad, eb.3 + pad))
-                        .unwrap_or(eb),
-                    _ => eb,
-                };
-                if let Some(cb) = opts.cull_bbox {
-                    if eb.2 < cb[0] || eb.0 > cb[2] || eb.3 < cb[1] || eb.1 > cb[3] {
-                        ctx.skip_entity(e, "outside_window");
-                        continue;
-                    }
-                }
-                if ctx.subpixel_cull
-                    && !matches!(
-                        e,
-                        EntityType::Text(_)
-                            | EntityType::MText(_)
-                            | EntityType::AttributeEntity(_)
-                            | EntityType::Tolerance(_)
-                            | EntityType::Table(_)
-                            | EntityType::Dimension(_)
-                            | EntityType::MultiLeader(_)
-                            | EntityType::Point(_)
-                            | EntityType::Ray(_)
-                            | EntityType::XLine(_)
-                    )
-                    && (eb.2 - eb.0) * opts.px_per_unit < 0.35
-                    && (eb.3 - eb.1) * opts.px_per_unit < 0.35
-                {
-                    ctx.skip_entity(e, "subpixel");
-                    continue;
-                }
-            }
-        }
-        ctx.visit_entity(
-            e,
-            &Mat4::IDENTITY,
-            ResolvedColor::Aci(7),
-            "continuous",
-            "",
+    let top_cull = (opts.cull_bbox.is_some() || ctx.subpixel_cull).then_some(TopLevelRichCull {
+        blk_bboxes: &prepared.blk_bboxes,
+        cull_bbox: opts.cull_bbox,
+        subpixel_cull: ctx.subpixel_cull,
+        px_per_unit: opts.px_per_unit,
+        cos_a,
+        sin_a,
+        do_rot,
+    });
+    {
+        let mut walker = cad_kernel::expander::SceneWalker::new(walk_opts)
+            .with_sort_index(root_sort_index.as_ref());
+        let mut hooks = RichWalkHooks {
+            root_xclip: root_xclip_index.as_ref(),
+            root_xref_map: root_xref_map.as_ref(),
+            root_anno_scale: &root_anno_scale,
+            xref_by_id: &xref_by_id,
+            active_prep: &active_prep,
+            model_bbox_index: None,
+            cull_boxes: None,
+            top_cull,
+        };
+        let mut sink = RichWalkSink::new(
+            &mut ctx,
+            &xref_by_id,
+            &active_prep,
             None,
-            0,
             &mut stack,
+        );
+        walker.walk_entities(
+            doc,
+            Handle::NULL,
+            &prepared.ordered_ents,
+            &prepared.layer_states,
+            Mat4::IDENTITY,
+            &prepared.raw_layout,
+            &mut hooks,
+            &mut sink,
         );
     }
 
@@ -5103,6 +5409,529 @@ fn normalize_layout<'a>(
         nonrect_vpclips: ctx.nonrect_vpclips,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
+        cached_canonical: Default::default(),
+    }
+}
+
+#[inline]
+fn kernel_color_to_rich(color: cad_kernel::expander::ResolvedEntityColor) -> ResolvedColor {
+    match color {
+        (_, Some(rgb)) => ResolvedColor::Rgb(rgb),
+        (aci, None) => ResolvedColor::Aci(aci.clamp(1, 255) as u8),
+    }
+}
+
+struct TopLevelRichCull<'a> {
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    cull_bbox: Option<[f64; 4]>,
+    subpixel_cull: bool,
+    px_per_unit: f64,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+}
+
+struct RichWalkHooks<'a, 'b> {
+    root_xclip: &'a crate::scene_ir::XClipIndex,
+    root_xref_map: &'a HashMap<String, Arc<PreparedRichXref<'a>>>,
+    root_anno_scale: &'b str,
+    xref_by_id: &'b [Option<&'a Arc<PreparedRichXref<'a>>>],
+    active_prep: &'b std::cell::Cell<usize>,
+    model_bbox_index: Option<&'b crate::scene_ir::model_vp_cache::ModelBBoxIndex>,
+    cull_boxes: Option<&'b crate::scene_ir::model_vp_cache::PaperSpaceCullBoxes>,
+    top_cull: Option<TopLevelRichCull<'b>>,
+}
+
+impl<'a, 'b> RichWalkHooks<'a, 'b> {
+    #[inline]
+    fn current_xref(&self) -> Option<&'a Arc<PreparedRichXref<'a>>> {
+        let id = self.active_prep.get();
+        if id == 0 {
+            None
+        } else {
+            self.xref_by_id.get(id).copied().flatten()
+        }
+    }
+
+    #[inline]
+    fn current_xclip(&self) -> &'a crate::scene_ir::XClipIndex {
+        self.current_xref()
+            .map(|p| p.xclip_index.as_ref())
+            .unwrap_or(self.root_xclip)
+    }
+
+    #[inline]
+    fn current_anno_scale(&self) -> &str {
+        self.current_xref()
+            .map(|p| p.anno_active_scale_name.as_str())
+            .unwrap_or(self.root_anno_scale)
+    }
+}
+
+impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
+    #[inline]
+    fn is_cancelled(&mut self) -> bool {
+        crate::mcp_stdio::request_cancelled()
+    }
+
+    fn should_visit_entity(
+        &mut self,
+        doc: &'a CadDocument,
+        entity: &'a EntityType,
+        mat: &Mat4,
+        depth: usize,
+        _space: &str,
+    ) -> bool {
+        if self.active_prep.get() != 0 {
+            return true;
+        }
+        if let (Some(idx), Some(cull)) = (self.model_bbox_index, self.cull_boxes) {
+            return idx.should_visit_under(doc, entity, mat, self.root_anno_scale, cull);
+        }
+        if depth == 0 {
+            if let Some(ref tc) = self.top_cull {
+                let is_top_xref_insert = cad_kernel::as_insert(entity).is_some_and(|ins| {
+                    self.root_xref_map
+                        .contains_key(&ins.block_name.to_ascii_lowercase())
+                });
+                if !is_top_xref_insert {
+                    if let Some(eb) = entity_bbox_rotated_indexed(
+                        doc,
+                        entity,
+                        tc.blk_bboxes,
+                        Some(self.root_xclip),
+                        tc.cos_a,
+                        tc.sin_a,
+                        tc.do_rot,
+                    ) {
+                        let eb = match entity {
+                            EntityType::LwPolyline(lp) => lwpolyline_filled_vertex_width(lp)
+                                .map(vertex_width_stroke_pad)
+                                .filter(|pad| pad.is_finite())
+                                .map(|pad| (eb.0 - pad, eb.1 - pad, eb.2 + pad, eb.3 + pad))
+                                .unwrap_or(eb),
+                            _ => eb,
+                        };
+                        if let Some(cb) = tc.cull_bbox {
+                            if eb.2 < cb[0] || eb.0 > cb[2] || eb.3 < cb[1] || eb.1 > cb[3] {
+                                return false;
+                            }
+                        }
+                        if tc.subpixel_cull
+                            && !matches!(
+                                entity,
+                                EntityType::Text(_)
+                                    | EntityType::MText(_)
+                                    | EntityType::AttributeEntity(_)
+                                    | EntityType::Tolerance(_)
+                                    | EntityType::Table(_)
+                                    | EntityType::Dimension(_)
+                                    | EntityType::MultiLeader(_)
+                                    | EntityType::Point(_)
+                                    | EntityType::Ray(_)
+                                    | EntityType::XLine(_)
+                            )
+                            && (eb.2 - eb.0) * tc.px_per_unit < 0.35
+                            && (eb.3 - eb.1) * tc.px_per_unit < 0.35
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn eval_annotative(
+        &mut self,
+        doc: &'a CadDocument,
+        entity: &'a EntityType,
+        _depth: usize,
+        _space: &str,
+    ) -> Option<cad_kernel::mat2d::KernelMat2D> {
+        crate::scene_ir::evaluate_entity_annotative_mat2d(doc, entity, self.current_anno_scale())
+            .map(|m| m.as_kernel())
+    }
+
+    fn resolve_xclip(
+        &mut self,
+        query: &cad_kernel::expander::XClipQuery<'a, '_>,
+    ) -> Option<cad_kernel::expander::WalkXClip> {
+        let clip = self.current_xclip().get(query.insert)?;
+        let sub_mat = query.next_mat;
+        Some(cad_kernel::expander::WalkXClip {
+            polygon: clip.placed(|x, y| sub_mat.apply_xy(x, y)),
+            inverted: clip.inverted,
+        })
+    }
+
+    fn resolve_xref(
+        &mut self,
+        _doc: &'a CadDocument,
+        ins: &'a acadrust::entities::Insert,
+        br: &'a acadrust::tables::BlockRecord,
+    ) -> Option<cad_kernel::expander::XrefSubDoc<'a>> {
+        let is_xref_or_empty =
+            br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty();
+        if !is_xref_or_empty {
+            return None;
+        }
+        let map = self
+            .current_xref()
+            .map(|p| p.children.as_ref())
+            .unwrap_or(self.root_xref_map);
+        let prep = map.get(&ins.block_name.to_ascii_lowercase())?;
+        Some(cad_kernel::expander::XrefSubDoc {
+            doc: &prep.xref.doc,
+            layer_states: prep.eff_layer_states.as_ref(),
+            sort_index: Some(prep.sort_index.as_ref()),
+            insbase: prep.xref.doc.header.model_space_insertion_base,
+            block_name: "*Model_Space",
+            source_id: prep.prep_id,
+        })
+    }
+}
+
+struct RichInsertFrame {
+    prev_alpha: u8,
+    lt_name: String,
+    eff_color: ResolvedColor,
+    alpha_u8: u8,
+}
+
+struct RichCellFrame {
+    prev_origin_path: usize,
+    pushed_trace: bool,
+}
+
+struct SavedRichXrefCtx<'a> {
+    prev_prep_id: usize,
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    vp_frozen_layers: HashSet<String>,
+    vp_layer_overrides: HashMap<String, LayerState>,
+    decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
+    layer_states: Arc<HashMap<String, LayerState>>,
+    sort_index: Arc<SortOrderIndex<'a>>,
+    text_styles: Arc<HashMap<String, (f64, f64)>>,
+    text_style_fonts: Arc<HashMap<String, (String, String)>>,
+    lt_by_handle: Arc<HashMap<Handle, String>>,
+    complex_linetypes: Arc<HashMap<String, &'a LineType>>,
+    xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
+    xclip_index: Arc<crate::scene_ir::XClipIndex>,
+    anno_active_scale_name: String,
+    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    global_lt_scale: f64,
+    in_xref: bool,
+}
+
+struct RichWalkSink<'a, 'b> {
+    ctx: &'b mut RichBuildCtx<'a>,
+    xref_by_id: &'b [Option<&'a Arc<PreparedRichXref<'a>>>],
+    active_prep: &'b std::cell::Cell<usize>,
+    clip_stack: Vec<Option<u32>>,
+    insert_frames: Vec<RichInsertFrame>,
+    cell_frames: Vec<RichCellFrame>,
+    xref_stack: Vec<SavedRichXrefCtx<'a>>,
+    aux_stack: &'b mut Vec<String>,
+}
+
+impl<'a, 'b> RichWalkSink<'a, 'b> {
+    fn new(
+        ctx: &'b mut RichBuildCtx<'a>,
+        xref_by_id: &'b [Option<&'a Arc<PreparedRichXref<'a>>>],
+        active_prep: &'b std::cell::Cell<usize>,
+        root_clip_id: Option<u32>,
+        aux_stack: &'b mut Vec<String>,
+    ) -> Self {
+        Self {
+            ctx,
+            xref_by_id,
+            active_prep,
+            clip_stack: vec![root_clip_id],
+            insert_frames: Vec::new(),
+            cell_frames: Vec::new(),
+            xref_stack: Vec::new(),
+            aux_stack,
+        }
+    }
+
+    #[inline]
+    fn current_clip_id(&self) -> Option<u32> {
+        self.clip_stack.last().copied().flatten()
+    }
+
+    #[inline]
+    fn parent_color(&self) -> ResolvedColor {
+        self.insert_frames
+            .last()
+            .map(|f| f.eff_color)
+            .unwrap_or(ResolvedColor::Aci(7))
+    }
+
+    #[inline]
+    fn parent_lt(&self) -> &str {
+        self.insert_frames
+            .last()
+            .map(|f| f.lt_name.as_str())
+            .unwrap_or("continuous")
+    }
+}
+
+impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
+    fn on_push_xclip(&mut self, clip: cad_kernel::expander::WalkXClip) {
+        let parent_clip = self.current_clip_id();
+        let id = self.ctx.clips.len() as u32;
+        self.ctx.clips.push(ClipRegion {
+            polygon_world: clip.polygon,
+            inverted: clip.inverted,
+            parent_clip,
+        });
+        self.clip_stack.push(Some(id));
+    }
+
+    fn on_pop_xclip(&mut self) {
+        self.clip_stack.pop();
+    }
+
+    fn on_xref_enter(&mut self, prep_id: usize, block_name: &str) {
+        let Some(prep) = self.xref_by_id.get(prep_id).copied().flatten() else {
+            return;
+        };
+        let xref = prep.xref;
+        let prev_prep_id = self.active_prep.replace(prep_id);
+        let prefix = format!("{}|", block_name.to_ascii_lowercase());
+        let old_frozen = std::mem::take(&mut self.ctx.vp_frozen_layers);
+        self.ctx.vp_frozen_layers = old_frozen
+            .iter()
+            .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let old_overrides = std::mem::take(&mut self.ctx.vp_layer_overrides);
+        if !old_overrides.is_empty() {
+            self.ctx.vp_layer_overrides = (*prep.eff_layer_states).clone();
+            for (key, value) in &old_overrides {
+                if let Some(child) = key.strip_prefix(&prefix) {
+                    self.ctx
+                        .vp_layer_overrides
+                        .insert(child.to_owned(), value.clone());
+                }
+            }
+        }
+        let saved = SavedRichXrefCtx {
+            prev_prep_id,
+            doc: std::mem::replace(&mut self.ctx.doc, &xref.doc),
+            parent_path: std::mem::replace(&mut self.ctx.parent_path, &xref.resolved_path),
+            vp_frozen_layers: old_frozen,
+            vp_layer_overrides: old_overrides,
+            decode_ctx: std::mem::replace(&mut self.ctx.decode_ctx, Arc::clone(&xref.decode_ctx)),
+            layer_states: std::mem::replace(
+                &mut self.ctx.layer_states,
+                Arc::clone(&prep.eff_layer_states),
+            ),
+            sort_index: std::mem::replace(&mut self.ctx.sort_index, Arc::clone(&prep.sort_index)),
+            text_styles: std::mem::replace(
+                &mut self.ctx.text_styles,
+                Arc::clone(&prep.text_styles),
+            ),
+            text_style_fonts: std::mem::replace(
+                &mut self.ctx.text_style_fonts,
+                Arc::clone(&prep.text_style_fonts),
+            ),
+            lt_by_handle: std::mem::replace(
+                &mut self.ctx.lt_by_handle,
+                Arc::clone(&prep.lt_by_handle),
+            ),
+            complex_linetypes: std::mem::replace(
+                &mut self.ctx.complex_linetypes,
+                Arc::clone(&prep.complex_linetypes),
+            ),
+            xref_map: std::mem::replace(&mut self.ctx.xref_map, Arc::clone(&prep.children)),
+            xclip_index: std::mem::replace(
+                &mut self.ctx.xclip_index,
+                Arc::clone(&prep.xclip_index),
+            ),
+            anno_active_scale_name: std::mem::replace(
+                &mut self.ctx.anno_active_scale_name,
+                prep.anno_active_scale_name.clone(),
+            ),
+            proxy_banners: std::mem::replace(
+                &mut self.ctx.proxy_banners,
+                prep.proxy_banners.clone(),
+            ),
+            global_lt_scale: std::mem::replace(
+                &mut self.ctx.global_lt_scale,
+                xref.doc.header.linetype_scale.abs().max(1e-4),
+            ),
+            in_xref: std::mem::replace(&mut self.ctx.in_xref, true),
+        };
+        self.xref_stack.push(saved);
+    }
+
+    fn on_xref_leave(&mut self, _prep_id: usize) {
+        let Some(saved) = self.xref_stack.pop() else {
+            return;
+        };
+        self.ctx.doc = saved.doc;
+        self.ctx.parent_path = saved.parent_path;
+        self.ctx.vp_frozen_layers = saved.vp_frozen_layers;
+        self.ctx.vp_layer_overrides = saved.vp_layer_overrides;
+        self.ctx.decode_ctx = saved.decode_ctx;
+        self.ctx.layer_states = saved.layer_states;
+        self.ctx.sort_index = saved.sort_index;
+        self.ctx.text_styles = saved.text_styles;
+        self.ctx.text_style_fonts = saved.text_style_fonts;
+        self.ctx.lt_by_handle = saved.lt_by_handle;
+        self.ctx.complex_linetypes = saved.complex_linetypes;
+        self.ctx.xref_map = saved.xref_map;
+        self.ctx.xclip_index = saved.xclip_index;
+        self.ctx.anno_active_scale_name = saved.anno_active_scale_name;
+        self.ctx.proxy_banners = saved.proxy_banners;
+        self.ctx.global_lt_scale = saved.global_lt_scale;
+        self.ctx.in_xref = saved.in_xref;
+        self.active_prep.set(saved.prev_prep_id);
+    }
+
+    fn on_insert_enter(
+        &mut self,
+        visit: &cad_kernel::expander::InsertVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let eff_layer_lower = visit.effective_layer.to_ascii_lowercase();
+        let eff_layer_states: &HashMap<String, LayerState> =
+            if self.ctx.vp_layer_overrides.is_empty() {
+                &self.ctx.layer_states
+            } else {
+                &self.ctx.vp_layer_overrides
+            };
+        let parent_color = self.parent_color();
+        let eff_color = if self.ctx.in_xref && !self.ctx.vp_layer_overrides.is_empty() {
+            resolve_entity_color(
+                visit.entity.common().color,
+                &eff_layer_lower,
+                eff_layer_states,
+                parent_color,
+            )
+        } else {
+            kernel_color_to_rich(visit.color)
+        };
+        let parent_lt = self.parent_lt().to_string();
+        let lt_name =
+            self.ctx
+                .resolve_entity_linetype_name(visit.entity, &eff_layer_lower, &parent_lt);
+        let alpha_u8 = resolve_entity_alpha(
+            visit.entity.common().transparency,
+            &eff_layer_lower,
+            eff_layer_states,
+            self.ctx.parent_alpha,
+        );
+        let prev_alpha = std::mem::replace(&mut self.ctx.parent_alpha, alpha_u8);
+        self.insert_frames.push(RichInsertFrame {
+            prev_alpha,
+            lt_name,
+            eff_color,
+            alpha_u8,
+        });
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_insert_cell_enter(
+        &mut self,
+        visit: &cad_kernel::expander::InsertCellVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let tracing = crate::cad_trace::is_enabled();
+        let key = visit.cell.instance_key(visit.insert);
+        if tracing {
+            self.ctx.trace_path.push(key.clone());
+        }
+        let prev_origin_path = self.ctx.origin_path;
+        if self.ctx.track_origins {
+            self.ctx
+                .origins
+                .paths
+                .push((prev_origin_path, visit.insert.block_name.clone(), key));
+            self.ctx.origin_path = self.ctx.origins.paths.len();
+        }
+        self.cell_frames.push(RichCellFrame {
+            prev_origin_path,
+            pushed_trace: tracing,
+        });
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_insert_attrib(&mut self, visit: &cad_kernel::expander::AttribVisit<'a, '_>) {
+        let (parent_color, parent_alpha) = self
+            .insert_frames
+            .last()
+            .map(|f| (f.eff_color, f.alpha_u8))
+            .unwrap_or((ResolvedColor::Aci(7), 255));
+        let clip_id = self.current_clip_id();
+        self.ctx
+            .emit_walked_attrib(visit, parent_color, parent_alpha, clip_id);
+    }
+
+    fn on_insert_cell_leave(&mut self, _visit: &cad_kernel::expander::InsertCellVisit<'a, '_>) {
+        if let Some(frame) = self.cell_frames.pop() {
+            self.ctx.origin_path = frame.prev_origin_path;
+            if frame.pushed_trace {
+                self.ctx.trace_path.pop();
+            }
+        }
+    }
+
+    fn on_insert_leave(&mut self, _insert: &'a acadrust::entities::Insert, _depth: usize) {
+        if let Some(frame) = self.insert_frames.pop() {
+            self.ctx.parent_alpha = frame.prev_alpha;
+        }
+    }
+
+    fn on_entity(
+        &mut self,
+        visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let parent_color = self.parent_color();
+        let parent_lt = self.parent_lt().to_string();
+        let clip_id = self.current_clip_id();
+        self.ctx
+            .emit_walked_leaf(visit, parent_color, &parent_lt, clip_id, self.aux_stack);
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_minsert_truncated(&mut self, insert: &'a acadrust::entities::Insert, _depth: usize) {
+        self.ctx
+            .skipped(insert.common.handle.value(), "INSERT", "array_limit");
+    }
+
+    fn on_skip(
+        &mut self,
+        entity: &'a EntityType,
+        _depth: usize,
+        _space: &str,
+        reason: cad_kernel::expander::WalkSkipReason,
+    ) {
+        use cad_kernel::expander::WalkSkipReason;
+        let tag = match reason {
+            WalkSkipReason::Cancelled => "cancelled",
+            WalkSkipReason::EntityHidden => "entity_hidden",
+            WalkSkipReason::LayerHidden => "layer_hidden",
+            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::SpatialCulled => "outside_window",
+            WalkSkipReason::AnnotationScale => "annotation_scale",
+            WalkSkipReason::BlockDepthExceeded => {
+                self.ctx.depth_truncated_count += 1;
+                "block_depth"
+            }
+            WalkSkipReason::BlockCycleDetected => {
+                self.ctx.cycle_refs_count += 1;
+                "block_cycle"
+            }
+            WalkSkipReason::EmptyBlockName => "empty_block_name",
+            WalkSkipReason::UnresolvedBlock => "unresolved_block",
+            WalkSkipReason::BlockEntityCapExceeded
+            | WalkSkipReason::VisitBudgetExhausted
+            | WalkSkipReason::EntityBudgetExhausted => "budget_exhausted",
+        };
+        self.ctx.skip_entity(entity, tag);
     }
 }
 

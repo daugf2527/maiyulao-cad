@@ -562,6 +562,17 @@ impl Origins {
     }
 }
 
+#[derive(Clone, Default)]
+struct CachedCanonicalCell(std::sync::Arc<std::sync::OnceLock<cad_kernel::CanonicalScene>>);
+
+impl std::fmt::Debug for CachedCanonicalCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCanonicalCell")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
 /// Unified style-aware Rich Scene IR produced by the single frontend normalizer.
 #[derive(Debug, Clone)]
 pub struct RichSceneIR {
@@ -592,6 +603,7 @@ pub struct RichSceneIR {
     pub nonrect_vpclips: usize,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    cached_canonical: CachedCanonicalCell,
 }
 
 impl RichSceneIR {
@@ -601,6 +613,11 @@ impl RichSceneIR {
             return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
         }
         crate::cache_version::check_cancelled()
+    }
+
+    /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached on demand).
+    pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
+        self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
     }
 
     /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
@@ -732,20 +749,23 @@ impl RichSceneIR {
         if invalid_clips != 0 {
             degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }
-        cad_kernel::CanonicalScene::from_entities(
-            String::new(),
-            self.active_layout.clone(),
-            self.ucs_deg,
-            styles,
-            clips,
-            entities,
-            cad_kernel::CanonicalDiagnostics {
-                depth_truncated_count: self.depth_truncated_count,
-                cycle_refs_count: self.cycle_refs_count,
-                invalid_entities_skipped: 0,
-                occluded_entities_count: 0,
-                bbox_outliers_excluded: 0,
-                degraded_reasons,
+        crate::scene_ir::build_canonical_scene_shared(
+            crate::scene_ir::CanonicalProjectionSpec {
+                path: String::new(),
+                active_layout: self.active_layout.clone(),
+                ucs_deg: self.ucs_deg,
+                styles,
+                clips,
+                entities,
+                diagnostics: cad_kernel::CanonicalDiagnostics {
+                    depth_truncated_count: self.depth_truncated_count,
+                    cycle_refs_count: self.cycle_refs_count,
+                    invalid_entities_skipped: 0,
+                    occluded_entities_count: 0,
+                    bbox_outliers_excluded: 0,
+                    degraded_reasons,
+                },
+                shared_rtree: None,
             },
         )
     }

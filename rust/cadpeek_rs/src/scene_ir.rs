@@ -56,6 +56,7 @@ mod units_fonts;
 mod types;
 mod cache;
 mod viewport_anno;
+pub(crate) mod model_vp_cache;
 mod wipeout;
 mod query_engine;
 mod planar_cycles;
@@ -89,11 +90,13 @@ pub mod source;
 use crate::geometry_core::dxftype_name;
 
 struct PreparedSceneXref<'a> {
+    prep_id: usize,
+    source_document_id: usize,
     xref: &'a crate::fidelity_ext::ResolvedXref,
+    layer_states: HashMap<String, crate::LayerState>,
     layers: LayerTable,
     xclip: XClipIndex,
     sort_index: crate::rich_ir::SortOrderIndex<'a>,
-    order: Option<std::borrow::Cow<'a, [Handle]>>,
     style_fonts: HashMap<String, String>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     anno_active_scale_name: String,
@@ -113,25 +116,31 @@ impl<'a> PreparedSceneXref<'a> {
     fn build_map(
         parent_layer_states: &HashMap<String, crate::LayerState>,
         resolved: &'a [crate::fidelity_ext::ResolvedXref],
+        document_ids: &BTreeMap<&'a Path, usize>,
+        next_prep_id: &mut usize,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
+            let prep_id = *next_prep_id;
+            *next_prep_id += 1;
+            let source_document_id = document_ids
+                .get(xr.resolved_path.as_path())
+                .copied()
+                .unwrap_or(0);
             let eff_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let sort_index = crate::rich_ir::SortOrderIndex::build(&xr.doc);
-            let order = xr
-                .doc
-                .block_records
-                .get("*Model_Space")
-                .map(|ms| sort_index.handle_view(ms.handle, &ms.entity_handles));
-            let children = Self::build_map(&eff_states, &xr.children);
+            let children =
+                Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id);
             out.insert(
                 xr.block_name.to_ascii_lowercase(),
                 Self {
+                    prep_id,
+                    source_document_id,
                     xref: xr,
                     layers: LayerTable::from_layer_states(&eff_states),
+                    layer_states: eff_states,
                     xclip: build_xclip_index(&xr.doc),
                     sort_index,
-                    order,
                     style_fonts: build_style_font_map(&xr.doc),
                     proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
                     anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
@@ -140,6 +149,19 @@ impl<'a> PreparedSceneXref<'a> {
             );
         }
         out
+    }
+
+    fn collect_flat<'b>(
+        map: &'b HashMap<String, Self>,
+        by_id: &mut Vec<Option<&'b Self>>,
+    ) {
+        for prep in map.values() {
+            if prep.prep_id >= by_id.len() {
+                by_id.resize(prep.prep_id + 1, None);
+            }
+            by_id[prep.prep_id] = Some(prep);
+            Self::collect_flat(&prep.children, by_id);
+        }
     }
 
     fn merge_canonical_layer_names(
@@ -157,19 +179,15 @@ impl<'a> PreparedSceneXref<'a> {
 
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
-    page_cells: Option<array_page::Selection>,
     native_space: &'a str,
     doc: &'a CadDocument,
     placements: spatial::Placements,
     definitions: &'a mut spatial::Definitions,
     source_document_id: usize,
-    document_ids: &'a BTreeMap<&'a Path, usize>,
     surfaces: &'a mut crate::rich_ir::explode_bridge::SurfaceCache,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
     parent_nonplot: bool,
-    parent_color: (u16, Option<[u8; 3]>),
-    parent_layer_color: (u16, Option<[u8; 3]>),
     current_entity_color: (u16, Option<[u8; 3]>),
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
@@ -256,157 +274,6 @@ impl<'a> BuildCtx<'a> {
             ent.insert_handle_path = self.insert_handle_stack.clone();
         }
         self.entities.push(ent);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit_entity(
-        &mut self,
-        e: &'a EntityType,
-        mat: Mat4,
-        parent_layer: Option<&str>,
-        space: &str,
-        block_path: &Arc<[String]>,
-        vp_frozen: Option<&HashSet<String>>,
-        clips: &[ActiveClip],
-        depth: usize,
-        stack: &mut Vec<String>,
-    ) -> Option<[f64; 4]> {
-        let c: &EntityCommon = e.common();
-        let skip = |reason: &str| {
-            self.skipped(c.handle.value(), dxftype_name(e), space, reason);
-            None
-        };
-        if crate::mcp_stdio::request_cancelled() {
-            return skip("cancelled");
-        }
-        if c.invisible {
-            return skip("entity_hidden");
-        }
-        let eff_layer = resolve_effective_layer_at_depth(&c.layer, parent_layer, depth);
-        let inherited_parent = depth > 0
-            && (c.layer.is_empty() || c.layer == "0")
-            && parent_layer.is_some_and(|p| !p.is_empty());
-        if !inherited_parent {
-            if let Some(reason) = self.layers.hidden_reason(&eff_layer, vp_frozen) {
-                return skip(reason);
-            }
-        }
-
-        // Annotative scale visibility & full 2D affine override via shared single helper.
-        let mut eff_mat = mat;
-        let Some(anno_mat) =
-            evaluate_entity_annotative_mat2d(self.doc, e, self.anno_active_scale_name.as_str())
-        else {
-            return skip("annotation_scale");
-        };
-        if !anno_mat.is_identity() {
-            eff_mat = eff_mat.mul(&anno_mat.embedded());
-        }
-
-        let prev_nonplot = self.parent_nonplot;
-        self.parent_nonplot = if inherited_parent {
-            prev_nonplot
-        } else {
-            !self.layers.is_plottable(&eff_layer)
-        };
-        let prev_parent_color = self.parent_color;
-        let prev_parent_layer_color = self.parent_layer_color;
-        let prev_entity_color = self.current_entity_color;
-        let eff_layer_color = if inherited_parent {
-            self.layers
-                .get(&eff_layer)
-                .map(|ls| (ls.aci.clamp(1, 255) as u16, ls.true_color.map(|(r, g, b)| [r, g, b])))
-                .unwrap_or(prev_parent_layer_color)
-        } else {
-            self.layers
-                .get(&eff_layer)
-                .map(|ls| (ls.aci.clamp(1, 255) as u16, ls.true_color.map(|(r, g, b)| [r, g, b])))
-                .unwrap_or((7, None))
-        };
-        let resolved_color = match c.color {
-            acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
-            acadrust::Color::ByBlock | acadrust::Color::Index(0) => prev_parent_color,
-            acadrust::Color::ByLayer | acadrust::Color::None => eff_layer_color,
-            acadrust::Color::Index(idx) => (u16::from(idx), None),
-        };
-        self.current_entity_color = resolved_color;
-
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            self.parent_color = resolved_color;
-            self.parent_layer_color = eff_layer_color;
-            let res = self.visit_insert(
-                ins,
-                eff_mat,
-                &eff_layer,
-                space,
-                block_path,
-                vp_frozen,
-                clips,
-                depth,
-                stack,
-            );
-            self.parent_nonplot = prev_nonplot;
-            self.parent_color = prev_parent_color;
-            self.parent_layer_color = prev_parent_layer_color;
-            self.current_entity_color = prev_entity_color;
-            return res;
-        }
-        let handle = c.handle.value();
-        let handle_hex = format!("{handle:X}");
-        let etype = dxftype_name(e).to_string();
-        let first = self.entities.len();
-        let mut placed_parts = None;
-        let leaf = LeafVisitCtx {
-            world: eff_mat,
-            mat: SceneMat2D::projected(eff_mat),
-            layer: eff_layer,
-            space,
-            block_path,
-            clips,
-            handle,
-            handle_hex,
-            etype,
-        };
-        let bounds = self.visit_leaf_entity(e, leaf, &mut placed_parts);
-        self.parent_nonplot = prev_nonplot;
-        self.current_entity_color = prev_entity_color;
-        if bounds.is_none() && self.entities.len() == first && crate::cad_trace::is_enabled() {
-            let reason = match e {
-                EntityType::AttributeDefinition(a) =>
-                    attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text"),
-                EntityType::AttributeEntity(a) if a.flags.invisible => "attribute_hidden",
-                EntityType::Text(_) | EntityType::MText(_) | EntityType::AttributeEntity(_) => "empty_text_or_invalid_anchor",
-                EntityType::Line(_) | EntityType::Point(_) => "nonfinite_projection",
-                EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => "invalid_conic",
-                EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline(_)
-                    | EntityType::Polyline3D(_) => "insufficient_polyline_geometry",
-                EntityType::Hatch(_) => "no_hatch_boundary",
-                EntityType::Wipeout(_) => "invalid_mask_boundary",
-                EntityType::Spline(_) => "no_spline_projection",
-                EntityType::Leader(_) | EntityType::MultiLeader(_) => "no_leader_geometry",
-                EntityType::Solid3D(_) | EntityType::Region(_) | EntityType::Surface(_)
-                    | EntityType::Body(_) | EntityType::MLine(_) => "no_projected_fragments",
-                EntityType::Unknown(_) | EntityType::Extended(_) => "no_proxy_geometry",
-                _ => "no_usable_bounds",
-            };
-            self.skipped(handle, dxftype_name(e), space, reason);
-        }
-        // A viewport matrix includes a paper projection, not a model placement.
-        if space == self.native_space && self.entities.len() > first {
-            if let Some(source) = spatial::SpatialSource::capture(
-                e, eff_mat, &mut self.placements, self.definitions, depth > 0, placed_parts,
-            ) {
-                for row in &mut self.entities[first + 1..] {
-                    row.spatial = Some(source.clone());
-                }
-                self.entities[first].spatial = Some(source);
-            } else if !eff_mat.0.iter().all(|v| v.is_finite()) {
-                for row in &mut self.entities[first..] {
-                    row.representation = Representation::InvalidPlacement;
-                }
-            }
-        }
-        bounds
     }
 
     #[inline(never)]
@@ -844,423 +711,225 @@ impl<'a> BuildCtx<'a> {
         }
         Some(points)
     }
+}
 
-    fn query_cells(
-        &mut self, ins: &Insert, br: &acadrust::tables::BlockRecord, parent: Mat4, depth: usize,
+/// Read-only [`cad_kernel::expander::WalkHooks`] bridge driving `scene_ir` traversal through
+/// the single workspace [`cad_kernel::expander::SceneWalker`].
+struct SceneIrWalkHooks<'a, 'b> {
+    root_doc: &'a CadDocument,
+    root_decode_ctx: &'b Arc<crate::decode_ctx::DocDecodeCtx>,
+    root_layers: &'a LayerTable,
+    root_xclip: &'a XClipIndex,
+    root_sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
+    root_style_fonts: &'a HashMap<String, String>,
+    root_xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
+    root_anno_scale: &'b str,
+    xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
+    active_prep: &'b std::cell::Cell<usize>,
+    clip_depth: &'b std::cell::Cell<usize>,
+    in_viewport: bool,
+    window: Option<&'a QueryWindow>,
+    page_cells: Option<array_page::Selection>,
+    model_bbox_index: Option<&'b model_vp_cache::ModelBBoxIndex>,
+    cull_boxes: Option<&'b model_vp_cache::PaperSpaceCullBoxes>,
+}
+
+impl<'a, 'b> SceneIrWalkHooks<'a, 'b> {
+    #[inline]
+    fn current_xref(&self) -> Option<&'a PreparedSceneXref<'a>> {
+        let id = self.active_prep.get();
+        if id == 0 {
+            None
+        } else {
+            self.xref_by_id.get(id).copied().flatten()
+        }
+    }
+
+    #[inline]
+    fn current_xclip(&self) -> &'a XClipIndex {
+        self.current_xref()
+            .map(|p| &p.xclip)
+            .unwrap_or(self.root_xclip)
+    }
+
+    #[inline]
+    fn current_anno_scale(&self) -> &str {
+        self.current_xref()
+            .map(|p| p.anno_active_scale_name.as_str())
+            .unwrap_or(self.root_anno_scale)
+    }
+}
+
+impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
+    #[inline]
+    fn is_cancelled(&mut self) -> bool {
+        crate::mcp_stdio::request_cancelled()
+    }
+
+    #[inline]
+    fn should_visit_entity(
+        &mut self,
+        doc: &'a CadDocument,
+        entity: &'a EntityType,
+        mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        if self.active_prep.get() != 0 {
+            return true;
+        }
+        let (Some(idx), Some(cull)) = (self.model_bbox_index, self.cull_boxes) else {
+            return true;
+        };
+        idx.should_visit_under(doc, entity, mat, self.root_anno_scale, cull)
+    }
+
+    #[inline]
+    fn eval_annotative(
+        &mut self,
+        doc: &'a CadDocument,
+        entity: &'a EntityType,
+        _depth: usize,
+        _space: &str,
+    ) -> Option<cad_kernel::mat2d::KernelMat2D> {
+        evaluate_entity_annotative_mat2d(doc, entity, self.current_anno_scale())
+            .map(|m| m.as_kernel())
+    }
+
+    fn select_insert_cells(
+        &mut self,
+        doc: &'a CadDocument,
+        ins: &'a Insert,
+        br: &'a acadrust::tables::BlockRecord,
+        parent_mat: Mat4,
+        depth: usize,
     ) -> Option<Vec<cad_kernel::InsertCellSe3>> {
-        let window = self.window?;
-        // Pruning children would shrink an ancestor's reported instance bbox.
+        if self.clip_depth.get() > 0 || self.in_viewport {
+            return None;
+        }
+        let is_xref = self.active_prep.get() != 0;
+        let effective_window = if is_xref {
+            self.window.filter(|w| !w.instances && w.bounds.is_some())
+        } else {
+            self.window
+        };
+        let window = effective_window?;
         if depth > 0 && (window.instances || depth + 8 >= MAX_BLOCK_DEPTH) {
             return None;
         }
-        if let Some(page) = &mut self.page_cells {
-            return page.remove(&ins.common.handle);
+        if !is_xref {
+            if let Some(ref mut page) = self.page_cells {
+                return page.remove(&ins.common.handle);
+            }
         }
         let bounds = window.bounds?;
         let total = cad_kernel::minsert_raw_cell_count(ins);
         if total < 64 {
             return None;
         }
-        let points = if parent == Mat4::IDENTITY {
-            self.grid_points(ins, br)
-        } else { None }.or_else(|| array_bounds::points(self, ins, br, parent))?;
-        let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
+        let cur = self.current_xref();
+        let mut probe_defs = spatial::Definitions::default();
+        let mut probe_surfaces = crate::rich_ir::explode_bridge::SurfaceCache::new();
+        let mut probe_clips = BTreeMap::new();
+        let mut probe_issues = Vec::new();
+        let probe_ctx = BuildCtx {
+            window: effective_window,
+            native_space: "",
+            doc,
+            placements: Default::default(),
+            definitions: &mut probe_defs,
+            source_document_id: cur.map(|p| p.source_document_id).unwrap_or(0),
+            surfaces: &mut probe_surfaces,
+            decode_ctx: cur
+                .map(|p| Arc::clone(&p.xref.decode_ctx))
+                .unwrap_or_else(|| Arc::clone(self.root_decode_ctx)),
+            layers: cur.map(|p| &p.layers).unwrap_or(self.root_layers),
+            parent_nonplot: false,
+            current_entity_color: (7, None),
+            xclip: cur.map(|p| &p.xclip).unwrap_or(self.root_xclip),
+            model_clips: &mut probe_clips,
+            sort_index: cur.map(|p| &p.sort_index).unwrap_or(self.root_sort_index),
+            style_fonts: cur.map(|p| &p.style_fonts).unwrap_or(self.root_style_fonts),
+            xrefs: cur.map(|p| &p.children).unwrap_or(self.root_xrefs),
+            xref_failures: None,
+            xref_issues: &mut probe_issues,
+            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::default(),
+            anno_active_scale_name: String::new(),
+            entities: Vec::new(),
+            block_instances: Vec::new(),
+            insert_handle_stack: Arc::default(),
+            truncated: false,
+            depth_truncated_count: 0,
+            cycle_refs_count: 0,
+            invalid_entities_skipped: 0,
+            missing_xrefs_count: 0,
+            missing_xref_blocks: Vec::new(),
+            spline_errors: Default::default(),
+            projection_errors: Default::default(),
+            dim_samples: Vec::new(),
+        };
+        let points = if parent_mat == Mat4::IDENTITY {
+            probe_ctx.grid_points(ins, br)
+        } else {
+            None
+        }
+        .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
+        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
         let mut cells = cad_kernel::expander::placed_window_cells(
-            ins, base_pt, &points, bounds, crate::MAX_SAFE_COORD, parent,
+            ins,
+            base_pt,
+            &points,
+            bounds,
+            crate::MAX_SAFE_COORD,
+            parent_mat,
         )?;
-        // Attached attributes live in the parent's coordinates, and are
-        // emitted only by cell (0,0), not translated with every copy.
-        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row,c.col) != (0,0)) {
+        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row, c.col) != (0, 0)) {
             cells.insert(0, cad_kernel::InsertCellSe3::new(ins, base_pt, None, 0, 0));
         }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
-            crate::cad_trace!("query.array_window","total"=>total,"candidates"=>cells.len(),"depth"=>depth);
+            crate::cad_trace!(
+                "query.array_window",
+                "total" => total,
+                "candidates" => cells.len(),
+                "depth" => depth
+            );
         }
+        let _ = self.root_doc;
         Some(cells)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit_insert(
+    fn resolve_xclip(
         &mut self,
+        query: &cad_kernel::expander::XClipQuery<'a, '_>,
+    ) -> Option<cad_kernel::expander::WalkXClip> {
+        let clip = self.current_xclip().get(query.insert)?;
+        let child_world = query.next_mat;
+        Some(cad_kernel::expander::WalkXClip {
+            polygon: clip.placed(|x, y| child_world.apply_xy(x, y)),
+            inverted: clip.inverted,
+        })
+    }
+
+    fn resolve_xref(
+        &mut self,
+        _doc: &'a CadDocument,
         ins: &'a Insert,
-        parent: Mat4,
-        eff_layer: &str,
-        space: &str,
-        block_path: &Arc<[String]>,
-        vp_frozen: Option<&HashSet<String>>,
-        clips: &[ActiveClip],
-        depth: usize,
-        stack: &mut Vec<String>,
-    ) -> Option<[f64; 4]> {
-        match crate::check_block_expand(depth, &ins.block_name, stack) {
-            crate::BlockExpandGuard::Allow => {}
-            crate::BlockExpandGuard::DepthExceeded => {
-                self.skipped(ins.common.handle.value(), "INSERT", space, "block_depth");
-                self.truncated = true;
-                self.depth_truncated_count += 1;
-                return None;
-            }
-            crate::BlockExpandGuard::CycleDetected => {
-                self.skipped(ins.common.handle.value(), "INSERT", space, "block_cycle");
-                self.truncated = true;
-                self.cycle_refs_count += 1;
-                return None;
-            }
-            crate::BlockExpandGuard::EmptyName => {
-                self.skipped(ins.common.handle.value(), "INSERT", space, "empty_block_name");
-                return None;
-            }
-        }
-        let Some(br) = cad_kernel::resolve_insert_block(self.doc, ins) else {
-            self.skipped(ins.common.handle.value(), "INSERT", space, "unresolved_block");
-            return None;
-        };
-        let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
-        let parent_mat = SceneMat2D::projected(parent);
-        let name = ins.block_name.to_ascii_lowercase();
-        let matched_xref = self.xrefs.get(&name);
-        let selected = if clips.is_empty() && vp_frozen.is_none() {
-            self.query_cells(ins, br, parent, depth)
-        } else { None };
-        let (se3_cells, grid_truncated) = selected.map(|v| (v, false)).unwrap_or_else(||
-            cad_kernel::expand_insert_cells_se3(ins, base_pt, None, MAX_MINSERT_DIM));
-        self.truncated |= grid_truncated;
-        if grid_truncated {
-            self.skipped(ins.common.handle.value(), "INSERT", space, "array_limit");
-        }
-        let referenced_document_id =
-            matched_xref.map(|xref| self.document_ids[xref.resolved_path.as_path()]);
-        if (br.flags.is_xref || br.flags.is_xref_overlay) && matched_xref.is_none() {
-            self.skipped(ins.common.handle.value(), "INSERT", space, "unresolved_xref");
-            self.missing_xrefs_count += 1;
-            if !self.missing_xref_blocks.contains(&name) {
-                self.missing_xref_blocks.push(name.clone());
-            }
-            let reason = self.xref_failures.and_then(|f| f.reason(&name)).unwrap_or("unknown");
-            if let Some(issue) = self.xref_issues.iter_mut().find(|i| {
-                i.source_document_id == self.source_document_id && i.block_name == name && i.reason == reason
-            }) {
-                issue.count += 1;
-            } else if let Some(first) = se3_cells.first() {
-                let mut path = self.insert_handle_stack.to_vec();
-                path.push(first.instance_key(ins));
-                self.xref_issues.push(XrefIssue {
-                    source_document_id: self.source_document_id,
-                    block_name: name.clone(),
-                    reason,
-                    count: 1,
-                    first_insert_handle_path: path,
-                });
-            }
-        }
-
-        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let font = resolve_style_font(self.style_fonts, &att.text_style);
-            let val = self.decode_ctx.extract_attrib_text(self.doc, att, font);
-            let tag = att.tag.trim().to_string();
-            if !tag.is_empty() {
-                attribs_map.insert(tag, val);
-            }
-        }
-        // Merge legacy pre-R2018 split multiline ATTRIBs (`ACAD_MLATT` / `_001,_002`) via `cad-enablers`.
-        if ins.attributes.len() >= 2 {
-            for (merged_tag, merged_val) in
-                cad_enablers::merge_legacy_multiline_attribs(&ins.attributes, self.doc)
-            {
-                if !merged_tag.is_empty() && !attribs_map.contains_key(&merged_tag) {
-                    let decoded = self.decode_ctx.decode_text(&merged_val, "");
-                    attribs_map.insert(merged_tag, decoded);
-                }
-            }
-        }
-
-        let next_path: Arc<[String]> = block_path.iter().cloned()
-            .chain(std::iter::once(ins.block_name.clone())).collect();
-        let attribs_map = if attribs_map.is_empty() {
-            static EMPTY: OnceLock<Arc<BTreeMap<String, String>>> = OnceLock::new();
-            Arc::clone(EMPTY.get_or_init(Default::default))
-        } else {
-            Arc::new(attribs_map)
-        };
-        stack.push(ins.block_name.clone());
-
-        let mut next_clips = clips.to_vec();
-        let local_clip = self.xclip.get(ins);
-        let handle = ins.common.handle.value();
-        let (block_name, is_dynamic_block) = crate::resolve_effective_block_name_rs(self.doc, ins);
-        let definition = Arc::new(InsertFields {
-            handle,
-            handle_hex: format!("{handle:X}"),
-            canonical_block: (is_dynamic_block || block_name != ins.block_name).then(|| block_name.clone()),
-            block_name,
-            raw_block_name: ins.block_name.clone(),
-            is_dynamic_block,
-            layer: eff_layer.to_string(),
-            space: space.to_string(),
-        });
-        let mut overall_bb: Option<[f64; 4]> = None;
-
-        // Prebuilt `PreparedSceneXref` caches SortOrderIndex, LayerTable, XClipIndex,
-        // style_fonts, ProxyBannerRegistry, and nested children once per unique XREF (#39).
-        let child_vp_frozen_owned: Option<HashSet<String>> = matched_xref.and_then(|prep| {
-            vp_frozen.map(|vf| {
-                let prefix = format!("{}|", prep.xref.block_name.to_ascii_lowercase());
-                vf.iter()
-                    .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
-                    .collect()
-            })
-        });
-        for cell in se3_cells {
-            let r = cell.row;
-            let c = cell.col;
-            let cell_path: Arc<[String]> = self.insert_handle_stack.iter().cloned()
-                .chain(std::iter::once(cell.instance_key(ins))).collect();
-            let parent_path = std::mem::replace(&mut self.insert_handle_stack, cell_path);
-            let child_world = parent.mul(&cell.mat4);
-            let sub_mat = SceneMat2D::projected(child_world);
-            if let Some(clip) = local_clip {
-                next_clips.truncate(clips.len());
-                let placed = ActiveClip::new(
-                    clip.placed(|x, y| child_world.apply_xy(x, y)), clip.inverted,
-                );
-                if space == self.native_space {
-                    self.model_clips.insert(self.insert_handle_stack.clone(), placed.clone());
-                }
-                next_clips.push(placed);
-            }
-            let origin = child_world.transform_point(base_pt);
-            let (wx, wy) = (origin.x, origin.y);
-            let mut inst_bb: Option<[f64; 4]> = None;
-
-            if let Some(prep) = matched_xref {
-                let xref = prep.xref;
-                let mut xctx = BuildCtx {
-                    window: self.window.filter(|w| !w.instances && w.bounds.is_some()),
-                    page_cells: None,
-                    native_space: self.native_space,
-                    doc: &xref.doc,
-                    placements: Default::default(),
-                    definitions: self.definitions,
-                    source_document_id: self.document_ids[xref.resolved_path.as_path()],
-                    document_ids: self.document_ids,
-                    surfaces: self.surfaces,
-                    decode_ctx: Arc::clone(&xref.decode_ctx),
-                    layers: &prep.layers,
-                    parent_nonplot: self.parent_nonplot,
-                    parent_color: self.parent_color,
-                    parent_layer_color: self.parent_layer_color,
-                    current_entity_color: self.current_entity_color,
-                    xclip: &prep.xclip,
-                    model_clips: self.model_clips,
-                    sort_index: &prep.sort_index,
-                    style_fonts: &prep.style_fonts,
-                    xrefs: &prep.children,
-                    xref_failures: self.xref_failures.and_then(|f| f.child(&name)),
-                    xref_issues: self.xref_issues,
-                    proxy_banners: prep.proxy_banners.clone(),
-                    anno_active_scale_name: prep.anno_active_scale_name.clone(),
-                    entities: Vec::new(),
-                    block_instances: Vec::new(),
-                    insert_handle_stack: self.insert_handle_stack.clone(),
-                    truncated: false,
-                    depth_truncated_count: 0,
-                    cycle_refs_count: 0,
-                    invalid_entities_skipped: 0,
-                    missing_xrefs_count: 0,
-                    missing_xref_blocks: Vec::new(),
-                    spline_errors: Default::default(),
-                    projection_errors: Default::default(),
-                    dim_samples: Vec::new(),
-                };
-                if let Some(ref order) = prep.order {
-                    let ib = xref.doc.header.model_space_insertion_base;
-                    let x_mat = child_world.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
-                    // The child owns its block namespace. Keep the full insert
-                    // path and depth, but compare names only within that document.
-                    let mut xstack = Vec::new();
-                    for &xeh in order.iter() {
-                        if crate::mcp_stdio::request_cancelled() {
-                            break;
-                        }
-                        if let Some(xe) = xref.doc.get_entity(xeh) {
-                            xctx.visit_entity(
-                                xe,
-                                x_mat,
-                                Some(eff_layer),
-                                space,
-                                &next_path,
-                                child_vp_frozen_owned.as_ref(),
-                                &next_clips,
-                                depth + 1,
-                                &mut xstack,
-                            );
-                        } else {
-                            xctx.skipped(xeh.value(), "UNKNOWN", space, "missing_block_child");
-                        }
-                    }
-                }
-                if xctx.truncated {
-                    self.truncated = true;
-                }
-                self.depth_truncated_count += xctx.depth_truncated_count;
-                self.cycle_refs_count += xctx.cycle_refs_count;
-                self.invalid_entities_skipped += xctx.invalid_entities_skipped;
-                self.missing_xrefs_count += xctx.missing_xrefs_count;
-                for bn in xctx.missing_xref_blocks {
-                    if !self.missing_xref_blocks.contains(&bn) {
-                        self.missing_xref_blocks.push(bn);
-                    }
-                }
-                self.spline_errors.extend(xctx.spline_errors);
-                for (reason, count) in xctx.projection_errors {
-                    *self.projection_errors.entry(reason).or_default() += count;
-                }
-                self.dim_samples.extend(xctx.dim_samples);
-                self.decode_ctx.merge_telemetry_from(&xctx.decode_ctx);
-                self.block_instances.extend(xctx.block_instances);
-                for ent in xctx.entities {
-                    let ebb = ent.bbox;
-                    inst_bb = Some(match inst_bb {
-                        Some(cur) => union_box(cur, ebb),
-                        None => ebb,
-                    });
-                    self.entities.push(ent);
-                }
-            } else {
-                for &eh in self.sort_index.handle_view(br.handle, &br.entity_handles).iter() {
-                    let Some(child) = self.doc.get_entity(eh) else {
-                        self.skipped(eh.value(), "UNKNOWN", space, "missing_block_child");
-                        continue;
-                    };
-                    if let Some(cbb) = self.visit_entity(
-                        child,
-                        child_world,
-                        Some(eff_layer),
-                        space,
-                        &next_path,
-                        vp_frozen,
-                        &next_clips,
-                        depth + 1,
-                        stack,
-                    ) {
-                        inst_bb = Some(match inst_bb {
-                            Some(cur) => union_box(cur, cbb),
-                            None => cbb,
-                        });
-                    }
-                }
-            }
-
-            // Expand attached ATTRIB entities as text entities too (for top-level / non-grid row 0, col 0)
-            if r == 0 && c == 0 {
-                for att in &ins.attributes {
-                    let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
-                    let a_layer =
-                        resolve_effective_layer_at_depth(&att.common.layer, Some(eff_layer), depth + 1);
-                    let reason = if att.flags.invisible || att.common.invisible {
-                        Some("attribute_hidden")
-                    } else if att_inherited {
-                        None
-                    } else {
-                        self.layers.hidden_reason(&a_layer, vp_frozen)
-                    };
-                    if let Some(reason) = reason {
-                        self.skipped(att.common.handle.value(), "ATTRIB", space, reason);
-                    } else {
-                        let prev_np = self.parent_nonplot;
-                        if !att_inherited {
-                            self.parent_nonplot = !self.layers.is_plottable(&a_layer);
-                        }
-                        let prev_ec = self.current_entity_color;
-                        let att_layer_color = if att_inherited {
-                            self.layers
-                                .get(&a_layer)
-                                .map(|ls| {
-                                    (
-                                        ls.aci.clamp(1, 255) as u16,
-                                        ls.true_color.map(|(r, g, b)| [r, g, b]),
-                                    )
-                                })
-                                .unwrap_or(self.parent_layer_color)
-                        } else {
-                            self.layers
-                                .get(&a_layer)
-                                .map(|ls| {
-                                    (
-                                        ls.aci.clamp(1, 255) as u16,
-                                        ls.true_color.map(|(r, g, b)| [r, g, b]),
-                                    )
-                                })
-                                .unwrap_or((7, None))
-                        };
-                        self.current_entity_color = match att.common.color {
-                            acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
-                            acadrust::Color::ByBlock | acadrust::Color::Index(0) => self.parent_color,
-                            acadrust::Color::ByLayer | acadrust::Color::None => att_layer_color,
-                            acadrust::Color::Index(idx) => (u16::from(idx), None),
-                        };
-                        let ah = att.common.handle.value();
-                        let att_leaf = LeafVisitCtx {
-                            world: parent,
-                            mat: parent_mat,
-                            layer: a_layer,
-                            space,
-                            block_path: &next_path,
-                            clips,
-                            handle: ah,
-                            handle_hex: format!("{:X}", ah),
-                            etype: "ATTRIB".to_string(),
-                        };
-                        if let Some(abb) = self.visit_attrib(att, att_leaf) {
-                            inst_bb = Some(match inst_bb {
-                                Some(cur) => union_box(cur, abb),
-                                None => abb,
-                            });
-                        } else {
-                            self.skipped(ah, "ATTRIB", space, "empty_text_or_invalid_anchor");
-                        }
-                        self.current_entity_color = prev_ec;
-                        self.parent_nonplot = prev_np;
-                    }
-                }
-            }
-
-            if !clips.is_empty() && inst_bb.is_none() && !self.point_passes_clips(clips, wx, wy) {
-                self.insert_handle_stack = parent_path;
-                continue;
-            }
-
-            let final_bb = inst_bb.unwrap_or([wx, wy, wx, wy]);
-            overall_bb = Some(match overall_bb {
-                Some(cur) => union_box(cur, final_bb),
-                None => final_bb,
-            });
-
-            let sx = sub_mat.a.hypot(sub_mat.c);
-            let sy = sub_mat.b.hypot(sub_mat.d);
-            let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
-            self.block_instances.push(BlockInstanceRow {
-                source_document_id: self.source_document_id,
-                referenced_document_id,
-                insert_handle_path: self.insert_handle_stack.clone(),
-                definition: Arc::clone(&definition),
-                x: wx,
-                y: wy,
-                scale_x: signed_sx,
-                scale_y: sy,
-                rotation_deg: sub_mat.rotation_rad().to_degrees(),
-                minsert_row: r,
-                minsert_col: c,
-                bbox: final_bb,
-                attribs: attribs_map.clone(),
-            });
-            self.insert_handle_stack = parent_path;
-        }
-
-        stack.pop();
-        overall_bb
+        _br: &'a acadrust::tables::BlockRecord,
+    ) -> Option<cad_kernel::expander::XrefSubDoc<'a>> {
+        let map = self
+            .current_xref()
+            .map(|p| &p.children)
+            .unwrap_or(self.root_xrefs);
+        let prep = map.get(&ins.block_name.to_ascii_lowercase())?;
+        Some(cad_kernel::expander::XrefSubDoc {
+            doc: &prep.xref.doc,
+            layer_states: &prep.layer_states,
+            sort_index: Some(&prep.sort_index),
+            insbase: prep.xref.doc.header.model_space_insertion_base,
+            block_name: "*Model_Space",
+            source_id: prep.prep_id,
+        })
     }
 }
 
@@ -1657,9 +1326,6 @@ fn build_scene_with_diagnostics(
         SceneMat2D::identity()
     };
 
-    let prepared_xrefs = PreparedSceneXref::build_map(&canonical_layer_states, resolved_xrefs);
-    PreparedSceneXref::merge_canonical_layer_names(&prepared_xrefs, &mut layers.canonical_names);
-
     // Assign IDs before walking the layout. Sorting canonical paths makes the
     // numbering independent of hash order, pagination and INSERT traversal.
     // Keep paths in this temporary index only, never in public entity rows.
@@ -1668,12 +1334,23 @@ fn build_scene_with_diagnostics(
         && documents.values().all(|xref| array_bounds::independent(xref)));
     let document_ids: BTreeMap<_, _> = documents
         .into_keys().enumerate().map(|(index, path)| (path, index + 1)).collect();
+    let mut next_prep_id = 1usize;
+    let prepared_xrefs = PreparedSceneXref::build_map(
+        &canonical_layer_states,
+        resolved_xrefs,
+        &document_ids,
+        &mut next_prep_id,
+    );
+    PreparedSceneXref::merge_canonical_layer_names(&prepared_xrefs, &mut layers.canonical_names);
+    let mut xref_by_id: Vec<Option<&PreparedSceneXref<'_>>> = Vec::new();
+    PreparedSceneXref::collect_flat(&prepared_xrefs, &mut xref_by_id);
+
     let mut surfaces = crate::rich_ir::explode_bridge::SurfaceCache::new();
     let mut definitions = spatial::Definitions::default();
     let mut model_clips = BTreeMap::new();
     let mut xref_issues = Vec::new();
+    let root_anno_scale = cad_enablers::document_annotation_scale(doc).name;
     let mut ctx = BuildCtx {
-        page_cells: None,
         window,
         native_space: &raw_layout,
         doc,
@@ -1681,13 +1358,10 @@ fn build_scene_with_diagnostics(
         placements: Default::default(),
         definitions: &mut definitions,
         source_document_id: 0,
-        document_ids: &document_ids,
         surfaces: &mut surfaces,
         decode_ctx: Arc::clone(&decode_ctx),
         layers: &layers,
         parent_nonplot: false,
-        parent_color: (7, None),
-        parent_layer_color: (7, None),
         current_entity_color: (7, None),
         xclip: &xclip,
         sort_index: &sort_index,
@@ -1696,7 +1370,7 @@ fn build_scene_with_diagnostics(
         xref_failures,
         xref_issues: &mut xref_issues,
         proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
-        anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
+        anno_active_scale_name: root_anno_scale.clone(),
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
         insert_handle_stack: Arc::default(),
@@ -1713,270 +1387,397 @@ fn build_scene_with_diagnostics(
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
     let mut viewport_rows = Vec::new();
-    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
-    let root_path = Arc::default();
 
     let ordered_ents = sort_index.entity_view(br_h, ents.into());
+    let mut planned_page_cells: Option<array_page::Selection> = None;
     if base_mat.is_identity() {
         if let Some((w, page)) = ctx.window.and_then(|w| Some((w, w.page?))) {
             if let Some((selection, total)) = array_page::plan(&ctx, &ordered_ents, page)? {
-                ctx.page_cells = Some(selection);
+                planned_page_cells = Some(selection);
                 w.total.set(Some(total));
                 w.pruned.set(true);
             }
         }
     }
-    for &e in ordered_ents.iter() {
-        crate::cache_version::check_cancelled()?;
-        if !is_model {
-            if let EntityType::Viewport(vp) = e {
-                if is_renderable_ps_viewport(vp) {
-                    let vp_frozen = build_vp_frozen_set(doc, vp);
-                    let vp_mat = viewport_placement(vp);
-                    let vp_scale = if vp.view_height.abs() > 1e-9 {
-                        (vp.height / vp.view_height).abs()
-                    } else {
-                        1.0
-                    };
-                    let vp_space = format!("{raw_layout}:VP{}", vp.id);
-                    space_scales.insert(vp_space.clone(), vp_scale);
-                    if let Some(ms_br) = doc.block_records.get("*Model_Space") {
-                        let vp_clip_poly = extract_vp_clip_polygon_paper(doc, vp);
-                        let vp_clip = vp_clip_poly.as_deref().map(|p| ActiveClip::from_slice(p, false));
-                        let rect_box = [
-                            vp.center.x - 0.5 * vp.width,
-                            vp.center.y - 0.5 * vp.height,
-                            vp.center.x + 0.5 * vp.width,
-                            vp.center.y + 0.5 * vp.height,
-                        ];
-                        let vp_box = match vp_clip_poly.as_deref().and_then(bbox_from_points) {
-                            Some(pb) => [
-                                rect_box[0].max(pb[0]),
-                                rect_box[1].max(pb[1]),
-                                rect_box[2].min(pb[2]),
-                                rect_box[3].min(pb[3]),
-                            ],
-                            None => rect_box,
-                        };
+
+    let walk_opts = cad_kernel::expander::WalkOptions {
+        max_depth: MAX_BLOCK_DEPTH,
+        max_entities: usize::MAX,
+        max_minsert_dim: MAX_MINSERT_DIM,
+        max_minsert_cells: (MAX_MINSERT_DIM as usize) * (MAX_MINSERT_DIM as usize),
+        max_block_entities: usize::MAX,
+        track_paths: true,
+        emit_attribs_on_skip_children: false,
+        attribs_after_children: true,
+    };
+    let active_prep = std::cell::Cell::new(0usize);
+    let clip_depth = std::cell::Cell::new(0usize);
+
+    if is_model {
+        let mut walker =
+            cad_kernel::expander::SceneWalker::new(walk_opts).with_sort_index(&sort_index);
+        let mut hooks = SceneIrWalkHooks {
+            root_doc: doc,
+            root_decode_ctx: &decode_ctx,
+            root_layers: &layers,
+            root_xclip: &xclip,
+            root_sort_index: &sort_index,
+            root_style_fonts: &style_fonts,
+            root_xrefs: &prepared_xrefs,
+            root_anno_scale: &root_anno_scale,
+            xref_by_id: &xref_by_id,
+            active_prep: &active_prep,
+            clip_depth: &clip_depth,
+            in_viewport: false,
+            window,
+            page_cells: planned_page_cells,
+            model_bbox_index: None,
+            cull_boxes: None,
+        };
+        let mut sink = model_vp_cache::SceneIrWalkSink::new(
+            &mut ctx,
+            &xref_by_id,
+            &active_prep,
+            &clip_depth,
+            true,
+            false,
+        );
+        let outcome = walker.walk_entities(
+            doc,
+            Handle::NULL,
+            &ordered_ents,
+            &canonical_layer_states,
+            base_mat.embedded(),
+            &raw_layout,
+            &mut hooks,
+            &mut sink,
+        );
+        if outcome.cancelled {
+            crate::cache_version::check_cancelled()?;
+        }
+    } else {
+        // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
+        // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
+        struct PlannedVp<'v> {
+            vp: &'v Viewport,
+            vp_frozen: HashSet<String>,
+            vp_mat: Mat4,
+            vp_scale: f64,
+            vp_space: String,
+            vp_clip_poly: Option<Vec<[f64; 2]>>,
+            vp_box: [f64; 4],
+            planar_2d: bool,
+            sig: Option<model_vp_cache::VpExpandSignature>,
+        }
+        let mut planned_vps: HashMap<usize, PlannedVp<'_>> = HashMap::new();
+        let mut sig_members: HashMap<model_vp_cache::VpExpandSignature, Vec<usize>> =
+            HashMap::new();
+        let mut any_planar_vp = false;
+        for (idx, &e) in ordered_ents.iter().enumerate() {
+            let EntityType::Viewport(vp) = e else { continue };
+            if !is_renderable_ps_viewport(vp) {
+                continue;
+            }
+            let vp_frozen = build_vp_frozen_set(doc, vp);
+            let vp_mat = viewport_placement(vp);
+            let vp_scale = if vp.view_height.abs() > 1e-9 {
+                (vp.height / vp.view_height).abs()
+            } else {
+                1.0
+            };
+            let vp_space = format!("{raw_layout}:VP{}", vp.id);
+            let vp_clip_poly = extract_vp_clip_polygon_paper(doc, vp);
+            let rect_box = [
+                vp.center.x - 0.5 * vp.width,
+                vp.center.y - 0.5 * vp.height,
+                vp.center.x + 0.5 * vp.width,
+                vp.center.y + 0.5 * vp.height,
+            ];
+            let vp_box = match vp_clip_poly.as_deref().and_then(bbox_from_points) {
+                Some(pb) => [
+                    rect_box[0].max(pb[0]),
+                    rect_box[1].max(pb[1]),
+                    rect_box[2].min(pb[2]),
+                    rect_box[3].min(pb[3]),
+                ],
+                None => rect_box,
+            };
+            let planar_2d = model_vp_cache::is_planar_2d_viewport(&vp_mat);
+            any_planar_vp |= planar_2d;
+            let sig = if planar_2d {
+                model_vp_cache::VpExpandSignature::from_viewport(
+                    &vp_frozen,
+                    &root_anno_scale,
+                    &vp_mat,
+                )
+            } else {
+                None
+            };
+            if let Some(ref s) = sig {
+                sig_members.entry(s.clone()).or_default().push(idx);
+            }
+            planned_vps.insert(
+                idx,
+                PlannedVp {
+                    vp,
+                    vp_frozen,
+                    vp_mat,
+                    vp_scale,
+                    vp_space,
+                    vp_clip_poly,
+                    vp_box,
+                    planar_2d,
+                    sig,
+                },
+            );
+        }
+
+        let model_bbox_index = any_planar_vp.then(|| {
+            model_vp_cache::ModelBBoxIndex::build(doc, &canonical_layer_states, &root_anno_scale)
+        });
+        let mut vp_snapshots: HashMap<
+            model_vp_cache::VpExpandSignature,
+            model_vp_cache::CachedViewportModelSnapshot,
+        > = HashMap::new();
+        let has_model_space = doc.block_records.get("*Model_Space").is_some();
+
+        let mut idx = 0usize;
+        while idx < ordered_ents.len() {
+            crate::cache_version::check_cancelled()?;
+            if matches!(ordered_ents[idx], EntityType::Viewport(_)) {
+                if let Some(pvp) = planned_vps.get(&idx) {
+                    let vp = pvp.vp;
+                    space_scales.insert(pvp.vp_space.clone(), pvp.vp_scale);
+                    if has_model_space {
+                        let vp_box = pvp.vp_box;
+                        let vp_scale = pvp.vp_scale;
                         let before_len = ctx.entities.len();
                         let before_blk_len = ctx.block_instances.len();
                         let before_dim_len = ctx.dim_samples.len();
-                        let ordered_ms_handles =
-                            sort_index.handle_view(ms_br.handle, &ms_br.entity_handles);
-                        for &mh in ordered_ms_handles.iter() {
-                            crate::cache_version::check_cancelled()?;
-                            if let Some(me) = doc.get_entity(mh) {
-                                ctx.visit_entity(
-                                    me,
-                                    vp_mat,
-                                    None,
-                                    &vp_space,
-                                    &root_path,
-                                    Some(&vp_frozen),
-                                    &[],
+
+                        let shared_sig = pvp
+                            .sig
+                            .as_ref()
+                            .filter(|s| sig_members.get(*s).is_some_and(|m| m.len() >= 2));
+
+                        let mut materialized = false;
+                        if let Some(sig) = shared_sig {
+                            if !vp_snapshots.contains_key(sig) {
+                                let members = &sig_members[sig];
+                                let mut union_boxes = Vec::with_capacity(members.len());
+                                let mut all_mapped = true;
+                                for &m_idx in members {
+                                    if let Some(mp) = planned_vps.get(&m_idx) {
+                                        if let Some(mapped) = model_vp_cache::map_member_box_to_anchor(
+                                            &pvp.vp_mat,
+                                            &mp.vp_mat,
+                                            mp.vp_box,
+                                        ) {
+                                            union_boxes.push(mapped);
+                                        } else {
+                                            all_mapped = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let group_cull = all_mapped.then(|| {
+                                    model_vp_cache::PaperSpaceCullBoxes::from_boxes(union_boxes)
+                                });
+                                let mut walker =
+                                    cad_kernel::expander::SceneWalker::new(walk_opts)
+                                        .with_sort_index(&sort_index);
+                                let mut hooks = SceneIrWalkHooks {
+                                    root_doc: doc,
+                                    root_decode_ctx: &decode_ctx,
+                                    root_layers: &layers,
+                                    root_xclip: &xclip,
+                                    root_sort_index: &sort_index,
+                                    root_style_fonts: &style_fonts,
+                                    root_xrefs: &prepared_xrefs,
+                                    root_anno_scale: &root_anno_scale,
+                                    xref_by_id: &xref_by_id,
+                                    active_prep: &active_prep,
+                                    clip_depth: &clip_depth,
+                                    in_viewport: true,
+                                    window: None,
+                                    page_cells: None,
+                                    model_bbox_index: model_bbox_index.as_ref(),
+                                    cull_boxes: group_cull.as_ref(),
+                                };
+                                let mut sink = model_vp_cache::SceneIrWalkSink::new(
+                                    &mut ctx,
+                                    &xref_by_id,
+                                    &active_prep,
+                                    &clip_depth,
+                                    false,
+                                    false,
+                                );
+                                let outcome = walker.walk_block(
+                                    doc,
+                                    "*Model_Space",
+                                    &canonical_layer_states,
+                                    Some(&pvp.vp_frozen),
+                                    pvp.vp_mat,
+                                    "",
+                                    (7, None),
                                     0,
-                                    &mut stack,
+                                    &pvp.vp_space,
+                                    &mut hooks,
+                                    &mut sink,
+                                );
+                                if outcome.cancelled {
+                                    crate::cache_version::check_cancelled()?;
+                                }
+                                let snap_entities = ctx.entities.split_off(before_len);
+                                let snap_blocks = ctx.block_instances.split_off(before_blk_len);
+                                let snap_dims = ctx.dim_samples.split_off(before_dim_len);
+                                let has_spline = snap_entities.iter().any(|e| e.spline_map.is_some());
+                                let has_dim_or_exploded = snap_entities.iter().any(|e| {
+                                    e.dimension.is_some()
+                                        || matches!(e.representation, Representation::Exploded { .. })
+                                });
+                                vp_snapshots.insert(
+                                    sig.clone(),
+                                    model_vp_cache::CachedViewportModelSnapshot {
+                                        origin_scale: pvp.vp_mat.0[0],
+                                        origin_tx: pvp.vp_mat.0[3],
+                                        origin_ty: pvp.vp_mat.0[7],
+                                        entities: snap_entities,
+                                        block_instances: snap_blocks,
+                                        dim_samples: snap_dims,
+                                        can_translate_exact: !has_spline,
+                                        can_uniform_scale_exact: !has_spline && !has_dim_or_exploded,
+                                    },
+                                );
+                            }
+                            if let Some(snap) = vp_snapshots.get(sig) {
+                                materialized = model_vp_cache::try_materialize_from_snapshot(
+                                    snap,
+                                    &pvp.vp_mat,
+                                    vp_box,
+                                    &pvp.vp_space,
+                                    &mut ctx.entities,
+                                    &mut ctx.block_instances,
+                                    &mut ctx.dim_samples,
                                 );
                             }
                         }
-                        // Apply the SAME viewport clipping operator C_vp uniformly to entities,
-                        // block_instances (BOM), and dim_samples (local scale calibration), and
-                        // restore model units via Jacobian (1 / vp_scale, 1 / vp_scale^2).
-                        let inv_vp_scale = if vp_scale.is_finite() && vp_scale > 1e-12 {
-                            1.0 / vp_scale
-                        } else {
-                            1.0
-                        };
-                        let inv_vp_scale2 = inv_vp_scale * inv_vp_scale;
-                        let rescale_vp_entity = |ent: &mut SceneEntity| {
-                            if ent.etype != "DIMENSION" {
-                                ent.length *= inv_vp_scale;
-                            }
-                            ent.area *= inv_vp_scale2;
-                        };
-                        // Only filter the suffix emitted by this viewport. Earlier views
-                        // have already been clipped in their own paper coordinates.
-                        let visible = |bbox| bbox_passes_vp_clip(bbox, vp_box, vp_clip.as_ref());
-                        ctx.block_instances.extract_if(before_blk_len.., |blk| {
-                            if !visible(blk.bbox) {
-                                return true;
-                            }
-                            blk.bbox = [
-                                blk.bbox[0].max(vp_box[0]),
-                                blk.bbox[1].max(vp_box[1]),
-                                blk.bbox[2].min(vp_box[2]),
-                                blk.bbox[3].min(vp_box[3]),
-                            ];
-                            false
-                        }).for_each(drop);
-                        ctx.dim_samples.extract_if(before_dim_len.., |sample| !visible(sample.bbox))
-                            .for_each(drop);
-                        let vp_rect_contour: [[f64; 2]; 4] = [
-                            [vp_box[0], vp_box[1]],
-                            [vp_box[2], vp_box[1]],
-                            [vp_box[2], vp_box[3]],
-                            [vp_box[0], vp_box[3]],
-                        ];
-                        // Preserve ALL connected fragments of concave VPCLIP ∩ vp_rect (never drop fragments via max_by)
-                        let mut effective_vp_clips = match vp_clip_poly.as_deref() {
-                            Some(poly) if poly.len() >= 3 => {
-                                let intersected = clip_polygon_by_contour(poly, &vp_rect_contour);
-                                if intersected.is_empty() {
-                                    vec![poly.to_vec()]
-                                } else {
-                                    intersected
-                                }
-                            }
-                            _ => vec![vp_rect_contour.to_vec()],
-                        };
-                        for ring in &mut effective_vp_clips {
-                            if contour_signed_area(ring) < 0.0 {
-                                ring.reverse();
-                            }
-                        }
-                        let masks: Vec<_> = effective_vp_clips.iter().map(Vec::as_slice).collect();
-                        let inside = |ent: &SceneEntity| vp_clip.is_none()
-                            && ent.bbox[0] >= vp_box[0] && ent.bbox[1] >= vp_box[1]
-                            && ent.bbox[2] <= vp_box[2] && ent.bbox[3] <= vp_box[3];
-                        compact_viewport_rows(&mut ctx.entities, before_len, |ent, extra| {
-                            if !visible(ent.bbox) { return false; }
-                            if inside(ent) || ent.points.is_empty() {
-                                rescale_vp_entity(ent);
-                                return true;
-                            }
-                            let before = extra.len();
-                            let pt_in_vp = |p: [f64; 2]| {
-                                p[0] >= vp_box[0]
-                                    && p[0] <= vp_box[2]
-                                    && p[1] >= vp_box[1]
-                                    && p[1] <= vp_box[3]
-                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
+
+                        if !materialized {
+                            let single_cull = pvp
+                                .planar_2d
+                                .then(|| model_vp_cache::PaperSpaceCullBoxes::single(vp_box));
+                            let mut walker = cad_kernel::expander::SceneWalker::new(walk_opts)
+                                .with_sort_index(&sort_index);
+                            let mut hooks = SceneIrWalkHooks {
+                                root_doc: doc,
+                                root_decode_ctx: &decode_ctx,
+                                root_layers: &layers,
+                                root_xclip: &xclip,
+                                root_sort_index: &sort_index,
+                                root_style_fonts: &style_fonts,
+                                root_xrefs: &prepared_xrefs,
+                                root_anno_scale: &root_anno_scale,
+                                xref_by_id: &xref_by_id,
+                                active_prep: &active_prep,
+                                clip_depth: &clip_depth,
+                                in_viewport: true,
+                                window: None,
+                                page_cells: None,
+                                model_bbox_index: model_bbox_index.as_ref(),
+                                cull_boxes: single_cull.as_ref(),
                             };
-                            if ent.representation == Representation::TextAnchor {
-                                // Text rows carry anchor points, not a drawable path — one per
-                                // line for multiline annotations. They must never fall through
-                                // to the open-polyline clipping below, which would splice the
-                                // anchors into segments and rewrite the bbox. The row survives
-                                // when any line anchor is inside the viewport.
-                                let any_ok = ent.points.iter().copied().any(pt_in_vp);
-                                if any_ok { rescale_vp_entity(ent); }
-                                return any_ok;
+                            let mut sink = model_vp_cache::SceneIrWalkSink::new(
+                                &mut ctx,
+                                &xref_by_id,
+                                &active_prep,
+                                &clip_depth,
+                                false,
+                                false,
+                            );
+                            let outcome = walker.walk_block(
+                                doc,
+                                "*Model_Space",
+                                &canonical_layer_states,
+                                Some(&pvp.vp_frozen),
+                                pvp.vp_mat,
+                                "",
+                                (7, None),
+                                0,
+                                &pvp.vp_space,
+                                &mut hooks,
+                                &mut sink,
+                            );
+                            if outcome.cancelled {
+                                crate::cache_version::check_cancelled()?;
                             }
-                            if ent.points.len() == 1 {
-                                let pt_ok = pt_in_vp(ent.points[0]);
-                                if pt_ok { rescale_vp_entity(ent); }
-                                return pt_ok;
-                            } else if let Some(paths) = ent.hatch_paths.as_deref() {
-                                let filled = ent.filled_rings(paths);
-                                if filled.is_empty() { return false; }
-                                let shapes = filled.overlay_as::<i64>(
-                                    &masks, OverlayRule::Intersect, FillRule::NonZero);
-                                if shapes.is_empty() { return false; }
-                                ent.area = shapes_net_area_local(&shapes) * inv_vp_scale2;
-                                let rings: Vec<_> = shapes.into_iter().flatten().collect();
-                                ent.length = rings.iter().map(|r| polyline_perimeter(r, true))
-                                    .sum::<f64>() * inv_vp_scale;
-                                let (points, paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
-                                let Some(bounds) = bbox_from_points(&points) else { return false };
-                                ent.points = points;
-                                ent.hatch_paths = Some(paths);
-                                ent.bbox = bounds;
-                                return true;
-                            } else if ent.closed && ent.points.len() >= 3 {
-                                let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);
-                                let fragments = shapes.into_iter().map(|shape| {
-                                    let perimeter: f64 = shape.iter().map(|c| polyline_perimeter(c, true)).sum();
-                                    let mut rings = shape.into_iter();
-                                    let outer = rings.next().expect("validated outer ring");
-                                    let holes: f64 = rings.map(|h| contour_signed_area(&h).abs()).sum();
-                                    let area = (contour_signed_area(&outer).abs() - holes).max(0.0);
-                                    (outer, perimeter * inv_vp_scale, area * inv_vp_scale2)
-                                });
-                                append_viewport_fragments(extra, std::mem::take(ent), fragments);
-                            } else {
-                                let paths = clip_open_polyline_by_contours(&ent.points, &masks);
-                                let fragments = paths.into_iter().map(|path| {
-                                    let length = polyline_perimeter(&path, false) * inv_vp_scale;
-                                    (path, length, 0.0)
-                                });
-                                append_viewport_fragments(extra, std::mem::take(ent), fragments);
-                            }
-                            if extra.len() == before { return false; }
-                            *ent = extra.pop().expect("nonempty fragment batch");
-                            true
-                        });
-                        if before_len < ctx.entities.len() {
-                            viewport_rows.push(ViewportRows {
-                                rows: before_len..ctx.entities.len(),
-                                handle: vp.common.handle.value(),
-                                scale: vp_scale,
-                            });
                         }
+                        model_vp_cache::finalize_viewport_suffix(
+                            &mut ctx,
+                            &mut viewport_rows,
+                            model_vp_cache::ViewportFinalizeSpec {
+                                vp,
+                                vp_scale,
+                                vp_box,
+                                vp_clip_poly: pvp.vp_clip_poly.as_deref(),
+                                before_len,
+                                before_blk_len,
+                                before_dim_len,
+                            },
+                        );
                     }
-                    // Emit the active PaperSpace VIEWPORT window frame (matching `rich_ir/normalize.rs`:
-                    // turning off a viewport's layer hides only the plotted border, NOT the active viewport
-                    // window itself, so `query --type VIEWPORT` and `extents_bbox == union(query)` align).
-                    let h = vp.common.handle.value();
-                    let rect_box = [
-                        vp.center.x - 0.5 * vp.width,
-                        vp.center.y - 0.5 * vp.height,
-                        vp.center.x + 0.5 * vp.width,
-                        vp.center.y + 0.5 * vp.height,
-                    ];
-                    let (vp_aci, vp_rgb) = match vp.common.color {
-                        acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
-                        acadrust::Color::ByLayer | acadrust::Color::None => ctx
-                            .layers
-                            .get(&vp.common.layer)
-                            .map(|ls| {
-                                (
-                                    ls.aci.clamp(1, 255) as u16,
-                                    ls.true_color.map(|(r, g, b)| [r, g, b]),
-                                )
-                            })
-                            .unwrap_or((7, None)),
-                        acadrust::Color::Index(idx) if idx > 0 => (u16::from(idx), None),
-                        _ => (7, None),
-                    };
-                    ctx.entities.push(SceneEntity {
-                        handle: h,
-                        handle_hex: format!("{h:X}"),
-                        etype: "VIEWPORT".to_string(),
-                        layer: vp.common.layer.clone(),
-                        aci: vp_aci,
-                        rgb: vp_rgb,
-                        space: raw_layout.clone(),
-                        block_path: Arc::default(),
-                        bbox: rect_box,
-                        text: None,
-                        points: vec![
-                            [rect_box[0], rect_box[1]],
-                            [rect_box[2], rect_box[1]],
-                            [rect_box[2], rect_box[3]],
-                            [rect_box[0], rect_box[3]],
-                        ],
-                        length: 0.0,
-                        area: 0.0,
-                        closed: false,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        ..Default::default()
-                    });
+                    model_vp_cache::push_viewport_frame_entity(&mut ctx, vp, &raw_layout);
                 }
+                idx += 1;
                 continue;
             }
+            let start = idx;
+            while idx < ordered_ents.len() && !matches!(ordered_ents[idx], EntityType::Viewport(_))
+            {
+                idx += 1;
+            }
+            let mut walker =
+                cad_kernel::expander::SceneWalker::new(walk_opts).with_sort_index(&sort_index);
+            let mut hooks = SceneIrWalkHooks {
+                root_doc: doc,
+                root_decode_ctx: &decode_ctx,
+                root_layers: &layers,
+                root_xclip: &xclip,
+                root_sort_index: &sort_index,
+                root_style_fonts: &style_fonts,
+                root_xrefs: &prepared_xrefs,
+                root_anno_scale: &root_anno_scale,
+                xref_by_id: &xref_by_id,
+                active_prep: &active_prep,
+                clip_depth: &clip_depth,
+                in_viewport: false,
+                window: None,
+                page_cells: None,
+                model_bbox_index: None,
+                cull_boxes: None,
+            };
+            let mut sink = model_vp_cache::SceneIrWalkSink::new(
+                &mut ctx,
+                &xref_by_id,
+                &active_prep,
+                &clip_depth,
+                true,
+                true,
+            );
+            let outcome = walker.walk_entities(
+                doc,
+                Handle::NULL,
+                &ordered_ents[start..idx],
+                &canonical_layer_states,
+                base_mat.embedded(),
+                &raw_layout,
+                &mut hooks,
+                &mut sink,
+            );
+            if outcome.cancelled {
+                crate::cache_version::check_cancelled()?;
+            }
         }
-        ctx.visit_entity(
-            e,
-            base_mat.embedded(),
-            None,
-            &raw_layout,
-            &root_path,
-            None,
-            &[],
-            0,
-            &mut stack,
-        );
     }
 
     crate::cache_version::check_cancelled()?;
