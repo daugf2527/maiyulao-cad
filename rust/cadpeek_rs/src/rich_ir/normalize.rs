@@ -29,8 +29,8 @@ use crate::hatch_table::{
 use crate::render::{
     build_linetype_tables, build_text_style_font_map, cached_shx_registry,
     effective_text_rot, is_renderable_ps_viewport,
-    Mat2D,
 };
+use crate::scene_ir::SceneMat2D;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
     compute_block_bboxes_with_xclip,
@@ -310,7 +310,7 @@ impl<'a> PreparedLayout<'a> {
 fn effective_text_rot_wcs(
     local_rot: f64,
     entity_normal: acadrust::types::Vector3,
-    mat: &Mat2D,
+    mat: &SceneMat2D,
 ) -> f64 {
     let mir = if Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d() {
         -1.0
@@ -1358,7 +1358,7 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
-        mat: Mat2D,
+        mat: SceneMat2D,
         alpha_u8: u8,
         eff_layer: &str,
         style_id: StyleId,
@@ -1508,7 +1508,7 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_ole2frame_fallback(
         &mut self,
         ole: &acadrust::entities::Ole2Frame,
-        mat: Mat2D,
+        mat: SceneMat2D,
         eff_layer: &str,
         style_id: StyleId,
         clip_id: Option<u32>,
@@ -1818,7 +1818,7 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_tarch_dxf_fallback(
         &mut self,
         e: &EntityType,
-        mat: &Mat2D,
+        mat: &SceneMat2D,
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
@@ -1986,7 +1986,7 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_proxy_fallback(
         &mut self,
         e: &EntityType,
-        mat: Mat2D,
+        mat: SceneMat2D,
         eff_layer: &str,
         style_id: StyleId,
         clip_id: Option<u32>,
@@ -2344,8 +2344,7 @@ impl<'a> RichBuildCtx<'a> {
             return self.skip_entity(e, "annotation_scale");
         };
         let world = if anno_mat.is_identity() { *mat } else { mat.mul(&anno_mat.embedded()) };
-        let [a, b, yx, d, tx, ty] = world.to_affine2d();
-        let mat = Mat2D { a, b, c: yx, d, tx, ty };
+        let mat = SceneMat2D::projected(world);
 
         // Fast skip for `labels-json` text-only mode
         if self.text_only
@@ -4650,7 +4649,7 @@ struct EmitCtx<'b> {
     e: &'b EntityType,
     c: &'b acadrust::entities::EntityCommon,
     world: Mat4,
-    mat: Mat2D,
+    mat: SceneMat2D,
     mat_scale: f64,
     px_scale: f64,
     eff_layer: &'b str,

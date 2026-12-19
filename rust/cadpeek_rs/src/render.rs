@@ -967,31 +967,7 @@ pub(crate) fn effective_text_rot(local_rot: f64, entity_normal_z: f64, mat: &Mat
 // ---------------------------------------------------------------------------
 // 2D Affine Transform Stack & Shared Viewport / Linetype / Text Helpers
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy)]
-pub(crate) struct Mat2D {
-    pub(crate) a: f64,
-    pub(crate) b: f64,
-    pub(crate) c: f64,
-    pub(crate) d: f64,
-    pub(crate) tx: f64,
-    pub(crate) ty: f64,
-}
-
-impl Mat2D {
-    #[inline]
-    pub(crate) fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x + self.b * y + self.tx,
-            self.c * x + self.d * y + self.ty,
-        )
-    }
-
-    pub(crate) fn scale_est(&self) -> f64 {
-        let sx = self.a.hypot(self.c);
-        let sy = self.b.hypot(self.d);
-        0.5 * (sx + sy)
-    }
-}
+pub(crate) type Mat2D = crate::scene_ir::SceneMat2D;
 
 #[inline]
 pub(crate) fn is_renderable_ps_viewport(vp: &acadrust::entities::Viewport) -> bool {
@@ -1344,7 +1320,10 @@ fn clip_polygon_with_margin_f64(
             }
         };
         let mut next = Vec::with_capacity(cur.len() + 4);
-        let mut prev = *cur.last().unwrap();
+        let Some(&last_pt) = cur.last() else {
+            return Cow::Borrowed(&[]);
+        };
+        let mut prev = last_pt;
         let mut prev_in = inside(prev);
         for &curr in &cur {
             let curr_in = inside(curr);
@@ -1530,12 +1509,15 @@ fn elems_to_vector_dash_vec(
     // Odd-length alternating sequence starts and ends with a dash: coalesce cyclically
     // into the leading dash instead of inventing a synthetic gap.
     if norm.len() % 2 == 1 && norm.len() >= 3 {
-        let tail = norm.pop().unwrap();
-        if norm[0].0 == tail.0 {
-            norm[0].2 += tail.2;
-            norm[0].1 = norm[0].1 && tail.1;
-        } else {
-            norm.push(tail);
+        if let Some(tail) = norm.pop() {
+            if let Some(first) = norm.first_mut() {
+                if first.0 == tail.0 {
+                    first.2 += tail.2;
+                    first.1 = first.1 && tail.1;
+                } else {
+                    norm.push(tail);
+                }
+            }
         }
     }
     if norm.len() < 2 || norm.len() % 2 != 0 {

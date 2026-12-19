@@ -1,0 +1,1097 @@
+//! Leaf-entity cluster visitors extracted from `scene_ir.rs::BuildCtx::visit_leaf_entity`.
+//!
+//! Pure kernel module (zero domain coupling, zero CJK/vendor lexicons): each helper receives
+//! a pre-resolved [`LeafVisitCtx`] and emits normalized [`SceneEntity`] rows into `BuildCtx`.
+
+use super::*;
+
+pub(super) struct LeafVisitCtx<'b> {
+    pub(super) world: Mat4,
+    pub(super) mat: SceneMat2D,
+    pub(super) layer: String,
+    pub(super) space: &'b str,
+    pub(super) block_path: &'b Arc<[String]>,
+    pub(super) clips: &'b [ActiveClip],
+    pub(super) handle: u64,
+    pub(super) handle_hex: String,
+    pub(super) etype: String,
+}
+
+impl<'a> BuildCtx<'a> {
+    pub(super) fn visit_point(
+        &mut self,
+        pt: &acadrust::entities::Point,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let (wx, wy) = leaf.world.apply_xyz_xy(pt.location.x, pt.location.y, pt.location.z);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let bbox = [wx, wy, wx, wy];
+        self.push_entity(
+            SceneEntity {
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_infinite_line(
+        &mut self,
+        bx: f64,
+        by: f64,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let (wx, wy) = leaf.mat.apply(bx, by);
+        let bbox = [wx, wy, wx, wy];
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::InfiniteLineAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_spline(
+        &mut self,
+        sp: &acadrust::entities::Spline,
+        leaf: LeafVisitCtx<'_>,
+        placed_parts: &mut Option<crate::curves::SplineControls>,
+    ) -> Option<[f64; 4]> {
+        let world = leaf.world;
+        let xy = |plans: &mut crate::curves::SplinePlans| {
+            plans.trace(sp, |p| {
+                let (x, y) = world.apply_xyz_xy(p.x, p.y, p.z);
+                acadrust::types::Vector3::new(x, y, 0.0)
+            })
+        };
+        let traced = if leaf.space == self.native_space {
+            match self.definitions.curves.splines().placed(sp, world) {
+                Ok((trace, controls)) => {
+                    *placed_parts = Some(controls);
+                    Ok(trace)
+                }
+                // A vertical overflow need not invalidate a finite XY projection.
+                Err("spline_nonfinite") => xy(self.definitions.curves.splines()),
+                Err(reason) => Err(reason),
+            }
+        } else {
+            xy(self.definitions.curves.splines())
+        };
+        let trace = match traced {
+            Ok(trace) => trace,
+            Err(reason) => {
+                self.invalid_entities_skipped += 1;
+                self.spline_errors.insert(reason);
+                return None;
+            }
+        };
+        let split = trace.parts.len() > 1;
+        let closed = crate::curves::spline_closed(sp, trace.parts.len());
+        let mut bounds: Option<[f64; 4]> = None;
+        for part in trace.parts {
+            if let Some(reason) = part.parameters.metric_error {
+                self.spline_errors.insert("spline_metric_world_fallback");
+                self.spline_errors.insert(reason);
+            }
+            let part_id = part.parameters.part_index;
+            let pts: Vec<_> = part.points.into_iter().map(|p| [p.x, p.y]).collect();
+            let bbox = bbox_from_points(&pts)?;
+            bounds = Some(match bounds {
+                None => bbox,
+                Some(b) => [
+                    b[0].min(bbox[0]),
+                    b[1].min(bbox[1]),
+                    b[2].max(bbox[2]),
+                    b[3].max(bbox[3]),
+                ],
+            });
+            let mut length = part.length_xy;
+            if closed {
+                let (a, b) = match part.parameters.metric_controls.as_deref() {
+                    Some([a, .., b]) => ([a[0], a[1]], [b[0], b[1]]),
+                    _ => (pts[0], pts[pts.len() - 1]),
+                };
+                length += (b[0] - a[0]).hypot(b[1] - a[1]);
+            }
+            let area = if closed {
+                part.parameters
+                    .signed_chord_area()
+                    .unwrap_or_else(|| contour_signed_area(&pts))
+                    .abs()
+            } else {
+                0.0
+            };
+            self.push_entity(
+                SceneEntity {
+                    handle: leaf.handle,
+                    handle_hex: leaf.handle_hex.clone(),
+                    etype: leaf.etype.clone(),
+                    layer: leaf.layer.clone(),
+                    space: leaf.space.to_string(),
+                    block_path: Arc::clone(leaf.block_path),
+                    sub_id: split.then(|| format!("span{part_id}")),
+                    spline_map: Some(Box::new(part.parameters)),
+                    bbox,
+                    points: pts,
+                    length,
+                    area,
+                    closed,
+                    ..Default::default()
+                },
+                leaf.clips,
+            );
+        }
+        bounds
+    }
+
+    pub(super) fn visit_helix(
+        &mut self,
+        hx: &acadrust::entities::Helix,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let mut local = crate::curves::eval_spline_2d(&hx.spline);
+        if local.len() < 2 && hx.radius.abs() > 1e-12 {
+            let turns = hx.turns.abs().clamp(0.25, 64.0);
+            let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
+            let r0 = (hx.start_point.x - hx.axis_base_point.x)
+                .hypot(hx.start_point.y - hx.axis_base_point.y)
+                .max(1e-12);
+            let r1 = hx.radius.abs();
+            let a0 = (hx.start_point.y - hx.axis_base_point.y)
+                .atan2(hx.start_point.x - hx.axis_base_point.x);
+            let dir = if hx.handedness { 1.0 } else { -1.0 };
+            local = (0..=steps)
+                .map(|i| {
+                    let t = i as f64 / steps as f64;
+                    let r = r0 + (r1 - r0) * t;
+                    let ang = a0 + dir * t * turns * std::f64::consts::TAU;
+                    (
+                        hx.axis_base_point.x + r * ang.cos(),
+                        hx.axis_base_point.y + r * ang.sin(),
+                    )
+                })
+                .collect();
+        }
+        if local.len() < 2 {
+            return None;
+        }
+        let pts: Vec<[f64; 2]> = local
+            .into_iter()
+            .map(|(x, y)| {
+                let (wx, wy) = leaf.mat.apply(x, y);
+                [wx, wy]
+            })
+            .collect();
+        let bbox = bbox_from_points(&pts)?;
+        let len = polyline_perimeter(&pts, false);
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::SampledHelix,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: "HELIX".to_string(),
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: pts,
+                length: len,
+                area: 0.0,
+                closed: false,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_hatch(
+        &mut self,
+        h: &acadrust::entities::Hatch,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let plane = crate::hatch_plane(h, &leaf.world);
+        let (all_pts, paths, hatch_geom, area) = measure_hatch(h, &plane);
+        let bbox = bbox_from_points(&all_pts)?;
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::HatchBoundary,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: all_pts,
+                hatch_paths: Some(paths),
+                hatch: Some(hatch_geom),
+                length: 0.0,
+                area,
+                closed: true,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_text(&mut self, t: &Text, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
+        let font = resolve_style_font(self.style_fonts, &t.style);
+        let txt = self
+            .decode_ctx
+            .resolve_entity_field_text(self.doc, t.common.xdictionary_handle, font)
+            .filter(|s| s != "####")
+            .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
+        if txt.is_empty() {
+            return None;
+        }
+        let (ox, oy) = crate::text_anchor_ocs(t);
+        let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
+        let h = (t.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let bbox = crate::text_visual_corners_2d(t, &self.decode_ctx)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = leaf.mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::TextAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: Some(txt),
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: h,
+                rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_mtext(&mut self, m: &MText, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
+        let font = resolve_style_font(self.style_fonts, &m.style);
+        let txt = self
+            .decode_ctx
+            .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
+            .filter(|s| s != "####")
+            .unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
+        if txt.is_empty() {
+            return None;
+        }
+        // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
+        let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
+        let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, m.normal, m.rotation);
+        let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let _ = AttachmentPoint::MiddleCenter;
+        let bbox = crate::mtext_visual_corners_2d(m, &self.decode_ctx)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = leaf.mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::TextAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: Some(txt),
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: h,
+                rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_attrib(
+        &mut self,
+        att: &AttributeEntity,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        if att.flags.invisible {
+            return None;
+        }
+        let font = resolve_style_font(self.style_fonts, &att.text_style);
+        let txt = self.decode_ctx.extract_attrib_text(self.doc, att, font);
+        if txt.is_empty() {
+            return None;
+        }
+        let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
+        let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
+        let h = (att.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let bbox = crate::attrib_visual_corners_2d(att, &self.decode_ctx)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = leaf.mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::TextAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: Some(txt),
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: h,
+                rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_attdef(
+        &mut self,
+        attdef: &acadrust::entities::AttributeDefinition,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let emit_const = !leaf.block_path.is_empty();
+        let raw_val = match attdef_value(attdef, emit_const) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let font = resolve_style_font(self.style_fonts, &attdef.text_style);
+        let txt = self
+            .decode_ctx
+            .extract_attdef_text(self.doc, attdef, font, raw_val);
+        if txt.is_empty() {
+            return None;
+        }
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+            attdef.normal,
+            attdef.insertion_point.x,
+            attdef.insertion_point.y,
+            attdef.insertion_point.z,
+        );
+        let (wx, wy) = leaf.mat.apply(ox, oy);
+        let h = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
+        let h_eff = h.max(1e-12);
+        let w = crate::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
+        let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
+        let attdef_rot_deg =
+            effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::TextAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: if emit_const { "ATTRIB" } else { "ATTDEF" }.to_string(),
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: Some(txt),
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: h,
+                rotation_deg: attdef_rot_deg,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_shape(
+        &mut self,
+        shp: &acadrust::entities::Shape,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+            shp.normal,
+            shp.insertion_point.x,
+            shp.insertion_point.y,
+            shp.insertion_point.z,
+        );
+        let (wx, wy) = leaf.mat.apply(ox, oy);
+        let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
+        let r = (sz * 0.5).max(1e-12);
+        let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
+        let bbox = [wx - r, wy - r, wx + r, wy + r];
+        let lbl = shp.shape_name.trim();
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::ShapeAnchor,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: "SHAPE".to_string(),
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: (!lbl.is_empty()).then(|| lbl.to_string()),
+                points: pts,
+                length: 0.0,
+                area: 0.0,
+                closed: true,
+                height: 0.0,
+                rotation_deg: shp.rotation.to_degrees(),
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_tolerance(
+        &mut self,
+        tol: &acadrust::entities::Tolerance,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let txt = crate::protocol::tolerance_display(&self.decode_ctx, &tol.text);
+        let (wx, wy) = leaf.mat.apply(tol.insertion_point.x, tol.insertion_point.y);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let h = (crate::tolerance_text_height_world(self.doc) * leaf.mat.scale_est()).max(1e-12);
+        let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
+        let rot_rad = effective_text_rotation_wcs_rad(
+            &leaf.mat,
+            acadrust::types::Vector3::UNIT_Z,
+            tol.direction.y.atan2(tol.direction.x),
+        );
+        let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::Tolerance,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: (!txt.is_empty()).then_some(txt),
+                points: vec![[wx, wy]],
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: h,
+                rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+
+    pub(super) fn visit_table(
+        &mut self,
+        tbl: &acadrust::entities::Table,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        // Use the exact same `MergedTableLayout` (honoring `horizontal_direction`,
+        // row flow direction, and merges) for BOTH `ACAD_TABLE` extent bbox and
+        // `ACAD_TABLE_CELL` boxes so query/inspect/render agree (#5.5).
+        let layout_opt =
+            crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl);
+        let mat = leaf.mat;
+        let fallback_extent = || -> Option<(Vec<[f64; 2]>, [f64; 4])> {
+            let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
+            let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
+            let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
+            let (wx2, wy2) = mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
+            let pts = vec![[wx, wy], [wx2, wy2]];
+            let bb = bbox_from_points(&pts)?;
+            Some((pts, bb))
+        };
+        let (pts, bbox) = if let Some(ref layout) = layout_opt {
+            let nr = layout.ys.len().saturating_sub(1);
+            let nc = layout.xs.len().saturating_sub(1);
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            if nr > 0 && nc > 0 {
+                for &(r, c) in &[(0, 0), (0, nc - 1), (nr - 1, 0), (nr - 1, nc - 1)] {
+                    let cb = layout.cell_bounds(r, c, |x, y| mat.apply(x, y));
+                    x0 = x0.min(cb[0]);
+                    y0 = y0.min(cb[1]);
+                    x1 = x1.max(cb[2]);
+                    y1 = y1.max(cb[3]);
+                }
+            }
+            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                (vec![[x0, y0], [x1, y1]], [x0, y0, x1, y1])
+            } else {
+                fallback_extent()?
+            }
+        } else {
+            fallback_extent()?
+        };
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::TableExtent,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex.clone(),
+                etype: leaf.etype,
+                layer: leaf.layer.clone(),
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: pts,
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        // Emit individual non-empty table cells as ACAD_TABLE_CELL text entities so
+        // `query --type ANY_TEXT` matches `inspect.texts_total` losslessly.
+        let Some(layout) = layout_opt else {
+            return Some(bbox);
+        };
+        for (r_idx, row) in tbl.rows.iter().enumerate() {
+            let rh = (layout.ys[r_idx + 1] - layout.ys[r_idx]).abs();
+            for (c_idx, cell) in row.cells.iter().enumerate() {
+                let ctxt = crate::resolve_table_cell_text(self.doc, cell);
+                if !ctxt.is_empty() {
+                    let cell_bb = layout.cell_bounds(r_idx, c_idx, |x, y| mat.apply(x, y));
+                    let cx = 0.5 * (cell_bb[0] + cell_bb[2]);
+                    let cy = 0.5 * (cell_bb[1] + cell_bb[3]);
+                    self.push_entity(
+                        SceneEntity {
+                            representation: Representation::TableCell,
+                            handle: leaf.handle,
+                            handle_hex: leaf.handle_hex.clone(),
+                            etype: "ACAD_TABLE_CELL".to_string(),
+                            layer: leaf.layer.clone(),
+                            space: leaf.space.to_string(),
+                            block_path: Arc::clone(leaf.block_path),
+                            sub_id: Some(format!("r{r_idx}c{c_idx}")),
+                            bbox: cell_bb,
+                            text: Some(ctxt),
+                            points: vec![[cx, cy]],
+                            length: 0.0,
+                            area: 0.0,
+                            closed: false,
+                            height: (rh * mat.scale_est()).abs(),
+                            rotation_deg: 0.0,
+                            ..Default::default()
+                        },
+                        leaf.clips,
+                    );
+                }
+            }
+        }
+        Some(bbox)
+    }
+
+    pub(super) fn visit_exploded_3d_or_mline(
+        &mut self,
+        e: &'a EntityType,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let (exploded, complete) = self.surfaces.expand(e);
+        if !complete {
+            let reason = if matches!(e, EntityType::MLine(_)) {
+                "mline_projection_incomplete"
+            } else {
+                "acis_projection_incomplete"
+            };
+            *self.projection_errors.entry(reason).or_default() += 1;
+        }
+        let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::from_linear_transform(&leaf.world);
+        let mut merged_bbox: Option<[f64; 4]> = None;
+        let separate_conics = matches!(e, EntityType::Solid3D(_));
+        if separate_conics {
+            let m = leaf.world;
+            for (part, el) in exploded.conics() {
+                if crate::mcp_stdio::request_cancelled() {
+                    return None;
+                }
+                let Some(geometry) = m
+                    .project_ellipse(el)
+                    .and_then(|arc| conic_geometry(arc, &mut self.definitions.curves))
+                else {
+                    self.invalid_entities_skipped += 1;
+                    continue;
+                };
+                let bb = geometry.bbox;
+                merged_bbox = Some(merged_bbox.map_or(bb, |prev| union_box(prev, bb)));
+                self.push_entity(
+                    SceneEntity {
+                        representation: Representation::Exploded { complete },
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex.clone(),
+                        etype: leaf.etype.clone(),
+                        layer: leaf.layer.clone(),
+                        space: leaf.space.to_string(),
+                        sub_id: Some(exploded.sub_id(part, 0)),
+                        block_path: Arc::clone(leaf.block_path),
+                        ..geometry
+                    },
+                    leaf.clips,
+                );
+            }
+        }
+        for (part, fragment, (mut world_pts, sub_closed)) in
+            exploded.projected(&cam, separate_conics)
+        {
+            if crate::mcp_stdio::request_cancelled() {
+                return None;
+            }
+            world_pts.retain_mut(|p| {
+                p[0] += leaf.mat.tx;
+                p[1] += leaf.mat.ty;
+                p[0].is_finite() && p[1].is_finite()
+            });
+            if world_pts.len() < 2 {
+                continue;
+            }
+            let Some(sub_bbox) = bbox_from_points(&world_pts) else {
+                continue;
+            };
+            let mut seg_len = polyline_perimeter(&world_pts, false);
+            let is_closed = sub_closed && world_pts.len() >= 3;
+            if is_closed {
+                let first = world_pts[0];
+                let last = world_pts[world_pts.len() - 1];
+                let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
+                if d_close > cad_kernel::ScaleContext::ring_close_eps(&world_pts) {
+                    seg_len += d_close;
+                }
+            }
+            let seg_area = if is_closed {
+                contour_signed_area(&world_pts).abs()
+            } else {
+                0.0
+            };
+            merged_bbox = Some(merged_bbox.map_or(sub_bbox, |bb| union_box(bb, sub_bbox)));
+            self.push_entity(
+                SceneEntity {
+                    representation: Representation::Exploded { complete },
+                    handle: leaf.handle,
+                    handle_hex: leaf.handle_hex.clone(),
+                    etype: leaf.etype.clone(),
+                    layer: leaf.layer.clone(),
+                    space: leaf.space.to_string(),
+                    block_path: Arc::clone(leaf.block_path),
+                    bbox: sub_bbox,
+                    sub_id: Some(exploded.sub_id(part, fragment)),
+                    text: None,
+                    points: world_pts,
+                    length: seg_len,
+                    area: seg_area,
+                    closed: is_closed,
+                    height: 0.0,
+                    rotation_deg: 0.0,
+                    ..Default::default()
+                },
+                leaf.clips,
+            );
+        }
+        merged_bbox
+    }
+
+    pub(super) fn visit_custom_or_proxy(
+        &mut self,
+        e: &EntityType,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        if let Some(bbox) = self.visit_decoded_custom_entity(e, &leaf) {
+            return Some(bbox);
+        }
+        self.visit_proxy_fallback(e, leaf)
+    }
+
+    fn visit_decoded_custom_entity(
+        &mut self,
+        e: &EntityType,
+        leaf: &LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let dec =
+            crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
+        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+            if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
+                if !txt.trim().is_empty() {
+                    if let Some(base_h) = dec.height.filter(|v| v.is_finite() && *v > 0.0) {
+                        let (wx, wy) = leaf.mat.apply(center[0], center[1]);
+                        let h = base_h * leaf.mat.scale_est().max(1e-9);
+                        // Multi-line callouts stay a single scene row — splitting them would break
+                        // inspect/query pagination parity and handle-based source lookups.
+                        let lines: Vec<&str> = txt.split('\n').collect();
+                        let line_step = h * 1.5;
+                        let w = lines
+                            .iter()
+                            .map(|line| crate::estimate_cad_text_width(line, h.max(1e-12), 0.85))
+                            .fold(0.0f64, f64::max);
+                        // Keep empty-line spacing matching the render pass.
+                        let last_line_idx = lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.trim().is_empty())
+                            .map(|(i, _)| i)
+                            .max()
+                            .unwrap_or(0);
+                        let bottom = wy - last_line_idx as f64 * line_step;
+                        let bbox = [wx, bottom, wx + w.max(h * 0.5), wy + h.max(1e-12)];
+                        // Test visibility against every line anchor for partial XCLIP coverage.
+                        let anchors: Vec<[f64; 2]> = lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.trim().is_empty())
+                            .map(|(i, _)| [wx, wy - i as f64 * line_step])
+                            .collect();
+                        self.push_entity(
+                            SceneEntity {
+                                representation: Representation::TextAnchor,
+                                handle: leaf.handle,
+                                handle_hex: leaf.handle_hex.clone(),
+                                etype: dec.dxf_class.clone(),
+                                layer: leaf.layer.clone(),
+                                space: leaf.space.to_string(),
+                                block_path: Arc::clone(leaf.block_path),
+                                bbox,
+                                text: Some(txt),
+                                points: anchors,
+                                length: 0.0,
+                                area: 0.0,
+                                closed: false,
+                                height: h,
+                                rotation_deg: 0.0,
+                                custom_decoded_text: true,
+                                ..Default::default()
+                            },
+                            leaf.clips,
+                        );
+                        return Some(bbox);
+                    }
+                }
+            }
+        }
+        if let Some(shape) = dec.outline() {
+            let pts: Vec<[f64; 2]> = shape
+                .points
+                .into_iter()
+                .map(|[x, y]| leaf.mat.apply(x, y).into())
+                .collect();
+            let closed = shape.closed;
+            let len = polyline_perimeter(&pts, closed);
+            let area = if closed {
+                contour_signed_area(&pts).abs()
+            } else {
+                0.0
+            };
+            let bbox = bbox_from_points(&pts)?;
+            self.push_entity(
+                SceneEntity {
+                    representation: Representation::DecodedProxy,
+                    handle: leaf.handle,
+                    handle_hex: leaf.handle_hex.clone(),
+                    etype: dec.dxf_class,
+                    layer: leaf.layer.clone(),
+                    space: leaf.space.to_string(),
+                    block_path: Arc::clone(leaf.block_path),
+                    bbox,
+                    text: dec.label.filter(|s| !s.trim().is_empty()),
+                    points: pts,
+                    length: len,
+                    area,
+                    closed,
+                    height: 0.0,
+                    rotation_deg: dec.rotation_deg.unwrap_or(0.0),
+                    ..Default::default()
+                },
+                leaf.clips,
+            );
+            return Some(bbox);
+        }
+        None
+    }
+
+    fn visit_proxy_fallback(
+        &mut self,
+        e: &EntityType,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx)?;
+        if pf.is_placeholder {
+            return None;
+        }
+        let mut merged_bbox: Option<[f64; 4]> = None;
+        let merge_bb = |acc: &mut Option<[f64; 4]>, b: [f64; 4]| {
+            *acc = Some(match *acc {
+                Some(c) => [
+                    c[0].min(b[0]),
+                    c[1].min(b[1]),
+                    c[2].max(b[2]),
+                    c[3].max(b[3]),
+                ],
+                None => b,
+            });
+        };
+        for (index, poly) in pf.polylines.iter().enumerate() {
+            let wpts: Vec<[f64; 2]> = poly
+                .iter()
+                .filter_map(|&(x, y)| {
+                    let (wx, wy) = leaf.mat.apply(x, y);
+                    (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                })
+                .collect();
+            if wpts.len() >= 2 {
+                if let Some(pb) = bbox_from_points(&wpts) {
+                    let seg_len = polyline_perimeter(&wpts, false);
+                    merge_bb(&mut merged_bbox, pb);
+                    self.push_entity(
+                        SceneEntity {
+                            representation: Representation::ProxyStroke,
+                            handle: leaf.handle,
+                            handle_hex: leaf.handle_hex.clone(),
+                            etype: "ACAD_PROXY_ENTITY".to_string(),
+                            sub_id: Some(format!("p{index:08X}")),
+                            layer: leaf.layer.clone(),
+                            space: leaf.space.to_string(),
+                            block_path: Arc::clone(leaf.block_path),
+                            bbox: pb,
+                            text: None,
+                            points: wpts,
+                            length: seg_len,
+                            area: 0.0,
+                            closed: false,
+                            height: 0.0,
+                            rotation_deg: 0.0,
+                            ..Default::default()
+                        },
+                        leaf.clips,
+                    );
+                }
+            }
+        }
+        let p_text_etype = crate::proxy_text_etype(&pf.class_name);
+        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
+            let clean = self.decode_ctx.strip_mtext(raw_txt, "");
+            if clean.is_empty()
+                || !tx.is_finite()
+                || !ty.is_finite()
+                || self.proxy_banners.is_proxy_banner(&clean, &pf.class_name)
+            {
+                continue;
+            }
+            let (wx, wy) = leaf.mat.apply(*tx, *ty);
+            if !wx.is_finite() || !wy.is_finite() {
+                continue;
+            }
+            let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
+            let h_eff = h.max(1e-12);
+            let est_w = crate::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
+            let tb = [wx, wy, wx + est_w, wy + h_eff];
+            merge_bb(&mut merged_bbox, tb);
+            self.push_entity(
+                SceneEntity {
+                    representation: Representation::ProxyText,
+                    handle: leaf.handle,
+                    handle_hex: leaf.handle_hex.clone(),
+                    etype: p_text_etype.to_string(),
+                    layer: leaf.layer.clone(),
+                    space: leaf.space.to_string(),
+                    block_path: Arc::clone(leaf.block_path),
+                    sub_id: Some(format!("t{t_idx}")),
+                    bbox: tb,
+                    text: Some(clean),
+                    points: vec![[wx, wy]],
+                    length: 0.0,
+                    area: 0.0,
+                    closed: false,
+                    height: h,
+                    rotation_deg: 0.0,
+                    ..Default::default()
+                },
+                leaf.clips,
+            );
+        }
+        if merged_bbox.is_none() {
+            if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                let is_zero = x0.abs() < 1e-12
+                    && y0.abs() < 1e-12
+                    && x1.abs() < 1e-12
+                    && y1.abs() < 1e-12;
+                if !is_zero {
+                    let corners = [
+                        leaf.mat.apply(x0, y0),
+                        leaf.mat.apply(x1, y0),
+                        leaf.mat.apply(x1, y1),
+                        leaf.mat.apply(x0, y1),
+                    ];
+                    let pts: Vec<[f64; 2]> = corners.into_iter().map(|(x, y)| [x, y]).collect();
+                    if let Some(bb) = bbox_from_points(&pts) {
+                        merge_bb(&mut merged_bbox, bb);
+                        self.push_entity(
+                            SceneEntity {
+                                representation: Representation::ProxyExtent,
+                                handle: leaf.handle,
+                                handle_hex: leaf.handle_hex,
+                                etype: "ACAD_PROXY_ENTITY".to_string(),
+                                layer: leaf.layer,
+                                space: leaf.space.to_string(),
+                                block_path: Arc::clone(leaf.block_path),
+                                bbox: bb,
+                                text: None,
+                                points: pts,
+                                length: 0.0,
+                                area: 0.0,
+                                closed: false,
+                                height: 0.0,
+                                rotation_deg: 0.0,
+                                ..Default::default()
+                            },
+                            leaf.clips,
+                        );
+                    }
+                }
+            }
+        }
+        merged_bbox
+    }
+
+    pub(super) fn visit_fallback_bbox(
+        &mut self,
+        e: &EntityType,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let bb = e.bounding_box();
+        let is_zero = bb.min.x.abs() < 1e-12
+            && bb.min.y.abs() < 1e-12
+            && bb.max.x.abs() < 1e-12
+            && bb.max.y.abs() < 1e-12;
+        let raw = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
+        if !is_zero && raw.iter().all(|v| v.is_finite()) {
+            let corners = [
+                leaf.mat.apply(raw[0], raw[1]),
+                leaf.mat.apply(raw[2], raw[1]),
+                leaf.mat.apply(raw[2], raw[3]),
+                leaf.mat.apply(raw[0], raw[3]),
+            ];
+            let pts: Vec<[f64; 2]> = corners.into_iter().map(|(x, y)| [x, y]).collect();
+            if let Some(bbox) = bbox_from_points(&pts) {
+                self.push_entity(
+                    SceneEntity {
+                        representation: Representation::BoundingBox,
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex,
+                        etype: leaf.etype,
+                        layer: leaf.layer,
+                        space: leaf.space.to_string(),
+                        block_path: Arc::clone(leaf.block_path),
+                        bbox,
+                        text: None,
+                        points: pts,
+                        length: 0.0,
+                        area: 0.0,
+                        closed: false,
+                        height: 0.0,
+                        rotation_deg: 0.0,
+                        ..Default::default()
+                    },
+                    leaf.clips,
+                );
+                return Some(bbox);
+            }
+        }
+        None
+    }
+}

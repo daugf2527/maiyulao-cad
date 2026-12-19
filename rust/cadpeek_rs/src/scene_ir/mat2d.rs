@@ -603,4 +603,230 @@ pub(crate) fn tessellate_poly_world(
     (pts, len, area)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::types::Vector3;
+
+    fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{label}: actual={actual}, expected={expected}, diff={}",
+            (actual - expected).abs()
+        );
+    }
+
+    fn assert_mat_close(lhs: SceneMat2D, rhs: SceneMat2D, tol: f64, label: &str) {
+        assert_close(lhs.a, rhs.a, tol, &format!("{label}.a"));
+        assert_close(lhs.b, rhs.b, tol, &format!("{label}.b"));
+        assert_close(lhs.c, rhs.c, tol, &format!("{label}.c"));
+        assert_close(lhs.d, rhs.d, tol, &format!("{label}.d"));
+        assert_close(lhs.tx, rhs.tx, tol, &format!("{label}.tx"));
+        assert_close(lhs.ty, rhs.ty, tol, &format!("{label}.ty"));
+    }
+
+    fn rotation_mat(theta: f64) -> SceneMat2D {
+        let (s, c) = theta.sin_cos();
+        SceneMat2D {
+            a: c,
+            b: -s,
+            c: s,
+            d: c,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    #[test]
+    fn identity_and_translation() {
+        let id = SceneMat2D::identity();
+        assert!(id.is_identity());
+        assert_close(id.det(), 1.0, 1e-12, "id.det");
+        assert!(!id.is_mirrored());
+        assert!(id.is_conformal());
+        assert_close(id.scale_est(), 1.0, 1e-12, "id.scale_est");
+        assert_close(id.rotation_rad(), 0.0, 1e-12, "id.rotation");
+        assert_eq!(id.apply(3.5, -7.25), (3.5, -7.25));
+
+        let tr = SceneMat2D {
+            tx: 12.5,
+            ty: -4.25,
+            ..SceneMat2D::identity()
+        };
+        assert!(!tr.is_identity());
+        assert_close(tr.det(), 1.0, 1e-12, "tr.det");
+        assert!(!tr.is_mirrored());
+        assert!(tr.is_conformal());
+        assert_close(tr.scale_est(), 1.0, 1e-12, "tr.scale_est");
+        let (x, y) = tr.apply(2.0, 3.0);
+        assert_close(x, 14.5, 1e-12, "tr.apply.x");
+        assert_close(y, -1.25, 1e-12, "tr.apply.y");
+    }
+
+    #[test]
+    fn rotation_preserves_conformal_and_angle() {
+        for deg in [30.0_f64, 90.0, -135.0, 180.0] {
+            let rad = deg.to_radians();
+            let r = rotation_mat(rad);
+            assert!(!r.is_identity());
+            assert_close(r.det(), 1.0, 1e-12, "rot.det");
+            assert!(!r.is_mirrored());
+            assert!(r.is_conformal());
+            assert_close(r.scale_est(), 1.0, 1e-12, "rot.scale_est");
+            // `atan2` wraps 180 deg as +PI; compare via cos/sin.
+            let got = r.rotation_rad();
+            assert_close(got.cos(), rad.cos(), 1e-12, "rot.cos");
+            assert_close(got.sin(), rad.sin(), 1e-12, "rot.sin");
+
+            let (px, py) = r.apply(4.0, -2.0);
+            let ex = 4.0 * rad.cos() + 2.0 * rad.sin();
+            let ey = 4.0 * rad.sin() - 2.0 * rad.cos();
+            assert_close(px, ex, 1e-12, "rot.apply.x");
+            assert_close(py, ey, 1e-12, "rot.apply.y");
+        }
+    }
+
+    #[test]
+    fn non_uniform_scale_metrics() {
+        let m = SceneMat2D {
+            a: 2.5,
+            b: 0.0,
+            c: 0.0,
+            d: 4.0,
+            tx: -10.0,
+            ty: 20.0,
+        };
+        assert_close(m.det(), 10.0, 1e-12, "scale.det");
+        assert!(!m.is_mirrored());
+        assert!(!m.is_conformal());
+        assert_close(m.scale_est(), 3.25, 1e-12, "scale.scale_est");
+        let (x, y) = m.apply(2.0, -3.0);
+        assert_close(x, -5.0, 1e-12, "scale.apply.x");
+        assert_close(y, 8.0, 1e-12, "scale.apply.y");
+    }
+
+    #[test]
+    fn mirror_reflection_and_double_reflection() {
+        let mx = SceneMat2D {
+            a: -1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 5.0,
+            ty: 0.0,
+        };
+        assert_close(mx.det(), -1.0, 1e-12, "mx.det");
+        assert!(mx.is_mirrored());
+        assert_close(effective_bulge(0.4, mx.is_mirrored()), -0.4, 1e-12, "bulge.mir");
+        assert_close(effective_bulge(0.4, false), 0.4, 1e-12, "bulge.nomir");
+
+        let diag = SceneMat2D {
+            a: 0.0,
+            b: 1.0,
+            c: 1.0,
+            d: 0.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        assert!(diag.is_mirrored());
+        assert_eq!(diag.apply(3.0, 7.0), (7.0, 3.0));
+
+        // Product of two reflections is a proper rotation (det > 0).
+        let composed = mx.mul(&diag);
+        assert!(!composed.is_mirrored());
+        assert_close(composed.det(), 1.0, 1e-12, "double_mirror.det");
+    }
+
+    #[test]
+    fn ocs_projection_embedded_roundtrip_and_from_insert() {
+        // +Z OCS is identity; -Z OCS mirrors X in XY projection.
+        let ocs_pos = SceneMat2D::projected(Mat4::from_ocs_arbitrary_axis(Vector3::UNIT_Z));
+        assert!(ocs_pos.is_identity());
+
+        let ocs_neg = SceneMat2D::projected(Mat4::from_ocs_arbitrary_axis(Vector3::new(0.0, 0.0, -1.0)));
+        assert!(ocs_neg.is_mirrored());
+        assert_close(ocs_neg.det(), -1.0, 1e-12, "ocs_neg.det");
+        let (nx, ny) = ocs_neg.apply(5.0, 2.0);
+        assert_close(nx, -5.0, 1e-12, "ocs_neg.x");
+        assert_close(ny, 2.0, 1e-12, "ocs_neg.y");
+
+        // Arbitrary tilted normal projection matches Mat4::to_affine2d and round-trips through embedded().
+        let tilted = Mat4::from_ocs_arbitrary_axis(Vector3::new(1.0, 2.0, 3.0));
+        let proj = SceneMat2D::projected(tilted);
+        let roundtrip = SceneMat2D::projected(proj.embedded());
+        assert_mat_close(proj, roundtrip, 1e-12, "ocs.roundtrip");
+
+        // Text rotation under -Z OCS flips the local angle across the Y axis.
+        let rot_neg = effective_text_rotation_wcs_rad(
+            &SceneMat2D::identity(),
+            Vector3::new(0.0, 0.0, -1.0),
+            30.0_f64.to_radians(),
+        );
+        assert_close(rot_neg.to_degrees(), 150.0, 1e-9, "text_rot.ocs_neg_z");
+
+        // `from_insert` matches `Mat4::from_insert_cell` for MINSERT grid with scale, rotation & base_pt.
+        let mut ins = Insert::new("BLK", Vector3::new(100.0, 50.0, 0.0));
+        ins.set_x_scale(-2.0);
+        ins.set_y_scale(3.0);
+        ins.rotation = 45.0_f64.to_radians();
+        ins.row_count = 3;
+        ins.column_count = 2;
+        ins.row_spacing = 10.0;
+        ins.column_spacing = 25.0;
+        let base_pt = (4.0, -2.0);
+        let from_ins = SceneMat2D::from_insert(&ins, base_pt, 2, 1);
+        let from_m4 = SceneMat2D::projected(Mat4::from_insert_cell(
+            &ins,
+            Vector3::new(base_pt.0, base_pt.1, 0.0),
+            2,
+            1,
+            None,
+        ));
+        assert_mat_close(from_ins, from_m4, 1e-12, "from_insert.minsert");
+        assert!(from_ins.is_mirrored());
+    }
+
+    #[test]
+    fn mul_associativity_and_point_composition() {
+        let a = SceneMat2D {
+            a: 1.5,
+            b: -0.7,
+            c: 0.4,
+            d: 2.1,
+            tx: 10.0,
+            ty: -5.5,
+        };
+        let b = rotation_mat(37.0_f64.to_radians()).mul(&SceneMat2D {
+            a: -2.0,
+            b: 0.3,
+            c: 0.0,
+            d: 0.8,
+            tx: -3.25,
+            ty: 7.75,
+        });
+        let c = SceneMat2D {
+            a: 0.6,
+            b: 1.2,
+            c: -0.9,
+            d: 1.4,
+            tx: 4.5,
+            ty: -9.0,
+        };
+
+        let left = a.mul(&b).mul(&c);
+        let right = a.mul(&b.mul(&c));
+        assert_mat_close(left, right, 1e-11, "mul.assoc");
+
+        assert_close(a.mul(&b).det(), a.det() * b.det(), 1e-11, "mul.det");
+
+        for &(x, y) in &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-3.5, 8.25)] {
+            let (bx, by) = b.apply(x, y);
+            let (abx, aby) = a.apply(bx, by);
+            let (cx, cy) = a.mul(&b).apply(x, y);
+            assert_close(cx, abx, 1e-11, "mul.apply.x");
+            assert_close(cy, aby, 1e-11, "mul.apply.y");
+        }
+    }
+}
+
 
