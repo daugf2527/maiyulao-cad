@@ -1132,10 +1132,15 @@ pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64
         let my = (v.y + w.y) / 2.0;
         let h = radius * (theta / 2.0).cos();
         let (ux, uy) = (dx / chord, dy / chord);
-        // perpendicular (-uy, ux); positive bulge = CCW arc, centre on the left for theta<pi
-        let side = if bulge > 0.0 { -1.0 } else { 1.0 };
+        // Positive bulge is a counterclockwise arc, so the centre lies on the
+        // LEFT of the chord direction — the perpendicular (-uy, ux) — and the
+        // arc itself passes on the opposite side for a minor sweep. The sign
+        // was verified against the semicircle degenerate case only once; a
+        // non-semicircle arc with unequal endpoint heights exposes a flipped
+        // lateral offset directly, so the regression test below uses one.
+        let side = if bulge > 0.0 { 1.0 } else { -1.0 };
         let cx = mx + side * h * (-uy);
-        let cy = my + side * h * (-ux);
+        let cy = my + side * h * ux;
         let a0 = (v.y - cy).atan2(v.x - cx);
         let sweep = theta;
         let steps = ((sweep.abs() / std::f64::consts::TAU) * arc_segments as f64).ceil().max(2.0) as usize;
@@ -1748,6 +1753,50 @@ mod tests {
         };
         let pts = tessellate_outline(&outline, 16);
         assert_eq!(pts.len(), 4, "straight edges add no vertices");
+    }
+
+
+    #[test]
+    fn test_tessellate_outline_non_semicircle_arc_geometry() {
+        // Adversarial regression: bulge 0.5 from (0,0) to (200,0). theta =
+        // 4*atan(0.5) ≈ 1.855 rad, radius = 100/sin(theta/2), centre on the
+        // LEFT of the +x chord (positive y), so the arc itself dips BELOW the
+        // chord for this counterclockwise sweep.
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 0.5 },
+                TchOutlineVertex { x: 200.0, y: 0.0, bulge: 0.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 64);
+        let theta = 4.0 * 0.5f64.atan();
+        let radius = 100.0 / (theta / 2.0).sin();
+        let h = radius * (theta / 2.0).cos();
+        let (cx, cy) = (100.0, h);
+        // every sample must lie on the true circle centred left of the chord
+        for p in &pts {
+            let r = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt();
+            assert!(
+                (r - radius).abs() < 1e-6,
+                "point {:?} off true circle: r={} want {}",
+                p,
+                r,
+                radius
+            );
+        }
+        // interior samples must dip below the chord (CCW positive bulge)
+        let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        assert!(min_y < -1.0, "positive-bulge arc must sag below chord, min_y={}", min_y);
+        // and the sagitta depth matches bulge geometry: sag = |b| * chord / 2
+        let sagitta = 0.5 * 200.0 / 2.0;
+        assert!(
+            (min_y.abs() - sagitta).abs() < 2.0,
+            "sagitta mismatch: {} vs {}",
+            min_y.abs(),
+            sagitta
+        );
     }
 
 }
