@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 
-fn query(path: &Path, args: &[&str]) -> Value {
+fn run_json(args: &[&str]) -> Value {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
@@ -17,19 +17,30 @@ fn query(path: &Path, args: &[&str]) -> Value {
             cmd.env_remove(key);
         }
     }
-    let out = cmd
-        .arg("query")
-        .arg(path)
-        .args(["--layout", "Model", "--no-rotate", "--json"])
-        .args(args)
-        .output()
-        .expect("run query");
+    let out = cmd.args(args).output().expect("run CLI");
     assert!(
         out.status.success(),
-        "query {args:?}: {}",
+        "CLI {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).expect("query JSON")
+    serde_json::from_slice(&out.stdout).expect("CLI JSON")
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("UTF-8 path")
+}
+
+fn query(path: &Path, args: &[&str]) -> Value {
+    let mut command = vec![
+        "query",
+        path_str(path),
+        "--layout",
+        "Model",
+        "--no-rotate",
+        "--json",
+    ];
+    command.extend_from_slice(args);
+    run_json(&command)
 }
 
 #[test]
@@ -100,5 +111,95 @@ fn exact_hatch_source_reports_only_stored_pattern_origin() {
                 "{path:?}, HATCH {handle}: {definition}"
             );
         }
+    }
+}
+
+#[test]
+fn authored_hatch_preserves_explicit_pattern_origin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let hatch = |x: i32, origin: Option<[f64; 2]>| {
+        let mut item = json!({
+            "type": "hatch",
+            "points": [[x, 0], [x + 35, 0], [x + 35, 30], [x, 30]],
+            "pattern": "ANSI31",
+            "pattern_scale": 2,
+            "pattern_angle": 17
+        });
+        if let Some(origin) = origin {
+            item["origin"] = json!(origin);
+        }
+        item
+    };
+    let origins = [Some([12.25, -3.5]), Some([0., 0.]), None];
+    let entities: Vec<_> = origins
+        .into_iter()
+        .enumerate()
+        .map(|(i, origin)| hatch(40 * i as i32, origin))
+        .collect();
+    let drawing = dir.path().join("drawing.json");
+    std::fs::write(
+        &drawing,
+        json!({"units":"mm", "entities":entities}).to_string(),
+    )
+    .unwrap();
+    for ext in ["dxf", "dwg"] {
+        let output = dir.path().join(format!("created.{ext}"));
+        let created = run_json(&[
+            "annotate",
+            "--create",
+            path_str(&drawing),
+            "-o",
+            path_str(&output),
+            "--json",
+        ]);
+        assert_eq!(created["readback_verified"], true);
+        let check = |path: &Path, handle: &str, origin: Option<[f64; 2]>| {
+            let matches = query(path, &["--source", handle]);
+            let exact = matches["entities"][0]["source_ref"]
+                .as_str()
+                .expect("exact source");
+            let result = query(path, &["--source", exact]);
+            let definition = &result["definition"];
+            assert_eq!(definition["presentation"]["pattern_name"], "ANSI31");
+            assert_eq!(definition["presentation"]["pattern_scale"], json!(2.0));
+            assert_eq!(
+                definition["pattern_lines"][0]["base_point"],
+                json!(origin.unwrap_or_default())
+            );
+            assert_eq!(
+                definition.get("pattern_origin_ocs"),
+                Some(&json!(origin)),
+                "{path:?} HATCH {handle}"
+            );
+        };
+        for (entity, origin) in created["entities"].as_array().unwrap().iter().zip(origins) {
+            check(&output, entity["handle_hex"].as_str().unwrap(), origin);
+        }
+
+        let mut added = hatch(120, Some([9., 3.5]));
+        added["op"] = json!("add");
+        let edit = dir.path().join("edit.json");
+        std::fs::write(
+            &edit,
+            json!({
+                "snapshot_version":created["snapshot_version"], "operations":[added]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let edited = dir.path().join(format!("edited.{ext}"));
+        let result = run_json(&[
+            "annotate",
+            path_str(&output),
+            "--edit",
+            path_str(&edit),
+            "-o",
+            path_str(&edited),
+            "--json",
+        ]);
+        assert_eq!(result["readback_verified"], true);
+        let handle = result["changes"][0]["handle_hex"].as_str().unwrap();
+        check(&edited, handle, Some([9., 3.5]));
     }
 }

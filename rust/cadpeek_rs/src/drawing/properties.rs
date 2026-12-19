@@ -169,7 +169,10 @@ pub(super) fn pattern(
     h.pattern = pat;
     h.set_pattern_scale(positive(scale.unwrap_or(1.), "pattern_scale")?);
     h.set_pattern_angle(angle.unwrap_or(0.).rem_euclid(360.).to_radians());
-    let [x, y] = origin.unwrap_or_default();
-    h.pattern.lines[0].base_point = Vector2::new(x, y);
+    // Keep an explicitly supplied origin (including [0, 0]) in native
+    // HATCH metadata as well as applying it to the pattern-line geometry.
+    if origin.is_some_and(|[x, y]| !h.set_pattern_origin(Vector2::new(x, y))) {
+        return Err("invalid hatch pattern origin".into());
+    }
     Ok(())
 }
