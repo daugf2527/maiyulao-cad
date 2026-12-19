@@ -1,9 +1,6 @@
 //! Resolve against a single snapshot. Drop the working copy on any error.
 use super::{batch::Batch, new_target};
-use crate::{
-    cache_version::{check_cancelled, FileVersion},
-    writeback,
-};
+use crate::{cache_version::check_cancelled, writeback};
 use acadrust::Handle;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -83,6 +80,9 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     let mut batch = Batch::new();
     batch.run(&mut working, request.operations, true)?;
     super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    // Re-check encoding on the mutated working document so edits introducing non-ASCII
+    // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
+    writeback::check_encoding(&working, dwg)?;
     let expected_changes = request
         .expected_changes
         .as_ref()
@@ -138,13 +138,15 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     let mut staged_model = BTreeSet::new();
     let mut readback_modified = BTreeSet::new();
     let mut impact = Value::Null;
-    let staged = writeback::stage_native(target, dwg, &working, |read| {
+    let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
+        .with_source(source, Some(version));
+    tx.stage_document(&working, |read| {
         super::parameters::verify(&working, read)?;
         let issues = writeback::writeback_differences(&working, read);
         if !issues.is_empty() {
             return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
         }
-        super::validation::verify_settings(&working, read)
+        writeback::verify_doc_settings(&working, read)
             .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
         for op in &batch.actions {
             op.verify(read)?;
@@ -160,28 +162,26 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         Ok(())
     })?;
     let closed_world = match &expected_changes {
-        Some(exp) => Some(super::closed_world::compare(
-            file,
-            &staged,
-            &source_model,
-            &staged_model,
-            &readback_modified,
-            exp,
-        )?),
+        Some(exp) => {
+            let staged_path = tx
+                .staged_path()
+                .ok_or_else(|| "Writeback transaction missing staged file".to_string())?;
+            Some(super::closed_world::compare(
+                file,
+                staged_path,
+                &source_model,
+                &staged_model,
+                &readback_modified,
+                exp,
+            )?)
+        }
         None => None,
     };
-    let check_source = || {
-        if !version.same_content(FileVersion::read(source, None)?) {
-            return Err("InputChanged: drawing changed before publication".into());
-        }
-        Ok(())
-    };
     let output_version = if request.dry_run {
-        check_source()?;
-        drop(staged);
+        tx.verify_source_and_abort()?;
         None
     } else {
-        Some(writeback::publish_new(staged, target, check_source)?)
+        Some(tx.commit(|| Ok(()))?)
     };
     let mut response =
         json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,

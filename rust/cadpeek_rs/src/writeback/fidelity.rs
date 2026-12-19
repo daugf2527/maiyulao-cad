@@ -171,9 +171,26 @@ fn classify_xdata_diff(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WritebackFidelityReport {
+    pub issues: Vec<String>,
+    /// Number of distinct entities in `expected` that were missing or lost properties,
+    /// geometry, attributes, dimension style overrides, or XDATA on readback.
+    pub lossy_entities_count: usize,
+}
+
 /// Compare the document after intentional changes with a fresh, uncached read.
 /// Do not use entity counts alone: losing XDATA can leave counts unchanged.
 pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<String> {
+    writeback_fidelity_report(expected, actual).issues
+}
+
+/// Detailed readback fidelity report including both human-readable issue summaries and
+/// the structured count of distinct entities that suffered loss on readback.
+pub(crate) fn writeback_fidelity_report(
+    expected: &CadDocument,
+    actual: &CadDocument,
+) -> WritebackFidelityReport {
     let mut issues = Vec::new();
     let known_handles = collect_known_handles(expected);
     if expected.version != actual.version {
@@ -310,16 +327,20 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
     let mut live_xdata_lost: Vec<String> = Vec::new();
     let mut other_xdata = 0usize;
     let mut dstyle = 0usize;
+    let mut lossy_entities_count = 0usize;
     for e in expected.entities() {
         let handle = e.common().handle;
         let Some(saved) = actual.get_entity(handle) else {
             missing.record(handle);
+            lossy_entities_count += 1;
             continue;
         };
+        let mut entity_lossy = false;
         if crate::dxftype_name(e) != crate::dxftype_name(saved)
             || !conservation::same_common(e.common(), saved.common())
         {
             common.record(handle);
+            entity_lossy = true;
         }
         let same = if let EntityType::Dimension(dim) = e {
             if let Some(name) = renumbered.get(dim.base().block_name.as_str()) {
@@ -334,10 +355,14 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
         };
         if !same {
             geometry.record(handle);
+            entity_lossy = true;
         }
         if !conservation::same_attributes(e, saved) {
             attributes.record(handle);
+            entity_lossy = true;
         }
+        let before_live = live_xdata_lost.len();
+        let before_other = other_xdata;
         classify_xdata_diff(
             &format!("entity {:X}", handle.value()),
             &e.common().extended_data,
@@ -371,13 +396,20 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
                 }
             }
         }
+        if live_xdata_lost.len() > before_live || other_xdata > before_other {
+            entity_lossy = true;
+        }
         if let (EntityType::Dimension(a), EntityType::Dimension(b)) = (e, saved) {
             if a.base().style_name != b.base().style_name
                 || crate::dimensions_scale::resolve_dim_style_overrides(expected, a)
                     != crate::dimensions_scale::resolve_dim_style_overrides(actual, b)
             {
                 dstyle += 1;
+                entity_lossy = true;
             }
+        }
+        if entity_lossy {
+            lossy_entities_count += 1;
         }
     }
     missing.report("missing_entities", &mut issues);
@@ -457,5 +489,87 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
             dangling_xdata.len()
         ));
     }
-    issues
+    WritebackFidelityReport {
+        issues,
+        lossy_entities_count,
+    }
+}
+
+/// Verify document-level settings (point display, wipeout frame, dimension style metrics,
+/// paper-space layout plot configuration, and viewport parameters) survived writeback intact.
+/// Shared by `drawing::create`, `drawing::edit`, and `health_annotate` readback verification.
+pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) -> Result<(), String> {
+    use acadrust::objects::ObjectType;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
+    if expected.header.point_display_mode != actual.header.point_display_mode
+        || !near(
+            expected.header.point_display_size,
+            actual.header.point_display_size,
+        )
+    {
+        return Err("point display settings changed".into());
+    }
+    if expected.wipeout_frame() != actual.wipeout_frame() {
+        return Err("wipeout frame setting changed".into());
+    }
+    for style in expected.dim_styles.iter() {
+        let saved = actual
+            .dim_styles
+            .get(&style.name)
+            .ok_or("missing dimension style")?;
+        if !near(style.dimtxt, saved.dimtxt)
+            || !near(style.dimasz, saved.dimasz)
+            || !near(style.dimtsz, saved.dimtsz)
+            || !near(style.dimexe, saved.dimexe)
+            || !near(style.dimexo, saved.dimexo)
+            || !near(style.dimgap, saved.dimgap)
+            || style.dimdec != saved.dimdec
+            || style.dimadec != saved.dimadec
+        {
+            return Err(format!("dimension style changed: {}", style.name));
+        }
+    }
+    for obj in expected.objects.values() {
+        if let ObjectType::Layout(l) = obj {
+            if l.viewports.is_empty() {
+                continue;
+            }
+            let saved = actual
+                .objects
+                .values()
+                .find_map(|o| match o {
+                    ObjectType::Layout(v) if v.name == l.name => Some(v),
+                    _ => None,
+                })
+                .ok_or("layout missing")?;
+            if !near(l.paper_width, saved.paper_width)
+                || !near(l.paper_height, saved.paper_height)
+                || l.plot_paper_units != saved.plot_paper_units
+                || l.plot_type != saved.plot_type
+                || l.plot_rotation != saved.plot_rotation
+                || l.plot_style_sheet != saved.plot_style_sheet
+                || l.plot_flags.print_lineweights != saved.plot_flags.print_lineweights
+                || l.plot_flags.plot_plot_styles != saved.plot_flags.plot_plot_styles
+                || !near(l.plot_origin_x, saved.plot_origin_x)
+                || !near(l.plot_origin_y, saved.plot_origin_y)
+                || !near(l.plot_scale_numerator, saved.plot_scale_numerator)
+                || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
+                || l.block_record != saved.block_record
+            {
+                return Err(format!("layout settings changed: {}", l.name));
+            }
+        }
+    }
+    for e in expected
+        .entities()
+        .filter(|e| matches!(e, EntityType::Viewport(_)))
+    {
+        let saved = actual
+            .get_entity(e.common().handle)
+            .ok_or("viewport missing")?;
+        if !conservation::same_payload(e, saved) {
+            return Err("viewport changed".into());
+        }
+    }
+    Ok(())
 }

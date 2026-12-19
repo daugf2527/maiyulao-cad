@@ -18,7 +18,7 @@ use crate::{
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
     TextItem, TitleBlockInfo,
 };
-use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle, Vector3};
+use acadrust::{CadDocument, DxfVersion, EntityType, Handle, Vector3};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -3220,13 +3220,45 @@ pub fn export_frames_unified_with_cad_rs(
         if sub_doc.version < DxfVersion::AC1021 {
             sub_doc.version = DxfVersion::AC1027;
         }
-        for &dh in &doomed_handles {
+        // Preserve non-layout block definitions referenced by kept inserts while pruning all
+        // top-level entities outside the frame (active layout, other layouts, orphan entities)
+        // and any UnknownEntity that did not fall into this frame.
+        let layout_br_handles: HashSet<Handle> = crate::collect_layouts(&sub_doc)
+            .into_iter()
+            .map(|(_, h)| h)
+            .collect();
+        let mut block_def_br_handles: HashSet<Handle> = HashSet::new();
+        let mut block_def_ent_handles: HashSet<Handle> = HashSet::new();
+        for br in sub_doc.block_records.iter() {
+            if !layout_br_handles.contains(&br.handle)
+                && !br.is_model_space()
+                && !br.is_paper_space()
+            {
+                block_def_br_handles.insert(br.handle);
+                block_def_ent_handles.extend(br.entity_handles.iter().copied());
+            }
+        }
+        let mut doomed_set: HashSet<Handle> = doomed_handles.iter().copied().collect();
+        for e in sub_doc.entities() {
+            let h = e.common().handle;
+            if keep_handles.contains(&h) {
+                continue;
+            }
+            let in_block_def = block_def_ent_handles.contains(&h)
+                || block_def_br_handles.contains(&e.common().owner_handle);
+            if !in_block_def || matches!(e, EntityType::Unknown(_)) {
+                doomed_set.insert(h);
+            }
+        }
+        for &dh in &doomed_set {
             sub_doc.remove_entity(dh);
         }
+        crate::writeback::purge_dangling_handles(&mut sub_doc, &doomed_set);
         for br in sub_doc.block_records.iter_mut() {
             if br.handle == active_br_h {
                 br.entity_handles.retain(|h| keep_handles.contains(h));
-                break;
+            } else if layout_br_handles.contains(&br.handle) {
+                br.entity_handles.retain(|h| !doomed_set.contains(h));
             }
         }
         if ext_min.0.is_finite() && ext_min.1.is_finite() && ext_max.0.is_finite() && ext_max.1.is_finite() {
@@ -3241,21 +3273,24 @@ pub fn export_frames_unified_with_cad_rs(
             }
         }
 
-        let write_res = if is_dwg {
-            crate::health_annotate::sanitize_doc_for_dwg_write(&mut sub_doc);
-            DwgWriter::write_to_file(&out_file, &sub_doc).map_err(|e| format!("dwg: {e}"))
-        } else {
-            DxfWriter::new(&sub_doc)
-                .write_to_file(&out_file)
-                .map_err(|e| format!("dxf: {e}"))
-        };
+        if is_dwg {
+            crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
+        }
+        let write_res = crate::writeback::publish_document_checked(
+            &out_file,
+            is_dwg,
+            crate::writeback::PublishMode::Replace,
+            Some(crate::writeback::SourceGuard {
+                path: Path::new(path_str),
+                version: None,
+            }),
+            &sub_doc,
+            |_reread| Ok(()),
+        );
 
         let (cad_path, err_opt) = match write_res {
-            Ok(()) => (Some(out_file_str), None),
-            Err(e) => {
-                let _ = fs::remove_file(&out_file);
-                (None, Some(e))
-            }
+            Ok(_) => (Some(out_file_str), None),
+            Err(e) => (None, Some(e)),
         };
 
         if let Some(existing) = outcome.items.get_mut(idx) {

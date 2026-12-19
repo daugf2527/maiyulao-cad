@@ -86,12 +86,13 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     });
     let (doc, batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
     let dwg = format == "dwg";
-    let version = crate::writeback::save_new(
+    let version = crate::writeback::publish_document_checked(
         target,
         dwg,
+        crate::writeback::PublishMode::CreateNew,
+        None,
         &doc,
         |read| validation::verify(&doc, read),
-        || Ok(()),
     )?;
     result["snapshot_version"] = json!(version);
     let entities = batch.entities(&doc);

@@ -1,15 +1,66 @@
-//! Staging, validation and publication for native drawing writers.
+//! Unified staging, preflight, fidelity validation, and atomic publication gate for all
+//! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
 mod conservation;
 mod fidelity;
 mod preflight;
 pub(crate) mod references;
+
+pub(crate) use conservation::{
+    same_attributes, same_common, same_entity_geometry, same_review, same_spline_shape,
+};
+pub(crate) use fidelity::{
+    verify_doc_settings, writeback_differences, writeback_fidelity_report,
+};
+pub(crate) use preflight::{
+    check_encoding, prepare_document_for_write, purge_dangling_handles, PreflightOptions,
+};
+pub use preflight::sanitize_doc_for_dwg_write;
 pub(crate) use references::check_references;
-pub(crate) use preflight::{inspect_dwg_write_losses, check_encoding};
+
+pub(crate) fn same_geometry_payload(
+    a: &acadrust::EntityType,
+    b: &acadrust::EntityType,
+) -> bool {
+    conservation::same_payload(a, b)
+}
+
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
-pub(crate) use conservation::{same_attributes, same_common, same_review, same_spline_shape};
-pub(crate) fn same_geometry_payload(a:&acadrust::EntityType,b:&acadrust::EntityType)->bool{conservation::same_payload(a,b)}
-pub(crate) use fidelity::writeback_differences;
 use std::{fs, path::Path};
+
+/// Per-target publication locks keyed by canonicalized parent + file name so concurrent
+/// writers targeting the same output path serialize cleanly without corrupting targets or
+/// racing on permissions/replace.
+static WRITEBACK_LOCKS: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
+
+fn normalized_target_lock_key(target: &Path) -> String {
+    let mut cur = target;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        let parent = cur.parent().unwrap_or(Path::new(""));
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(mut base) = parent_dir.canonicalize() {
+            base.push(name);
+            for seg in tail.iter().rev() {
+                base.push(seg);
+            }
+            return base.to_string_lossy().into_owned();
+        }
+        tail.push(name);
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+    }
+    target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
 
 pub(crate) fn same_target_path(input: &Path, output: &Path) -> bool {
     if input == output {
@@ -73,6 +124,162 @@ pub(crate) fn enforce_writeback_publication_gate(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishMode {
+    /// Atomically replace an existing non-source target (e.g. `annotate`, `batch_frames`).
+    Replace,
+    /// Atomically publish only to a brand-new path (`persist_noclobber_with_umask`).
+    CreateNew,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceGuard<'a> {
+    pub path: &'a Path,
+    pub version: Option<crate::cache_version::FileVersion>,
+}
+
+/// Unified writeback transaction: stages a native DWG/DXF into a sibling temp file,
+/// calls `flush` + `sync_all`, rereads with zero `probe` errors, runs caller verification,
+/// serializes publication per canonical target path under `WRITEBACK_LOCKS` (supporting
+/// request cancellation), enforces `same_target_path` / source version invariants, applies
+/// umask permissions without following symlinks, and atomically publishes.
+///
+/// Dropping an uncommitted transaction deletes the staged temp file without touching `target`.
+pub(crate) struct WritebackTransaction<'a> {
+    target: &'a Path,
+    is_dwg: bool,
+    mode: PublishMode,
+    source: Option<SourceGuard<'a>>,
+    staged: Option<tempfile::TempPath>,
+}
+
+impl<'a> WritebackTransaction<'a> {
+    pub(crate) fn new(target: &'a Path, is_dwg: bool, mode: PublishMode) -> Self {
+        Self {
+            target,
+            is_dwg,
+            mode,
+            source: None,
+            staged: None,
+        }
+    }
+
+    pub(crate) fn with_source(
+        mut self,
+        path: &'a Path,
+        version: Option<crate::cache_version::FileVersion>,
+    ) -> Self {
+        self.source = Some(SourceGuard { path, version });
+        self
+    }
+
+    pub(crate) fn staged_path(&self) -> Option<&Path> {
+        self.staged.as_deref()
+    }
+
+    fn verify_source_invariant(&self) -> Result<(), String> {
+        let Some(src) = self.source else {
+            return Ok(());
+        };
+        if same_target_path(src.path, self.target) {
+            return Err("InputChanged: refusing to overwrite source drawing".into());
+        }
+        if let Some(expected_ver) = src.version {
+            let current = crate::cache_version::FileVersion::read(src.path, None)?;
+            if !expected_ver.same_content(current) {
+                return Err("InputChanged: original drawing changed during writeback".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_with_writer(
+        &mut self,
+        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(src) = self.source {
+            if same_target_path(src.path, self.target) {
+                return Err("Refusing to overwrite original CAD file".into());
+            }
+        }
+        let path = stage_drawing(self.target, self.is_dwg, write, verify)?;
+        self.staged = Some(path);
+        Ok(())
+    }
+
+    pub(crate) fn stage_document(
+        &mut self,
+        doc: &CadDocument,
+        verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let is_dwg = self.is_dwg;
+        self.stage_with_writer(
+            |writer| {
+                if is_dwg {
+                    DwgWriter::write_to_writer(writer, doc).map_err(|e| format!("DWG writer: {e}"))
+                } else {
+                    DxfWriter::new(doc)
+                        .write_to_writer(writer)
+                        .map_err(|e| format!("DXF writer: {e}"))
+                }
+            },
+            verify,
+        )
+    }
+
+    pub(crate) fn verify_source_and_abort(mut self) -> Result<(), String> {
+        self.verify_source_invariant()?;
+        self.staged.take();
+        Ok(())
+    }
+
+    pub(crate) fn commit(
+        mut self,
+        before_publish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<String, String> {
+        let Some(staged) = self.staged.take() else {
+            return Err("Writeback transaction has no staged file to commit".into());
+        };
+        match self.mode {
+            PublishMode::Replace => {
+                let key = normalized_target_lock_key(self.target);
+                let lock = WRITEBACK_LOCKS.acquire(&key);
+                let _guard = crate::cache_version::wait_for_key(&lock)?;
+                let token = crate::cache_version::FileVersion::read(&staged, None)?.token();
+                self.verify_source_invariant()?;
+                before_publish()?;
+                crate::cache_version::check_cancelled()?;
+                crate::cache_version::persist_temp_path_with_umask(staged, self.target)
+                    .map_err(|e| format!("Annotation replace failed: {}", e.error))?;
+                Ok(token)
+            }
+            PublishMode::CreateNew => publish_new(staged, self.target, || {
+                self.verify_source_invariant()?;
+                before_publish()
+            }),
+        }
+    }
+}
+
+/// Single-call checked writeback gate used by all native CAD writers.
+pub(crate) fn publish_document_checked(
+    target: &Path,
+    is_dwg: bool,
+    mode: PublishMode,
+    source: Option<SourceGuard<'_>>,
+    doc: &CadDocument,
+    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut tx = WritebackTransaction::new(target, is_dwg, mode);
+    if let Some(src) = source {
+        tx = tx.with_source(src.path, src.version);
+    }
+    tx.stage_document(doc, verify)?;
+    tx.commit(|| Ok(()))
+}
+
+#[cfg(test)]
 pub(crate) fn publish_annotation(
     source: &Path,
     version: crate::cache_version::FileVersion,
@@ -81,14 +288,10 @@ pub(crate) fn publish_annotation(
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
     verify: impl FnOnce(&CadDocument) -> Result<(), String>,
 ) -> Result<(), String> {
-    use crate::cache_version::{check_cancelled, FileVersion};
-    let path = stage_drawing(target, is_dwg, write, verify)?;
-    if !version.same_content(FileVersion::read(source, None)?) || same_target_path(source, target) {
-        return Err("InputChanged: original drawing changed during annotation".into());
-    }
-    check_cancelled()?;
-    crate::cache_version::persist_temp_path_with_umask(path, target)
-        .map_err(|e| format!("Annotation replace failed: {}", e.error))
+    let mut tx = WritebackTransaction::new(target, is_dwg, PublishMode::Replace)
+        .with_source(source, Some(version));
+    tx.stage_with_writer(write, verify)?;
+    tx.commit(|| Ok(())).map(|_| ())
 }
 
 pub(crate) fn stage_drawing(
@@ -137,49 +340,18 @@ pub(crate) fn stage_drawing(
     Ok(path)
 }
 
-/// Both creation and editing publish only to a new path, even if another writer wins a race.
-pub(crate) fn save_new(
-    target: &Path,
-    dwg: bool,
-    doc: &CadDocument,
-    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-    check_source: impl FnOnce() -> Result<(), String>,
-) -> Result<String, String> {
-    let path = stage_native(target, dwg, doc, verify)?;
-    publish_new(path, target, check_source)
-}
-
-pub(crate) fn stage_native(
-    target: &Path,
-    dwg: bool,
-    doc: &CadDocument,
-    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-) -> Result<tempfile::TempPath, String> {
-    stage_drawing(
-        target,
-        dwg,
-        |writer| {
-            if dwg {
-                DwgWriter::write_to_writer(writer, doc).map_err(|e| e.to_string())
-            } else {
-                DxfWriter::new(doc)
-                    .write_to_writer(writer)
-                    .map_err(|e| e.to_string())
-            }
-        },
-        verify,
-    )
-}
-
 pub(crate) fn publish_new(
     path: tempfile::TempPath,
     target: &Path,
     check_source: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
+    let key = normalized_target_lock_key(target);
+    let lock = WRITEBACK_LOCKS.acquire(&key);
+    let _guard = crate::cache_version::wait_for_key(&lock)?;
     let token = crate::cache_version::FileVersion::read(&path, None)?.token();
     check_source()?;
     crate::cache_version::check_cancelled()?;
-    path.persist_noclobber(target)
+    crate::cache_version::persist_noclobber_with_umask(path, target)
         .map_err(|e| format!("Drawing publication failed: {}", e.error))?;
     Ok(token)
 }

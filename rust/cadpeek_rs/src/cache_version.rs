@@ -380,16 +380,33 @@ impl KeyLocks {
     }
 }
 
-/// Apply standard umask-derived permissions (or preserve existing target permissions on overwrite)
-/// before atomically persisting a `tempfile::TempPath` (which `tempfile` creates as `0600` on Unix).
-#[cfg(unix)]
-fn apply_publish_permissions(tmp_path: &Path, target: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(target)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or_else(|| 0o666 & !process_umask_unix());
-    let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(mode));
+/// Apply standard umask-derived permissions (or preserve existing regular target permissions on
+/// overwrite) without following symlinks at either `tmp_path` or `target`, before atomically
+/// persisting a `tempfile::TempPath` (which `tempfile` creates as `0600` on Unix).
+pub(crate) fn apply_publish_permissions_nofollow(tmp_path: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Never follow a symlink at tmp_path; only chmod regular staging files.
+        let Ok(tmp_meta) = fs::symlink_metadata(tmp_path) else {
+            return;
+        };
+        if !tmp_meta.file_type().is_file() {
+            return;
+        }
+        // Inspect target with symlink_metadata (lstat) so symlinks are never followed and
+        // symlink mode bits (0777) are never copied onto the published file.
+        let mode = fs::symlink_metadata(target)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or_else(|| 0o666 & !process_umask_unix());
+        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (tmp_path, target);
+    }
 }
 
 #[cfg(unix)]
@@ -411,9 +428,16 @@ pub(crate) fn persist_temp_path_with_umask(
     tmp: tempfile::TempPath,
     target: &Path,
 ) -> Result<(), tempfile::PathPersistError> {
-    #[cfg(unix)]
-    apply_publish_permissions(tmp.as_ref(), target);
+    apply_publish_permissions_nofollow(tmp.as_ref(), target);
     tmp.persist(target)
+}
+
+pub(crate) fn persist_noclobber_with_umask(
+    tmp: tempfile::TempPath,
+    target: &Path,
+) -> Result<(), tempfile::PathPersistError> {
+    apply_publish_permissions_nofollow(tmp.as_ref(), target);
+    tmp.persist_noclobber(target)
 }
 
 pub(crate) fn persist_named_temp_with_umask(

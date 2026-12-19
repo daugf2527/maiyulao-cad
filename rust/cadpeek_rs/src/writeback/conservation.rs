@@ -1,7 +1,10 @@
 //! Compare logical CAD fields across a DWG/DXF round trip. Storage caches,
 //! generated references and DWG-only flags cannot be compared byte-for-byte.
-use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline};
-use acadrust::{EntityType, Handle, Vector3};
+use acadrust::entities::{
+    hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline,
+    TextHorizontalAlignment, TextVerticalAlignment,
+};
+use acadrust::{CadDocument, EntityType, Handle, Vector3};
 
 #[derive(Default)]
 pub(super) struct Changes {
@@ -26,6 +29,17 @@ pub(super) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+pub(super) fn close_tol(a: f64, b: f64, rel: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= rel * a.abs().max(b.abs()).max(1.0)
+}
+
+fn same_angle(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && close_tol((a - b).sin(), 0.0, 1e-10)
+        && (a - b).cos() > 0.0
 }
 
 struct Readback(f64);
@@ -169,7 +183,7 @@ fn same_mtext(a: &MText, b: &MText) -> bool {
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
-        && close(a.rotation, b.rotation)
+        && same_angle(a.rotation, b.rotation)
         && close(a.rectangle_width, b.rectangle_width)
 }
 
@@ -353,15 +367,20 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 })
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
+            let default_align = x.horizontal_alignment == TextHorizontalAlignment::Left
+                && x.vertical_alignment == TextVerticalAlignment::Baseline;
             same_review(a, b)
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
                 && match (x.alignment_point, y.alignment_point) {
-                    (Some(p), Some(q)) => near(p,q),
+                    (Some(p), Some(q)) => near(p, q),
                     (None, None) => true,
-                    _ => false,
+                    (None, Some(_)) => default_align,
+                    (Some(_), None) => false,
                 }
                 && close(x.thickness, y.thickness)
                 && near(x.normal, y.normal)
-                && close(x.rotation, y.rotation)
+                && same_angle(x.rotation, y.rotation)
         }
         (EntityType::MText(x), EntityType::MText(y)) => same_mtext(x, y),
         (EntityType::Body(x), EntityType::Body(y)) => same_acis(&x.acis_data, &y.acis_data),
@@ -474,8 +493,73 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                     x.control_points == y.control_points && x.knots == y.knots
                 }
         }
+        (EntityType::Wipeout(x), EntityType::Wipeout(y)) => {
+            let pt = |p: Vector3, q: Vector3| {
+                close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
+            };
+            let norm = |w: &acadrust::entities::Wipeout| {
+                let mut vs = w.world_boundary_vertices();
+                if let &[first, .., last] = vs.as_slice() {
+                    if pt(first, last) {
+                        vs.pop();
+                    }
+                }
+                vs
+            };
+            let vx = norm(x);
+            let vy = norm(y);
+            vx.len() == vy.len()
+                && x.clip_type == y.clip_type
+                && x.flags == y.flags
+                && vx.iter().zip(&vy).all(|(p, q)| pt(*p, *q))
+        }
+        (EntityType::Viewport(x), EntityType::Viewport(y)) => {
+            let pt = |p: Vector3, q: Vector3| {
+                close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
+            };
+            x.id == y.id
+                && x.is_locked() == y.is_locked()
+                && pt(x.center, y.center)
+                && close_tol(x.width, y.width, 1e-10)
+                && close_tol(x.height, y.height, 1e-10)
+                && pt(x.view_center, y.view_center)
+                && close_tol(x.view_height, y.view_height, 1e-10)
+        }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// Compare entity geometry and attributes across documents, allowing DWG writers to
+/// renumber anonymous `*D` dimension display blocks as long as their persistent block
+/// record handle matches.
+pub(crate) fn same_entity_geometry(
+    expected: &CadDocument,
+    actual: &CadDocument,
+    a: &EntityType,
+    b: &EntityType,
+) -> bool {
+    if !same_attributes(a, b) {
+        return false;
+    }
+    if let (EntityType::Dimension(x), EntityType::Dimension(y)) = (a, b) {
+        let same_block_handle = expected
+            .block_records
+            .get(&x.base().block_name)
+            .zip(actual.block_records.get(&y.base().block_name))
+            .is_some_and(|(br_a, br_b)| br_a.handle == br_b.handle);
+        if !same_block_handle {
+            return false;
+        }
+        if x.base().style_name != y.base().style_name {
+            return false;
+        }
+        if x.base().block_name != y.base().block_name {
+            let mut normalized = x.clone();
+            normalized.base_mut().block_name = y.base().block_name.clone();
+            return same_payload(&EntityType::Dimension(normalized), b);
+        }
+    }
+    same_payload(a, b)
 }
 
 #[cfg(test)]

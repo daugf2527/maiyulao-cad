@@ -80,6 +80,8 @@ pub struct PdfPageInfo {
 pub struct PdfExportOutcome {
     pub ok: bool,
     pub out_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
     pub pages: Vec<PdfPageInfo>,
     pub total_pages: usize,
     pub size_kb: f64,
@@ -92,6 +94,28 @@ pub struct PdfExportOutcome {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+}
+
+/// Top-level `bbox` matching `RenderOutcome::bbox`: exact page bbox for single-page PDFs,
+/// union bbox when all pages share one coordinate space (split frames on one layout), or
+/// `None` when pages span distinct layouts (`--layout all`, where per-page `pages[i].bbox`
+/// carries each layout's coordinate extents).
+fn summary_pdf_bbox(pages: &[PdfPageInfo]) -> Option<[f64; 4]> {
+    let first = pages.first()?;
+    if pages.len() == 1 {
+        return Some(first.bbox);
+    }
+    if pages.iter().any(|p| p.layout != first.layout) {
+        return None;
+    }
+    let mut b = first.bbox;
+    for p in &pages[1..] {
+        b[0] = b[0].min(p.bbox[0]);
+        b[1] = b[1].min(p.bbox[1]);
+        b[2] = b[2].max(p.bbox[2]);
+        b[3] = b[3].max(p.bbox[3]);
+    }
+    Some(crate::round_bbox4_like_inspect(b))
 }
 
 #[derive(Clone, Copy)]
@@ -1840,10 +1864,12 @@ pub fn export_pdf_options(
     if let Some(mg) = &missing_glyphs {
         degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
     }
+    let bbox = summary_pdf_bbox(&pages);
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
+        bbox,
         pages,
         total_pages,
         size_kb,
@@ -1979,10 +2005,12 @@ pub fn export_pdf_frames(
     if let Some(mg) = &missing_glyphs {
         degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
     }
+    let bbox = summary_pdf_bbox(&pages);
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
+        bbox,
         pages,
         total_pages,
         size_kb,
@@ -2064,10 +2092,12 @@ pub fn export_diff_redline_pdf(
     );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
     let missing_glyphs = info.missing_glyphs.clone();
+    let bbox = Some(info.bbox);
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
+        bbox,
         pages: vec![info],
         total_pages: 1,
         size_kb,

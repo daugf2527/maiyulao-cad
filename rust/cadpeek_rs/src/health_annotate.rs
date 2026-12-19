@@ -13,8 +13,7 @@ use crate::{
 use acadrust::entities::ExtendedEntityData;
 use acadrust::objects::ObjectType;
 use acadrust::{
-    CadDocument, Color, DwgWriter, DxfVersion, DxfWriter, EntityType, Layer, Line, LwPolyline,
-    Text, Vector2, Vector3,
+    CadDocument, Color, EntityType, Layer, Line, LwPolyline, Text, Vector2, Vector3,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -22,7 +21,14 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::path::Path;
 
-use crate::writeback::{inspect_dwg_write_losses, same_target_path, publish_annotation, writeback_differences, enforce_writeback_publication_gate, same_review};
+pub use crate::writeback::sanitize_doc_for_dwg_write;
+use crate::writeback::{
+    enforce_writeback_publication_gate, prepare_document_for_write, publish_document_checked,
+    same_review, same_target_path, verify_doc_settings, writeback_fidelity_report,
+    PreflightOptions, PublishMode, SourceGuard,
+};
+#[cfg(test)]
+use crate::writeback::{publish_annotation, writeback_differences};
 
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
@@ -820,6 +826,8 @@ pub struct AnnotateReviewOutcome {
     #[serde(default)]
     pub omitted_arch_records: usize,
     #[serde(default)]
+    pub lossy_entities_count: usize,
+    #[serde(default)]
     pub write_warnings: Vec<String>,
     #[serde(default)]
     pub degraded: bool,
@@ -1046,57 +1054,6 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
     }
 }
 
-/// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
-/// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
-/// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
-/// references from parent `Dictionary` objects and `BlockRecord` entity lists.
-pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
-    use acadrust::objects::ObjectType;
-    use std::collections::HashSet;
-
-    let ver = doc.version;
-    let (bad_entities, bad_objects) = inspect_dwg_write_losses(doc, ver);
-
-    let mut warnings: Vec<String> = Vec::new();
-    let total_omitted = bad_entities.len() + bad_objects.len();
-
-    if !bad_entities.is_empty() {
-        let doomed: HashSet<acadrust::Handle> = bad_entities.iter().map(|(h, _)| *h).collect();
-        for (h, reason) in &bad_entities {
-            doc.remove_entity(*h);
-            if warnings.len() < 20 {
-                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
-            }
-        }
-        for br in doc.block_records.iter_mut() {
-            br.entity_handles.retain(|h| !doomed.contains(h));
-        }
-    }
-
-    if !bad_objects.is_empty() {
-        let doomed_objs: HashSet<acadrust::Handle> = bad_objects.iter().map(|(h, _)| *h).collect();
-        for (h, reason) in &bad_objects {
-            doc.objects.remove(h);
-            if warnings.len() < 20 {
-                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
-            }
-        }
-        for obj in doc.objects.values_mut() {
-            if let ObjectType::Dictionary(dict) = obj {
-                dict.entries.retain(|(_, target_h)| !doomed_objs.contains(target_h));
-            }
-        }
-    }
-
-    if total_omitted > 20 {
-        warnings.push(format!(
-            "... and {} more omitted custom/unknown record(s) for DWG {ver:?}",
-            total_omitted - 20
-        ));
-    }
-    (total_omitted, warnings)
-}
-
 /// Verify all three generated entities and the layout where they were written.
 fn verify_review_entities(
     expected: &CadDocument,
@@ -1239,7 +1196,6 @@ pub fn annotate_review_dxf_with_strict_opts(
         crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
-    let orig_version = doc.version;
 
     let layout_arg = if layout.trim().is_empty() {
         "auto"
@@ -1377,170 +1333,77 @@ pub fn annotate_review_dxf_with_strict_opts(
 
     let has_non_ascii_note = !target_layer.is_ascii()
         || placements.iter().any(|p| !p.message.is_ascii());
-    let needs_version_upgrade = doc.version == DxfVersion::Unknown
-        || (doc.version < DxfVersion::AC1021 && has_non_ascii_note);
+    let preflight = prepare_document_for_write(
+        &mut doc,
+        out_p,
+        PreflightOptions {
+            is_dwg_out,
+            has_non_ascii_additions: has_non_ascii_note,
+            allow_lossy_dwg,
+            strict_lossless,
+        },
+        &mut degraded_reasons,
+    )?;
+    let omitted_arch_records = preflight.omitted_arch_records;
+    let mut write_warnings = preflight.write_warnings;
+    let mut lossy_entities_count = preflight.omitted_entities_count;
 
-    let (omitted_arch_records, mut write_warnings) = if is_dwg_out {
-        let target_ver = if needs_version_upgrade {
-            DxfVersion::AC1027
-        } else {
-            doc.version
-        };
-        let (bad_ents, bad_objs) = inspect_dwg_write_losses(&doc, target_ver);
-        let would_omit = bad_ents.len() + bad_objs.len();
-        let mut loss_reasons: Vec<String> = Vec::new();
-        if needs_version_upgrade {
-            loss_reasons.push(format!(
-                "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
-            ));
-        }
-        if would_omit > 0 {
-            loss_reasons.push(format!(
-                "dwg_omitted_custom_records({would_omit})"
-            ));
-        }
-        if !loss_reasons.is_empty() && (!allow_lossy_dwg || strict_lossless) {
-            let code = if strict_lossless {
-                "LOSSY_WRITE_REFUSED"
-            } else {
-                "LOSSY_DWG_WRITE_REFUSED"
-            };
-            return Err(format!(
-                "{code}: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
-                out_p.display(),
-                loss_reasons.join(", ")
-            ));
-        }
-        if needs_version_upgrade {
-            doc.version = target_ver;
-        }
-        let (omitted_cnt, warnings) = if would_omit > 0 {
-            sanitize_doc_for_dwg_write(&mut doc)
-        } else {
-            (0, Vec::new())
-        };
-        if !loss_reasons.is_empty() {
-            degraded_reasons.extend(loss_reasons);
-        }
-        (omitted_cnt, warnings)
-    } else {
-        if needs_version_upgrade {
-            if strict_lossless {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
-                    out_p.display()
-                ));
-            }
-            doc.version = DxfVersion::AC1027;
-        }
-        let writer = DxfWriter::new(&doc);
-        let omissions = writer.omitted_architecture_records();
-        let proxy_subs = writer.proxy_format_substitutions();
-        let omitted_count = omissions.len();
-        if strict_lossless && (omitted_count > 0 || !proxy_subs.is_empty()) {
-            let mut loss_reasons = Vec::new();
-            if omitted_count > 0 {
-                loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
-            }
-            if !proxy_subs.is_empty() {
-                loss_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
-            }
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would be lossy ({}).",
-                out_p.display(),
-                loss_reasons.join(", ")
-            ));
-        }
-        let mut warnings: Vec<String> = omissions
-            .iter()
-            .take(20)
-            .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
-            .collect();
-        if omitted_count > 20 {
-            warnings.push(format!(
-                "... and {} more omitted architecture/custom record(s)",
-                omitted_count - 20
-            ));
-        }
-        if !proxy_subs.is_empty() {
-            degraded_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
-            warnings.extend(
-                proxy_subs
-                    .iter()
-                    .take(20)
-                    .map(|om| format!("Substituted {} (handle {}): {}", om.name, om.handle, om.reason)),
-            );
-        }
-        (omitted_count, warnings)
-    };
-
-    if !is_dwg_out && doc.version != orig_version {
-        let reason = format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version);
-        degraded_reasons.push(reason.clone());
-        write_warnings.push(reason);
-    }
-    if !is_dwg_out && omitted_arch_records > 0 {
-        degraded_reasons.push(format!("dxf_omitted_custom_records({omitted_arch_records})"));
-    }
-    if is_dwg_out {
-        let diagnostics = DwgWriter::write_diagnostics(&doc);
-        if !diagnostics.is_empty() {
-            degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
-            write_warnings.extend(
-                diagnostics
-                    .iter()
-                    .take(20)
-                    .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)),
-            );
-        }
-    }
-    // Pre-write fast gate: avoid staging/writing when strict_lossless already detected pre-write loss
-    if strict_lossless && !degraded_reasons.is_empty() {
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
-            out_p.display(),
-            degraded_reasons.join("; ")
-        ));
-    }
     let target_layout = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(in_p))
         .decode_text(&raw_layout, "");
-    publish_annotation(in_p, source_version, out_p, is_dwg_out, |file| {
-        if is_dwg_out {
-            DwgWriter::write_to_writer(file, &doc).map_err(|e| format!("DWG writer: {e}"))
-        } else {
-            DxfWriter::new(&doc).write_to_writer(file).map_err(|e| format!("DXF writer: {e}"))
-        }
-    }, |reread| {
-        verify_review_entities(&doc, reread, &review_handles, &target_layer, &raw_layout)?;
-        if !xref_status.is_empty() {
-            let saved_refs = crate::fidelity_ext::collect_xref_status_rs(reread, out_p);
-            let changed_refs = xref_status.iter().filter(|a| {
-                !saved_refs.iter().any(|b| {
-                    a.block_name == b.block_name && a.resolved_path == b.resolved_path
-                        && a.blocked_by_sandbox == b.blocked_by_sandbox
-                })
-            }).count();
-            if changed_refs > 0 {
-                degraded_reasons.push(format!("writeback_xref_resolution_changed({changed_refs})"));
+    publish_document_checked(
+        out_p,
+        is_dwg_out,
+        PublishMode::Replace,
+        Some(SourceGuard {
+            path: in_p,
+            version: Some(source_version),
+        }),
+        &doc,
+        |reread| {
+            verify_review_entities(&doc, reread, &review_handles, &target_layer, &raw_layout)?;
+            if !xref_status.is_empty() {
+                let saved_refs = crate::fidelity_ext::collect_xref_status_rs(reread, out_p);
+                let changed_refs = xref_status
+                    .iter()
+                    .filter(|a| {
+                        !saved_refs.iter().any(|b| {
+                            a.block_name == b.block_name
+                                && a.resolved_path == b.resolved_path
+                                && a.blocked_by_sandbox == b.blocked_by_sandbox
+                        })
+                    })
+                    .count();
+                if changed_refs > 0 {
+                    degraded_reasons
+                        .push(format!("writeback_xref_resolution_changed({changed_refs})"));
+                }
             }
-        }
-        let issues = writeback_differences(&doc, reread);
-        if !issues.is_empty() {
-            degraded_reasons.push("writeback_metadata_changed".into());
-            write_warnings.extend(issues.iter().cloned());
-        }
-        // Single centralized publication decision BEFORE `persist(out_p)`:
-        // any fidelity degradation (XREF resolution change, metadata diff, omissions, proxy
-        // substitutions, version upgrade, or DWG diagnostics) blocks strict_lossless uniformly.
-        enforce_writeback_publication_gate(
-            out_p,
-            strict_lossless,
-            is_dwg_out,
-            allow_lossy_dwg,
-            &degraded_reasons,
-            &issues,
-        )
-    }).map_err(|e| {
+            let fidelity = writeback_fidelity_report(&doc, reread);
+            let mut issues = fidelity.issues;
+            lossy_entities_count = preflight
+                .omitted_entities_count
+                .saturating_add(fidelity.lossy_entities_count);
+            if let Err(setting_err) = verify_doc_settings(&doc, reread) {
+                issues.push(format!("doc_settings({setting_err})"));
+            }
+            if !issues.is_empty() {
+                degraded_reasons.push("writeback_metadata_changed".into());
+                write_warnings.extend(issues.iter().cloned());
+            }
+            // Single centralized publication decision BEFORE `persist(out_p)`:
+            // any fidelity degradation (XREF resolution change, metadata/settings diff, omissions,
+            // proxy substitutions, version upgrade, or DWG diagnostics) blocks strict_lossless.
+            enforce_writeback_publication_gate(
+                out_p,
+                strict_lossless,
+                is_dwg_out,
+                allow_lossy_dwg,
+                &degraded_reasons,
+                &issues,
+            )
+        },
+    )
+    .map_err(|e| {
         if e.starts_with("LOSSY_WRITE_REFUSED:") {
             e
         } else if strict_lossless
@@ -1552,9 +1415,13 @@ pub fn annotate_review_dxf_with_strict_opts(
                 || e.starts_with("Annotation readback"))
         {
             format!("LOSSY_WRITE_REFUSED: {e}")
-        } else if is_dwg_out && !allow_lossy_dwg && (e.starts_with("DWG writer")
-            || e.starts_with("Readback") || e.starts_with("Review ")
-            || e.starts_with("Annotated layout") || e.starts_with("Annotation readback"))
+        } else if is_dwg_out
+            && !allow_lossy_dwg
+            && (e.starts_with("DWG writer")
+                || e.starts_with("Readback")
+                || e.starts_with("Review ")
+                || e.starts_with("Annotated layout")
+                || e.starts_with("Annotation readback"))
         {
             format!("LOSSY_DWG_WRITE_REFUSED: {e}")
         } else {
@@ -1570,6 +1437,7 @@ pub fn annotate_review_dxf_with_strict_opts(
         audit_anomalies_added,
         target_layout,
         omitted_arch_records,
+        lossy_entities_count,
         write_warnings,
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
@@ -1583,7 +1451,7 @@ pub fn annotate_review_dxf_with_strict_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::DxfReader;
+    use acadrust::{DwgWriter, DxfReader, DxfVersion, DxfWriter};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

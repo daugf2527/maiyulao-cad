@@ -1,6 +1,87 @@
-use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType};
+use acadrust::objects::ObjectType;
+use acadrust::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
+use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle};
+use std::collections::HashSet;
+use std::path::Path;
+
+/// Returns true if the document contains any non-ASCII strings in text/annotation entities
+/// or symbol table names that cannot be encoded losslessly into legacy (< AC1021) files
+/// without a version upgrade to UTF-8/UTF-16LE.
+pub(crate) fn doc_has_non_ascii_text(doc: &CadDocument) -> bool {
+    if doc.layers.iter().any(|l| !l.name.is_ascii())
+        || doc.block_records.iter().any(|b| !b.name.is_ascii())
+        || doc.text_styles.iter().any(|s| !s.name.is_ascii())
+        || doc.dim_styles.iter().any(|s| !s.name.is_ascii())
+    {
+        return true;
+    }
+    for e in doc.entities() {
+        let c = e.common();
+        if !c.layer.is_ascii() || !c.linetype.is_ascii() {
+            return true;
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if !ins.block_name.is_ascii() {
+                return true;
+            }
+            for attr in &ins.attributes {
+                if !attr.tag.is_ascii()
+                    || !attr.value.is_ascii()
+                    || attr
+                        .embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| !m.value.is_ascii())
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let entity_non_ascii = match e {
+            EntityType::Text(t) => !t.value.is_ascii() || !t.style.is_ascii(),
+            EntityType::MText(m) => !m.value.is_ascii() || !m.style.is_ascii(),
+            EntityType::Dimension(d) => {
+                !d.base().text.is_ascii() || !d.base().style_name.is_ascii()
+            }
+            EntityType::MultiLeader(ml) => ml.text().is_some_and(|s| !s.is_ascii()),
+            EntityType::AttributeEntity(a) => {
+                !a.tag.is_ascii()
+                    || !a.value.is_ascii()
+                    || a.embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| !m.value.is_ascii())
+            }
+            EntityType::AttributeDefinition(a) => {
+                !a.tag.is_ascii()
+                    || !a.default_value.is_ascii()
+                    || !a.prompt.is_ascii()
+                    || a.embedded_mtext
+                        .as_deref()
+                        .is_some_and(|m| !m.value.is_ascii())
+            }
+            EntityType::Table(tb) => (0..tb.row_count()).any(|r| {
+                (0..tb.column_count())
+                    .any(|c| tb.cell_text(r, c).is_some_and(|s| !s.is_ascii()))
+            }),
+            _ => false,
+        };
+        if entity_non_ascii {
+            return true;
+        }
+    }
+    false
+}
 
 pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String> {
+    if doc.version == DxfVersion::Unknown {
+        return Err("LOSSY_WRITE_REFUSED: unknown CAD version requires version upgrade".into());
+    }
+    if doc.version < DxfVersion::AC1021 && doc_has_non_ascii_text(doc) {
+        return Err(format!(
+            "LOSSY_WRITE_REFUSED: non-ASCII text cannot be losslessly encoded in legacy {:?} without version upgrade",
+            doc.version
+        ));
+    }
     let loss = if dwg {
         let (entities, objects) = inspect_dwg_write_losses(doc, doc.version);
         !entities.is_empty() || !objects.is_empty() || !DwgWriter::write_diagnostics(doc).is_empty()
@@ -20,15 +101,12 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String>
 pub(crate) fn inspect_dwg_write_losses(
     doc: &CadDocument,
     target_ver: DxfVersion,
-) -> (
-    Vec<(acadrust::Handle, String)>,
-    Vec<(acadrust::Handle, String)>,
-) {
+) -> (Vec<(Handle, String)>, Vec<(Handle, String)>) {
     use acadrust::entities::ExtendedEntityData;
-    use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData, ObjectType};
+    use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData};
 
     let ver = target_ver;
-    let mut bad_entities: Vec<(acadrust::Handle, String)> = Vec::new();
+    let mut bad_entities: Vec<(Handle, String)> = Vec::new();
     for e in doc.entities() {
         let h = e.common().handle;
         let bad_reason: Option<String> = match e {
@@ -80,7 +158,7 @@ pub(crate) fn inspect_dwg_write_losses(
         }
     }
 
-    let mut bad_objects: Vec<(acadrust::Handle, String)> = Vec::new();
+    let mut bad_objects: Vec<(Handle, String)> = Vec::new();
     for (h, obj) in crate::iter_object_entries_deterministic(doc) {
         let bad_reason: Option<String> = match obj {
             ObjectType::Unknown {
@@ -148,4 +226,415 @@ pub(crate) fn inspect_dwg_write_losses(
         }
     }
     (bad_entities, bad_objects)
+}
+
+fn xdata_references_any(xdata: &ExtendedData, doomed: &HashSet<Handle>) -> bool {
+    xdata.records().iter().any(|rec| {
+        rec.values
+            .iter()
+            .any(|v| matches!(v, XDataValue::Handle(h) if doomed.contains(h)))
+    })
+}
+
+/// Zero out any XDATA group-1005 handles pointing into `doomed` (preserving positional layout
+/// of surrounding XDATA values, matching DXF/DWG positional semantics) and invalidate cached
+/// raw DWG EED blobs so the cleaned handles are re-encoded.
+fn scrub_xdata_handles(xdata: &mut ExtendedData, doomed: &HashSet<Handle>) -> bool {
+    if !xdata_references_any(xdata, doomed) {
+        return false;
+    }
+    let updated: Vec<ExtendedDataRecord> = xdata
+        .records()
+        .iter()
+        .map(|rec| {
+            let mut next = ExtendedDataRecord::new(&rec.application_name);
+            for v in &rec.values {
+                match v {
+                    XDataValue::Handle(h) if doomed.contains(h) => {
+                        next.add_value(XDataValue::Handle(Handle::NULL));
+                    }
+                    other => next.add_value(other.clone()),
+                }
+            }
+            next
+        })
+        .collect();
+    xdata.clear();
+    xdata.raw_dwg_eed.clear();
+    for rec in updated {
+        xdata.add_record(rec);
+    }
+    true
+}
+
+fn entity_references_any(e: &EntityType, doomed: &HashSet<Handle>) -> bool {
+    let c = e.common();
+    if c.reactors.iter().any(|h| doomed.contains(h))
+        || c.xdictionary_handle.is_some_and(|h| doomed.contains(&h))
+        || xdata_references_any(&c.extended_data, doomed)
+    {
+        return true;
+    }
+    if let Some(ins) = cad_kernel::as_insert(e) {
+        if ins.attributes.iter().any(|attr| {
+            attr.common.reactors.iter().any(|h| doomed.contains(h))
+                || attr
+                    .common
+                    .xdictionary_handle
+                    .is_some_and(|h| doomed.contains(&h))
+                || xdata_references_any(&attr.common.extended_data, doomed)
+        }) {
+            return true;
+        }
+    }
+    match e {
+        EntityType::Hatch(h) => h
+            .paths
+            .iter()
+            .any(|p| p.boundary_handles.iter().any(|bh| doomed.contains(bh))),
+        EntityType::Leader(l) => doomed.contains(&l.annotation_handle),
+        _ => false,
+    }
+}
+
+/// Remove every reference to handles in `doomed` across block records, dictionaries,
+/// draw-order tables (`SortEntitiesTable`), groups (`Group`), `XRecord`s, `Hatch` boundaries,
+/// `Leader` annotations, entity `reactors` / `xdictionary_handle`, inline `Insert` attributes,
+/// and XDATA 1005 handles (on both entities and objects).
+///
+/// Only entities that actually reference a doomed handle are touched via `get_entity_mut`,
+/// preserving verbatim `raw_record` buffers on untouched entities.
+pub(crate) fn purge_dangling_handles(doc: &mut CadDocument, doomed: &HashSet<Handle>) {
+    if doomed.is_empty() {
+        return;
+    }
+
+    for br in doc.block_records.iter_mut() {
+        br.entity_handles.retain(|h| !doomed.contains(h));
+    }
+
+    for obj in doc.objects.values_mut() {
+        match obj {
+            ObjectType::Dictionary(dict) => {
+                dict.entries
+                    .retain(|(_, target_h)| !doomed.contains(target_h));
+            }
+            ObjectType::SortEntitiesTable(tbl) => {
+                let mut changed = false;
+                for &h in doomed {
+                    if tbl.remove_entry(h).is_some() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    tbl.raw_dxf_codes = None;
+                    tbl.raw_dxf_version = None;
+                }
+            }
+            ObjectType::Group(grp) => {
+                grp.entities.retain(|h| !doomed.contains(h));
+            }
+            ObjectType::XRecord(xrec) => {
+                let mut changed = false;
+                let prev_entries = xrec.entries.len();
+                xrec.entries
+                    .retain(|entry| !entry.value.as_handle().is_some_and(|h| doomed.contains(&h)));
+                if xrec.entries.len() != prev_entries {
+                    changed = true;
+                }
+                let prev_refs = xrec.object_references.len();
+                xrec.object_references
+                    .retain(|r| !doomed.contains(&r.handle));
+                if xrec.object_references.len() != prev_refs {
+                    changed = true;
+                }
+                let prev_reactors = xrec.reactors.len();
+                xrec.reactors.retain(|h| !doomed.contains(h));
+                if xrec.reactors.len() != prev_reactors {
+                    changed = true;
+                }
+                if xrec
+                    .xdictionary_handle
+                    .is_some_and(|h| doomed.contains(&h))
+                {
+                    xrec.xdictionary_handle = None;
+                    changed = true;
+                }
+                if changed {
+                    xrec.raw_dwg_data = None;
+                    xrec.raw_dwg_version = None;
+                    xrec.raw_data.clear();
+                    xrec.preserve_object_reference_stream = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    doc.object_xdata.retain(|h, _| !doomed.contains(h));
+    for xdata in doc.object_xdata.values_mut() {
+        scrub_xdata_handles(xdata, doomed);
+    }
+
+    let dirty_entities: Vec<Handle> = doc
+        .entities()
+        .filter(|e| entity_references_any(e, doomed))
+        .map(|e| e.common().handle)
+        .collect();
+
+    for eh in dirty_entities {
+        let Some(entity) = doc.get_entity_mut(eh) else {
+            continue;
+        };
+        match entity {
+            EntityType::Hatch(h) => {
+                let mut removed_any = false;
+                for p in &mut h.paths {
+                    let before = p.boundary_handles.len();
+                    p.boundary_handles.retain(|bh| !doomed.contains(bh));
+                    if p.boundary_handles.len() != before {
+                        removed_any = true;
+                    }
+                }
+                if removed_any && h.paths.iter().all(|p| p.boundary_handles.is_empty()) {
+                    h.is_associative = false;
+                }
+            }
+            EntityType::Leader(l) => {
+                if doomed.contains(&l.annotation_handle) {
+                    l.annotation_handle = Handle::NULL;
+                }
+            }
+            _ => {}
+        }
+        if let Some(ins) = crate::expander::as_insert_mut(entity) {
+            for attr in &mut ins.attributes {
+                attr.common.reactors.retain(|h| !doomed.contains(h));
+                if attr
+                    .common
+                    .xdictionary_handle
+                    .is_some_and(|h| doomed.contains(&h))
+                {
+                    attr.common.xdictionary_handle = None;
+                }
+                scrub_xdata_handles(&mut attr.common.extended_data, doomed);
+            }
+        }
+        let c = entity.common_mut();
+        c.reactors.retain(|h| !doomed.contains(h));
+        if c.xdictionary_handle.is_some_and(|h| doomed.contains(&h)) {
+            c.xdictionary_handle = None;
+        }
+        scrub_xdata_handles(&mut c.extended_data, doomed);
+    }
+}
+
+/// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
+/// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
+/// from an older DWG version after upgrading to `AC1027`), and purge all dangling handle
+/// references from `BlockRecord`, `Dictionary`, `SortEntitiesTable`, `Group`, `XRecord`,
+/// `Hatch` boundaries, `Leader` annotations, entity `reactors`, and XDATA 1005 handles.
+pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
+    let ver = doc.version;
+    let (bad_entities, bad_objects) = inspect_dwg_write_losses(doc, ver);
+
+    let mut warnings: Vec<String> = Vec::new();
+    let total_omitted = bad_entities.len() + bad_objects.len();
+    let mut doomed_all: HashSet<Handle> = HashSet::with_capacity(total_omitted);
+
+    for (h, reason) in &bad_entities {
+        doc.remove_entity(*h);
+        doomed_all.insert(*h);
+        if warnings.len() < 20 {
+            warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
+        }
+    }
+
+    for (h, reason) in &bad_objects {
+        doc.objects.remove(h);
+        doomed_all.insert(*h);
+        if warnings.len() < 20 {
+            warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
+        }
+    }
+
+    if !doomed_all.is_empty() {
+        purge_dangling_handles(doc, &doomed_all);
+    }
+
+    if total_omitted > 20 {
+        warnings.push(format!(
+            "... and {} more omitted custom/unknown record(s) for DWG {ver:?}",
+            total_omitted - 20
+        ));
+    }
+    (total_omitted, warnings)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreflightOptions {
+    pub is_dwg_out: bool,
+    pub has_non_ascii_additions: bool,
+    pub allow_lossy_dwg: bool,
+    pub strict_lossless: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreflightOutcome {
+    pub omitted_arch_records: usize,
+    pub omitted_entities_count: usize,
+    pub write_warnings: Vec<String>,
+}
+
+/// Centralized pre-write flight check shared by native CAD writers.
+/// Handles legacy version upgrade detection, DWG non-encodable record sanitization,
+/// `DwgWriter::write_diagnostics`, `DxfWriter::omitted_architecture_records` /
+/// `proxy_format_substitutions`, and pre-write `--strict-lossless` / `--allow-lossy-dwg` refusal.
+pub(crate) fn prepare_document_for_write(
+    doc: &mut CadDocument,
+    out_p: &Path,
+    opts: PreflightOptions,
+    degraded_reasons: &mut Vec<String>,
+) -> Result<PreflightOutcome, String> {
+    let orig_version = doc.version;
+    let needs_version_upgrade = doc.version == DxfVersion::Unknown
+        || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
+
+    let (omitted_arch_records, omitted_entities_count, mut write_warnings) = if opts.is_dwg_out {
+        let target_ver = if needs_version_upgrade {
+            DxfVersion::AC1027
+        } else {
+            doc.version
+        };
+        let (bad_ents, bad_objs) = inspect_dwg_write_losses(doc, target_ver);
+        let bad_ent_cnt = bad_ents.len();
+        let would_omit = bad_ent_cnt + bad_objs.len();
+        let mut loss_reasons: Vec<String> = Vec::new();
+        if needs_version_upgrade {
+            loss_reasons.push(format!(
+                "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
+            ));
+        }
+        if would_omit > 0 {
+            loss_reasons.push(format!("dwg_omitted_custom_records({would_omit})"));
+        }
+        if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
+            let code = if opts.strict_lossless {
+                "LOSSY_WRITE_REFUSED"
+            } else {
+                "LOSSY_DWG_WRITE_REFUSED"
+            };
+            return Err(format!(
+                "{code}: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
+                out_p.display(),
+                loss_reasons.join(", ")
+            ));
+        }
+        if needs_version_upgrade {
+            doc.version = target_ver;
+        }
+        let (omitted_cnt, warnings) = if would_omit > 0 {
+            sanitize_doc_for_dwg_write(doc)
+        } else {
+            (0, Vec::new())
+        };
+        if !loss_reasons.is_empty() {
+            degraded_reasons.extend(loss_reasons);
+        }
+        (omitted_cnt, bad_ent_cnt, warnings)
+    } else {
+        if needs_version_upgrade {
+            if opts.strict_lossless {
+                return Err(format!(
+                    "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
+                    out_p.display()
+                ));
+            }
+            doc.version = DxfVersion::AC1027;
+        }
+        let writer = DxfWriter::new(doc);
+        let omissions = writer.omitted_architecture_records();
+        let proxy_subs = writer.proxy_format_substitutions();
+        let omitted_count = omissions.len();
+        if opts.strict_lossless && (omitted_count > 0 || !proxy_subs.is_empty()) {
+            let mut loss_reasons = Vec::new();
+            if omitted_count > 0 {
+                loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
+            }
+            if !proxy_subs.is_empty() {
+                loss_reasons.push(format!(
+                    "dxf_proxy_format_substitutions({})",
+                    proxy_subs.len()
+                ));
+            }
+            return Err(format!(
+                "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would be lossy ({}).",
+                out_p.display(),
+                loss_reasons.join(", ")
+            ));
+        }
+        let mut warnings: Vec<String> = omissions
+            .iter()
+            .take(20)
+            .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
+            .collect();
+        if omitted_count > 20 {
+            warnings.push(format!(
+                "... and {} more omitted architecture/custom record(s)",
+                omitted_count - 20
+            ));
+        }
+        if !proxy_subs.is_empty() {
+            degraded_reasons.push(format!(
+                "dxf_proxy_format_substitutions({})",
+                proxy_subs.len()
+            ));
+            warnings.extend(proxy_subs.iter().take(20).map(|om| {
+                format!(
+                    "Substituted {} (handle {}): {}",
+                    om.name, om.handle, om.reason
+                )
+            }));
+        }
+        let omitted_entities = omissions
+            .iter()
+            .filter(|om| doc.get_entity(om.handle).is_some())
+            .count();
+        (omitted_count, omitted_entities, warnings)
+    };
+
+    if !opts.is_dwg_out && doc.version != orig_version {
+        let reason = format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version);
+        degraded_reasons.push(reason.clone());
+        write_warnings.push(reason);
+    }
+    if !opts.is_dwg_out && omitted_arch_records > 0 {
+        degraded_reasons.push(format!(
+            "dxf_omitted_custom_records({omitted_arch_records})"
+        ));
+    }
+    if opts.is_dwg_out {
+        let diagnostics = DwgWriter::write_diagnostics(doc);
+        if !diagnostics.is_empty() {
+            degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
+            write_warnings.extend(
+                diagnostics
+                    .iter()
+                    .take(20)
+                    .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)),
+            );
+        }
+    }
+    if opts.strict_lossless && !degraded_reasons.is_empty() {
+        return Err(format!(
+            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
+            out_p.display(),
+            degraded_reasons.join("; ")
+        ));
+    }
+    Ok(PreflightOutcome {
+        omitted_arch_records,
+        omitted_entities_count,
+        write_warnings,
+    })
 }
