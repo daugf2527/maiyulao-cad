@@ -409,8 +409,14 @@ mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMP_DIR}/maiyulao-cad" "${INSTALL_DIR}/maiyulao-cad"
 ln -sf maiyulao-cad "${INSTALL_DIR}/cadpeek-rs"
 
-echo "✅ Installed to ${INSTALL_DIR}/maiyulao-cad (alias: cadpeek-rs)"
-if ! command -v maiyulao-cad >/dev/null 2>&1; then
-  echo "💡 Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\""
+INSTALLED_BIN="${INSTALL_DIR}/maiyulao-cad"
+echo "✅ Installed to ${INSTALLED_BIN} (alias: cadpeek-rs)"
+PATH_BIN="$(command -v maiyulao-cad || true)"
+if [ -z "$PATH_BIN" ] || ! [ "$PATH_BIN" -ef "$INSTALLED_BIN" ]; then
+  if [ -n "$PATH_BIN" ]; then
+    printf '⚠️  PATH currently resolves maiyulao-cad to %s, not the binary just installed.\n' "$PATH_BIN" >&2
+  fi
+  PATH_DIR="$(CDPATH= cd -- "$INSTALL_DIR" && pwd -P)" || PATH_DIR="$INSTALL_DIR"
+  printf '💡 Add to PATH: put %s first.\n' "$PATH_DIR"
 fi
-"${INSTALL_DIR}/maiyulao-cad" --version
+"$INSTALLED_BIN" --version
