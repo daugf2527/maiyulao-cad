@@ -1,0 +1,154 @@
+{
+  "suite": "maiyulao-cad-dirty-cad-synthetic-v0.1",
+  "license": "MIT",
+  "cases": [
+    {
+      "id": "T3A-01",
+      "file": "01_dimlfac10_unitless.dxf",
+      "title": "$INSUNITS=0 + DIMLFAC=10 单位死锁",
+      "primitive": "P1_scale_consensus",
+      "questions": [
+        {
+          "id": "T3A-01-scale",
+          "type": "scale_m_per_cad",
+          "answer": 0.01,
+          "unit": "m/unit",
+          "tol": 0.02
+        },
+        {
+          "id": "T3A-01-area",
+          "type": "area",
+          "target": "设备间",
+          "answer": 24.0,
+          "unit": "m2",
+          "tol": 0.05
+        },
+        {
+          "id": "T3A-01-perim",
+          "type": "perimeter",
+          "target": "设备间",
+          "answer": 20.0,
+          "unit": "m",
+          "tol": 0.05
+        }
+      ]
+    },
+    {
+      "id": "T3A-02",
+      "file": "02_fake_inches_metric_mm.dxf",
+      "title": "英制模板画公制图（假 $INSUNITS=Inches 无单位注记）",
+      "primitive": "P1_scale_consensus",
+      "questions": [
+        {
+          "id": "T3A-02-scale",
+          "type": "scale_m_per_cad",
+          "answer": 0.001,
+          "unit": "m/unit",
+          "tol": 0.02
+        },
+        {
+          "id": "T3A-02-area",
+          "type": "area",
+          "target": "值班室",
+          "answer": 20.0,
+          "unit": "m2",
+          "tol": 0.05
+        }
+      ]
+    },
+    {
+      "id": "T3A-03",
+      "file": "03_layer0_exploded_symbols.dxf",
+      "title": "100% 0层炸开贴墙符号 + 图例表计数",
+      "primitive": "P2_vector_symbol_count",
+      "questions": [
+        {
+          "id": "T3A-03-area",
+          "type": "area",
+          "target": "大厅",
+          "answer": 80.0,
+          "unit": "m2",
+          "tol": 0.05
+        },
+        {
+          "id": "T3A-03-smoke",
+          "type": "exploded_count",
+          "target": "烟感探测器",
+          "answer": 6,
+          "unit": "count"
+        },
+        {
+          "id": "T3A-03-light",
+          "type": "exploded_count",
+          "target": "嵌入式筒灯",
+          "answer": 4,
+          "unit": "count"
+        }
+      ]
+    },
+    {
+      "id": "T3A-04",
+      "file": "04_open_doorway_diagonal_room.dxf",
+      "title": "敞开门洞（900mm无门槛）+ 45°斜墙房间成环",
+      "primitive": "P3_vector_door_bridges",
+      "questions": [
+        {
+          "id": "T3A-04-area",
+          "type": "area",
+          "target": "斜角办公室",
+          "answer": 28.0,
+          "unit": "m2",
+          "tol": 0.05
+        }
+      ]
+    },
+    {
+      "id": "T3A-05",
+      "file": "05_axes_seam_and_schedule.dxf",
+      "title": "Axes 轴网切分房间合并 + 明细表对账（#203）",
+      "primitive": "P3_axes_merge_and_reconcile",
+      "questions": [
+        {
+          "id": "T3A-05-area",
+          "type": "area",
+          "target": "101 会议室",
+          "answer": 48.0,
+          "unit": "m2",
+          "tol": 0.05
+        },
+        {
+          "id": "T3A-05-chairs",
+          "type": "block_count",
+          "target": "CHAIR_STD",
+          "answer": 10,
+          "unit": "count"
+        },
+        {
+          "id": "T3A-05-reconcile",
+          "type": "schedule_audit",
+          "target": "101 会议室",
+          "answer": {
+            "declared_seats": 12,
+            "actual_seats": 10,
+            "diff": -2
+          }
+        }
+      ]
+    },
+    {
+      "id": "T3A-06",
+      "file": "06_nts_uncalibrated_trap.dxf",
+      "title": "SCALE: NTS 无比例防幻觉门禁",
+      "primitive": "P1_nts_abstention",
+      "questions": [
+        {
+          "id": "T3A-06-nts",
+          "type": "area",
+          "target": "示意图",
+          "answer": "unanswerable",
+          "unit": "m2"
+        }
+      ]
+    }
+  ]
+}
