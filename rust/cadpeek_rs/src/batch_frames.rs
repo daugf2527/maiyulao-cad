@@ -2965,10 +2965,16 @@ pub fn export_frames_unified_rs(
     font_path: Option<&str>,
     grid: bool,
 ) -> Result<UnifiedFramesOutcome, String> {
+    let custom_pdf = export_pdf_path.filter(|s| !s.trim().is_empty());
+    if let Some(target) = custom_pdf.filter(|s| Path::new(s).is_dir()) {
+        return Err(format!(
+            "InvalidArgs: combined PDF output '{target}' must be a file, but is a directory"
+        ));
+    }
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
         // legacy frames_all.pdf copy in the per-frame output directory.
-        let default_combined_required = export_pdf_path.is_none_or(|s| s.trim().is_empty());
+        let default_combined_required = custom_pdf.is_none();
         let split = split_frames_export_impl(
             path_str,
             dir,
@@ -2987,7 +2993,7 @@ pub fn export_frames_unified_rs(
         let mut combined_pdf_path = split.combined_pdf_path.clone();
         let mut pdf_missing_glyphs = split.pdf_missing_glyphs.clone();
         let mut pdf_degraded_reasons = split.pdf_degraded_reasons.clone();
-        if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
+        if let Some(custom_pdf) = custom_pdf {
             let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
                 .items
                 .iter()
@@ -3002,7 +3008,7 @@ pub fn export_frames_unified_rs(
                 })
                 .collect();
             if !pdf_args.is_empty() {
-                if let Ok(outcome) = export_pdf_frames(
+                let outcome = export_pdf_frames(
                     path_str,
                     custom_pdf,
                     layout_arg,
@@ -3011,13 +3017,10 @@ pub fn export_frames_unified_rs(
                     &pdf_args,
                     font_path,
                     ctb_path,
-                ) {
-                    combined_pdf_path = Some(custom_pdf.to_string());
-                    // The reported PDF path is now the custom file: diagnostics must
-                    // come from this export, not the default frames_all.pdf one.
-                    pdf_missing_glyphs = outcome.missing_glyphs.clone();
-                    pdf_degraded_reasons = outcome.degraded_reasons.clone();
-                }
+                )?;
+                combined_pdf_path = Some(custom_pdf.to_string());
+                pdf_missing_glyphs = outcome.missing_glyphs;
+                pdf_degraded_reasons = outcome.degraded_reasons;
             }
         }
         let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
@@ -3042,7 +3045,7 @@ pub fn export_frames_unified_rs(
     let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
-    let combined_pdf_path = if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
+    let combined_pdf_path = if let Some(custom_pdf) = custom_pdf {
         let pdf_args: Vec<(String, (f64, f64, f64, f64))> = detected
             .frames
             .iter()
@@ -3059,7 +3062,7 @@ pub fn export_frames_unified_rs(
             })
             .collect();
         if !pdf_args.is_empty() {
-            match export_pdf_frames(
+            let outcome = export_pdf_frames(
                 path_str,
                 custom_pdf,
                 layout_arg,
@@ -3068,14 +3071,10 @@ pub fn export_frames_unified_rs(
                 &pdf_args,
                 font_path,
                 ctb_path,
-            ) {
-                Ok(outcome) => {
-                    pdf_missing_glyphs = outcome.missing_glyphs.clone();
-                    pdf_degraded_reasons = outcome.degraded_reasons.clone();
-                    Some(custom_pdf.to_string())
-                }
-                Err(_) => None,
-            }
+            )?;
+            pdf_missing_glyphs = outcome.missing_glyphs;
+            pdf_degraded_reasons = outcome.degraded_reasons;
+            Some(custom_pdf.to_string())
         } else {
             None
         }
