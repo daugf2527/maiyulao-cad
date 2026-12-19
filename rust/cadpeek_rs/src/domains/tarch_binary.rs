@@ -297,18 +297,7 @@ fn scan_byte_string_hits(data: &[u8]) -> Vec<ByteStringHit> {
         if !ok {
             continue;
         }
-        let core: Vec<u8> = bytes
-            .iter()
-            .copied()
-            .skip_while(|&b| b == 0)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .skip_while(|&b| b == 0)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let core: &[u8] = trim_zero_bytes(&bytes);
         if core.len() < 2 {
             continue;
         }
@@ -375,18 +364,22 @@ const MIN_VETO_STRING_SPAN_BITS: i64 = 5 * 8;
 const MIN_ANNOTATION_HEIGHT: f64 = 0.5;
 const MAX_ANNOTATION_HEIGHT: f64 = 50.0;
 
+/// Trailing/leading zero bytes frame inline strings (the length counts the null
+/// terminator, and short values are padded). Shared zero-allocation slice trim.
+fn trim_zero_bytes(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start] == 0 {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
 fn decode_byte_string(bytes: &[u8]) -> Option<String> {
-    let core: &[u8] = {
-        let mut start = 0;
-        let mut end = bytes.len();
-        while start < end && bytes[start] == 0 {
-            start += 1;
-        }
-        while end > start && bytes[end - 1] == 0 {
-            end -= 1;
-        }
-        &bytes[start..end]
-    };
+    let core: &[u8] = trim_zero_bytes(bytes);
     if core.len() < 2 {
         return None;
     }
@@ -822,10 +815,10 @@ pub fn scan_raw_xy_positions_before(data: &[u8], limit_bits: i64) -> Vec<TchRawP
 }
 
 /// Scan for a contiguous run of raw y,x double pairs spaced exactly 128 bits
-/// apart, the storage shape of a Tianzheng point list (validated against the
-/// across the AC1018 corpus: a multileader's leader path decodes as such a
-/// run whose vertices land exactly on the viewer-rendered leader geometry, in
-/// the drawing's local coordinates). Returns the longest run of at least two
+/// apart, the storage shape of a Tianzheng point list (a multileader's leader
+/// path decodes as such a run whose vertices land on the rendered leader
+/// geometry in the drawing's local coordinates). Returns the longest run of at
+/// least two
 /// points; overlap-misread windows essentially never keep the stride-128
 /// contiguity for more than one pair.
 pub fn scan_contiguous_xy_run_before(data: &[u8], limit_bits: i64) -> Vec<[f64; 2]> {
