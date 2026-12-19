@@ -255,7 +255,8 @@ function inspect(file, extraArgs = []) {
 }
 
 function search(file, pattern, extraArgs = []) {
-  return JSON.parse(run(["search", file, pattern, "--json", ...extraArgs]));
+  // Search strings such as "-A" are CAD label text, not CLI options.
+  return JSON.parse(run(["search", "--json", ...extraArgs, file, "--", pattern]));
 }
 
 function crop(file, outputPath, extraArgs = []) {

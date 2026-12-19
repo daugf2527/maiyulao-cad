@@ -42,6 +42,14 @@ test("sync API and async JSON preserve CLI arguments and reject truncated output
   await assert.rejects(cad.runJsonAsync(["fail"]), { code: 2, stderr: "bad input" });
 });
 
+test("search treats a leading dash in CAD label text as a literal pattern", () => {
+  const file = "drawing with spaces.dxf";
+  assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
+    "search", "--json", "--layout", "Model", file, "--", "-A",
+  ]);
+  assert.deepEqual(cad.search(file, "REV"), ["search", "--json", file, "--", "REV"]);
+});
+
 test("drain both pipes, enforce per-stream limits and support backpressure", async () => {
   assert.equal((await cad.runAsync(["both"])).length, 400000);
   for (const which of ["out", "err"]) {
