@@ -1416,35 +1416,25 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             } else {
                 Some(raw.layer.clone())
             };
-            // Dimension runs convert per the format's own semantics (the same
-            // conversion the reference implementation documents): measured
-            // points advance from the anchor along the direction by each
-            // segment, and the dimension line parallels the measured line at
-            // the signed offset, positive to the left of the run direction.
-            // Text height follows the CAD standard paper height scaled by the
-            // drawing's dimension scale — the same rule native dimensions use.
-            if decoded.kind == TarchEntityKind::Dimension
-                && !decoded.measurements.is_empty()
-                && decoded.direction_rad.is_some()
-                && decoded.dimline_offset.is_some()
-            {
-                if let Some(anchor) = decoded.start {
-                    let dir = decoded.direction_rad.unwrap_or(0.0);
-                    let offset = decoded.dimline_offset.unwrap_or(0.0);
-                    let (cos, sin) = (dir.cos(), dir.sin());
-                    let mut measured: Vec<[f64; 2]> = vec![anchor];
-                    let mut cur = anchor;
-                    for seg in &decoded.measurements {
-                        cur = [cur[0] + seg * cos, cur[1] + seg * sin];
-                        measured.push(cur);
-                    }
-                    let dimline: Vec<[f64; 2]> = measured
-                        .iter()
-                        .map(|m| [m[0] - offset * sin, m[1] + offset * cos])
-                        .collect();
-                    if dimline.len() >= 2 {
+            // Dimension runs come fully converted from the shared builder on
+            // the decoded entity (single conversion-semantics source); this
+            // path only maps the chain into canonical primitives.
+            if let Some(chain) = decoded.dimension_chain() {
+                let n = chain.dimline.len();
+                if n >= 2 {
+                    out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                        points: vec![chain.dimline[0], chain.dimline[n - 1]],
+                        bulges: Vec::new(),
+                        closed: false,
+                        layer: layer.clone(),
+                        aci_color: None,
+                        lineweight_mm: None,
+                        linetype: None,
+                    });
+                    // Extension lines tie every measured point to the dimension line.
+                    for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
                         out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                            points: vec![*dimline.first().unwrap(), *dimline.last().unwrap()],
+                            points: vec![*m, *d],
                             bulges: Vec::new(),
                             closed: false,
                             layer: layer.clone(),
@@ -1452,38 +1442,18 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                             lineweight_mm: None,
                             linetype: None,
                         });
-                        // Extension lines tie every measured point to the dimension line.
-                        for (m, d) in measured.iter().zip(dimline.iter()) {
-                            out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                                points: vec![*m, *d],
-                                bulges: Vec::new(),
-                                closed: false,
-                                layer: layer.clone(),
-                                aci_color: None,
-                                lineweight_mm: None,
-                                linetype: None,
-                            });
-                        }
-                        let text_height = 3.0 * dim_scale.max(1.0);
-                        for (i, seg) in decoded.measurements.iter().enumerate() {
-                            let mid = [
-                                (dimline[i][0] + dimline[i + 1][0]) / 2.0,
-                                (dimline[i][1] + dimline[i + 1][1]) / 2.0,
-                            ];
-                            let content = if (seg - seg.round()).abs() < 1e-6 {
-                                format!("{}", seg.round() as i64)
-                            } else {
-                                format!("{seg:.0}")
-                            };
-                            out.primitives.push(CanonicalPrimitiveDto::Text {
-                                position: mid,
-                                content,
-                                height: text_height,
-                                rotation_rad: dir,
-                                layer: layer.clone(),
-                                aci_color: None,
-                            });
-                        }
+                    }
+                    let text_height = 3.0 * dim_scale.max(1.0);
+                    let dir = decoded.direction_rad.unwrap_or(0.0);
+                    for (mid, content) in &chain.labels {
+                        out.primitives.push(CanonicalPrimitiveDto::Text {
+                            position: *mid,
+                            content: content.clone(),
+                            height: text_height,
+                            rotation_rad: dir,
+                            layer: layer.clone(),
+                            aci_color: None,
+                        });
                     }
                 }
             }

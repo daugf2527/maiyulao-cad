@@ -1334,7 +1334,7 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
 /// two objects whose measurement sequences are exact reverses carry opposite
 /// directions (pi/2 vs 3pi/2) and anchor-Y values differing by exactly the
 /// measurement total, so bit 366 is the along-run coordinate for vertical runs
-/// and bit 302 the perpendicular one — an absolute (x, y) anchor.
+/// and bit 300 the perpendicular one — an absolute (x, y) anchor.
 pub struct TchDimension2Run {
     pub anchor: [f64; 2],
     pub direction: f64,
@@ -1356,12 +1356,14 @@ pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
     let mut offr = TchBitReader::new(data, 153);
     let dimline_offset = offr.read_bit_double()?;
 
-    // Corpus evidence: anchors are drawing coordinates up to millions of
-    // millimetres; anything smaller than a metre is a misaligned read.
     if !(x.is_finite() && y.is_finite() && direction.is_finite() && dimline_offset.is_finite()) {
         return None;
     }
-    if x.abs() < 1.0e3 || x.abs() > 1.0e8 || y.abs() < 1.0e3 || y.abs() > 1.0e8 {
+    // The shared horizontal-plausibility guard is the whole coordinate gate:
+    // drawings anchored within a metre of the origin are legitimate, and the
+    // fixed bit offsets already carry the layout evidence — a lower magnitude
+    // bound beyond noise rejection would silently drop valid near-origin runs.
+    if !plausible_horizontal(x) || !plausible_horizontal(y) {
         return None;
     }
     if direction.abs() > 4.0 * std::f64::consts::TAU {
@@ -1378,7 +1380,10 @@ pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
         if reader.position - start != 66 {
             break;
         }
-        if !(value.is_finite() && value.abs() > 0.1 && value.abs() < 100_000.0) {
+        // Segment lengths are positive by the format's construction: the run
+        // advances along the direction, so a negative length would fold the
+        // chain backwards onto itself.
+        if !(value.is_finite() && value > 0.1 && value < 100_000.0) {
             break;
         }
         segments.push(value);
@@ -1426,8 +1431,8 @@ mod tests {
 
     #[test]
     fn test_extract_dimension2_run_inline_validated_layout() {
-        // Mirrors corpus object 2905: reversed-measurement pair arithmetic
-        // validated the anchor/direction assignment end to end.
+        // Reversed-measurement mirror-pair arithmetic validated this
+        // anchor/direction assignment end to end on real payloads.
         let payload =
             write_dimension2_payload(3429112.10, 175455.24, std::f64::consts::FRAC_PI_2, &[1350.0, 2900.0, 1189.74]);
         let run = extract_dimension2_run_inline(&payload).expect("dimension run must decode");
@@ -1435,6 +1440,62 @@ mod tests {
         assert!((run.direction - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
         assert_eq!(run.dimline_offset, -2081.5);
         assert_eq!(run.segments, vec![1350.0, 2900.0, 1189.74]);
+    }
+
+    fn write_dimension2_payload_compressed_direction(
+        x: f64,
+        y: f64,
+        segments: &[f64],
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(x);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(y);
+        pad_to(&mut w, 434);
+        // Direction exactly zero compresses to the two-bit form in practice.
+        w.bit_double_zero();
+        pad_to(&mut w, 576);
+        for &seg in segments {
+            w.bit_double_raw(seg);
+        }
+        w.bit_double_zero();
+        w.bytes.clone()
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_compressed_zero_direction() {
+        let payload =
+            write_dimension2_payload_compressed_direction(3429112.10, 175455.24, &[1250.0, 2500.0]);
+        let run = extract_dimension2_run_inline(&payload)
+            .expect("compressed zero direction must decode");
+        assert_eq!(run.direction, 0.0);
+        assert_eq!(run.segments, vec![1250.0, 2500.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_near_origin_anchor_accepted() {
+        // Drawings anchored within a metre of the origin are legitimate; the
+        // coordinate gate rejects noise, not small coordinates.
+        let payload = write_dimension2_payload(200.0, 300.0, 0.0, &[1500.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("near-origin run must decode");
+        assert_eq!(run.anchor, [200.0, 300.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_rejects_negative_segments() {
+        // A negative length would fold the chain backwards; the run ends there
+        // rather than emitting reversed geometry.
+        let payload = write_dimension2_payload(3429112.10, 175455.24, 0.0, &[1500.0, -300.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("positive prefix still decodes");
+        assert_eq!(run.segments, vec![1500.0]);
     }
 
     #[test]

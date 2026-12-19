@@ -1934,32 +1934,11 @@ impl<'a> RichBuildCtx<'a> {
             }
             return emitted;
         }
-        if matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension)
-            && !dec.measurements.is_empty()
-        {
-            // Dimension runs convert per the format's documented semantics:
-            // measured points advance from the anchor along the direction by
-            // each segment, and the dimension line parallels the measured line
-            // at the signed offset (positive left of the run direction). One
-            // text per segment sits at the dimension-line midpoint.
-            let (Some(anchor), Some(dir), Some(offset)) =
-                (dec.start, dec.direction_rad, dec.dimline_offset)
-            else {
-                self.skip_entity(e, "missing_dimension_run_fields");
-                return false;
-            };
-            let (cos, sin) = (dir.cos(), dir.sin());
-            let mut measured: Vec<[f64; 2]> = vec![anchor];
-            let mut cur = anchor;
-            for seg in &dec.measurements {
-                cur = [cur[0] + seg * cos, cur[1] + seg * sin];
-                measured.push(cur);
-            }
-            let dimline: Vec<[f64; 2]> = measured
-                .iter()
-                .map(|m| [m[0] - offset * sin, m[1] + offset * cos])
-                .collect();
-            let n = dimline.len();
+        if let Some(chain) = dec.dimension_chain() {
+            // Geometry and labels come fully converted from the shared builder
+            // on the decoded entity; this path only maps them into rich
+            // primitives, transforming coordinates into world space.
+            let n = chain.dimline.len();
             if n >= 2 {
                 let to_world = |p: [f64; 2]| {
                     let (wx, wy) = mat.apply(p[0], p[1]);
@@ -1977,27 +1956,19 @@ impl<'a> RichBuildCtx<'a> {
                         clip_id,
                     });
                 };
-                push_line(dimline[0], dimline[n - 1]);
-                for (m, d) in measured.iter().zip(dimline.iter()) {
+                push_line(chain.dimline[0], chain.dimline[n - 1]);
+                for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
                     push_line(*m, *d);
                 }
                 // Paper-standard dimension text height scaled by the drawing's
                 // dimension scale, the same rule native dimensions follow.
                 let height_world = 3.0 * self.doc.header.dim_scale.max(1.0) * mat.scale_est();
-                for (i, seg) in dec.measurements.iter().enumerate() {
-                    let mid = [
-                        (dimline[i][0] + dimline[i + 1][0]) / 2.0,
-                        (dimline[i][1] + dimline[i + 1][1]) / 2.0,
-                    ];
-                    let content = if (seg - seg.round()).abs() < 1e-6 {
-                        format!("{}", seg.round() as i64)
-                    } else {
-                        format!("{seg:.0}")
-                    };
+                let dir = dec.direction_rad.unwrap_or(0.0);
+                for (mid, content) in &chain.labels {
                     let (wx, wy) = mat.apply(mid[0], mid[1]);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(
                         crate::rich_ir::PositionedTextData {
-                            text: content,
+                            text: content.clone(),
                             anchor_world: [wx, wy],
                             height_world,
                             width_factor: 0.85,
