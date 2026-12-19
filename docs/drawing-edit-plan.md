@@ -76,7 +76,7 @@ python3 scripts/ci/sync_versions.py --check
 
 按该 spike 自身的门槛，F-005（verified edits）降为 SHOULD。
 
-上游 issue 待提交（草稿见本地 .oracle_eval/upstream/）。草稿列出 3 张 ACadSharp 公开样例往返前后的字段差异、复现程序和可能相关的代码位置，根因判断留给上游。
+已提交上游 issue：https://github.com/hakanaktt/acadrust/issues/1525 。issue 列出 3 张 ACadSharp 公开样例往返前后的字段差异、复现程序和可能相关的代码位置，根因判断留给上游。
 
 在仓库根目录复现：
 
