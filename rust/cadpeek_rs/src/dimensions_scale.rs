@@ -2788,21 +2788,21 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
             if samples.len() >= 4000 {
                 return (cad_kernel::WalkControl::Stop, ());
             }
-            let mat = mat4.to_affine2d();
+            let mat = cad_kernel::KernelMat2D::projected(mat4);
             let dir_angle = |local_ang: f64| -> Option<f64> {
                 if !local_ang.is_finite() {
                     return None;
                 }
-                let dx = mat[0] * local_ang.cos() + mat[1] * local_ang.sin();
-                let dy = mat[2] * local_ang.cos() + mat[3] * local_ang.sin();
+                let (s, c) = local_ang.sin_cos();
+                let dx = mat.a * c + mat.b * s;
+                let dy = mat.c * c + mat.d * s;
                 if dx.hypot(dy) <= 1e-12 {
                     return None;
                 }
                 Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
             };
             let out_xy = |lx: f64, ly: f64| -> (f64, f64) {
-                let wx = mat[0] * lx + mat[1] * ly + mat[4];
-                let wy = mat[2] * lx + mat[3] * ly + mat[5];
+                let (wx, wy) = mat.apply(lx, ly);
                 if do_rot {
                     rot_xy(wx, wy, ucs_cos, ucs_sin)
                 } else {
@@ -2930,7 +2930,8 @@ pub(crate) fn has_axis_aligned_outer_border(
     let Some(bb) = bbox else {
         return false;
     };
-    if bb.width <= 1e-6 || bb.height <= 1e-6 {
+    let dim_floor = f64::MIN_POSITIVE * 1e16;
+    if bb.width <= dim_floor || bb.height <= dim_floor {
         return false;
     }
     let mut top_x = (f64::INFINITY, f64::NEG_INFINITY);

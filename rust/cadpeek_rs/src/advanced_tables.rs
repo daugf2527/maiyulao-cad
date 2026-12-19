@@ -306,10 +306,9 @@ fn detect_diagonal_headers_with_layers(
             if segs.len() >= 16_384 {
                 return (cad_kernel::WalkControl::Stop, ());
             }
-            let mat = mat4.to_affine2d();
+            let mat = cad_kernel::KernelMat2D::projected(mat4);
             let xf = |lx: f64, ly: f64| -> (f64, f64) {
-                let wx = mat[0] * lx + mat[1] * ly + mat[4];
-                let wy = mat[2] * lx + mat[3] * ly + mat[5];
+                let (wx, wy) = mat.apply(lx, ly);
                 if do_rot {
                     rot_xy(wx, wy, cos_a, sin_a)
                 } else {
@@ -411,11 +410,12 @@ fn infer_corner_cell_bbox(
     // Nearest horizontal grid line below ty1 touching the left column
     let mut cy0_cand: Option<f64> = None;
 
+    let seg_eps = cad_kernel::ScaleContext::relative_span_eps(tw.max(th), 1e-12);
     for &(p0, p1) in segs {
         let dx = (p1.0 - p0.0).abs();
         let dy = (p1.1 - p0.1).abs();
         let len = dx.hypot(dy);
-        if len < 1e-12 {
+        if len < seg_eps {
             continue;
         }
         if dx <= len * 0.02 {
@@ -665,10 +665,16 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
 
     let [ax0, ay0, ax1, ay1] = a.bbox;
     let [bx0, by0, bx1, by1] = b.bbox;
-    let aw = (ax1 - ax0).abs().max(1e-9);
-    let ah = (ay1 - ay0).abs().max(1e-9);
-    let bw = (bx1 - bx0).abs().max(1e-9);
-    let bh = (by1 - by0).abs().max(1e-9);
+    let raw_aw = (ax1 - ax0).abs();
+    let raw_ah = (ay1 - ay0).abs();
+    let raw_bw = (bx1 - bx0).abs();
+    let raw_bh = (by1 - by0).abs();
+    let pair_span = raw_aw.max(raw_ah).max(raw_bw).max(raw_bh);
+    let dim_eps = cad_kernel::ScaleContext::relative_span_eps(pair_span, 1e-9);
+    let aw = raw_aw.max(dim_eps);
+    let ah = raw_ah.max(dim_eps);
+    let bw = raw_bw.max(dim_eps);
+    let bh = raw_bh.max(dim_eps);
     let max_w = aw.max(bw);
     let max_h = ah.max(bh);
 

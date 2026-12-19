@@ -388,7 +388,7 @@ fn box_iou(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
         return 0.0;
     }
     let uni = bbox_area(a) + bbox_area(b) - inter;
-    if uni <= 1e-12 {
+    if uni <= f64::MIN_POSITIVE {
         0.0
     } else {
         inter / uni
@@ -414,7 +414,8 @@ fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     }
     let w = xmax - xmin;
     let h = ymax - ymin;
-    if w <= 1e-6 || h <= 1e-6 {
+    let eps = f64::MIN_POSITIVE * 1e16;
+    if w <= eps || h <= eps {
         return None;
     }
     let tol = w.max(h) * 0.015;
@@ -529,7 +530,8 @@ fn block_looks_like_border_rec(
     let (bx0, by0, bx1, by1) = local_bbox;
     let bw = bx1 - bx0;
     let bh = by1 - by0;
-    if bw <= 1e-6 || bh <= 1e-6 {
+    let dim_eps = f64::MIN_POSITIVE * 1e16;
+    if bw <= dim_eps || bh <= dim_eps {
         return false;
     }
     let tol_x = bw * 0.06;
@@ -677,11 +679,12 @@ fn tiled_multi_sheet_container_members(
     }
 
     fn size_similar_dims(a: (f64, f64), b: (f64, f64)) -> bool {
-        if a.0 <= 1e-9 || a.1 <= 1e-9 || b.0 <= 1e-9 || b.1 <= 1e-9 {
+        let eps = f64::MIN_POSITIVE * 1e16;
+        if a.0 <= eps || a.1 <= eps || b.0 <= eps || b.1 <= eps {
             return false;
         }
         let close = |x: f64, y: f64| {
-            let ratio = x.max(y) / x.min(y).max(1e-9);
+            let ratio = x.max(y) / x.min(y).max(f64::MIN_POSITIVE);
             (0.86..=1.16).contains(&ratio)
         };
         close(a.0, b.0) && close(a.1, b.1)
@@ -773,7 +776,10 @@ fn tiled_multi_sheet_container_members(
     let mut containers = HashSet::new();
     let mut members = HashSet::new();
     for (outer_idx, outer) in cands.iter().enumerate() {
-        let outer_area = bbox_area(outer.bbox).max(1e-12);
+        let outer_area = bbox_area(outer.bbox);
+        if outer_area <= 0.0 {
+            continue;
+        }
         let outer_pad = (outer.bbox.2 - outer.bbox.0).max(outer.bbox.3 - outer.bbox.1) * 0.01;
         let outer_env = AABB::from_corners(
             [outer.bbox.0 - outer_pad, outer.bbox.1 - outer_pad],
@@ -802,7 +808,7 @@ fn tiled_multi_sheet_container_members(
                 && inner.bbox.1 >= outer.bbox.1 - outer_pad
                 && inner.bbox.2 <= outer.bbox.2 + outer_pad
                 && inner.bbox.3 <= outer.bbox.3 + outer_pad;
-            if inside_outer && inter / inner_area.max(1e-12) > 0.88 {
+            if inside_outer && inner_area > 0.0 && inter / inner_area > 0.88 {
                 nested_sheet_candidates.push(inner_idx);
                 if cluster_valid {
                     nested_by_cluster.entry(cid).or_default().push(inner_idx);
@@ -827,7 +833,8 @@ fn tiled_multi_sheet_container_members(
                 for &prior in &selected {
                     let prior_area = bbox_area(cands[prior].bbox);
                     let inter = intersection_area(cands[idx].bbox, cands[prior].bbox);
-                    if inter / area.min(prior_area).max(1e-12) > 0.35 {
+                    let min_a = area.min(prior_area);
+                    if min_a > 0.0 && inter / min_a > 0.35 {
                         duplicate = true;
                         break;
                     }
@@ -861,7 +868,8 @@ fn tiled_multi_sheet_container_members(
                 let duplicate = tiling_members.iter().any(|&prior| {
                     let prior_area = bbox_area(cands[prior].bbox);
                     let inter = intersection_area(cands[idx].bbox, cands[prior].bbox);
-                    inter / area.min(prior_area).max(1e-12) > 0.35
+                    let min_a = area.min(prior_area);
+                    min_a > 0.0 && inter / min_a > 0.35
                 });
                 if !duplicate {
                     tiling_members.push(idx);
@@ -944,7 +952,11 @@ fn passes_frame_geometry_filter(
     if !tiled_member && (w < min_side || h < min_side) {
         return false;
     }
-    let asp_long = w.max(h) / w.min(h).max(1e-9);
+    let min_wh = w.min(h);
+    if min_wh <= 0.0 {
+        return false;
+    }
+    let asp_long = w.max(h) / min_wh;
     if !(1.0..=10.0).contains(&asp_long) {
         return false;
     }
@@ -979,9 +991,15 @@ fn deduplicate_nested_frames_with_stats(
     let mut total_detected = 0usize;
     let mut truncated = false;
     for cand in cands {
-        let ca = bbox_area(cand.bbox).max(1e-12);
+        let ca = bbox_area(cand.bbox);
+        if ca <= 0.0 {
+            continue;
+        }
         let dominated = kept.iter().any(|outer| {
-            let oa = bbox_area(outer.bbox).max(1e-12);
+            let oa = bbox_area(outer.bbox);
+            if oa <= 0.0 {
+                return false;
+            }
             let inter = intersection_area(outer.bbox, cand.bbox);
             let iou = box_iou(outer.bbox, cand.bbox);
             let contain_ratio = inter / ca;
@@ -1053,7 +1071,7 @@ fn is_subview_title_text(
         return true;
     }
     // Structural underline detector: horizontal line directly below the text baseline covering >=45% width
-    let h = t.height.abs().max(med_h).max(1e-4);
+    let h = t.height.abs().max(med_h).max(f64::MIN_POSITIVE * 1e16);
     let est_w = crate::estimate_cad_text_width(s, h, 0.85).max(h * 1.5);
     frame_lines.iter().any(|b| {
         let lw = b[2] - b[0];
@@ -1079,7 +1097,10 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
     ];
     let mut counts: Vec<(f64, usize)> = Vec::new();
     for d in sub_dims {
-        let Some(m) = d.measured_cad.filter(|v| v.is_finite() && v.abs() > 1e-6) else {
+        let Some(m) = d
+            .measured_cad
+            .filter(|v| v.is_finite() && v.abs() > f64::MIN_POSITIVE * 1e16)
+        else {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
@@ -1126,7 +1147,11 @@ fn extract_sub_views_in_frame(
     let fw = (frame_bbox[2] - frame_bbox[0]).abs();
     let fh = (frame_bbox[3] - frame_bbox[1]).abs();
     let frame_area = fw * fh;
-    if fw <= 1e-6 || fh <= 1e-6 || frame_area <= 1e-9 {
+    let frame_eps = f64::MIN_POSITIVE * 1e16;
+    if fw <= frame_eps
+        || fh <= frame_eps
+        || frame_area <= cad_kernel::ScaleContext::area_zero_eps(frame_bbox)
+    {
         return SubViewExtractionResult {
             sub_views: Vec::new(),
             total_detected: 0,
@@ -1135,13 +1160,15 @@ fn extract_sub_views_in_frame(
         };
     }
     let frame_diag = fw.hypot(fh);
+    let init_frame_sctx = cad_kernel::ScaleContext::from_span_and_text_h(fw, fh, 0.0);
     let mut hs: Vec<f64> = frame_texts
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > init_frame_sctx.geom_eps())
         .collect();
     hs.sort_by(f64::total_cmp);
     let med_h = hs.get(hs.len() / 2).copied().unwrap_or(frame_diag * 0.005);
+    let frame_sctx = cad_kernel::ScaleContext::from_span_and_text_h(fw, fh, med_h);
     let pad = frame_diag * 0.005;
 
     let in_excluded = |x0: f64, y0: f64, x1: f64, y1: f64| -> bool {
@@ -1204,7 +1231,7 @@ fn extract_sub_views_in_frame(
     // dense micro-geometry collapses into cell-merged boxes (preserving exact entity_count)
     // so later-written sub-views never disappear regardless of DXF/DWG entity order.
     if geom_boxes.len() > 8000 {
-        let cell_sz = (gap * 0.5).max(frame_diag / 256.0).max(1e-6);
+        let cell_sz = (gap * 0.5).max(frame_diag / 256.0).max(frame_sctx.geom_eps());
         let mut cells: std::collections::BTreeMap<(i64, i64), ([f64; 4], usize)> =
             std::collections::BTreeMap::new();
         for (b, c) in geom_boxes {
@@ -1443,7 +1470,7 @@ fn sort_frames_reading_order<T>(items: &mut Vec<T>, get_bbox: impl Fn(&T) -> [f6
         })
         .sum::<f64>()
         / (items.len() as f64);
-    let row_tol = (avg_h * 0.45).max(1e-6);
+    let row_tol = cad_kernel::ScaleContext::relative_span_eps(avg_h, 0.45);
 
     // First sort strictly by ymax descending, then group into horizontal rows to guarantee strict weak ordering.
     items.sort_by(|a, b| get_bbox(b)[3].total_cmp(&get_bbox(a)[3]));
@@ -1526,7 +1553,34 @@ fn collect_raw_frame_candidates(
     let mut raw_cands: Vec<FrameCandidate> = Vec::new();
     let mut h_lines: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut v_lines: Vec<(f64, f64, f64, String)> = Vec::new();
-    let seg_min = (collection_min_side * 0.20).max(1e-4);
+    // Anchor local polyline/stitch tolerances to `collection_min_side` (never the mosaic-inflated
+    // global `stitch_min_side`) so multi-frame canvases never widen local closure tolerances to meters.
+    let local_anchor = collection_min_side
+        .min(stitch_min_side)
+        .max(f64::MIN_POSITIVE * 1e16);
+    let local_sctx = cad_kernel::ScaleContext::from_span_and_text_h(local_anchor, local_anchor, 0.0);
+    let seg_min = (collection_min_side * 0.20).max(local_sctx.geom_eps());
+    let poly_span = |pts: &[(f64, f64)]| -> f64 {
+        let (mut x0, mut y0, mut x1, mut y1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &(x, y) in pts {
+            if x.is_finite() && y.is_finite() {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x0 <= x1 && y0 <= y1 {
+            (x1 - x0).max(y1 - y0)
+        } else {
+            0.0
+        }
+    };
 
     let mut push_hv_seg = |p0: (f64, f64), p1: (f64, f64), ly: &str| {
         let dx = (p1.0 - p0.0).abs();
@@ -1561,11 +1615,14 @@ fn collect_raw_frame_candidates(
                     && lp.vertices.len() <= 6
                     && !lp.vertices.iter().any(|v| v.bulge.abs() > 0.05)
                 {
+                    let p_span = poly_span(&pts);
+                    let close_tol = cad_kernel::ScaleContext::relative_span_eps(p_span, 0.015);
                     let is_closed = lp.is_closed
                         || (pts.len() >= 5
+                            && p_span > 0.0
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= stitch_min_side.max(1e-3) * 0.05);
+                                <= close_tol);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1604,11 +1661,14 @@ fn collect_raw_frame_candidates(
                     && p2.vertices.len() <= 6
                     && !p2.vertices.iter().any(|v| v.bulge.abs() > 0.05)
                 {
+                    let p_span = poly_span(&pts);
+                    let close_tol = cad_kernel::ScaleContext::relative_span_eps(p_span, 0.015);
                     let is_closed = p2.flags.is_closed()
                         || (pts.len() >= 5
+                            && p_span > 0.0
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= stitch_min_side.max(1e-3) * 0.05);
+                                <= close_tol);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1637,11 +1697,14 @@ fn collect_raw_frame_candidates(
                     .collect();
                 let mut matched_rect = false;
                 if p.vertices.len() >= 4 && p.vertices.len() <= 6 {
+                    let p_span = poly_span(&pts);
+                    let close_tol = cad_kernel::ScaleContext::relative_span_eps(p_span, 0.015);
                     let is_closed = p.flags.is_closed()
                         || (pts.len() >= 5
+                            && p_span > 0.0
                             && (pts[0].0 - pts[pts.len() - 1].0)
                                 .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                                <= stitch_min_side.max(1e-3) * 0.05);
+                                <= close_tol);
                     if is_closed {
                         if let Some(bb) = is_rect_vertices(&pts) {
                             raw_cands.push(FrameCandidate {
@@ -1708,8 +1771,8 @@ fn collect_raw_frame_candidates(
 
     // Stitch closed rectangular frames from 4 independent (or collinearly-broken) H/V edges.
     if h_lines.len() >= 2 && v_lines.len() >= 2 {
-        let coord_tol = (stitch_min_side * 0.015).max(1e-3);
-        let gap_tol = (stitch_min_side * 0.08).max(1e-2);
+        let coord_tol = (collection_min_side * 0.015).max(local_sctx.collinear_tol());
+        let gap_tol = (collection_min_side * 0.08).max(local_sctx.snap_tol());
         let raw_v_lines = v_lines.clone();
         let merged_h = merge_collinear_axis_segments(h_lines, coord_tol, gap_tol);
         let merged_v = merge_collinear_axis_segments(v_lines, coord_tol, gap_tol);
@@ -1786,7 +1849,11 @@ fn collect_raw_frame_candidates(
                     if h < collection_min_side || w < collection_min_side {
                         continue;
                     }
-                    let asp = w.max(h) / w.min(h).max(1e-9);
+                    let min_wh = w.min(h);
+                    if min_wh <= 0.0 {
+                        continue;
+                    }
+                    let asp = w.max(h) / min_wh;
                     if !(1.0..=10.0).contains(&asp) {
                         continue;
                     }
@@ -1913,19 +1980,22 @@ pub fn detect_frames_from_loaded(
 
     let (smart_area, smart_max_dim, smart_min_dim) = match &inspect.bbox {
         Some(sb) => (
-            (sb.width * sb.height).max(1e-9),
+            (sb.width * sb.height)
+                .max(cad_kernel::ScaleContext::area_zero_eps([sb.xmin, sb.ymin, sb.xmax, sb.ymax])),
             sb.width.max(sb.height),
             sb.width.min(sb.height),
         ),
         None => (0.0, 0.0, 0.0),
     };
+    let text_heights: Vec<f64> = inspect.texts.iter().map(|t| t.height).collect();
     let min_side = if smart_max_dim > 0.0 {
         (smart_max_dim * 0.03).min((smart_min_dim * 0.15).max(smart_max_dim * 0.015))
     } else {
-        1e-3
+        cad_kernel::ScaleContext::new(0.0, 0.0, &text_heights, doc.header.insertion_units, None)
+            .characteristic_scale()
+            * 10.0
     };
 
-    let text_heights: Vec<f64> = inspect.texts.iter().map(|t| t.height).collect();
     let collection_min_side =
         frame_collection_min_side(min_side, &text_heights, doc.header.insertion_units);
     let raw_cands = collect_raw_frame_candidates(
@@ -2135,7 +2205,11 @@ pub fn detect_frames_from_loaded(
             bbox: round_bbox_array(cand.bbox),
             width: round_coord(w, span),
             height: round_coord(h, span),
-            aspect_ratio: ((w / h.max(1e-9)) * 1000.0).round() / 1000.0,
+            aspect_ratio: if h > 0.0 {
+                ((w / h) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            },
             source: cand.source,
             layer: cand.layer,
             drawing_no,
@@ -2177,8 +2251,12 @@ pub fn detect_frames_from_loaded(
                 let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
                 let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
                 let ba = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-                let union = (aa + ba - inter).max(1e-9);
-                inter / union
+                let union = aa + ba - inter;
+                if union <= 0.0 {
+                    0.0
+                } else {
+                    inter / union
+                }
             };
             let coincides_with_table = inspect
                 .grid_tables
@@ -2194,14 +2272,19 @@ pub fn detect_frames_from_loaded(
                 let ly = f.layer.to_ascii_lowercase();
                 let layer_border = is_localized_border_name(&ly);
                 let src_border = f.source.starts_with("insert:");
-                let asp = fw.max(fh) / fw.min(fh).max(1e-9);
+                let asp = if fw.min(fh) > 0.0 {
+                    fw.max(fh) / fw.min(fh)
+                } else {
+                    0.0
+                };
                 let paper_asp = (asp - std::f64::consts::SQRT_2).abs() <= 0.04
                     || (asp - 1.5).abs() <= 0.04
                     || (asp - 1.294).abs() <= 0.04
                     || (asp - 1.545).abs() <= 0.04;
                 layer_border || src_border || paper_asp
             };
-            let is_structural_table_grid = if !is_border_or_paper && fw > 1e-6 && fh > 1e-6 {
+            let frame_dim_eps = f64::MIN_POSITIVE * 1e16;
+            let is_structural_table_grid = if !is_border_or_paper && fw > frame_dim_eps && fh > frame_dim_eps {
                 let tol_x = fw * 0.02;
                 let tol_y = fh * 0.02;
                 let mut h_ys: Vec<f64> = Vec::new();
@@ -2322,7 +2405,11 @@ pub fn detect_frames_from_loaded(
             let span = w.max(h);
             f.width = round_coord(w, span);
             f.height = round_coord(h, span);
-            f.aspect_ratio = ((w / h.max(1e-9)) * 1000.0).round() / 1000.0;
+            f.aspect_ratio = if h > 0.0 {
+                ((w / h) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            };
             if let Some(ref mut tb) = f.matched_title_block {
                 tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
                 tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, icos, isin));
@@ -2430,7 +2517,11 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
             width: round_coord(sb.width, span),
             height: round_coord(sb.height, span),
-            aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
+            aspect_ratio: if sb.height > 0.0 {
+                ((sb.width / sb.height) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            },
             source: "smart_bbox_fallback".to_string(),
             layer: String::new(),
             drawing_no,
@@ -2591,7 +2682,8 @@ pub(crate) fn backfill_corner_drawing_nos_from_tables(
         let [xmin, ymin, xmax, ymax] = frames[fi].bbox;
         let fw = (xmax - xmin).abs();
         let fh = (ymax - ymin).abs();
-        if fw <= 1e-6 || fh <= 1e-6 {
+        let dim_eps = f64::MIN_POSITIVE * 1e16;
+        if fw <= dim_eps || fh <= dim_eps {
             continue;
         }
         let cx_min = xmin + fw * 0.65;
@@ -2603,7 +2695,7 @@ pub(crate) fn backfill_corner_drawing_nos_from_tables(
                 continue;
             }
             let inside_table = table_bboxes.iter().any(|tb| {
-                let tpad = ((tb[2] - tb[0]).max(tb[3] - tb[1]) * 0.01).max(1e-6);
+                let tpad = cad_kernel::ScaleContext::bbox_pad_rel(*tb, 0.01);
                 t.cx >= tb[0] - tpad
                     && t.cx <= tb[2] + tpad
                     && t.cy >= tb[1] - tpad
@@ -6219,5 +6311,101 @@ mod tests {
         let err = search_catalog_rs(out_dir.to_str().unwrap(), "INPLACE_ROGUE", false, 5)
             .expect_err("subsequent search must reject in-place mutated index");
         assert!(err.contains("CatalogIntegrityError"), "got: {err}");
+    }
+
+    #[test]
+    fn collect_raw_frame_candidates_uses_local_poly_span_closure_not_mosaic_side() {
+        use acadrust::entities::{LwPolyline, LwVertex};
+        use acadrust::types::Vector2;
+
+        let doc = CadDocument::new();
+        let layer_states = build_layer_states(&doc);
+        let blk_bboxes = HashMap::new();
+
+        // Open 5-vertex LWPOLYLINE (40 x 30) with a 5.0-unit gap (12.5% of local span).
+        // Under a mosaic-inflated global stitch_min_side=162.0 (legacy 8.1-unit tol), this
+        // open polyline was falsely closed into a bogus frame candidate; with local poly_span * 0.015
+        // (= 0.6), it must stay rejected.
+        let mut open_lp = LwPolyline::new();
+        open_lp.is_closed = false;
+        open_lp.vertices = vec![
+            LwVertex::new(Vector2::new(0.0, 0.0)),
+            LwVertex::new(Vector2::new(40.0, 0.0)),
+            LwVertex::new(Vector2::new(40.0, 30.0)),
+            LwVertex::new(Vector2::new(0.0, 30.0)),
+            LwVertex::new(Vector2::new(0.0, 5.0)),
+        ];
+        let mut nearly_closed_lp = LwPolyline::new();
+        nearly_closed_lp.is_closed = false;
+        nearly_closed_lp.vertices = vec![
+            LwVertex::new(Vector2::new(100.0, 0.0)),
+            LwVertex::new(Vector2::new(140.0, 0.0)),
+            LwVertex::new(Vector2::new(140.0, 30.0)),
+            LwVertex::new(Vector2::new(100.0, 30.0)),
+            LwVertex::new(Vector2::new(100.0, 0.4)),
+        ];
+        let e1 = EntityType::LwPolyline(open_lp);
+        let e2 = EntityType::LwPolyline(nearly_closed_lp);
+        let ents = vec![&e1, &e2];
+
+        let cands = collect_raw_frame_candidates(
+            &doc,
+            &ents,
+            &layer_states,
+            &blk_bboxes,
+            1.0,
+            0.0,
+            false,
+            25.0,
+            162.0,
+        );
+        let lw_cands: Vec<&FrameCandidate> = cands
+            .iter()
+            .filter(|c| c.source == "lwpolyline")
+            .collect();
+        assert_eq!(
+            lw_cands.len(),
+            1,
+            "only the genuinely closed local polyline (gap 0.4 <= 0.6) should match: {lw_cands:?}"
+        );
+        assert!((lw_cands[0].bbox.0 - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_detection_primitives_are_linearly_homogeneous_across_scales() {
+        use acadrust::entities::{LwPolyline, LwVertex};
+        use acadrust::types::Vector2;
+
+        let doc = CadDocument::new();
+        let layer_states = build_layer_states(&doc);
+        let blk_bboxes = HashMap::new();
+
+        for &k in &[1e-4_f64, 1.0, 1e3, 1e7] {
+            let mut lp = LwPolyline::new();
+            lp.is_closed = true;
+            lp.vertices = vec![
+                LwVertex::new(Vector2::new(0.0, 0.0)),
+                LwVertex::new(Vector2::new(10.0 * k, 0.0)),
+                LwVertex::new(Vector2::new(10.0 * k, 7.0 * k)),
+                LwVertex::new(Vector2::new(0.0, 7.0 * k)),
+            ];
+            let ent = EntityType::LwPolyline(lp);
+            let cands = collect_raw_frame_candidates(
+                &doc,
+                &[&ent],
+                &layer_states,
+                &blk_bboxes,
+                1.0,
+                0.0,
+                false,
+                5.0 * k,
+                5.0 * k,
+            );
+            assert_eq!(cands.len(), 1, "expected 1 frame candidate at scale k={k}");
+            let bb = cands[0].bbox;
+            assert!(((bb.2 - bb.0) / (10.0 * k) - 1.0).abs() < 1e-9, "width drift at k={k}");
+            assert!(((bb.3 - bb.1) / (7.0 * k) - 1.0).abs() < 1e-9, "height drift at k={k}");
+            assert!((box_iou(bb, bb) - 1.0).abs() < 1e-9, "box_iou drift at k={k}");
+        }
     }
 }

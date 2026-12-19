@@ -644,13 +644,13 @@ pub(crate) fn audit_doc_filtered_with_source(
                                     .map(|((p1, p2), u)| {
                                         ((p2[0] - p1[0]) * u[0] + (p2[1] - p1[1]) * u[1]).abs()
                                     })
-                                    .filter(|&v| v.is_finite() && v > 1e-6)
+                                    .filter(|&v| v.is_finite() && v > scale_ctx.geom_eps())
                                     .unwrap_or(base_meas),
                                 "aligned" | "radius" | "diameter" => dim
                                     .defpoint1
                                     .zip(dim.defpoint2)
                                     .map(|(p1, p2)| (p2[0] - p1[0]).hypot(p2[1] - p1[1]))
-                                    .filter(|&v| v.is_finite() && v > 1e-6)
+                                    .filter(|&v| v.is_finite() && v > scale_ctx.geom_eps())
                                     .unwrap_or(base_meas),
                                 _ => base_meas,
                             }
@@ -663,7 +663,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                             dim.dimlfac.unwrap_or(1.0)
                         };
                         let meas = geom_meas * dimlfac_eff;
-                        if meas.is_finite() && meas.abs() > 1e-6 && !shown.is_empty() {
+                        if meas.is_finite() && meas.abs() > scale_ctx.geom_eps() && !shown.is_empty() {
                             let parsed = crate::cad_protocol::parse_dim_physical_value(&shown)
                                 .or_else(|| parse_first_number(&shown));
                             let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
@@ -924,6 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     let max_leader_text_d = scale_ctx.leader_text_max_dist();
     let max_leader_geom_d2 = scale_ctx.leader_geom_max_dist().powi(2);
     let max_leader_text_d2 = max_leader_text_d * max_leader_text_d;
+    let leader_tie_tol_sq = scale_ctx.coincident_tol().powi(2);
     let text_rtree_items: Vec<GeomWithData<[f64; 2], usize>> = text_items
         .iter()
         .enumerate()
@@ -959,7 +960,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     }
                 }
                 Some((_, best_d2, best_area)) => {
-                    if d2 > best_d2 + 1e-12 {
+                    if d2 > best_d2 + leader_tie_tol_sq {
                         break;
                     }
                     if area < best_area {
@@ -1159,9 +1160,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         check_rows.iter()
             .enumerate()
             .map(|(ri, f)| {
-                let w = (f.bbox[2] - f.bbox[0]).abs();
-                let h = (f.bbox[3] - f.bbox[1]).abs();
-                let tol = (w.max(h) * 0.25).max(1e-6);
+                let tol = cad_kernel::ScaleContext::bbox_pad_rel(f.bbox, 0.25);
                 GeomWithData::new(
                     Rectangle::from_corners(
                         [f.bbox[0] - tol, f.bbox[1] - tol],
@@ -1207,9 +1206,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     .iter()
                     .map(|&ri| &check_rows[ri])
                     .filter(|f| {
-                        let w = (f.bbox[2] - f.bbox[0]).abs();
-                        let h = (f.bbox[3] - f.bbox[1]).abs();
-                        let tol = (w.max(h) * 0.25).max(1e-6);
+                        let tol = cad_kernel::ScaleContext::bbox_pad_rel(f.bbox, 0.25);
                         point_to_bbox_dist(*tx, *ty, f.bbox) <= tol
                     })
                     .collect()
@@ -1530,7 +1527,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
                 let db = (b1 - b2).abs();
                 let chord = pt_d(p0, p1);
-                0.5 * chord * db <= tol.max(1e-6)
+                0.5 * chord * db <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
             };
             let widths_match = |i: usize, j: usize, rev: bool| {
                 let [a, b] = wa[i];
@@ -1840,12 +1837,14 @@ impl Similarity2D {
         let dpx = p2.0 - p1.0;
         let dpy = p2.1 - p1.1;
         let den = dpx * dpx + dpy * dpy;
-        if den <= 1e-12 {
+        let p_eps = cad_kernel::ScaleContext::segment_zero_eps([p1.0, p1.1], [p2.0, p2.1]);
+        if den <= p_eps * p_eps {
             return None;
         }
         let dqx = q2.0 - q1.0;
         let dqy = q2.1 - q1.1;
-        if dqx * dqx + dqy * dqy <= 1e-12 {
+        let q_eps = cad_kernel::ScaleContext::segment_zero_eps([q1.0, q1.1], [q2.0, q2.1]);
+        if dqx * dqx + dqy * dqy <= q_eps * q_eps {
             return None;
         }
         let a = (dpx * dqx + dpy * dqy) / den;
@@ -1862,11 +1861,13 @@ impl Similarity2D {
         }
         let n = pairs.len() as f64;
         let (mut pmx, mut pmy, mut qmx, mut qmy) = (0.0, 0.0, 0.0, 0.0);
+        let mut max_p_mag = 0.0_f64;
         for &(p, q) in pairs {
             pmx += p.0;
             pmy += p.1;
             qmx += q.0;
             qmy += q.1;
+            max_p_mag = max_p_mag.max(p.0.abs()).max(p.1.abs());
         }
         pmx /= n;
         pmy /= n;
@@ -1885,7 +1886,8 @@ impl Similarity2D {
             num_a += dpx * dqx + dpy * dqy;
             num_b += dpx * dqy - dpy * dqx;
         }
-        if den <= 1e-12 {
+        let den_eps = (max_p_mag * 1e-12).powi(2).max(f64::MIN_POSITIVE);
+        if den <= den_eps {
             return None;
         }
         let a = num_a / den;
@@ -1991,8 +1993,10 @@ fn estimate_diff_alignment_ransac(
     let span_b = entities_overall_bbox(ents_b)
         .or_else(|| entities_overall_bbox(ents_a))
         .map(|(x0, y0, x1, y1)| (x1 - x0).max(y1 - y0))
-        .unwrap_or_else(|| (tol * 100.0).max(1e-6));
-    let inlier_tol = (span_b * 0.002).max(tol * 2.0).max(1e-9);
+        .unwrap_or_else(|| (tol * 100.0).max(f64::MIN_POSITIVE * 1e16));
+    let inlier_tol = (span_b * 0.002)
+        .max(tol * 2.0)
+        .max(cad_kernel::ScaleContext::relative_span_eps(span_b, 1e-9));
     let inlier_tol_sq = inlier_tol * inlier_tol;
 
     let total_landmarks = pairs.len();
@@ -2093,8 +2097,10 @@ fn estimate_diff_alignment_ransac(
         let ha = ba.3 - ba.1;
         let wb = bb.2 - bb.0;
         let hb = bb.3 - bb.1;
-        let ratio_x = wb / wa.max(1e-9);
-        let ratio_y = hb / ha.max(1e-9);
+        let span_ab = wa.max(ha).max(wb).max(hb);
+        let dim_eps = cad_kernel::ScaleContext::relative_span_eps(span_ab, 1e-9);
+        let ratio_x = wb / wa.max(dim_eps);
+        let ratio_y = hb / ha.max(dim_eps);
         if (ratio_x / ratio_y - 1.0).abs() < 0.05 {
             let s = 0.5 * (ratio_x + ratio_y);
             let ca = (0.5 * (ba.0 + ba.2), 0.5 * (ba.1 + ba.3));
@@ -2421,7 +2427,27 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
         cum.push(cum.last().copied().unwrap_or(0.0) + if d.is_finite() { d } else { 0.0 });
     }
     let total = *cum.last().unwrap_or(&0.0);
-    if total <= 1e-12 {
+    let (mut px0, mut py0, mut px1, mut py1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(x, y) in pts {
+        if x.is_finite() && y.is_finite() {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+    }
+    let poly_span = if px0 <= px1 && py0 <= py1 {
+        (px1 - px0).max(py1 - py0)
+    } else {
+        0.0
+    };
+    let len_eps = cad_kernel::ScaleContext::relative_span_eps(poly_span, 1e-12);
+    if total <= len_eps {
         return vec![pts[0]; m];
     }
     let mut out = Vec::with_capacity(m);
@@ -2433,7 +2459,7 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
         }
         let s0 = cum[seg];
         let s1 = cum[seg + 1];
-        let t = if s1 > s0 + 1e-12 {
+        let t = if s1 > s0 + len_eps {
             ((target - s0) / (s1 - s0)).clamp(0.0, 1.0)
         } else {
             0.0
@@ -2446,11 +2472,12 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
 }
 
 fn dedup_closed_polygon(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let close_eps = cad_kernel::ScaleContext::ring_close_eps(pts);
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
     for &p in pts {
         if out
             .last()
-            .is_none_or(|&prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-12)
+            .is_none_or(|&prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > close_eps)
         {
             out.push(p);
         }
@@ -2458,7 +2485,7 @@ fn dedup_closed_polygon(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     while out.len() >= 2 {
         let first = out[0];
         let last = out[out.len() - 1];
-        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-12 {
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_eps {
             out.pop();
         } else {
             break;
@@ -3581,7 +3608,15 @@ pub fn diff_impl_opts_with_theme(
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
     let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
-    let q_step = (1.0 / (scale_b_probe.sheet_diag * 1e-5).max(1e-6)).clamp(10.0, 100_000.0);
+    let q_bin = (scale_b_probe.sheet_diag * 1e-6).max(scale_b_probe.coincident_tol());
+    let q_step = {
+        let inv = 1.0 / q_bin;
+        if inv.is_finite() && inv > 0.0 {
+            inv
+        } else {
+            1.0
+        }
+    };
     let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
         extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b, unresolved_b) =
@@ -3592,7 +3627,7 @@ pub fn diff_impl_opts_with_theme(
 
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
+        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
     let alignment = if auto_align {
         let (sim_opt, info) =
             estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
@@ -3615,7 +3650,11 @@ pub fn diff_impl_opts_with_theme(
     let align_match_eps = alignment
         .as_ref()
         .filter(|a| a.applied)
-        .map(|a| (a.rms_error * 2.5).max(tol * 0.15).min(tol.max(1e-4)));
+        .map(|a| {
+            (a.rms_error * 2.5)
+                .max(tol * 0.15)
+                .min(tol.max(scale_b.collinear_tol()))
+        });
 
     let total_a = ents_a.len();
     let total_b = ents_b.len();
@@ -3624,7 +3663,7 @@ pub fn diff_impl_opts_with_theme(
     let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
         .map(|t| t * (1.0 - 1e-9))
         .or(align_match_eps)
-        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
+        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
     let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
     for (i, e) in ents_a.iter().enumerate() {
         sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
@@ -3666,8 +3705,8 @@ pub fn diff_impl_opts_with_theme(
     let mut modified = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
-    let search_tol = tol.max(1e-4);
-    let tight_text_dist = (scale_b.median_text_h * 2.5).max(1e-3);
+    let search_tol = tol.max(scale_b.collinear_tol());
+    let tight_text_dist = (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol());
 
     let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
         let acx = 0.5 * (a.0 + a.2);
@@ -3761,7 +3800,9 @@ pub fn diff_impl_opts_with_theme(
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
             match g {
                 DiffGeom::Line(a, b) => {
-                    if (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-9 {
+                    if (a[0] - b[0]).hypot(a[1] - b[1])
+                        > cad_kernel::ScaleContext::segment_zero_eps(*a, *b)
+                    {
                         Some(vec![(*a, *b)])
                     } else {
                         None
@@ -3784,7 +3825,9 @@ pub fn diff_impl_opts_with_theme(
                     for i in 0..edge_cnt {
                         let p0 = pts[i];
                         let p1 = pts[(i + 1) % n];
-                        if (p0[0] - p1[0]).hypot(p0[1] - p1[1]) > 1e-9 {
+                        if (p0[0] - p1[0]).hypot(p0[1] - p1[1])
+                            > cad_kernel::ScaleContext::segment_zero_eps(p0, p1)
+                        {
                             segs.push((p0, p1));
                         }
                     }
@@ -3869,7 +3912,7 @@ pub fn diff_impl_opts_with_theme(
             let b_tree = RTree::bulk_load(b_items);
             let mut used_b_seg = vec![false; b_segs.len()];
             let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
-            let tol_seg = eff_unchanged_tol.max(1e-6);
+            let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
             for &(ai, p0, p1) in &a_segs {
                 let env = AABB::from_corners(
@@ -5235,5 +5278,106 @@ mod tests {
         assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
         let doc_id = doc_id.expect("the request recorded file_b's identity");
         assert!(doc_id.starts_with("v2:"), "{doc_id}");
+    }
+
+    #[test]
+    fn scale_adaptive_topology_preserves_linear_homogeneity_and_small_local_rings() {
+        // 1. Linear homogeneity across micro (1e-4), meter (1e0), mm (1e3), and GIS (1e7).
+        for &k in &[1e-4_f64, 1.0, 1e3, 1e7] {
+            let poly = vec![
+                [0.0, 0.0],
+                [10.0 * k, 0.0],
+                [10.0 * k, 10.0 * k],
+                [0.0, 10.0 * k],
+                [0.0, 0.0],
+            ];
+            let dedup = dedup_closed_polygon(&poly);
+            assert_eq!(dedup.len(), 4, "closed ring dedup failed at k={k}");
+
+            let resampled = resample_polyline_uniform(
+                &[(0.0, 0.0), (10.0 * k, 0.0), (10.0 * k, 10.0 * k)],
+                5,
+            );
+            assert_eq!(resampled.len(), 5, "resample failed at k={k}");
+            assert!(
+                ((resampled[2].0 - 10.0 * k).abs() / (10.0 * k)) < 1e-9,
+                "resample midpoint x drift at k={k}"
+            );
+
+            let sim = Similarity2D::fit_two_pairs(
+                (0.0, 0.0),
+                (2.0 * k, 3.0 * k),
+                (10.0 * k, 0.0),
+                (12.0 * k, 3.0 * k),
+            )
+            .unwrap_or_else(|| panic!("Similarity2D::fit_two_pairs failed at k={k}"));
+            assert!((sim.scale - 1.0).abs() < 1e-9, "scale drift at k={k}");
+            let (ls, rms) = Similarity2D::fit_least_squares(&[
+                ((0.0, 0.0), (2.0 * k, 3.0 * k)),
+                ((10.0 * k, 0.0), (12.0 * k, 3.0 * k)),
+                ((0.0, 10.0 * k), (2.0 * k, 13.0 * k)),
+            ])
+            .unwrap_or_else(|| panic!("Similarity2D::fit_least_squares failed at k={k}"));
+            assert!((ls.scale - 1.0).abs() < 1e-9, "ls scale drift at k={k}");
+            assert!(rms <= 1e-9 * k, "rms={rms} at k={k}");
+        }
+
+        // 2. Dual-tier anti-false-kill: small 5.96e-4 local ring situated at 1e7 GIS coordinates
+        // must keep all 4 vertices intact (never collapsed by a sheet-level geom_eps).
+        let base = 10_000_000.0_f64;
+        let edge = 5.96e-4_f64;
+        let tiny_gis_ring = vec![
+            [base, base],
+            [base + edge, base],
+            [base + edge, base + edge],
+            [base, base + edge],
+            [base, base],
+        ];
+        let dedup_tiny = dedup_closed_polygon(&tiny_gis_ring);
+        assert_eq!(
+            dedup_tiny.len(),
+            4,
+            "5.96e-4 local ring at 1e7 coordinates must not be collapsed"
+        );
+
+        // 3. Micro-scale (1e-4) drawing diff detects a 5e-5 vertex shift as modified instead of
+        // swallowing it under legacy clamped quantization (`q_step <= 100_000`).
+        let tmp = tempfile::tempdir().unwrap();
+        let mut doc_a = CadDocument::new();
+        doc_a
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 1e-4, 0.0, 0.0,
+            )))
+            .unwrap();
+        let mut doc_b = CadDocument::new();
+        doc_b
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 1.5e-4, 0.0, 0.0,
+            )))
+            .unwrap();
+        let pa = tmp.path().join("micro_a.dxf");
+        let pb = tmp.path().join("micro_b.dxf");
+        DxfWriter::new(&doc_a).write_to_file(&pa).unwrap();
+        DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
+        let out = diff_impl_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("micro-scale diff succeeded");
+        assert!(
+            out.modified >= 1 || (out.added >= 1 && out.removed >= 1),
+            "micro-scale 5e-5 shift must not collapse into unchanged: modified={}, added={}, removed={}, unchanged={}",
+            out.modified,
+            out.added,
+            out.removed,
+            out.unchanged
+        );
+        assert_eq!(out.unchanged, 0);
     }
 }

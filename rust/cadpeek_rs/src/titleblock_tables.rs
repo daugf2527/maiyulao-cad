@@ -328,7 +328,7 @@ pub(crate) fn extract_grid_tables_rs(
             by1 = by1.max(a.1).max(b.1);
             comp_segs.push((a, b));
         }
-        let comp_span = (bx1 - bx0).max(by1 - by0).max(1e-6);
+        let comp_span = (bx1 - bx0).max(by1 - by0).max(geom_eps);
         let t_margin = (med_th * 0.6).max(comp_span * 0.005);
         let texts_in = texts
             .iter()
@@ -364,7 +364,7 @@ pub(crate) fn extract_grid_tables_rs(
             if cw.min(ch) <= snap_tol * 2.0 {
                 continue;
             }
-            if area / (cw * ch).max(1e-9) < 0.90 {
+            if area / (cw * ch).max(geom_eps * geom_eps) < 0.90 {
                 continue;
             }
             raw_cells.push((cx0, cy0, cx1, cy1, area));
@@ -410,10 +410,10 @@ pub(crate) fn extract_grid_tables_rs(
             continue;
         }
         // 2. Thin double-border outer frame margin strips (only when outer sheet void exists or strip is an empty perimeter frame)
-        let is_thin_strip = (cw > raw_sheet_w * 0.55 && cw / ch.max(1e-6) > 10.0)
-            || (ch > raw_sheet_h * 0.55 && ch / cw.max(1e-6) > 10.0);
-        let is_empty_perimeter_strip = ((cw > raw_sheet_w * 0.80 && cw / ch.max(1e-6) > 15.0)
-            || (ch > raw_sheet_h * 0.80 && ch / cw.max(1e-6) > 15.0))
+        let is_thin_strip = (cw > raw_sheet_w * 0.55 && cw / ch.max(geom_eps) > 10.0)
+            || (ch > raw_sheet_h * 0.55 && ch / cw.max(geom_eps) > 10.0);
+        let is_empty_perimeter_strip = ((cw > raw_sheet_w * 0.80 && cw / ch.max(geom_eps) > 15.0)
+            || (ch > raw_sheet_h * 0.80 && ch / cw.max(geom_eps) > 15.0))
             && !cell_has_any_text(cx0, cy0, cx1, cy1);
         if (has_sheet_void && is_thin_strip) || is_empty_perimeter_strip {
             continue;
@@ -514,8 +514,8 @@ pub(crate) fn extract_grid_tables_rs(
         }
         careas.sort_by(|a, b| a.total_cmp(b));
         let comp_med_area = careas[careas.len() / 2];
-        let comp_w = (ctx1 - ctx0).max(1e-9);
-        let comp_h = (cty1 - cty0).max(1e-9);
+        let comp_w = (ctx1 - ctx0).max(geom_eps);
+        let comp_h = (cty1 - cty0).max(geom_eps);
         let comp_area = comp_w * comp_h;
 
         let mut drop_idx: HashSet<usize> = HashSet::new();
@@ -559,8 +559,8 @@ pub(crate) fn extract_grid_tables_rs(
             let (x0, y0, x1, y1) = cell_boxes[ci];
             let cw = (x1 - x0).max(0.0);
             let ch = (y1 - y0).max(0.0);
-            let is_comp_strip = (cw > comp_w * 0.55 && cw / ch.max(1e-6) > 10.0)
-                || (ch > comp_h * 0.55 && ch / cw.max(1e-6) > 10.0);
+            let is_comp_strip = (cw > comp_w * 0.55 && cw / ch.max(geom_eps) > 10.0)
+                || (ch > comp_h * 0.55 && ch / cw.max(geom_eps) > 10.0);
             if is_comp_strip && !cell_has_any_text(x0, y0, x1, y1) {
                 continue;
             }
@@ -765,7 +765,7 @@ pub(crate) fn extract_grid_tables_rs(
         }
         let n_rows = y_edges.len() - 1;
         let n_cols = x_edges.len() - 1;
-        let tbl_area = (tw * th).max(1e-9);
+        let tbl_area = (tw * th).max(geom_eps * geom_eps);
         let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
         let mut covered: Vec<Vec<bool>> = vec![vec![false; n_cols]; n_rows];
         let mut cells_meta: Vec<GridCellItem> = Vec::new();
@@ -883,7 +883,7 @@ pub(crate) fn extract_grid_tables_rs(
             .collect();
         if rows_str.len() >= 2 {
             if tw > raw_sheet_w * 0.85 && th > raw_sheet_h * 0.85 {
-                let grid_area = (tw * th).max(1e-9);
+                let grid_area = (tw * th).max(geom_eps * geom_eps);
                 let has_giant_empty_cell = comp.iter().enumerate().any(|(li, &ci)| {
                     let (x0, y0, x1, y1) = cell_boxes[ci];
                     let cell_area = (x1 - x0) * (y1 - y0);
@@ -966,7 +966,11 @@ pub(crate) fn extract_grid_tables_rs(
             let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
                 + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
                 - inter;
-            inter / uni.max(1e-6)
+            if uni <= 0.0 {
+                0.0
+            } else {
+                inter / uni.max(f64::MIN_POSITIVE)
+            }
         };
 
         for bin_d in picked_angles {
@@ -1086,7 +1090,11 @@ pub(crate) fn extract_grid_tables_rs(
             let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
                 + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
                 - inter;
-            inter / uni.max(1e-6)
+            if uni <= 0.0 {
+                0.0
+            } else {
+                inter / uni.max(f64::MIN_POSITIVE)
+            }
         };
         let sctx_3l = if let Some(bb) = smart_bbox {
             cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, med_th)
@@ -1461,11 +1469,235 @@ pub(crate) fn extract_title_block_layered_with_aliases_rs(
     extract_title_block_rs_with_aliases(input.texts, input.grid_tables, input.bbox, aliases)
 }
 
-/// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
-/// Ranks title-block cells strictly via orientation-agnostic prominence: CAD text height rank,
-/// physical cell area share (`area_ratio`), merge span (`rowspan * colspan`), and structural
-/// label-neighbor checks — with ZERO hardcoded vertical row-index (`r == 0` / `r >= 2`) biases,
-/// so both vertical stacked and horizontal ISO/AIA title blocks work identically.
+fn is_cjk_ideograph_or_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+/// Decompose a mixed-script (CJK + Latin) cell into its CJK segment and Latin segment so
+/// bilingual role headers or stamp/disclaimer cells can be evaluated against domain label and
+/// boilerplate hooks per script without requiring Cartesian-product lexicon entries.
+fn split_bilingual_script_segments(raw: &str) -> Option<(String, String)> {
+    let mut cjk = String::new();
+    let mut latin = String::new();
+    let mut cjk_cnt = 0usize;
+    let mut latin_alpha_cnt = 0usize;
+    for ch in raw.chars() {
+        if is_cjk_ideograph_or_kana(ch) {
+            cjk.push(ch);
+            cjk_cnt += 1;
+            if !latin.is_empty() && !latin.ends_with(' ') {
+                latin.push(' ');
+            }
+        } else if ch.is_ascii_alphabetic() {
+            latin.push(ch);
+            latin_alpha_cnt += 1;
+            if !cjk.is_empty() && !cjk.ends_with(' ') {
+                cjk.push(' ');
+            }
+        } else if ch.is_ascii_digit() || matches!(ch, ' ' | '-' | '.' | '/') {
+            if !latin.is_empty() && !latin.ends_with(' ') {
+                latin.push(ch);
+            }
+            if ch == ' ' && !cjk.is_empty() && !cjk.ends_with(' ') {
+                cjk.push(' ');
+            }
+        } else {
+            if !cjk.is_empty() && !cjk.ends_with(' ') {
+                cjk.push(' ');
+            }
+            if !latin.is_empty() && !latin.ends_with(' ') {
+                latin.push(' ');
+            }
+        }
+    }
+    if cjk_cnt >= 2 && latin_alpha_cnt >= 2 {
+        let cjk_norm = cjk.split_whitespace().collect::<Vec<_>>().join(" ");
+        let latin_norm = latin.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cjk_norm.is_empty() && !latin_norm.is_empty() {
+            return Some((cjk_norm, latin_norm));
+        }
+    }
+    None
+}
+
+fn cell_matches_label_or_bilingual(
+    raw: &str,
+    h: &crate::cad_protocol::TitleBlockDomainHooks,
+) -> bool {
+    if (h.is_label)(raw) {
+        return true;
+    }
+    if let Some((cjk_seg, latin_seg)) = split_bilingual_script_segments(raw) {
+        if (h.is_label)(&cjk_seg) || (h.is_label)(&latin_seg) {
+            return true;
+        }
+    }
+    let parts: Vec<&str> = raw
+        .split(['/', '\u{FF0F}', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.len() >= 2 && parts.iter().all(|p| (h.is_label)(p))
+}
+
+fn cell_matches_explicit_title_label_or_bilingual(
+    raw: &str,
+    h: &crate::cad_protocol::TitleBlockDomainHooks,
+) -> bool {
+    if (h.is_explicit_title_label)(raw) {
+        return true;
+    }
+    if let Some((cjk_seg, latin_seg)) = split_bilingual_script_segments(raw) {
+        if (h.is_explicit_title_label)(&cjk_seg) || (h.is_explicit_title_label)(&latin_seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cell_matches_boilerplate_or_bilingual(
+    raw: &str,
+    h: &crate::cad_protocol::TitleBlockDomainHooks,
+) -> bool {
+    if (h.boilerplate_reason)(raw).is_some() {
+        return true;
+    }
+    if let Some((cjk_seg, latin_seg)) = split_bilingual_script_segments(raw) {
+        if (h.boilerplate_reason)(&cjk_seg).is_some()
+            || (h.boilerplate_reason)(&latin_seg).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converge an ungridded bottom-right text set into a compact title-block sub-box anchored
+/// around recognized title-block label rows, rejecting spatially detached or height-outlier
+/// room/floor headings that leak into the bottom-right sheet quadrant.
+fn compact_ungridded_tb_texts<'a>(
+    tb_texts: &[&'a TextItem],
+    hooks: Option<&crate::cad_protocol::TitleBlockDomainHooks>,
+    aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
+) -> Vec<&'a TextItem> {
+    if tb_texts.len() < 4 {
+        return tb_texts.to_vec();
+    }
+    let is_anchor_label = |raw: &str| -> bool {
+        let t = raw.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if crate::cad_protocol::exact_tb_label_with_aliases(t, aliases).is_some() {
+            return true;
+        }
+        if let Some((lhs, _)) = t.split_once([':', '\u{FF1A}', ';', '\u{FF1B}']) {
+            if crate::cad_protocol::exact_tb_label_with_aliases(lhs.trim(), aliases).is_some() {
+                return true;
+            }
+            if let Some(h) = hooks {
+                if cell_matches_label_or_bilingual(lhs.trim(), h) {
+                    return true;
+                }
+            }
+        }
+        if let Some(h) = hooks {
+            if cell_matches_label_or_bilingual(t, h) || (h.match_inline_prefix)(t).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    let is_explicit_title = |raw: &str| -> bool {
+        let t = raw.trim();
+        hooks.is_some_and(|h| cell_matches_explicit_title_label_or_bilingual(t, h))
+    };
+
+    let mut anchor_texts: Vec<&TextItem> = Vec::new();
+    let mut explicit_title_ys: Vec<f64> = Vec::new();
+    for &t in tb_texts {
+        if is_anchor_label(&t.text) {
+            anchor_texts.push(t);
+            if is_explicit_title(&t.text) {
+                explicit_title_ys.push(t.cy);
+            }
+        }
+    }
+    if anchor_texts.len() < 2 {
+        return tb_texts.to_vec();
+    }
+
+    let floor = f64::MIN_POSITIVE * 1e16;
+    let mut anchor_hs: Vec<f64> = anchor_texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > floor)
+        .collect();
+    anchor_hs.sort_by(|a, b| a.total_cmp(b));
+    let med_anchor_h = anchor_hs
+        .get(anchor_hs.len() / 2)
+        .copied()
+        .unwrap_or(0.0);
+
+    let (mut ax0, mut ay0, mut ax1, mut ay1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for t in &anchor_texts {
+        ax0 = ax0.min(t.cx);
+        ay0 = ay0.min(t.cy);
+        ax1 = ax1.max(t.cx);
+        ay1 = ay1.max(t.cy);
+    }
+    let anchor_w = (ax1 - ax0).max(med_anchor_h * 10.0);
+    let anchor_h = (ay1 - ay0).max(med_anchor_h * 4.0);
+    let min_x = ax0 - anchor_w * 0.85 - med_anchor_h * 8.0;
+    let max_x = ax1 + anchor_w * 1.25 + med_anchor_h * 16.0;
+    let min_y = ay0 - anchor_h * 0.65 - med_anchor_h * 4.0;
+    let max_y = ay1 + anchor_h * 0.85 + med_anchor_h * 5.0;
+    let h_cap = if med_anchor_h > floor {
+        med_anchor_h * 3.2
+    } else {
+        f64::INFINITY
+    };
+
+    let kept: Vec<&'a TextItem> = tb_texts
+        .iter()
+        .copied()
+        .filter(|t| {
+            let in_compact_box =
+                t.cx >= min_x && t.cx <= max_x && t.cy >= min_y && t.cy <= max_y;
+            if !in_compact_box {
+                return false;
+            }
+            let on_explicit_title_row = med_anchor_h > floor
+                && explicit_title_ys
+                    .iter()
+                    .any(|&ty| (t.cy - ty).abs() <= med_anchor_h * 1.2);
+            on_explicit_title_row || t.height.abs() <= h_cap
+        })
+        .collect();
+    if kept.len() >= 4 {
+        kept
+    } else {
+        tb_texts.to_vec()
+    }
+}
+
+/// Structural title-candidate discriminator (core kernel, zero drawing-title lexicon).
+/// Ranks title-block cells via structured tiered prominence rather than additive magic weights:
+///   Tier 5: explicit title-label adjacency (`TITLE` / `DRAWING TITLE` / localized equivalent)
+///   Tier 4: strictly prominent top-1 text height (`>= 1.15 * median`) + prominent area or merge span
+///   Tier 3: strictly prominent top-1 text height (`>= 1.15 * median`, IQR/p95 outlier-guarded)
+///   Tier 2: strictly prominent cell area (`>= 1.6 * median` and `>= 0.08`) or largest merged span,
+///           or top-2 height (`>= 1.15 * median`) combined with large/merged cell
+///   Tier 1: single secondary prominence signal (top-2 height, large cell, or merged span)
+///   Tier 0: no structural prominence (uniform-height / uniform-grid cells -> returns `None`)
 /// Shared by ALL 4 title-block extraction paths (`attrib_attdef_schema`, `native_table`,
 /// `pslg_2cell`, and `grid_table`).
 /// Consults `domains::titleblock` strictly as a read-only exclusion filter when enabled.
@@ -1484,8 +1716,18 @@ pub(crate) fn score_title_block_candidate_unified(
     if tb_grid.is_empty() && explicit_cells.is_none_or(|(c, _, _)| c.is_empty()) {
         return None;
     }
-    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
-    let tb_texts: Vec<&TextItem> = texts
+    let hooks = if use_domain_exclusions {
+        crate::cad_protocol::tb_hooks()
+    } else {
+        None
+    };
+
+    let tb_w = (tb_bbox[2] - tb_bbox[0]).abs();
+    let tb_h = (tb_bbox[3] - tb_bbox[1]).abs();
+    let init_tb_sctx = cad_kernel::ScaleContext::from_span_and_text_h(tb_w, tb_h, 0.0);
+    let init_eps = init_tb_sctx.geom_eps();
+    let pad = (tb_w.max(tb_h) * 0.05).max(init_tb_sctx.collinear_tol());
+    let raw_tb_texts: Vec<&TextItem> = texts
         .iter()
         .filter(|t| {
             t.cx >= tb_bbox[0] - pad
@@ -1493,56 +1735,9 @@ pub(crate) fn score_title_block_candidate_unified(
                 && t.cy >= tb_bbox[1] - pad
                 && t.cy <= tb_bbox[3] + pad
                 && t.height.is_finite()
-                && t.height.abs() > 1e-6
+                && t.height.abs() > init_eps
         })
         .collect();
-    let mut all_hs: Vec<f64> = Vec::new();
-    if let Some((ec, _, _)) = explicit_cells {
-        for cell in ec {
-            let h = cell.max_height;
-            if h.is_finite() && h > 1e-6 {
-                all_hs.push(h);
-            }
-        }
-    }
-    if all_hs.is_empty() {
-        all_hs.extend(tb_texts.iter().map(|t| t.height.abs()));
-    }
-    all_hs.sort_by(|a, b| a.total_cmp(b));
-    let med_tb_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
-    let mut distinct_hs: Vec<f64> = all_hs;
-    distinct_hs.reverse();
-    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
-    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
-    let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
-
-    // Precompute whitespace-stripped text strings ONCE instead of inside every `(cell, line)` lookup.
-    let tb_compacts: Vec<(String, f64)> = tb_texts
-        .iter()
-        .filter_map(|t| {
-            let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
-            (!tc.is_empty()).then_some((tc, t.height.abs()))
-        })
-        .collect();
-    let lookup_cell_height = |cell_txt: &str, hint_h: f64| -> f64 {
-        let mut best_h = if hint_h.is_finite() && hint_h > 1e-6 {
-            hint_h
-        } else {
-            0.0_f64
-        };
-        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            if line_compact.is_empty() {
-                continue;
-            }
-            for (tc, th) in &tb_compacts {
-                if tc == &line_compact || line_compact.contains(tc.as_str()) || tc.contains(&line_compact) {
-                    best_h = best_h.max(*th);
-                }
-            }
-        }
-        best_h
-    };
 
     // Build deduplicated cell list using structured TitleBlockGridCell records.
     let mut cells: Vec<TitleBlockGridCell> = Vec::new();
@@ -1620,6 +1815,118 @@ pub(crate) fn score_title_block_candidate_unified(
         .iter()
         .map(|c| c.area_ratio)
         .fold(0.0_f64, f64::max);
+    let is_ungridded = max_area_ratio <= 0.0 && max_span == 1;
+
+    // When operating without grid topology (`bottom_right_cluster` fallback), tighten `tb_texts`
+    // to the compact label-anchored title-block sub-box so leaked room/floor headings cannot
+    // distort `h_top1` or win candidate selection.
+    let (tb_texts, excluded_outlier_compacts): (Vec<&TextItem>, HashSet<String>) =
+        if is_ungridded && raw_tb_texts.len() >= 4 {
+            let compact = compact_ungridded_tb_texts(&raw_tb_texts, hooks, None);
+            if compact.len() < raw_tb_texts.len() {
+                let kept_set: HashSet<String> = compact
+                    .iter()
+                    .map(|t| t.text.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let dropped: HashSet<String> = raw_tb_texts
+                    .iter()
+                    .map(|t| t.text.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                    .filter(|s| !s.is_empty() && !kept_set.contains(s))
+                    .collect();
+                (compact, dropped)
+            } else {
+                (raw_tb_texts, HashSet::new())
+            }
+        } else {
+            (raw_tb_texts, HashSet::new())
+        };
+
+    let mut all_hs: Vec<f64> = Vec::new();
+    if let Some((ec, _, _)) = explicit_cells {
+        for cell in ec {
+            let h = cell.max_height;
+            if h.is_finite() && h > init_eps {
+                all_hs.push(h);
+            }
+        }
+    }
+    if all_hs.is_empty() {
+        all_hs.extend(tb_texts.iter().map(|t| t.height.abs()));
+    }
+    all_hs.sort_by(|a, b| a.total_cmp(b));
+    let raw_med_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
+    let tb_sctx = cad_kernel::ScaleContext::from_span_and_text_h(tb_w, tb_h, raw_med_h);
+    let tb_eps = tb_sctx.geom_eps();
+
+    // IQR / p95 outlier truncation on `all_hs`: prevents an isolated leaked room/banner height
+    // from hijacking `h_top1`, while preserving legitimate 1.2x..3.2x title heights.
+    let (inlier_hs, outlier_fence): (Vec<f64>, Option<f64>) =
+        if all_hs.len() >= 4 && raw_med_h > tb_eps {
+            let n = all_hs.len();
+            let q1 = all_hs[n / 4];
+            let q3 = all_hs[(n * 3) / 4];
+            let iqr = (q3 - q1).max(0.0);
+            let p95 = all_hs[((n - 1) * 95) / 100];
+            let fence = (q3 + 3.0 * iqr).max(raw_med_h * 3.5).max(p95 * 1.5);
+            let kept: Vec<f64> = all_hs.iter().copied().filter(|&h| h <= fence).collect();
+            if !kept.is_empty() && kept.len() < all_hs.len() {
+                (kept, Some(fence))
+            } else {
+                (all_hs, None)
+            }
+        } else {
+            (all_hs, None)
+        };
+    let med_tb_h = inlier_hs.get(inlier_hs.len() / 2).copied().unwrap_or(0.0);
+    let mut distinct_hs: Vec<f64> = inlier_hs;
+    distinct_hs.reverse();
+    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
+    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
+    let h_top2 = distinct_hs.get(1).copied().unwrap_or(0.0);
+    // Uniform text-height guard: when every cell shares essentially the same height
+    // (`h_top1 <= med_tb_h * 1.10`), height provides ZERO discrimination.
+    let height_is_discriminative = med_tb_h > tb_eps && h_top1 > med_tb_h * 1.10;
+
+    // Uniform-grid cell-area guard: area prominence requires both a meaningful share (`>= 0.08`)
+    // and clear dominance over the median cell area (`>= med_area_ratio * 1.6`).
+    let mut pos_areas: Vec<f64> = cells
+        .iter()
+        .map(|c| c.area_ratio)
+        .filter(|&a| a.is_finite() && a > 0.0)
+        .collect();
+    pos_areas.sort_by(|a, b| a.total_cmp(b));
+    let med_area_ratio = pos_areas.get(pos_areas.len() / 2).copied().unwrap_or(0.0);
+    let area_is_discriminative =
+        max_area_ratio >= 0.08 && (med_area_ratio <= 0.0 || max_area_ratio >= med_area_ratio * 1.6);
+
+    // Precompute whitespace-stripped text strings ONCE instead of inside every `(cell, line)` lookup.
+    let tb_compacts: Vec<(String, f64)> = tb_texts
+        .iter()
+        .filter_map(|t| {
+            let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
+            (!tc.is_empty()).then_some((tc, t.height.abs()))
+        })
+        .collect();
+    let lookup_cell_height = |cell_txt: &str, hint_h: f64| -> f64 {
+        let mut best_h = if hint_h.is_finite() && hint_h > tb_eps {
+            hint_h
+        } else {
+            0.0_f64
+        };
+        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if line_compact.is_empty() {
+                continue;
+            }
+            for (tc, th) in &tb_compacts {
+                if tc == &line_compact || line_compact.contains(tc.as_str()) || tc.contains(&line_compact) {
+                    best_h = best_h.max(*th);
+                }
+            }
+        }
+        best_h
+    };
 
     let is_code_or_numeric = |s: &str| -> bool {
         if crate::cad_protocol::is_strict_ratio_scale_bnf(s)
@@ -1680,7 +1987,15 @@ pub(crate) fn score_title_block_candidate_unified(
         return None;
     }
 
-    let mut best: Option<(TitleCandidate, f64, f64)> = None;
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct StructuralRank {
+        prominence_tier: u8,
+        height_level: u8,
+        area_level: u8,
+        span_level: u8,
+    }
+
+    let mut best: Option<(TitleCandidate, StructuralRank, f64, f64)> = None;
     for cell in cells {
         let TitleBlockGridCell {
             row: r,
@@ -1692,17 +2007,20 @@ pub(crate) fn score_title_block_candidate_unified(
             text: txt,
         } = cell;
         let trimmed = txt.trim();
-        // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
-        // structurally an unfilled field label, never a drawing title value.
+        // Trailing-colon/semicolon cell is structurally an unfilled field label, never a title.
         if trimmed.ends_with(':')
-            || trimmed.ends_with('：')
+            || trimmed.ends_with('\u{FF1A}')
             || trimmed.ends_with(';')
-            || trimmed.ends_with('；')
+            || trimmed.ends_with('\u{FF1B}')
         {
             continue;
         }
         let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.chars().count() < 3 {
+        let char_len = compact.chars().count();
+        if char_len < 3 || char_len > 60 {
+            continue;
+        }
+        if excluded_outlier_compacts.contains(&compact) {
             continue;
         }
         if captured_non_title_vals.contains(&compact) {
@@ -1711,105 +2029,142 @@ pub(crate) fn score_title_block_candidate_unified(
         if is_code_or_numeric(trimmed) {
             continue;
         }
-        let hooks = if use_domain_exclusions {
-            crate::cad_protocol::tb_hooks()
-        } else {
-            None
-        };
+        // Structural stamp / multi-clause disclaimer rejection (zero lexicon):
+        // full-width sentence period or >= 2 clause separators indicate prose/disclaimer, not a title.
+        let clause_punct_cnt = trimmed
+            .chars()
+            .filter(|ch| matches!(*ch, '\u{3002}' | '\u{FF0C}' | '\u{FF1B}' | ';'))
+            .count();
+        if trimmed.ends_with('\u{3002}') || clause_punct_cnt >= 2 {
+            continue;
+        }
+
         if let Some(h) = hooks {
-            if (h.is_label)(trimmed) || (h.boilerplate_reason)(trimmed).is_some() {
+            if cell_matches_label_or_bilingual(trimmed, h)
+                || cell_matches_boilerplate_or_bilingual(trimmed, h)
+            {
                 continue;
             }
         }
 
         let left = left_neighbor_text(r, c);
+        let mut explicit_title_neighbor = false;
         if let (Some(ltxt), Some(h)) = (left, hooks) {
-            if (h.is_label)(ltxt) && !(h.is_explicit_title_label)(ltxt) {
+            if cell_matches_explicit_title_label_or_bilingual(ltxt, h) {
+                explicit_title_neighbor = true;
+            } else if cell_matches_label_or_bilingual(ltxt, h) {
                 continue;
             }
         }
 
-        let mut score = 0.0_f64;
-        let mut reasons: Vec<String> = Vec::new();
-
-        // 1. CAD text height rank (orientation- and row-index-agnostic!)
-        let ch = lookup_cell_height(trimmed, hint_h);
-        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 {
-            score += 3.5;
-            reasons.push("top1_text_height".to_string());
-        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 && ch >= med_tb_h * 0.95 {
-            score += 2.8;
-            reasons.push("top2_text_height".to_string());
-        } else if med_tb_h > 1e-6 && ch > 1e-6 && ch < med_tb_h * 0.85 {
-            score -= 1.0;
-            reasons.push("penalize_fine_print".to_string());
-        }
-
-        // 2. Physical cell area share (works equally well on horizontal ISO/AIA & vertical grids)
-        if max_area_ratio > 1e-6 && area_ratio > 1e-6 {
-            let rel_area = area_ratio / max_area_ratio;
-            if rel_area >= 0.85 {
-                score += 2.8;
-                reasons.push("largest_cell_area".to_string());
-            } else if rel_area >= 0.55 {
-                score += 1.6;
-                reasons.push("large_cell_area".to_string());
-            }
-        }
-
-        // 3. Merged cell span bonus & 1D full-width header/footer strip vs 2D title box distinction
-        //    (purely geometric aspect/merge topology, zero row-index bias)
+        // Structural layout disqualifiers (replacing legacy negative additive magic penalties):
         let is_thin_fullwidth_strip = n_rows >= 4
             && n_cols >= 4
             && has_2d_merged_box
             && rs == 1
             && cs >= n_cols.saturating_sub(1);
-        let span = rs * cs;
         if is_thin_fullwidth_strip {
-            score -= 4.0;
-            reasons.push("penalize_thin_fullwidth_strip".to_string());
-        } else if span >= 2 && span == max_span {
-            score += 2.2;
-            reasons.push(format!("largest_cell_span({rs}x{cs})"));
-        } else if span >= 2 {
-            score += 1.0 + 0.8 * (span as f64 / max_span.max(1) as f64);
-            reasons.push(format!("merged_cell_span({rs}x{cs})"));
+            continue;
         }
-
-        // 4. Concise title length range (permits short EN titles like "ROOF"/"SITE"/"INDEX")
-        let char_len = compact.chars().count();
-        if (4..=60).contains(&char_len) {
-            score += 1.2;
-            reasons.push("title_length_range".to_string());
-        } else if char_len > 60 {
-            score -= 1.0;
-        }
-
-        if trimmed.contains('\n') || (char_len >= 8 && !trimmed.contains(':') && !trimmed.contains('：')) {
-            score += 0.8;
-            reasons.push("descriptive_text".to_string());
-        }
-
-        if trimmed.contains(':') || trimmed.contains('：') {
-            score -= 2.5;
-            reasons.push("penalize_key_value_cell".to_string());
-        }
-
-        // 5. Structural left-neighbor label check (active even when domain exclusions are disabled)
-        if let Some(ltxt) = left {
-            let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
-            if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
-                score -= 2.5;
-                reasons.push("penalize_left_kv_slot".to_string());
-            }
-        }
-
-        // 6. Columnar record band rejection (#117): cells belonging to a homogeneous multi-row
-        //    columnar record band (e.g. an attached revision/schedule/index table) are never
-        //    sheet-level drawing title candidates.
         if rs == 1 && cs == 1 && grid_structure.row_in_columnar_band(r) {
-            score -= 4.5;
-            reasons.push("penalize_columnar_record_band".to_string());
+            continue;
+        }
+        let is_inline_kv = trimmed.contains(':') || trimmed.contains('\u{FF1A}');
+        if is_inline_kv && !explicit_title_neighbor {
+            continue;
+        }
+        let is_left_kv_slot = !explicit_title_neighbor
+            && left.is_some_and(|ltxt| {
+                let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
+                c == 1
+                    && lcomp_len <= 4
+                    && r < tb_grid.len()
+                    && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3
+            });
+        if is_left_kv_slot {
+            continue;
+        }
+
+        let mut reasons: Vec<String> = Vec::new();
+        if explicit_title_neighbor {
+            reasons.push("explicit_title_label_neighbor".to_string());
+        }
+
+        // 1. CAD text height level (strictly relative to median height, IQR/p95 outlier-guarded)
+        let ch = lookup_cell_height(trimmed, hint_h);
+        let is_height_outlier = outlier_fence.is_some_and(|f| ch > f);
+        let is_fine_print =
+            height_is_discriminative && ch > tb_eps && ch < med_tb_h * 0.85;
+        let height_level: u8 = if height_is_discriminative && !is_height_outlier {
+            if h_top1 > tb_eps && ch >= h_top1 * 0.95 && ch >= med_tb_h * 1.15 {
+                reasons.push("top1_text_height".to_string());
+                2
+            } else if h_top2 > tb_eps && ch >= h_top2 * 0.92 && ch >= med_tb_h * 1.15 {
+                reasons.push("top2_text_height".to_string());
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if is_fine_print && !explicit_title_neighbor {
+            continue;
+        }
+
+        // 2. Physical cell area level (strictly relative to median cell area; rejects uniform grids)
+        let area_level: u8 = if area_is_discriminative && max_area_ratio > 1e-6 && area_ratio > 1e-6 {
+            let rel_area = area_ratio / max_area_ratio;
+            if area_ratio >= 0.08
+                && (med_area_ratio <= 0.0 || area_ratio >= med_area_ratio * 1.6)
+                && rel_area >= 0.85
+            {
+                reasons.push("largest_cell_area".to_string());
+                2
+            } else if area_ratio >= 0.08
+                && (med_area_ratio <= 0.0 || area_ratio >= med_area_ratio * 1.3)
+                && rel_area >= 0.55
+            {
+                reasons.push("large_cell_area".to_string());
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        // 3. Merged cell span level (purely geometric merge topology)
+        let span = rs * cs;
+        let span_level: u8 = if span >= 2 && span == max_span {
+            reasons.push(format!("largest_cell_span({rs}x{cs})"));
+            2
+        } else if span >= 2 {
+            reasons.push(format!("merged_cell_span({rs}x{cs})"));
+            1
+        } else {
+            0
+        };
+
+        // 4. Structured tiered discrimination (zero char_len >= 8 length bias)
+        let prominence_tier: u8 = if explicit_title_neighbor {
+            5
+        } else if height_level == 2 && (area_level > 0 || span_level > 0) {
+            4
+        } else if height_level == 2 {
+            3
+        } else if area_level == 2
+            || span_level == 2
+            || (height_level == 1 && (area_level > 0 || span_level > 0))
+        {
+            2
+        } else if height_level == 1 || area_level == 1 || span_level == 1 {
+            1
+        } else {
+            0
+        };
+        if prominence_tier == 0 {
+            continue;
         }
 
         // Clean whitespace inside candidate text while preserving meaningful spaces;
@@ -1827,37 +2182,50 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
-        let r2_score = (score * 100.0).round() / 100.0;
-        if r2_score >= 2.0 {
-            let replace = match &best {
-                None => true,
-                Some((prev, prev_h, prev_ar)) => {
-                    if (r2_score - prev.score).abs() > 1e-6 {
-                        r2_score > prev.score
-                    } else if (ch - *prev_h).abs() > 1e-3 {
-                        ch > *prev_h
-                    } else if (area_ratio - *prev_ar).abs() > 1e-4 {
-                        area_ratio > *prev_ar
-                    } else {
-                        normalized_text.chars().count() > prev.text.chars().count()
-                    }
+        let rank = StructuralRank {
+            prominence_tier,
+            height_level,
+            area_level,
+            span_level,
+        };
+        let summary_score = (prominence_tier as f64) * 2.0
+            + (height_level as f64) * 0.4
+            + (area_level as f64) * 0.3
+            + (span_level as f64) * 0.2;
+        let r2_score = (summary_score * 100.0).round() / 100.0;
+
+        let replace = match &best {
+            None => true,
+            Some((prev, prev_rank, prev_h, prev_ar)) => {
+                if rank != *prev_rank {
+                    rank > *prev_rank
+                } else if (ch - *prev_h).abs() > ch.max(*prev_h) * 1e-2 {
+                    ch > *prev_h
+                } else if (area_ratio - *prev_ar).abs() > 1e-4 {
+                    area_ratio > *prev_ar
+                } else {
+                    // Prefer concise titles over verbose prose when all structural signals tie.
+                    let cur_concise = normalized_text.chars().count() <= 24;
+                    let prev_concise = prev.text.chars().count() <= 24;
+                    cur_concise && !prev_concise
                 }
-            };
-            if replace {
-                best = Some((
-                    TitleCandidate {
-                        text: normalized_text,
-                        cell: [r, c],
-                        score: r2_score,
-                        reasons,
-                    },
-                    ch,
-                    area_ratio,
-                ));
             }
+        };
+        if replace {
+            best = Some((
+                TitleCandidate {
+                    text: normalized_text,
+                    cell: [r, c],
+                    score: r2_score,
+                    reasons,
+                },
+                rank,
+                ch,
+                area_ratio,
+            ));
         }
     }
-    best.map(|(cand, _, _)| cand)
+    best.map(|(cand, _, _, _)| cand)
 }
 
 /// Extract structured `title_block` from a corner/perimeter grid table or text cluster.
@@ -2130,6 +2498,21 @@ pub(crate) fn extract_title_block_rs_with_aliases(
             return None;
         }
         source = "bottom_right_cluster";
+        // Converge bottom-right cluster to the compact label-anchored sub-box before computing
+        // `tb_bbox` and `raw_rows` so detached giant room/floor labels in the quadrant cannot
+        // contaminate the ungridded title block.
+        let compact_br = compact_ungridded_tb_texts(
+            &br_texts,
+            crate::cad_protocol::tb_hooks(),
+            aliases,
+        );
+        let compact_kw_hits = crate::cad_protocol::count_tb_label_hits_via_hook_with_aliases(
+            compact_br.iter().map(|t| t.text.as_str()),
+            aliases,
+        );
+        if compact_br.len() >= 4 && compact_kw_hits >= 3 {
+            br_texts = compact_br;
+        }
         let mut bx0 = f64::INFINITY;
         let mut by0 = f64::INFINITY;
         let mut bx1 = f64::NEG_INFINITY;
@@ -2696,5 +3079,204 @@ pub(crate) fn extract_design_notes_rs(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cad_protocol::TitleBlockGridCell;
+
+    fn mk_text(x: f64, y: f64, h: f64, s: &str) -> TextItem {
+        TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: s.to_string(),
+            etype: "TEXT".to_string(),
+            layer: "0".to_string(),
+            aci: 7,
+            rgb: None,
+            height: h,
+            handle: None,
+            visual_bbox: None,
+        }
+    }
+
+    #[test]
+    fn short_cjk_title_beats_long_org_and_disclaimer_without_length_bias() {
+        crate::ensure_domain_hooks_registered();
+        let grid = vec![
+            vec!["设计".to_string(), "张工".to_string(), "一层平面图".to_string()],
+            vec![
+                "校核".to_string(),
+                "李工".to_string(),
+                "某市建设工程项目管理咨询有限公司".to_string(),
+            ],
+            vec![
+                "比例".to_string(),
+                "1:100".to_string(),
+                "本图未经出图专用章签章一律无效，施工单位不得擅自修改。".to_string(),
+            ],
+        ];
+        let cells = vec![
+            TitleBlockGridCell {
+                row: 0,
+                col: 0,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.08,
+                max_height: 3.5,
+                text: "设计".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 0,
+                col: 1,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.08,
+                max_height: 3.5,
+                text: "张工".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 0,
+                col: 2,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.24,
+                max_height: 5.5,
+                text: "一层平面图".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 1,
+                col: 0,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.08,
+                max_height: 3.5,
+                text: "校核".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 1,
+                col: 1,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.08,
+                max_height: 3.5,
+                text: "李工".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 1,
+                col: 2,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.24,
+                max_height: 4.5,
+                text: "某市建设工程项目管理咨询有限公司".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 2,
+                col: 2,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.20,
+                max_height: 3.5,
+                text: "本图未经出图专用章签章一律无效，施工单位不得擅自修改。".to_string(),
+            },
+        ];
+        let captured: HashSet<String> = ["张工", "李工", "1:100"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cand = score_title_block_candidate_unified(
+            &grid,
+            None,
+            Some((&cells, 3, 3)),
+            [640.0, 0.0, 840.0, 60.0],
+            &[],
+            &captured,
+            true,
+        )
+        .expect("short 5-char title must win");
+        assert_eq!(cand.text, "一层平面图");
+    }
+
+    #[test]
+    fn bilingual_signoff_headers_and_uniform_grid_are_rejected() {
+        crate::ensure_domain_hooks_registered();
+        let grid = vec![
+            vec!["设计 DESIGNED BY".to_string(), "校核 CHECKED BY".to_string()],
+            vec!["审定 APPROVED BY".to_string(), "制图 DRAWN BY".to_string()],
+            vec!["施工图 FOR CONSTRUCTION".to_string(), "比例 SCALE".to_string()],
+        ];
+        // Equal-area, equal-height uniform sign-off grid -> must produce None.
+        let cells: Vec<TitleBlockGridCell> = grid
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| {
+                row.iter().enumerate().map(move |(c, txt)| TitleBlockGridCell {
+                    row: r,
+                    col: c,
+                    rowspan: 1,
+                    colspan: 1,
+                    area_ratio: 1.0 / 6.0,
+                    max_height: 3.5,
+                    text: txt.clone(),
+                })
+            })
+            .collect();
+        let cand = score_title_block_candidate_unified(
+            &grid,
+            None,
+            Some((&cells, 3, 2)),
+            [640.0, 0.0, 840.0, 60.0],
+            &[],
+            &HashSet::new(),
+            true,
+        );
+        assert!(
+            cand.is_none(),
+            "uniform bilingual sign-off header grid must not fabricate a drawing title: {cand:?}"
+        );
+    }
+
+    #[test]
+    fn ungridded_bottom_right_cluster_ignores_outlier_room_heading() {
+        crate::ensure_domain_hooks_registered();
+        let sheet_bb = BBoxDict {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 841.0,
+            ymax: 594.0,
+            width: 841.0,
+            height: 594.0,
+        };
+        let texts = vec![
+            // Compact title-block cluster near bottom-right corner
+            mk_text(670.0, 50.0, 3.5, "设计"),
+            mk_text(710.0, 50.0, 3.5, "王工"),
+            mk_text(765.0, 50.0, 5.2, "屋顶平面图"),
+            mk_text(670.0, 32.0, 3.5, "校核"),
+            mk_text(710.0, 32.0, 3.5, "赵工"),
+            mk_text(765.0, 32.0, 3.5, "图号"),
+            mk_text(805.0, 32.0, 3.5, "J-03"),
+            mk_text(670.0, 14.0, 3.5, "比例"),
+            mk_text(710.0, 14.0, 3.5, "1:100"),
+            mk_text(765.0, 14.0, 3.5, "日期"),
+            mk_text(805.0, 14.0, 3.5, "2026.06.01"),
+            // Detached giant room label leaking into the bottom-right 42% x 30% quadrant
+            mk_text(530.0, 155.0, 15.0, "高压配电间"),
+        ];
+        let tb = extract_title_block_rs(&texts, &[], Some(&sheet_bb))
+            .expect("ungridded bottom_right_cluster should still extract");
+        assert_eq!(tb.source, "bottom_right_cluster");
+        assert_eq!(tb.drawing_no.as_deref(), Some("J-03"));
+        assert_eq!(
+            tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some("屋顶平面图"),
+            "outlier giant room heading must not hijack ungridded title candidate: {:?}",
+            tb.drawing_title_candidate
+        );
+    }
 }
 

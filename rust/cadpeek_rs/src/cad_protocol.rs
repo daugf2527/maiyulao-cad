@@ -1345,7 +1345,8 @@ pub fn extract_protocol_title_block(
                 y1 = y1.max(iy1);
             }
             if let Some(sb) = sheet_bbox {
-                let sa = (sb.width * sb.height).max(1e-9);
+                let sa = (sb.width * sb.height)
+                    .max(cad_kernel::ScaleContext::area_zero_eps([sb.xmin, sb.ymin, sb.xmax, sb.ymax]));
                 ((ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0) / sa).min(2.0)
             } else {
                 0.0
@@ -1868,8 +1869,12 @@ fn looks_like_topological_label_cell(
     {
         return None;
     }
-    let lw = (label_bbox[2] - label_bbox[0]).abs().max(1e-6);
-    let vw = (val_bbox[2] - val_bbox[0]).abs().max(1e-6);
+    let raw_lw = (label_bbox[2] - label_bbox[0]).abs();
+    let raw_vw = (val_bbox[2] - val_bbox[0]).abs();
+    let w_eps = cad_kernel::ScaleContext::relative_span_eps(raw_lw.max(raw_vw), 1e-6)
+        .max(f64::MIN_POSITIVE);
+    let lw = raw_lw.max(w_eps);
+    let vw = raw_vw.max(w_eps);
     // Label column is typically narrower than (or comparable to) its adjacent value column.
     if lw <= vw * 1.15 {
         Some(clean.to_string())
@@ -2300,28 +2305,41 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
     let label_lookup = |s: &str| exact_tb_label_with_aliases(s, aliases);
     let grid_label_lookup = |s: &str| exact_grid_tb_label_with_aliases(s, aliases);
     let bb = sheet_bbox?;
-    if bb.width <= 1e-6 || bb.height <= 1e-6 || texts.len() < 3 {
+    let dim_floor = f64::MIN_POSITIVE * 1e16;
+    if bb.width <= dim_floor || bb.height <= dim_floor || texts.len() < 3 {
         return None;
     }
 
     // Collect orthogonal straight segments in the active coordinate frame via the single Mat4 DAG walker.
     // 4-corner + perimeter-strip PSLG search (`V6-18a`, `P0-2`, `P1-G`):
     //   1. Strictly orthogonal segments only (<= 2 deg from sheet axes) — eliminates oblique terrain/hatching.
-    //   2. Exclude central 50% x 50% main drawing area (`0.25..0.75`).
+    //   2. Clip strictly to current frame `bb` (with 2% pad) so sibling frames on multi-frame mosaics
+    //      never exhaust the 12,000 `grid_segs` budget, and exclude the central 50% x 50% drawing area.
     //   3. Text-anchored R*-tree pre-filtering + connected-component clustering + purely deterministic
     //      step/split budgets (ZERO wall-clock `Instant::now()` cutoffs).
+    let sheet_max = bb.width.max(bb.height);
+    let outer_pad = sheet_max * 0.02;
+    let outer_x0 = bb.xmin - outer_pad;
+    let outer_x1 = bb.xmax + outer_pad;
+    let outer_y0 = bb.ymin - outer_pad;
+    let outer_y1 = bb.ymax + outer_pad;
     let inner_x0 = bb.xmin + bb.width * 0.25;
     let inner_x1 = bb.xmax - bb.width * 0.25;
     let inner_y0 = bb.ymin + bb.height * 0.25;
     let inner_y1 = bb.ymax - bb.height * 0.25;
 
+    let init_sctx = cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, 0.0);
+    let init_eps = init_sctx.geom_eps();
     let mut perim_text_pts: Vec<GeomWithData<[f64; 2], usize>> = Vec::new();
     let mut text_heights: Vec<f64> = Vec::new();
     for (ti, t) in texts.iter().enumerate() {
         if t.text.trim().is_empty() || t.etype == "ACAD_TABLE_CELL" {
             continue;
         }
-        if t.height.is_finite() && t.height > 1e-6 {
+        if t.cx < outer_x0 || t.cx > outer_x1 || t.cy < outer_y0 || t.cy > outer_y1 {
+            continue;
+        }
+        if t.height.is_finite() && t.height.abs() > init_eps {
             text_heights.push(t.height.abs());
         }
         let in_center =
@@ -2335,12 +2353,14 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
     }
     text_heights.sort_by(|a, b| a.total_cmp(b));
     let med_th = if text_heights.is_empty() {
-        (bb.width.min(bb.height) * 0.01).max(1e-3)
+        (bb.width.min(bb.height) * 0.01).max(init_eps)
     } else {
         text_heights[text_heights.len() / 2]
     };
+    let sctx = cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, med_th);
+    let geom_eps = sctx.geom_eps();
+    let col_tol = sctx.collinear_tol();
     let text_tree = RTree::bulk_load(perim_text_pts);
-    let sheet_max = bb.width.max(bb.height);
     let border_eps = (sheet_max * 0.015).max(med_th * 0.5);
 
     let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
@@ -2358,7 +2378,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         let dx = (p1.0 - p0.0).abs();
         let dy = (p1.1 - p0.1).abs();
         let len = dx.hypot(dy);
-        if len <= 1e-6 {
+        if len <= geom_eps {
             return;
         }
         // Strictly orthogonal filter: within 2 deg (sin(2 deg) ~= 0.0349) of horizontal or vertical.
@@ -2369,6 +2389,11 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         let s_x1 = p0.0.max(p1.0);
         let s_y0 = p0.1.min(p1.1);
         let s_y1 = p0.1.max(p1.1);
+        // Clip segments completely outside the current frame bbox (+2% pad) so sibling frames on
+        // multi-frame sheets never exhaust the local PSLG segment budget.
+        if s_x1 < outer_x0 || s_x0 > outer_x1 || s_y1 < outer_y0 || s_y0 > outer_y1 {
+            return;
+        }
         let strictly_center =
             s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
         if strictly_center {
@@ -2394,8 +2419,9 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         }
     };
 
-    // Pre-filter top-level entities strictly inside the sheet center band so dense interior
-    // linework does not exhaust the DAG entity budget before perimeter title-block geometry.
+    // Pre-filter top-level entities strictly outside the current frame or strictly inside the
+    // sheet center band so sibling frames and dense interior linework cannot exhaust the DAG
+    // entity budget before perimeter title-block geometry.
     let perim_ents: Vec<&EntityType> = ents
         .iter()
         .copied()
@@ -2407,7 +2433,11 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                 let s_x1 = p0.0.max(p1.0);
                 let s_y0 = p0.1.min(p1.1);
                 let s_y1 = p0.1.max(p1.1);
-                !(s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1)
+                let outside_frame =
+                    s_x1 < outer_x0 || s_x0 > outer_x1 || s_y1 < outer_y0 || s_y0 > outer_y1;
+                let strictly_center =
+                    s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
+                !outside_frame && !strictly_center
             }
             EntityType::LwPolyline(lp) => {
                 if lp.vertices.is_empty() {
@@ -2423,7 +2453,11 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                         x1 = x1.max(p.0);
                         y1 = y1.max(p.1);
                     }
-                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                    let outside_frame =
+                        x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
+                    let strictly_center =
+                        x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
+                    !outside_frame && !strictly_center
                 }
             }
             EntityType::Polyline2D(p2) => {
@@ -2440,7 +2474,11 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                         x1 = x1.max(p.0);
                         y1 = y1.max(p.1);
                     }
-                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                    let outside_frame =
+                        x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
+                    let strictly_center =
+                        x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
+                    !outside_frame && !strictly_center
                 }
             }
             other => cad_kernel::is_insert(other),
@@ -2705,7 +2743,9 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         max_h: f64,
     }
 
-    let sheet_area = (bb.width * bb.height).max(1e-9);
+    let sheet_area_eps =
+        cad_kernel::ScaleContext::area_zero_eps([bb.xmin, bb.ymin, bb.xmax, bb.ymax]);
+    let sheet_area = (bb.width * bb.height).max(sheet_area_eps);
     let mut faces: Vec<PslgFace> = Vec::new();
     for poly in raw_faces {
         if poly.len() < 3 {
@@ -2723,7 +2763,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         }
         let area = crate::scene_ir::contour_signed_area(&poly).abs();
         // Exclude full-sheet outer border face
-        if area <= 1e-9 || area >= sheet_area * 0.45 {
+        if area <= sheet_area_eps || area >= sheet_area * 0.45 {
             continue;
         }
         // Keep faces in ANY of the 4 sheet corner/perimeter bands (exclude only the central interior)
@@ -2805,7 +2845,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                 .iter()
                 .enumerate()
                 .map(|(fi, f)| {
-                    let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
+                    let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(col_tol);
                     GeomWithData::new(
                         Rectangle::from_corners(
                             [f.bbox[0] - eps, f.bbox[1] - eps],
@@ -2828,7 +2868,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             for nb in face_tree.locate_in_envelope_intersecting(env) {
                 let fi = nb.data;
                 let f = &faces[fi];
-                let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
+                let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(col_tol);
                 if t.cx < f.bbox[0] - eps
                     || t.cx > f.bbox[2] + eps
                     || t.cy < f.bbox[1] - eps
@@ -2862,7 +2902,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             .sort_by(|a, b| b.cy.total_cmp(&a.cy).then_with(|| a.cx.total_cmp(&b.cx)));
         let mut line_groups: Vec<(f64, f64, Vec<&TextItem>)> = Vec::new();
         for t in &f.texts {
-            let th = t.height.abs().max(f.max_h * 0.5).max(1e-4);
+            let th = t.height.abs().max(f.max_h * 0.5).max(geom_eps);
             if let Some(last) = line_groups
                 .iter_mut()
                 .find(|(ly, lh, _)| (*ly - t.cy).abs() <= lh.max(th) * 0.55)
@@ -3029,8 +3069,8 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                     return true;
                 }
                 // Vertical single-character column cells (h/w >= 2.2) joined top-to-bottom
-                let fw = (f.bbox[2] - f.bbox[0]).abs().max(1e-6);
-                let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
+                let fw = (f.bbox[2] - f.bbox[0]).abs().max(geom_eps);
+                let fh = (f.bbox[3] - f.bbox[1]).abs().max(geom_eps);
                 if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
                     let joined: String = f.lines.iter().map(|s| s.trim()).collect();
                     return is_label_or_kv(&joined, label_lookup);
@@ -3122,12 +3162,13 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         cy1 = cy1.max(faces[idx].bbox[3]);
     }
     let tb_bbox = [norm(cx0), norm(cy0), norm(cx1), norm(cy1)];
-    let complex_area = ((cx1 - cx0) * (cy1 - cy0)).max(1e-9);
+    let complex_area = ((cx1 - cx0) * (cy1 - cy0))
+        .max(cad_kernel::ScaleContext::area_zero_eps([cx0, cy0, cx1, cy1]));
 
     // Directed adjacency helpers: right-neighbor and bottom-neighbor inside the same complex
     let find_right_neighbor = |src: usize| -> Option<usize> {
         let a = faces[src].bbox;
-        let ah = (a[3] - a[1]).max(1e-6);
+        let ah = (a[3] - a[1]).max(geom_eps);
         let tol = ((a[2] - a[0]).max(ah) * 0.08).max(snap_tol * 4.0);
         let mut best: Option<(usize, f64)> = None;
         for &j in &adj[src] {
@@ -3136,7 +3177,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             }
             let b = faces[j].bbox;
             if (b[0] - a[2]).abs() <= tol {
-                let bh = (b[3] - b[1]).max(1e-6);
+                let bh = (b[3] - b[1]).max(geom_eps);
                 let v_ov = a[3].min(b[3]) - a[1].max(b[1]);
                 if v_ov >= ah.min(bh) * 0.40 {
                     if best.is_none_or(|(_, ov)| v_ov > ov) {
@@ -3149,7 +3190,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
     };
     let find_bottom_neighbor = |src: usize| -> Option<usize> {
         let a = faces[src].bbox;
-        let aw = (a[2] - a[0]).max(1e-6);
+        let aw = (a[2] - a[0]).max(geom_eps);
         let tol = ((a[3] - a[1]).max(aw) * 0.08).max(snap_tol * 4.0);
         let mut best: Option<(usize, f64)> = None;
         for &j in &adj[src] {
@@ -3158,7 +3199,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             }
             let b = faces[j].bbox;
             if (a[1] - b[3]).abs() <= tol {
-                let bw = (b[2] - b[0]).max(1e-6);
+                let bw = (b[2] - b[0]).max(geom_eps);
                 let h_ov = a[2].min(b[2]) - a[0].max(b[0]);
                 if h_ov >= aw.min(bw) * 0.40 {
                     if best.is_none_or(|(_, ov)| h_ov > ov) {
@@ -3370,8 +3411,8 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             }
         } else {
             // Vertical single-character label cell (h/w >= 2.2) -> join top-to-bottom and pair adjacent face
-            let fw = (f.bbox[2] - f.bbox[0]).abs().max(1e-6);
-            let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
+            let fw = (f.bbox[2] - f.bbox[0]).abs().max(geom_eps);
+            let fh = (f.bbox[3] - f.bbox[1]).abs().max(geom_eps);
             let vert_joined: Option<String> =
                 if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
                     let s: String = f.lines.iter().map(|l| l.trim()).collect();
@@ -3493,7 +3534,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
             continue;
         }
         let yc = 0.5 * (faces[fi].bbox[1] + faces[fi].bbox[3]);
-        let fh = (faces[fi].bbox[3] - faces[fi].bbox[1]).max(1e-4);
+        let fh = (faces[fi].bbox[3] - faces[fi].bbox[1]).max(geom_eps);
         if let Some(band) = row_bands.iter_mut().find(|(by, _)| (*by - yc).abs() <= fh * 0.45) {
             band.1.push(fi);
         } else {
@@ -3924,5 +3965,171 @@ mod tests {
         assert!(title.contains("Φ(Ⅰ)12"), "expected rebar glyph via primary font, got: {title}");
         assert!(title.contains("梁配筋图"), "expected CJK text via codepage, got: {title}");
         assert_eq!(tb.drawing_no.as_deref(), Some("S-101"));
+    }
+
+    #[test]
+    fn pslg_clips_external_frame_segments_before_grid_budget() {
+        let mut doc = CadDocument::new();
+        let mut owned_ents: Vec<EntityType> = Vec::new();
+        let mk_line = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| -> EntityType {
+            let mut ln = acadrust::entities::Line::default();
+            ln.common.handle = doc.allocate_handle();
+            ln.common.layer = "0".to_string();
+            ln.start = acadrust::types::Vector3::new(x0, y0, 0.0);
+            ln.end = acadrust::types::Vector3::new(x1, y1, 0.0);
+            EntityType::Line(ln)
+        };
+        // 15,000 orthogonal segments outside the current frame [0..841, 0..594]
+        // (simulating dense linework in 8 sibling frames of a multi-frame mosaic).
+        for i in 0..15_000usize {
+            let x = 1_500.0 + (i % 150) as f64 * 20.0;
+            let y = (i / 150) as f64 * 15.0;
+            owned_ents.push(mk_line(&mut doc, x, y, x + 12.0, y));
+        }
+        // Current frame outer border [0..841, 0..594] + 2x2 title block at bottom-right [641..841, 0..60].
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 30.0, 841.0, 30.0),
+            (641.0, 60.0, 841.0, 60.0),
+            (641.0, 0.0, 641.0, 60.0),
+            (711.0, 0.0, 711.0, 60.0),
+            (841.0, 0.0, 841.0, 60.0),
+        ] {
+            owned_ents.push(mk_line(&mut doc, x0, y0, x1, y1));
+        }
+        let mk_txt = |x: f64, y: f64, h: f64, s: &str| TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: s.to_string(),
+            etype: "TEXT".to_string(),
+            layer: "0".to_string(),
+            aci: 7,
+            rgb: None,
+            height: h,
+            handle: None,
+            visual_bbox: None,
+        };
+        let texts = vec![
+            mk_txt(660.0, 45.0, 3.5, "DWG NO"),
+            mk_txt(760.0, 45.0, 3.5, "A-101"),
+            mk_txt(660.0, 15.0, 3.5, "SCALE"),
+            mk_txt(760.0, 15.0, 3.5, "1:100"),
+        ];
+        let layer_states = crate::build_layer_states(&doc);
+        let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
+        let bb = BBoxDict {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 841.0,
+            ymax: 594.0,
+            width: 841.0,
+            height: 594.0,
+        };
+        let mut capped = false;
+        let tb = extract_pslg_title_block_with_aliases(
+            &PslgTitleBlockInput {
+                doc: &doc,
+                ents: &ent_refs,
+                layer_states: &layer_states,
+                texts: &texts,
+                do_rot: false,
+                cos_a: 1.0,
+                sin_a: 0.0,
+                sheet_bbox: Some(&bb),
+            },
+            None,
+            &mut capped,
+        )
+        .expect("title block inside current frame must survive 15,000 external segments");
+        assert!(
+            !capped,
+            "external sibling-frame segments must be clipped before hitting the 12,000 PSLG budget"
+        );
+        assert_eq!(tb.drawing_no.as_deref(), Some("A-101"));
+        assert_eq!(tb.scale.as_deref(), Some("1:100"));
+    }
+
+    #[test]
+    fn pslg_extracts_title_block_across_micro_and_gis_scales() {
+        for &k in &[1e-4_f64, 1.0, 1e3, 1e7] {
+            let mut doc = CadDocument::new();
+            let mut owned_ents: Vec<EntityType> = Vec::new();
+            let mk_line = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| -> EntityType {
+                let mut ln = acadrust::entities::Line::default();
+                ln.common.handle = doc.allocate_handle();
+                ln.common.layer = "0".to_string();
+                ln.start = acadrust::types::Vector3::new(x0 * k, y0 * k, 0.0);
+                ln.end = acadrust::types::Vector3::new(x1 * k, y1 * k, 0.0);
+                EntityType::Line(ln)
+            };
+            for (x0, y0, x1, y1) in [
+                (0.0, 0.0, 100.0, 0.0),
+                (100.0, 0.0, 100.0, 70.0),
+                (100.0, 70.0, 0.0, 70.0),
+                (0.0, 70.0, 0.0, 0.0),
+                (70.0, 0.0, 100.0, 0.0),
+                (70.0, 10.0, 100.0, 10.0),
+                (70.0, 20.0, 100.0, 20.0),
+                (70.0, 0.0, 70.0, 20.0),
+                (82.0, 0.0, 82.0, 20.0),
+                (100.0, 0.0, 100.0, 20.0),
+            ] {
+                owned_ents.push(mk_line(&mut doc, x0, y0, x1, y1));
+            }
+            let mk_txt = |x: f64, y: f64, h: f64, s: &str| TextItem {
+                x: x * k,
+                y: y * k,
+                cx: x * k,
+                cy: y * k,
+                text: s.to_string(),
+                etype: "TEXT".to_string(),
+                layer: "0".to_string(),
+                aci: 7,
+                rgb: None,
+                height: h * k,
+                handle: None,
+                visual_bbox: None,
+            };
+            let texts = vec![
+                mk_txt(76.0, 15.0, 1.0, "DWG NO"),
+                mk_txt(91.0, 15.0, 1.0, "M-01"),
+                mk_txt(76.0, 5.0, 1.0, "SCALE"),
+                mk_txt(91.0, 5.0, 1.0, "1:50"),
+            ];
+            let layer_states = crate::build_layer_states(&doc);
+            let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
+            let bb = BBoxDict {
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 100.0 * k,
+                ymax: 70.0 * k,
+                width: 100.0 * k,
+                height: 70.0 * k,
+            };
+            let mut capped = false;
+            let tb = extract_pslg_title_block_with_aliases(
+                &PslgTitleBlockInput {
+                    doc: &doc,
+                    ents: &ent_refs,
+                    layer_states: &layer_states,
+                    texts: &texts,
+                    do_rot: false,
+                    cos_a: 1.0,
+                    sin_a: 0.0,
+                    sheet_bbox: Some(&bb),
+                },
+                None,
+                &mut capped,
+            )
+            .unwrap_or_else(|| panic!("PSLG title block failed at scale k={k}"));
+            assert_eq!(tb.drawing_no.as_deref(), Some("M-01"), "k={k}");
+            assert_eq!(tb.scale.as_deref(), Some("1:50"), "k={k}");
+        }
     }
 }
