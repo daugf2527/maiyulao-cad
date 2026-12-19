@@ -1,11 +1,8 @@
-use acadrust::entities::Insert;
 use acadrust::objects::ObjectType;
 use acadrust::EntityType;
 use std::collections::HashSet;
 
-use super::context::{
-    mat2d_to_array, BlockWalkFrame, BlockWalkSink, DocViewContext, ExtractionAccum, Rotation2D,
-};
+use super::context::{mat2d_to_array, DocViewContext, ExtractionAccum, Rotation2D};
 use super::norm_coord;
 use crate::dimensions_scale::{
     estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
@@ -25,16 +22,44 @@ pub(crate) struct EntityStyleMeta {
     pub handle: Option<String>,
 }
 
-pub(crate) fn extract_block_text(
+/// Unified placement context (world 2D affine + UCS/view rotation + active XCLIP/VPCLIP stack).
+pub(crate) struct EntityPlacement<'a> {
+    pub mat: SceneMat2D,
+    pub rotation: Rotation2D,
+    pub clips: &'a [crate::scene_ir::ActiveClip],
+    pub depth: usize,
+}
+
+impl EntityPlacement<'_> {
+    #[inline]
+    pub(crate) fn in_clip(&self, wx: f64, wy: f64) -> bool {
+        self.clips.iter().all(|clip| clip.passes(wx, wy))
+    }
+
+    #[inline]
+    pub(crate) fn mat_opt_array(&self) -> Option<[f64; 6]> {
+        (!self.mat.is_identity()).then(|| mat2d_to_array(self.mat))
+    }
+}
+
+/// Shared mutable output buffers for text extraction across top-level, block, viewport, and paper passes.
+pub(crate) struct TextExtractTarget<'a> {
+    pub referenced_styles: &'a mut HashSet<String>,
+    pub texts: &'a mut Vec<TextItem>,
+    pub proxy_banners_filtered: &'a mut usize,
+}
+
+pub(crate) fn extract_text_entity(
     ctx: &DocViewContext<'_>,
     t: &acadrust::entities::Text,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
-    sink.referenced_styles.insert(t.style.to_ascii_lowercase());
+    let sc = placement.mat.scale_est();
+    target
+        .referenced_styles
+        .insert(t.style.to_ascii_lowercase());
     let sfont = ctx.primary_decode_font(&t.style);
     let txt = ctx
         .decode_ctx
@@ -46,26 +71,26 @@ pub(crate) fn extract_block_text(
         return;
     }
     let (ox, oy) = text_anchor_ocs(t);
-    let (wx, wy) = mat.apply(ox, oy);
-    if !frame.in_clip(wx, wy) {
+    let (wx, wy) = placement.mat.apply(ox, oy);
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &ctx.text_styles);
-    let (cwx, cwy) = mat.apply(cox, coy);
-    let (rcx, rcy) = frame.rotation.rotate_xy(cwx, cwy);
+    let (cwx, cwy) = placement.mat.apply(cox, coy);
+    let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
         text_visual_corners_2d(t, &ctx.decode_ctx),
-        Some(mat2d_to_array(mat)),
-        frame.rotation.do_rot,
-        frame.rotation.cos_a,
-        frame.rotation.sin_a,
+        placement.mat_opt_array(),
+        placement.rotation.do_rot,
+        placement.rotation.cos_a,
+        placement.rotation.sin_a,
     );
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rcx),
+        cy: norm_coord(rcy),
         text: txt,
         etype: "TEXT".to_string(),
         layer: meta.layer,
@@ -77,16 +102,17 @@ pub(crate) fn extract_block_text(
     });
 }
 
-pub(crate) fn extract_block_mtext(
+pub(crate) fn extract_mtext_entity(
     ctx: &DocViewContext<'_>,
     m: &acadrust::entities::MText,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
-    sink.referenced_styles.insert(m.style.to_ascii_lowercase());
+    let sc = placement.mat.scale_est();
+    target
+        .referenced_styles
+        .insert(m.style.to_ascii_lowercase());
     let sfont = ctx.primary_decode_font(&m.style);
     let txt = ctx
         .decode_ctx
@@ -95,26 +121,26 @@ pub(crate) fn extract_block_mtext(
     if txt.is_empty() {
         return;
     }
-    let (wx, wy) = mat.apply(m.insertion_point.x, m.insertion_point.y);
-    if !frame.in_clip(wx, wy) {
+    let (wx, wy) = placement.mat.apply(m.insertion_point.x, m.insertion_point.y);
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &ctx.text_styles);
-    let (cwx, cwy) = mat.apply(cox, coy);
-    let (rcx, rcy) = frame.rotation.rotate_xy(cwx, cwy);
+    let (cwx, cwy) = placement.mat.apply(cox, coy);
+    let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
         mtext_visual_corners_2d(m, &ctx.decode_ctx),
-        Some(mat2d_to_array(mat)),
-        frame.rotation.do_rot,
-        frame.rotation.cos_a,
-        frame.rotation.sin_a,
+        placement.mat_opt_array(),
+        placement.rotation.do_rot,
+        placement.rotation.cos_a,
+        placement.rotation.sin_a,
     );
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rcx),
+        cy: norm_coord(rcy),
         text: txt,
         etype: "MTEXT".to_string(),
         layer: meta.layer,
@@ -126,19 +152,19 @@ pub(crate) fn extract_block_mtext(
     });
 }
 
-pub(crate) fn extract_block_attrib(
+pub(crate) fn extract_attrib_entity(
     ctx: &DocViewContext<'_>,
     att: &acadrust::entities::AttributeEntity,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
-    if att.flags.invisible {
+    let sc = placement.mat.scale_est();
+    if att.flags.invisible || att.common.invisible {
         return;
     }
-    sink.referenced_styles
+    target
+        .referenced_styles
         .insert(att.text_style.to_ascii_lowercase());
     let txt = ctx.decode_ctx.extract_attrib_text(
         ctx.doc,
@@ -149,30 +175,35 @@ pub(crate) fn extract_block_attrib(
         return;
     }
     let (ox, oy) = attrib_anchor_xy(att);
-    let (wx, wy) = mat.apply(ox, oy);
-    if !frame.in_clip(wx, wy) {
+    let (wx, wy) = placement.mat.apply(ox, oy);
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
         attrib_visual_corners_2d(att, &ctx.decode_ctx),
-        Some(mat2d_to_array(mat)),
-        frame.rotation.do_rot,
-        frame.rotation.cos_a,
-        frame.rotation.sin_a,
+        placement.mat_opt_array(),
+        placement.rotation.do_rot,
+        placement.rotation.cos_a,
+        placement.rotation.sin_a,
     );
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rx,
-        cy: ry,
+    let att_h = if !att.common.handle.is_null() {
+        Some(format!("{:X}", att.common.handle.value()))
+    } else {
+        meta.handle
+    };
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rx),
+        cy: norm_coord(ry),
         text: txt,
         etype: "ATTRIB".to_string(),
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
         height: norm_coord(att.height * sc),
-        handle: meta.handle,
+        handle: att_h,
         visual_bbox: vb,
     });
 }
@@ -181,17 +212,17 @@ pub(crate) fn extract_block_const_attdef(
     ctx: &DocViewContext<'_>,
     attdef: &acadrust::entities::AttributeDefinition,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
+    let sc = placement.mat.scale_est();
     // AutoCAD protocol: constant ATTDEF inside a block definition (depth > 0) renders
     // once per INSERT (no companion ATTRIB entity is emitted by AutoCAD for constant attributes).
-    if !(frame.depth > 0 && attdef.flags.constant && !attdef.flags.invisible) {
+    if !(placement.depth > 0 && attdef.flags.constant && !attdef.flags.invisible) {
         return;
     }
-    sink.referenced_styles
+    target
+        .referenced_styles
         .insert(attdef.text_style.to_ascii_lowercase());
     let txt = ctx.decode_ctx.extract_attdef_text(
         ctx.doc,
@@ -207,19 +238,19 @@ pub(crate) fn extract_block_const_attdef(
         attdef.insertion_point.x,
         attdef.insertion_point.y,
     );
-    let (wx, wy) = mat.apply(ox, oy);
-    if !frame.in_clip(wx, wy) {
+    let (wx, wy) = placement.mat.apply(ox, oy);
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let h_w = (attdef.height * sc).abs();
     let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
     let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rx + 0.5 * est_w,
-        cy: ry + 0.5 * h_w,
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rx + 0.5 * est_w),
+        cy: norm_coord(ry + 0.5 * h_w),
         text: txt,
         etype: "ATTRIB".to_string(),
         layer: meta.layer,
@@ -231,77 +262,85 @@ pub(crate) fn extract_block_const_attdef(
     });
 }
 
-pub(crate) fn extract_block_multileader(
+/// Extract `MULTILEADER` text & anchor through the single canonical
+/// [`crate::entity_geom::leader::extract_multileader`] geometry path.
+pub(crate) fn extract_multileader_text(
     ctx: &DocViewContext<'_>,
     ml: &acadrust::entities::MultiLeader,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
-    if matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
+    let sc = placement.mat.scale_est();
+    let Some(ex) = crate::entity_geom::leader::extract_multileader(
+        ml,
+        &ctx.decode_ctx,
+        sc,
+        |x, y| placement.mat.apply(x, y),
+    ) else {
+        return;
+    };
+    if !ex.has_text || ex.text.is_empty() {
         return;
     }
-    let txt = ctx.decode_ctx.strip_mtext(&ml.context.text_string, "");
-    if txt.is_empty() {
+    let Some([wx, wy]) = ex.geom.content_at else {
+        return;
+    };
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let pt = ml.context.text_location;
-    let (wx, wy) = mat.apply(pt.x, pt.y);
-    if !frame.in_clip(wx, wy) {
-        return;
-    }
-    let h_w = ml.context.text_height.abs() * sc;
-    let est_w = estimate_cad_text_width(&txt, h_w.max(1e-3), 0.78);
+    let h_w = ex.text_height;
+    let est_w = estimate_cad_text_width(&ex.text, h_w.abs().max(1e-3), 0.78);
     let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
     let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
+    let pt = ml.context.text_location;
     let cx_ocs = if left_dir && !right_dir {
         pt.x - 0.5 * est_w / sc.max(1e-9)
     } else {
         pt.x + 0.5 * est_w / sc.max(1e-9)
     };
-    let (cwx, cwy) = mat.apply(cx_ocs, pt.y);
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
-    let (rcx, rcy) = frame.rotation.rotate_xy(cwx, cwy);
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
-        text: txt,
+    let (cwx, cwy) = placement.mat.apply(cx_ocs, pt.y);
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+    let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rcx),
+        cy: norm_coord(rcy),
+        text: ex.text,
         etype: "MULTILEADER".to_string(),
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(ml.context.text_height * sc),
+        height: norm_coord(h_w),
         handle: meta.handle,
         visual_bbox: None,
     });
 }
 
-pub(crate) fn extract_block_tolerance(
+pub(crate) fn extract_tolerance_text(
     ctx: &DocViewContext<'_>,
     tol: &acadrust::entities::Tolerance,
     meta: EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
     let txt = crate::protocol::tolerance_display(&ctx.decode_ctx, &tol.text);
     if txt.is_empty() {
         return;
     }
-    let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-    if !frame.in_clip(wx, wy) {
+    let (wx, wy) = placement
+        .mat
+        .apply(tol.insertion_point.x, tol.insertion_point.y);
+    if !placement.in_clip(wx, wy) {
         return;
     }
-    let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
-    sink.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rx,
-        cy: ry,
+    let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+    target.texts.push(TextItem {
+        x: norm_coord(rx),
+        y: norm_coord(ry),
+        cx: norm_coord(rx),
+        cy: norm_coord(ry),
         text: txt,
         etype: "TOLERANCE".to_string(),
         layer: meta.layer,
@@ -313,85 +352,14 @@ pub(crate) fn extract_block_tolerance(
     });
 }
 
-pub(crate) fn extract_block_insert_attribs(
-    ctx: &DocViewContext<'_>,
-    insert_entity: &EntityType,
-    sub: &Insert,
-    meta: &EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
-) {
-    let sc = mat.scale_est();
-    for att in &sub.attributes {
-        if att.flags.invisible || att.common.invisible {
-            continue;
-        }
-        let att_ly =
-            DocViewContext::effective_entity_layer(&att.common.layer, &meta.layer, frame.depth + 1);
-        if !DocViewContext::effective_entity_visible(insert_entity, att_ly, frame.layer_states) {
-            continue;
-        }
-        sink.referenced_styles
-            .insert(att.text_style.to_ascii_lowercase());
-        let txt = ctx.decode_ctx.extract_attrib_text(
-            ctx.doc,
-            att,
-            ctx.primary_decode_font(&att.text_style),
-        );
-        if txt.is_empty() {
-            continue;
-        }
-        let (ox, oy) = attrib_anchor_xy(att);
-        let (wx, wy) = mat.apply(ox, oy);
-        if !frame.in_clip(wx, wy) {
-            continue;
-        }
-        let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
-        let att_h = if !att.common.handle.is_null() {
-            Some(format!("{:X}", att.common.handle.value()))
-        } else {
-            meta.handle.clone()
-        };
-        let vb = visual_corners_aabb_xf(
-            attrib_visual_corners_2d(att, &ctx.decode_ctx),
-            Some(mat2d_to_array(mat)),
-            frame.rotation.do_rot,
-            frame.rotation.cos_a,
-            frame.rotation.sin_a,
-        );
-        let (att_aci, att_rgb) = DocViewContext::resolve_effective_entity_color(
-            att.common.color,
-            att_ly,
-            frame.layer_states,
-            (meta.aci, meta.rgb),
-        );
-        sink.texts.push(TextItem {
-            x: rx,
-            y: ry,
-            cx: rx,
-            cy: ry,
-            text: txt,
-            etype: "ATTRIB".to_string(),
-            layer: att_ly.to_string(),
-            aci: att_aci,
-            rgb: att_rgb,
-            height: norm_coord(att.height * sc),
-            handle: att_h,
-            visual_bbox: vb,
-        });
-    }
-}
-
 pub(crate) fn extract_block_proxy_or_tarch(
     ctx: &DocViewContext<'_>,
     be: &EntityType,
     meta: &EntityStyleMeta,
-    mat: SceneMat2D,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = mat.scale_est();
+    let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_tarch_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
     if let Some(dec) = decoded_tarch.as_ref() {
@@ -401,17 +369,17 @@ pub(crate) fn extract_block_proxy_or_tarch(
             {
                 let txt = txt.trim().to_string();
                 if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                    let (wx, wy) = mat.apply(center[0], center[1]);
-                    if wx.is_finite() && wy.is_finite() && frame.in_clip(wx, wy) {
-                        let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
+                    let (wx, wy) = placement.mat.apply(center[0], center[1]);
+                    if wx.is_finite() && wy.is_finite() && placement.in_clip(wx, wy) {
+                        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
                         let world_h = height * sc;
                         let est_w =
                             estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
-                        sink.texts.push(TextItem {
-                            x: rx,
-                            y: ry,
-                            cx: rx + 0.5 * est_w,
-                            cy: ry,
+                        target.texts.push(TextItem {
+                            x: norm_coord(rx),
+                            y: norm_coord(ry),
+                            cx: norm_coord(rx + 0.5 * est_w),
+                            cy: norm_coord(ry),
                             text: txt,
                             etype: dec.dxf_class.clone(),
                             layer: meta.layer.clone(),
@@ -437,19 +405,19 @@ pub(crate) fn extract_block_proxy_or_tarch(
                     continue;
                 }
                 if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    *sink.proxy_banners_filtered += 1;
+                    *target.proxy_banners_filtered += 1;
                     continue;
                 }
-                let (wx, wy) = mat.apply(tx, ty);
-                if !wx.is_finite() || !wy.is_finite() || !frame.in_clip(wx, wy) {
+                let (wx, wy) = placement.mat.apply(tx, ty);
+                if !wx.is_finite() || !wy.is_finite() || !placement.in_clip(wx, wy) {
                     continue;
                 }
-                let (rx, ry) = frame.rotation.rotate_xy(wx, wy);
-                sink.texts.push(TextItem {
-                    x: rx,
-                    y: ry,
-                    cx: rx,
-                    cy: ry,
+                let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+                target.texts.push(TextItem {
+                    x: norm_coord(rx),
+                    y: norm_coord(ry),
+                    cx: norm_coord(rx),
+                    cy: norm_coord(ry),
                     text: txt,
                     etype: p_etype.to_string(),
                     layer: meta.layer.clone(),
@@ -461,250 +429,6 @@ pub(crate) fn extract_block_proxy_or_tarch(
                 });
             }
         }
-    }
-}
-
-pub(crate) fn extract_top_text(
-    ctx: &DocViewContext<'_>,
-    t: &acadrust::entities::Text,
-    meta: EntityStyleMeta,
-    anno_mat: Option<SceneMat2D>,
-    accum: &mut ExtractionAccum,
-) {
-    accum.referenced_styles.insert(t.style.to_ascii_lowercase());
-    let sfont = ctx.primary_decode_font(&t.style);
-    let txt = ctx
-        .decode_ctx
-        .resolve_entity_field_text(ctx.doc, t.common.xdictionary_handle, sfont)
-        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
-        .trim()
-        .to_string();
-    if txt.is_empty() {
-        return;
-    }
-    let (raw_ox, raw_oy) = text_anchor_ocs(t);
-    let (ox, oy) = match anno_mat {
-        Some(m) => m.apply(raw_ox, raw_oy),
-        None => (raw_ox, raw_oy),
-    };
-    let (rx, ry) = ctx.rotation.rotate_xy(ox, oy);
-    let (raw_cox, raw_coy) = text_entity_visual_center_ocs(t, &txt, &ctx.text_styles);
-    let (cox, coy) = match anno_mat {
-        Some(m) => m.apply(raw_cox, raw_coy),
-        None => (raw_cox, raw_coy),
-    };
-    let (rcx, rcy) = ctx.rotation.rotate_xy(cox, coy);
-    let vb = visual_corners_aabb_xf(
-        text_visual_corners_2d(t, &ctx.decode_ctx),
-        anno_mat.map(mat2d_to_array),
-        ctx.rotation.do_rot,
-        ctx.rotation.cos_a,
-        ctx.rotation.sin_a,
-    );
-    let eff_h = match anno_mat {
-        Some(m) => t.height * m.scale_est(),
-        None => t.height,
-    };
-    accum.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
-        text: txt,
-        etype: "TEXT".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: norm_coord(eff_h),
-        handle: meta.handle,
-        visual_bbox: vb,
-    });
-}
-
-pub(crate) fn extract_top_mtext(
-    ctx: &DocViewContext<'_>,
-    m: &acadrust::entities::MText,
-    meta: EntityStyleMeta,
-    anno_mat: Option<SceneMat2D>,
-    accum: &mut ExtractionAccum,
-) {
-    accum.referenced_styles.insert(m.style.to_ascii_lowercase());
-    let sfont = ctx.primary_decode_font(&m.style);
-    let txt = ctx
-        .decode_ctx
-        .resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont)
-        .unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
-    if txt.is_empty() {
-        return;
-    }
-    let (ox, oy) = match anno_mat {
-        Some(mat) => mat.apply(m.insertion_point.x, m.insertion_point.y),
-        None => (m.insertion_point.x, m.insertion_point.y),
-    };
-    let (rx, ry) = ctx.rotation.rotate_xy(ox, oy);
-    let (raw_cox, raw_coy) = mtext_entity_visual_center_wcs(m, &txt, &ctx.text_styles);
-    let (cox, coy) = match anno_mat {
-        Some(mat) => mat.apply(raw_cox, raw_coy),
-        None => (raw_cox, raw_coy),
-    };
-    let (rcx, rcy) = ctx.rotation.rotate_xy(cox, coy);
-    let vb = visual_corners_aabb_xf(
-        mtext_visual_corners_2d(m, &ctx.decode_ctx),
-        anno_mat.map(mat2d_to_array),
-        ctx.rotation.do_rot,
-        ctx.rotation.cos_a,
-        ctx.rotation.sin_a,
-    );
-    let eff_h = match anno_mat {
-        Some(mat) => m.height * mat.scale_est(),
-        None => m.height,
-    };
-    accum.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
-        text: txt,
-        etype: "MTEXT".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: norm_coord(eff_h),
-        handle: meta.handle,
-        visual_bbox: vb,
-    });
-}
-
-pub(crate) fn extract_top_multileader(
-    ctx: &DocViewContext<'_>,
-    ml: &acadrust::entities::MultiLeader,
-    meta: EntityStyleMeta,
-    accum: &mut ExtractionAccum,
-) {
-    if matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
-        return;
-    }
-    let txt = ctx.decode_ctx.strip_mtext(&ml.context.text_string, "");
-    if txt.is_empty() {
-        return;
-    }
-    let pt = ml.context.text_location;
-    let est_w = estimate_cad_text_width(&txt, ml.context.text_height.abs().max(1e-3), 0.78);
-    let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
-    let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
-    let cx_ocs = if left_dir && !right_dir {
-        pt.x - 0.5 * est_w
-    } else {
-        pt.x + 0.5 * est_w
-    };
-    let (rx, ry) = ctx.rotation.rotate_xy(pt.x, pt.y);
-    let (rcx, rcy) = ctx.rotation.rotate_xy(cx_ocs, pt.y);
-    accum.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rcx,
-        cy: rcy,
-        text: txt,
-        etype: "MULTILEADER".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: norm_coord(ml.context.text_height),
-        handle: meta.handle,
-        visual_bbox: None,
-    });
-}
-
-pub(crate) fn extract_top_tolerance(
-    ctx: &DocViewContext<'_>,
-    tol: &acadrust::entities::Tolerance,
-    meta: EntityStyleMeta,
-    accum: &mut ExtractionAccum,
-) {
-    let txt = crate::protocol::tolerance_display(&ctx.decode_ctx, &tol.text);
-    if txt.is_empty() {
-        return;
-    }
-    let (rx, ry) = ctx
-        .rotation
-        .rotate_xy(tol.insertion_point.x, tol.insertion_point.y);
-    accum.texts.push(TextItem {
-        x: rx,
-        y: ry,
-        cx: rx,
-        cy: ry,
-        text: txt,
-        etype: "TOLERANCE".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: 0.0,
-        handle: meta.handle,
-        visual_bbox: None,
-    });
-}
-
-pub(crate) fn extract_top_insert_attribs(
-    ctx: &DocViewContext<'_>,
-    insert_entity: &EntityType,
-    ins: &Insert,
-    h_hex_str: &str,
-    parent_color: (u16, Option<[u8; 3]>),
-    accum: &mut ExtractionAccum,
-) {
-    for att in &ins.attributes {
-        let att_ly = DocViewContext::effective_entity_layer(&att.common.layer, &ins.common.layer, 1);
-        if att.flags.invisible
-            || att.common.invisible
-            || !DocViewContext::effective_entity_visible(insert_entity, att_ly, &ctx.layer_states)
-        {
-            continue;
-        }
-        accum
-            .referenced_styles
-            .insert(att.text_style.to_ascii_lowercase());
-        let txt = ctx.decode_ctx.extract_attrib_text(
-            ctx.doc,
-            att,
-            ctx.primary_decode_font(&att.text_style),
-        );
-        if txt.is_empty() {
-            continue;
-        }
-        let (ox, oy) = attrib_anchor_xy(att);
-        let (rx, ry) = ctx.rotation.rotate_xy(ox, oy);
-        let att_h = if !att.common.handle.is_null() {
-            format!("{:X}", att.common.handle.value())
-        } else {
-            h_hex_str.to_string()
-        };
-        let vb = visual_corners_aabb_xf(
-            attrib_visual_corners_2d(att, &ctx.decode_ctx),
-            None,
-            ctx.rotation.do_rot,
-            ctx.rotation.cos_a,
-            ctx.rotation.sin_a,
-        );
-        let (att_aci, att_rgb) = DocViewContext::resolve_effective_entity_color(
-            att.common.color,
-            att_ly,
-            &ctx.layer_states,
-            parent_color,
-        );
-        accum.texts.push(TextItem {
-            x: rx,
-            y: ry,
-            cx: rx,
-            cy: ry,
-            text: txt,
-            etype: "ATTRIB".to_string(),
-            layer: att_ly.to_owned(),
-            aci: att_aci,
-            rgb: att_rgb,
-            height: norm_coord(att.height),
-            handle: Some(att_h),
-            visual_bbox: vb,
-        });
     }
 }
 
@@ -778,9 +502,11 @@ pub(crate) fn extract_top_proxy_or_tarch(
     ctx: &DocViewContext<'_>,
     e: &EntityType,
     meta: &EntityStyleMeta,
+    placement: &EntityPlacement<'_>,
     h_hex_str: &str,
     accum: &mut ExtractionAccum,
 ) {
+    let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_tarch_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
     if let Some(dec) = decoded_tarch.as_ref() {
@@ -790,22 +516,26 @@ pub(crate) fn extract_top_proxy_or_tarch(
             {
                 let txt = txt.trim().to_string();
                 if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                    let (rx, ry) = ctx.rotation.rotate_xy(center[0], center[1]);
-                    let est_w = estimate_cad_text_width(&txt, height.abs().max(1e-3), 0.85);
-                    accum.texts.push(TextItem {
-                        x: rx,
-                        y: ry,
-                        cx: rx + 0.5 * est_w,
-                        cy: ry,
-                        text: txt,
-                        etype: dec.dxf_class.clone(),
-                        layer: meta.layer.clone(),
-                        aci: meta.aci,
-                        rgb: meta.rgb,
-                        height: norm_coord(height),
-                        handle: Some(h_hex_str.to_string()),
-                        visual_bbox: None,
-                    });
+                    let (wx, wy) = placement.mat.apply(center[0], center[1]);
+                    if wx.is_finite() && wy.is_finite() {
+                        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+                        let world_h = height * sc;
+                        let est_w = estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
+                        accum.texts.push(TextItem {
+                            x: norm_coord(rx),
+                            y: norm_coord(ry),
+                            cx: norm_coord(rx + 0.5 * est_w),
+                            cy: norm_coord(ry),
+                            text: txt,
+                            etype: dec.dxf_class.clone(),
+                            layer: meta.layer.clone(),
+                            aci: meta.aci,
+                            rgb: meta.rgb,
+                            height: norm_coord(world_h),
+                            handle: Some(h_hex_str.to_string()),
+                            visual_bbox: None,
+                        });
+                    }
                 }
             }
         }
@@ -834,18 +564,22 @@ pub(crate) fn extract_top_proxy_or_tarch(
                     accum.proxy_banners_filtered += 1;
                     continue;
                 }
-                let (rx, ry) = ctx.rotation.rotate_xy(tx, ty);
+                let (wx, wy) = placement.mat.apply(tx, ty);
+                if !wx.is_finite() || !wy.is_finite() {
+                    continue;
+                }
+                let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
                 accum.texts.push(TextItem {
-                    x: rx,
-                    y: ry,
-                    cx: rx,
-                    cy: ry,
+                    x: norm_coord(rx),
+                    y: norm_coord(ry),
+                    cx: norm_coord(rx),
+                    cy: norm_coord(ry),
                     text: txt,
                     etype: p_etype.to_string(),
                     layer: meta.layer.clone(),
                     aci: meta.aci,
                     rgb: meta.rgb,
-                    height: norm_coord(th.abs()),
+                    height: norm_coord((th * sc).abs()),
                     handle: Some(h_hex_str.to_string()),
                     visual_bbox: None,
                 });
@@ -872,148 +606,5 @@ pub(crate) fn extract_top_proxy_or_tarch(
         if samples.len() < 5 {
             samples.push(format!("layer={}, handle={}", meta.layer, h_hex_str));
         }
-    }
-}
-
-pub(crate) fn extract_paperspace_text(
-    ctx: &DocViewContext<'_>,
-    t: &acadrust::entities::Text,
-    meta: EntityStyleMeta,
-    ps_styles: &mut HashSet<String>,
-    ps_texts: &mut Vec<TextItem>,
-) {
-    ps_styles.insert(t.style.to_ascii_lowercase());
-    let sfont = ctx.primary_decode_font(&t.style);
-    let txt = ctx
-        .decode_ctx
-        .resolve_entity_field_text(ctx.doc, t.common.xdictionary_handle, sfont)
-        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
-        .trim()
-        .to_string();
-    if txt.is_empty() {
-        return;
-    }
-    let (ox, oy) = text_anchor_ocs(t);
-    let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &ctx.text_styles);
-    let rot = Rotation2D::identity();
-    let vb = visual_corners_aabb_xf(
-        text_visual_corners_2d(t, &ctx.decode_ctx),
-        None,
-        rot.do_rot,
-        rot.cos_a,
-        rot.sin_a,
-    );
-    ps_texts.push(TextItem {
-        x: norm_coord(ox),
-        y: norm_coord(oy),
-        cx: cox,
-        cy: coy,
-        text: txt,
-        etype: "TEXT".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: norm_coord(t.height),
-        handle: meta.handle,
-        visual_bbox: vb,
-    });
-}
-
-pub(crate) fn extract_paperspace_mtext(
-    ctx: &DocViewContext<'_>,
-    m: &acadrust::entities::MText,
-    meta: EntityStyleMeta,
-    ps_styles: &mut HashSet<String>,
-    ps_texts: &mut Vec<TextItem>,
-) {
-    ps_styles.insert(m.style.to_ascii_lowercase());
-    let sfont = ctx.primary_decode_font(&m.style);
-    let txt = ctx
-        .decode_ctx
-        .resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont)
-        .unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
-    if txt.is_empty() {
-        return;
-    }
-    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &ctx.text_styles);
-    let rot = Rotation2D::identity();
-    let vb = visual_corners_aabb_xf(
-        mtext_visual_corners_2d(m, &ctx.decode_ctx),
-        None,
-        rot.do_rot,
-        rot.cos_a,
-        rot.sin_a,
-    );
-    ps_texts.push(TextItem {
-        x: norm_coord(m.insertion_point.x),
-        y: norm_coord(m.insertion_point.y),
-        cx: cox,
-        cy: coy,
-        text: txt,
-        etype: "MTEXT".to_string(),
-        layer: meta.layer,
-        aci: meta.aci,
-        rgb: meta.rgb,
-        height: norm_coord(m.height),
-        handle: meta.handle,
-        visual_bbox: vb,
-    });
-}
-
-pub(crate) fn extract_paperspace_insert_attribs(
-    ctx: &DocViewContext<'_>,
-    insert_entity: &EntityType,
-    ins: &Insert,
-    ph_hex: &str,
-    parent_color: (u16, Option<[u8; 3]>),
-    ps_styles: &mut HashSet<String>,
-    ps_texts: &mut Vec<TextItem>,
-) {
-    let rot = Rotation2D::identity();
-    for att in &ins.attributes {
-        let att_ly = DocViewContext::effective_entity_layer(&att.common.layer, &ins.common.layer, 1);
-        if att.flags.invisible
-            || att.common.invisible
-            || !DocViewContext::effective_entity_visible(insert_entity, att_ly, &ctx.layer_states)
-        {
-            continue;
-        }
-        ps_styles.insert(att.text_style.to_ascii_lowercase());
-        let txt = ctx.decode_ctx.extract_attrib_text(
-            ctx.doc,
-            att,
-            ctx.primary_decode_font(&att.text_style),
-        );
-        if txt.is_empty() {
-            continue;
-        }
-        let (ox, oy) = attrib_anchor_xy(att);
-        let vb = visual_corners_aabb_xf(
-            attrib_visual_corners_2d(att, &ctx.decode_ctx),
-            None,
-            rot.do_rot,
-            rot.cos_a,
-            rot.sin_a,
-        );
-        let (att_aci, att_rgb) = DocViewContext::resolve_effective_entity_color(
-            att.common.color,
-            att_ly,
-            &ctx.layer_states,
-            parent_color,
-        );
-        ps_texts.push(TextItem {
-            x: norm_coord(ox),
-            y: norm_coord(oy),
-            cx: ox,
-            cy: oy,
-            text: txt,
-            etype: "ATTRIB".to_string(),
-            layer: att_ly.to_owned(),
-            aci: att_aci,
-            rgb: att_rgb,
-            height: norm_coord(att.height),
-            handle: Some(ph_hex.to_string()),
-            visual_bbox: vb,
-        });
     }
 }

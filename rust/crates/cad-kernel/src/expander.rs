@@ -790,6 +790,1100 @@ pub fn walk_insert_entities_rec<'a, F>(
     visited_blocks.remove(&key_up);
 }
 
+// ===========================================================================
+// Single Authoritative Push-Based Scene Expansion State Machine (Wave 3)
+// ===========================================================================
+
+/// Resolved effective CAD entity color `(aci, optional_rgb)` after applying
+/// AutoCAD `ByLayer` / `ByBlock` inheritance.
+pub type ResolvedEntityColor = (u16, Option<[u8; 3]>);
+
+/// World- or paper-space polygonal clip boundary pushed and popped by [`SceneWalker`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkXClip {
+    /// Clip polygon vertices in the walker's current target 2D coordinate space.
+    pub polygon: Vec<[f64; 2]>,
+    /// True for inverted (`ACAD_XREC_ROUNDTRIP`) clips that retain geometry outside `polygon`.
+    pub inverted: bool,
+}
+
+/// Reason why [`SceneWalker`] skipped an entity or declined to descend into a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkSkipReason {
+    Cancelled,
+    EntityHidden,
+    LayerHidden,
+    ViewportFrozen,
+    AnnotationScale,
+    BlockDepthExceeded,
+    BlockCycleDetected,
+    EmptyBlockName,
+    UnresolvedBlock,
+    BlockEntityCapExceeded,
+    VisitBudgetExhausted,
+    EntityBudgetExhausted,
+}
+
+/// Configuration controlling [`SceneWalker`] recursion limits, grid caps, and path tracking.
+#[derive(Clone, Copy, Debug)]
+pub struct WalkOptions {
+    pub max_depth: usize,
+    pub max_entities: usize,
+    pub max_minsert_dim: u16,
+    pub max_minsert_cells: usize,
+    pub max_block_entities: usize,
+    /// Maintain `block_path` and `insert_handle_path` slices across nested `INSERT`s.
+    pub track_paths: bool,
+    /// Emit `INSERT.attributes` even when `on_insert_enter` returns `WalkControl::SkipChildren`.
+    pub emit_attribs_on_skip_children: bool,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_BLOCK_DEPTH,
+            max_entities: usize::MAX,
+            max_minsert_dim: MAX_MINSERT_DIM,
+            max_minsert_cells: (MAX_MINSERT_DIM as usize) * (MAX_MINSERT_DIM as usize),
+            max_block_entities: usize::MAX,
+            track_paths: true,
+            emit_attribs_on_skip_children: true,
+        }
+    }
+}
+
+/// Summary counters produced by a [`SceneWalker`] pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalkOutcome {
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub entities_visited: usize,
+    pub block_visits: usize,
+    pub depth_truncated_count: usize,
+    pub cycle_refs_count: usize,
+    pub minsert_cells_truncated: usize,
+    pub budget_exhausted: bool,
+}
+
+/// External XREF sub-document context returned by [`WalkHooks::resolve_xref`].
+pub struct XrefSubDoc<'a> {
+    pub doc: &'a CadDocument,
+    pub layer_states: &'a HashMap<String, LayerState>,
+    pub sort_index: Option<&'a crate::sort_order::SortOrderIndex<'a>>,
+    pub insbase: Vector3,
+    pub block_name: &'a str,
+    pub source_id: usize,
+}
+
+/// PaperSpace `VIEWPORT` projection specification for [`SceneWalker::walk_viewport`]
+/// and [`WalkHooks::resolve_viewport`].
+#[derive(Clone, Debug)]
+pub struct ViewportWalkSpec {
+    pub vp_id: i16,
+    pub space_tag: String,
+    pub model_block_name: String,
+    pub vp_mat: Mat4,
+    pub layer_states: Option<HashMap<String, LayerState>>,
+    pub vp_frozen: Option<HashSet<String>>,
+    pub clips: Vec<WalkXClip>,
+}
+
+/// Context delivered to [`SceneSink::on_entity`] for every visible non-`INSERT` entity.
+pub struct EntityVisit<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub entity: &'a EntityType,
+    pub world_mat: Mat4,
+    pub mat2d: crate::mat2d::KernelMat2D,
+    /// Per-entity annotative override matrix returned by [`WalkHooks::eval_annotative`].
+    pub anno_mat: crate::mat2d::KernelMat2D,
+    pub effective_layer: &'b str,
+    pub inherited_parent_layer: bool,
+    pub color: ResolvedEntityColor,
+    pub nonplot_in_source: bool,
+    pub depth: usize,
+    pub space: &'b str,
+    pub block_path: &'b [String],
+    pub insert_handle_path: &'b [String],
+}
+
+/// Context delivered to [`SceneSink::on_insert_enter`] before attribute emission and expansion.
+pub struct InsertVisit<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub entity: &'a EntityType,
+    pub insert: &'a Insert,
+    pub world_mat: Mat4,
+    pub mat2d: crate::mat2d::KernelMat2D,
+    pub anno_mat: crate::mat2d::KernelMat2D,
+    pub effective_layer: &'b str,
+    pub inherited_parent_layer: bool,
+    pub color: ResolvedEntityColor,
+    pub nonplot_in_source: bool,
+    pub depth: usize,
+    pub space: &'b str,
+    pub block_path: &'b [String],
+    pub insert_handle_path: &'b [String],
+}
+
+/// Context delivered to [`SceneSink::on_insert_attrib`] for each visible `INSERT.attributes` entry.
+///
+/// Always invoked in the parent coordinate frame **before** pushing the `INSERT`'s own `XCLIP`,
+/// faithfully honoring AutoCAD's protocol that attached `ATTRIB` entities are not clipped by
+/// their owning block reference's spatial filter.
+pub struct AttribVisit<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub insert_entity: &'a EntityType,
+    pub insert: &'a Insert,
+    pub attrib: &'a acadrust::entities::AttributeEntity,
+    pub world_mat: Mat4,
+    pub mat2d: crate::mat2d::KernelMat2D,
+    pub effective_layer: &'b str,
+    pub color: ResolvedEntityColor,
+    pub nonplot_in_source: bool,
+    pub depth: usize,
+    pub space: &'b str,
+    pub block_path: &'b [String],
+    pub insert_handle_path: &'b [String],
+}
+
+/// Query context delivered to [`WalkHooks::resolve_xclip`] for each expanded `INSERT` / `MINSERT` cell.
+pub struct XClipQuery<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub insert: &'a Insert,
+    pub cell: &'b InsertCellSe3,
+    pub parent_mat: Mat4,
+    pub next_mat: Mat4,
+    pub anno_mat: crate::mat2d::KernelMat2D,
+    pub depth: usize,
+    pub space: &'b str,
+}
+
+/// Context delivered to [`SceneSink::on_viewport_pre_visibility`] before checking the viewport
+/// entity's own layer visibility (AutoCAD `V6-06`).
+pub struct ViewportPreVisit<'a, 'b> {
+    pub doc: &'a CadDocument,
+    pub entity: &'a EntityType,
+    pub viewport: &'a acadrust::entities::Viewport,
+    pub world_mat: Mat4,
+    pub depth: usize,
+    pub space: &'b str,
+}
+
+/// Object-safe policy & external-capability bridge trait used by [`SceneWalker`].
+///
+/// Decouples `cad-kernel` from downstream crates (`cad-enablers` Annotative, cooperative
+/// cancellation, `XClipIndex`, XREF loaders, MINSERT window pruning) while keeping all
+/// traversal mechanics in one single dynamically dispatched state machine.
+pub trait WalkHooks<'a> {
+    /// Cooperative cancellation probe checked before visiting entities and MINSERT cells.
+    fn is_cancelled(&mut self) -> bool {
+        false
+    }
+
+    /// Evaluate annotative visibility and full 2D affine placement override for `entity`.
+    /// Return `None` to hide the entity at the active annotation scale.
+    fn eval_annotative(
+        &mut self,
+        _doc: &'a CadDocument,
+        _entity: &'a EntityType,
+        _depth: usize,
+        _space: &str,
+    ) -> Option<crate::mat2d::KernelMat2D> {
+        Some(crate::mat2d::KernelMat2D::identity())
+    }
+
+    /// Optional custom `DRAWORDER` handle ordering override for a block record.
+    /// Returning `None` delegates to the walker's [`crate::sort_order::SortOrderIndex`].
+    fn ordered_handles<'b>(
+        &mut self,
+        _doc: &'a CadDocument,
+        _block_handle: acadrust::Handle,
+        _handles: &'b [acadrust::Handle],
+    ) -> Option<std::borrow::Cow<'b, [acadrust::Handle]>> {
+        None
+    }
+
+    /// Optional cell selection/window pruning hook for `MINSERT` grids.
+    /// Returning `None` falls back to [`expand_insert_cells_se3_capped`].
+    fn select_insert_cells(
+        &mut self,
+        _doc: &'a CadDocument,
+        _ins: &'a Insert,
+        _br: &'a BlockRecord,
+        _parent_mat: Mat4,
+        _depth: usize,
+    ) -> Option<Vec<InsertCellSe3>> {
+        None
+    }
+
+    /// Resolve an `INSERT` cell's `XCLIP` polygon in the current world/paper coordinate frame.
+    fn resolve_xclip(&mut self, _query: &XClipQuery<'a, '_>) -> Option<WalkXClip> {
+        None
+    }
+
+    /// Resolve an XREF `INSERT` into an external [`XrefSubDoc`] traversal context.
+    fn resolve_xref(
+        &mut self,
+        _doc: &'a CadDocument,
+        _ins: &'a Insert,
+        _br: &'a BlockRecord,
+    ) -> Option<XrefSubDoc<'a>> {
+        None
+    }
+
+    /// Resolve a PaperSpace `VIEWPORT` entity into an inline ModelSpace projection walk
+    /// (invoked pre-visibility per AutoCAD `V6-06`).
+    fn resolve_viewport(
+        &mut self,
+        _doc: &'a CadDocument,
+        _vp: &'a acadrust::entities::Viewport,
+        _space: &str,
+    ) -> Option<ViewportWalkSpec> {
+        None
+    }
+}
+
+/// Default no-op [`WalkHooks`] implementation for pure-kernel walks and tests.
+#[derive(Default)]
+pub struct DefaultWalkHooks;
+
+impl<'a> WalkHooks<'a> for DefaultWalkHooks {}
+
+/// Object-safe push-based event consumer driven by [`SceneWalker`].
+pub trait SceneSink<'a> {
+    /// Invoked for `EntityType::Viewport` **before** checking the viewport's own layer visibility
+    /// (AutoCAD `V6-06`: hiding a viewport border layer never hides its projected model contents).
+    fn on_viewport_pre_visibility(&mut self, _visit: &ViewportPreVisit<'a, '_>) {}
+
+    /// Invoked right before descending into a PaperSpace `VIEWPORT`'s projected `*Model_Space`.
+    fn on_viewport_enter(&mut self, _vp: &'a acadrust::entities::Viewport, _space_tag: &str) {}
+
+    /// Invoked right after finishing a PaperSpace `VIEWPORT` projection (paired with `on_viewport_enter`).
+    fn on_viewport_leave(&mut self, _vp: &'a acadrust::entities::Viewport) {}
+
+    /// Invoked for every visible non-`INSERT` entity after layer, visibility, color, and
+    /// annotative 2D affine resolution.
+    fn on_entity(&mut self, visit: &EntityVisit<'a, '_>) -> WalkControl;
+
+    /// Invoked when a visible `INSERT` / `MINSERT` is encountered, before attribute emission
+    /// and block-definition expansion.
+    fn on_insert_enter(&mut self, _visit: &InsertVisit<'a, '_>) -> WalkControl {
+        WalkControl::Continue
+    }
+
+    /// Invoked for each visible `ATTRIB` attached to an `INSERT`, in the parent coordinate frame
+    /// and outside the `INSERT`'s own `XCLIP`.
+    fn on_insert_attrib(&mut self, _visit: &AttribVisit<'a, '_>) {}
+
+    /// Invoked after `INSERT` expansion finishes (balanced with `on_insert_enter`).
+    fn on_insert_leave(&mut self, _insert: &'a Insert, _depth: usize) {}
+
+    /// Push a world/paper-space clip boundary (`XCLIP` or `VIEWPORT` / `VPCLIP`).
+    fn on_push_xclip(&mut self, _clip: WalkXClip) {}
+
+    /// Pop the most recently pushed clip boundary (strictly balanced with `on_push_xclip`).
+    fn on_pop_xclip(&mut self) {}
+
+    /// Invoked when entering an XREF sub-document resolved via [`WalkHooks::resolve_xref`].
+    fn on_xref_enter(&mut self, _source_id: usize, _block_name: &str) {}
+
+    /// Invoked when leaving an XREF sub-document (balanced with `on_xref_enter`).
+    fn on_xref_leave(&mut self, _source_id: usize) {}
+
+    /// Invoked when an `INSERT` / `MINSERT` grid is clamped by `max_minsert_dim` / `max_minsert_cells`.
+    fn on_minsert_truncated(&mut self, _insert: &'a Insert, _depth: usize) {}
+
+    /// Invoked when an entity or block descent is skipped.
+    fn on_skip(
+        &mut self,
+        _entity: &'a EntityType,
+        _depth: usize,
+        _space: &str,
+        _reason: WalkSkipReason,
+    ) {
+    }
+}
+
+/// Resolve an entity's effective color `(aci, rgb)` and effective layer color following
+/// AutoCAD `ByLayer`, `ByBlock`, explicit ACI, and RGB rules.
+#[inline]
+pub fn resolve_entity_color(
+    color: acadrust::Color,
+    eff_layer: &str,
+    layer_states: &HashMap<String, LayerState>,
+    parent_color: ResolvedEntityColor,
+    inherited_parent: bool,
+    parent_layer_color: ResolvedEntityColor,
+) -> (ResolvedEntityColor, ResolvedEntityColor) {
+    let eff_layer_color = crate::layer_table::get_ascii_ci(layer_states, eff_layer)
+        .map(|ls| (ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
+        .unwrap_or(if inherited_parent {
+            parent_layer_color
+        } else {
+            (7, None)
+        });
+    let resolved = match color {
+        acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+        acadrust::Color::ByBlock | acadrust::Color::Index(0) => parent_color,
+        acadrust::Color::ByLayer | acadrust::Color::None => eff_layer_color,
+        acadrust::Color::Index(idx) => (u16::from(idx), None),
+    };
+    (resolved, eff_layer_color)
+}
+
+#[inline]
+fn set_contains_ascii_ci(set: &HashSet<String>, key: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if key.len() <= 128 && key.is_ascii() {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(low) = std::str::from_utf8(&buf[..key.len()]) {
+            return set.contains(low);
+        }
+    }
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        set.contains(key)
+    } else {
+        set.contains(&key.to_ascii_lowercase())
+    }
+}
+
+#[inline]
+fn layer_is_plottable(layer_states: &HashMap<String, LayerState>, eff_layer: &str) -> bool {
+    if eff_layer.eq_ignore_ascii_case("defpoints") {
+        return false;
+    }
+    crate::layer_table::get_ascii_ci(layer_states, eff_layer)
+        .map(|ls| ls.plottable)
+        .unwrap_or(true)
+}
+
+struct WalkDocEnv<'a, 'b> {
+    doc: &'a CadDocument,
+    layer_states: &'b HashMap<String, LayerState>,
+    vp_frozen: Option<&'b HashSet<String>>,
+    sort_index: Option<&'b crate::sort_order::SortOrderIndex<'a>>,
+    space: &'b str,
+}
+
+#[derive(Clone, Copy)]
+struct WalkInheritCtx<'b> {
+    mat: Mat4,
+    parent_layer: &'b str,
+    parent_color: ResolvedEntityColor,
+    parent_layer_color: ResolvedEntityColor,
+    parent_nonplot: bool,
+    depth: usize,
+}
+
+struct WalkRuntime {
+    stack: Vec<String>,
+    block_path: Vec<String>,
+    insert_handle_path: Vec<String>,
+    viewport_depth: usize,
+    stopped: bool,
+    outcome: WalkOutcome,
+}
+
+impl WalkRuntime {
+    fn new(max_depth: usize, track_paths: bool) -> Self {
+        let cap = max_depth.min(MAX_BLOCK_DEPTH) + 2;
+        Self {
+            stack: Vec::with_capacity(cap),
+            block_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
+            insert_handle_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
+            viewport_depth: 0,
+            stopped: false,
+            outcome: WalkOutcome::default(),
+        }
+    }
+}
+
+/// Single authoritative push-based CAD scene expansion state machine.
+///
+/// All pipeline traversal (`inspect_engine`, and Wave 3 PR-3B-3 `scene_ir` / `rich_ir`)
+/// drives through [`SceneWalker`] via `&mut dyn WalkHooks` and `&mut dyn SceneSink` dynamic
+/// dispatch so one compiled state machine enforces:
+/// 1. `SORTENTSTABLE` (`DRAWORDER`) traversal order;
+/// 2. Layer visibility, `VPFROZEN`, Layer `"0"` inheritance, `ByLayer`/`ByBlock` color & nonplot propagation;
+/// 3. Full 2D affine Annotative evaluation across top-level, nested blocks, PaperSpace & Viewports;
+/// 4. Unified `INSERT` / `MINSERT` SE(3) `base_pt` expansion, cycle/depth guards, and path tracking;
+/// 5. Balanced per-cell `XCLIP` & `VPCLIP` push/pop events with optional window pruning;
+/// 6. AutoCAD-faithful parent-frame `INSERT.attributes` (`ATTRIB`) emission outside block `XCLIP`;
+/// 7. Cooperative cancellation, XREF sub-document context switching, and PaperSpace `VIEWPORT` walks.
+pub struct SceneWalker<'a> {
+    opts: WalkOptions,
+    sort_index: Option<&'a crate::sort_order::SortOrderIndex<'a>>,
+    block_visit_budget: usize,
+}
+
+impl<'a> SceneWalker<'a> {
+    /// Create a new [`SceneWalker`] with the given recursion and truncation options.
+    pub fn new(opts: WalkOptions) -> Self {
+        Self {
+            opts,
+            sort_index: None,
+            block_visit_budget: usize::MAX,
+        }
+    }
+
+    /// Attach a [`crate::sort_order::SortOrderIndex`] for `DRAWORDER`-faithful traversal.
+    pub fn with_sort_index(mut self, sort_index: &'a crate::sort_order::SortOrderIndex<'a>) -> Self {
+        self.sort_index = Some(sort_index);
+        self
+    }
+
+    /// Set a block-definition visit budget (decremented once per entered block expansion).
+    pub fn with_block_visit_budget(mut self, budget: usize) -> Self {
+        self.block_visit_budget = budget;
+        self
+    }
+
+    /// Return the remaining block visit budget after one or more walk calls.
+    #[inline]
+    pub fn remaining_block_visit_budget(&self) -> usize {
+        self.block_visit_budget
+    }
+
+    /// Walk a slice of top-level layout entities (ModelSpace or PaperSpace) in `DRAWORDER`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk_entities(
+        &mut self,
+        doc: &'a CadDocument,
+        block_handle: acadrust::Handle,
+        ents: &[&'a EntityType],
+        layer_states: &HashMap<String, LayerState>,
+        root_mat: Mat4,
+        space: &str,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) -> WalkOutcome {
+        let mut rt = WalkRuntime::new(self.opts.max_depth, self.opts.track_paths);
+        let env = WalkDocEnv {
+            doc,
+            layer_states,
+            vp_frozen: None,
+            sort_index: self.sort_index,
+            space,
+        };
+        let inherit = WalkInheritCtx {
+            mat: root_mat,
+            parent_layer: "",
+            parent_color: (7, None),
+            parent_layer_color: (7, None),
+            parent_nonplot: false,
+            depth: 0,
+        };
+        let ordered = match self.sort_index {
+            Some(idx) => idx.entity_view(block_handle, ents.into()),
+            None => std::borrow::Cow::Borrowed(ents),
+        };
+        for &e in ordered.iter() {
+            if rt.stopped {
+                break;
+            }
+            if hooks.is_cancelled() {
+                rt.outcome.cancelled = true;
+                rt.stopped = true;
+                sink.on_skip(e, 0, space, WalkSkipReason::Cancelled);
+                break;
+            }
+            self.visit_entity_rec(&env, e, inherit, &mut rt, hooks, sink);
+        }
+        rt.outcome
+    }
+
+    /// Walk a named block definition directly under `root_mat` and explicit inheritance context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk_block(
+        &mut self,
+        doc: &'a CadDocument,
+        block_name: &str,
+        layer_states: &HashMap<String, LayerState>,
+        vp_frozen: Option<&HashSet<String>>,
+        root_mat: Mat4,
+        parent_layer: &str,
+        parent_color: ResolvedEntityColor,
+        depth: usize,
+        space: &str,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) -> WalkOutcome {
+        let mut rt = WalkRuntime::new(self.opts.max_depth, self.opts.track_paths);
+        let env = WalkDocEnv {
+            doc,
+            layer_states,
+            vp_frozen,
+            sort_index: self.sort_index,
+            space,
+        };
+        let inherit = WalkInheritCtx {
+            mat: root_mat,
+            parent_layer,
+            parent_color,
+            parent_layer_color: parent_color,
+            parent_nonplot: !parent_layer.is_empty() && !layer_is_plottable(layer_states, parent_layer),
+            depth,
+        };
+        self.walk_block_body(&env, block_name, inherit, &mut rt, hooks, sink);
+        rt.outcome
+    }
+
+    /// Project a ModelSpace block through a PaperSpace `VIEWPORT` with balanced clip push/pop
+    /// and `VPFROZEN` layer overrides.
+    pub fn walk_viewport(
+        &mut self,
+        doc: &'a CadDocument,
+        vp: &'a acadrust::entities::Viewport,
+        spec: ViewportWalkSpec,
+        base_layer_states: &HashMap<String, LayerState>,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) -> WalkOutcome {
+        let mut rt = WalkRuntime::new(self.opts.max_depth, self.opts.track_paths);
+        self.walk_viewport_inner(doc, vp, spec, base_layer_states, &mut rt, hooks, sink);
+        rt.outcome
+    }
+
+    fn walk_viewport_inner(
+        &mut self,
+        doc: &'a CadDocument,
+        vp: &'a acadrust::entities::Viewport,
+        spec: ViewportWalkSpec,
+        base_layer_states: &HashMap<String, LayerState>,
+        rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) {
+        let pushed_clips = spec.clips.len();
+        for clip in spec.clips {
+            sink.on_push_xclip(clip);
+        }
+        sink.on_viewport_enter(vp, &spec.space_tag);
+        rt.viewport_depth += 1;
+
+        let eff_layers = spec.layer_states.as_ref().unwrap_or(base_layer_states);
+        let env = WalkDocEnv {
+            doc,
+            layer_states: eff_layers,
+            vp_frozen: spec.vp_frozen.as_ref(),
+            sort_index: self.sort_index,
+            space: &spec.space_tag,
+        };
+        let inherit = WalkInheritCtx {
+            mat: spec.vp_mat,
+            parent_layer: "",
+            parent_color: (7, None),
+            parent_layer_color: (7, None),
+            parent_nonplot: false,
+            depth: 0,
+        };
+        self.walk_block_body(&env, &spec.model_block_name, inherit, rt, hooks, sink);
+
+        rt.viewport_depth -= 1;
+        sink.on_viewport_leave(vp);
+        for _ in 0..pushed_clips {
+            sink.on_pop_xclip();
+        }
+    }
+
+    fn walk_block_body(
+        &mut self,
+        env: &WalkDocEnv<'a, '_>,
+        block_name: &str,
+        inherit: WalkInheritCtx<'_>,
+        rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) {
+        if rt.stopped || block_name.is_empty() {
+            return;
+        }
+        if self.block_visit_budget == 0 {
+            rt.outcome.truncated = true;
+            rt.outcome.budget_exhausted = true;
+            return;
+        }
+        let Some(br) = resolve_block_record(env.doc, block_name) else {
+            return;
+        };
+        if br.entity_handles.len() > self.opts.max_block_entities {
+            rt.outcome.truncated = true;
+            return;
+        }
+        self.block_visit_budget -= 1;
+        rt.outcome.block_visits += 1;
+
+        rt.stack.push(block_name.to_string());
+        let ordered = hooks
+            .ordered_handles(env.doc, br.handle, &br.entity_handles)
+            .unwrap_or_else(|| match env.sort_index {
+                Some(idx) => idx.handle_view(br.handle, &br.entity_handles),
+                None => std::borrow::Cow::Borrowed(br.entity_handles.as_slice()),
+            });
+
+        for &h in ordered.iter() {
+            if rt.stopped {
+                break;
+            }
+            if hooks.is_cancelled() {
+                rt.outcome.cancelled = true;
+                rt.stopped = true;
+                break;
+            }
+            let Some(be) = env.doc.get_entity(h) else {
+                continue;
+            };
+            self.visit_entity_rec(env, be, inherit, rt, hooks, sink);
+        }
+        rt.stack.pop();
+    }
+
+    fn visit_entity_rec(
+        &mut self,
+        env: &WalkDocEnv<'a, '_>,
+        e: &'a EntityType,
+        inherit: WalkInheritCtx<'_>,
+        rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) {
+        if rt.stopped {
+            return;
+        }
+        if hooks.is_cancelled() {
+            rt.outcome.cancelled = true;
+            rt.stopped = true;
+            sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::Cancelled);
+            return;
+        }
+        if rt.outcome.entities_visited >= self.opts.max_entities {
+            rt.outcome.truncated = true;
+            rt.outcome.budget_exhausted = true;
+            rt.stopped = true;
+            sink.on_skip(
+                e,
+                inherit.depth,
+                env.space,
+                WalkSkipReason::EntityBudgetExhausted,
+            );
+            return;
+        }
+
+        // AutoCAD V6-06: PaperSpace VIEWPORT projection survives even when the viewport border
+        // layer itself is OFF or frozen. Fire pre-visibility hook & optional inline projection
+        // only at top-level PaperSpace (never recursively inside an active viewport projection).
+        if inherit.depth == 0 && rt.viewport_depth == 0 {
+            if let EntityType::Viewport(vp) = e {
+                sink.on_viewport_pre_visibility(&ViewportPreVisit {
+                    doc: env.doc,
+                    entity: e,
+                    viewport: vp,
+                    world_mat: inherit.mat,
+                    depth: inherit.depth,
+                    space: env.space,
+                });
+                if let Some(vp_spec) = hooks.resolve_viewport(env.doc, vp, env.space) {
+                    self.walk_viewport_inner(
+                        env.doc,
+                        vp,
+                        vp_spec,
+                        env.layer_states,
+                        rt,
+                        hooks,
+                        sink,
+                    );
+                    if rt.stopped {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let c = e.common();
+        if c.invisible {
+            sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::EntityHidden);
+            return;
+        }
+
+        let eff_layer = effective_child_layer(c.layer.as_str(), inherit.parent_layer, inherit.depth);
+        let inherited_parent = inherit.depth > 0
+            && (c.layer.is_empty() || c.layer == "0")
+            && !inherit.parent_layer.is_empty();
+        if !inherited_parent {
+            if env
+                .vp_frozen
+                .is_some_and(|vf| set_contains_ascii_ci(vf, eff_layer))
+            {
+                sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::ViewportFrozen);
+                return;
+            }
+            if crate::layer_table::get_ascii_ci(env.layer_states, eff_layer)
+                .is_some_and(|ls| !ls.visible)
+            {
+                sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::LayerHidden);
+                return;
+            }
+        }
+
+        // Annotative visibility & full 2D affine matrix evaluation (top-level, blocks, PaperSpace, VP).
+        let Some(anno_mat) = hooks.eval_annotative(env.doc, e, inherit.depth, env.space) else {
+            sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::AnnotationScale);
+            return;
+        };
+        let eff_mat = if !anno_mat.is_identity() {
+            inherit.mat.mul(&anno_mat.embedded())
+        } else {
+            inherit.mat
+        };
+
+        let nonplot_in_source = if inherited_parent {
+            inherit.parent_nonplot
+        } else {
+            inherit.parent_nonplot || !layer_is_plottable(env.layer_states, eff_layer)
+        };
+        let (color, eff_layer_color) = resolve_entity_color(
+            c.color,
+            eff_layer,
+            env.layer_states,
+            inherit.parent_color,
+            inherited_parent,
+            inherit.parent_layer_color,
+        );
+
+        rt.outcome.entities_visited += 1;
+
+        if let Some(ins) = as_insert(e) {
+            self.visit_insert_rec(
+                env,
+                e,
+                ins,
+                eff_mat,
+                anno_mat,
+                eff_layer,
+                inherited_parent,
+                color,
+                eff_layer_color,
+                nonplot_in_source,
+                inherit.depth,
+                rt,
+                hooks,
+                sink,
+            );
+            return;
+        }
+
+        let ctrl = sink.on_entity(&EntityVisit {
+            doc: env.doc,
+            entity: e,
+            world_mat: eff_mat,
+            mat2d: crate::mat2d::KernelMat2D::projected(eff_mat),
+            anno_mat,
+            effective_layer: eff_layer,
+            inherited_parent_layer: inherited_parent,
+            color,
+            nonplot_in_source,
+            depth: inherit.depth,
+            space: env.space,
+            block_path: &rt.block_path,
+            insert_handle_path: &rt.insert_handle_path,
+        });
+        if ctrl == WalkControl::Stop {
+            rt.stopped = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_insert_rec(
+        &mut self,
+        env: &WalkDocEnv<'a, '_>,
+        insert_entity: &'a EntityType,
+        ins: &'a Insert,
+        eff_mat: Mat4,
+        anno_mat: crate::mat2d::KernelMat2D,
+        eff_layer: &str,
+        inherited_parent: bool,
+        ins_color: ResolvedEntityColor,
+        ins_layer_color: ResolvedEntityColor,
+        ins_nonplot: bool,
+        depth: usize,
+        rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
+        sink: &mut dyn SceneSink<'a>,
+    ) {
+        let enter_ctrl = sink.on_insert_enter(&InsertVisit {
+            doc: env.doc,
+            entity: insert_entity,
+            insert: ins,
+            world_mat: eff_mat,
+            mat2d: crate::mat2d::KernelMat2D::projected(eff_mat),
+            anno_mat,
+            effective_layer: eff_layer,
+            inherited_parent_layer: inherited_parent,
+            color: ins_color,
+            nonplot_in_source: ins_nonplot,
+            depth,
+            space: env.space,
+            block_path: &rt.block_path,
+            insert_handle_path: &rt.insert_handle_path,
+        });
+        if enter_ctrl == WalkControl::Stop {
+            rt.stopped = true;
+            sink.on_insert_leave(ins, depth);
+            return;
+        }
+
+        // AutoCAD protocol: attached ATTRIBs live in the parent coordinate frame and are NEVER
+        // clipped by this INSERT's own XCLIP (outer enclosing clips still apply).
+        if enter_ctrl == WalkControl::Continue || self.opts.emit_attribs_on_skip_children {
+            self.emit_insert_attribs(
+                env,
+                insert_entity,
+                ins,
+                eff_mat,
+                eff_layer,
+                ins_color,
+                ins_layer_color,
+                ins_nonplot,
+                depth,
+                rt,
+                sink,
+            );
+        }
+
+        if enter_ctrl == WalkControl::SkipChildren {
+            sink.on_insert_leave(ins, depth);
+            return;
+        }
+
+        if depth >= self.opts.max_depth {
+            rt.outcome.truncated = true;
+            rt.outcome.depth_truncated_count += 1;
+            sink.on_skip(
+                insert_entity,
+                depth,
+                env.space,
+                WalkSkipReason::BlockDepthExceeded,
+            );
+            sink.on_insert_leave(ins, depth);
+            return;
+        }
+
+        match check_block_expand(depth, &ins.block_name, &rt.stack) {
+            BlockExpandGuard::Allow => {}
+            BlockExpandGuard::EmptyName => {
+                sink.on_skip(insert_entity, depth, env.space, WalkSkipReason::EmptyBlockName);
+                sink.on_insert_leave(ins, depth);
+                return;
+            }
+            BlockExpandGuard::DepthExceeded => {
+                rt.outcome.truncated = true;
+                rt.outcome.depth_truncated_count += 1;
+                sink.on_skip(
+                    insert_entity,
+                    depth,
+                    env.space,
+                    WalkSkipReason::BlockDepthExceeded,
+                );
+                sink.on_insert_leave(ins, depth);
+                return;
+            }
+            BlockExpandGuard::CycleDetected => {
+                rt.outcome.truncated = true;
+                rt.outcome.cycle_refs_count += 1;
+                sink.on_skip(
+                    insert_entity,
+                    depth,
+                    env.space,
+                    WalkSkipReason::BlockCycleDetected,
+                );
+                sink.on_insert_leave(ins, depth);
+                return;
+            }
+        }
+
+        let Some(br) = resolve_insert_block(env.doc, ins) else {
+            sink.on_skip(
+                insert_entity,
+                depth,
+                env.space,
+                WalkSkipReason::UnresolvedBlock,
+            );
+            sink.on_insert_leave(ins, depth);
+            return;
+        };
+
+        let xref_target = hooks.resolve_xref(env.doc, ins, br);
+        let base_pt = block_base_point(env.doc, &ins.block_name);
+        let xref_insbase = xref_target.as_ref().map(|x| x.insbase);
+
+        let (cells, grid_truncated) =
+            if let Some(selected) = hooks.select_insert_cells(env.doc, ins, br, eff_mat, depth) {
+                (selected, false)
+            } else {
+                expand_insert_cells_se3_capped(
+                    ins,
+                    base_pt,
+                    xref_insbase,
+                    self.opts.max_minsert_dim,
+                    self.opts.max_minsert_cells,
+                )
+            };
+
+        if grid_truncated {
+            rt.outcome.truncated = true;
+            rt.outcome.minsert_cells_truncated += 1;
+            sink.on_minsert_truncated(ins, depth);
+        }
+
+        if self.opts.track_paths {
+            rt.block_path.push(ins.block_name.clone());
+        }
+
+        for cell in cells {
+            if rt.stopped {
+                break;
+            }
+            if hooks.is_cancelled() {
+                rt.outcome.cancelled = true;
+                rt.stopped = true;
+                break;
+            }
+
+            let child_mat = eff_mat.mul(&cell.mat4);
+            let xclip_pushed = if let Some(xclip) = hooks.resolve_xclip(&XClipQuery {
+                doc: env.doc,
+                insert: ins,
+                cell: &cell,
+                parent_mat: eff_mat,
+                next_mat: child_mat,
+                anno_mat,
+                depth,
+                space: env.space,
+            }) {
+                sink.on_push_xclip(xclip);
+                true
+            } else {
+                false
+            };
+
+            if self.opts.track_paths {
+                rt.insert_handle_path.push(cell.instance_key(ins));
+            }
+
+            let child_inherit = WalkInheritCtx {
+                mat: child_mat,
+                parent_layer: eff_layer,
+                parent_color: ins_color,
+                parent_layer_color: ins_layer_color,
+                parent_nonplot: ins_nonplot,
+                depth: depth + 1,
+            };
+
+            if let Some(ref xref) = xref_target {
+                sink.on_xref_enter(xref.source_id, &ins.block_name);
+                let xref_env = WalkDocEnv {
+                    doc: xref.doc,
+                    layer_states: xref.layer_states,
+                    vp_frozen: env.vp_frozen,
+                    sort_index: xref.sort_index,
+                    space: env.space,
+                };
+                self.walk_block_body(&xref_env, xref.block_name, child_inherit, rt, hooks, sink);
+                sink.on_xref_leave(xref.source_id);
+            } else {
+                self.walk_block_body(env, &ins.block_name, child_inherit, rt, hooks, sink);
+            }
+
+            if self.opts.track_paths {
+                rt.insert_handle_path.pop();
+            }
+            if xclip_pushed {
+                sink.on_pop_xclip();
+            }
+        }
+
+        if self.opts.track_paths {
+            rt.block_path.pop();
+        }
+        sink.on_insert_leave(ins, depth);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_insert_attribs(
+        &self,
+        env: &WalkDocEnv<'a, '_>,
+        insert_entity: &'a EntityType,
+        ins: &'a Insert,
+        eff_mat: Mat4,
+        eff_ins_layer: &str,
+        ins_color: ResolvedEntityColor,
+        ins_layer_color: ResolvedEntityColor,
+        ins_nonplot: bool,
+        depth: usize,
+        rt: &WalkRuntime,
+        sink: &mut dyn SceneSink<'a>,
+    ) {
+        if ins.attributes.is_empty() {
+            return;
+        }
+        let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
+        for att in &ins.attributes {
+            if att.flags.invisible || att.common.invisible {
+                continue;
+            }
+            let att_layer =
+                effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
+            let att_inherited =
+                (att.common.layer.is_empty() || att.common.layer == "0") && !eff_ins_layer.is_empty();
+            if !att_inherited {
+                if env
+                    .vp_frozen
+                    .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
+                {
+                    continue;
+                }
+                if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
+                    .is_some_and(|ls| !ls.visible)
+                {
+                    continue;
+                }
+            }
+            let att_nonplot = if att_inherited {
+                ins_nonplot
+            } else {
+                ins_nonplot || !layer_is_plottable(env.layer_states, att_layer)
+            };
+            let (att_color, _) = resolve_entity_color(
+                att.common.color,
+                att_layer,
+                env.layer_states,
+                ins_color,
+                att_inherited,
+                ins_layer_color,
+            );
+            sink.on_insert_attrib(&AttribVisit {
+                doc: env.doc,
+                insert_entity,
+                insert: ins,
+                attrib: att,
+                world_mat: eff_mat,
+                mat2d,
+                effective_layer: att_layer,
+                color: att_color,
+                nonplot_in_source: att_nonplot,
+                depth,
+                space: env.space,
+                block_path: &rt.block_path,
+                insert_handle_path: &rt.insert_handle_path,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +2031,384 @@ mod tests {
             },
         );
         assert_eq!(visited_stop, 2);
+    }
+
+    #[test]
+    fn test_scene_walker_sort_order_layer_color_nonplot_and_annotative() {
+        use acadrust::entities::Text;
+        use acadrust::objects::{ObjectType, SortEntitiesTable};
+        use acadrust::tables::{BlockRecord, Layer};
+        use acadrust::{Color, Handle};
+
+        let mut doc = CadDocument::new();
+        let mut l_noplot = Layer::new("NOPLOT_LY");
+        l_noplot.is_plottable = false;
+        l_noplot.color = Color::Index(3);
+        doc.layers.add(l_noplot).unwrap();
+
+        let mut l_hid = Layer::new("FROZEN_LY");
+        l_hid.flags.frozen = true;
+        doc.layers.add(l_hid).unwrap();
+
+        let make_text = |val: &str, x: f64, y: f64, h: f64| {
+            let mut t = Text::new();
+            t.value = val.to_string();
+            t.insertion_point = Vector3::new(x, y, 0.0);
+            t.height = h;
+            t
+        };
+
+        let mut br = BlockRecord::new("ANNO_BLK");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        let mut t1 = make_text("FIRST", 10.0, 0.0, 2.5);
+        t1.common.layer = "0".to_string();
+        t1.common.color = Color::ByBlock;
+        let h_t1 = doc.add_entity(EntityType::Text(t1)).unwrap();
+
+        let mut t2 = make_text("SECOND", 20.0, 0.0, 2.5);
+        t2.common.layer = "0".to_string();
+        t2.common.color = Color::ByLayer;
+        let h_t2 = doc.add_entity(EntityType::Text(t2)).unwrap();
+
+        let mut t_hid = make_text("HIDDEN", 30.0, 0.0, 2.5);
+        t_hid.common.layer = "FROZEN_LY".to_string();
+        let h_hid = doc.add_entity(EntityType::Text(t_hid)).unwrap();
+
+        br.entity_handles.extend([h_t1, h_t2, h_hid]);
+        doc.block_records.add(br).unwrap();
+
+        // Reverse draw order inside block: h_t2 before h_t1
+        let st_h = doc.allocate_handle();
+        let mut st = SortEntitiesTable::for_block(br_h);
+        st.handle = st_h;
+        st.add_entry(h_t2, Handle::new(1));
+        st.add_entry(h_t1, Handle::new(2));
+        doc.objects.insert(st_h, ObjectType::SortEntitiesTable(st));
+
+        let mut ins = Insert::new("ANNO_BLK", Vector3::new(100.0, 200.0, 0.0));
+        ins.common.layer = "NOPLOT_LY".to_string();
+        ins.common.color = Color::Index(5);
+        let h_ins = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let root_ents = vec![doc.get_entity(h_ins).unwrap()];
+        let layer_states = build_layer_states(&doc);
+        let sort_index = crate::sort_order::SortOrderIndex::build(&doc);
+
+        struct AnnoHook {
+            rot_handle: Handle,
+        }
+        impl<'a> WalkHooks<'a> for AnnoHook {
+            fn eval_annotative(
+                &mut self,
+                _doc: &'a CadDocument,
+                entity: &'a EntityType,
+                _depth: usize,
+                _space: &str,
+            ) -> Option<crate::mat2d::KernelMat2D> {
+                if entity.common().handle == self.rot_handle {
+                    // 90 deg rotation + 2x scale + translation
+                    Some(crate::mat2d::KernelMat2D {
+                        a: 0.0,
+                        b: -2.0,
+                        c: 2.0,
+                        d: 0.0,
+                        tx: 5.0,
+                        ty: 10.0,
+                    })
+                } else {
+                    Some(crate::mat2d::KernelMat2D::identity())
+                }
+            }
+        }
+
+        struct RecSink {
+            visited: Vec<(String, String, u16, bool, f64, f64, Vec<String>)>,
+        }
+        impl<'a> SceneSink<'a> for RecSink {
+            fn on_entity(&mut self, v: &EntityVisit<'a, '_>) -> WalkControl {
+                if let EntityType::Text(t) = v.entity {
+                    let (wx, wy) = v.mat2d.apply(t.insertion_point.x, t.insertion_point.y);
+                    self.visited.push((
+                        t.value.clone(),
+                        v.effective_layer.to_string(),
+                        v.color.0,
+                        v.nonplot_in_source,
+                        wx,
+                        wy,
+                        v.block_path.to_vec(),
+                    ));
+                }
+                WalkControl::Continue
+            }
+        }
+
+        let mut walker = SceneWalker::new(WalkOptions::default()).with_sort_index(&sort_index);
+        let mut hooks = AnnoHook { rot_handle: h_t1 };
+        let mut sink = RecSink {
+            visited: Vec::new(),
+        };
+        let ms_h = doc.block_records.get("*Model_Space").unwrap().handle;
+        let outcome = walker.walk_entities(
+            &doc,
+            ms_h,
+            &root_ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut sink,
+        );
+        assert!(!outcome.cancelled);
+        assert_eq!(sink.visited.len(), 2);
+        // Draw order puts SECOND before FIRST
+        assert_eq!(sink.visited[0].0, "SECOND");
+        assert_eq!(sink.visited[0].1, "NOPLOT_LY"); // layer 0 inherits parent
+        assert_eq!(sink.visited[0].2, 3); // ByLayer -> NOPLOT_LY aci 3
+        assert!(sink.visited[0].3); // nonplot inherited
+        assert!((sink.visited[0].4 - 120.0).abs() < 1e-9);
+        assert!((sink.visited[0].5 - 200.0).abs() < 1e-9);
+        assert_eq!(sink.visited[0].6, vec!["ANNO_BLK".to_string()]);
+
+        assert_eq!(sink.visited[1].0, "FIRST");
+        assert_eq!(sink.visited[1].2, 5); // ByBlock -> parent insert aci 5
+        // (10, 0) under [[0,-2],[2,0]]+(5,10) -> (5, 30), then +(100,200) -> (105, 230)
+        assert!((sink.visited[1].4 - 105.0).abs() < 1e-9);
+        assert!((sink.visited[1].5 - 230.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_scene_walker_xclip_attribs_cancel_xref_and_viewport() {
+        use acadrust::entities::{AttributeEntity, Text, Viewport};
+        use acadrust::tables::{BlockRecord, Layer};
+
+        let mut doc = CadDocument::new();
+        let mut vp_layer = Layer::new("VP_FRAME");
+        vp_layer.flags.frozen = true; // Hidden viewport border must still project ModelSpace
+        doc.layers.add(vp_layer).unwrap();
+
+        let mut br = BlockRecord::new("CLIPPED_BLK");
+        let mut inner_t = Text::new();
+        inner_t.value = "INNER".to_string();
+        inner_t.height = 2.0;
+        let h_child = doc.add_entity(EntityType::Text(inner_t)).unwrap();
+        // Remove block-local entity from *Model_Space (add_entity appends to *Model_Space)
+        doc.block_records
+            .get_mut("*Model_Space")
+            .unwrap()
+            .entity_handles
+            .retain(|&h| h != h_child);
+        br.entity_handles.push(h_child);
+        doc.block_records.add(br).unwrap();
+
+        let mut ins = Insert::new("CLIPPED_BLK", Vector3::new(50.0, 50.0, 0.0));
+        let mut att = AttributeEntity::new("TAG".to_string(), "TAG_A".to_string());
+        att.insertion_point = Vector3::new(500.0, 500.0, 0.0);
+        ins.attributes.push(att);
+        // h_ins lives in *Model_Space (automatically registered by add_entity)
+        let _h_ins = doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.common.layer = "VP_FRAME".to_string();
+        let h_vp = doc.add_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+        doc.block_records
+            .get_mut("*Model_Space")
+            .unwrap()
+            .entity_handles
+            .retain(|&h| h != h_vp);
+
+        // XREF child document (add_entity registers h_xr_txt into xref *Model_Space)
+        let mut xref_doc = CadDocument::new();
+        let mut xr_t = Text::new();
+        xr_t.value = "FROM_XREF".to_string();
+        xr_t.insertion_point = Vector3::new(3.0, 4.0, 0.0);
+        xr_t.height = 1.0;
+        let _h_xr_txt = xref_doc.add_entity(EntityType::Text(xr_t)).unwrap();
+        let xref_layers = build_layer_states(&xref_doc);
+
+        let mut xr_br = BlockRecord::new("EXT_REF");
+        xr_br.flags.is_xref = true;
+        doc.block_records.add(xr_br).unwrap();
+        let h_xr_ins = doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "EXT_REF",
+                Vector3::new(10.0, 20.0, 0.0),
+            )))
+            .unwrap();
+        // Place XREF insert only in PaperSpace list, not in *Model_Space
+        doc.block_records
+            .get_mut("*Model_Space")
+            .unwrap()
+            .entity_handles
+            .retain(|&h| h != h_xr_ins);
+
+        let layer_states = build_layer_states(&doc);
+        let ents = vec![
+            doc.get_entity(h_vp).unwrap(),
+            doc.get_entity(h_xr_ins).unwrap(),
+        ];
+
+        struct FullHooks<'a> {
+            xref_doc: &'a CadDocument,
+            xref_layers: &'a HashMap<String, LayerState>,
+            cancel_after: usize,
+            polls: usize,
+        }
+        impl<'a> WalkHooks<'a> for FullHooks<'a> {
+            fn is_cancelled(&mut self) -> bool {
+                self.polls += 1;
+                self.polls > self.cancel_after
+            }
+            fn resolve_xclip(&mut self, q: &XClipQuery<'a, '_>) -> Option<WalkXClip> {
+                if q.insert.block_name == "CLIPPED_BLK" {
+                    Some(WalkXClip {
+                        polygon: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+                        inverted: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            fn resolve_xref(
+                &mut self,
+                _doc: &'a CadDocument,
+                ins: &'a Insert,
+                _br: &'a BlockRecord,
+            ) -> Option<XrefSubDoc<'a>> {
+                if ins.block_name == "EXT_REF" {
+                    Some(XrefSubDoc {
+                        doc: self.xref_doc,
+                        layer_states: self.xref_layers,
+                        sort_index: None,
+                        insbase: Vector3::ZERO,
+                        block_name: "*Model_Space",
+                        source_id: 42,
+                    })
+                } else {
+                    None
+                }
+            }
+            fn resolve_viewport(
+                &mut self,
+                _doc: &'a CadDocument,
+                vp: &'a Viewport,
+                _space: &str,
+            ) -> Option<ViewportWalkSpec> {
+                Some(ViewportWalkSpec {
+                    vp_id: vp.id,
+                    space_tag: format!("Layout1:VP{}", vp.id),
+                    model_block_name: "*Model_Space".to_string(),
+                    vp_mat: Mat4::IDENTITY,
+                    layer_states: None,
+                    vp_frozen: None,
+                    clips: vec![WalkXClip {
+                        polygon: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]],
+                        inverted: false,
+                    }],
+                })
+            }
+        }
+
+        struct AuditSink {
+            clip_depth: usize,
+            max_clip_depth: usize,
+            attrib_clip_depth: Option<usize>,
+            inner_clip_depth: Option<usize>,
+            xref_texts: Vec<String>,
+            vp_entered: bool,
+            vp_left: bool,
+        }
+        impl<'a> SceneSink<'a> for AuditSink {
+            fn on_viewport_enter(&mut self, _vp: &'a Viewport, _space_tag: &str) {
+                self.vp_entered = true;
+            }
+            fn on_viewport_leave(&mut self, _vp: &'a Viewport) {
+                self.vp_left = true;
+            }
+            fn on_push_xclip(&mut self, _clip: WalkXClip) {
+                self.clip_depth += 1;
+                self.max_clip_depth = self.max_clip_depth.max(self.clip_depth);
+            }
+            fn on_pop_xclip(&mut self) {
+                self.clip_depth -= 1;
+            }
+            fn on_insert_attrib(&mut self, _v: &AttribVisit<'a, '_>) {
+                // Must be delivered with ONLY outer viewport clip active (depth 1), NOT block XCLIP (depth 2)
+                self.attrib_clip_depth = Some(self.clip_depth);
+            }
+            fn on_entity(&mut self, v: &EntityVisit<'a, '_>) -> WalkControl {
+                if let EntityType::Text(t) = v.entity {
+                    if t.value == "INNER" {
+                        self.inner_clip_depth = Some(self.clip_depth);
+                    } else if t.value == "FROM_XREF" {
+                        self.xref_texts.push(t.value.clone());
+                    }
+                }
+                WalkControl::Continue
+            }
+        }
+
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let mut hooks = FullHooks {
+            xref_doc: &xref_doc,
+            xref_layers: &xref_layers,
+            cancel_after: 10_000,
+            polls: 0,
+        };
+        let mut sink = AuditSink {
+            clip_depth: 0,
+            max_clip_depth: 0,
+            attrib_clip_depth: None,
+            inner_clip_depth: None,
+            xref_texts: Vec::new(),
+            vp_entered: false,
+            vp_left: false,
+        };
+        let ps_h = doc.block_records.get("*Paper_Space").unwrap().handle;
+        let out = walker.walk_entities(
+            &doc,
+            ps_h,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Layout1",
+            &mut hooks,
+            &mut sink,
+        );
+        assert!(!out.cancelled);
+        assert!(sink.vp_entered && sink.vp_left);
+        assert_eq!(sink.clip_depth, 0, "XCLIP stack must remain strictly balanced");
+        assert_eq!(sink.attrib_clip_depth, Some(1), "ATTRIB must NOT see own block XCLIP");
+        assert_eq!(sink.inner_clip_depth, Some(2), "Block child must see VP clip + own block XCLIP");
+        assert_eq!(sink.xref_texts, vec!["FROM_XREF".to_string()]);
+
+        // Cooperative cancellation must leave clip stack balanced
+        let mut cancel_hooks = FullHooks {
+            xref_doc: &xref_doc,
+            xref_layers: &xref_layers,
+            cancel_after: 2,
+            polls: 0,
+        };
+        let mut cancel_sink = AuditSink {
+            clip_depth: 0,
+            max_clip_depth: 0,
+            attrib_clip_depth: None,
+            inner_clip_depth: None,
+            xref_texts: Vec::new(),
+            vp_entered: false,
+            vp_left: false,
+        };
+        let cancel_out = walker.walk_entities(
+            &doc,
+            ps_h,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Layout1",
+            &mut cancel_hooks,
+            &mut cancel_sink,
+        );
+        assert!(cancel_out.cancelled);
+        assert_eq!(cancel_sink.clip_depth, 0, "Cancelled walk must keep clip stack balanced");
     }
 }

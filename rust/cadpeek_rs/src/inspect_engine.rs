@@ -34,24 +34,15 @@ mod diagnostics;
 mod entity_extract;
 mod layout_analysis;
 mod table_extract;
+mod walk_bridge;
 
 pub(crate) use context::{resolve_primary_style_font, DocViewContext, EntityRow, Rotation2D};
-use context::{mat2d_to_array, BlockWalkFrame, BlockWalkSink, ExtractionAccum};
+use context::ExtractionAccum;
 use diagnostics::{collect_inspect_diagnostics, DiagnosticsInput};
-use entity_extract::{
-    extract_block_attrib, extract_block_const_attdef, extract_block_insert_attribs,
-    extract_block_mtext, extract_block_multileader, extract_block_proxy_or_tarch,
-    extract_block_text, extract_block_tolerance, extract_paperspace_insert_attribs,
-    extract_paperspace_mtext, extract_paperspace_text, extract_top_insert_attribs,
-    extract_top_mtext, extract_top_multileader, extract_top_proxy_or_tarch, extract_top_text,
-    extract_top_tolerance, record_positioned_warning, record_raster_image_warning,
-    EntityStyleMeta,
-};
 use layout_analysis::{
     analyze_layout_semantics, apply_wipeout_and_xref_texts, LayoutAnalysisInput,
 };
 use scene_ir::SceneMat2D;
-use table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
 
 // ---------------------------------------------------------------------------
 // Core inspect & stats implementations
@@ -370,493 +361,82 @@ fn affine_apply(m: SceneMat2D, x: f64, y: f64) -> (f64, f64) {
     m.apply(x, y)
 }
 
-/// Recursive block-annotation walker (TEXT/MTEXT/ATTRIB/constant ATTDEF/MULTILEADER/TOLERANCE/
-/// TABLE/DIMENSION/proxy/TArch + nested INSERT with per-cell XCLIP).
-fn collect_block_annotations(
+/// Shared full-2D-affine annotative evaluator invoked by [`walk_bridge::InspectWalkHooks`]
+/// across top-level ModelSpace, nested blocks, PaperSpace, and PaperSpace viewports.
+#[inline]
+pub(super) fn eval_inspect_annotative_mat2d(
     ctx: &DocViewContext<'_>,
-    bname: &str,
-    frame: &BlockWalkFrame<'_>,
-    sink: &mut BlockWalkSink<'_>,
-) {
-    if *sink.visit_budget == 0 || bname.is_empty() {
-        return;
-    }
-    *sink.visit_budget -= 1;
-    let Some(br) = cad_kernel::resolve_block_record(ctx.doc, bname) else {
-        return;
-    };
-    sink.stack.push(bname.to_string());
-    for &h in ctx.sort_index.handle_view(br.handle, &br.entity_handles).iter() {
-        if crate::mcp_stdio::request_cancelled() {
-            break;
-        }
-        let Some(be) = ctx.doc.get_entity(h) else {
-            continue;
-        };
-        let eff_ly =
-            DocViewContext::effective_entity_layer(&be.common().layer, frame.parent_layer, frame.depth);
-        if !DocViewContext::effective_entity_visible(be, eff_ly, frame.layer_states) {
-            continue;
-        }
-        let Some((anno_dx, anno_dy)) = crate::scene_ir::evaluate_entity_annotative_shift(
-            ctx.doc,
-            be,
-            ctx.anno_active_scale_name.as_str(),
-        ) else {
-            continue;
-        };
-        let parent_mat = if anno_dx != 0.0 || anno_dy != 0.0 {
-            frame.parent_mat.mul(&SceneMat2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: anno_dx,
-                ty: anno_dy,
-            })
-        } else {
-            frame.parent_mat
-        };
-        let sc = parent_mat.scale_est();
-        let ly = eff_ly.to_string();
-        let (aci, rgb) = DocViewContext::resolve_effective_entity_color(
-            be.common().color,
-            eff_ly,
-            frame.layer_states,
-            frame.parent_color,
-        );
-        let h_hex = Some(format!("{:X}", be.common().handle.value()));
-        let meta = EntityStyleMeta {
-            layer: ly.clone(),
-            aci,
-            rgb,
-            handle: h_hex.clone(),
-        };
-
-        match be {
-            EntityType::Text(t) => extract_block_text(ctx, t, meta, parent_mat, frame, sink),
-            EntityType::MText(m) => extract_block_mtext(ctx, m, meta, parent_mat, frame, sink),
-            EntityType::AttributeEntity(att) => {
-                extract_block_attrib(ctx, att, meta, parent_mat, frame, sink)
-            }
-            EntityType::AttributeDefinition(attdef) => {
-                extract_block_const_attdef(ctx, attdef, meta, parent_mat, frame, sink)
-            }
-            EntityType::MultiLeader(ml) => {
-                extract_block_multileader(ctx, ml, meta, parent_mat, frame, sink)
-            }
-            EntityType::Tolerance(tol) => {
-                extract_block_tolerance(ctx, tol, meta, parent_mat, frame, sink)
-            }
-            EntityType::Table(tb) => {
-                let placement = TablePlacement {
-                    layer: &ly,
-                    aci,
-                    rgb,
-                    mat: parent_mat,
-                    rotation: frame.rotation,
-                    space_tag: frame.space_tag,
-                };
-                let mut tsink = TableOutputSink {
-                    out_texts: sink.texts,
-                    out_tables: sink.tables,
-                    non_finite_table_count: sink.table_non_finite_bbox_count,
-                };
-                extract_table_entity(ctx, be, tb, &placement, &mut tsink);
-            }
-            EntityType::Dimension(d) => {
-                let base = d.base();
-                if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
-                    let (wx, wy) = parent_mat.apply(mw_x, mw_y);
-                    if frame.in_clip(wx, wy) {
-                        if let Some(item) = build_dim_item_rs(
-                            ctx.doc,
-                            d,
-                            mat2d_to_array(parent_mat),
-                            sc,
-                            frame.rotation.do_rot,
-                            frame.rotation.cos_a,
-                            frame.rotation.sin_a,
-                            ly,
-                            aci,
-                            h_hex,
-                        ) {
-                            sink.dims.push(item);
-                        }
-                    }
-                }
-            }
-            EntityType::Line(_)
-            | EntityType::LwPolyline(_)
-            | EntityType::Polyline2D(_)
-            | EntityType::Circle(_)
-            | EntityType::Arc(_) => {
-                if let Some(ref mut anchors_vec) = sink.anchors {
-                    if let Some(ref h_str) = h_hex {
-                        push_geom_anchors_for_entity(
-                            be,
-                            h_str,
-                            &ly,
-                            mat2d_to_array(parent_mat),
-                            frame.rotation.do_rot,
-                            frame.rotation.cos_a,
-                            frame.rotation.sin_a,
-                            anchors_vec,
-                        );
-                    }
-                }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let Some(sub) = cad_kernel::as_insert(other) else {
-                    continue;
-                };
-                extract_block_insert_attribs(ctx, other, sub, &meta, parent_mat, frame, sink);
-                let sub_bp = cad_kernel::block_base_point(ctx.doc, &sub.block_name);
-                let local_clip = ctx.xclip_index.get(sub);
-                let mut next_clips = frame.clips.to_vec();
-                let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                    * (cad_kernel::MAX_MINSERT_DIM as usize);
-                let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
-                    sub,
-                    sub_bp,
-                    None,
-                    cad_kernel::MAX_MINSERT_DIM,
-                    max_cells,
-                );
-                if truncated {
-                    *sink.minsert_cells_truncated += 1;
-                }
-                if cad_kernel::check_block_expand(frame.depth, &sub.block_name, sink.stack)
-                    != cad_kernel::BlockExpandGuard::Allow
-                {
-                    continue;
-                }
-                for cell in cells {
-                    let next_mat = parent_mat.mul(&SceneMat2D::projected(cell.mat4));
-                    if let Some(clip) = local_clip {
-                        next_clips.truncate(frame.clips.len());
-                        next_clips.push(crate::scene_ir::ActiveClip::new(
-                            clip.placed(|x, y| affine_apply(next_mat, x, y)),
-                            clip.inverted,
-                        ));
-                    }
-                    let next_frame = BlockWalkFrame {
-                        layer_states: frame.layer_states,
-                        parent_mat: next_mat,
-                        parent_layer: &ly,
-                        parent_color: (aci, rgb),
-                        clips: &next_clips,
-                        rotation: frame.rotation,
-                        depth: frame.depth + 1,
-                        space_tag: frame.space_tag,
-                    };
-                    collect_block_annotations(ctx, &sub.block_name, &next_frame, sink);
-                }
-            }
-            EntityType::Unknown(_) | EntityType::Extended(_) => {
-                extract_block_proxy_or_tarch(ctx, be, &meta, parent_mat, frame, sink);
-            }
-            _ => {}
-        }
-    }
-    sink.stack.pop();
+    entity: &EntityType,
+) -> Option<cad_kernel::mat2d::KernelMat2D> {
+    crate::scene_ir::evaluate_entity_annotative_mat2d(
+        ctx.doc,
+        entity,
+        ctx.anno_active_scale_name.as_str(),
+    )
+    .map(SceneMat2D::as_kernel)
 }
 
-/// Project `*Model_Space` annotations through a PaperSpace `VIEWPORT` (AutoCAD `V6-06`:
-/// viewport frame layer visibility never hides projected ModelSpace contents).
-fn extract_viewport_model_annotations(
-    ctx: &DocViewContext<'_>,
-    raw_layout: &str,
-    vp: &acadrust::entities::Viewport,
-    blk_stack: &mut Vec<String>,
-    blk_visit_budget: &mut usize,
-    accum: &mut ExtractionAccum,
-) {
-    if !crate::render::is_renderable_ps_viewport(vp) {
-        return;
+/// Per-cell nested `XCLIP` placement via composed 2D affine matrix (`parent_mat * cell.mat4`).
+#[inline]
+pub(super) fn place_nested_xclip(
+    clip: &crate::scene_ir::XClipPoly,
+    next_mat: SceneMat2D,
+) -> cad_kernel::expander::WalkXClip {
+    cad_kernel::expander::WalkXClip {
+        polygon: clip.placed(|x, y| affine_apply(next_mat, x, y)),
+        inverted: clip.inverted,
     }
-    let vp_layer_states = ctx.viewport_layer_states(vp);
-    let vp_mat = crate::scene_ir::viewport_model_to_paper_mat(vp);
-    let rect_poly = vec![
-        [vp.center.x - 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
-        [vp.center.x + 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
-        [vp.center.x + 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
-        [vp.center.x - 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
-    ];
-    let mut vp_clips = vec![crate::scene_ir::ActiveClip::new(rect_poly, false)];
-    if let Some(poly) = crate::scene_ir::extract_vp_clip_polygon_paper(ctx.doc, vp) {
-        if poly.len() >= 3 {
-            vp_clips.push(crate::scene_ir::ActiveClip::new(poly, false));
-        }
-    }
-    let vp_tag = format!("{raw_layout}:VP{}", vp.id);
-    let frame = BlockWalkFrame {
-        layer_states: &vp_layer_states,
-        parent_mat: vp_mat,
-        parent_layer: "",
-        parent_color: (7, None),
-        clips: &vp_clips,
-        rotation: ctx.rotation,
-        depth: 0,
-        space_tag: Some(&vp_tag),
-    };
-    let mut sink = BlockWalkSink {
-        stack: blk_stack,
-        referenced_styles: &mut accum.referenced_styles,
-        texts: &mut accum.texts,
-        dims: &mut accum.dims,
-        tables: &mut accum.native_tables,
-        anchors: None,
-        proxy_banners_filtered: &mut accum.proxy_banners_filtered,
-        minsert_cells_truncated: &mut accum.minsert_cells_truncated,
-        table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
-        visit_budget: blk_visit_budget,
-    };
-    collect_block_annotations(ctx, "*Model_Space", &frame, &mut sink);
 }
 
-/// Stage 1: Traverse active layout entities in sort order, collecting visible entity counts,
-/// bounding boxes, `EntityRow`s, annotations, tables, dimensions, and warnings.
-fn extract_active_layout_entities(
-    ctx: &DocViewContext<'_>,
+/// Per-cell root `XCLIP` placement for active-layout `INSERT`/`MINSERT` cells.
+#[inline]
+pub(super) fn place_active_root_xclip(
+    clip: &crate::scene_ir::XClipPoly,
+    cell: &cad_kernel::InsertCellSe3,
+) -> cad_kernel::expander::WalkXClip {
+    cad_kernel::expander::WalkXClip {
+        polygon: clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
+        inverted: clip.inverted,
+    }
+}
+
+/// Per-cell root `XCLIP` placement for PaperSpace summary `INSERT`/`MINSERT` cells.
+#[inline]
+pub(super) fn place_paper_root_xclip(
+    clip: &crate::scene_ir::XClipPoly,
+    cell: &cad_kernel::InsertCellSe3,
+) -> cad_kernel::expander::WalkXClip {
+    cad_kernel::expander::WalkXClip {
+        polygon: clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
+        inverted: clip.inverted,
+    }
+}
+
+/// Stage 1: Traverse active layout entities (top-level + nested blocks + PaperSpace viewports)
+/// in `SORTENTSTABLE` order via the single workspace [`cad_kernel::expander::SceneWalker`].
+fn extract_active_layout_entities<'doc>(
+    ctx: &DocViewContext<'doc>,
     raw_layout: &str,
     br_h: Handle,
-    ents: &[&EntityType],
+    ents: &[&'doc EntityType],
     retain_rows: bool,
     blk_visit_budget: &mut usize,
     accum: &mut ExtractionAccum,
 ) -> Result<(), String> {
-    let mut blk_stack: Vec<String> = Vec::new();
-    let ordered_ents = ctx.sort_index.entity_view(br_h, ents.into());
-
-    for &e in ordered_ents.iter() {
-        crate::cache_version::check_cancelled()?;
-        if !raw_layout.eq_ignore_ascii_case("Model") {
-            if let EntityType::Viewport(vp) = e {
-                extract_viewport_model_annotations(
-                    ctx,
-                    raw_layout,
-                    vp,
-                    &mut blk_stack,
-                    blk_visit_budget,
-                    accum,
-                );
-            }
-        }
-        if !entity_is_visible(e, &ctx.layer_states) {
-            continue;
-        }
-        let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
-            ctx.doc,
-            e,
-            ctx.anno_active_scale_name.as_str(),
-        ) else {
-            continue;
-        };
-        let anno_opt = (!anno_mat.is_identity()).then_some(anno_mat);
-        accum.visible_entities += 1;
-        let dt = dxftype_name(e);
-        let ly = e.common().layer.clone();
-        let (aci, rgb) = DocViewContext::resolve_effective_entity_color(
-            e.common().color,
-            &ly,
-            &ctx.layer_states,
-            (7, None),
-        );
-        let h_hex_str = format!("{:X}", e.common().handle.value());
-        *accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
-        *accum.layers_counts.entry(ly.clone()).or_insert(0) += 1;
-        *accum.aci_counts.entry(aci).or_insert(0) += 1;
-
-        if let Some(eb) = annotated_entity_bbox(
-            ctx.doc,
-            e,
-            &ctx.blk_bboxes,
-            &ctx.xclip_index,
-            &anno_mat,
-            ctx.rotation.cos_a,
-            ctx.rotation.sin_a,
-            ctx.rotation.do_rot,
-        ) {
-            accum.boxes.push(eb);
-            accum
-                .box_is_text
-                .push(crate::geometry_core::is_text_like_entity(e));
-            accum.entity_rows_total += 1;
-            if retain_rows {
-                accum.entity_rows.push(EntityRow::from_bbox(
-                    h_hex_str.clone(),
-                    dt.to_string(),
-                    ly.clone(),
-                    aci,
-                    eb,
-                ));
-            }
-        } else if let EntityType::Spline(sp) = e {
-            if let Err(err_code) = crate::curves::trace_spline(sp, |p| p) {
-                *accum.spline_error_counts.entry(err_code).or_insert(0) += 1;
-            }
-        }
-
-        let meta = EntityStyleMeta {
-            layer: ly.clone(),
-            aci,
-            rgb,
-            handle: Some(h_hex_str.clone()),
-        };
-
-        match e {
-            EntityType::Text(t) => extract_top_text(ctx, t, meta, anno_opt, accum),
-            EntityType::MText(m) => extract_top_mtext(ctx, m, meta, anno_opt, accum),
-            EntityType::MultiLeader(ml) => extract_top_multileader(ctx, ml, meta, accum),
-            EntityType::Line(_)
-            | EntityType::LwPolyline(_)
-            | EntityType::Polyline2D(_)
-            | EntityType::Circle(_)
-            | EntityType::Arc(_) => {
-                push_geom_anchors_for_entity(
-                    e,
-                    &h_hex_str,
-                    &ly,
-                    mat2d_to_array(SceneMat2D::identity()),
-                    ctx.rotation.do_rot,
-                    ctx.rotation.cos_a,
-                    ctx.rotation.sin_a,
-                    &mut accum.geom_anchors,
-                );
-            }
-            EntityType::Dimension(d) => {
-                if let Some(item) = build_dim_item_rs(
-                    ctx.doc,
-                    d,
-                    mat2d_to_array(SceneMat2D::identity()),
-                    1.0,
-                    ctx.rotation.do_rot,
-                    ctx.rotation.cos_a,
-                    ctx.rotation.sin_a,
-                    ly,
-                    aci,
-                    Some(h_hex_str),
-                ) {
-                    accum.dims.push(item);
-                }
-            }
-            EntityType::Table(tb) => {
-                let placement = TablePlacement {
-                    layer: &ly,
-                    aci,
-                    rgb,
-                    mat: SceneMat2D::identity(),
-                    rotation: ctx.rotation,
-                    space_tag: None,
-                };
-                let mut tsink = TableOutputSink {
-                    out_texts: &mut accum.texts,
-                    out_tables: &mut accum.native_tables,
-                    non_finite_table_count: &mut accum.table_non_finite_bbox_count,
-                };
-                extract_table_entity(ctx, e, tb, &placement, &mut tsink);
-            }
-            EntityType::Tolerance(tol) => extract_top_tolerance(ctx, tol, meta, accum),
-            EntityType::AttributeDefinition(attdef) => {
-                // Uninstantiated ATTDEF templates are NOT physical drawing text; keep font style
-                // tracking only (still queryable explicitly via `query --type ATTDEF`).
-                if !attdef.flags.invisible {
-                    accum
-                        .referenced_styles
-                        .insert(attdef.text_style.to_ascii_lowercase());
-                }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let Some(ins) = cad_kernel::as_insert(other) else {
-                    continue;
-                };
-                extract_top_insert_attribs(ctx, other, ins, &h_hex_str, (aci, rgb), accum);
-                let bp = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
-                let local_clip = ctx.xclip_index.get(ins);
-                let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                    * (cad_kernel::MAX_MINSERT_DIM as usize);
-                let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
-                    ins,
-                    bp,
-                    None,
-                    cad_kernel::MAX_MINSERT_DIM,
-                    max_cells,
-                );
-                if truncated {
-                    accum.minsert_cells_truncated += 1;
-                }
-                if cad_kernel::check_block_expand(0, &ins.block_name, &blk_stack)
-                    != cad_kernel::BlockExpandGuard::Allow
-                {
-                    continue;
-                }
-                for cell in cells {
-                    let mat = SceneMat2D::projected(cell.mat4);
-                    let top_clips = local_clip.map(|clip| {
-                        crate::scene_ir::ActiveClip::new(
-                            clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
-                            clip.inverted,
-                        )
-                    });
-                    let frame = BlockWalkFrame {
-                        layer_states: &ctx.layer_states,
-                        parent_mat: mat,
-                        parent_layer: &ly,
-                        parent_color: (aci, rgb),
-                        clips: top_clips.as_slice(),
-                        rotation: ctx.rotation,
-                        depth: 1,
-                        space_tag: None,
-                    };
-                    let mut sink = BlockWalkSink {
-                        stack: &mut blk_stack,
-                        referenced_styles: &mut accum.referenced_styles,
-                        texts: &mut accum.texts,
-                        dims: &mut accum.dims,
-                        tables: &mut accum.native_tables,
-                        anchors: Some(&mut accum.geom_anchors),
-                        proxy_banners_filtered: &mut accum.proxy_banners_filtered,
-                        minsert_cells_truncated: &mut accum.minsert_cells_truncated,
-                        table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
-                        visit_budget: blk_visit_budget,
-                    };
-                    collect_block_annotations(ctx, &ins.block_name, &frame, &mut sink);
-                }
-            }
-            EntityType::Viewport(_) => {}
-            EntityType::RasterImage(img) => {
-                record_raster_image_warning(ctx, img, dt, &ly, accum);
-            }
-            EntityType::Ole2Frame(_) | EntityType::Underlay(_) | EntityType::Wipeout(_) => {
-                record_positioned_warning(ctx, e, dt, &ly, accum);
-            }
-            EntityType::Solid3D(_)
-            | EntityType::Surface(_)
-            | EntityType::Body(_)
-            | EntityType::Region(_) => {
-                *accum.has_3d.entry(dt.to_string()).or_insert(0) += 1;
-                if crate::rich_ir::explode_bridge::explode_acis_or_mline(e).is_empty() {
-                    accum.unexploded_acis_count += 1;
-                }
-            }
-            EntityType::Face3D(_)
-            | EntityType::Mesh(_)
-            | EntityType::PolyfaceMesh(_)
-            | EntityType::PolygonMesh(_) => {
-                *accum.has_3d.entry(dt.to_string()).or_insert(0) += 1;
-            }
-            EntityType::Unknown(_) | EntityType::Extended(_) => {
-                extract_top_proxy_or_tarch(ctx, e, &meta, &h_hex_str, accum);
-            }
-            _ => {}
-        }
-    }
+    walk_bridge::walk_active_layout(
+        ctx,
+        raw_layout,
+        br_h,
+        ents,
+        retain_rows,
+        blk_visit_budget,
+        accum,
+    )?;
     Ok(())
 }
 
 /// Stage 5: Discover PaperSpace layout title blocks / tables / notes (and merge into active
-/// Model output in `auto`/hybrid mode).
+/// Model output in `auto`/hybrid mode) via the single workspace [`cad_kernel::expander::SceneWalker`].
 fn collect_paper_layouts_summary(
     ctx: &DocViewContext<'_>,
     layouts: &[LayoutSummary],
@@ -866,7 +446,6 @@ fn collect_paper_layouts_summary(
     sem: &mut layout_analysis::LayoutSemanticResult,
 ) -> Result<Vec<PaperLayoutSummary>, String> {
     let mut paper_layouts_summary: Vec<PaperLayoutSummary> = Vec::new();
-    let id_rot = Rotation2D::identity();
 
     for ls_sum in layouts {
         crate::cache_version::check_cancelled()?;
@@ -874,135 +453,19 @@ fn collect_paper_layouts_summary(
             continue;
         }
         let ps_ents = layout_entities(ctx.doc, ls_sum.block_handle);
-        let mut ps_styles = HashSet::new();
-        let mut ps_banners_filtered = 0usize;
-        let mut ps_texts: Vec<TextItem> = Vec::new();
-        let mut ps_dims: Vec<DimItem> = Vec::new();
-        let mut ps_native_tables: Vec<NativeTableItem> = Vec::new();
-        let mut ps_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let mut ps_stack: Vec<String> = Vec::new();
-
-        for &pe in &ps_ents {
-            crate::cache_version::check_cancelled()?;
-            if !entity_is_visible(pe, &ctx.layer_states) {
-                continue;
-            }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                ctx.doc,
-                pe,
-                &ctx.blk_bboxes,
-                Some(&ctx.xclip_index),
-                1.0,
-                0.0,
-                false,
-            ) {
-                ps_boxes.push(eb);
-            }
-            let ply = pe.common().layer.clone();
-            let (paci, prgb) = DocViewContext::resolve_effective_entity_color(
-                pe.common().color,
-                &ply,
-                &ctx.layer_states,
-                (7, None),
-            );
-            let ph_hex = format!("{:X}", pe.common().handle.value());
-            let meta = EntityStyleMeta {
-                layer: ply.clone(),
-                aci: paci,
-                rgb: prgb,
-                handle: Some(ph_hex.clone()),
-            };
-            match pe {
-                EntityType::Text(t) => {
-                    extract_paperspace_text(ctx, t, meta, &mut ps_styles, &mut ps_texts)
-                }
-                EntityType::MText(m) => {
-                    extract_paperspace_mtext(ctx, m, meta, &mut ps_styles, &mut ps_texts)
-                }
-                EntityType::Table(tb) => {
-                    let placement = TablePlacement {
-                        layer: &ply,
-                        aci: paci,
-                        rgb: prgb,
-                        mat: SceneMat2D::identity(),
-                        rotation: id_rot,
-                        space_tag: Some(&ls_sum.name),
-                    };
-                    let mut tsink = TableOutputSink {
-                        out_texts: &mut ps_texts,
-                        out_tables: &mut ps_native_tables,
-                        non_finite_table_count: &mut accum.table_non_finite_bbox_count,
-                    };
-                    extract_table_entity(ctx, pe, tb, &placement, &mut tsink);
-                }
-                other if cad_kernel::is_insert(other) => {
-                    let Some(ins) = cad_kernel::as_insert(other) else {
-                        continue;
-                    };
-                    extract_paperspace_insert_attribs(
-                        ctx,
-                        other,
-                        ins,
-                        &ph_hex,
-                        (paci, prgb),
-                        &mut ps_styles,
-                        &mut ps_texts,
-                    );
-                    let bp = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
-                    let local_clip = ctx.xclip_index.get(ins);
-                    let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                        * (cad_kernel::MAX_MINSERT_DIM as usize);
-                    let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
-                        ins,
-                        bp,
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                        max_cells,
-                    );
-                    if truncated {
-                        accum.minsert_cells_truncated += 1;
-                    }
-                    if cad_kernel::check_block_expand(0, &ins.block_name, &ps_stack)
-                        != cad_kernel::BlockExpandGuard::Allow
-                    {
-                        continue;
-                    }
-                    for cell in cells {
-                        let mat = SceneMat2D::projected(cell.mat4);
-                        let ps_clips = local_clip.map(|clip| {
-                            crate::scene_ir::ActiveClip::new(
-                                clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
-                                clip.inverted,
-                            )
-                        });
-                        let frame = BlockWalkFrame {
-                            layer_states: &ctx.layer_states,
-                            parent_mat: mat,
-                            parent_layer: &ply,
-                            parent_color: (paci, prgb),
-                            clips: ps_clips.as_slice(),
-                            rotation: id_rot,
-                            depth: 1,
-                            space_tag: Some(ls_sum.name.as_str()),
-                        };
-                        let mut sink = BlockWalkSink {
-                            stack: &mut ps_stack,
-                            referenced_styles: &mut ps_styles,
-                            texts: &mut ps_texts,
-                            dims: &mut ps_dims,
-                            tables: &mut ps_native_tables,
-                            anchors: None,
-                            proxy_banners_filtered: &mut ps_banners_filtered,
-                            minsert_cells_truncated: &mut accum.minsert_cells_truncated,
-                            table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
-                            visit_budget: blk_visit_budget,
-                        };
-                        collect_block_annotations(ctx, &ins.block_name, &frame, &mut sink);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let ps = walk_bridge::walk_paper_summary(
+            ctx,
+            &ls_sum.name,
+            ls_sum.block_handle,
+            &ps_ents,
+            blk_visit_budget,
+            accum,
+        )?;
+        let ps_styles = ps.styles;
+        let ps_banners_filtered = ps.banners_filtered;
+        let ps_texts = ps.texts;
+        let ps_native_tables = ps.native_tables;
+        let ps_boxes = ps.boxes;
         if hybrid {
             accum.referenced_styles.extend(ps_styles);
             accum.proxy_banners_filtered += ps_banners_filtered;
@@ -2975,6 +2438,7 @@ pub(crate) fn extract_callout_clusters_from_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::context::mat2d_to_array;
     use acadrust::tables::TextStyle;
     use diagnostics::{
         build_other_layout_hints, collect_missing_shx_fonts, compute_3d_solid_dominance,
