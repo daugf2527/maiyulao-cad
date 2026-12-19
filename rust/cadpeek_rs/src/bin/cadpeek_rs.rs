@@ -1661,6 +1661,16 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
     (c.code, c.hint)
 }
 
+const TEXT_QUERY_PREVIEW_LIMIT: usize = 50;
+
+fn print_text_query_preview_note(page_rows: usize) {
+    if page_rows > TEXT_QUERY_PREVIEW_LIMIT {
+        println!(
+            "  Showing first {TEXT_QUERY_PREVIEW_LIMIT} of {page_rows} rows on this page. Use --json to see all rows on this page."
+        );
+    }
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -2020,7 +2030,8 @@ fn execute_search_file_cmd_filtered_paged(
             "Layout: {} | Hits: {} (offset={}, returned={}, truncated={})",
             out.active_layout, out.hit_count, out.offset, out.returned_hits, out.truncated
         );
-        for (i, h) in out.hits.iter().take(50).enumerate() {
+        print_text_query_preview_note(out.hits.len());
+        for (i, h) in out.hits.iter().take(TEXT_QUERY_PREVIEW_LIMIT).enumerate() {
             println!(
                 "  {:>2}. [{} | {} | {}] ({:.1}, {:.1}) {}",
                 i + 1,
@@ -2099,7 +2110,8 @@ fn execute_instances_cmd_paged(
             "Layout: {} | Instances: {} (offset={}, returned={}, truncated={})",
             res.active_layout, res.total, res.offset, res.returned, res.truncated
         );
-        for (i, inst) in res.instances.iter().take(50).enumerate() {
+        print_text_query_preview_note(res.instances.len());
+        for (i, inst) in res.instances.iter().take(TEXT_QUERY_PREVIEW_LIMIT).enumerate() {
             println!(
                 "  {:>2}. [{} | {} | {}] ({:.2}, {:.2}) rot={:.1}deg scale=({:.2},{:.2}) attrs={}",
                 i + 1,
@@ -3602,7 +3614,8 @@ fn run() -> Result<(), String> {
                             "Layout: {} | Units: {} | Matched: {} (returned={}, truncated={})",
                             res.active_layout, res.units.name, res.total, res.returned, res.truncated
                         );
-                        for (i, ent) in res.entities.iter().take(50).enumerate() {
+                        print_text_query_preview_note(res.entities.len());
+                        for (i, ent) in res.entities.iter().take(TEXT_QUERY_PREVIEW_LIMIT).enumerate() {
                             let ent = ent.entity;
                             println!(
                                 "  {:>2}. [{} | {} | {}] bbox={:?} len={:.2} area={:.2} {}",
