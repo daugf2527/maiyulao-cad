@@ -450,3 +450,33 @@ def test_15_16_python_annotate_drawing_exposes_dwg_write_flags():
         assert len(src_init.splitlines()) <= 200
     except Exception:
         pass
+
+
+def test_symbol_query_validates_min_score_on_empty_drawing(tmp_path):
+    """JSON query uses the same validation as text query and MCP before matching."""
+    dxf = tmp_path / "empty.dxf"
+    ezdxf.new("R2010").saveas(dxf)
+    args = ("query", str(dxf), "--layout", "Model", "--like-bbox", "0,0,10,10")
+    bad = ("--min-score", "1.5")
+
+    text = run_cli(*args, *bad)
+    assert text.returncode == 2, (text.stdout, text.stderr)
+    assert "--min-score" in text.stderr
+    mcp = mcp_call("cad_query", {
+        "file": str(dxf), "layout": "Model", "like_bbox": [0, 0, 10, 10],
+        "min_score": 1.5,
+    })["result"]
+    assert mcp["isError"] is True
+    assert json.loads(mcp["content"][0]["text"])["error_code"] == "INVALID_ARGS"
+
+    valid = run_cli(*args, "--min-score", "1", "--json")
+    assert valid.returncode == 0, (valid.stdout, valid.stderr)
+    result = json.loads(valid.stdout)
+    assert result["total_matches"] == 0
+    assert "empty_drawing" in result["degraded_reasons"]
+
+    invalid = run_cli(*args, *bad, "--json")
+    assert invalid.returncode == 2, (invalid.stdout, invalid.stderr)
+    error = json.loads(invalid.stdout)
+    assert error["error_code"] == "INVALID_ARGS"
+    assert "--min-score" in error["message"]

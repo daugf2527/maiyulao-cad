@@ -43,7 +43,6 @@ use _rust_core::scene_ir::{
     clear_scene_cache, extract_closed_loops_rs_with_all_opts,
     query_layouts_paged, QueryPage,
 };
-use _rust_core::symbol_match::match_symbol_file_paged_rs;
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
@@ -3042,20 +3041,21 @@ fn run() -> Result<(), CadError> {
             }
             if let Some(ref sample_bb) = like_bbox {
                 let layers = parse_csv_list(&layer);
+                let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
+                let req = MatchSymbolRequest {
+                    file: &file,
+                    sample_bbox: [x0, y0, x1, y1],
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    min_score,
+                    allow_scale,
+                    allow_mirror,
+                    layers: &layers,
+                    offset,
+                    limit,
+                };
                 if json {
-                    let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
-                    let res = match_symbol_file_paged_rs(
-                        &file,
-                        [x0, y0, x1, y1],
-                        &layout,
-                        !no_rotate,
-                        min_score,
-                        allow_scale,
-                        allow_mirror,
-                        &layers,
-                        offset,
-                        limit,
-                    )?;
+                    let res = command_dispatch::execute_match_symbol(&req)?.outcome;
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing symbol match: {e}"))?;
                     if with_axes {
@@ -3077,22 +3077,7 @@ fn run() -> Result<(), CadError> {
                     attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
-                    let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
-                    execute_match_symbol_cmd(
-                        &MatchSymbolRequest {
-                            file: &file,
-                            sample_bbox: [x0, y0, x1, y1],
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            min_score,
-                            allow_scale,
-                            allow_mirror,
-                            layers: &layers,
-                            offset,
-                            limit,
-                        },
-                        false,
-                    )?;
+                    execute_match_symbol_cmd(&req, false)?;
                     if save_context {
                         rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                     }
