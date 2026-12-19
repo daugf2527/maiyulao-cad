@@ -4659,6 +4659,7 @@ pub fn search_catalog_paged_rs(
     let mut total_drawings_searched = 0usize;
     let mut total_hits = 0usize;
     let mut results: Vec<CatalogSearchHit> = Vec::new();
+    let mut failed_files: Vec<FailedSearchFile> = Vec::new();
 
     let mut scan_reader = |reader: &mut dyn std::io::BufRead| -> Result<(), String> {
         let mut line = String::new();
@@ -4676,10 +4677,17 @@ pub fn search_catalog_paged_rs(
             }
             let rec: CatalogSearchRecord = serde_json::from_str(trimmed)
                 .map_err(|e| format!("Corrupt JSONL record in {}: {e}", jsonl_path.display()))?;
-            total_drawings_searched += 1;
             if !rec.ok {
+                // Legacy and current search records carry the build status, not
+                // the original parser error. Don't count failed builds as searched.
+                failed_files.push(FailedSearchFile {
+                    rel_path: rec.rel_path,
+                    file: rec.file,
+                    error: "Drawing failed to index when this catalog was built".to_string(),
+                });
                 continue;
             }
+            total_drawings_searched += 1;
 
             let mut matches: Vec<CatalogFieldMatch> = Vec::new();
             let mut seen_snippets: HashSet<String> = HashSet::new();
@@ -4836,6 +4844,13 @@ pub fn search_catalog_paged_rs(
     let truncated = end < matched_drawings;
     let next_offset = truncated.then_some(end);
 
+    failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let failed_drawings = failed_files.len();
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    if failed_drawings > 0 {
+        degradation.push(format!("search_failed_files({failed_drawings})"));
+    }
+
     Ok(CatalogSearchOutput {
         ok: true,
         catalog_dir: catalog_dir.to_string(),
@@ -4848,10 +4863,10 @@ pub fn search_catalog_paged_rs(
         limit,
         truncated,
         next_offset,
-        failed_drawings: 0,
-        failed_files: Vec::new(),
+        failed_drawings,
+        failed_files,
         skipped_dirs: Vec::new(),
-        degradation: cad_kernel::DegradationMeta::default(),
+        degradation,
         results: sliced,
     })
 }

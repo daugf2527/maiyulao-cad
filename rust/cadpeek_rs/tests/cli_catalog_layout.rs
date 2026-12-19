@@ -168,3 +168,70 @@ fn directory_layout_search_does_not_use_catalog_built_for_another_layout() {
     let both = both.to_string();
     assert!(both.contains("ONLY_MODEL_TOKEN") && both.contains("ONLY_PAPER_TOKEN"), "{both}");
 }
+
+#[test]
+fn catalog_search_reports_drawings_that_failed_to_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    for name in ["good_a.dxf", "good_b.dxf"] {
+        std::fs::write(root.join(name), DRAWING).unwrap();
+    }
+    for name in ["bad_z.dxf", "bad_a.dxf"] {
+        std::fs::write(root.join(name), "not a dxf drawing\n").unwrap();
+    }
+
+    let root_arg = root.to_str().unwrap();
+    let query = |path, text, regex| {
+        let mut args = vec![
+            "query", path, "--text", text, "--offset", "1", "--limit", "1", "--json",
+        ];
+        if regex {
+            args.push("--regex");
+        }
+        let (out, value) = cli(&args);
+        assert!(out.status.success(), "{out:?}");
+        value
+    };
+    let check_failures = |value: &Value| {
+        assert_eq!(value["total_drawings_searched"], 2, "{value}");
+        assert_eq!(value["failed_drawings"], 2, "{value}");
+        assert_eq!(value["degraded"], true, "{value}");
+        assert_eq!(value["degraded_reasons"], json!(["search_failed_files(2)"]));
+        let files = value["failed_files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        for (row, name) in files.iter().zip(["bad_a.dxf", "bad_z.dxf"]) {
+            assert_eq!(row["rel_path"], name);
+            assert!(!row["error"].as_str().unwrap().is_empty());
+        }
+    };
+
+    let live = query(root_arg, "ONLY", false);
+    check_failures(&live);
+    assert_eq!(live["matched_drawings"], 2);
+    assert_eq!(live["results"][0]["rel_path"], "good_b.dxf");
+    assert_eq!(mcp_query(root, "auto"), (false, live));
+
+    let (out, built) = cli(&["inspect", root_arg, "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(built["succeeded"], 2, "{built}");
+    assert_eq!(built["failed"], 2, "{built}");
+
+    let indexed = query(root_arg, "ONLY", false);
+    check_failures(&indexed);
+    assert_eq!(indexed["matched_drawings"], 2);
+    assert_eq!(indexed["results"][0]["rel_path"], "good_b.dxf");
+    assert_eq!(mcp_query(root, "auto"), (false, indexed.clone()));
+    assert_eq!(
+        mcp_query_with_protocol(root, "auto", "2025-06-18"),
+        (false, indexed)
+    );
+
+    let standalone = root.join(".cadpeek_catalog");
+    assert!(standalone.join("catalog_search.jsonl").is_file());
+    let no_match = query(standalone.to_str().unwrap(), "^NEVER_MATCHES$", true);
+    assert_eq!(no_match["catalog_dir"], standalone.to_str().unwrap());
+    check_failures(&no_match);
+    assert_eq!(no_match["matched_drawings"], 0);
+    assert_eq!(no_match["results"], json!([]));
+}
