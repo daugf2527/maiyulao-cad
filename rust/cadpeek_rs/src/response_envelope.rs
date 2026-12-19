@@ -1,7 +1,7 @@
 //! Strongly-typed response envelopes for CAD read verbs (`inspect`, `query`, `measure`).
 //!
 //! Guarantees uniform wire-JSON key ordering under `serde_json/preserve_order`
-//! (`ok` -> `doc_id` (always emitted, including `null`) -> `snapshot_version` ->
+//! (optional `snapshot_version` -> `ok` -> `doc_id` (always emitted, including `null`) ->
 //! flattened typed body -> optional `degraded_hints` -> flattened `ContextEnvelope`)
 //! and enables zero-DOM streaming directly to stdout without intermediate
 //! `serde_json::to_value` + `.as_object_mut()` mutations.
@@ -59,7 +59,8 @@ pub(crate) fn degraded_hints_from_strings(reasons: &[String]) -> Vec<Value> {
 
 /// Unified strongly-typed response envelope preserving exact `serde_json/preserve_order`
 /// key order:
-/// `ok` -> `doc_id` (always serialized, including `null`) -> `snapshot_version` ->
+/// `snapshot_version` (omitted when `None`; matches `QueryResult`/`BlockInstancesResult` & MCP) ->
+/// `ok` -> `doc_id` (always serialized, including `null`, directly following `ok`) ->
 /// `body` (flattened) -> `degraded_hints` -> `context` (flattened).
 ///
 /// Invariant: `body: T` MUST NOT declare `ok`, `doc_id`, `snapshot_version`,
@@ -68,10 +69,10 @@ pub(crate) fn degraded_hints_from_strings(reasons: &[String]) -> Vec<Value> {
 /// duplicate keys and preserve `attach_agent_fields` fixed-point key order.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResponseEnvelope<T: Serialize> {
-    pub ok: bool,
-    pub doc_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_version: Option<String>,
+    pub ok: bool,
+    pub doc_id: Option<String>,
     #[serde(flatten)]
     pub body: T,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -786,12 +787,23 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec!["ok", "doc_id", "snapshot_version", "alpha", "degraded_hints"]
+            vec!["snapshot_version", "ok", "doc_id", "alpha", "degraded_hints"]
         );
         assert_eq!(val["ok"], true);
         assert!(val["doc_id"].is_null());
         assert_eq!(val["snapshot_version"], "snap-1");
         assert_eq!(val["alpha"], 7);
+
+        let no_snap = ResponseEnvelope::new(None, DummyBody { alpha: 3 });
+        let no_snap_val = serde_json::to_value(&no_snap).expect("serialize no-snap envelope");
+        let no_snap_keys: Vec<&str> = no_snap_val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(no_snap_keys, vec!["ok", "doc_id", "alpha"]);
+        assert!(no_snap_val["doc_id"].is_null());
     }
 
     #[test]
