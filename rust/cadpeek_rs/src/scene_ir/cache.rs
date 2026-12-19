@@ -104,6 +104,10 @@ pub(super) struct CachedSceneSlot {
     pub(super) dependencies: Arc<crate::fidelity_ext::XrefDependencies>,
     pub(super) est_bytes: usize,
     pub(super) scene: Arc<NormalizedScene>,
+    /// Non-owning handle to the `CadDocument` that built `scene`, allowing lazy
+    /// `query_enrich` materialization with zero extra disk hashing and zero retention
+    /// after `CORE_DOC_CACHE` eviction or request completion.
+    pub(super) source_doc: std::sync::Weak<acadrust::CadDocument>,
 }
 
 pub(super) type SceneLruCache = crate::cache_version::BudgetCache<CachedSceneSlot>;
@@ -291,6 +295,7 @@ pub(super) fn load_snapshot(
         // Lazily initialize query_enrich on first actual query enrichment request so
         // `query --count-only`, `measure`, `audit`, and `loops` never pay upfront full-doc scans.
         scene.query_enrich = Some(Arc::new(OnceLock::new()));
+        let source_doc = Arc::downgrade(&cached.doc);
         drop(cached);
         crate::cache_version::check_cancelled()?;
         // The scene comes from the in-memory document whose host version was re-checked
@@ -315,7 +320,7 @@ pub(super) fn load_snapshot(
                 Vec::new()
             } else {
                 lru.insert_with_budget(CachedSceneSlot {
-                    key, version, dependencies, est_bytes, scene: Arc::clone(&scene),
+                    key, version, dependencies, est_bytes, scene: Arc::clone(&scene), source_doc,
                 }, budget)
             }
         };
@@ -373,6 +378,30 @@ pub fn peek_cached_query_enrich_for_file(
         .and_then(|s| s.scene.query_enrich().cloned())
 }
 
+fn materialize_query_enrich(
+    path_str: &str,
+    cell: &OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>,
+    active_layout: &str,
+    source_doc: &std::sync::Weak<acadrust::CadDocument>,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    if let Some(existing) = cell.get() {
+        return Some(Arc::clone(existing));
+    }
+    let doc: Arc<acadrust::CadDocument> = source_doc
+        .upgrade()
+        .or_else(|| crate::doc_loader::request_loaded_doc(path_str).map(|c| Arc::clone(&c.doc)))
+        .or_else(|| {
+            crate::doc_loader::load_cad_doc_cached(path_str)
+                .ok()
+                .map(|c| Arc::clone(&c.doc))
+        })?;
+    let computed = Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc_for_layout(
+        &doc,
+        Some(active_layout),
+    ));
+    Some(Arc::clone(cell.get_or_init(|| computed)))
+}
+
 /// Lazily compute and memoize [`crate::v7_bridge::CachedQueryEnrich`] on a matching
 /// [`SCENE_CACHE`] slot so paginated `cad_query` requests pay at most once per scene and
 /// never block non-enriching scene builders (`query --count-only`, `measure`, `audit`, `loops`).
@@ -389,21 +418,17 @@ pub fn get_or_init_cached_query_enrich(
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
-    let (cell, active_layout) = {
+    let (cell, active_layout, source_doc) = {
         let cache = SCENE_CACHE.get()?;
         let lru = lock_scene_cache(cache);
         let slot = lru.entries.iter().find(|s| s.key == key)?;
-        (slot.scene.query_enrich_cell()?, slot.scene.active_layout.clone())
+        (
+            slot.scene.query_enrich_cell()?,
+            slot.scene.active_layout.clone(),
+            slot.source_doc.clone(),
+        )
     };
-    if let Some(existing) = cell.get() {
-        return Some(Arc::clone(existing));
-    }
-    let cached = crate::doc_loader::load_cad_doc_cached(path_str).ok()?;
-    let computed = Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc_for_layout(
-        &cached.doc,
-        Some(active_layout.as_str()),
-    ));
-    Some(Arc::clone(cell.get_or_init(|| computed)))
+    materialize_query_enrich(path_str, &cell, &active_layout, &source_doc)
 }
 
 /// Lazily compute and memoize [`crate::v7_bridge::CachedQueryEnrich`] on any matching
@@ -414,21 +439,17 @@ pub fn get_or_init_cached_query_enrich_for_file(
 ) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let target = host.to_string_lossy();
-    let (cell, active_layout) = {
+    let (cell, active_layout, source_doc) = {
         let cache = SCENE_CACHE.get()?;
         let lru = lock_scene_cache(cache);
         let slot = lru.entries.iter().find(|s| s.key.path == target)?;
-        (slot.scene.query_enrich_cell()?, slot.scene.active_layout.clone())
+        (
+            slot.scene.query_enrich_cell()?,
+            slot.scene.active_layout.clone(),
+            slot.source_doc.clone(),
+        )
     };
-    if let Some(existing) = cell.get() {
-        return Some(Arc::clone(existing));
-    }
-    let cached = crate::doc_loader::load_cad_doc_cached(path_str).ok()?;
-    let computed = Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc_for_layout(
-        &cached.doc,
-        Some(active_layout.as_str()),
-    ));
-    Some(Arc::clone(cell.get_or_init(|| computed)))
+    materialize_query_enrich(path_str, &cell, &active_layout, &source_doc)
 }
 
 /// Compute the document identity `(doc_id, legacy_v1)` for `path` covering the host drawing,

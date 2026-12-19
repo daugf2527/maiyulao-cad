@@ -1661,6 +1661,16 @@ pub(crate) fn derive_request_identity(
     Ok((doc_id, legacy))
 }
 
+/// The host `CachedCadDoc` already loaded and version-verified in the current
+/// `with_request_snapshot` scope, borrowed without re-hashing the file on disk.
+pub(crate) fn request_loaded_doc(path_str: &str) -> Option<Arc<CachedCadDoc>> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|s| s.path == path_str)
+            .and_then(|s| s.loaded.as_ref().map(|(doc, _)| Arc::clone(doc)))
+    })
+}
+
 /// The host version the current request loaded for `path_str` (exact path string match,
 /// like `load_versioned_doc`), else the version its scope was opened with by
 /// `with_request_version`; `None` outside a request or before the host is loaded.
