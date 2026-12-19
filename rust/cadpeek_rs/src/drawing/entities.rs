@@ -42,8 +42,21 @@ pub(super) fn block_record(
     Ok(handle)
 }
 
-fn polyline(points: Vec<Point>, closed: bool) -> Result<EntityType, String> {
-    if points.len() < if closed { 3 } else { 2 }
+fn polyline(
+    points: Vec<Point>,
+    closed: bool,
+    bulges: Option<Vec<f64>>,
+) -> Result<EntityType, String> {
+    if let Some(bs) = &bulges {
+        if bs.len() != points.len() || (!closed && bs.last() != Some(&0.)) {
+            return Err("bulges must match vertices; open last bulge must be zero".into());
+        }
+    }
+    // A two-vertex closed polyline can enclose an arc and chord or two
+    // distinct arcs. Opposite bulges retrace the same path (including 0, 0).
+    let two_vertex_loop = matches!(bulges.as_deref(), Some([a, b]) if *a != -*b);
+    if points.len() < 2
+        || (closed && points.len() == 2 && !two_vertex_loop)
         || points.windows(2).any(|p| p[0] == p[1])
         || (closed && points.first() == points.last())
     {
@@ -57,6 +70,11 @@ fn polyline(points: Vec<Point>, closed: bool) -> Result<EntityType, String> {
             .map(|[x, y]| Vector2::new(x, y))
             .collect(),
     );
+    if let Some(bs) = bulges {
+        for (v, b) in poly.vertices.iter_mut().zip(bs) {
+            v.bulge = b;
+        }
+    }
     if closed {
         poly.close();
     }
@@ -143,23 +161,12 @@ pub(super) fn add_item(
         Rect {
             from: [x, y],
             to: [u, v],
-        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true)?,
+        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true, None)?,
         Polyline {
             points,
             closed,
             bulges,
-        } => {
-            let mut e = polyline(points, closed)?;
-            if let (EntityType::LwPolyline(p), Some(bs)) = (&mut e, bulges) {
-                if bs.len() != p.vertices.len() || (!closed && bs.last() != Some(&0.)) {
-                    return Err("bulges must match vertices; open last bulge must be zero".into());
-                }
-                for (v, b) in p.vertices.iter_mut().zip(bs) {
-                    v.bulge = b;
-                }
-            }
-            e
-        }
+        } => polyline(points, closed, bulges)?,
         Circle { center, radius } => {
             EntityType::Circle(acadrust::entities::Circle::from_center_radius(
                 point(center),

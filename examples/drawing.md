@@ -439,7 +439,8 @@ Layers take `plot`, `lineweight` (50 or `"0.50mm"`) and `linetype`. Define
 custom linetypes in `linetypes`, e.g. `[{"name":"DASHED","pattern":[12.7,-6.35]}]`.
 Entities may override color, lineweight and linetype. TEXT `justify` (alias
 `align`) takes L/C/R or TL/TC/TR, ML/MC/MR, BL/BC/BR. Polyline `bulges`
-has one number per vertex; the last must be zero for open paths. HATCH
+has one number per vertex; the last must be zero for open paths. A closed
+two-vertex polyline can use an arc and a chord or two distinct arcs. HATCH
 also accepts `pattern:"ANSI31"` with `pattern_scale`, `pattern_angle` in
 degrees **added** to 45 degrees, and `origin`. On dimensions, `text_override`
 does not change the measured distance. Use `chain:true` with `axis` to
