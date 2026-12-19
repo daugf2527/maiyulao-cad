@@ -317,43 +317,7 @@ fn parse_first_number(s: &str) -> Option<f64> {
 }
 
 fn parse_claimed_area_m2(s: &str) -> Option<f64> {
-    static AREA_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = AREA_RE
-        .get_or_init(|| {
-            Regex::new(
-                r"(?i)(?:面积|S|A)\s*[=：:]?\s*(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)|(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)",
-            )
-            .ok()
-        })
-        .as_ref()?;
-    let caps = re.captures(s)?;
-    let raw = caps.get(1).or_else(|| caps.get(2))?.as_str();
-    let normalized = match (raw.rfind(','), raw.rfind('.')) {
-        (Some(c_pos), Some(d_pos)) => {
-            if c_pos > d_pos {
-                raw.replace('.', "").replace(',', ".")
-            } else {
-                raw.replace(',', "")
-            }
-        }
-        (Some(_), None) => {
-            let parts: Vec<&str> = raw.split(',').collect();
-            let is_thousands = parts.len() >= 2
-                && (1..=3).contains(&parts[0].len())
-                && !parts[0].starts_with('0')
-                && parts[0].bytes().all(|b| b.is_ascii_digit())
-                && parts[1..]
-                    .iter()
-                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
-            if is_thousands {
-                raw.replace(',', "")
-            } else {
-                raw.replace(',', ".")
-            }
-        }
-        _ => raw.to_string(),
-    };
-    normalized.parse::<f64>().ok()
+    crate::format_units::parse_claimed_area_m2(s)
 }
 
 fn is_descriptive_or_range_dim(s: &str) -> bool {
@@ -421,37 +385,9 @@ fn is_standard_dim_annotation(s: &str) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    tokens.iter().all(|&tok| {
-        matches!(
-            tok,
-            "EQ"
-                | "EQUAL"
-                | "TYP"
-                | "TYPICAL"
-                | "REF"
-                | "MIN"
-                | "MAX"
-                | "NTS"
-                | "N.T.S"
-                | "VARIES"
-                | "VAR"
-                | "SIM"
-                | "MATCH"
-                | "VIF"
-                | "VERIFY"
-                | "HOLD"
-                | "TBD"
-                | "UNO"
-                | "CLR"
-                | "CL"
-                | "均分"
-                | "等分"
-                | "对称"
-                | "参考"
-                | "见详图"
-                | "待定"
-        )
-    })
+    tokens
+        .iter()
+        .all(|&tok| crate::format_units::is_standard_dim_annotation_token(tok))
 }
 
 // Single-source-of-truth point-in-polygon lives in `crate::scene_ir::point_in_polygon`.

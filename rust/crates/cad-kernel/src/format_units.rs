@@ -322,3 +322,107 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
         evidence: global_votes[0].1.clone(),
     }
 }
+
+/// Standard bilingual area-claim label prefixes (ISO/GB drafting conventions).
+pub const CLAIMED_AREA_LABEL_PREFIXES: &[&str] = &["面积", "S", "A"];
+
+/// Parse an explicit claimed area value in square meters from a CAD annotation
+/// (e.g. `"1,200.50 m²"`, `"1.200,5 m²"`, `"S: 0,500 ㎡"`, `"面积=12.5 m2"`).
+pub fn parse_claimed_area_m2(s: &str) -> Option<f64> {
+    static AREA_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = AREA_RE
+        .get_or_init(|| {
+            let pat = format!(
+                r"(?i)(?:{})\s*[=：:]?\s*(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)|(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)",
+                CLAIMED_AREA_LABEL_PREFIXES.join("|")
+            );
+            Regex::new(&pat).ok()
+        })
+        .as_ref()?;
+    let caps = re.captures(s)?;
+    let raw = caps.get(1).or_else(|| caps.get(2))?.as_str();
+    let normalized = match (raw.rfind(','), raw.rfind('.')) {
+        (Some(c_pos), Some(d_pos)) => {
+            if c_pos > d_pos {
+                raw.replace('.', "").replace(',', ".")
+            } else {
+                raw.replace(',', "")
+            }
+        }
+        (Some(_), None) => {
+            let parts: Vec<&str> = raw.split(',').collect();
+            let is_thousands = parts.len() >= 2
+                && (1..=3).contains(&parts[0].len())
+                && !parts[0].starts_with('0')
+                && parts[0].bytes().all(|b| b.is_ascii_digit())
+                && parts[1..]
+                    .iter()
+                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+            if is_thousands {
+                raw.replace(',', "")
+            } else {
+                raw.replace(',', ".")
+            }
+        }
+        _ => raw.to_string(),
+    };
+    normalized.parse::<f64>().ok()
+}
+
+/// Returns `true` if `tok` (already uppercased and stripped of trailing `.`) is a standard
+/// non-numeric ISO/ASME/GB dimension annotation token (e.g. `EQ`, `TYP`, `REF`, `均分`).
+pub fn is_standard_dim_annotation_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "EQ"
+            | "EQUAL"
+            | "TYP"
+            | "TYPICAL"
+            | "REF"
+            | "MIN"
+            | "MAX"
+            | "NTS"
+            | "N.T.S"
+            | "VARIES"
+            | "VAR"
+            | "SIM"
+            | "MATCH"
+            | "VIF"
+            | "VERIFY"
+            | "HOLD"
+            | "TBD"
+            | "UNO"
+            | "CLR"
+            | "CL"
+            | "均分"
+            | "等分"
+            | "对称"
+            | "参考"
+            | "见详图"
+            | "待定"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claimed_area_parser_handles_prefixes_and_separators() {
+        assert_eq!(parse_claimed_area_m2("1,200 m²"), Some(1200.0));
+        assert_eq!(parse_claimed_area_m2("1,200.50 m²"), Some(1200.5));
+        assert_eq!(parse_claimed_area_m2("1.200,5 m²"), Some(1200.5));
+        assert_eq!(parse_claimed_area_m2("面积=12,345,678 m2"), Some(12_345_678.0));
+        assert_eq!(parse_claimed_area_m2("S: 0,500 ㎡"), Some(0.5));
+        assert_eq!(parse_claimed_area_m2("plain text"), None);
+    }
+
+    #[test]
+    fn standard_dim_annotation_tokens_match_iso_and_gb() {
+        for tok in ["EQ", "TYP", "REF", "N.T.S", "均分", "等分", "对称", "参考", "见详图", "待定"] {
+            assert!(is_standard_dim_annotation_token(tok), "expected token {tok}");
+        }
+        assert!(!is_standard_dim_annotation_token("1200"));
+        assert!(!is_standard_dim_annotation_token("CUSTOM"));
+    }
+}

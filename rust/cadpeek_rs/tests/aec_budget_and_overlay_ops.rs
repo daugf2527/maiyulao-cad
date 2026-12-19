@@ -1,0 +1,308 @@
+#![cfg(feature = "cli")]
+//! Integration tests for:
+//! 1. `domains::aec_rooms` deterministic operation budgets & bounded degradation metadata
+//!    (zero wall-clock cutoffs, bit-identical repeatability under tight budgets).
+//! 2. `scene_ir::overlay_ops` Boolean difference decoupling (large-coordinate `1e9` precision
+//!    and interior column/core subtraction).
+//! 3. End-to-end CLI `audit --domain aec --json` virtual rooms & metadata reporting.
+
+use _rust_core::domains::aec_rooms::{
+    extract_virtual_rooms_from_doc, extract_virtual_rooms_from_doc_with_budget, AecRoomsBudget,
+};
+use acadrust::entities::{Arc, Line, LwPolyline, LwVertex, Text};
+use acadrust::{CadDocument, EntityType, Vector2, Vector3};
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+fn add_poly(doc: &mut CadDocument, pts: &[(f64, f64)], closed: bool, layer: &str) {
+    let mut lp = LwPolyline::new();
+    lp.common.layer = layer.to_string();
+    lp.is_closed = closed;
+    for &(x, y) in pts {
+        lp.vertices.push(LwVertex::new(Vector2::new(x, y)));
+    }
+    doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+}
+
+/// Build a synthetic `cols x rows` grid of double-line-wall rooms (4000x3000 mm interior each,
+/// 200 mm double-line walls, 900 mm open doorway with jamb caps & door swing arc, plus an
+/// interior 500x500 mm column in every room), optionally translated by `(dx, dy)`.
+fn build_multi_room_doc(cols: usize, rows: usize, dx: f64, dy: f64) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4; // millimeters
+    let pitch_x = 8000.0;
+    let pitch_y = 7000.0;
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let ox = dx + c as f64 * pitch_x;
+            let oy = dy + r as f64 * pitch_y;
+            let sh = |x: f64, y: f64| (ox + x, oy + y);
+
+            // Inner wall contour with 900mm doorway [1500..2400] on bottom edge
+            add_poly(
+                &mut doc,
+                &[
+                    sh(1500.0, 0.0),
+                    sh(0.0, 0.0),
+                    sh(0.0, 3000.0),
+                    sh(4000.0, 3000.0),
+                    sh(4000.0, 0.0),
+                    sh(2400.0, 0.0),
+                ],
+                false,
+                "WALL",
+            );
+            // Outer wall contour offset by 200mm
+            add_poly(
+                &mut doc,
+                &[
+                    sh(1500.0, -200.0),
+                    sh(-200.0, -200.0),
+                    sh(-200.0, 3200.0),
+                    sh(4200.0, 3200.0),
+                    sh(4200.0, -200.0),
+                    sh(2400.0, -200.0),
+                ],
+                false,
+                "WALL",
+            );
+            // Jamb caps
+            for xj in [1500.0, 2400.0] {
+                let (x0, y0) = sh(xj, -200.0);
+                let (x1, y1) = sh(xj, 0.0);
+                let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+                ln.common.layer = "WALL".to_string();
+                doc.add_entity(EntityType::Line(ln)).unwrap();
+            }
+            // Door swing arc
+            let mut arc = Arc::new();
+            arc.common.layer = "DOOR".to_string();
+            arc.center = Vector3::new(ox + 1500.0, oy, 0.0);
+            arc.radius = 900.0;
+            arc.start_angle = 0.0;
+            arc.end_angle = std::f64::consts::FRAC_PI_2;
+            doc.add_entity(EntityType::Arc(arc)).unwrap();
+            // 500x500 mm interior column (0.25 m²)
+            add_poly(
+                &mut doc,
+                &[
+                    sh(600.0, 600.0),
+                    sh(1100.0, 600.0),
+                    sh(1100.0, 1100.0),
+                    sh(600.0, 1100.0),
+                ],
+                true,
+                "S-COLUMN",
+            );
+            // Room label
+            doc.add_entity(EntityType::Text(
+                Text::with_value(
+                    format!("OFFICE_{r}_{c}"),
+                    Vector3::new(ox + 2200.0, oy + 1600.0, 0.0),
+                )
+                .with_height(180.0),
+            ))
+            .unwrap();
+        }
+    }
+    doc
+}
+
+#[test]
+fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
+    for offset in [0.0, 1e7] {
+        let doc = build_multi_room_doc(2, 2, offset, offset);
+        let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None)
+            .expect("extract rooms");
+        assert!(!rep.degradation.degraded, "unexpected degradation: {:?}", rep.degradation);
+        assert_eq!(rep.virtual_rooms.len(), 4, "offset={offset} rooms={:?}", rep.virtual_rooms);
+        for room in &rep.virtual_rooms {
+            assert_eq!(room.subtracted_islands, 1);
+            assert!(room.virtual_bridges_used >= 1);
+            // 4m x 3m - 0.5m x 0.5m = 11.75 m²
+            let area = room.area_m2.expect("area_m2");
+            assert!(
+                (area - 11.75).abs() < 0.05,
+                "offset={offset} room={:?} expected ~11.75 m²",
+                room
+            );
+        }
+        let total = rep.virtual_rooms_total_area_m2.expect("total_m2");
+        assert!((total - 47.0).abs() < 0.15, "offset={offset} total={total}");
+    }
+}
+
+#[test]
+fn deterministic_budgets_trigger_structured_degradation_and_are_repeatable() {
+    let doc = build_multi_room_doc(3, 2, 0.0, 0.0);
+
+    // 1. Candidate segment cap
+    let b_seg = AecRoomsBudget {
+        max_cand_segments: 12,
+        ..Default::default()
+    };
+    let r_seg1 =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_seg)
+            .expect("seg cap 1");
+    let r_seg2 =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_seg)
+            .expect("seg cap 2");
+    assert!(r_seg1.degradation.degraded);
+    assert!(
+        r_seg1
+            .degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_segment_cap_applied(")),
+        "reasons={:?}",
+        r_seg1.degradation.degraded_reasons
+    );
+    assert_eq!(
+        serde_json::to_string(&r_seg1).expect("ser1"),
+        serde_json::to_string(&r_seg2).expect("ser2"),
+        "budgeted output must be bit-for-bit deterministic"
+    );
+
+    // 2. Step 1 pair-check budget
+    let b_s1 = AecRoomsBudget {
+        max_step1_checks: 8,
+        ..Default::default()
+    };
+    let r_s1 =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_s1)
+            .expect("step1 cap");
+    assert!(r_s1.degradation.degraded);
+    assert!(
+        r_s1.degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_step1_budget_exceeded(")),
+        "reasons={:?}",
+        r_s1.degradation.degraded_reasons
+    );
+
+    // 3. Step 2 operation budget
+    let b_s2 = AecRoomsBudget {
+        max_step2_ops: 5,
+        ..Default::default()
+    };
+    let r_s2 =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_s2)
+            .expect("step2 cap");
+    assert!(r_s2.degradation.degraded);
+    assert!(
+        r_s2.degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_step2_budget_exceeded(")),
+        "reasons={:?}",
+        r_s2.degradation.degraded_reasons
+    );
+
+    // 4. Candidate face cap
+    let b_faces = AecRoomsBudget {
+        max_candidate_faces: 2,
+        ..Default::default()
+    };
+    let r_faces =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_faces)
+            .expect("face cap");
+    assert!(r_faces.degradation.degraded);
+    assert!(
+        r_faces
+            .degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_candidate_face_cap_applied(")),
+        "reasons={:?}",
+        r_faces.degradation.degraded_reasons
+    );
+    assert!(r_faces.virtual_rooms.len() <= 2);
+
+    // 5. Per-face clip cap (prevents giant mega-faces from stalling FloatOverlay)
+    let b_clips = AecRoomsBudget {
+        max_clips_per_face: 1,
+        ..Default::default()
+    };
+    let r_clips =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_clips)
+            .expect("clip cap");
+    assert!(r_clips.degradation.degraded);
+    assert!(
+        r_clips
+            .degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_face_clip_cap_skipped(")),
+        "reasons={:?}",
+        r_clips.degradation.degraded_reasons
+    );
+    // Over-clip faces are skipped cleanly rather than emitted as bogus unsubtracted rooms.
+    assert!(r_clips.virtual_rooms.is_empty());
+
+    // 6. Total overlay work budget
+    let b_ov = AecRoomsBudget {
+        max_overlay_work: 20,
+        ..Default::default()
+    };
+    let r_ov =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "grid.dxf", "Model", false, b_ov)
+            .expect("overlay cap");
+    assert!(r_ov.degradation.degraded);
+    assert!(
+        r_ov.degradation
+            .degraded_reasons
+            .iter()
+            .any(|s| s.starts_with("virtual_rooms_overlay_budget_exceeded(")),
+        "reasons={:?}",
+        r_ov.degradation.degraded_reasons
+    );
+    assert!(r_ov.virtual_rooms.len() < 6);
+}
+
+#[test]
+fn cli_audit_domain_aec_emits_virtual_rooms_and_meta() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("git boundary");
+    let dxf_path = tmp.path().join("synthetic_room.dxf");
+    let doc = build_multi_room_doc(1, 1, 0.0, 0.0);
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(&dxf_path)
+        .expect("write dxf");
+
+    let mut cmd = Command::new(BIN);
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("CADPEEK_") || ks.starts_with("MAIYULAO_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd
+        .args([
+            "audit",
+            Path::new(&dxf_path).to_str().expect("utf8 path"),
+            "--domain",
+            "aec",
+            "--json",
+        ])
+        .output()
+        .expect("run maiyulao-cad audit --domain aec");
+    assert!(
+        out.status.success(),
+        "audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(json["ok"], true);
+    let aec = &json["aec"];
+    assert_eq!(aec["virtual_rooms_count"], 1, "aec={aec}");
+    assert_eq!(aec["virtual_rooms_meta"]["degraded"], false, "aec={aec}");
+    let total = aec["virtual_rooms_total_area_m2"]
+        .as_f64()
+        .expect("total area");
+    assert!((total - 11.75).abs() < 0.05, "total={total}");
+}

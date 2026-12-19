@@ -7,21 +7,21 @@
 //!    door swing `ARC`s, or door/window `INSERT`/TArch openings) with virtual closure segments.
 //! 3. Nodes the combined wall + virtual-bridge planar graph, extracts minimal bounded interior
 //!    room faces via a planar half-edge rotation system, filters out wall-thickness strips,
-//!    subtracts interior column/shaft islands via `i_overlay`, and binds interior room labels
-//!    and `AxisGrid` engineering coordinates.
+//!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_net_and_largest_shell`,
+//!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
 use crate::domains::aec::AxisGrid;
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
 use crate::render::load_cached_doc;
-use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
+use crate::scene_ir::{
+    contour_signed_area as poly_signed_area, polygon_centroid,
+    polygon_difference_net_and_largest_shell, polyline_perimeter,
+};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     resolve_active_layout, rot_xy, DrawingScaleContext,
 };
 use acadrust::{CadDocument, EntityType};
-use i_overlay::core::fill_rule::FillRule;
-use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::FloatOverlay;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
@@ -169,52 +169,20 @@ fn overlay_difference_area_and_pt(
     clips: &[&[[f64; 2]]],
     bb: [f64; 4],
 ) -> (f64, Option<[f64; 2]>) {
-    let ox = bb[0];
-    let oy = bb[1];
-    let subj: Vec<Vec<[f64; 2]>> = vec![subj_ccw
-        .iter()
-        .map(|p| [p[0] - ox, p[1] - oy])
-        .collect()];
-    let raw_clips: Vec<Vec<[f64; 2]>> = clips
-        .iter()
-        .filter(|c| c.len() >= 3)
-        .map(|c| {
-            let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
-            if poly_signed_area(&v) < 0.0 {
-                v.reverse();
-            }
-            v
-        })
-        .collect();
-    if raw_clips.is_empty() {
-        return (poly_signed_area(subj_ccw).abs(), None);
-    }
-    // Single-pass `FloatOverlay` under `FillRule::NonZero` computes `subj \ (⋃ raw_clips)` directly
-    // (all clip rings are already CCW; no intermediate `union_polygons_i64` or re-orientation needed).
-    let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &raw_clips)
-        .overlay(OverlayRule::Difference, FillRule::NonZero);
-    let mut sum_net = 0.0_f64;
-    let mut best_shell = None;
-    for sh in shapes {
-        if sh.is_empty() {
-            continue;
-        }
-        let mut a = poly_signed_area(&sh[0]).abs();
-        for hole in &sh[1..] {
-            a -= poly_signed_area(hole).abs();
-        }
-        let a_pos = a.max(0.0);
-        sum_net += a_pos;
-        if a_pos > best_shell.as_ref().map_or(0.0, |(area, _)| *area) && sh[0].len() >= 3 {
-            best_shell = Some((a_pos, sh));
-        }
-    }
-    let pt = best_shell.and_then(|(_, shape)| {
-        let mut rings = shape.into_iter().map(|ring| geo::LineString::from(ring));
+    let origin = [bb[0], bb[1]];
+    let outcome = polygon_difference_net_and_largest_shell(subj_ccw, clips, origin);
+    let pt = outcome.largest_shell.and_then(|shape| {
+        let mut rings = shape.into_iter().map(|ring| {
+            geo::LineString::from(
+                ring.into_iter()
+                    .map(|p| [p[0] - origin[0], p[1] - origin[1]])
+                    .collect::<Vec<_>>(),
+            )
+        });
         let polygon = geo::Polygon::new(rings.next()?, rings.collect());
-        room_sample(&polygon).map(|p| [p.x() + ox, p.y() + oy])
+        room_sample(&polygon).map(|p| [p.x() + origin[0], p.y() + origin[1]])
     });
-    (sum_net, pt)
+    (outcome.net_area, pt)
 }
 
 fn is_explicit_wall_layer(layer: &str) -> bool {
@@ -513,6 +481,88 @@ fn format_room_axis_location(
         .map(|l| l.description)
 }
 
+/// Deterministic operation-count limits for [`extract_rooms_on_layers_with_context`].
+///
+/// All bounds are pure deterministic counters (never wall-clock timers) so identical inputs
+/// always produce identical outputs and `degradation` metadata across environments.
+#[derive(Debug, Clone, Copy)]
+pub struct AecRoomsBudget {
+    /// Maximum candidate segments admitted into Step 1 parallel-wall detection.
+    pub max_cand_segments: usize,
+    /// Maximum segments admitted into auxiliary obstacle face extraction (`col_segs`, unconfirmed lines).
+    pub max_aux_segments: usize,
+    /// Maximum segments admitted into primary room-graph planar face extraction.
+    pub max_graph_segments: usize,
+    /// Maximum R*-tree neighbor checks across Step 1 (wall pairs + short nibs + jamb caps).
+    pub max_step1_checks: u64,
+    /// Maximum accumulated `WallStrip` rectangles before capping.
+    pub max_wall_strips: usize,
+    /// Maximum comparison steps across Step 2 (track clustering, gap corroboration, T-junctions).
+    pub max_step2_ops: u64,
+    /// Maximum positive-area candidate faces retained in Step 3.
+    pub max_candidate_faces: usize,
+    /// Maximum containment-hierarchy checks across Step 3 DAG construction.
+    pub max_containment_checks: u64,
+    /// Maximum clip polygons passed into a single per-face Boolean difference call.
+    pub max_clips_per_face: usize,
+    /// Total deterministic work budget across all per-face Boolean difference calls.
+    pub max_overlay_work: u64,
+}
+
+impl Default for AecRoomsBudget {
+    fn default() -> Self {
+        Self {
+            max_cand_segments: 12_000,
+            max_aux_segments: 4_000,
+            max_graph_segments: 16_000,
+            max_step1_checks: 1_500_000,
+            max_wall_strips: 8_000,
+            max_step2_ops: 1_000_000,
+            max_candidate_faces: 4_000,
+            max_containment_checks: 1_500_000,
+            max_clips_per_face: 128,
+            max_overlay_work: 20_000,
+        }
+    }
+}
+
+const NUM_ANGLE_BUCKETS: i32 = 60; // 3° buckets over [0, π)
+
+#[inline]
+fn angle_bucket(u: [f64; 2]) -> i32 {
+    let mut theta = u[1].atan2(u[0]);
+    if theta < 0.0 {
+        theta += std::f64::consts::PI;
+    }
+    let b = ((theta / std::f64::consts::PI) * (NUM_ANGLE_BUCKETS as f64)).floor() as i32;
+    b.rem_euclid(NUM_ANGLE_BUCKETS)
+}
+
+#[inline]
+fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
+    [
+        (b - 1).rem_euclid(NUM_ANGLE_BUCKETS),
+        b.rem_euclid(NUM_ANGLE_BUCKETS),
+        (b + 1).rem_euclid(NUM_ANGLE_BUCKETS),
+    ]
+}
+
+fn cap_segments_by_length(segs: &mut Vec<([f64; 2], [f64; 2])>, max_len: usize) -> usize {
+    if segs.len() <= max_len {
+        return 0;
+    }
+    let dropped = segs.len() - max_len;
+    segs.sort_by(|a, b| {
+        let la = (a.1[0] - a.0[0]).hypot(a.1[1] - a.0[1]);
+        let lb = (b.1[0] - b.0[0]).hypot(b.1[1] - b.0[1]);
+        lb.total_cmp(&la)
+            .then_with(|| a.0[0].total_cmp(&b.0[0]))
+            .then_with(|| a.0[1].total_cmp(&b.0[1]))
+    });
+    segs.truncate(max_len);
+    dropped
+}
+
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(super) struct RoomExtractContext<'a> {
     pub axis_grid: Option<&'a AxisGrid>,
@@ -531,6 +581,31 @@ pub fn extract_virtual_rooms_from_doc(
     axis_grid: Option<&AxisGrid>,
 ) -> Result<VirtualRoomsReport, String> {
     extract_virtual_rooms_from_doc_with_pack(doc, file_str, layout_arg, auto_rotate, axis_grid, None)
+}
+
+/// Explicit-budget variant of [`extract_virtual_rooms_from_doc`] for deterministic
+/// bounded-execution verification and callers needing tighter operation caps.
+pub fn extract_virtual_rooms_from_doc_with_budget(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    budget: AecRoomsBudget,
+) -> Result<VirtualRoomsReport, String> {
+    let empty = std::collections::HashSet::new();
+    extract_rooms_on_layers_with_budget(
+        doc,
+        file_str,
+        layout_arg,
+        auto_rotate,
+        &RoomExtractContext {
+            axis_grid: None,
+            selected: &empty,
+            predecoded_tarch: None,
+            pack: None,
+        },
+        budget,
+    )
 }
 
 /// Explicit-RulePack variant of [`extract_virtual_rooms_from_doc`] (zero TLS dependency).
@@ -564,6 +639,25 @@ pub(super) fn extract_rooms_on_layers_with_context(
     auto_rotate: bool,
     ctx: &RoomExtractContext<'_>,
 ) -> Result<VirtualRoomsReport, String> {
+    extract_rooms_on_layers_with_budget(
+        doc,
+        file_str,
+        layout_arg,
+        auto_rotate,
+        ctx,
+        AecRoomsBudget::default(),
+    )
+}
+
+fn extract_rooms_on_layers_with_budget(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    ctx: &RoomExtractContext<'_>,
+    budget: AecRoomsBudget,
+) -> Result<VirtualRoomsReport, String> {
+    crate::cache_version::check_cancelled()?;
     let RoomExtractContext {
         axis_grid,
         selected,
@@ -893,6 +987,8 @@ pub(super) fn extract_rooms_on_layers_with_context(
         in_opening_block
     }
 
+    let mut dag_visited = 0u64;
+    let mut dag_cancelled = false;
     cad_kernel::walk_entity_dag_with_ctx(
         doc,
         &ents,
@@ -905,6 +1001,11 @@ pub(super) fn extract_rooms_on_layers_with_context(
             ..Default::default()
         },
         &mut |d, e, mat4, eff_ly, depth, in_opening_block| {
+            dag_visited += 1;
+            if dag_visited.is_multiple_of(1024) && crate::mcp_stdio::request_cancelled() {
+                dag_cancelled = true;
+                return (cad_kernel::WalkControl::Stop, in_opening_block);
+            }
             let next_in_opening = visit_aec_entity(
                 d,
                 &decode_ctx,
@@ -934,6 +1035,9 @@ pub(super) fn extract_rooms_on_layers_with_context(
             (cad_kernel::WalkControl::Continue, next_in_opening)
         },
     );
+    if dag_cancelled {
+        crate::cache_version::check_cancelled()?;
+    }
 
     // Also incorporate native TArch walls/openings if decoded (reusing caller's predecoded report when provided)
     let owned_tarch;
@@ -1003,7 +1107,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
     let total_raw_segs = all_segs.len();
     let explicit_wall_count = all_segs.iter().filter(|s| s.is_wall_layer).count();
     let mut segments_filtered = 0usize;
-    let cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && total_raw_segs > 4000 {
+    let mut cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && total_raw_segs > 4000 {
         let kept: Vec<RawSeg> = all_segs.into_iter().filter(|s| s.is_wall_layer).collect();
         segments_filtered = total_raw_segs.saturating_sub(kept.len());
         if segments_filtered > 0 {
@@ -1014,21 +1118,34 @@ pub(super) fn extract_rooms_on_layers_with_context(
             ));
         }
         kept
-    } else if total_raw_segs > 16_000 {
-        // Keep longest 16,000 segments to bound worst-case complexity
-        let mut indexed: Vec<(f64, RawSeg)> = all_segs
-            .into_iter()
-            .map(|s| ((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]), s))
-            .collect();
-        indexed.sort_by(|a, b| b.0.total_cmp(&a.0));
-        segments_filtered = total_raw_segs.saturating_sub(16_000);
-        degradation.push(format!(
-            "virtual_rooms_segment_cap_applied(kept=16000,dropped={segments_filtered})"
-        ));
-        indexed.into_iter().take(16_000).map(|(_, s)| s).collect()
     } else {
         all_segs
     };
+    if cand_segs.len() > budget.max_cand_segments {
+        let before = cand_segs.len();
+        let mut indexed: Vec<(f64, RawSeg)> = cand_segs
+            .into_iter()
+            .map(|s| ((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]), s))
+            .collect();
+        indexed.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.a[0].total_cmp(&b.1.a[0]))
+                .then_with(|| a.1.a[1].total_cmp(&b.1.a[1]))
+                .then_with(|| a.1.b[0].total_cmp(&b.1.b[0]))
+                .then_with(|| a.1.b[1].total_cmp(&b.1.b[1]))
+        });
+        let dropped = before.saturating_sub(budget.max_cand_segments);
+        segments_filtered = segments_filtered.saturating_add(dropped);
+        degradation.push(format!(
+            "virtual_rooms_segment_cap_applied(kept={},dropped={dropped})",
+            budget.max_cand_segments
+        ));
+        cand_segs = indexed
+            .into_iter()
+            .take(budget.max_cand_segments)
+            .map(|(_, s)| s)
+            .collect();
+    }
 
     if cand_segs.len() < 4 {
         return Ok(VirtualRoomsReport {
@@ -1049,6 +1166,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
     // ========================================================================
     // Step 1: Parallel Double-Line Wall Pair Detector
     // ========================================================================
+    crate::cache_version::check_cancelled()?;
     let seg_dirs: Vec<Option<([f64; 2], [f64; 2], f64)>> = cand_segs
         .iter()
         .map(|s| canonical_dir(s.a, s.b))
@@ -1071,12 +1189,39 @@ pub(super) fn extract_rooms_on_layers_with_context(
     let cos_ang_tol = 3.0_f64.to_radians().cos();
     let mut confirmed_wall: Vec<bool> = vec![false; cand_segs.len()];
     let mut wall_strips: Vec<WallStrip> = Vec::new();
+    let mut seen_strip_keys: HashSet<(i32, i64, i64, i64, i64)> = HashSet::new();
+    let strip_key_inv = 1.0 / (w_min * 0.05).max(1e-3);
+    let mut wall_strip_cap_hit = false;
+    let push_wall_strip = |ws: WallStrip,
+                               strips: &mut Vec<WallStrip>,
+                               seen: &mut HashSet<(i32, i64, i64, i64, i64)>,
+                               cap_hit: &mut bool| {
+        if strips.len() >= budget.max_wall_strips {
+            *cap_hit = true;
+            return;
+        }
+        let key = (
+            angle_bucket(ws.u),
+            (ws.n_min * strip_key_inv).round() as i64,
+            (ws.n_max * strip_key_inv).round() as i64,
+            (ws.t_min * strip_key_inv).round() as i64,
+            (ws.t_max * strip_key_inv).round() as i64,
+        );
+        if seen.insert(key) {
+            strips.push(ws);
+        }
+    };
     let mut wall_pairs_detected = 0usize;
     let mut max_detected_wall_thick = 0.0_f64;
     let mut short_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)> =
         Vec::new();
+    let mut step1_checks = 0u64;
+    let mut step1_budget_hit = false;
 
-    for i in 0..cand_segs.len() {
+    'step1_pairs: for i in 0..cand_segs.len() {
+        if i.is_multiple_of(256) {
+            crate::cache_version::check_cancelled()?;
+        }
         let Some((u_i, n_i, _len_i)) = seg_dirs[i] else {
             continue;
         };
@@ -1091,6 +1236,14 @@ pub(super) fn extract_rooms_on_layers_with_context(
             [si.a[0].max(si.b[0]) + w_max, si.a[1].max(si.b[1]) + w_max],
         );
         for nb in seg_tree.locate_in_envelope_intersecting(env) {
+            step1_checks += 1;
+            if step1_checks > budget.max_step1_checks {
+                step1_budget_hit = true;
+                break 'step1_pairs;
+            }
+            if step1_checks.is_multiple_of(4096) {
+                crate::cache_version::check_cancelled()?;
+            }
             let j = nb.data;
             if j <= i {
                 continue;
@@ -1134,15 +1287,21 @@ pub(super) fn extract_rooms_on_layers_with_context(
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
                 max_detected_wall_thick = max_detected_wall_thick.max(d_perp);
-                wall_strips.push(WallStrip {
-                    u: u_i,
-                    n: n_i,
-                    t_min: ov_lo,
-                    t_max: ov_hi,
-                    n_min: ni_off.min(nj_off),
-                    n_max: ni_off.max(nj_off),
-                });
+                push_wall_strip(
+                    WallStrip {
+                        u: u_i,
+                        n: n_i,
+                        t_min: ov_lo,
+                        t_max: ov_hi,
+                        n_min: ni_off.min(nj_off),
+                        n_max: ni_off.max(nj_off),
+                    },
+                    &mut wall_strips,
+                    &mut seen_strip_keys,
+                    &mut wall_strip_cap_hit,
+                );
             } else if overlap >= d_perp * 0.35
+                && short_pair_cands.len() < budget.max_wall_strips
                 && ((si.is_wall_layer && sj.is_wall_layer)
                     || (si.layer.eq_ignore_ascii_case(&sj.layer) && !is_non_wall_layer(&si.layer)))
             {
@@ -1153,50 +1312,74 @@ pub(super) fn extract_rooms_on_layers_with_context(
 
     // Second pass: promote short corner door nibs (>= 0.35 * d_perp) adjacent to corners/parallel walls
     let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
-    if !short_pair_cands.is_empty() {
+    if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
-        let touches_confirmed_corner = |pt: [f64; 2], u_ref: [f64; 2]| -> bool {
-            let env = AABB::from_corners(
-                [pt[0] - jamb_snap * 1.6, pt[1] - jamb_snap * 1.6],
-                [pt[0] + jamb_snap * 1.6, pt[1] + jamb_snap * 1.6],
-            );
-            seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
-                let k = nb.data;
-                if !confirmed_primary[k] {
-                    return false;
+        let touches_confirmed_corner =
+            |pt: [f64; 2], u_ref: [f64; 2], checks: &mut u64| -> bool {
+                let env = AABB::from_corners(
+                    [pt[0] - jamb_snap * 1.6, pt[1] - jamb_snap * 1.6],
+                    [pt[0] + jamb_snap * 1.6, pt[1] + jamb_snap * 1.6],
+                );
+                for nb in seg_tree.locate_in_envelope_intersecting(env) {
+                    *checks += 1;
+                    if *checks > budget.max_step1_checks {
+                        return false;
+                    }
+                    let k = nb.data;
+                    if !confirmed_primary[k] {
+                        continue;
+                    }
+                    let Some((uk, _, _)) = seg_dirs[k] else {
+                        continue;
+                    };
+                    let sk = &cand_segs[k];
+                    let d = dist_pt_seg(pt, sk.a, sk.b);
+                    if d <= jamb_snap * 1.5
+                        && ((uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() < 0.35
+                            || (uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() > 0.95)
+                    {
+                        return true;
+                    }
                 }
-                let Some((uk, _, _)) = seg_dirs[k] else {
-                    return false;
-                };
-                let sk = &cand_segs[k];
-                let d = dist_pt_seg(pt, sk.a, sk.b);
-                d <= jamb_snap * 1.5
-                    && ((uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() < 0.35
-                        || (uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() > 0.95)
-            })
-        };
+                false
+            };
         for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in short_pair_cands {
+            if step1_checks > budget.max_step1_checks {
+                step1_budget_hit = true;
+                break;
+            }
             let si = &cand_segs[i];
             let sj = &cand_segs[j];
-            let corner_adj = touches_confirmed_corner(si.a, u_i)
-                || touches_confirmed_corner(si.b, u_i)
-                || touches_confirmed_corner(sj.a, u_i)
-                || touches_confirmed_corner(sj.b, u_i);
+            let corner_adj = touches_confirmed_corner(si.a, u_i, &mut step1_checks)
+                || touches_confirmed_corner(si.b, u_i, &mut step1_checks)
+                || touches_confirmed_corner(sj.a, u_i, &mut step1_checks)
+                || touches_confirmed_corner(sj.b, u_i, &mut step1_checks);
             if corner_adj {
                 confirmed_wall[i] = true;
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
                 max_detected_wall_thick = max_detected_wall_thick.max(d_perp);
-                wall_strips.push(WallStrip {
-                    u: u_i,
-                    n: n_i,
-                    t_min: ov_lo,
-                    t_max: ov_hi,
-                    n_min: ni_off.min(nj_off),
-                    n_max: ni_off.max(nj_off),
-                });
+                push_wall_strip(
+                    WallStrip {
+                        u: u_i,
+                        n: n_i,
+                        t_min: ov_lo,
+                        t_max: ov_hi,
+                        n_min: ni_off.min(nj_off),
+                        n_max: ni_off.max(nj_off),
+                    },
+                    &mut wall_strips,
+                    &mut seen_strip_keys,
+                    &mut wall_strip_cap_hit,
+                );
             }
         }
+    }
+    if step1_budget_hit {
+        degradation.push(format!(
+            "virtual_rooms_step1_budget_exceeded(checks={step1_checks},limit={})",
+            budget.max_step1_checks
+        ));
     }
 
     if wall_pairs_detected == 0 {
@@ -1238,7 +1421,14 @@ pub(super) fn extract_rooms_on_layers_with_context(
     // Identify jamb caps (short perpendicular end-caps connecting paired wall ends)
     let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
     let confirmed_indices: Vec<usize> = (0..cand_segs.len()).filter(|&i| confirmed_wall[i]).collect();
+    let mut jamb_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     for i in 0..cand_segs.len() {
+        if i.is_multiple_of(512) {
+            crate::cache_version::check_cancelled()?;
+        }
+        if step1_checks > budget.max_step1_checks {
+            break;
+        }
         if confirmed_wall[i] {
             continue;
         }
@@ -1256,6 +1446,10 @@ pub(super) fn extract_rooms_on_layers_with_context(
         let mut touches_a = false;
         let mut touches_b = false;
         for nb in seg_tree.locate_in_envelope_intersecting(env) {
+            step1_checks += 1;
+            if step1_checks > budget.max_step1_checks {
+                break;
+            }
             let j = nb.data;
             if !confirmed_wall[j] {
                 continue;
@@ -1274,15 +1468,27 @@ pub(super) fn extract_rooms_on_layers_with_context(
             if dist_pt_seg(si.b, sj.a, sj.b) <= jamb_snap {
                 touches_b = true;
             }
+            if touches_a && touches_b {
+                break;
+            }
         }
         if touches_a && touches_b {
             is_jamb_cap[i] = true;
+            jamb_tree_items.push(GeomWithData::new(
+                Rectangle::from_corners(
+                    [si.a[0].min(si.b[0]), si.a[1].min(si.b[1])],
+                    [si.a[0].max(si.b[0]), si.a[1].max(si.b[1])],
+                ),
+                i,
+            ));
         }
     }
+    let jamb_tree = RTree::bulk_load(jamb_tree_items);
 
     // ========================================================================
     // Step 2: Colinear Wall Track Clustering & Virtual Doorway Bridging
     // ========================================================================
+    crate::cache_version::check_cancelled()?;
     struct WallTrack {
         u: [f64; 2],
         n: [f64; 2],
@@ -1292,10 +1498,29 @@ pub(super) fn extract_rooms_on_layers_with_context(
     }
 
     let mut tracks: Vec<WallTrack> = Vec::new();
+    // Exact-direction + quantized normal-offset map for O(1) colinear track lookup on
+    // orthogonal / same-angle walls, plus per-angle-bucket index of distinct directions
+    // for near-parallel (<= 2.5°) fallback without scanning thousands of parallel tracks.
+    let mut track_exact_n: HashMap<(i32, i32, i64), Vec<usize>> = HashMap::new();
+    let mut bucket_dirs: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+    let mut dir_tracks: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     let track_n_tol = (w_min * 0.2).max(12.0 * mm_to_unit);
+    let track_n_inv = 1.0 / track_n_tol.max(1e-6);
     let track_cos_tol = 2.5_f64.to_radians().cos();
+    let quant_dir = |u: [f64; 2]| -> (i32, i32) {
+        ((u[0] * 10_000.0).round() as i32, (u[1] * 10_000.0).round() as i32)
+    };
+    let mut step2_ops = 0u64;
+    let mut step2_budget_hit = false;
 
-    for &idx in &confirmed_indices {
+    for (ci_pos, &idx) in confirmed_indices.iter().enumerate() {
+        if ci_pos.is_multiple_of(512) {
+            crate::cache_version::check_cancelled()?;
+        }
+        if step2_ops > budget.max_step2_ops {
+            step2_budget_hit = true;
+            break;
+        }
         let Some((u, n, _)) = seg_dirs[idx] else {
             continue;
         };
@@ -1308,16 +1533,60 @@ pub(super) fn extract_rooms_on_layers_with_context(
             (t1, t0, s.b, s.a)
         };
         let n_off = 0.5 * ((s.a[0] * n[0] + s.a[1] * n[1]) + (s.b[0] * n[0] + s.b[1] * n[1]));
+        let bucket = angle_bucket(u);
+        let dkey = quant_dir(u);
+        let nb = (n_off * track_n_inv).floor() as i64;
 
-        let found = tracks.iter_mut().find(|tr| {
-            let dot = tr.u[0] * u[0] + tr.u[1] * u[1];
-            dot.abs() >= track_cos_tol && {
-                let signed_n = if dot >= 0.0 { n_off } else { -n_off };
-                (tr.n_off - signed_n).abs() <= track_n_tol
+        let mut found_idx: Option<usize> = None;
+        // Fast O(1) lookup for tracks with identical quantized direction & nearby normal offset.
+        'exact_search: for dn_b in [nb.saturating_sub(1), nb, nb.saturating_add(1)] {
+            if let Some(cands) = track_exact_n.get(&(dkey.0, dkey.1, dn_b)) {
+                for &ti in cands {
+                    step2_ops += 1;
+                    let tr = &tracks[ti];
+                    let dot = tr.u[0] * u[0] + tr.u[1] * u[1];
+                    if dot.abs() >= track_cos_tol {
+                        let signed_n = if dot >= 0.0 { n_off } else { -n_off };
+                        if (tr.n_off - signed_n).abs() <= track_n_tol {
+                            found_idx = Some(ti);
+                            break 'exact_search;
+                        }
+                    }
+                }
             }
-        });
-        if let Some(tr) = found {
-            // Project onto track's canonical frame
+        }
+        // Near-angle fallback: only check tracks whose quantized direction differs from `dkey`.
+        if found_idx.is_none() {
+            'near_search: for nb_bucket in angle_bucket_neighbors(bucket) {
+                if let Some(dirs) = bucket_dirs.get(&nb_bucket) {
+                    for &other_dkey in dirs {
+                        if other_dkey == dkey {
+                            continue;
+                        }
+                        if let Some(cands) = dir_tracks.get(&other_dkey) {
+                            for &ti in cands {
+                                step2_ops += 1;
+                                if step2_ops > budget.max_step2_ops {
+                                    step2_budget_hit = true;
+                                    break 'near_search;
+                                }
+                                let tr = &tracks[ti];
+                                let dot = tr.u[0] * u[0] + tr.u[1] * u[1];
+                                if dot.abs() >= track_cos_tol {
+                                    let signed_n = if dot >= 0.0 { n_off } else { -n_off };
+                                    if (tr.n_off - signed_n).abs() <= track_n_tol {
+                                        found_idx = Some(ti);
+                                        break 'near_search;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ti) = found_idx {
+            let tr = &mut tracks[ti];
             let t0p = s.a[0] * tr.u[0] + s.a[1] * tr.u[1];
             let t1p = s.b[0] * tr.u[0] + s.b[1] * tr.u[1];
             let span = if t0p <= t1p {
@@ -1327,12 +1596,19 @@ pub(super) fn extract_rooms_on_layers_with_context(
             };
             tr.spans.push(span);
         } else {
+            let new_ti = tracks.len();
             tracks.push(WallTrack {
                 u,
                 n,
                 n_off,
                 spans: vec![(t_lo, t_hi, p_lo, p_hi)],
             });
+            track_exact_n.entry((dkey.0, dkey.1, nb)).or_default().push(new_ti);
+            let dir_list = dir_tracks.entry(dkey).or_default();
+            if dir_list.is_empty() {
+                bucket_dirs.entry(bucket).or_default().push(dkey);
+            }
+            dir_list.push(new_ti);
         }
     }
 
@@ -1355,6 +1631,25 @@ pub(super) fn extract_rooms_on_layers_with_context(
         }
         tr.spans = merged;
     }
+
+    // Spatial R*-tree of all merged track spans for O(log T) opposite-wall queries
+    let track_span_tree = RTree::bulk_load(
+        tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, tr)| {
+                tr.spans.iter().enumerate().map(move |(si, &(_, _, p0, p1))| {
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [p0[0].min(p1[0]), p0[1].min(p1[1])],
+                            [p0[0].max(p1[0]), p0[1].max(p1[1])],
+                        ),
+                        (ti, si),
+                    )
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
 
     // Collect candidate colinear gaps across tracks
     struct TrackGap {
@@ -1381,11 +1676,58 @@ pub(super) fn extract_rooms_on_layers_with_context(
             }
         }
     }
+    let gap_tree = RTree::bulk_load(
+        all_gaps
+            .iter()
+            .enumerate()
+            .map(|(gi, gap)| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [gap.p0[0].min(gap.p1[0]), gap.p0[1].min(gap.p1[1])],
+                        [gap.p0[0].max(gap.p1[0]), gap.p0[1].max(gap.p1[1])],
+                    ),
+                    gi,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let door_arc_tree = RTree::bulk_load(
+        door_arcs
+            .iter()
+            .enumerate()
+            .map(|(i, da)| {
+                let x0 = da.center[0].min(da.start_pt[0]).min(da.end_pt[0]);
+                let y0 = da.center[1].min(da.start_pt[1]).min(da.end_pt[1]);
+                let x1 = da.center[0].max(da.start_pt[0]).max(da.end_pt[0]);
+                let y1 = da.center[1].max(da.start_pt[1]).max(da.end_pt[1]);
+                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let opening_hint_tree = RTree::bulk_load(
+        opening_hints
+            .iter()
+            .enumerate()
+            .map(|(i, oh)| {
+                GeomWithData::new(
+                    Rectangle::from_corners([oh.bbox[0], oh.bbox[1]], [oh.bbox[2], oh.bbox[3]]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
 
     let has_door_arc_near = |p0: [f64; 2], p1: [f64; 2], g: f64| -> bool {
         let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
         let reach = g * 0.45 + w_max;
-        door_arcs.iter().any(|da| {
+        let pad = reach.max(w_max * 1.2);
+        let env = AABB::from_corners(
+            [p0[0].min(p1[0]) - pad, p0[1].min(p1[1]) - pad],
+            [p0[0].max(p1[0]) + pad, p0[1].max(p1[1]) + pad],
+        );
+        door_arc_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let da = &door_arcs[nb.data];
             let r_ok = da.radius >= g * 0.42 && da.radius <= g * 1.45;
             if !r_ok {
                 return false;
@@ -1405,50 +1747,84 @@ pub(super) fn extract_rooms_on_layers_with_context(
     };
 
     let has_opening_hint_near = |p0: [f64; 2], p1: [f64; 2]| -> bool {
-        let gx0 = p0[0].min(p1[0]) - w_max;
-        let gy0 = p0[1].min(p1[1]) - w_max;
-        let gx1 = p0[0].max(p1[0]) + w_max;
-        let gy1 = p0[1].max(p1[1]) + w_max;
-        opening_hints.iter().any(|oh| {
-            oh.bbox[2] >= gx0 && oh.bbox[0] <= gx1 && oh.bbox[3] >= gy0 && oh.bbox[1] <= gy1
-        })
+        let env = AABB::from_corners(
+            [p0[0].min(p1[0]) - w_max, p0[1].min(p1[1]) - w_max],
+            [p0[0].max(p1[0]) + w_max, p0[1].max(p1[1]) + w_max],
+        );
+        opening_hint_tree
+            .locate_in_envelope_intersecting(env)
+            .next()
+            .is_some()
     };
 
     let has_jamb_at = |pt: [f64; 2]| -> bool {
-        cand_segs
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| is_jamb_cap[i])
-            .any(|(_, s)| dist_pt_seg(pt, s.a, s.b) <= jamb_snap * 1.5)
+        let tol = jamb_snap * 1.5;
+        let env = AABB::from_corners([pt[0] - tol, pt[1] - tol], [pt[0] + tol, pt[1] + tol]);
+        jamb_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let s = &cand_segs[nb.data];
+            dist_pt_seg(pt, s.a, s.b) <= tol
+        })
     };
 
     let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut bridge_strips: Vec<WallStrip> = Vec::new();
 
-    for (gi, gap) in all_gaps.iter().enumerate() {
+    'gap_loop: for (gi, gap) in all_gaps.iter().enumerate() {
+        if gi.is_multiple_of(256) {
+            crate::cache_version::check_cancelled()?;
+        }
+        if step2_ops > budget.max_step2_ops {
+            step2_budget_hit = true;
+            break;
+        }
         let tr = &tracks[gap.track_idx];
-        // Check parallel track gap (the opposite wall face of the same double-line wall!)
-        let parallel_match = all_gaps.iter().enumerate().find(|&(oj, og)| {
-            if oj == gi || og.track_idx == gap.track_idx {
-                return false;
+        let gap_pad = w_max * 2.5;
+        let gap_env = AABB::from_corners(
+            [
+                gap.p0[0].min(gap.p1[0]) - gap_pad,
+                gap.p0[1].min(gap.p1[1]) - gap_pad,
+            ],
+            [
+                gap.p0[0].max(gap.p1[0]) + gap_pad,
+                gap.p0[1].max(gap.p1[1]) + gap_pad,
+            ],
+        );
+        // Check parallel track gap via spatial R*-tree (the opposite wall face of the same double-line wall!)
+        let mut parallel_match: Option<(usize, &TrackGap)> = None;
+        for nb in gap_tree.locate_in_envelope_intersecting(gap_env) {
+            step2_ops += 1;
+            if step2_ops > budget.max_step2_ops {
+                step2_budget_hit = true;
+                break 'gap_loop;
+            }
+            let oj = nb.data;
+            if oj == gi {
+                continue;
+            }
+            let og = &all_gaps[oj];
+            if og.track_idx == gap.track_idx {
+                continue;
             }
             let otr = &tracks[og.track_idx];
             let dot = tr.u[0] * otr.u[0] + tr.u[1] * otr.u[1];
             if dot.abs() < track_cos_tol {
-                return false;
+                continue;
             }
             let signed_n = if dot >= 0.0 { otr.n_off } else { -otr.n_off };
             let dn = (tr.n_off - signed_n).abs();
             if dn < w_min || dn > w_max {
-                return false;
+                continue;
             }
             let (ot0, ot1) = if dot >= 0.0 {
                 (og.t0, og.t1)
             } else {
                 (-og.t1, -og.t0)
             };
-            (ot0 - gap.t0).abs() <= w_max * 1.3 && (ot1 - gap.t1).abs() <= w_max * 1.3
-        });
+            if (ot0 - gap.t0).abs() <= w_max * 1.3 && (ot1 - gap.t1).abs() <= w_max * 1.3 {
+                parallel_match = Some((oj, og));
+                break;
+            }
+        }
 
         let corroborated = parallel_match.is_some()
             || has_door_arc_near(gap.p0, gap.p1, gap.span)
@@ -1470,11 +1846,29 @@ pub(super) fn extract_rooms_on_layers_with_context(
                     n_max: tr.n_off.max(signed_n),
                 });
             } else {
-                // Continuous opposite wall face across doorway gap
-                for (oi, otr) in tracks.iter().enumerate() {
+                // Continuous opposite wall face across doorway gap (via spatial R*-tree)
+                let opp_pad = w_max * 1.5;
+                let opp_env = AABB::from_corners(
+                    [
+                        gap.p0[0].min(gap.p1[0]) - opp_pad,
+                        gap.p0[1].min(gap.p1[1]) - opp_pad,
+                    ],
+                    [
+                        gap.p0[0].max(gap.p1[0]) + opp_pad,
+                        gap.p0[1].max(gap.p1[1]) + opp_pad,
+                    ],
+                );
+                for nb in track_span_tree.locate_in_envelope_intersecting(opp_env) {
+                    step2_ops += 1;
+                    if step2_ops > budget.max_step2_ops {
+                        step2_budget_hit = true;
+                        break 'gap_loop;
+                    }
+                    let (oi, si) = nb.data;
                     if oi == gap.track_idx {
                         continue;
                     }
+                    let otr = &tracks[oi];
                     let dot = tr.u[0] * otr.u[0] + tr.u[1] * otr.u[1];
                     if dot.abs() < track_cos_tol {
                         continue;
@@ -1484,12 +1878,10 @@ pub(super) fn extract_rooms_on_layers_with_context(
                     if dn < w_min || dn > w_max {
                         continue;
                     }
-                    let covered = otr.spans.iter().any(|&(st0, st1, _, _)| {
-                        let (ot0, ot1) = if dot >= 0.0 { (st0, st1) } else { (-st1, -st0) };
-                        let ov = ot1.min(gap.t1) - ot0.max(gap.t0);
-                        ov >= gap.span * 0.5
-                    });
-                    if covered {
+                    let (st0, st1, _, _) = otr.spans[si];
+                    let (ot0, ot1) = if dot >= 0.0 { (st0, st1) } else { (-st1, -st0) };
+                    let ov = ot1.min(gap.t1) - ot0.max(gap.t0);
+                    if ov >= gap.span * 0.5 {
                         bridge_strips.push(WallStrip {
                             u: tr.u,
                             n: tr.n,
@@ -1510,9 +1902,21 @@ pub(super) fn extract_rooms_on_layers_with_context(
     // Reuse `seg_tree` (already built at O(N log N)) instead of O(T * |confirmed_indices|) linear scans!
     let mut t_junction_bridges: Vec<(usize, f64, f64)> = Vec::new();
     let conn_tol = jamb_snap * 1.5;
-    for (ti, tr) in tracks.iter().enumerate() {
+    'tj_loop: for (ti, tr) in tracks.iter().enumerate() {
+        if ti.is_multiple_of(128) {
+            crate::cache_version::check_cancelled()?;
+        }
+        if step2_ops > budget.max_step2_ops {
+            step2_budget_hit = true;
+            break;
+        }
         for &(t_lo, t_hi, p_lo, p_hi) in &tr.spans {
             for (end_pt, dir_sign) in [(p_lo, -1.0_f64), (p_hi, 1.0_f64)] {
+                step2_ops += 1;
+                if step2_ops > budget.max_step2_ops {
+                    step2_budget_hit = true;
+                    break 'tj_loop;
+                }
                 let ray_dir = [tr.u[0] * dir_sign, tr.u[1] * dir_sign];
                 // Skip if end_pt already touches another confirmed wall (perpendicular wall)
                 let conn_env = AABB::from_corners(
@@ -1555,6 +1959,11 @@ pub(super) fn extract_rooms_on_layers_with_context(
                 );
                 let mut best_hit: Option<(f64, [f64; 2])> = None;
                 for nb in seg_tree.locate_in_envelope_intersecting(ray_env) {
+                    step2_ops += 1;
+                    if step2_ops > budget.max_step2_ops {
+                        step2_budget_hit = true;
+                        break 'tj_loop;
+                    }
                     let ci = nb.data;
                     if !confirmed_wall[ci] {
                         continue;
@@ -1601,13 +2010,68 @@ pub(super) fn extract_rooms_on_layers_with_context(
 
     // Push T-junction corner doorway bridge strips into `bridge_strips` so wide (>=2.0m)
     // corner thresholds between parallel wall tracks aren't emitted as fake rooms.
-    for &(ti, bt_lo, bt_hi) in &t_junction_bridges {
+    let tj_tree = RTree::bulk_load(
+        t_junction_bridges
+            .iter()
+            .enumerate()
+            .map(|(idx, &(ti, bt_lo, bt_hi))| {
+                let tr = &tracks[ti];
+                let pa = [
+                    bt_lo * tr.u[0] + tr.n_off * tr.n[0],
+                    bt_lo * tr.u[1] + tr.n_off * tr.n[1],
+                ];
+                let pb = [
+                    bt_hi * tr.u[0] + tr.n_off * tr.n[0],
+                    bt_hi * tr.u[1] + tr.n_off * tr.n[1],
+                ];
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [pa[0].min(pb[0]), pa[1].min(pb[1])],
+                        [pa[0].max(pb[0]), pa[1].max(pb[1])],
+                    ),
+                    idx,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    'tj_strip_loop: for &(ti, bt_lo, bt_hi) in &t_junction_bridges {
         let tr = &tracks[ti];
         let b_span = (bt_hi - bt_lo).max(1e-6);
-        for (oi, otr) in tracks.iter().enumerate() {
-            if oi == ti {
-                continue;
+        let pa = [
+            bt_lo * tr.u[0] + tr.n_off * tr.n[0],
+            bt_lo * tr.u[1] + tr.n_off * tr.n[1],
+        ];
+        let pb = [
+            bt_hi * tr.u[0] + tr.n_off * tr.n[0],
+            bt_hi * tr.u[1] + tr.n_off * tr.n[1],
+        ];
+        let pad = w_max * 1.5;
+        let env = AABB::from_corners(
+            [pa[0].min(pb[0]) - pad, pa[1].min(pb[1]) - pad],
+            [pa[0].max(pb[0]) + pad, pa[1].max(pb[1]) + pad],
+        );
+        let mut candidate_tracks: HashSet<usize> = HashSet::new();
+        for nb in track_span_tree.locate_in_envelope_intersecting(env) {
+            let (oi, _) = nb.data;
+            if oi != ti {
+                candidate_tracks.insert(oi);
             }
+        }
+        for nb in tj_tree.locate_in_envelope_intersecting(env) {
+            let (oi, _, _) = t_junction_bridges[nb.data];
+            if oi != ti {
+                candidate_tracks.insert(oi);
+            }
+        }
+        let mut sorted_cands: Vec<usize> = candidate_tracks.into_iter().collect();
+        sorted_cands.sort_unstable();
+        for oi in sorted_cands {
+            step2_ops += 1;
+            if step2_ops > budget.max_step2_ops {
+                step2_budget_hit = true;
+                break 'tj_strip_loop;
+            }
+            let otr = &tracks[oi];
             let dot = tr.u[0] * otr.u[0] + tr.u[1] * otr.u[1];
             if dot.abs() < track_cos_tol {
                 continue;
@@ -1617,17 +2081,20 @@ pub(super) fn extract_rooms_on_layers_with_context(
             if dn < w_min || dn > w_max {
                 continue;
             }
-            let overlaps_other_bridge = t_junction_bridges.iter().any(|&(oti, ob_lo, ob_hi)| {
-                if oti != oi {
-                    return false;
-                }
-                let (ot0, ot1) = if dot >= 0.0 {
-                    (ob_lo, ob_hi)
-                } else {
-                    (-ob_hi, -ob_lo)
-                };
-                (ot1.min(bt_hi) - ot0.max(bt_lo)) >= b_span * 0.5
-            });
+            let overlaps_other_bridge = tj_tree
+                .locate_in_envelope_intersecting(env)
+                .any(|nb| {
+                    let (oti, ob_lo, ob_hi) = t_junction_bridges[nb.data];
+                    if oti != oi {
+                        return false;
+                    }
+                    let (ot0, ot1) = if dot >= 0.0 {
+                        (ob_lo, ob_hi)
+                    } else {
+                        (-ob_hi, -ob_lo)
+                    };
+                    (ot1.min(bt_hi) - ot0.max(bt_lo)) >= b_span * 0.5
+                });
             let overlaps_other_span = otr.spans.iter().any(|&(st0, st1, _, _)| {
                 let (ot0, ot1) = if dot >= 0.0 { (st0, st1) } else { (-st1, -st0) };
                 (ot1.min(bt_hi) - ot0.max(bt_lo)) >= b_span * 0.5
@@ -1644,14 +2111,49 @@ pub(super) fn extract_rooms_on_layers_with_context(
             }
         }
     }
+    if step2_budget_hit {
+        degradation.push(format!(
+            "virtual_rooms_step2_budget_exceeded(ops={step2_ops},limit={})",
+            budget.max_step2_ops
+        ));
+    }
 
-    wall_strips.extend(bridge_strips);
+    for bs in bridge_strips {
+        push_wall_strip(
+            bs,
+            &mut wall_strips,
+            &mut seen_strip_keys,
+            &mut wall_strip_cap_hit,
+        );
+    }
+    if wall_strip_cap_hit {
+        degradation.push(format!(
+            "virtual_rooms_wall_strip_cap_reached(cap={})",
+            budget.max_wall_strips
+        ));
+    }
 
     let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
     let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
 
+    let text_tree = RTree::bulk_load(
+        room_texts
+            .iter()
+            .enumerate()
+            .map(|(i, rt)| GeomWithData::new(Rectangle::from_corners(rt.xy, rt.xy), i))
+            .collect::<Vec<_>>(),
+    );
+
     // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
     if col_segs.len() >= 3 {
+        crate::cache_version::check_cancelled()?;
+        let col_dropped = cap_segments_by_length(&mut col_segs, budget.max_aux_segments);
+        if col_dropped > 0 {
+            degradation.push(format!(
+                "virtual_rooms_column_segment_cap_applied(kept={},dropped={col_dropped})",
+                budget.max_aux_segments
+            ));
+        }
         let col_graph: Vec<([f64; 2], [f64; 2], bool)> =
             col_segs.iter().map(|&(a, b)| (a, b, false)).collect();
         let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len);
@@ -1665,13 +2167,25 @@ pub(super) fn extract_rooms_on_layers_with_context(
             }
         }
     }
-    let unconf_line_graph: Vec<([f64; 2], [f64; 2], bool)> = cand_segs
+    let mut unconf_line_segs: Vec<([f64; 2], [f64; 2])> = cand_segs
         .iter()
         .enumerate()
         .filter(|&(i, s)| s.from_line && s.is_wall_layer && !confirmed_wall[i] && !is_jamb_cap[i])
-        .map(|(_, s)| (s.a, s.b, false))
+        .map(|(_, s)| (s.a, s.b))
         .collect();
-    if unconf_line_graph.len() >= 3 {
+    if unconf_line_segs.len() >= 3 {
+        crate::cache_version::check_cancelled()?;
+        let unconf_dropped = cap_segments_by_length(&mut unconf_line_segs, budget.max_aux_segments);
+        if unconf_dropped > 0 {
+            degradation.push(format!(
+                "virtual_rooms_island_segment_cap_applied(kept={},dropped={unconf_dropped})",
+                budget.max_aux_segments
+            ));
+        }
+        let unconf_line_graph: Vec<([f64; 2], [f64; 2], bool)> = unconf_line_segs
+            .into_iter()
+            .map(|(a, b)| (a, b, false))
+            .collect();
         let (unconf_faces, unconf_abort) =
             extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len);
         if let Some(reason) = unconf_abort {
@@ -1681,19 +2195,14 @@ pub(super) fn extract_rooms_on_layers_with_context(
             let area = poly_signed_area(&pts).abs();
             if area >= min_island_area_cad && area <= max_island_area_cad {
                 let bb = poly_bbox(&pts);
-                let has_text_inside = room_texts.iter().any(|rt| {
-                    rt.xy[0] >= bb[0]
-                        && rt.xy[0] <= bb[2]
-                        && rt.xy[1] >= bb[1]
-                        && rt.xy[1] <= bb[3]
-                        && point_in_poly(rt.xy, &pts)
-                });
-                let has_opening_inside = opening_hints.iter().any(|oh| {
-                    oh.bbox[2] >= bb[0]
-                        && oh.bbox[0] <= bb[2]
-                        && oh.bbox[3] >= bb[1]
-                        && oh.bbox[1] <= bb[3]
-                });
+                let bb_env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+                let has_text_inside = text_tree
+                    .locate_in_envelope_intersecting(bb_env)
+                    .any(|nb| point_in_poly(room_texts[nb.data].xy, &pts));
+                let has_opening_inside = opening_hint_tree
+                    .locate_in_envelope_intersecting(bb_env)
+                    .next()
+                    .is_some();
                 if !has_text_inside && !has_opening_inside {
                     island_polys.push((pts, false));
                 }
@@ -1704,6 +2213,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
     // ========================================================================
     // Step 3: Planar Noding, Minimal Face Extraction, Containment Hierarchy & Subtraction
     // ========================================================================
+    crate::cache_version::check_cancelled()?;
     let mut graph_segs: Vec<([f64; 2], [f64; 2], bool)> = Vec::new();
     for (i, s) in cand_segs.iter().enumerate() {
         if confirmed_wall[i] || is_jamb_cap[i] || s.curved_wall {
@@ -1712,6 +2222,26 @@ pub(super) fn extract_rooms_on_layers_with_context(
     }
     for &(a, b) in &virtual_bridges {
         graph_segs.push((a, b, true));
+    }
+    if graph_segs.len() > budget.max_graph_segments {
+        let before = graph_segs.len();
+        graph_segs.sort_by(|a, b| {
+            // Preserve virtual bridges first, then longest wall segments deterministically.
+            b.2.cmp(&a.2)
+                .then_with(|| {
+                    let la = (a.1[0] - a.0[0]).hypot(a.1[1] - a.0[1]);
+                    let lb = (b.1[0] - b.0[0]).hypot(b.1[1] - b.0[1]);
+                    lb.total_cmp(&la)
+                })
+                .then_with(|| a.0[0].total_cmp(&b.0[0]))
+                .then_with(|| a.0[1].total_cmp(&b.0[1]))
+        });
+        graph_segs.truncate(budget.max_graph_segments);
+        degradation.push(format!(
+            "virtual_rooms_graph_segment_cap_applied(kept={},dropped={})",
+            budget.max_graph_segments,
+            before - budget.max_graph_segments
+        ));
     }
 
     let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
@@ -1728,8 +2258,11 @@ pub(super) fn extract_rooms_on_layers_with_context(
         interior_pt: [f64; 2],
     }
 
-    let mut cand_faces: Vec<CandFace> = Vec::with_capacity(raw_faces.len());
-    for (pts_raw, vcount) in raw_faces {
+    let mut cand_faces: Vec<CandFace> = Vec::with_capacity(raw_faces.len().min(budget.max_candidate_faces));
+    for (ri, (pts_raw, vcount)) in raw_faces.into_iter().enumerate() {
+        if ri.is_multiple_of(512) {
+            crate::cache_version::check_cancelled()?;
+        }
         let pts = ensure_ccw(pts_raw);
         let gross_area = poly_signed_area(&pts).abs();
         if gross_area < min_island_area_cad {
@@ -1750,6 +2283,20 @@ pub(super) fn extract_rooms_on_layers_with_context(
             interior_pt,
         });
     }
+    if cand_faces.len() > budget.max_candidate_faces {
+        let total_cands = cand_faces.len();
+        cand_faces.sort_by(|a, b| {
+            b.gross_area
+                .total_cmp(&a.gross_area)
+                .then_with(|| a.bb[0].total_cmp(&b.bb[0]))
+                .then_with(|| a.bb[1].total_cmp(&b.bb[1]))
+        });
+        cand_faces.truncate(budget.max_candidate_faces);
+        degradation.push(format!(
+            "virtual_rooms_candidate_face_cap_applied(kept={},total={total_cands})",
+            budget.max_candidate_faces
+        ));
+    }
 
     // Build strict geometric containment hierarchy across ALL positive-area candidate faces
     // in O(F log F + E) via R*-Tree + sparse transitive reduction (replaces O(F^2) matrix + O(F^3) loop!).
@@ -1762,12 +2309,28 @@ pub(super) fn extract_rooms_on_layers_with_context(
         .collect();
     let face_tree = RTree::bulk_load(face_tree_items);
     let mut ancestors: Vec<Vec<usize>> = vec![Vec::new(); nf];
-    for c in 0..nf {
+    let mut containment_checks = 0u64;
+    let mut containment_budget_hit = false;
+    'anc_loop: for c in 0..nf {
+        if c.is_multiple_of(256) {
+            crate::cache_version::check_cancelled()?;
+        }
         let c_bb = cand_faces[c].bb;
         let c_pt = cand_faces[c].interior_pt;
         let area_thresh = cand_faces[c].gross_area + min_island_area_cad * 0.1;
-        let env = AABB::from_corners([c_pt[0] - snap_tol, c_pt[1] - snap_tol], [c_pt[0] + snap_tol, c_pt[1] + snap_tol]);
+        let env = AABB::from_corners(
+            [c_pt[0] - snap_tol, c_pt[1] - snap_tol],
+            [c_pt[0] + snap_tol, c_pt[1] + snap_tol],
+        );
         for nb in face_tree.locate_in_envelope_intersecting(env) {
+            containment_checks += 1;
+            if containment_checks > budget.max_containment_checks {
+                containment_budget_hit = true;
+                break 'anc_loop;
+            }
+            if containment_checks.is_multiple_of(4096) {
+                crate::cache_version::check_cancelled()?;
+            }
             let f = nb.data;
             if f == c || cand_faces[f].gross_area <= area_thresh {
                 continue;
@@ -1786,13 +2349,18 @@ pub(super) fn extract_rooms_on_layers_with_context(
         }
     }
     let mut direct_children: Vec<Vec<usize>> = vec![Vec::new(); nf];
-    for c in 0..nf {
+    'tr_loop: for c in 0..nf {
         if ancestors[c].is_empty() {
             continue;
         }
         // In a strict containment DAG, `f` is a direct parent of `c` iff no other ancestor `m` of `c`
         // has `f` among `ancestors[m]`. Since nesting depth <= ~10, `ancestors[c]` is tiny!
         for &f in &ancestors[c] {
+            containment_checks += ancestors[c].len() as u64;
+            if containment_checks > budget.max_containment_checks {
+                containment_budget_hit = true;
+                break 'tr_loop;
+            }
             let has_mid = ancestors[c]
                 .iter()
                 .any(|&m| m != f && ancestors[m].contains(&f));
@@ -1800,6 +2368,12 @@ pub(super) fn extract_rooms_on_layers_with_context(
                 direct_children[f].push(c);
             }
         }
+    }
+    if containment_budget_hit {
+        degradation.push(format!(
+            "virtual_rooms_containment_budget_exceeded(checks={containment_checks},limit={})",
+            budget.max_containment_checks
+        ));
     }
     for kids in &mut direct_children {
         kids.sort_unstable();
@@ -1823,6 +2397,15 @@ pub(super) fn extract_rooms_on_layers_with_context(
             })
             .collect::<Vec<_>>(),
     );
+    let point_in_any_wall_strip = |pt: [f64; 2]| -> bool {
+        let env = AABB::from_corners(
+            [pt[0] - strip_margin, pt[1] - strip_margin],
+            [pt[0] + strip_margin, pt[1] + strip_margin],
+        );
+        strip_tree
+            .locate_in_envelope_intersecting(env)
+            .any(|nb| wall_strips[nb.data].contains_point(pt, strip_margin))
+    };
 
     // Precompute island area, bbox, and interior point ONCE outside the room loop + index in R*-Tree.
     struct PrecompIsland<'a> {
@@ -1875,7 +2458,11 @@ pub(super) fn extract_rooms_on_layers_with_context(
     }
 
     let mut kept_rooms: Vec<KeptRoom> = Vec::new();
+    let mut overlay_work_used = 0u64;
+    let mut faces_skipped_clip_cap = 0usize;
+    let mut max_clips_seen = 0usize;
     for f in 0..nf {
+        crate::cache_version::check_cancelled()?;
         let cf = &cand_faces[f];
         if cf.gross_area < min_room_area_cad {
             continue;
@@ -1885,11 +2472,21 @@ pub(super) fn extract_rooms_on_layers_with_context(
             .iter()
             .map(|&ci| cand_faces[ci].pts.as_slice())
             .collect();
-        let f_env = AABB::from_corners([bb[0] - snap_tol, bb[1] - snap_tol], [bb[2] + snap_tol, bb[3] + snap_tol]);
+        let f_env = AABB::from_corners(
+            [bb[0] - snap_tol, bb[1] - snap_tol],
+            [bb[2] + snap_tol, bb[3] + snap_tol],
+        );
         let overlapping_strips: Vec<&[[f64; 2]]> = strip_tree
             .locate_in_envelope_intersecting(f_env)
             .map(|nb| strip_polys[nb.data].1.as_slice())
             .collect();
+
+        let pre_clip_count = child_polys.len() + overlapping_strips.len();
+        if pre_clip_count > budget.max_clips_per_face {
+            faces_skipped_clip_cap += 1;
+            max_clips_seen = max_clips_seen.max(pre_clip_count);
+            continue;
+        }
 
         // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
         let mut enclosed_islands: Vec<&[[f64; 2]]> = Vec::new();
@@ -1931,14 +2528,37 @@ pub(super) fn extract_rooms_on_layers_with_context(
             }
         }
 
+        let total_clip_count = pre_clip_count + enclosed_islands.len();
+        if total_clip_count > budget.max_clips_per_face {
+            faces_skipped_clip_cap += 1;
+            max_clips_seen = max_clips_seen.max(total_clip_count);
+            continue;
+        }
+
         let mut base_clips: Vec<&[[f64; 2]]> =
             Vec::with_capacity(child_polys.len() + overlapping_strips.len());
         base_clips.extend_from_slice(&child_polys);
         base_clips.extend(overlapping_strips);
 
-        let (area_after_walls_children, pt_base) = if base_clips.is_empty() {
+        let overlay_call_cost = |clips: &[&[[f64; 2]]]| -> u64 {
+            let verts: usize = clips.iter().map(|c| c.len()).sum();
+            1 + clips.len() as u64 + (verts as u64 / 4)
+        };
+
+        let need_base_pass = !base_clips.is_empty()
+            && (enclosed_islands.is_empty() || child_polys.is_empty());
+        let (area_after_walls_children, pt_base) = if !need_base_pass {
             (cf.gross_area, None)
         } else {
+            let cost = overlay_call_cost(&base_clips);
+            if overlay_work_used.saturating_add(cost) > budget.max_overlay_work {
+                degradation.push(format!(
+                    "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
+                    budget.max_overlay_work
+                ));
+                break;
+            }
+            overlay_work_used = overlay_work_used.saturating_add(cost);
             overlay_difference_area_and_pt(&cf.pts, &base_clips, bb)
         };
 
@@ -1947,6 +2567,15 @@ pub(super) fn extract_rooms_on_layers_with_context(
         } else {
             let mut all_clips = base_clips;
             all_clips.extend_from_slice(&enclosed_islands);
+            let cost = overlay_call_cost(&all_clips);
+            if overlay_work_used.saturating_add(cost) > budget.max_overlay_work {
+                degradation.push(format!(
+                    "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
+                    budget.max_overlay_work
+                ));
+                break;
+            }
+            overlay_work_used = overlay_work_used.saturating_add(cost);
             overlay_difference_area_and_pt(&cf.pts, &all_clips, bb)
         };
 
@@ -1968,9 +2597,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
 
         let approx_width = 2.0 * net_area_cad / cf.perim;
         let sample_pt = pt_net.unwrap_or(cf.interior_pt);
-        let inside_wall_strip = wall_strips
-            .iter()
-            .any(|ws| ws.contains_point(sample_pt, strip_margin));
+        let inside_wall_strip = point_in_any_wall_strip(sample_pt);
         let narrow_strip = approx_width <= wall_thick_ref * 1.15;
         if inside_wall_strip && approx_width <= wall_thick_ref * 1.6 {
             continue;
@@ -1990,7 +2617,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
                         my + dx / l * (wall_thick_ref * 0.2),
                     ];
                     total_checks += 1;
-                    if wall_strips.iter().any(|ws| ws.contains_point(probe, strip_margin)) {
+                    if point_in_any_wall_strip(probe) {
                         in_hits += 1;
                     }
                 }
@@ -2015,6 +2642,12 @@ pub(super) fn extract_rooms_on_layers_with_context(
             subtracted_count,
         });
     }
+    if faces_skipped_clip_cap > 0 {
+        degradation.push(format!(
+            "virtual_rooms_face_clip_cap_skipped(skipped={faces_skipped_clip_cap},max_clips={max_clips_seen},cap={})",
+            budget.max_clips_per_face
+        ));
+    }
 
     // Sort rooms deterministically by net area descending, then centroid (y desc, x asc)
     kept_rooms.sort_by(|a, b| {
@@ -2031,12 +2664,16 @@ pub(super) fn extract_rooms_on_layers_with_context(
         let bb = kr.bb;
         let centroid = kr.centroid;
 
-        // Bind interior room texts (excluding texts sitting inside subtracted islands or direct inner cores)
+        // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
-        for rt in &room_texts {
-            if rt.xy[0] < bb[0] || rt.xy[0] > bb[2] || rt.xy[1] < bb[1] || rt.xy[1] > bb[3] {
-                continue;
-            }
+        let bb_env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+        let mut text_indices: Vec<usize> = text_tree
+            .locate_in_envelope_intersecting(bb_env)
+            .map(|nb| nb.data)
+            .collect();
+        text_indices.sort_unstable();
+        for ti in text_indices {
+            let rt = &room_texts[ti];
             if !point_in_poly(rt.xy, kr.pts) {
                 continue;
             }
@@ -2114,16 +2751,32 @@ pub(super) fn extract_rooms_on_layers_with_context(
             });
         }
     }
+    let arc_opening_tree = RTree::bulk_load(
+        door_openings
+            .iter()
+            .enumerate()
+            .map(|(i, d)| GeomWithData::new(Rectangle::from_corners(d.xy, d.xy), i))
+            .collect::<Vec<_>>(),
+    );
+    let mut bridge_openings: Vec<DoorOpeningItem> = Vec::new();
     for &(a, b) in &virtual_bridges {
         let w_mm = (b[0] - a[0]).hypot(b[1] - a[1]) * unit_to_mm;
         if w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm) {
             let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            let tol_cad = w_mm.max(600.0) * mm_to_unit;
+            let env = AABB::from_corners(
+                [mid[0] - tol_cad, mid[1] - tol_cad],
+                [mid[0] + tol_cad, mid[1] + tol_cad],
+            );
             // Avoid double-counting a doorway already represented by a nearby door swing arc.
-            let near_arc = door_openings.iter().any(|d| {
-                ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * unit_to_mm) < w_mm.max(600.0)
-            });
+            let near_arc = arc_opening_tree
+                .locate_in_envelope_intersecting(env)
+                .any(|nb| {
+                    let d = &door_openings[nb.data];
+                    ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * unit_to_mm) < w_mm.max(600.0)
+                });
             if !near_arc {
-                door_openings.push(DoorOpeningItem {
+                bridge_openings.push(DoorOpeningItem {
                     clear_width_mm: r2(w_mm),
                     source: "virtual_bridge",
                     xy: [r2(mid[0]), r2(mid[1])],
@@ -2131,6 +2784,7 @@ pub(super) fn extract_rooms_on_layers_with_context(
             }
         }
     }
+    door_openings.extend(bridge_openings);
     door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
     let total_doors = door_openings.len();
     let door_openings_truncated = total_doors > 256;
@@ -2386,5 +3040,23 @@ mod tests {
         assert!((core.area_m2.unwrap() - 9.0).abs() < 0.05, "core={:?}", core);
         let total = rep.virtual_rooms_total_area_m2.unwrap();
         assert!((total - 97.08).abs() < 0.1 && total < 100.0, "total={total}");
+    }
+
+    #[test]
+    fn test_cooperative_cancellation_aborts_virtual_rooms() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(
+            &mut doc,
+            &[(0.0, 0.0), (4000.0, 0.0), (4000.0, 3000.0), (0.0, 3000.0)],
+            true,
+            "WALL",
+        );
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = crate::mcp_stdio::with_request(Some(flag), || {
+            extract_virtual_rooms_from_doc(&doc, "cancel.dxf", "Model", false, None)
+        })
+        .expect_err("pre-cancelled request must abort cleanly");
+        assert!(err.contains("Cancelled"), "unexpected err: {err}");
     }
 }
