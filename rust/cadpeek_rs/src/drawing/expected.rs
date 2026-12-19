@@ -18,6 +18,15 @@ pub(super) struct Declared<'a> {
     pub attributes: Option<&'a BTreeMap<String, String>>,
 }
 
+/// "<>" stands for the measured value, the same as no override.
+fn same_override(a: &str) -> &str {
+    if a == "<>" {
+        ""
+    } else {
+        a
+    }
+}
+
 fn compare(field: &str, old: &str, actual: &str) -> Result<(), String> {
     if old != actual {
         return Err(format!(
@@ -68,13 +77,30 @@ pub(super) fn check(
         let EntityType::Text(t) = e else {
             return Err("expected_old.value requires TEXT".into());
         };
-        compare("value", old, &t.value)?;
+        // Accept the stored string or the decoded text query reports.
+        let decoded = crate::scene_ir::decoded_text_value(doc, t);
+        if old != &t.value && old != &decoded {
+            let suffix = if decoded != t.value {
+                format!(" (decoded {decoded:?})")
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "expected_old mismatch: value expected {old:?} got {:?}{suffix}",
+                t.value
+            ));
+        }
     }
     if let Some(old) = &expected.text_override {
         let EntityType::Dimension(d) = e else {
             return Err("expected_old.text_override requires DIMENSION".into());
         };
-        compare("text_override", old, d.base().text_override().unwrap_or(""))?;
+        let actual = d.base().text_override().unwrap_or("");
+        if same_override(old) != same_override(actual) {
+            return Err(format!(
+                "expected_old mismatch: text_override expected {old:?} got {actual:?}"
+            ));
+        }
     }
     if expected.attributes.is_some() {
         let ins = cad_kernel::as_insert(e).ok_or("expected_old.attributes requires INSERT")?;

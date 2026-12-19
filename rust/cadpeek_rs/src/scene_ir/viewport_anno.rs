@@ -24,6 +24,16 @@ pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, s
         .unwrap_or("")
 }
 
+/// TEXT value decoded the way `query` reports it (without FIELD resolution or
+/// SHX fonts next to the drawing).
+pub(crate) fn decoded_text_value(doc: &CadDocument, t: &acadrust::entities::Text) -> String {
+    let style_fonts = build_style_font_map(doc);
+    crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
+        .decode_text(&t.value, resolve_style_font(&style_fonts, &t.style))
+        .trim()
+        .to_string()
+}
+
 pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
     SceneMat2D::projected(viewport_placement(vp))
 }

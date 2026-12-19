@@ -4,7 +4,8 @@
 //!   在任何修改之前与“本批次执行到该操作时”的实体当前值比较；不匹配时整批拒绝，
 //!   错误串为 `InvalidArgs: operations[i]: expected_old mismatch: ...`，不创建输出文件、
 //!   不残留 `.cad-review-` 暂存文件。
-//! - attributes 的 tag 大写归一；DIMENSION 无 override 时以 "" 声明。
+//! - attributes 的 tag 大写归一；DIMENSION 无 override 时以 "" 或 "<>" 声明（二者等价）；
+//!   TEXT value 接受存储值或 query 返回的解码文字。
 //! - impact.details 的 before/after 含 TEXT text、INSERT attributes、DIMENSION text_override。
 //! 夹具由 `annotate --create` 在临时目录内合成（TEXT、线性 DIMENSION、带 NUMBER 属性的 INSERT），
 //! DXF 与 DWG 各一份。断言不依赖宿主路径，失败消息中的 stderr 以 <tmp> 占位临时目录。
@@ -408,6 +409,24 @@ fn expected_old_undeclared_field_rejected() {
             json!({"op": "set", "handle_hex": f.text, "value": "起居室", "expected_old": {"foo": 1}}),
             "InvalidArgs: operations[0]: unknown field `foo`",
         ),
+        (
+            "override-on-text",
+            json!({"op": "set", "handle_hex": f.text, "text_override": "A",
+                   "expected_old": {"text_override": ""}}),
+            "InvalidArgs: operations[0]: expected_old.text_override requires DIMENSION",
+        ),
+        (
+            "attributes-on-text",
+            json!({"op": "set", "handle_hex": f.text, "attributes": {"NUMBER": "x"},
+                   "expected_old": {"attributes": {"NUMBER": "y"}}}),
+            "InvalidArgs: operations[0]: expected_old.attributes requires INSERT",
+        ),
+        (
+            "missing-attribute",
+            json!({"op": "set", "handle_hex": f.insert, "attributes": {"MISSING": "x"},
+                   "expected_old": {"attributes": {"MISSING": "y"}}}),
+            r#"InvalidArgs: operations[0]: expected_old mismatch: attributes[MISSING] expected "y" got no attribute"#,
+        ),
     ];
     for (tag, op, message) in cases {
         let out = tmp.path().join(format!("{tag}.dxf"));
@@ -519,6 +538,110 @@ fn dwg_attributes_expected_old() {
     );
     assert!(
         stderr.contains(r#"InvalidArgs: operations[0]: expected_old mismatch: attributes[NUMBER] expected "D-99" got "D-03""#),
+        "{stderr}"
+    );
+}
+
+/// TEXT DF 存储 %%c/%%d/%%p/%%u 控制码；query 返回解码后的文字。
+/// expected_old.value 接受两者之一，不符时消息同时给出存储值与解码值
+#[test]
+fn text_value_expected_old_accepts_query_decoded_text() {
+    let tmp = hermetic_tempdir();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/torture_master.dxf");
+    let copy = tmp.path().join("torture.dxf");
+    std::fs::copy(&fixture, &copy).expect("copy torture_master.dxf");
+    let q = run_cli_json(
+        tmp.path(),
+        "torture-query",
+        &["query", path_str(&copy), "--layout", "Model", "--json"],
+    );
+    let snapshot = q["snapshot_version"].clone();
+    let decoded = q["entities"]
+        .as_array()
+        .expect("query entities")
+        .iter()
+        .find(|e| e["handle_hex"] == "DF")
+        .and_then(|e| e["text"].as_str())
+        .unwrap_or_else(|| panic!("query text of DF in {q}"))
+        .to_owned();
+    assert_eq!(decoded, "设计说明: 直径Ø100 角度45° 公差±0.5 下划线基准");
+    let stored = "设计说明: 直径%%c100 角度45%%d 公差%%p0.5 %%u下划线基准%%u";
+    for (tag, old) in [("decoded", decoded.as_str()), ("stored", stored)] {
+        edit_ok(
+            tmp.path(),
+            &format!("df-{tag}"),
+            &copy,
+            &snapshot,
+            json!([{"op": "set", "handle_hex": "DF", "value": "X", "expected_old": {"value": old}}]),
+            &tmp.path().join(format!("df-{tag}.dxf")),
+        );
+    }
+    let stderr = edit_refused(
+        tmp.path(),
+        "df-wrong",
+        &copy,
+        &snapshot,
+        json!([{"op": "set", "handle_hex": "DF", "value": "X", "expected_old": {"value": "WRONG"}}]),
+        &tmp.path().join("df-wrong.dxf"),
+    );
+    let message = format!(
+        "InvalidArgs: operations[0]: expected_old mismatch: value expected \"WRONG\" got {stored:?} (decoded {decoded:?})"
+    );
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+}
+
+/// DIMENSION 的 text_override：无 override（impact 读作 null）与 "<>" 都表示显示测量值，
+/// expected_old 中 "" 与 "<>" 等价；不符时 got 为实际存储值
+#[test]
+fn text_override_angle_brackets_equal_empty() {
+    let tmp = hermetic_tempdir();
+    let f = create(tmp.path(), "dxf");
+    // 无 override 的尺寸以 "<>" 声明
+    edit_ok(
+        tmp.path(),
+        "none-as-brackets",
+        &f.path,
+        &f.snapshot,
+        json!([{"op": "set", "handle_hex": f.dimension, "text_override": "A",
+                "expected_old": {"text_override": "<>"}}]),
+        &tmp.path().join("none-as-brackets.dxf"),
+    );
+
+    let brackets_out = tmp.path().join("brackets.dxf");
+    let brackets = edit_ok(
+        tmp.path(),
+        "brackets",
+        &f.path,
+        &f.snapshot,
+        json!([{"op": "set", "handle_hex": f.dimension, "text_override": "<>"}]),
+        &brackets_out,
+    );
+    assert_eq!(
+        detail(&brackets, &f.dimension)["after"]["text_override"],
+        "<>"
+    );
+    // 存储 "<>" 的尺寸以 "" 声明
+    edit_ok(
+        tmp.path(),
+        "brackets-as-empty",
+        &brackets_out,
+        &brackets["snapshot_version"],
+        json!([{"op": "set", "handle_hex": f.dimension, "text_override": "A",
+                "expected_old": {"text_override": ""}}]),
+        &tmp.path().join("brackets-as-empty.dxf"),
+    );
+    let stderr = edit_refused(
+        tmp.path(),
+        "brackets-z",
+        &brackets_out,
+        &brackets["snapshot_version"],
+        json!([{"op": "set", "handle_hex": f.dimension, "text_override": "A",
+                "expected_old": {"text_override": "Z"}}]),
+        &tmp.path().join("brackets-z.dxf"),
+    );
+    assert!(
+        stderr.contains(r#"InvalidArgs: operations[0]: expected_old mismatch: text_override expected "Z" got "<>""#),
         "{stderr}"
     );
 }
