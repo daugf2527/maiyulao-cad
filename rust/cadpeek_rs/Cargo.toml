@@ -23,7 +23,7 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-c
 
 [package]
 name = "maiyulao-cad"
-version = "11.5.0"
+version = "11.6.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT"

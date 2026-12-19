@@ -4,6 +4,12 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+## [11.6.0] - 2026-12-19
+
+**项目级一致性校核、可验证编辑闭环、天正 AC1018 解码与内核单源无 unwrap 加固 · Project Consistency, Verified Edits, Tianzheng AC1018 Decoding & Unwrap-Free Core Hardening**
+
+### Project Graph & Consistency Auditing (`#165`, `#167`)
+
 - Every entry of `project_graph.sheets` in `audit <dir>`, `audit <file.dst>`, `inspect <file.dst>` and `inspect <dir>` results carries the drawing's own `doc_id` as its first key; sheet-set entries whose drawing was not loaded have `doc_id: null`. `inspect <dir>` results add `project_graph.sheets`, reduced exactly like `audit <dir>`: every drawing is read with the automatic layout and rotation whatever `--layout` and `--no-rotate` say (they still apply to the catalog rows), and sheet sets (`.dst`) found in the directory apply their numbers and titles and add their entries, so the sheets match `audit <dir>` for the same drawings. A `.dst` that cannot be parsed is counted in `project_graph.failed_files` instead of failing `inspect <dir>`. `project_graph.sheets_count` includes those sheet-set entries, and `project_graph.failed_files` counts drawings that could not be reduced plus unparsable `.dst` files, not catalog rows that fail only under the requested `--layout` or `--no-rotate`.
 - `inspect <dir>` (MCP `cad_inspect` on a directory) now reports `max_files_truncated(limit=N,total=M)` in `degraded_reasons` when `--max-files` (MCP `max_files`) skips drawings; the hidden `batch` catalog reports it too. Previously the truncation left no trace.
 - `audit <dir>`, `audit <file.dst>` and `inspect <file.dst>` now read each drawing's authoritative title block (the one `inspect` reports), over model space and every paper layout. `project_graph.sheets[].drawing_no` comes only from that title block or from the sheet set's `Number`. When no title block gives a number, or the title blocks that decide it disagree (those of the active layout first, otherwise those of the other layouts), it is `null` (previously `""` or a value guessed from loose text; a drawing number written as loose text outside a title block is no longer picked up) and the sheet carries `drawing_no_reason` (`title_block_absent` or `title_block_conflict`). Sheets with a number carry `drawing_no_source` (`{kind, layout, frame_index}`, `kind` is `title_block` or `sheet_set`).
@@ -13,6 +19,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - `audit <dir>` and `.dst` project graph heuristics (discipline, sheet role, design parameters, schedules, equipment tags, detail callouts, door/window tags) moved from cad-sidecar to the domain layer. Default output is unchanged; `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` now also turns them off (role `unknown`, discipline `general`, empty parameter, schedule and callout lists). Used on its own without the domain layer, the cad-sidecar project graph now reports structure only (no drawing number or title read from text) and the crate no longer depends on `regex`.
 - Loop noding: when both the pair-check budget and the split budget would be exceeded, measure/loops/audit now always report `loop_noding_budget_exceeded(..., pair_limit=N)`, independent of `RAYON_NUM_THREADS`; single-threaded runs that reported `split_limit` in this case now report `pair_limit`. The working-set reservation for split parameters no longer depends on the thread count.
 - `audit <dir>` and `audit <file.dst>` add `project_consistency` (scope `provided_inputs`): sheets per drawing and layout, findings for a sheet index that lists missing sheets, sheets missing from the index, index/title block title mismatches, duplicate drawing numbers and differing project/company values (grouped by value, no majority vote), dangling references found only from sheet field codes, two- or three-attribute blocks and `label/sheet` texts (`dangling_refs[].evidence_level` is `E1`, `E2` or `E3` respectively), plus `not_evaluated` and `coverage`. `MAIYULAO_DISABLE_PROJECT_CONSISTENCY=1` sets it to null with `project_consistency_unavailable_reason: "disabled"`; other keys are unchanged. Index tables on paper layouts that a model-space inspect merges in are attributed to their own layout.
+- Avoid inferring missing sheets in project consistency checks after member truncation (`#167`).
+
+### Verified Edits & Query Ordering (`#176`)
+
 - For entities at the same anchor (for example a block inserted twice at one point), `query` now keeps drawing order, so `inspect` texts and `query --type ANY_TEXT` pages now use the same order and paging with `--offset` matches `inspect`.
 - `annotate --edit` `set` operations accept `expected_old` (`value`, `text_override`, `attributes`): the current values are compared before the change and a mismatch refuses the batch with `InvalidArgs: operations[i]: expected_old mismatch: ...`; nothing is written. `value` also accepts the decoded text `query` returns; `text_override` treats `""` and `"<>"` alike.
 - Edit `impact.details` before/after facts now include TEXT/MTEXT `text`, INSERT `attributes` and DIMENSION `text_override`.
@@ -22,6 +32,25 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - L4 agent-in-the-loop: `tests/fixtures/eval_agent_tasks.jsonl` (30 dev tasks) and `scripts/eval/agent_task_eval.py` (replay and claude-cli backends; tracks tokens, tool calls and wrong-tool rate; not part of CI or release gates).
 - `scripts/eval/area_attribution_report.py` attributes area divergences to primary classes A–F and subclasses A1–A9 on public and synthetic inputs; reports stay local under `.oracle_eval/`.
 - Regression test `cli_edit_closed_world` pins that a single TEXT edit of torture_master.dxf diffs as exactly one modified entity while the SPLINE fit-point to control-point rewrite stays unchanged.
+
+### Tianzheng AC1018 Decoding (`#157`, `#164`, `#168`, `#171`)
+
+- Decode AC1018 (DWG 2004) inline single-byte bitstream strings for Tianzheng entities (`#157`).
+- Extract AC1018 water pipe geometry and column `ReadPoly2D` contours structurally with synthetic bitstream verification (`#164`).
+- Add rotation-artifact structural discrimination for AC1018 inclined pipes, lifting pipe decoding rate from 82% to 91% (`#168`).
+- Decode legacy `TCH_DIMENSION2` dimension chains using fixed-offset layout and mirror-pair verification (`315/363`) (`#171`).
+
+### XREF, Rendering, CLI/MCP/Python & Contract Fixes (`#155`, `#162`, `#166`, `#169`, `#170`, `#172`–`#175`, `#177`–`#182`)
+
+- **XREF & Query (`#155`, `#162`, `#175`, `#177`, `#178`, `#182`)**: Report honest diagnostics for missing XREF files and circular chains (`xref_cycle_truncated`), centralize `NormalizedScene::xref_cycle_count` (`#155`); decode DXF Unicode escapes in dimension labels (`#162`); disclose text query page preview limits in CLI output (`#175`); expose block definitions in Python `INSERT` queries (`#177`); pass dash-prefixed CAD search text literally in the Node CLI wrapper (`#178`); report display text for exact attribute source in `query` (`#182`).
+- **Rendering, Geometry, Annotate & Exports (`#172`, `#173`, `#174`, `#179`, `#180`, `#181`)**: Ignore zero-chord bulges in native polyline `measure` length (`#172`); respect concave viewport clips in label exports (`#173`); support creating closed polylines with two curved vertices in `annotate` (`#174`); reject crop options ignored by split-frame PDF export (`#179`); reject CSV export for unsupported projections in `stats` (`#180`); preserve wide polyline fills at crop boundaries during rendering (`#181`).
+- **Schema, MCP & Installer (`#166`, `#169`, `#170`)**: Document `inspect` visible entity counts in JSON schema (`#166`); declare four numeric coordinates for MCP bounding boxes (`#169`); warn in installer scripts when `PATH` resolves to a different binary (`#170`).
+
+### Architecture Hardening, Dependencies & P2 Ratchets (`#183`–`#186`)
+
+- **Typed errors, unified dispatch & `SceneMat2D` (`#184`, `#185`)**: Unify CLI/MCP typed request dispatch and `CadError` classification, migrate `command_dispatch` to typed `CadError` eliminating 7/8-tuple shells (`#185`), extract `DocViewContext`, unify `SceneMat2D` affine transforms across `scene_ir` and `render`, split `visit_leaf_entity` and `emit_entity`, and unify solid/mask/conic/polyline extractors (`#184`).
+- **Production `unwrap()` elimination & P2 CI ratchets (`#183`, `#186`)**: Eliminate remaining production `unwrap()` sites across Rust modules (`#183`, `#184`, `#186`) and enforce global monotonic P2 architecture ratchets in `verify_architecture_gates.py` (`#186`).
+- **Dependencies & protocol cleanup**: Upgrade `pyo3` to `0.29` and `lopdf` to `0.42`; unify `EnablerRegistry` truth and close the 11.5 legacy cursor window; add GitHub Actions concurrency auto-cancel and consolidate macOS dual-arch CI jobs.
 
 ## [11.5.0] - 2026-12-19
 

@@ -1,6 +1,6 @@
 [package]
 name = "cad-kernel"
-version = "11.5.0"
+version = "11.6.0"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
