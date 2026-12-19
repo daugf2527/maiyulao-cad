@@ -14,6 +14,7 @@
 //!   routing, split-frames/plot/format rules, query/measure mode conflicts, bbox/norm validation)
 //! - Identical JSON payload enrichment (`with_axes`, `located`, `elicitation`, `context_applied`)
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use cad_enablers::DynamicBlockInstanceInfo;
@@ -29,7 +30,7 @@ use crate::dimensions_scale::StatsOutput;
 use crate::domains::aec::{self, AxisGrid, AxisLocation, CrossCheckReport, OverlayCheckReport};
 use crate::domains::{
     attach_axis_locations_to_json_with_pack, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_pack_summary, DomainAuditFilter,
+    compute_audit_domain_payload, AxisGridSummary, DomainAuditFilter, DomainAuditResult,
 };
 use crate::domains::mcad::{self, PmiReport};
 use crate::elicitation_eval::{
@@ -41,7 +42,8 @@ use crate::health_annotate::{
     DrawingHealthReport, ReviewAnnotation,
 };
 use crate::native_enablers_bridge::{
-    self, AuditComplianceMetrics, AuditNativeOpts, InspectNativeOpts, MeasureNativeEnrichments,
+    self, AuditComplianceMetrics, AuditNativeEnrichments, AuditNativeOpts, InspectNativeOpts,
+    MeasureNativeEnrichments,
 };
 use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
@@ -54,8 +56,9 @@ use crate::tiles::{generate_tiles_with_opts_and_layers_rs, GcpPoint, TilePyramid
 use crate::topology::{diff_impl_opts_with_theme, AuditOutcome, DiffOutcome};
 use crate::json_projection;
 use crate::response_envelope::{
-    format_inspect_typed_value, InspectFormatOpts, MultiLayoutInspectBody, MultiLayoutMeasureBody,
-    ResponseEnvelope,
+    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
+    Chain2, ExecutedFlag, InspectFormatOpts, MultiLayoutInspectBody, MultiLayoutMeasureBody,
+    ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::{
     build_layer_states, inspect_for_output_with_aliases, list_target_layouts_for_all,
@@ -93,21 +96,18 @@ pub fn merge_typed_into_map(obj: &mut Map<String, Value>, payload: &impl Seriali
 /// Guarantees failed commands NEVER persist `.maiyulao-context.toml`, and when
 /// `save_context == true`, persists BEFORE building [`ContextEnvelope`] so
 /// `context_applied.source_file` carries the saved path upfront without post-hoc JSON patching.
-pub fn with_command_context<T>(
+fn finalize_command_context_envelope(
     target_file: &Path,
-    ctx: ContextOpts<'_>,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    save_context: bool,
     attach_elicitation_verb: Option<VerbKind>,
-    build: impl FnOnce(&RulePack) -> Result<(T, Value), CadError>,
-) -> Result<(T, Value), CadError> {
-    let (source_file, pack) =
-        rule_pack_ctx::resolve_rule_pack_readonly(target_file, ctx.context)?;
-    let (outcome, mut val) = build(&pack)?;
-
+) -> Result<ContextEnvelope, CadError> {
     let env_opts = EnvelopeFinalizeOpts {
         target_path: target_file,
-        source_file: source_file.as_deref(),
-        pack: &pack,
-        save_context: ctx.save_context,
+        source_file,
+        pack,
+        save_context,
         fields_filter: None,
     };
     let envelope = if let Some(verb) = attach_elicitation_verb {
@@ -129,10 +129,28 @@ pub fn with_command_context<T>(
     } else {
         elicitation_eval::finalize_context_only(&env_opts)?
     };
-    if let Some(obj) = val.as_object_mut() {
-        merge_typed_into_map(obj, &envelope);
-    }
-    Ok((outcome, val))
+    Ok(envelope)
+}
+
+pub fn with_command_context<T>(
+    target_file: &Path,
+    ctx: ContextOpts<'_>,
+    attach_elicitation_verb: Option<VerbKind>,
+    build: impl FnOnce(&RulePack) -> Result<(T, Value), CadError>,
+) -> Result<(T, Value), CadError> {
+    let (source_file, pack) =
+        rule_pack_ctx::resolve_rule_pack_readonly(target_file, ctx.context)?;
+    let (outcome, val) = build(&pack)?;
+    let envelope = finalize_command_context_envelope(
+        target_file,
+        source_file.as_deref(),
+        &pack,
+        ctx.save_context,
+        attach_elicitation_verb,
+    )?;
+    let out = serde_json::to_value(&TypedAgentEnvelope::append_only(&val, &envelope))
+        .map_err(|e| CadError::runtime(format!("Failed serializing command envelope: {e}")))?;
+    Ok((outcome, out))
 }
 
 /// The two exported CSV tables summarize one layout's full statistics.
@@ -657,7 +675,7 @@ pub fn execute_inspect_dst(
     pack: &RulePack,
 ) -> Result<Value, CadError> {
     let path = Path::new(req.file);
-    let mut val = project_audit::inspect_dst_path(path)?;
+    let val = project_audit::inspect_dst_path(path)?;
     let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
         target_path: path,
         source_file,
@@ -665,10 +683,8 @@ pub fn execute_inspect_dst(
         save_context: req.ctx.save_context,
         fields_filter: None,
     })?;
-    if let Some(obj) = val.as_object_mut() {
-        merge_typed_into_map(obj, &envelope);
-    }
-    Ok(val)
+    serde_json::to_value(&TypedAgentEnvelope::with_doc_id(&val, None, &envelope))
+        .map_err(|e| CadError::runtime(format!("Failed serializing sheet-set inspect result: {e}")))
 }
 
 /// Execute directory batch-catalog inspection with shared timing, context attachment, and persistence.
@@ -695,10 +711,11 @@ pub fn execute_inspect_directory(
         save_context: req.ctx.save_context,
         fields_filter: None,
     })?;
-    let val = serde_json::to_value(&WithTypedEnvelope {
-        body: &batch_res,
-        envelope: &envelope,
-    })
+    let val = serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
+        &batch_res,
+        None,
+        &envelope,
+    ))
     .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
     Ok((batch_res, val))
 }
@@ -844,24 +861,27 @@ pub fn finalize_measure_enrichments(
 }
 
 /// Finalize a JSON-shaped `measure` response (`measure_only`, multi-layout `measure`, or
-/// MCP `run_stats_or_instances_tool`) with identical `units_source`, native enrichments,
-/// and persisted context/elicitation envelope.
+/// compatibility callers) with identical `units_source`, native enrichments, and persisted
+/// context/elicitation envelope without mutating a `serde_json::Map` in place.
 pub fn finalize_measure_value(
     val: &mut Value,
     opts: &MeasureFinalizeOpts<'_>,
 ) -> Result<(), CadError> {
     let (native, envelope) = finalize_measure_enrichments(opts)?;
-    let obj = val.as_object_mut().ok_or("missing measure summary")?;
-    rule_pack_ctx::mark_measure_context_verified(obj, opts.unit_from_context);
-    if opts.unit_from_context {
-        if let Some(layouts) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
-            for layout in layouts.iter_mut().filter_map(Value::as_object_mut) {
-                rule_pack_ctx::mark_measure_context_verified(layout, true);
-            }
-        }
+    if !val.is_object() {
+        return Err(CadError::runtime("missing measure summary"));
     }
-    merge_typed_into_map(obj, &native);
-    merge_typed_into_map(obj, &envelope);
+    *val = serde_json::to_value(
+        &TypedAgentEnvelope::append_only(
+            &*val,
+            Chain2 {
+                a: &native,
+                b: &envelope,
+            },
+        )
+        .with_context_verified(opts.unit_from_context),
+    )
+    .map_err(|e| CadError::runtime(format!("Failed serializing finalized measure value: {e}")))?;
     Ok(())
 }
 
@@ -894,7 +914,7 @@ pub fn finalize_render_envelope(
     }
 }
 
-/// Options for [`build_audit_layout_value`].
+/// Options for [`prepare_audit_layout`] and [`build_audit_layout_value`].
 #[derive(Debug, Clone, Copy)]
 pub struct AuditLayoutBuildOpts<'a> {
     pub file: &'a str,
@@ -907,6 +927,14 @@ pub struct AuditLayoutBuildOpts<'a> {
     pub pack: &'a RulePack,
 }
 
+/// Strongly-typed prepared audit layout carrying domain payloads, compliance metrics,
+/// elicitation signals, and axis grids ready for zero-DOM [`AuditLayoutBody`] serialization.
+pub struct PreparedAuditLayout {
+    pub domain_result: DomainAuditResult,
+    pub metrics: AuditComplianceMetrics,
+    pub signals: SceneSummarySignals,
+}
+
 /// Strongly-typed outputs from [`build_audit_layout_value`] preserving compliance metrics,
 /// elicitation signals, and optional [`AxisGrid`] without reverse-scraping audit JSON.
 pub struct BuiltAuditLayout {
@@ -916,68 +944,127 @@ pub struct BuiltAuditLayout {
     pub signals: SceneSummarySignals,
 }
 
-/// Build one layout's audit JSON object with uniform `dim_anomalies_total`,
-/// `dim_anomalies_truncated`, `domain`, `health`, and vertical domain enrichments.
+/// Compute vertical-domain audit enrichments, compliance metrics, and elicitation signals
+/// purely in typed Rust structs without intermediate `serde_json::Value` DOM construction.
+pub fn prepare_audit_layout(
+    res: &AuditOutcome,
+    opts: &AuditLayoutBuildOpts<'_>,
+) -> Result<PreparedAuditLayout, CadError> {
+    let domain_result = compute_audit_domain_payload(
+        opts.file,
+        opts.layout,
+        opts.auto_rotate,
+        opts.domain,
+        &DomainAuditFilter {
+            bbox_filter: opts.bbox_filter,
+            layers: opts.layers,
+            pack: Some(opts.pack),
+        },
+    )?;
+    let metrics = AuditComplianceMetrics {
+        total_net_area_cad: res.total_net_area_cad,
+        total_net_area_m2: None,
+        door_min_clear_width_mm: domain_result.door_min_clear_width_mm,
+    };
+    let signals = SceneSummarySignals::from_audit(Some(Path::new(opts.file)), res);
+    Ok(PreparedAuditLayout {
+        domain_result,
+        metrics,
+        signals,
+    })
+}
+
+/// Resolve the active [`AxisGrid`] and optional [`AxisGridSummary`] for an audit layout:
+/// - When `with_axes == true`, reuses the unfiltered AEC `axis_grid` or extracts one with
+///   `pack`, returning both the item-tagging grid and `axis_grid_summary`.
+/// - When `with_axes == false`, reuses only the filtered AEC axis grid (when `domain == "aec"`)
+///   for anomaly `axis_location` tagging, omitting `axis_grid_summary`.
+pub fn resolve_audit_axis_grid<'a>(
+    with_axes: bool,
+    domain_result: &'a DomainAuditResult,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    pack: &RulePack,
+) -> Result<(Option<Cow<'a, AxisGrid>>, Option<AxisGridSummary>), CadError> {
+    if with_axes {
+        let grid = match domain_result.axis_grid.as_ref() {
+            Some(g) => Cow::Borrowed(g),
+            None => Cow::Owned(aec::extract_axis_grid_rs_with_pack(
+                file,
+                layout,
+                auto_rotate,
+                Some(pack),
+            )?),
+        };
+        let summary = AxisGridSummary::from_grid(grid.as_ref());
+        Ok((Some(grid), Some(summary)))
+    } else {
+        Ok((
+            domain_result.filtered_axis_grid.as_ref().map(Cow::Borrowed),
+            None,
+        ))
+    }
+}
+
+/// Build strongly-typed [`AuditNativeEnrichments`] and optional [`ContextEnvelope`] without
+/// mutating any `serde_json::Map`, propagating `load_cad_doc_cached` errors identically across
+/// CLI, MCP, and PyO3.
+pub fn build_audit_enablers_and_envelope(
+    file: &str,
+    signals: &SceneSummarySignals,
+    metrics: &AuditComplianceMetrics,
+    native_opts: &AuditNativeOpts<'_>,
+    env_opts: &EnvelopeFinalizeOpts<'_>,
+    include_envelope: bool,
+) -> Result<(AuditNativeEnrichments, Option<ContextEnvelope>), CadError> {
+    let cached = load_cad_doc_cached(file)?;
+    let native =
+        native_enablers_bridge::build_audit_native_enrichments(&cached.doc, metrics, native_opts)?;
+    let envelope = if include_envelope {
+        Some(elicitation_eval::finalize_context_and_envelope(
+            Some(VerbKind::Audit),
+            Some(&cached.doc),
+            Some(signals),
+            env_opts,
+        )?)
+    } else {
+        if env_opts.save_context {
+            rule_pack_ctx::persist_rule_pack_context(env_opts.target_path, env_opts.pack)?;
+        }
+        None
+    };
+    Ok((native, envelope))
+}
+
+/// Build one layout's audit JSON object via strongly-typed [`AuditLayoutBody`] without
+/// post-hoc JSON DOM patching.
 pub fn build_audit_layout_value(
     res: &AuditOutcome,
     health: &DrawingHealthReport,
     opts: &AuditLayoutBuildOpts<'_>,
 ) -> Result<BuiltAuditLayout, CadError> {
-    let health_val = serde_json::to_value(health)
-        .map_err(|e| CadError::runtime(format!("Failed serializing health result: {e}")))?;
-    let mut val = serde_json::to_value(res)
+    let prepared = prepare_audit_layout(res, opts)?;
+    let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+        res,
+        health,
+        domain: opts.domain,
+        domain_payload: &prepared.domain_result.payload,
+        extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+        max_anomalies: opts.max_anomalies,
+        item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
+        axis_grid_summary: None,
+        native: None,
+        context: None,
+        line_faces: None,
+    });
+    let val = serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
         .map_err(|e| CadError::runtime(format!("Failed serializing audit result: {e}")))?;
-    let mut dom_summary = crate::domains::DomainAuditSummary::default();
-    if let Some(obj) = val.as_object_mut() {
-        let (dim_anomalies_total, dim_anomalies_truncated) = match opts.max_anomalies {
-            Some(cap) => crate::truncate_json_array(obj.get_mut("dim_anomalies"), cap),
-            None => (res.dim_anomalies.len(), false),
-        };
-        obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
-        obj.insert(
-            "dim_anomalies_truncated".into(),
-            json!(dim_anomalies_truncated),
-        );
-        if let Some(cap) = opts.max_anomalies {
-            let (_, anchor_trunc) =
-                crate::truncate_json_array(obj.get_mut("dim_anchor_anomalies"), cap);
-            obj.insert(
-                "dim_anchor_anomalies_truncated".into(),
-                json!(res.dim_anchor_anomalies_truncated || anchor_trunc),
-            );
-            let (_, chain_trunc) =
-                crate::truncate_json_array(obj.get_mut("dim_chain_anomalies"), cap);
-            obj.insert(
-                "dim_chain_anomalies_truncated".into(),
-                json!(res.dim_chain_anomalies_truncated || chain_trunc),
-            );
-        }
-        obj.insert("domain".into(), json!(opts.domain));
-        obj.insert("health".into(), health_val);
-        dom_summary = enrich_audit_json_with_domain_pack_summary(
-            obj,
-            opts.file,
-            opts.layout,
-            opts.auto_rotate,
-            opts.domain,
-            &DomainAuditFilter {
-                bbox_filter: opts.bbox_filter,
-                layers: opts.layers,
-                pack: Some(opts.pack),
-            },
-        )?;
-    }
-    let metrics = AuditComplianceMetrics {
-        total_net_area_cad: res.total_net_area_cad,
-        total_net_area_m2: None,
-        door_min_clear_width_mm: dom_summary.door_min_clear_width_mm,
-    };
-    let signals = SceneSummarySignals::from_audit(Some(Path::new(opts.file)), res);
     Ok(BuiltAuditLayout {
         val,
-        axis_grid: dom_summary.axis_grid,
-        metrics,
-        signals,
+        axis_grid: prepared.domain_result.axis_grid,
+        metrics: prepared.metrics,
+        signals: prepared.signals,
     })
 }
 
@@ -1003,9 +1090,8 @@ pub fn attach_audit_axes_if_requested(
     Ok(())
 }
 
-/// Attach strongly-typed [`AuditNativeEnrichments`] and (when `include_envelope`)
-/// [`ContextEnvelope`] onto an audit JSON object, propagating `load_cad_doc_cached` errors
-/// identically across CLI, MCP, and PyO3.
+/// Compatibility wrapper attaching [`AuditNativeEnrichments`] and optional [`ContextEnvelope`]
+/// onto an existing audit JSON object map via [`build_audit_enablers_and_envelope`].
 pub fn attach_audit_enablers_and_envelope(
     obj: &mut Map<String, Value>,
     file: &str,
@@ -1015,20 +1101,17 @@ pub fn attach_audit_enablers_and_envelope(
     env_opts: &EnvelopeFinalizeOpts<'_>,
     include_envelope: bool,
 ) -> Result<(), CadError> {
-    let cached = load_cad_doc_cached(file)?;
-    let native =
-        native_enablers_bridge::build_audit_native_enrichments(&cached.doc, metrics, native_opts)?;
+    let (native, envelope) = build_audit_enablers_and_envelope(
+        file,
+        signals,
+        metrics,
+        native_opts,
+        env_opts,
+        include_envelope,
+    )?;
     merge_typed_into_map(obj, &native);
-    if include_envelope {
-        let envelope = elicitation_eval::finalize_context_and_envelope(
-            Some(VerbKind::Audit),
-            Some(&cached.doc),
-            Some(signals),
-            env_opts,
-        )?;
-        merge_typed_into_map(obj, &envelope);
-    } else if env_opts.save_context {
-        rule_pack_ctx::persist_rule_pack_context(env_opts.target_path, env_opts.pack)?;
+    if let Some(env) = envelope {
+        merge_typed_into_map(obj, &env);
     }
     Ok(())
 }
@@ -1142,7 +1225,7 @@ pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadE
                 "source conflicts with measurement filters or overrides",
             ));
         }
-        let mut value = crate::scene_ir::source::run(
+        let value = crate::scene_ir::source::run(
             opts.path,
             opts.layout,
             opts.auto_rotate,
@@ -1156,10 +1239,7 @@ pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadE
             save_context: false,
             fields_filter: None,
         })?;
-        if let Some(obj) = value.as_object_mut() {
-            merge_typed_into_map(obj, &envelope);
-        }
-        return serde_json::to_string(&value)
+        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
             .map(|s| (s, 0))
             .map_err(|e| CadError::runtime(e.to_string()));
     }
@@ -1264,7 +1344,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         {
             return Err(CadError::invalid_args("source conflicts with query filters"));
         }
-        let mut value = crate::scene_ir::source::run(
+        let value = crate::scene_ir::source::run(
             opts.path,
             opts.layout,
             opts.auto_rotate,
@@ -1281,10 +1361,8 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        if let Some(obj) = value.as_object_mut() {
-            merge_typed_into_map(obj, &envelope);
-        }
-        return serde_json::to_string(&value).map_err(|e| CadError::runtime(e.to_string()));
+        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
+            .map_err(|e| CadError::runtime(e.to_string()));
     }
 
     let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
@@ -1297,7 +1375,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         if opts.offset != 0 {
             return Err(CadError::invalid_args("counts do not accept offset"));
         }
-        let mut value = crate::scene_ir::QueryPage::counts(
+        let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
             opts.auto_rotate,
@@ -1316,10 +1394,8 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        if let Some(obj) = value.as_object_mut() {
-            merge_typed_into_map(obj, &envelope);
-        }
-        return serde_json::to_string(&value).map_err(|e| CadError::runtime(e.to_string()));
+        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
+            .map_err(|e| CadError::runtime(e.to_string()));
     }
 
     let query = crate::scene_ir::QueryPage::load(
@@ -1458,9 +1534,8 @@ pub fn pyo3_audit_json(
     let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
     let (res, health) =
         crate::health_annotate::audit_with_health(path, layout, auto_rotate, None, &[], gap_tol)?;
-    let mut built = build_audit_layout_value(
+    let prepared = prepare_audit_layout(
         &res,
-        &health,
         &AuditLayoutBuildOpts {
             file: path,
             layout: &res.active_layout,
@@ -1472,27 +1547,38 @@ pub fn pyo3_audit_json(
             pack: &pack,
         },
     )?;
-    if let Some(obj) = built.val.as_object_mut() {
-        attach_audit_enablers_and_envelope(
-            obj,
-            path,
-            &built.signals,
-            &built.metrics,
-            &AuditNativeOpts {
-                dwg_path: Some(file_path),
-                ..AuditNativeOpts::default()
-            },
-            &EnvelopeFinalizeOpts {
-                target_path: file_path,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context: false,
-                fields_filter: None,
-            },
-            true,
-        )?;
-    }
-    serde_json::to_string(&built.val).map_err(|e| CadError::runtime(e.to_string()))
+    let (native, envelope) = build_audit_enablers_and_envelope(
+        path,
+        &prepared.signals,
+        &prepared.metrics,
+        &AuditNativeOpts {
+            dwg_path: Some(file_path),
+            ..AuditNativeOpts::default()
+        },
+        &EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+            fields_filter: None,
+        },
+        true,
+    )?;
+    let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+        res: &res,
+        health: &health,
+        domain: eff_domain,
+        domain_payload: &prepared.domain_result.payload,
+        extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+        max_anomalies: None,
+        item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
+        axis_grid_summary: None,
+        native: Some(&native),
+        context: envelope.as_ref(),
+        line_faces: None,
+    });
+    serde_json::to_string(&AuditLayoutItemEnvelope { ok: true, body })
+        .map_err(|e| CadError::runtime(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2431,49 +2517,59 @@ pub struct DiffRequest<'a> {
 /// itself; file_a's identity is not reported.
 pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadError> {
     crate::with_request_snapshot(req.file_b, || {
-        let (res, mut val) = with_command_context(
-            Path::new(req.file_b),
-            req.ctx,
-            Some(VerbKind::Diff),
-            |pack| {
-                let out_is_pdf = req
-                    .out
-                    .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-                let eff_pdf = req.pdf.or_else(|| if out_is_pdf { req.out } else { None });
-                let eff_jpg = req.jpg.or_else(|| if !out_is_pdf { req.out } else { None });
-                let res = diff_impl_opts_with_theme(
-                    req.file_a,
-                    req.file_b,
-                    req.layout,
-                    req.auto_rotate,
-                    req.tol,
-                    eff_pdf,
-                    eff_jpg,
-                    req.auto_align,
-                    req.theme,
-                )?;
-                let mut val = serde_json::to_value(&res).map_err(|e| {
-                    CadError::runtime(format!("Failed serializing diff result: {e}"))
-                })?;
-                if req.with_axes {
-                    attach_axis_locations_to_json_with_pack(
-                        &mut val,
-                        req.file_b,
-                        req.layout,
-                        req.auto_rotate,
-                        Some(pack),
-                    )?;
-                }
-                Ok((res, val))
-            },
+        let target = Path::new(req.file_b);
+        let (source_file, pack) =
+            rule_pack_ctx::resolve_rule_pack_readonly(target, req.ctx.context)?;
+        let out_is_pdf = req
+            .out
+            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
+        let eff_pdf = req.pdf.or_else(|| if out_is_pdf { req.out } else { None });
+        let eff_jpg = req.jpg.or_else(|| if !out_is_pdf { req.out } else { None });
+        let res = diff_impl_opts_with_theme(
+            req.file_a,
+            req.file_b,
+            req.layout,
+            req.auto_rotate,
+            req.tol,
+            eff_pdf,
+            eff_jpg,
+            req.auto_align,
+            req.theme,
         )?;
-        // Last step: with_axes, elicitation/context_applied and the saved context are final.
-        crate::doc_identity::attach_agent_fields(
-            &mut val,
-            crate::request_doc_id(req.file_b).as_deref(),
-        );
+        let envelope = finalize_command_context_envelope(
+            target,
+            source_file.as_deref(),
+            &pack,
+            req.ctx.save_context,
+            Some(VerbKind::Diff),
+        )?;
+        let doc_id = crate::request_doc_id(req.file_b);
+        let val = if req.with_axes {
+            let mut v = serde_json::to_value(&res)
+                .map_err(|e| CadError::runtime(format!("Failed serializing diff result: {e}")))?;
+            attach_axis_locations_to_json_with_pack(
+                &mut v,
+                req.file_b,
+                req.layout,
+                req.auto_rotate,
+                Some(&pack),
+            )?;
+            serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
+                &v,
+                doc_id.as_deref(),
+                &envelope,
+            ))
+            .map_err(|e| CadError::runtime(format!("Failed serializing diff envelope: {e}")))?
+        } else {
+            serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
+                &res,
+                doc_id.as_deref(),
+                &envelope,
+            ))
+            .map_err(|e| CadError::runtime(format!("Failed serializing diff result: {e}")))?
+        };
         Ok((res, val))
     })
 }
@@ -2504,37 +2600,41 @@ pub fn execute_annotate(
 pub fn execute_annotate_with_status(
     req: AnnotateRequest<'_>,
 ) -> (Result<(AnnotateReviewOutcome, Value), CadError>, bool) {
-    let published = std::cell::Cell::new(false);
-    let result = with_command_context(
-        Path::new(req.file),
-        req.ctx,
-        Some(VerbKind::Annotate),
-        |_pack| {
-            let res = annotate_review_dxf_with_strict_opts(
-                req.file,
-                req.out,
-                req.notes,
-                req.include_audit,
-                req.layer,
-                req.layout,
-                req.auto_rotate,
-                req.allow_lossy_dwg,
-                req.strict_lossless,
-            )?;
-            published.set(true);
-            let val = serde_json::to_value(&res).map_err(|e| {
-                CadError::runtime(format!("Failed serializing annotate result: {e}"))
-            })?;
-            Ok((res, val))
-        },
-    )
-    .map(|(res, mut val)| {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("executed".into(), Value::Bool(true));
-        }
-        (res, val)
-    });
-    (result, published.get())
+    let mut published = false;
+    let result = (|| -> Result<(AnnotateReviewOutcome, Value), CadError> {
+        let target = Path::new(req.file);
+        let (source_file, pack) =
+            rule_pack_ctx::resolve_rule_pack_readonly(target, req.ctx.context)?;
+        let res = annotate_review_dxf_with_strict_opts(
+            req.file,
+            req.out,
+            req.notes,
+            req.include_audit,
+            req.layer,
+            req.layout,
+            req.auto_rotate,
+            req.allow_lossy_dwg,
+            req.strict_lossless,
+        )?;
+        published = true;
+        let envelope = finalize_command_context_envelope(
+            target,
+            source_file.as_deref(),
+            &pack,
+            req.ctx.save_context,
+            Some(VerbKind::Annotate),
+        )?;
+        let val = serde_json::to_value(&TypedAgentEnvelope::append_only(
+            &res,
+            Chain2 {
+                a: &envelope,
+                b: ExecutedFlag { executed: true },
+            },
+        ))
+        .map_err(|e| CadError::runtime(format!("Failed serializing annotate result: {e}")))?;
+        Ok((res, val))
+    })();
+    (result, published)
 }
 
 #[derive(Debug, Clone)]
@@ -2633,6 +2733,8 @@ impl MultiLayoutMeasureAggregator {
             layouts_data,
             total_net_area_unavailable_reason,
             total_linear_length_unavailable_reason,
+            units_source: None,
+            native: None,
         }
     }
 

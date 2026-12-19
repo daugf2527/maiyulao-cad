@@ -361,7 +361,6 @@ pub(super) fn eval_inspect_annotative_mat2d(
         entity,
         ctx.anno_active_scale_name.as_str(),
     )
-    .map(SceneMat2D::as_kernel)
 }
 
 /// Per-cell nested `XCLIP` placement via composed 2D affine matrix (`parent_mat * cell.mat4`).

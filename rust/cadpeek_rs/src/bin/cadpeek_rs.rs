@@ -14,7 +14,9 @@ mod measure_cache;
 
 use _rust_core::block_defs;
 use _rust_core::cli_schema as schema;
-use _rust_core::doc_identity::attach_agent_fields;
+use _rust_core::domains::{
+    aec, attach_axis_locations_to_json_with_pack, locate_items_with_grid, AxisGridSummary,
+};
 use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
@@ -23,7 +25,6 @@ use _rust_core::native_enablers_bridge::{
 };
 use _rust_core::project_audit::{self, ProjectAuditOptions};
 use _rust_core::rule_pack_ctx;
-use _rust_core::domains::attach_axis_locations_to_json_with_pack;
 
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
@@ -45,8 +46,10 @@ use _rust_core::scene_ir::{
 };
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::response_envelope::{
-    format_inspect_typed_value, BlockInstancesPageBody, InspectBody, InspectCliEnvelope,
-    InspectFormatOpts, QueryMapStreamingEnvelope, QueryPageBody, ResponseEnvelope,
+    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
+    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, InspectBody, InspectCliEnvelope,
+    InspectFormatOpts, MeasureFacesExtra, MultiLayoutAuditBody, QueryPageBody, RenderLabelsExtra,
+    ResponseEnvelope, TypedAgentEnvelope,
 };
 use _rust_core::{
     build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
@@ -1644,14 +1647,25 @@ fn print_inspect_streaming(
     }
 }
 
-/// Write `snapshot_version`, persist optional `save_context`, and attach query enrichment
-/// using the exact `(file, layout, auto_rotate)` scene cache key; returns this request's
-/// `doc_id` (`None` for a directory).
-fn finalize_query_json(
-    val: &mut Value,
+#[derive(serde::Serialize)]
+struct CliQueryMapExtra<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<&'a [block_defs::BlockDefinitionOut]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamic_blocks: Option<&'a [cad_enablers::DynamicBlockInstanceInfo]>,
+    #[serde(flatten)]
+    context: &'a ContextEnvelope,
+}
+
+/// Stream a JSON-shaped query result (`like_bbox` / `--layout all`) with verified
+/// `snapshot_version`, `doc_id`, live `degraded_hints`, optional `blocks`/`dynamic_blocks`,
+/// and persisted [`ContextEnvelope`] without mutating a `serde_json::Map`.
+fn print_finalized_query_value(
+    val: &Value,
+    blocks: Option<&[block_defs::BlockDefinitionOut]>,
     opts: &QueryFinalizeOpts<'_>,
     expected: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     if Path::new(opts.file).is_dir() {
         let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
             target_path: Path::new(opts.file),
@@ -1660,15 +1674,9 @@ fn finalize_query_json(
             save_context: opts.save_context,
             fields_filter: None,
         })?;
-        if let Some(obj) = val.as_object_mut() {
-            command_dispatch::merge_typed_into_map(obj, &envelope);
-        }
-        return Ok(None);
+        return print_json_pretty(&TypedAgentEnvelope::with_doc_id(val, None, &envelope));
     }
     let doc_id = _rust_core::verify_request_snapshot_version(Path::new(opts.file), expected)?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("snapshot_version".into(), json!(doc_id));
-    }
     let missing_shx: Vec<String> = val
         .get("missing_shx_fonts")
         .and_then(Value::as_array)
@@ -1684,38 +1692,18 @@ fn finalize_query_json(
         &missing_shx,
         opts,
     )?;
-    if let Some(obj) = val.as_object_mut() {
-        if let Some(db) = dyn_blocks {
-            if let Ok(v) = serde_json::to_value(&db) {
-                obj.insert("dynamic_blocks".into(), v);
-            }
-        }
-        command_dispatch::merge_typed_into_map(obj, &envelope);
-    }
-    Ok(Some(doc_id))
-}
-
-// Enrich the summary as before, but stream the original rows at the existing
-// key position. Neither the JSON tree nor the context snapshot owns the rows.
-struct ResponseRows<'a, T> {
-    summary: &'a serde_json::Map<String, Value>,
-    field: &'static str,
-    rows: &'a [T],
-}
-
-impl<T: serde::Serialize> serde::Serialize for ResponseRows<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.summary.len()))?;
-        for (key, value) in self.summary {
-            if key == self.field || (self.field == "entities" && key == "hits") {
-                map.serialize_entry(key, self.rows)?;
-            } else {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
-    }
+    print_json_pretty(
+        &TypedAgentEnvelope::with_doc_id(
+            val,
+            Some(doc_id.as_str()),
+            CliQueryMapExtra {
+                blocks,
+                dynamic_blocks: dyn_blocks.as_deref(),
+                context: &envelope,
+            },
+        )
+        .with_snapshot_version(Some(doc_id.as_str())),
+    )
 }
 
 struct QueryStreamOpts<'a> {
@@ -1729,7 +1717,7 @@ struct QueryStreamOpts<'a> {
     expected: Option<&'a str>,
 }
 
-fn print_query_entities_page<Row: serde::Serialize>(
+fn print_query_entities_page<Row: serde::Serialize + _rust_core::domains::HasAxisPoint>(
     res: &_rust_core::scene_ir::QueryResult<Row>,
     pattern: Option<&str>,
     opts: QueryStreamOpts<'_>,
@@ -1749,30 +1737,26 @@ fn print_query_entities_page<Row: serde::Serialize>(
         },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
-        let body = QueryPageBody::from_query_result(res, pattern);
-        let env = ResponseEnvelope::with_snapshot(
-            Some(doc_id.clone()),
-            Some(doc_id.clone()),
-            body,
-            envelope,
-        );
-        let mut val = serde_json::to_value(&env).map_err(|e| e.to_string())?;
-        attach_axis_locations_to_json_with_pack(
-            &mut val,
+        let grid = aec::extract_axis_grid_rs_with_pack(
             opts.file,
             ax_layout,
             ax_rotate,
             Some(opts.pack),
         )?;
-        attach_agent_fields(&mut val, Some(&doc_id));
-        return print_json_pretty(&val);
+        let annotated = locate_items_with_grid(res.entities.as_slice(), &grid);
+        let body =
+            QueryPageBody::from_query_result_mapped(res, annotated.as_slice(), pattern)
+                .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
+        let env =
+            ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
+        return print_json_pretty(&env);
     }
     let body = QueryPageBody::from_query_result(res, pattern);
     let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
     print_json_pretty(&env)
 }
 
-fn print_block_instances_page<Row: serde::Serialize>(
+fn print_block_instances_page<Row: serde::Serialize + _rust_core::domains::HasAxisPoint>(
     res: &_rust_core::scene_ir::BlockInstancesResult<Row>,
     blocks: Option<&[block_defs::BlockDefinitionOut]>,
     opts: QueryStreamOpts<'_>,
@@ -1792,24 +1776,23 @@ fn print_block_instances_page<Row: serde::Serialize>(
         },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
-        let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
-        attach_axis_locations_to_json_with_pack(
-            &mut val,
+        let grid = aec::extract_axis_grid_rs_with_pack(
             opts.file,
             ax_layout,
             ax_rotate,
             Some(opts.pack),
         )?;
-        attach_agent_fields(&mut val, Some(&doc_id));
-        let base = val.as_object().ok_or("missing query summary")?;
-        let snap = (!base.contains_key("snapshot_version")).then_some(doc_id.as_str());
-        return print_json_pretty(&QueryMapStreamingEnvelope {
-            base,
-            snapshot_version: snap,
+        let annotated = locate_items_with_grid(res.instances.as_slice(), &grid);
+        let body = BlockInstancesPageBody::from_instances_result_mapped(
+            res,
+            annotated.as_slice(),
             blocks,
-            dynamic_blocks: dyn_blocks.as_deref(),
-            context: &envelope,
-        });
+            dyn_blocks.as_deref(),
+        )
+        .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
+        let env =
+            ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
+        return print_json_pretty(&env);
     }
     let body =
         BlockInstancesPageBody::from_instances_result(res, blocks, dyn_blocks.as_deref());
@@ -1817,32 +1800,30 @@ fn print_block_instances_page<Row: serde::Serialize>(
     print_json_pretty(&env)
 }
 
-fn finalize_render_json(
-    val: &mut Value,
+/// Stream any strongly-typed render outcome directly to stdout with `doc_id`, live
+/// `degraded_hints`, and optional persisted [`ContextEnvelope`].
+fn print_render_outcome(
+    body: &impl serde::Serialize,
+    active_layout: &str,
     file: &str,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    let Some((source_file, pack, save_context)) = v7_ctx else {
-        attach_agent_fields(val, _rust_core::request_doc_id_or_derive(file).as_deref());
-        return Ok(());
+    let envelope = match v7_ctx {
+        Some((source_file, pack, save_context)) => Some(command_dispatch::finalize_render_envelope(
+            file,
+            active_layout,
+            source_file,
+            pack,
+            save_context,
+        )?),
+        None => None,
     };
-    let active_layout = val
-        .get("active_layout")
-        .and_then(Value::as_str)
-        .unwrap_or("auto")
-        .to_string();
-    let envelope = command_dispatch::finalize_render_envelope(
-        file,
-        &active_layout,
-        source_file,
-        pack,
-        save_context,
-    )?;
-    if let Some(obj) = val.as_object_mut() {
-        command_dispatch::merge_typed_into_map(obj, &envelope);
-    }
-    attach_agent_fields(val, _rust_core::request_doc_id_or_derive(file).as_deref());
-    Ok(())
+    let doc_id = _rust_core::request_doc_id_or_derive(file);
+    print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+        body,
+        doc_id.as_deref(),
+        envelope,
+    ))
 }
 
 /// The part of a version before its second '.' (`0.12.0` -> `0.12`); a version with fewer than
@@ -2171,10 +2152,7 @@ fn execute_crop_cmd(
     match command_dispatch::execute_raster_render(req)? {
         RasterRenderOutput::SplitFrames(res) => {
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-                finalize_render_json(&mut val, req.file, v7_ctx)?;
-                print_json_pretty(&val)?;
+                print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
             } else if req.split_frames_pdf {
                 println!(
                     "Split Frames PDF -> {} ({} frames, combined={:?})",
@@ -2206,23 +2184,27 @@ fn execute_crop_cmd(
         }
         RasterRenderOutput::Image(res, labels_out) => {
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing crop result: {e}"))?;
-                if let Some(ref lo) = labels_out {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert(
-                            "labels_json".into(),
-                            json!({
-                                "out_json_path": lo.out_json_path,
-                                "label_count": lo.label_count,
-                                "image_width": lo.image_width,
-                                "image_height": lo.image_height,
-                            }),
-                        );
-                    }
-                }
-                finalize_render_json(&mut val, req.file, v7_ctx)?;
-                print_json_pretty(&val)?;
+                let envelope = match v7_ctx {
+                    Some((source_file, pack, save_context)) => Some(
+                        command_dispatch::finalize_render_envelope(
+                            req.file,
+                            "auto",
+                            source_file,
+                            pack,
+                            save_context,
+                        )?,
+                    ),
+                    None => None,
+                };
+                let doc_id = _rust_core::request_doc_id_or_derive(req.file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &res,
+                    doc_id.as_deref(),
+                    Chain2 {
+                        a: RenderLabelsExtra::from_outcome(labels_out.as_ref(), false),
+                        b: envelope,
+                    },
+                ))?;
             } else {
                 println!(
                     "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
@@ -2254,10 +2236,7 @@ fn execute_pdf_cmd(
     match command_dispatch::execute_pdf_render(req)? {
         PdfRenderOutput::SplitFrames(res) => {
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing split-frames PDF: {e}"))?;
-                finalize_render_json(&mut val, req.file, v7_ctx)?;
-                print_json_pretty(&val)?;
+                print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
             } else {
                 println!(
                     "Split Frames PDF -> {} ({} frames, combined={:?})",
@@ -2275,10 +2254,7 @@ fn execute_pdf_cmd(
         }
         PdfRenderOutput::Document(res) => {
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing PDF result: {e}"))?;
-                finalize_render_json(&mut val, req.file, v7_ctx)?;
-                print_json_pretty(&val)?;
+                print_render_outcome(&res, "auto", req.file, v7_ctx)?;
             } else {
                 println!(
                     "Exported Vector PDF {} ({} pages, {:.1} KB)",
@@ -2308,10 +2284,7 @@ fn execute_svg_cmd(
 ) -> Result<(), CadError> {
     let res = command_dispatch::execute_svg_render(req)?;
     if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing SVG result: {e}"))?;
-        finalize_render_json(&mut val, req.file, v7_ctx)?;
-        print_json_pretty(&val)?;
+        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
     } else {
         println!(
             "Exported SVG {} ({}x{}, {:.1} KB, elements={}, text={}, layout={})",
@@ -2365,10 +2338,7 @@ fn execute_tile_cmd(
 ) -> Result<(), CadError> {
     let res = command_dispatch::execute_tile_render(req)?;
     if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing tile result: {e}"))?;
-        finalize_render_json(&mut val, req.file, v7_ctx)?;
-        print_json_pretty(&val)?;
+        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
     } else if let Some(ref gj) = res.geojson_path {
         println!(
             "GeoJSON [{}] -> {} (features={}, epsg={:?}, {} ms)",
@@ -2586,13 +2556,12 @@ fn run() -> Result<(), CadError> {
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             match inspect_req.target_kind() {
                 InspectTarget::SheetSetDst => {
-                    let mut val = command_dispatch::execute_inspect_dst(
+                    let val = command_dispatch::execute_inspect_dst(
                         &inspect_req,
                         source_file.as_deref(),
                         &pack,
                     )?;
                     if json {
-                        attach_agent_fields(&mut val, None);
                         print_json_pretty(&val)?;
                     } else {
                         let sheets_n = val
@@ -2606,13 +2575,12 @@ fn run() -> Result<(), CadError> {
                 InspectTarget::Directory => {
                     let out_dir = inspect_req.default_catalog_out_dir();
                     if json {
-                        let (_, mut val) = command_dispatch::execute_inspect_directory(
+                        let (_, val) = command_dispatch::execute_inspect_directory(
                             &inspect_req,
                             &out_dir,
                             source_file.as_deref(),
                             &pack,
                         )?;
-                        attach_agent_fields(&mut val, None);
                         print_json_pretty(&val)?;
                     } else {
                         execute_batch_cmd(
@@ -2648,7 +2616,7 @@ fn run() -> Result<(), CadError> {
                         None
                     };
                     let cached = load_cad_doc_cached(&file)?;
-                    let (res, mut top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+                    let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
                         &inspect_req,
                         &cached,
                         source_file.as_deref(),
@@ -2660,10 +2628,14 @@ fn run() -> Result<(), CadError> {
                             .doc_id
                             .clone()
                             .or_else(|| _rust_core::request_doc_id_or_derive(&file));
-                        attach_agent_fields(&mut top_inspect, doc_id.as_deref());
+                        let wrapped = TypedAgentEnvelope::with_doc_id(
+                            &top_inspect,
+                            doc_id.as_deref(),
+                            EmptyExtra,
+                        );
                         let cli_env = InspectCliEnvelope {
                             doc_id: doc_id.as_deref(),
-                            inspect: &top_inspect,
+                            inspect: &wrapped,
                             preview: preview_out.as_ref(),
                             elicitation: None,
                             context_applied: None,
@@ -2991,7 +2963,7 @@ fn run() -> Result<(), CadError> {
             if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
-                let mut counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&layers_parsed,&kinds,
+                let counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&layers_parsed,&kinds,
                     block.as_deref(),instances,include_occluded,group_canon)?;
                 let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
@@ -3001,17 +2973,15 @@ fn run() -> Result<(), CadError> {
                     save_context,
                     fields_filter: None,
                 })?;
-                if let Some(obj) = counts.as_object_mut() {
-                    obj.insert("snapshot_version".into(), json!(doc_id));
-                    command_dispatch::merge_typed_into_map(obj, &envelope);
-                }
-                attach_agent_fields(&mut counts, Some(&doc_id));
-                print_json_pretty(&counts)?;
+                print_json_pretty(
+                    &TypedAgentEnvelope::with_doc_id(&counts, Some(doc_id.as_str()), &envelope)
+                        .with_snapshot_version(Some(doc_id.as_str())),
+                )?;
                 return Ok(());
             }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                let mut result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
+                let result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
                 let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
                     target_path: Path::new(&file),
@@ -3020,12 +2990,10 @@ fn run() -> Result<(), CadError> {
                     save_context,
                     fields_filter: None,
                 })?;
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("snapshot_version".into(), json!(doc_id));
-                    command_dispatch::merge_typed_into_map(obj, &envelope);
-                }
-                attach_agent_fields(&mut result, Some(&doc_id));
-                print_json_pretty(&result)?;
+                print_json_pretty(
+                    &TypedAgentEnvelope::with_doc_id(&result, Some(doc_id.as_str()), &envelope)
+                        .with_snapshot_version(Some(doc_id.as_str())),
+                )?;
                 return Ok(());
             }
             // Text output has no JSON finalization step, so an explicit cursor binding is
@@ -3055,8 +3023,9 @@ fn run() -> Result<(), CadError> {
                     if with_axes {
                         attach_axis_locations_to_json_with_pack(&mut val, &file, &layout, !no_rotate, Some(&pack))?;
                     }
-                    let doc_id = finalize_query_json(
-                        &mut val,
+                    print_finalized_query_value(
+                        &val,
+                        None,
                         &QueryFinalizeOpts {
                             file: &file,
                             layout: &layout,
@@ -3068,8 +3037,6 @@ fn run() -> Result<(), CadError> {
                         },
                         snapshot_version.as_deref(),
                     )?;
-                    attach_agent_fields(&mut val, doc_id.as_deref());
-                    print_json_pretty(&val)?;
                 } else {
                     execute_match_symbol_cmd(&req, false)?;
                     if save_context {
@@ -3098,13 +3065,7 @@ fn run() -> Result<(), CadError> {
                         fields_filter: None,
                     })?;
                     if json {
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing catalog search result: {e}"))?;
-                        if let Some(obj) = val.as_object_mut() {
-                            command_dispatch::merge_typed_into_map(obj, &envelope);
-                        }
-                        attach_agent_fields(&mut val, None);
-                        print_json_pretty(&val)?;
+                        print_json_pretty(&TypedAgentEnvelope::with_doc_id(&res, None, &envelope))?;
                     } else {
                         println!(
                             "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
@@ -3149,8 +3110,9 @@ fn run() -> Result<(), CadError> {
                         );
                     }
                     if json {
-                        let doc_id = finalize_query_json(
-                            &mut val,
+                        print_finalized_query_value(
+                            &val,
+                            None,
                             &QueryFinalizeOpts {
                                 file: &file,
                                 layout: "all",
@@ -3162,8 +3124,6 @@ fn run() -> Result<(), CadError> {
                             },
                             snapshot_version.as_deref(),
                         )?;
-                        attach_agent_fields(&mut val, doc_id.as_deref());
-                        print_json_pretty(&val)?;
                     } else {
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
@@ -3262,33 +3222,20 @@ fn run() -> Result<(), CadError> {
                     } else {
                         None
                     };
-                    let doc_id = _rust_core::verify_request_snapshot_version(
-                        Path::new(&file),
+                    print_finalized_query_value(
+                        &val,
+                        blocks.as_deref(),
+                        &QueryFinalizeOpts {
+                            file: &file,
+                            layout: "all",
+                            auto_rotate: !no_rotate,
+                            instances,
+                            source_file: source_file.as_deref(),
+                            pack: &pack,
+                            save_context,
+                        },
                         snapshot_version.as_deref(),
                     )?;
-                    let (dyn_blocks, envelope) =
-                        command_dispatch::finalize_query_context_and_enrich(
-                            &[],
-                            &QueryFinalizeOpts {
-                                file: &file,
-                                layout: "all",
-                                auto_rotate: !no_rotate,
-                                instances,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
-                    attach_agent_fields(&mut val, Some(&doc_id));
-                    let base = val.as_object().ok_or("missing query summary")?;
-                    let snap = (!base.contains_key("snapshot_version")).then_some(doc_id.as_str());
-                    print_json_pretty(&QueryMapStreamingEnvelope {
-                        base,
-                        snapshot_version: snap,
-                        blocks: blocks.as_deref(),
-                        dynamic_blocks: dyn_blocks.as_deref(),
-                        context: &envelope,
-                    })?;
                 } else {
                     if save_context {
                         rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
@@ -3488,9 +3435,13 @@ fn run() -> Result<(), CadError> {
             .validate()?;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                let mut val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
-                attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                print_json_pretty(&val)?;
+                let val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
+                let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &val,
+                    doc_id.as_deref(),
+                    EmptyExtra,
+                ))?;
                 return Ok(());
             }
             let (source_file, pack) =
@@ -3501,11 +3452,9 @@ fn run() -> Result<(), CadError> {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
                 let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                let mut layout_loops = Vec::new();
                 let mut agg = _rust_core::command_dispatch::MultiLayoutMeasureAggregator::new(loops);
                 if instances && !loops {
-                    let mut val = query_layouts_paged(
+                    let val = query_layouts_paged(
                         &file, &layout_names, !no_rotate, &layers, &[], block.as_deref(),
                         None, true, false, false, offset, limit,
                         |lay| {
@@ -3515,8 +3464,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        command_dispatch::finalize_measure_value(
-                            &mut val,
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
                             &MeasureFinalizeOpts {
                                 file: &file,
                                 active_layout: Some("all"),
@@ -3529,8 +3477,18 @@ fn run() -> Result<(), CadError> {
                                 save_context,
                             },
                         )?;
-                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        print_json_pretty(&val)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        print_json_pretty(
+                            &TypedAgentEnvelope::with_doc_id(
+                                &val,
+                                doc_id.as_deref(),
+                                Chain2 {
+                                    a: &native,
+                                    b: &envelope,
+                                },
+                            )
+                            .with_context_verified(unit_from_context),
+                        )?;
                     } else {
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
@@ -3540,7 +3498,8 @@ fn run() -> Result<(), CadError> {
                             layout_names.len(), val["total"], val["offset"], val["returned"]
                         );
                     }
-                } else {
+                } else if loops {
+                    let mut layouts_data = Vec::with_capacity(layout_names.len());
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
                             &file,
@@ -3551,53 +3510,34 @@ fn run() -> Result<(), CadError> {
                             true,
                         )?;
                         let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        if loops {
-                            let mut res = extract_closed_loops_rs_with_all_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                &layers,
-                                bb_arr,
-                                min_area,
-                                !no_vertices,
-                                limit,
-                                eff_unit,
-                                eff_scale,
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            )?;
-                            agg.push_layout(lay, res.total_net_area, None);
-                            if json {
-                                layout_loops.push(std::mem::take(&mut res.loops));
-                                layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
-                            }
-                        } else {
-                            let res = stats_impl_with_all_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                layer_csv.as_deref(),
-                                bb,
-                                eff_unit,
-                                eff_scale,
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            )?;
-                            agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
-                            if json {
-                                layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
-                            }
+                        let mut res = extract_closed_loops_rs_with_all_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            &layers,
+                            bb_arr,
+                            min_area,
+                            !no_vertices,
+                            limit,
+                            eff_unit,
+                            eff_scale,
+                            include_nonplot_layers,
+                            gap_tol,
+                            include_occluded,
+                        )?;
+                        command_dispatch::apply_measure_context_verified_to_loops(
+                            &mut res,
+                            unit_from_context,
+                        );
+                        agg.push_layout(lay, res.total_net_area, None);
+                        if json {
+                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
                         }
                     }
                     let (summary_net_area, _) = agg.resolved_net_area();
                     let (summary_linear_len, _) = agg.resolved_linear_length();
-                    let mut val = agg.into_json(Vec::new());
                     if json {
-                        val["layouts_data"] = Value::Array(layouts_data);
-                        command_dispatch::finalize_measure_value(
-                            &mut val,
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
                             &MeasureFinalizeOpts {
                                 file: &file,
                                 active_layout: Some("all"),
@@ -3610,22 +3550,77 @@ fn run() -> Result<(), CadError> {
                                 save_context,
                             },
                         )?;
-                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        if loops {
-                            let summary = val.as_object().ok_or("missing measure summary")?;
-                            let layouts = val["layouts_data"].as_array()
-                                .filter(|v| v.len() == layout_loops.len())
-                                .ok_or("layout count mismatch")?;
-                            let views = layouts.iter().zip(&layout_loops)
-                                .map(|(layout, rows)| {
-                                    let summary = layout.as_object().filter(|v| v.contains_key("loops"))
-                                        .ok_or("missing loop summary")?;
-                                    Ok::<_, &str>(ResponseRows { summary, field: "loops", rows })
-                                }).collect::<Result<Vec<_>, _>>()?;
-                            print_json_pretty(&ResponseRows { summary, field: "layouts_data", rows: &views })?;
-                        } else {
-                            print_json_pretty(&val)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let body = agg
+                            .into_body(layouts_data)
+                            .with_measure_finalize(unit_from_context, Some(native));
+                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+                        print_json_pretty(&env)?;
+                    } else {
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                         }
+                        println!(
+                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
+                            layout_names.len(),
+                            summary_linear_len,
+                            summary_net_area
+                        );
+                    }
+                } else {
+                    let mut layouts_data = Vec::with_capacity(layout_names.len());
+                    for lay in &layout_names {
+                        let bb = resolve_bbox_or_norm_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            bbox.as_deref(),
+                            norm.as_deref(),
+                            true,
+                        )?;
+                        let mut res = stats_impl_with_all_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            layer_csv.as_deref(),
+                            bb,
+                            eff_unit,
+                            eff_scale,
+                            include_nonplot_layers,
+                            gap_tol,
+                            include_occluded,
+                        )?;
+                        command_dispatch::apply_measure_context_verified_to_stats(
+                            &mut res,
+                            unit_from_context,
+                        );
+                        agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
+                        if json {
+                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
+                        }
+                    }
+                    let (summary_net_area, _) = agg.resolved_net_area();
+                    let (summary_linear_len, _) = agg.resolved_linear_length();
+                    if json {
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
+                            &MeasureFinalizeOpts {
+                                file: &file,
+                                active_layout: Some("all"),
+                                unit_name: None,
+                                region_bbox: None,
+                                skip_block_enrichments: false,
+                                unit_from_context,
+                                source_file: source_file.as_deref(),
+                                pack: &pack,
+                                save_context,
+                            },
+                        )?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let body = agg
+                            .into_body(layouts_data)
+                            .with_measure_finalize(unit_from_context, Some(native));
+                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+                        print_json_pretty(&env)?;
                     } else {
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
@@ -3676,7 +3671,7 @@ fn run() -> Result<(), CadError> {
                     return Ok(());
                 }
                 if let Some(mode) = only_canon {
-                    let mut val = _rust_core::measure_only(
+                    let val = _rust_core::measure_only(
                         &file, &layout, !no_rotate, &layers, bb, eff_unit, eff_scale,
                         include_nonplot_layers, include_occluded, mode,
                     )?;
@@ -3689,8 +3684,7 @@ fn run() -> Result<(), CadError> {
                         .and_then(|u| u.get("name"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    command_dispatch::finalize_measure_value(
-                        &mut val,
+                    let (native, envelope) = command_dispatch::finalize_measure_enrichments(
                         &MeasureFinalizeOpts {
                             file: &file,
                             active_layout: active_lay.as_deref(),
@@ -3703,26 +3697,50 @@ fn run() -> Result<(), CadError> {
                             save_context,
                         },
                     )?;
-                    attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                    print_json_pretty(&val)?;
+                    let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                    print_json_pretty(
+                        &TypedAgentEnvelope::with_doc_id(
+                            &val,
+                            doc_id.as_deref(),
+                            Chain2 {
+                                a: &native,
+                                b: &envelope,
+                            },
+                        )
+                        .with_context_verified(unit_from_context),
+                    )?;
                     return Ok(());
                 }
-                let attach_faces = |val: &mut Value, active: &str| -> Result<(), String> {
-                    if line_faces || mixed_faces {
-                        use _rust_core::scene_ir::{line_faces, mixed_faces, load_or_build_scene_with_rotate};
-                        let scene = load_or_build_scene_with_rotate(&file, active, !no_rotate)?;
-                        let opts = line_faces::Options {
-                            include_nonplot_layers, include_occluded, details: loops,
-                            no_vertices, offset, limit,
-                        };
-                        if line_faces {
-                            val["line_faces"] = line_faces::report(&scene, &layers, bb_arr, &opts)?;
-                        }
-                        if mixed_faces {
-                            val["mixed_faces"] = mixed_faces::report(&scene, &layers, bb_arr, &opts)?;
-                        }
+                let build_faces = |active: &str| -> Result<MeasureFacesExtra, String> {
+                    if !line_faces && !mixed_faces {
+                        return Ok(MeasureFacesExtra::default());
                     }
-                    Ok(())
+                    use _rust_core::scene_ir::{
+                        line_faces as lf, load_or_build_scene_with_rotate, mixed_faces as mf,
+                    };
+                    let scene = load_or_build_scene_with_rotate(&file, active, !no_rotate)?;
+                    let opts = lf::Options {
+                        include_nonplot_layers,
+                        include_occluded,
+                        details: loops,
+                        no_vertices,
+                        offset,
+                        limit,
+                    };
+                    let lf_val = if line_faces {
+                        Some(lf::report(&scene, &layers, bb_arr, &opts)?)
+                    } else {
+                        None
+                    };
+                    let mf_val = if mixed_faces {
+                        Some(mf::report(&scene, &layers, bb_arr, &opts)?)
+                    } else {
+                        None
+                    };
+                    Ok(MeasureFacesExtra {
+                        line_faces: lf_val,
+                        mixed_faces: mf_val,
+                    })
                 };
                 if loops {
                     if json {
@@ -3745,7 +3763,6 @@ fn run() -> Result<(), CadError> {
                             &mut res,
                             unit_from_context,
                         );
-                        let rows = std::mem::take(&mut res.loops);
                         let (native, envelope) = command_dispatch::finalize_measure_enrichments(
                             &MeasureFinalizeOpts {
                                 file: &file,
@@ -3759,17 +3776,23 @@ fn run() -> Result<(), CadError> {
                                 save_context,
                             },
                         )?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing loops result: {e}"))?;
-                        if let Some(obj) = val.as_object_mut() {
-                            command_dispatch::merge_typed_into_map(obj, &native);
-                            command_dispatch::merge_typed_into_map(obj, &envelope);
-                        }
-                        attach_faces(&mut val, &res.active_layout)?;
-                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        let summary = val.as_object().filter(|v| v.contains_key("loops"))
-                            .ok_or("missing loop summary")?;
-                        measure_cache::output(cache, &val, &ResponseRows { summary, field: "loops", rows: &rows })?;
+                        let faces = build_faces(&res.active_layout)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let cache_summary = json!({
+                            "degraded": res.degraded,
+                            "loops_incomplete": res.loops_incomplete,
+                            "total_net_area": res.total_net_area,
+                        });
+                        let env = TypedAgentEnvelope::with_doc_id(
+                            &res,
+                            doc_id.as_deref(),
+                            Chain3 {
+                                a: &native,
+                                b: &envelope,
+                                c: &faces,
+                            },
+                        );
+                        measure_cache::output(cache, &cache_summary, &env)?;
                     } else {
                         execute_loops_cmd(
                             &LoopsRequest {
@@ -3798,13 +3821,7 @@ fn run() -> Result<(), CadError> {
                         let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
                             block.as_deref(), None, true, offset, limit)?;
                         let res = page.instances()?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing instances result: {e}"))?;
-                        if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
-                            obj.insert("layout_selection_reason".into(), json!(reason));
-                        }
-                        command_dispatch::finalize_measure_value(
-                            &mut val,
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
                             &MeasureFinalizeOpts {
                                 file: &file,
                                 active_layout: Some(&res.active_layout),
@@ -3817,8 +3834,20 @@ fn run() -> Result<(), CadError> {
                                 save_context,
                             },
                         )?;
-                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        print_json_pretty(&val)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
+                            .with_measure_meta(
+                                layout_selection_reason.as_deref(),
+                                unit_from_context,
+                                Some(&native),
+                            );
+                        let env = ResponseEnvelope::with_snapshot(
+                            doc_id,
+                            res.snapshot_version.clone(),
+                            body,
+                            envelope,
+                        );
+                        print_json_pretty(&env)?;
                     } else {
                         execute_instances_cmd_paged(
                             &file,
@@ -3870,15 +3899,23 @@ fn run() -> Result<(), CadError> {
                                 save_context,
                             },
                         )?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing stats result: {e}"))?;
-                        if let Some(obj) = val.as_object_mut() {
-                            command_dispatch::merge_typed_into_map(obj, &native);
-                            command_dispatch::merge_typed_into_map(obj, &envelope);
-                        }
-                        attach_faces(&mut val, &res.active_layout)?;
-                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        measure_cache::output(cache, &val, &val)?;
+                        let faces = build_faces(&res.active_layout)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let cache_summary = json!({
+                            "degraded": res.degraded,
+                            "loops_incomplete": res.loops_incomplete,
+                            "total_net_area": res.total_net_area,
+                        });
+                        let env = TypedAgentEnvelope::with_doc_id(
+                            &res,
+                            doc_id.as_deref(),
+                            Chain3 {
+                                a: &native,
+                                b: &envelope,
+                                c: &faces,
+                            },
+                        );
+                        measure_cache::output(cache, &cache_summary, &env)?;
                     } else {
                         execute_stats_cmd(
                             &StatsRequest {
@@ -3985,9 +4022,13 @@ fn run() -> Result<(), CadError> {
             if route == RenderRoute::Source {
                 let id = source.expect("route Source");
                 use _rust_core::scene_ir::source::{run, Action};
-                let mut val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
-                attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                print_json_pretty(&val)?;
+                let val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
+                let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &val,
+                    doc_id.as_deref(),
+                    EmptyExtra,
+                ))?;
                 return Ok(());
             }
             let (source_file, pack) =
@@ -3998,10 +4039,7 @@ fn run() -> Result<(), CadError> {
                 RenderRoute::Preview => {
                     let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
                     if json {
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
-                        finalize_render_json(&mut val, &file, v7_ctx)?;
-                        print_json_pretty(&val)?;
+                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
                     } else {
                         println!(
                             "Preview extracted [{}]: {} ({:.2} KB)",
@@ -4064,10 +4102,7 @@ fn run() -> Result<(), CadError> {
                         grid,
                     )?;
                     if json {
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?;
-                        finalize_render_json(&mut val, &file, v7_ctx)?;
-                        print_json_pretty(&val)?;
+                        print_render_outcome(&res, &res.active_layout, &file, v7_ctx)?;
                     } else {
                         println!(
                             "SplitFrames CAD [{}]: {} frames -> {:?}",
@@ -4110,10 +4145,7 @@ fn run() -> Result<(), CadError> {
                         None,
                     )?;
                     if json {
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
-                        finalize_render_json(&mut val, &file, v7_ctx)?;
-                        print_json_pretty(&val)?;
+                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
                     } else {
                         println!(
                             "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
@@ -4474,7 +4506,7 @@ fn run() -> Result<(), CadError> {
             if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
                 project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
-                let mut val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
+                let val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
                 let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
                     target_path: Path::new(&file),
                     source_file: source_file.as_deref(),
@@ -4482,12 +4514,8 @@ fn run() -> Result<(), CadError> {
                     save_context,
                     fields_filter: None,
                 })?;
-                if let Some(obj) = val.as_object_mut() {
-                    command_dispatch::merge_typed_into_map(obj, &envelope);
-                }
                 if json {
-                    attach_agent_fields(&mut val, None);
-                    print_json_pretty(&val)?;
+                    print_json_pretty(&TypedAgentEnvelope::with_doc_id(&val, None, &envelope))?;
                 } else {
                     println!(
                         "ProjectGraph Audit: {} | sheets={} | contradictions={} | dangling_callouts={}",
@@ -4540,9 +4568,8 @@ fn run() -> Result<(), CadError> {
                         total_anomalies += res.dim_anomalies.len();
                         total_anchor_anomalies += res.dim_anchor_anomalies_total;
                         total_chain_anomalies += res.dim_chain_anomalies_total;
-                        let mut built = command_dispatch::build_audit_layout_value(
+                        let prepared = command_dispatch::prepare_audit_layout(
                             &res,
-                            &health,
                             &AuditLayoutBuildOpts {
                                 file: &file,
                                 layout: lay,
@@ -4554,48 +4581,75 @@ fn run() -> Result<(), CadError> {
                                 pack: &pack,
                             },
                         )?;
-                        command_dispatch::attach_audit_axes_if_requested(
-                            &mut built.val,
-                            with_axes,
-                            built.axis_grid.as_ref(),
-                            &file,
-                            lay,
-                            !no_rotate,
-                            &pack,
-                        )?;
-                        agg_metrics.merge_from(&built.metrics);
-                        if primary_signals.is_none() {
-                            primary_signals = Some(built.signals);
+                        if json {
+                            let (item_grid, axis_summary) =
+                                command_dispatch::resolve_audit_axis_grid(
+                                    with_axes,
+                                    &prepared.domain_result,
+                                    &file,
+                                    lay,
+                                    !no_rotate,
+                                    &pack,
+                                )?;
+                            let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                                res: &res,
+                                health: &health,
+                                domain: &eff_domain,
+                                domain_payload: &prepared.domain_result.payload,
+                                extra_degraded_reasons: &prepared
+                                    .domain_result
+                                    .extra_degraded_reasons,
+                                max_anomalies: None,
+                                item_axis_grid: item_grid.as_deref(),
+                                axis_grid_summary: axis_summary,
+                                native: None,
+                                context: None,
+                                line_faces: None,
+                            });
+                            layouts_data.push(
+                                serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
+                                    .map_err(|e| {
+                                        CadError::runtime(format!(
+                                            "Failed serializing layout audit result: {e}"
+                                        ))
+                                    })?,
+                            );
                         }
-                        layouts_data.push(built.val);
+                        agg_metrics.merge_from(&prepared.metrics);
+                        if primary_signals.is_none() {
+                            primary_signals = Some(prepared.signals);
+                        }
                     }
-                    let mut out_val = json!({
-                        "ok": true,
-                        "multi_layout": true,
-                        "active_layout": "all",
-                        "layout_count": layouts_data.len(),
-                        "domain": eff_domain,
-                        "total_dims": total_dims,
-                        "dim_anomalies_total": total_anomalies,
-                        "dim_anchor_anomalies_total": total_anchor_anomalies,
-                        "dim_chain_anomalies_total": total_chain_anomalies,
-                        "layouts_data": layouts_data,
-                    });
-                    let signals = primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(&file));
-                    if let Some(obj) = out_val.as_object_mut() {
-                        command_dispatch::attach_audit_enablers_and_envelope(
-                            obj,
-                            &file,
-                            &signals,
-                            &agg_metrics,
-                            &native_opts,
-                            &env_opts,
-                            json,
-                        )?;
-                    }
+                    let signals =
+                        primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(&file));
+                    let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
+                        &file,
+                        &signals,
+                        &agg_metrics,
+                        &native_opts,
+                        &env_opts,
+                        json,
+                    )?;
                     if json {
-                        attach_agent_fields(&mut out_val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                        print_json_pretty(&out_val)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let multi_body = MultiLayoutAuditBody {
+                            multi_layout: true,
+                            active_layout: "all",
+                            layout_count: layouts_data.len(),
+                            domain: &eff_domain,
+                            total_dims,
+                            dim_anomalies_total: total_anomalies,
+                            dim_anchor_anomalies_total: total_anchor_anomalies,
+                            dim_chain_anomalies_total: total_chain_anomalies,
+                            layouts_data,
+                            native: Some(&native),
+                        };
+                        let env = ResponseEnvelope::with_context(
+                            doc_id,
+                            multi_body,
+                            envelope.unwrap_or_default(),
+                        );
+                        print_json_pretty(&env)?;
                     } else {
                         println!(
                             "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={} | anchor_anomalies={} | chain_anomalies={}",
@@ -4606,16 +4660,22 @@ fn run() -> Result<(), CadError> {
                             total_anchor_anomalies,
                             total_chain_anomalies
                         );
-                        if let Some(sa) = out_val.get("standards_audit") {
-                            println!("  [STANDARDS] {sa}");
+                        if let Some(ref sa) = native.standards_audit {
+                            if let Ok(v) = serde_json::to_value(sa) {
+                                println!("  [STANDARDS] {v}");
+                            }
                         }
-                        if let Some(ls) = out_val.get("layer_state_audit") {
-                            println!("  [LAYER-STATE] {ls}");
+                        if let Some(ref ls) = native.layer_state_audit {
+                            if let Ok(v) = serde_json::to_value(ls) {
+                                println!("  [LAYER-STATE] {v}");
+                            }
                         }
-                        if let Some(lp) = out_val.get("lisp_probe") {
-                            println!("  [LISP] {lp}");
+                        if let Some(ref lp) = native.lisp_probe {
+                            if let Ok(v) = serde_json::to_value(lp) {
+                                println!("  [LISP] {v}");
+                            }
                         }
-                        if let Some(ap) = out_val.get("accore_plugin") {
+                        if let Some(ref ap) = native.accore_plugin {
                             println!("  [ACCORE] {ap}");
                         }
                     }
@@ -4643,9 +4703,8 @@ fn run() -> Result<(), CadError> {
                         || lisp.is_some()
                         || accore_plugin.is_some();
                     if json || has_native_flags {
-                        let mut built = command_dispatch::build_audit_layout_value(
+                        let prepared = command_dispatch::prepare_audit_layout(
                             &res,
-                            &health,
                             &AuditLayoutBuildOpts {
                                 file: &file,
                                 layout: &eff_audit_layout,
@@ -4657,34 +4716,56 @@ fn run() -> Result<(), CadError> {
                                 pack: &pack,
                             },
                         )?;
-                        if let Some(obj) = built.val.as_object_mut() {
-                            command_dispatch::attach_audit_enablers_and_envelope(
-                                obj,
+                        let (native, envelope) =
+                            command_dispatch::build_audit_enablers_and_envelope(
                                 &file,
-                                &built.signals,
-                                &built.metrics,
+                                &prepared.signals,
+                                &prepared.metrics,
                                 &native_opts,
                                 &env_opts,
                                 json,
                             )?;
-                        }
                         if json {
-                            command_dispatch::attach_audit_axes_if_requested(
-                                &mut built.val,
-                                with_axes,
-                                built.axis_grid.as_ref(),
-                                &file,
-                                &eff_audit_layout,
-                                !no_rotate,
-                                &pack,
-                            )?;
-                            if line_faces {
-                                use _rust_core::scene_ir::{line_faces, load_or_build_scene_with_rotate};
-                                let scene = load_or_build_scene_with_rotate(&file, &eff_audit_layout, !no_rotate)?;
-                                built.val["line_faces"] = line_faces::report(&scene, &layers, bbox_arr, &Default::default())?;
-                            }
-                            attach_agent_fields(&mut built.val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                            print_json_pretty(&built.val)?;
+                            let (item_grid, axis_summary) =
+                                command_dispatch::resolve_audit_axis_grid(
+                                    with_axes,
+                                    &prepared.domain_result,
+                                    &file,
+                                    &eff_audit_layout,
+                                    !no_rotate,
+                                    &pack,
+                                )?;
+                            let line_faces_val = if line_faces {
+                                use _rust_core::scene_ir::{
+                                    line_faces as lf, load_or_build_scene_with_rotate,
+                                };
+                                let scene = load_or_build_scene_with_rotate(
+                                    &file,
+                                    &eff_audit_layout,
+                                    !no_rotate,
+                                )?;
+                                Some(lf::report(&scene, &layers, bbox_arr, &Default::default())?)
+                            } else {
+                                None
+                            };
+                            let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                            let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                                res: &res,
+                                health: &health,
+                                domain: &eff_domain,
+                                domain_payload: &prepared.domain_result.payload,
+                                extra_degraded_reasons: &prepared
+                                    .domain_result
+                                    .extra_degraded_reasons,
+                                max_anomalies: None,
+                                item_axis_grid: item_grid.as_deref(),
+                                axis_grid_summary: axis_summary,
+                                native: Some(&native),
+                                context: envelope.as_ref(),
+                                line_faces: line_faces_val,
+                            });
+                            let env = ResponseEnvelope::new(doc_id, body);
+                            print_json_pretty(&env)?;
                         } else {
                             println!(
                                 "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
@@ -4705,16 +4786,22 @@ fn run() -> Result<(), CadError> {
                                 res.overlay_shapes_count,
                                 res.total_net_area_cad
                             );
-                            if let Some(sa) = built.val.get("standards_audit") {
-                                println!("  [STANDARDS] {sa}");
+                            if let Some(ref sa) = native.standards_audit {
+                                if let Ok(v) = serde_json::to_value(sa) {
+                                    println!("  [STANDARDS] {v}");
+                                }
                             }
-                            if let Some(ls) = built.val.get("layer_state_audit") {
-                                println!("  [LAYER-STATE] {ls}");
+                            if let Some(ref ls) = native.layer_state_audit {
+                                if let Ok(v) = serde_json::to_value(ls) {
+                                    println!("  [LAYER-STATE] {v}");
+                                }
                             }
-                            if let Some(lp) = built.val.get("lisp_probe") {
-                                println!("  [LISP] {lp}");
+                            if let Some(ref lp) = native.lisp_probe {
+                                if let Ok(v) = serde_json::to_value(lp) {
+                                    println!("  [LISP] {v}");
+                                }
                             }
-                            if let Some(ap) = built.val.get("accore_plugin") {
+                            if let Some(ref ap) = native.accore_plugin {
                                 println!("  [ACCORE] {ap}");
                             }
                         }
