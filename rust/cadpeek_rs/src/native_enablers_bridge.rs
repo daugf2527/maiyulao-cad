@@ -16,7 +16,7 @@ use cad_enablers::{
     inspect_vertical_classes, list_document_scales, run_db_integrity_audit, run_smart_block_count,
     run_smart_block_count_in_area, AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport,
     DocumentUpstreamMetadata, DuplicateBlockAnomaly, DynamicBomVariant, EvaluatedFieldEntry,
-    VbaProjectAuditSummary, VerticalClassesReport,
+    UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
 };
 use cad_sidecar::{
     detect_exploded_stroke_text, eval_autolisp, ExplodedStrokeDiagnosis, RecoveredVirtualText,
@@ -78,7 +78,7 @@ pub struct InspectNativeEnrichments {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_object_enablers: Option<DocumentEnablersReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub underlays_and_gis: Option<Value>,
+    pub underlays_and_gis: Option<UnderlaysAndGisReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layer_states: Option<Vec<LayerStateSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,17 +221,15 @@ pub fn build_inspect_native_enrichments(
     }
 
     if wants("underlays_and_gis") {
-        let ug = extract_underlays_and_gis(doc);
-        if let Ok(mut v) = serde_json::to_value(&ug) {
-            let has_geodata =
-                crate::tiles::normalize_underlays_geodata_json(doc, opts.dwg_path, &mut v);
-            if !ug.underlays.is_empty()
-                || has_geodata
-                || !ug.object_data_tables.is_empty()
-                || !ug.object_data_records.is_empty()
-            {
-                out.underlays_and_gis = Some(v);
-            }
+        let mut ug = extract_underlays_and_gis(doc);
+        let has_geodata =
+            crate::tiles::normalize_underlays_geodata(doc, opts.dwg_path, &mut ug);
+        if !ug.underlays.is_empty()
+            || has_geodata
+            || !ug.object_data_tables.is_empty()
+            || !ug.object_data_records.is_empty()
+        {
+            out.underlays_and_gis = Some(ug);
         }
     }
 

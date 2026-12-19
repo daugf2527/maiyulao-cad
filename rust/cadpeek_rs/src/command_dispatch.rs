@@ -52,11 +52,15 @@ use crate::svg_labels::{export_svg_with_font, LabelsExportOutcome, SvgExportOutc
 use crate::symbol_match::{match_symbol_file_paged_rs, SymbolMatchPage};
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, GcpPoint, TilePyramidOutcome};
 use crate::topology::{diff_impl_opts_with_theme, AuditOutcome, DiffOutcome};
+use crate::json_projection;
+use crate::response_envelope::{
+    format_inspect_typed_value, InspectFormatOpts, MultiLayoutInspectBody, MultiLayoutMeasureBody,
+    ResponseEnvelope,
+};
 use crate::{
-    attach_frames_to_inspect_obj, build_layer_states, format_inspect_obj_value,
-    inspect_for_output_with_aliases, list_target_layouts_for_all, load_cad_doc_cached,
-    project_audit, resolve_measure_layout_with_reason, rule_pack_ctx, stats_impl_with_all_opts,
-    CachedCadDoc, InspectOutput, InspectOutputOpts,
+    build_layer_states, inspect_for_output_with_aliases, list_target_layouts_for_all,
+    load_cad_doc_cached, project_audit, resolve_measure_layout_with_reason, rule_pack_ctx,
+    stats_impl_with_all_opts, CachedCadDoc, InspectOutput, InspectOutputOpts,
 };
 
 pub const DEFAULT_INSPECT_MAX_TEXTS: usize = 80;
@@ -406,16 +410,19 @@ pub fn inspect_single_layout_base_with_pack(
         },
     )?;
     let texts_len = res.texts.len();
-    let mut val = format_inspect_obj_value(
+    let val = format_inspect_typed_value(
         &res,
-        req.fields,
-        req.full,
-        req.max_texts,
-        req.include_entities,
+        res.doc_id.clone(),
+        &InspectFormatOpts {
+            frames_out: frames.as_ref(),
+            fields: req.fields,
+            full: req.full,
+            max_texts: req.max_texts,
+            include_entities: req.include_entities,
+            native: None,
+        },
+        ContextEnvelope::default(),
     );
-    if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
-        attach_frames_to_inspect_obj(obj, fr);
-    }
     Ok((val, texts_len))
 }
 
@@ -443,7 +450,7 @@ pub fn inspect_single_layout_enriched(
             tb_aliases,
         },
     )?;
-    let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
+    let fields_set = json_projection::parse_fields_set(req.fields);
     let file_path = Path::new(req.file);
     let signals = SceneSummarySignals::from_inspect(Some(file_path), &res, frames.as_ref());
     let native = native_enablers_bridge::build_inspect_native_enrichments(
@@ -468,22 +475,21 @@ pub fn inspect_single_layout_enriched(
         },
     )?;
 
-    let mut val = format_inspect_obj_value(
+    let mut val = format_inspect_typed_value(
         &res,
-        req.fields,
-        req.full,
-        req.max_texts,
-        req.include_entities,
+        res.doc_id.clone(),
+        &InspectFormatOpts {
+            frames_out: frames.as_ref(),
+            fields: req.fields,
+            full: req.full,
+            max_texts: req.max_texts,
+            include_entities: req.include_entities,
+            native: Some(&native),
+        },
+        envelope,
     );
-    if let Some(obj) = val.as_object_mut() {
-        if let Some(fr) = frames.as_ref() {
-            attach_frames_to_inspect_obj(obj, fr);
-        }
-        merge_typed_into_map(obj, &native);
-        merge_typed_into_map(obj, &envelope);
-        if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-            crate::apply_inspect_token_budget(obj, bt, req.file);
-        }
+    if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
+        json_projection::apply_token_budget(&mut val, bt, req.file, false);
     }
     Ok(val)
 }
@@ -507,13 +513,11 @@ pub fn inspect_all_layouts_base_with_pack(
     Ok((res0, top_obj))
 }
 
-/// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
-/// CLI and MCP build identical strongly-typed [`SceneSummarySignals`] from the first layout.
-pub fn inspect_all_layouts_with_frames_and_pack(
+fn inspect_all_layouts_parts(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
-) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
+) -> Result<(InspectOutput, Option<FramesOutput>, Vec<Value>), CadError> {
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
     let mut primary_res: Option<InspectOutput> = None;
@@ -533,16 +537,17 @@ pub fn inspect_all_layouts_with_frames_and_pack(
                 tb_aliases: tb_aliases.clone(),
             },
         )?;
-        let mut obj_val = format_inspect_obj_value(
+        let obj_val = format_inspect_typed_value(
             &res,
+            frames.as_ref(),
+            res.doc_id.clone(),
             req.fields,
             req.full,
             req.max_texts,
             req.include_entities,
+            None,
+            ContextEnvelope::default(),
         );
-        if let (Some(fr), Some(m)) = (frames.as_ref(), obj_val.as_object_mut()) {
-            attach_frames_to_inspect_obj(m, fr);
-        }
         if primary_res.is_none() {
             primary_res = Some(res);
             primary_frames = frames;
@@ -550,13 +555,29 @@ pub fn inspect_all_layouts_with_frames_and_pack(
         layouts_inspected.push(obj_val);
     }
     let res0 = primary_res.ok_or_else(|| CadError::empty_drawing("no inspectable layouts found"))?;
-    let top_obj = json!({
-        "ok": true,
-        "multi_layout": true,
-        "active_layout": "all",
-        "layout_count": layouts_inspected.len(),
-        "layouts_inspected": layouts_inspected,
-    });
+    Ok((res0, primary_frames, layouts_inspected))
+}
+
+/// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
+/// CLI and MCP build identical strongly-typed [`SceneSummarySignals`] from the first layout.
+pub fn inspect_all_layouts_with_frames_and_pack(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    pack: Option<&RulePack>,
+) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
+    let (res0, primary_frames, layouts_inspected) = inspect_all_layouts_parts(req, cached, pack)?;
+    let env = ResponseEnvelope::new(
+        res0.doc_id.clone(),
+        MultiLayoutInspectBody {
+            multi_layout: true,
+            active_layout: "all",
+            layout_count: layouts_inspected.len(),
+            layouts_inspected,
+            native: None,
+        },
+    );
+    let top_obj = serde_json::to_value(&env)
+        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout inspect: {e}")))?;
     Ok((res0, primary_frames, top_obj))
 }
 
@@ -570,11 +591,11 @@ pub fn inspect_all_layouts_enriched(
     pack: &RulePack,
     include_json_enrichments: bool,
 ) -> Result<(InspectOutput, Value), CadError> {
-    let (primary_res, primary_frames, mut top_val) =
-        inspect_all_layouts_with_frames_and_pack(req, cached, Some(pack))?;
+    let (primary_res, primary_frames, layouts_inspected) =
+        inspect_all_layouts_parts(req, cached, Some(pack))?;
     let file_path = Path::new(req.file);
-    let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
-    if include_json_enrichments {
+    let fields_set = json_projection::parse_fields_set(req.fields);
+    let (native, envelope) = if include_json_enrichments {
         let signals = SceneSummarySignals::from_inspect(
             Some(file_path),
             &primary_res,
@@ -601,17 +622,28 @@ pub fn inspect_all_layouts_enriched(
                 fields_filter: fields_set.as_ref(),
             },
         )?;
-        if let Some(top_obj) = top_val.as_object_mut() {
-            merge_typed_into_map(top_obj, &native);
-            merge_typed_into_map(top_obj, &envelope);
+        (Some(native), envelope)
+    } else {
+        if req.ctx.save_context {
+            rule_pack_ctx::persist_rule_pack_context(file_path, pack)?;
         }
-    } else if req.ctx.save_context {
-        rule_pack_ctx::persist_rule_pack_context(file_path, pack)?;
-    }
-    if let Some(bt) = req.budget_tokens {
-        if let Some(top_obj) = top_val.as_object_mut() {
-            crate::apply_multi_layout_inspect_token_budget(top_obj, bt, req.file);
-        }
+        (None, ContextEnvelope::default())
+    };
+    let env = ResponseEnvelope::with_context(
+        primary_res.doc_id.clone(),
+        MultiLayoutInspectBody {
+            multi_layout: true,
+            active_layout: "all",
+            layout_count: layouts_inspected.len(),
+            layouts_inspected,
+            native,
+        },
+        envelope,
+    );
+    let mut top_val = serde_json::to_value(&env)
+        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout inspect: {e}")))?;
+    if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
+        json_projection::apply_token_budget(&mut top_val, bt, req.file, true);
     }
     Ok((primary_res, top_val))
 }
@@ -654,8 +686,6 @@ pub fn execute_inspect_directory(
         req.max_files,
     )?;
     batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
-    let mut val = serde_json::to_value(&batch_res)
-        .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
     let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
         target_path: Path::new(req.file),
         source_file,
@@ -663,9 +693,11 @@ pub fn execute_inspect_directory(
         save_context: req.ctx.save_context,
         fields_filter: None,
     })?;
-    if let Some(obj) = val.as_object_mut() {
-        merge_typed_into_map(obj, &envelope);
-    }
+    let val = serde_json::to_value(&WithTypedEnvelope {
+        body: &batch_res,
+        envelope: &envelope,
+    })
+    .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
     Ok((batch_res, val))
 }
 
@@ -2272,21 +2304,24 @@ pub struct AxesRequest<'a> {
 }
 
 pub fn execute_axes(req: AxesRequest<'_>) -> Result<(AxisGrid, Option<AxisLocation>, Value), CadError> {
+    #[derive(Serialize)]
+    struct AxisGridWithLocated<'a> {
+        #[serde(flatten)]
+        grid: &'a AxisGrid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        located: Option<&'a AxisLocation>,
+    }
+
     let ((grid, located), val) =
         with_command_context(Path::new(req.file), req.ctx, None, |pack| {
             let grid =
                 aec::extract_axis_grid_rs_with_pack(req.file, req.layout, req.auto_rotate, Some(pack))?;
             let located = req.locate.and_then(|(x, y)| grid.locate_point(x, y));
-            let mut val = serde_json::to_value(&grid)
-                .map_err(|e| CadError::runtime(format!("Failed serializing axis grid: {e}")))?;
-            if let Some(ref loc) = located {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "located".into(),
-                        serde_json::to_value(loc).unwrap_or(json!(null)),
-                    );
-                }
-            }
+            let val = serde_json::to_value(&AxisGridWithLocated {
+                grid: &grid,
+                located: located.as_ref(),
+            })
+            .map_err(|e| CadError::runtime(format!("Failed serializing axis grid: {e}")))?;
             Ok(((grid, located), val))
         })?;
     Ok((grid, located, val))
@@ -2583,33 +2618,25 @@ impl MultiLayoutMeasureAggregator {
         }
     }
 
-    pub fn into_json(self, layouts_data: Vec<Value>) -> Value {
-        let (total_net_area, net_reason) = self.resolved_net_area();
-        let (total_linear_length, len_reason) = self.resolved_linear_length();
-        let mut val = json!({
-            "ok": true,
-            "multi_layout": true,
-            "active_layout": "all",
-            "layout_count": self.layout_count,
-            "total_net_area": total_net_area,
-            "total_linear_length": total_linear_length,
-            "layouts_data": layouts_data,
-        });
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(reason) = net_reason {
-                obj.insert(
-                    "total_net_area_unavailable_reason".to_string(),
-                    Value::String(reason.to_string()),
-                );
-            }
-            if let Some(reason) = len_reason {
-                obj.insert(
-                    "total_linear_length_unavailable_reason".to_string(),
-                    Value::String(reason.to_string()),
-                );
-            }
+    pub fn into_body<L: Serialize>(self, layouts_data: Vec<L>) -> MultiLayoutMeasureBody<L> {
+        let (total_net_area, total_net_area_unavailable_reason) = self.resolved_net_area();
+        let (total_linear_length, total_linear_length_unavailable_reason) =
+            self.resolved_linear_length();
+        MultiLayoutMeasureBody {
+            multi_layout: true,
+            active_layout: "all",
+            layout_count: self.layout_count,
+            total_net_area,
+            total_linear_length,
+            layouts_data,
+            total_net_area_unavailable_reason,
+            total_linear_length_unavailable_reason,
         }
-        val
+    }
+
+    pub fn into_json(self, layouts_data: Vec<Value>) -> Value {
+        serde_json::to_value(ResponseEnvelope::new(None, self.into_body(layouts_data)))
+            .unwrap_or_else(|_| json!({}))
     }
 }
 

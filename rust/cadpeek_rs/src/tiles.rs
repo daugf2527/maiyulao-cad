@@ -843,13 +843,13 @@ fn extract_geodata_with_georss(
     (None, None)
 }
 
-/// Normalize `underlays_and_gis.geodata` JSON summaries across `AcDbGeoData` v1/v2/v3
+/// Normalize `underlays_and_gis.geodata` summaries across `AcDbGeoData` v1/v2/v3
 /// (bridging `301`/`303`/`304`, WKT1/WKT2/CS-Map EPSG lookup, v1 mesh-safe unit `north_direction`,
 /// and `40`/`46`/`91` unit scale fallbacks) so `inspect` agrees 100% with `tiles`.
-pub(crate) fn normalize_underlays_geodata_json(
+pub(crate) fn normalize_underlays_geodata(
     doc: &CadDocument,
     raw_path: Option<&Path>,
-    val: &mut serde_json::Value,
+    report: &mut cad_enablers::UnderlaysAndGisReport,
 ) -> bool {
     let mut geo_objs: Vec<(acadrust::Handle, &acadrust::objects::GeoData)> = doc
         .objects
@@ -868,17 +868,7 @@ pub(crate) fn normalize_underlays_geodata_json(
         None
     };
 
-    let Some(root) = val.as_object_mut() else {
-        return false;
-    };
-    let arr = root
-        .entry("geodata".to_string())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let Some(items) = arr.as_array_mut() else {
-        return false;
-    };
-
-    if items.is_empty() {
+    if report.geodata.is_empty() {
         if let Some(raw) = raw_dxf_scan {
             let info = build_geodata_info(raw.clone(), "dxf_raw_scan");
             let (_, _, _, canonical_def) =
@@ -893,30 +883,36 @@ pub(crate) fn normalize_underlays_geodata_json(
                 .atan2(info.north_direction[1])
                 .to_degrees()
                 .rem_euclid(360.0);
-            items.push(serde_json::json!({
-                "handle": if raw.handle_hex.is_empty() { "0".to_string() } else { raw.handle_hex },
-                "version": raw.version,
-                "coordinate_type": raw.coordinate_type,
-                "coordinate_type_name": coord_type_name,
-                "design_point": info.design_point,
-                "reference_point": info.reference_point,
-                "north_direction": info.north_direction,
-                "north_angle_deg": north_angle_deg,
-                "horizontal_unit_scale": info.scale_factor,
-                "vertical_unit_scale": raw.vertical_scale_factor,
-                "coordinate_system_definition": canonical_def,
-                "epsg_code": info.epsg,
-                "crs_id": info.crs_name,
-                "crs_name": info.crs_name,
-                "datum_id": if raw.datum_303.trim().is_empty() { serde_json::Value::Null } else { serde_json::json!(raw.datum_303.trim()) },
-                "projection": serde_json::Value::Null,
-                "crs_units": serde_json::Value::Null,
-            }));
+            let datum_id = (!raw.datum_303.trim().is_empty())
+                .then(|| raw.datum_303.trim().to_string());
+            report.geodata.push(cad_enablers::GeoDataSummary {
+                handle: if raw.handle_hex.is_empty() {
+                    "0".to_string()
+                } else {
+                    raw.handle_hex
+                },
+                version: raw.version,
+                coordinate_type: raw.coordinate_type,
+                coordinate_type_name: coord_type_name.to_string(),
+                design_point: info.design_point,
+                reference_point: info.reference_point,
+                north_direction: info.north_direction,
+                north_angle_deg,
+                horizontal_unit_scale: info.scale_factor,
+                vertical_unit_scale: raw.vertical_scale_factor,
+                coordinate_system_definition: canonical_def,
+                epsg_code: info.epsg,
+                crs_id: info.crs_name.clone(),
+                crs_name: info.crs_name,
+                datum_id,
+                projection: None,
+                crs_units: None,
+            });
         }
-        return !items.is_empty();
+        return !report.geodata.is_empty();
     }
 
-    for (idx, item) in items.iter_mut().enumerate() {
+    for (idx, item) in report.geodata.iter_mut().enumerate() {
         let Some((_, g)) = geo_objs.get(idx).copied() else {
             continue;
         };
@@ -928,49 +924,48 @@ pub(crate) fn normalize_underlays_geodata_json(
             .atan2(info.north_direction[1])
             .to_degrees()
             .rem_euclid(360.0);
-        if let Some(obj) = item.as_object_mut() {
-            obj.insert("reference_point".into(), serde_json::json!(info.reference_point));
-            obj.insert("north_direction".into(), serde_json::json!(info.north_direction));
-            obj.insert("north_angle_deg".into(), serde_json::json!(north_angle_deg));
-            obj.insert("horizontal_unit_scale".into(), serde_json::json!(info.scale_factor));
-            if !canonical_def.trim().is_empty() {
-                obj.insert(
-                    "coordinate_system_definition".into(),
-                    serde_json::json!(canonical_def),
-                );
-            }
-            if let Some(ep) = info.epsg {
-                obj.insert("epsg_code".into(), serde_json::json!(ep));
-            }
-            if obj.get("crs_name").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
-                if let Some(ref name) = info.crs_name {
-                    obj.insert("crs_name".into(), serde_json::json!(name));
-                }
-            }
-            if obj.get("crs_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
-                let cid = if !g.coordinate_system_definition.trim().is_empty()
-                    && !g.coordinate_system_definition.contains('<')
-                    && !g.coordinate_system_definition.contains('[')
-                {
-                    Some(g.coordinate_system_definition.trim().to_string())
-                } else {
-                    info.crs_name.clone()
-                };
-                if let Some(cid) = cid {
-                    obj.insert("crs_id".into(), serde_json::json!(cid));
-                }
-            }
-            if obj.get("datum_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty())
-                && !g.coordinate_system_datum.trim().is_empty()
-            {
-                obj.insert(
-                    "datum_id".into(),
-                    serde_json::json!(g.coordinate_system_datum.trim()),
-                );
+        item.reference_point = info.reference_point;
+        item.north_direction = info.north_direction;
+        item.north_angle_deg = north_angle_deg;
+        item.horizontal_unit_scale = info.scale_factor;
+        if !canonical_def.trim().is_empty() {
+            item.coordinate_system_definition = canonical_def;
+        }
+        if let Some(ep) = info.epsg {
+            item.epsg_code = Some(ep);
+        }
+        if item
+            .crs_name
+            .as_deref()
+            .map_or(true, |s| s.trim().is_empty())
+        {
+            if let Some(ref name) = info.crs_name {
+                item.crs_name = Some(name.clone());
             }
         }
+        if item.crs_id.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            let cid = if !g.coordinate_system_definition.trim().is_empty()
+                && !g.coordinate_system_definition.contains('<')
+                && !g.coordinate_system_definition.contains('[')
+            {
+                Some(g.coordinate_system_definition.trim().to_string())
+            } else {
+                info.crs_name.clone()
+            };
+            if let Some(cid) = cid {
+                item.crs_id = Some(cid);
+            }
+        }
+        if item
+            .datum_id
+            .as_deref()
+            .map_or(true, |s| s.trim().is_empty())
+            && !g.coordinate_system_datum.trim().is_empty()
+        {
+            item.datum_id = Some(g.coordinate_system_datum.trim().to_string());
+        }
     }
-    !items.is_empty()
+    !report.geodata.is_empty()
 }
 
 /// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
@@ -3582,17 +3577,19 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         truncated_segment_features: None,
     };
 
-    let portable = portable_tile_outcome(&outcome);
-    let mut tilemap_val = serde_json::to_value(&portable)
-        .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-    if let Some(obj) = tilemap_val.as_object_mut() {
-        obj.insert(
-            "tiles_index".to_string(),
-            serde_json::to_value(&tiles_index)
-                .map_err(|e| format!("serialize tiles_index failed: {e}"))?,
-        );
+    #[derive(Serialize)]
+    struct TilemapFile<'a> {
+        #[serde(flatten)]
+        portable: &'a TilePyramidOutcome,
+        tiles_index: &'a [TileLabelEntry],
     }
-    let json_text = serde_json::to_string_pretty(&tilemap_val)
+
+    let portable = portable_tile_outcome(&outcome);
+    let tilemap = TilemapFile {
+        portable: &portable,
+        tiles_index: &tiles_index,
+    };
+    let json_text = serde_json::to_string_pretty(&tilemap)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
     crate::cache_version::check_cancelled()?;
     fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;

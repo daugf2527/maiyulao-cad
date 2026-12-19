@@ -184,19 +184,7 @@ pub fn inspect_doc_rs(
 }
 
 /// Parse an optional comma-separated `--fields` list into a lookup set.
-pub fn parse_fields_set(fields: Option<&str>) -> Option<HashSet<String>> {
-    let raw = fields?;
-    let set: HashSet<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if set.is_empty() {
-        None
-    } else {
-        Some(set)
-    }
-}
+pub use crate::json_projection::parse_fields_set;
 
 pub fn inspect_doc_rs_with_opts(
     path_str: &str,
@@ -785,44 +773,9 @@ fn inspect_with_rows(
     })
 }
 
-pub fn truncate_json_array(val: Option<&mut serde_json::Value>, cap: usize) -> (usize, bool) {
-    let Some(serde_json::Value::Array(arr)) = val else {
-        return (0, false);
-    };
-    let total = arr.len();
-    if total > cap {
-        arr.truncate(cap);
-        (total, true)
-    } else {
-        (total, false)
-    }
-}
+pub use crate::json_projection::truncate_json_array;
 
-struct CountingWriter(usize);
-
-impl std::io::Write for CountingWriter {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    #[inline]
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Zero-allocation serialized JSON byte length measurement (replaces `serde_json::to_string(v).len()`).
-#[inline]
-fn json_byte_len<T: serde::Serialize + ?Sized>(val: &T) -> usize {
-    let mut cw = CountingWriter(0);
-    if serde_json::to_writer(&mut cw, val).is_ok() {
-        cw.0
-    } else {
-        0
-    }
-}
-
+/// Compatibility wrapper delegating to [`crate::response_envelope::format_inspect_typed_value`].
 pub fn format_inspect_obj_value(
     res: &InspectOutput,
     fields: Option<&str>,
@@ -830,175 +783,30 @@ pub fn format_inspect_obj_value(
     max_texts: usize,
     include_entities: bool,
 ) -> serde_json::Value {
-    // Build common small projections directly, preserving mandatory counts and truncation flags.
-    // Unknown or richer fields use the normal serializer to retain the exact public schema.
-    if let Some(wanted) = parse_fields_set(fields) {
-        if wanted.iter().all(|key| matches!(key.as_str(),
-            "bbox" | "sheet_bbox" | "extents_bbox" | "active_layout" | "visible_entities"
-            | "texts" | "dims" | "frames" | "entity_rows" | "title_block" | "grid_tables"
-            | "design_notes" | "native_tables" | "callout_clusters"))
-        {
-            let cap = if full { usize::MAX } else { max_texts };
-            let mut value = serde_json::json!({
-                "ok": true,
-                "texts_total": res.texts.len(), "texts_truncated": res.texts.len() > cap,
-                "dims_total": res.dims.len(), "dims_truncated": res.dims.len() > cap,
-                "callout_clusters_total": res.callout_clusters.len(),
-                "callout_clusters_truncated": res.callout_clusters.len() > cap,
-                "entity_rows_total": res.entity_rows_total, "grid_tables_total": res.grid_tables_total,
-                "grid_tables_truncated": res.grid_tables_truncated, "stitched_tokens_total": res.stitched_tokens_total,
-            });
-            macro_rules! project {
-                ($key:ident, $expr:expr) => {
-                    if wanted.contains(stringify!($key)) {
-                        value[stringify!($key)] = serde_json::json!($expr);
-                    }
-                };
-            }
-            project!(bbox, res.bbox);
-            if res.sheet_bbox.is_some() { project!(sheet_bbox, res.sheet_bbox); }
-            if res.extents_bbox.is_some() { project!(extents_bbox, res.extents_bbox); }
-            project!(active_layout, res.active_layout);
-            project!(visible_entities, res.visible_entities);
-            project!(texts, &res.texts[..res.texts.len().min(cap)]);
-            project!(dims, &res.dims[..res.dims.len().min(cap)]);
-            project!(callout_clusters, &res.callout_clusters[..res.callout_clusters.len().min(cap)]);
-            project!(title_block, res.title_block);
-            project!(grid_tables, res.grid_tables);
-            project!(native_tables, res.native_tables);
-            project!(design_notes, res.design_notes);
-            if include_entities { project!(entity_rows, res.entity_rows); }
-            return value;
-        }
-    }
-    let mut val = serde_json::to_value(res).unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("ok".into(), serde_json::Value::Bool(true));
-        let entity_rows_total = res.entity_rows_total;
-        let entity_rows_omitted = !include_entities;
-        if include_entities {
-            obj.insert("entity_rows".into(), serde_json::json!(res.entity_rows));
-        }
-        if full {
-            obj.insert("summary_mode".into(), serde_json::Value::Bool(false));
-            obj.insert("texts_total".into(), serde_json::json!(res.texts.len()));
-            obj.insert("texts_truncated".into(), serde_json::Value::Bool(false));
-            obj.insert("dims_total".into(), serde_json::json!(res.dims.len()));
-            obj.insert("dims_truncated".into(), serde_json::Value::Bool(false));
-            obj.insert(
-                "callout_clusters_total".into(),
-                serde_json::json!(res.callout_clusters.len()),
-            );
-            obj.insert(
-                "callout_clusters_truncated".into(),
-                serde_json::Value::Bool(false),
-            );
-            obj.insert(
-                "entity_rows_total".into(),
-                serde_json::json!(entity_rows_total),
-            );
-            obj.insert(
-                "entity_rows_omitted".into(),
-                serde_json::Value::Bool(entity_rows_omitted),
-            );
-        } else {
-            let (texts_total, texts_truncated) =
-                truncate_json_array(obj.get_mut("texts"), max_texts);
-            let (dims_total, dims_truncated) =
-                truncate_json_array(obj.get_mut("dims"), max_texts);
-            let (callout_clusters_total, callout_clusters_truncated) =
-                truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
-
-            obj.insert("summary_mode".into(), serde_json::Value::Bool(true));
-            obj.insert("texts_total".into(), serde_json::json!(texts_total));
-            obj.insert("texts_truncated".into(), serde_json::Value::Bool(texts_truncated));
-            obj.insert("dims_total".into(), serde_json::json!(dims_total));
-            obj.insert("dims_truncated".into(), serde_json::Value::Bool(dims_truncated));
-            obj.insert(
-                "callout_clusters_total".into(),
-                serde_json::json!(callout_clusters_total),
-            );
-            obj.insert(
-                "callout_clusters_truncated".into(),
-                serde_json::Value::Bool(callout_clusters_truncated),
-            );
-            obj.insert(
-                "entity_rows_total".into(),
-                serde_json::json!(entity_rows_total),
-            );
-            obj.insert(
-                "entity_rows_omitted".into(),
-                serde_json::Value::Bool(entity_rows_omitted),
-            );
-            let query_hint = "Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval.";
-            if texts_truncated {
-                let hint = format!(
-                    "Text summary capped at {max_texts} of {texts_total} texts. \
-                     Use --max-texts / max_texts or --full / full to lift the summary cap. \
-                     For paged text retrieval, query ANY_TEXT in the same layout from offset=0 \
-                     and follow next_offset. {query_hint}"
-                );
-                // Show the notice before the compact JSON's potentially large text array.
-                let texts_pos = obj.keys().position(|key| key == "texts").unwrap_or(obj.len());
-                obj.shift_insert(texts_pos, "hint".into(), serde_json::Value::String(hint));
-            } else {
-                obj.insert("hint".into(), serde_json::Value::String(query_hint.to_owned()));
-            }
-        }
-        if let Some(csv) = fields {
-            let wanted: HashSet<&str> = csv
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !wanted.is_empty() {
-                let keep_degraded =
-                    wanted.contains("degraded_reasons") || wanted.contains("degraded_hints");
-                obj.retain(|k, _| {
-                    k == "ok"
-                        || k == "doc_id"
-                        || k.ends_with("_truncated")
-                        || k.ends_with("_total")
-                        || wanted.contains(k.as_str())
-                        || (keep_degraded && (k == "degraded_reasons" || k == "degraded_hints"))
-                });
-            }
-        }
-    }
-    val
+    crate::response_envelope::format_inspect_typed_value(
+        res,
+        res.doc_id.clone(),
+        &crate::response_envelope::InspectFormatOpts {
+            frames_out: None,
+            fields,
+            full,
+            max_texts,
+            include_entities,
+            native: None,
+        },
+        crate::elicitation_eval::ContextEnvelope::default(),
+    )
 }
 
+/// Compatibility helper attaching a typed [`crate::response_envelope::InspectFramesSection`]
+/// (and merging `frames.degradation` into `degraded_reasons`) onto an existing inspect JSON map.
 pub fn attach_frames_to_inspect_obj(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     fr: &batch_frames::FramesOutput,
 ) {
     obj.insert("multi_frame".into(), serde_json::Value::Bool(fr.frame_count > 1));
-    let mut frames_map = serde_json::Map::new();
-    frames_map.insert("frame_count".into(), serde_json::json!(fr.frame_count));
-    frames_map.insert(
-        "total_frames_detected".into(),
-        serde_json::json!(fr.total_frames_detected),
-    );
-    frames_map.insert(
-        "frames_truncated".into(),
-        serde_json::json!(fr.frames_truncated),
-    );
-    if fr.sub_views_truncated {
-        frames_map.insert("sub_views_truncated".into(), serde_json::json!(true));
-    }
-    if fr.total_sub_views_detected > 0 {
-        frames_map.insert(
-            "total_sub_views_detected".into(),
-            serde_json::json!(fr.total_sub_views_detected),
-        );
-    }
     if fr.degradation.degraded {
-        frames_map.insert("degraded".into(), serde_json::json!(true));
-        frames_map.insert(
-            "degraded_reasons".into(),
-            serde_json::json!(fr.degradation.degraded_reasons),
-        );
-        obj.insert("degraded".into(), serde_json::json!(true));
+        obj.insert("degraded".into(), serde_json::Value::Bool(true));
         let entry = obj
             .entry("degraded_reasons")
             .or_insert_with(|| serde_json::json!([]));
@@ -1013,527 +821,36 @@ pub fn attach_frames_to_inspect_obj(
             crate::agent_hints::attach_degraded_hints_map(obj);
         }
     }
-    frames_map.insert("frames".into(), serde_json::json!(fr.frames));
-    obj.insert("frames".into(), serde_json::Value::Object(frames_map));
+    let section = crate::response_envelope::InspectFramesSection::from_frames(fr);
+    obj.insert(
+        "frames".into(),
+        serde_json::to_value(&section).unwrap_or_else(|_| serde_json::json!({})),
+    );
     if !fr.sub_views.is_empty() {
         obj.insert("sub_views".into(), serde_json::json!(fr.sub_views));
     }
 }
 
-// Recovery hints are copyable across shells. Only print conventional layout
-// names literally; uncommon names need the user's shell-specific quoting.
-fn inspect_recovery_layout_arg(layout: &str) -> String {
-    if !layout.starts_with('-')
-        && layout.chars().all(|c| {
-            c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '(' | ')' | '\'')
-        })
-    {
-        format!(" --layout \"{layout}\"")
-    } else {
-        " --layout \"REPLACE WITH EXACT LAYOUT NAME\"".to_string()
-    }
-}
-
-/// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON object without altering
-/// default JSON field types when `--budget-tokens` is omitted. Prunes in reverse agent priority:
-/// duplicate frame payloads / dynamic_fields -> dims -> texts -> callouts/verticals -> tables ->
-/// design_notes, always preserving `title_block`, bboxes, `degraded_reasons`, `calibrated_scale`,
-/// `other_layouts`, and lossless `retrieval_hints`.
+/// Compatibility wrapper delegating to [`crate::json_projection::apply_inspect_token_budget_map`].
 pub fn apply_inspect_token_budget(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     budget_tokens: usize,
     file_hint: &str,
 ) {
-    if budget_tokens == 0 {
-        return;
-    }
-    // Explicit-layout recovery must not switch to the default tab. Leave auto
-    // recovery alone: auto Model may also collect certain paper-layout fields.
-    let explicit_layout = obj.get("layout_selection_reason").and_then(serde_json::Value::as_str)
-        == Some("explicit_arg");
-    let layout_arg = obj
-        .get("active_layout")
-        .filter(|_| explicit_layout)
-        .and_then(serde_json::Value::as_str)
-        .filter(|layout| !layout.is_empty() && !layout.eq_ignore_ascii_case("all"))
-        .map_or_else(String::new, inspect_recovery_layout_arg);
-    let max_bytes = budget_tokens.saturating_mul(4).max(1024);
-    let cur_len = |m: &serde_json::Map<String, serde_json::Value>| -> usize {
-        json_byte_len(m)
-    };
-    if cur_len(obj) <= max_bytes {
-        return;
-    }
-
-    let mut pruned: Vec<String> = Vec::new();
-    let mut hints: BTreeMap<String, String> = BTreeMap::new();
-
-    // Step 1: Drop redundant copies inside frames[] (preserving design_note_indices & compact frame meta)
-    // and dynamic_fields.
-    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-        if let Some(arr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-            let mut stripped_notes = false;
-            let mut stripped_tb = false;
-            for f in arr.iter_mut() {
-                if let Some(fm) = f.as_object_mut() {
-                    if fm.remove("design_notes").is_some() {
-                        stripped_notes = true;
-                    }
-                    if fm.remove("matched_title_block").is_some() {
-                        stripped_tb = true;
-                    }
-                }
-            }
-            if stripped_notes {
-                pruned.push("frames[].design_notes".to_string());
-                hints.insert(
-                    "frames[].design_notes".to_string(),
-                    "Use top-level design_notes indexed by frames[].design_note_indices".to_string(),
-                );
-            }
-            if stripped_tb {
-                pruned.push("frames[].matched_title_block".to_string());
-            }
-        }
-    }
-    if cur_len(obj) > max_bytes {
-        if obj
-            .get("dynamic_fields")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| !a.is_empty())
-        {
-            obj.insert("dynamic_fields".into(), serde_json::json!([]));
-            pruned.push("dynamic_fields".to_string());
-        }
-    }
-
-    // Step 2: Progressively prune bulky arrays (including ole_tables) -> design_notes
-    let steps: &[(&str, &str, Option<&str>)] = &[
-        (
-            "ole_tables",
-            "",
-            Some("inspect \"{file}\" --fields ole_tables --full --json"),
-        ),
-        ("stitched_tables", "", None),
-        ("diagonal_headers", "", None),
-        (
-            "dims",
-            "dims_truncated",
-            Some("query \"{file}\" --type DIMENSION --offset 0 --limit 200 --json"),
-        ),
-        (
-            "texts",
-            "texts_truncated",
-            Some("query \"{file}\" --type ANY_TEXT --offset 0 --limit 200 --json"),
-        ),
-        ("callout_clusters", "callout_clusters_truncated", None),
-        ("vertical_labels", "", None),
-        (
-            "native_tables",
-            "",
-            Some("query \"{file}\" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"),
-        ),
-        (
-            "grid_tables",
-            "grid_tables_truncated",
-            Some("inspect \"{file}\" --fields grid_tables --full --json"),
-        ),
-        (
-            "design_notes",
-            "",
-            Some("inspect \"{file}\" --fields design_notes --full --json"),
-        ),
-    ];
-
-    // Track live native_tables length so frames[].table_indices (which packs
-    // `0..native_len` followed by `native_len + grid_idx`) stays synchronized and
-    // free of dangling indices when native_tables or grid_tables are pruned (#7.3).
-    let mut cur_native_len = obj
-        .get("native_tables")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    for &(field, trunc_flag, hint_tpl) in steps {
-        if cur_len(obj) <= max_bytes {
-            break;
-        }
-        let cur_n = obj
-            .get(field)
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if cur_n == 0 {
-            continue;
-        }
-        // First try halving down to a small preview (min 5), then empty if still over budget.
-        for &target in &[cur_n / 3, 5usize, 0usize] {
-            if cur_len(obj) <= max_bytes {
-                break;
-            }
-            if target < cur_n {
-                if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
-                    arr.truncate(target);
-                }
-                if field == "native_tables" {
-                    let prev_native_len = cur_native_len;
-                    cur_native_len = target;
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("table_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    let mut remapped = Vec::with_capacity(idxs.len());
-                                    for v in idxs.iter() {
-                                        if let Some(idx_u64) = v.as_u64() {
-                                            let idx = idx_u64 as usize;
-                                            if idx < prev_native_len {
-                                                if idx < target {
-                                                    remapped.push(serde_json::json!(idx));
-                                                }
-                                            } else {
-                                                let grid_idx = idx - prev_native_len;
-                                                remapped.push(serde_json::json!(target + grid_idx));
-                                            }
-                                        }
-                                    }
-                                    *idxs = remapped;
-                                }
-                            }
-                        }
-                    }
-                } else if field == "grid_tables" {
-                    let native_len = cur_native_len;
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("table_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    idxs.retain(|v| {
-                                        v.as_u64().is_some_and(|idx_u64| {
-                                            let idx = idx_u64 as usize;
-                                            idx < native_len || (idx - native_len) < target
-                                        })
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else if field == "design_notes" {
-                    // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("design_note_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    idxs.retain(|v| {
-                                        v.as_u64().is_some_and(|idx| (idx as usize) < target)
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if target == 0 {
-                        hints.insert(
-                            "frames[].design_notes".to_string(),
-                            format!(
-                                "maiyulao-cad inspect \"{file_hint}\" --fields design_notes --full --json"
-                            ),
-                        );
-                    }
-                }
-                if !trunc_flag.is_empty() {
-                    obj.insert(trunc_flag.into(), serde_json::Value::Bool(true));
-                }
-                if !pruned.iter().any(|p| p == field) {
-                    pruned.push(field.to_string());
-                }
-                if let Some(tpl) = hint_tpl {
-                    hints.insert(
-                        field.to_string(),
-                        format!("maiyulao-cad {}{layout_arg}", tpl.replace("{file}", file_hint)),
-                    );
-                }
-            }
-        }
-    }
-
-    // Step 3: If still over budget, prune optional v7 enrichments, secondary count maps, and bulky raw title_block arrays
-    // while strictly preserving title_block structured fields, bboxes, degraded_reasons, calibrated_scale,
-    // and interactive elicitation/context_applied contracts.
-    for opt_field in [
-        "dynamic_blocks",
-        "evaluated_fields",
-        "vertical_classes",
-        "annotative_scale",
-        "exploded_stroke_text",
-        "upstream_metadata",
-        "vba_scan",
-        "underlays",
-        "context_applied",
-    ] {
-        if cur_len(obj) <= max_bytes {
-            break;
-        }
-        if obj.shift_remove(opt_field).is_some() {
-            pruned.push(opt_field.to_string());
-        }
-    }
-    // Never silently drop `"elicitation"` under tight token budgets; instead compact it to
-    // `{compact, question_ids, recommended}` (~120 bytes) so the agent still knows which
-    // ambiguities need confirmation while honoring `--budget-tokens`.
-    if cur_len(obj) > max_bytes {
-        if let Some(questions) = obj
-            .get("elicitation")
-            .and_then(|e| e.get("questions"))
-            .and_then(|q| q.as_array())
-        {
-            let mut ids = Vec::with_capacity(questions.len());
-            let mut rec = serde_json::Map::new();
-            for q in questions {
-                if let Some(id) = q.get("id").and_then(|v| v.as_str()) {
-                    ids.push(serde_json::Value::String(id.to_string()));
-                    if let Some(val) = q
-                        .get("recommended_option")
-                        .and_then(|r| r.get("value"))
-                        .cloned()
-                    {
-                        rec.insert(id.to_string(), val);
-                    }
-                }
-            }
-            obj.insert(
-                "elicitation".into(),
-                serde_json::json!({
-                    "compact": true,
-                    "question_ids": ids,
-                    "recommended": rec,
-                }),
-            );
-            pruned.push("elicitation_details".to_string());
-        }
-    }
-    for map_field in ["layers_counts", "aci_counts", "entity_types"] {
-        if cur_len(obj) <= max_bytes {
-            break;
-        }
-        if obj
-            .get(map_field)
-            .and_then(|v| v.as_object())
-            .is_some_and(|m| !m.is_empty())
-        {
-            obj.insert(map_field.into(), serde_json::json!({}));
-            pruned.push(map_field.to_string());
-        }
-    }
-    for sub in ["raw_rows", "title_block_raw_cells", "grid"] {
-        if cur_len(obj) <= max_bytes {
-            break;
-        }
-        if let Some(tb_obj) = obj.get_mut("title_block").and_then(|v| v.as_object_mut()) {
-            if tb_obj
-                .get(sub)
-                .and_then(|v| v.as_array())
-                .is_some_and(|a| !a.is_empty())
-            {
-                tb_obj.insert(sub.into(), serde_json::json!([]));
-                pruned.push(format!("title_block.{sub}"));
-            }
-        }
-    }
-    if cur_len(obj) > max_bytes {
-        if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-            if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-                let mut stripped_sv = false;
-                for f in farr.iter_mut() {
-                    if let Some(fm) = f.as_object_mut() {
-                        if fm
-                            .get("sub_views")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|a| !a.is_empty())
-                        {
-                            fm.insert("sub_views".into(), serde_json::json!([]));
-                            stripped_sv = true;
-                        }
-                    }
-                }
-                if stripped_sv {
-                    pruned.push("frames[].sub_views".to_string());
-                }
-            }
-        }
-    }
-
-    // Step 4: If still over max_bytes, compact zero-information boilerplate / empty secondary containers
-    // while strictly preserving core agent invariants:
-    // (`ok`, `doc_id`, `active_layout`, `bbox`, `sheet_bbox`, `extents_bbox`, `title_block`,
-    //  `degraded`, `degraded_reasons`, `needs_oda_fallback`, `calibrated_scale`, `other_layouts`,
-    //  `frames`, `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
-    const PROTECTED_KEYS: &[&str] = &[
-        "ok",
-        "doc_id",
-        "multi_layout",
-        "layout_count",
-        "layouts_inspected",
-        "active_layout",
-        "bbox",
-        "sheet_bbox",
-        "extents_bbox",
-        "title_block",
-        "degraded",
-        "degraded_reasons",
-        "degraded_hints",
-        "needs_oda_fallback",
-        "calibrated_scale",
-        "other_layouts",
-        "frames",
-        "design_notes",
-        "budget_tokens",
-        "budget_pruned",
-        "retrieval_hints",
-    ];
-    if cur_len(obj) > max_bytes {
-        // 4a. Drop redundant boilerplate / duplicate diagnostics
-        for drop_k in ["hint", "warning_samples", "warning_counts", "layouts"] {
-            if cur_len(obj) <= max_bytes {
-                break;
-            }
-            if obj.shift_remove(drop_k).is_some() {
-                pruned.push(drop_k.to_string());
-            }
-        }
-    }
-    if cur_len(obj) > max_bytes {
-        // 4b. Drop empty arrays/objects/nulls on non-protected secondary fields
-        let empty_keys: Vec<String> = obj
-            .iter()
-            .filter(|(k, v)| {
-                !PROTECTED_KEYS.contains(&k.as_str())
-                    && (v.is_null()
-                        || v.as_array().is_some_and(|a| a.is_empty())
-                        || v.as_object().is_some_and(|m| m.is_empty()))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in empty_keys {
-            if cur_len(obj) <= max_bytes {
-                break;
-            }
-            obj.shift_remove(&k);
-        }
-    }
-    if cur_len(obj) > max_bytes {
-        // 4c. Drop redundant zero/false auxiliary flags on non-protected fields
-        let zero_keys: Vec<String> = obj
-            .iter()
-            .filter(|(k, v)| {
-                !PROTECTED_KEYS.contains(&k.as_str())
-                    && (v.as_bool() == Some(false) || v.as_u64() == Some(0))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in zero_keys {
-            if cur_len(obj) <= max_bytes {
-                break;
-            }
-            obj.shift_remove(&k);
-        }
-    }
-    if cur_len(obj) > max_bytes {
-        // 4d. Compact verbose `probe` sub-object to non-zero diagnostics + version/size
-        if let Some(probe_obj) = obj.get_mut("probe").and_then(|v| v.as_object_mut()) {
-            probe_obj.retain(|k, v| {
-                matches!(k.as_str(), "version_code" | "file_size_bytes")
-                    || v.as_bool() == Some(true)
-                    || v.as_u64().is_some_and(|n| n > 0)
-                    || v.as_array().is_some_and(|a| !a.is_empty())
-            });
-        }
-    }
-
-    if !pruned.is_empty() {
-        obj.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
-        obj.insert("budget_pruned".into(), serde_json::json!(pruned));
-        if !hints.is_empty() {
-            // Keep lossless retrieval hints compact so metadata itself never blows the budget
-            let hints_val = serde_json::json!(hints);
-            let hints_bytes = serde_json::to_string(&hints_val).map(|s| s.len()).unwrap_or(0);
-            if cur_len(obj).saturating_add(hints_bytes) <= max_bytes {
-                obj.insert("retrieval_hints".into(), hints_val);
-            } else {
-                let short_file = Path::new(file_hint)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(file_hint);
-                let fields_csv: Vec<&str> = hints
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|k| !k.contains('['))
-                    .collect();
-                let mut compact_hints = BTreeMap::new();
-                if !fields_csv.is_empty() {
-                    compact_hints.insert(
-                        "reload".to_string(),
-                        format!(
-                            "inspect \"{short_file}\" --fields {} --full --json{layout_arg}",
-                            fields_csv.join(",")
-                        ),
-                    );
-                } else if let Some((k, v)) = hints.into_iter().next() {
-                    compact_hints.insert(k, v);
-                }
-                obj.insert("retrieval_hints".into(), serde_json::json!(compact_hints));
-            }
-        }
-    }
+    crate::json_projection::apply_inspect_token_budget_map(obj, budget_tokens, file_hint);
 }
 
-/// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
-/// (`layouts_inspected` + top-level document enrichments such as `evaluated_fields`,
-/// `dynamic_blocks`, `upstream_metadata`) so CLI and MCP stay structurally identical and bounded.
+/// Compatibility wrapper delegating to [`crate::json_projection::apply_multi_layout_token_budget_map`].
 pub fn apply_multi_layout_inspect_token_budget(
     root_inspect: &mut serde_json::Map<String, serde_json::Value>,
     budget_tokens: usize,
     file_hint: &str,
 ) {
-    if budget_tokens == 0 {
-        return;
-    }
-    let max_bytes = budget_tokens.saturating_mul(4).max(1024);
-    if json_byte_len(root_inspect) <= max_bytes {
-        return;
-    }
-    // 1. Prune top-level bulky enrichments first so layouts keep as much room as possible.
-    apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
-    if json_byte_len(root_inspect) <= max_bytes {
-        return;
-    }
-    // 2. Fairly split remaining budget across each inspected layout without a 512-token floor.
-    if let Some(arr) = root_inspect
-        .get_mut("layouts_inspected")
-        .and_then(|v| v.as_array_mut())
-    {
-        let n = arr.len().max(1);
-        let per = (budget_tokens / n).max(64);
-        for item in arr.iter_mut() {
-            if let Some(m) = item.as_object_mut() {
-                apply_inspect_token_budget(m, per, file_hint);
-            }
-        }
-    }
-    // 3. Final pass on root to ensure top-level `budget_tokens` reflects the overall constraint.
-    if json_byte_len(root_inspect) > max_bytes {
-        apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
-    }
+    crate::json_projection::apply_multi_layout_token_budget_map(
+        root_inspect,
+        budget_tokens,
+        file_hint,
+    );
 }
 
 pub(crate) fn is_single_numeric_token_char(s: &str) -> bool {

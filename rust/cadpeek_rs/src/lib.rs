@@ -32,6 +32,7 @@ pub(crate) mod hatch_table;
 pub mod drawing;
 mod writeback;
 pub mod health_annotate;
+pub mod json_projection;
 pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
@@ -39,6 +40,7 @@ pub mod project_audit;
 pub mod protocol;
 mod presentation;
 pub mod render;
+pub mod response_envelope;
 pub mod rich_ir;
 pub mod rule_pack_ctx;
 pub mod runtime_report;
@@ -118,7 +120,12 @@ pub(crate) use geometry_core::*;
 pub use geometry_core::{ocs_xy, ocs_to_wcs_xy, dxftype_name, collect_layouts, layout_entities, list_target_layouts_for_all, list_target_layouts_for_all_file, resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason, detect_ucs_deg, eval_spline_2d, BBoxDict, LayoutSummary, TextItem};
 pub(crate) mod dimensions_scale;
 pub(crate) use dimensions_scale::*;
-pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};
+pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, EntityRow, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};
+pub use json_projection::{apply_token_budget, project_fields};
+pub use response_envelope::{
+    BlockInstancesPageBody, InspectBody, InspectCliEnvelope, InspectFramesSection,
+    MultiLayoutInspectBody, MultiLayoutMeasureBody, QueryPageBody, ResponseEnvelope,
+};
 pub(crate) mod inspect_engine;
 pub(crate) use inspect_engine::*;
 pub use inspect_engine::{inspect_for_output, inspect_for_output_scoped, inspect_for_output_with_aliases, InspectOutputOpts, inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, inspect_doc_rs_with_aliases, parse_fields_set, truncate_json_array, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget, apply_multi_layout_inspect_token_budget};

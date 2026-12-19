@@ -27,7 +27,7 @@ use _rust_core::domains::attach_axis_locations_to_json_with_pack;
 
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
-    search_dir_or_catalog_rs, FramesOutput,
+    search_dir_or_catalog_rs,
 };
 use _rust_core::command_dispatch::{
     self, AuditLayoutBuildOpts, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
@@ -45,12 +45,16 @@ use _rust_core::scene_ir::{
 };
 use _rust_core::symbol_match::match_symbol_file_paged_rs;
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
+use _rust_core::response_envelope::{
+    format_inspect_typed_value, BlockInstancesPageBody, InspectBody, InspectCliEnvelope,
+    InspectFormatOpts, QueryMapStreamingEnvelope, QueryPageBody, ResponseEnvelope,
+};
 use _rust_core::{
-    attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
-    inspect_for_output_with_aliases, list_target_layouts_for_all_file,
-    load_cad_doc_cached, load_cad_doc_cached_with_hit, maybe_trim_heap,
-    resolve_measure_layout_with_reason, search_file_rs_filtered_paged, stats_impl_with_all_opts,
-    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
+    build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
+    list_target_layouts_for_all_file, load_cad_doc_cached, load_cad_doc_cached_with_hit,
+    maybe_trim_heap, resolve_measure_layout_with_reason, search_file_rs_filtered_paged,
+    stats_impl_with_all_opts, InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
+    BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
 use clap::{Args, Parser, Subcommand};
@@ -158,7 +162,6 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
     Ok(())
 }
-use serde::Serialize;
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::collections::HashSet;
@@ -1548,6 +1551,7 @@ fn parse_csv_list(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn format_inspect_json(
     res: &InspectOutput,
     preview_out: Option<&RenderOutcome>,
@@ -1556,11 +1560,27 @@ fn format_inspect_json(
     include_entities: bool,
     max_texts: usize,
 ) -> Value {
-    let val = format_inspect_obj_value(res, fields, full, max_texts, include_entities);
-    json!({
-        "inspect": val,
-        "preview": preview_out,
+    let val = format_inspect_typed_value(
+        res,
+        res.doc_id.clone(),
+        &InspectFormatOpts {
+            frames_out: None,
+            fields,
+            full,
+            max_texts,
+            include_entities,
+            native: None,
+        },
+        ContextEnvelope::default(),
+    );
+    serde_json::to_value(InspectCliEnvelope {
+        doc_id: res.doc_id.as_deref(),
+        inspect: &val,
+        preview: preview_out,
+        elicitation: None,
+        context_applied: None,
     })
+    .unwrap_or_else(|_| json!({}))
 }
 
 #[cfg(test)]
@@ -1595,92 +1615,34 @@ fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
     writer.flush().map_err(|e| format!("json flush: {e}"))
 }
 
-fn print_inspect_full_streaming(
+fn print_inspect_streaming(
     res: &InspectOutput,
     preview_out: Option<&RenderOutcome>,
-    frames_out: Option<&FramesOutput>,
-    native: InspectNativeEnrichments,
+    doc_id: Option<String>,
+    opts: &InspectFormatOpts<'_>,
     envelope: ContextEnvelope,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct FramesSection {
-        frame_count: usize,
-        total_frames_detected: usize,
-        frames_truncated: bool,
-        frames: Value,
-    }
-
-    #[derive(Serialize)]
-    struct InspectFullInner<'a> {
-        #[serde(flatten)]
-        base: &'a InspectOutput,
-        summary_mode: bool,
-        texts_total: usize,
-        texts_truncated: bool,
-        dims_total: usize,
-        dims_truncated: bool,
-        callout_clusters_total: usize,
-        callout_clusters_truncated: bool,
-        entity_rows_total: usize,
-        entity_rows_omitted: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        multi_frame: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        frames: Option<FramesSection>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sub_views: Option<Value>,
-        #[serde(flatten)]
-        native: InspectNativeEnrichments,
-        #[serde(flatten)]
-        envelope: &'a ContextEnvelope,
-    }
-
-    // Typed streaming output cannot go through attach_agent_fields: the inner doc_id comes
-    // from the InspectOutput field and the envelope mirrors it first, as attach places it.
-    #[derive(Serialize)]
-    struct InspectFullEnvelope<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        doc_id: Option<&'a str>,
-        inspect: InspectFullInner<'a>,
-        preview: Option<&'a RenderOutcome>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        elicitation: Option<&'a cad_plugin_api::ElicitationEnvelope>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        context_applied: Option<&'a rule_pack_ctx::ContextAppliedOut>,
-    }
-
-    let inner = InspectFullInner {
-        base: res,
-        summary_mode: false,
-        texts_total: res.texts.len(),
-        texts_truncated: false,
-        dims_total: res.dims.len(),
-        dims_truncated: false,
-        callout_clusters_total: res.callout_clusters.len(),
-        callout_clusters_truncated: false,
-        entity_rows_total: res.entity_rows_total,
-        entity_rows_omitted: true,
-        multi_frame: frames_out.map(|fr| fr.frame_count > 1),
-        frames: frames_out.map(|fr| FramesSection {
-            frame_count: fr.frame_count,
-            total_frames_detected: fr.total_frames_detected,
-            frames_truncated: fr.frames_truncated,
-            frames: serde_json::to_value(&fr.frames).unwrap_or(Value::Null),
-        }),
-        sub_views: frames_out
-            .filter(|fr| !fr.sub_views.is_empty())
-            .and_then(|fr| serde_json::to_value(&fr.sub_views).ok()),
-        native,
-        envelope: &envelope,
-    };
-    let env = InspectFullEnvelope {
-        doc_id: res.doc_id.as_deref(),
-        inspect: inner,
+    let body = InspectBody::from_inspect(
+        res,
+        opts.frames_out,
+        opts.full,
+        opts.max_texts,
+        opts.include_entities,
+        opts.native,
+    );
+    let inspect_env = ResponseEnvelope::with_context(doc_id.clone(), body, envelope);
+    let cli_env = InspectCliEnvelope {
+        doc_id: doc_id.as_deref(),
+        inspect: &inspect_env,
         preview: preview_out,
-        elicitation: envelope.elicitation.as_ref(),
-        context_applied: envelope.context_applied.as_ref(),
+        elicitation: inspect_env.context.elicitation.as_ref(),
+        context_applied: inspect_env.context.context_applied.as_ref(),
     };
-    print_json_pretty(&env)
+    if opts.full {
+        print_json_pretty(&cli_env)
+    } else {
+        print_json_compact(&cli_env)
+    }
 }
 
 /// Write `snapshot_version`, persist optional `save_context`, and attach query enrichment
@@ -1757,9 +1719,7 @@ impl<T: serde::Serialize> serde::Serialize for ResponseRows<'_, T> {
     }
 }
 
-struct QueryPagePrintOpts<'a> {
-    field: &'static str,
-    pattern: Option<&'a str>,
+struct QueryStreamOpts<'a> {
     axes: Option<(&'a str, bool)>,
     file: &'a str,
     layout: &'a str,
@@ -1770,50 +1730,92 @@ struct QueryPagePrintOpts<'a> {
     expected: Option<&'a str>,
 }
 
-fn print_query_page<T: serde::Serialize>(
-    metadata: &impl serde::Serialize,
-    rows: &[T],
-    opts: QueryPagePrintOpts<'_>,
+fn print_query_entities_page<Row: serde::Serialize>(
+    res: &_rust_core::scene_ir::QueryResult<Row>,
+    pattern: Option<&str>,
+    opts: QueryStreamOpts<'_>,
 ) -> Result<(), String> {
-    let mut val = serde_json::to_value(metadata).map_err(|e| e.to_string())?;
-    if let Some(pattern) = opts.pattern {
-        val["query"] = json!(pattern);
-        val["hit_count"] = val["total"].clone();
-        val["returned_hits"] = val["returned"].clone();
-        val["hits"] = json!([]);
-    }
-    // Axis annotations mutate individual rows. Preserve the original hits
-    // alias before annotating the entities in this mode.
-    if let Some((layout, rotate)) = opts.axes {
-        val[opts.field] = serde_json::to_value(rows).map_err(|e| e.to_string())?;
-        if opts.pattern.is_some() {
-            val["hits"] = val[opts.field].clone();
-        }
-        attach_axis_locations_to_json_with_pack(&mut val, opts.file, layout, rotate, Some(opts.pack))?;
-    }
-    let doc_id = finalize_query_json(
-        &mut val,
+    let doc_id =
+        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+    let (_, envelope) = command_dispatch::finalize_query_context_and_enrich(
+        &res.missing_shx_fonts,
         &QueryFinalizeOpts {
             file: opts.file,
             layout: opts.layout,
             auto_rotate: opts.auto_rotate,
-            instances: opts.field == "instances",
+            instances: false,
             source_file: opts.source_file,
             pack: opts.pack,
             save_context: opts.save_context,
         },
-        opts.expected,
     )?;
-    attach_agent_fields(&mut val, doc_id.as_deref());
-    if opts.axes.is_some() {
+    if let Some((ax_layout, ax_rotate)) = opts.axes {
+        let body = QueryPageBody::from_query_result(res, pattern);
+        let env = ResponseEnvelope::with_snapshot(
+            Some(doc_id.clone()),
+            Some(doc_id.clone()),
+            body,
+            envelope,
+        );
+        let mut val = serde_json::to_value(&env).map_err(|e| e.to_string())?;
+        attach_axis_locations_to_json_with_pack(
+            &mut val,
+            opts.file,
+            ax_layout,
+            ax_rotate,
+            Some(opts.pack),
+        )?;
+        attach_agent_fields(&mut val, Some(&doc_id));
         return print_json_pretty(&val);
     }
-    let summary = val.as_object().ok_or("missing query summary")?;
-    print_json_pretty(&ResponseRows {
-        summary,
-        field: opts.field,
-        rows,
-    })
+    let body = QueryPageBody::from_query_result(res, pattern);
+    let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
+    print_json_pretty(&env)
+}
+
+fn print_block_instances_page<Row: serde::Serialize>(
+    res: &_rust_core::scene_ir::BlockInstancesResult<Row>,
+    blocks: Option<&[block_defs::BlockDefinitionOut]>,
+    opts: QueryStreamOpts<'_>,
+) -> Result<(), String> {
+    let doc_id =
+        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+    let (dyn_blocks, envelope) = command_dispatch::finalize_query_context_and_enrich(
+        &[],
+        &QueryFinalizeOpts {
+            file: opts.file,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            instances: true,
+            source_file: opts.source_file,
+            pack: opts.pack,
+            save_context: opts.save_context,
+        },
+    )?;
+    if let Some((ax_layout, ax_rotate)) = opts.axes {
+        let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        attach_axis_locations_to_json_with_pack(
+            &mut val,
+            opts.file,
+            ax_layout,
+            ax_rotate,
+            Some(opts.pack),
+        )?;
+        attach_agent_fields(&mut val, Some(&doc_id));
+        let base = val.as_object().ok_or("missing query summary")?;
+        let snap = (!base.contains_key("snapshot_version")).then_some(doc_id.as_str());
+        return print_json_pretty(&QueryMapStreamingEnvelope {
+            base,
+            snapshot_version: snap,
+            blocks,
+            dynamic_blocks: dyn_blocks.as_deref(),
+            context: &envelope,
+        });
+    }
+    let body =
+        BlockInstancesPageBody::from_instances_result(res, blocks, dyn_blocks.as_deref());
+    let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
+    print_json_pretty(&env)
 }
 
 fn finalize_render_json(
@@ -2647,32 +2649,34 @@ fn run() -> Result<(), CadError> {
                         None
                     };
                     let cached = load_cad_doc_cached(&file)?;
-                    let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+                    let (res, mut top_inspect) = command_dispatch::inspect_all_layouts_enriched(
                         &inspect_req,
                         &cached,
                         source_file.as_deref(),
                         &pack,
                         json,
                     )?;
-                    let mut val = json!({
-                        "inspect": top_inspect,
-                        "preview": preview_out,
-                    });
                     if json {
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        if let Some(ins_val) = val.get_mut("inspect") {
-                            attach_agent_fields(ins_val, doc_id.as_deref());
-                        }
-                        attach_agent_fields(&mut val, doc_id.as_deref());
+                        let doc_id = res
+                            .doc_id
+                            .clone()
+                            .or_else(|| _rust_core::request_doc_id_or_derive(&file));
+                        attach_agent_fields(&mut top_inspect, doc_id.as_deref());
+                        let cli_env = InspectCliEnvelope {
+                            doc_id: doc_id.as_deref(),
+                            inspect: &top_inspect,
+                            preview: preview_out.as_ref(),
+                            elicitation: None,
+                            context_applied: None,
+                        };
                         if full || fields.is_some() {
-                            print_json_pretty(&val)?;
+                            print_json_pretty(&cli_env)?;
                         } else {
-                            print_json_compact(&val)?;
+                            print_json_compact(&cli_env)?;
                         }
                     } else {
-                        let lc = val
-                            .get("inspect")
-                            .and_then(|v| v.get("layout_count"))
+                        let lc = top_inspect
+                            .get("layout_count")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(1);
                         println!("File         : {} (multi_layout=all, layouts={})", file, lc);
@@ -2682,7 +2686,7 @@ fn run() -> Result<(), CadError> {
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
                 let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
-                let (mut res, frames_out) = inspect_for_output_with_aliases(
+                let (res, frames_out) = inspect_for_output_with_aliases(
                     &file,
                     &cached,
                     InspectOutputOpts {
@@ -2753,62 +2757,52 @@ fn run() -> Result<(), CadError> {
                 clear_scene_cache();
                 maybe_trim_heap(100_000);
                 if json {
-                    if full && fields.is_none() && !include_entities && budget_tokens.is_none() {
-                        // The typed streaming output bypasses attach_agent_fields, so its hints
-                        // come from the final reasons here; the Value path leaves the field empty.
-                        res.degraded_hints = _rust_core::agent_hints::degraded_hints(
-                            &res.degraded_reasons.iter().cloned().map(Value::String).collect::<Vec<_>>(),
-                        );
-                        print_inspect_full_streaming(
+                    let doc_id = res
+                        .doc_id
+                        .clone()
+                        .or_else(|| _rust_core::request_doc_id_or_derive(&file));
+                    let fmt_opts = InspectFormatOpts {
+                        frames_out: frames_out.as_ref(),
+                        fields: fields.as_deref(),
+                        full,
+                        max_texts,
+                        include_entities,
+                        native: Some(&native_enrich),
+                    };
+                    if fields_set.is_none() && budget_tokens.is_none() {
+                        print_inspect_streaming(
                             &res,
                             preview_out.as_ref(),
-                            frames_out.as_ref(),
-                            native_enrich,
+                            doc_id,
+                            &fmt_opts,
                             context_env,
                         )?;
                     } else {
-                        let mut val = format_inspect_json(
+                        let mut inspect_val = format_inspect_typed_value(
                             &res,
-                            preview_out.as_ref(),
-                            fields.as_deref(),
-                            full,
-                            include_entities,
-                            max_texts,
+                            doc_id.clone(),
+                            &fmt_opts,
+                            context_env,
                         );
-                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
-                        {
-                            if let Some(ref fr) = frames_out {
-                                attach_frames_to_inspect_obj(ins_obj, fr);
-                            }
-                            command_dispatch::merge_typed_into_map(ins_obj, &native_enrich);
-                            command_dispatch::merge_typed_into_map(ins_obj, &context_env);
-                            if let Some(bt) = budget_tokens {
-                                _rust_core::apply_inspect_token_budget(ins_obj, bt, &file);
-                            }
+                        if let Some(bt) = budget_tokens.filter(|&n| n > 0) {
+                            _rust_core::json_projection::apply_token_budget(
+                                &mut inspect_val,
+                                bt,
+                                &file,
+                                false,
+                            );
                         }
-                        if budget_tokens.is_none() && fields_set.is_none() {
-                            if let Some(top_obj) = val.as_object_mut() {
-                                if let Some(ref el) = context_env.elicitation {
-                                    if let Ok(v) = serde_json::to_value(el) {
-                                        top_obj.insert("elicitation".into(), v);
-                                    }
-                                }
-                                if let Some(ref ca) = context_env.context_applied {
-                                    if let Ok(v) = serde_json::to_value(ca) {
-                                        top_obj.insert("context_applied".into(), v);
-                                    }
-                                }
-                            }
-                        }
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        if let Some(ins_val) = val.get_mut("inspect") {
-                            attach_agent_fields(ins_val, doc_id.as_deref());
-                        }
-                        attach_agent_fields(&mut val, doc_id.as_deref());
+                        let cli_env = InspectCliEnvelope {
+                            doc_id: doc_id.as_deref(),
+                            inspect: &inspect_val,
+                            preview: preview_out.as_ref(),
+                            elicitation: None,
+                            context_applied: None,
+                        };
                         if full || fields.is_some() {
-                            print_json_pretty(&val)?;
+                            print_json_pretty(&cli_env)?;
                         } else {
-                            print_json_compact(&val)?;
+                            print_json_compact(&cli_env)?;
                         }
                     }
                 } else {
@@ -3203,15 +3197,12 @@ fn run() -> Result<(), CadError> {
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                     let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
                         block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
-                    let mut res = page.entities(include_points, include_occluded)?;
+                    let res = page.entities(include_points, include_occluded)?;
                     if json {
-                        let rows = std::mem::take(&mut res.entities);
-                        print_query_page(
+                        print_query_entities_page(
                             &res,
-                            &rows,
-                            QueryPagePrintOpts {
-                                field: "entities",
-                                pattern: Some(pattern),
+                            Some(pattern),
+                            QueryStreamOpts {
                                 axes: with_axes.then_some((&layout, !no_rotate)),
                                 file: &file,
                                 layout: &layout,
@@ -3261,7 +3252,7 @@ fn run() -> Result<(), CadError> {
                     );
                 }
                 if json {
-                    if instances && include_blocks {
+                    let blocks = if instances && include_blocks {
                         let ref_names: Vec<String> = val
                             .get("instances")
                             .and_then(Value::as_array)
@@ -3277,33 +3268,42 @@ fn run() -> Result<(), CadError> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if let Ok(cached) = load_cad_doc_cached(&file) {
-                            let blocks = block_defs::extract_referenced_block_definitions(
+                        load_cad_doc_cached(&file).ok().map(|cached| {
+                            block_defs::extract_referenced_block_definitions(
                                 &cached.doc,
                                 &ref_names,
-                            );
-                            if let (Some(obj), Ok(blocks_val)) =
-                                (val.as_object_mut(), serde_json::to_value(&blocks))
-                            {
-                                obj.insert("blocks".into(), blocks_val);
-                            }
-                        }
-                    }
-                    let doc_id = finalize_query_json(
-                        &mut val,
-                        &QueryFinalizeOpts {
-                            file: &file,
-                            layout: "all",
-                            auto_rotate: !no_rotate,
-                            instances,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
-                        },
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let doc_id = _rust_core::verify_request_snapshot_version(
+                        Path::new(&file),
                         snapshot_version.as_deref(),
                     )?;
-                    attach_agent_fields(&mut val, doc_id.as_deref());
-                    print_json_pretty(&val)?;
+                    let (dyn_blocks, envelope) =
+                        command_dispatch::finalize_query_context_and_enrich(
+                            &[],
+                            &QueryFinalizeOpts {
+                                file: &file,
+                                layout: "all",
+                                auto_rotate: !no_rotate,
+                                instances,
+                                source_file: source_file.as_deref(),
+                                pack: &pack,
+                                save_context,
+                            },
+                        )?;
+                    attach_agent_fields(&mut val, Some(&doc_id));
+                    let base = val.as_object().ok_or("missing query summary")?;
+                    let snap = (!base.contains_key("snapshot_version")).then_some(doc_id.as_str());
+                    print_json_pretty(&QueryMapStreamingEnvelope {
+                        base,
+                        snapshot_version: snap,
+                        blocks: blocks.as_deref(),
+                        dynamic_blocks: dyn_blocks.as_deref(),
+                        context: &envelope,
+                    })?;
                 } else {
                     if save_context {
                         rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
@@ -3325,10 +3325,10 @@ fn run() -> Result<(), CadError> {
                     if json {
                         let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &[],
                             block.as_deref(), None, true, offset, limit)?;
-                        let mut res = page.instances()?;
-                        let rows = std::mem::take(&mut res.instances);
-                        if include_blocks {
-                            let ref_names: Vec<String> = rows
+                        let res = page.instances()?;
+                        let blocks = if include_blocks {
+                            let ref_names: Vec<String> = res
+                                .instances
                                 .iter()
                                 .map(|r| {
                                     if !r.raw_block_name.is_empty() {
@@ -3338,19 +3338,19 @@ fn run() -> Result<(), CadError> {
                                     }
                                 })
                                 .collect();
-                            if let Ok(cached) = load_cad_doc_cached(&file) {
-                                res.blocks = Some(block_defs::extract_referenced_block_definitions(
+                            load_cad_doc_cached(&file).ok().map(|cached| {
+                                block_defs::extract_referenced_block_definitions(
                                     &cached.doc,
                                     &ref_names,
-                                ));
-                            }
-                        }
-                        print_query_page(
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        print_block_instances_page(
                             &res,
-                            &rows,
-                            QueryPagePrintOpts {
-                                field: "instances",
-                                pattern: None,
+                            blocks.as_deref(),
+                            QueryStreamOpts {
                                 axes: with_axes.then_some((&layout, !no_rotate)),
                                 file: &file,
                                 layout: &layout,
@@ -3381,15 +3381,12 @@ fn run() -> Result<(), CadError> {
                     let etypes = parse_csv_list(&entity_type);
                     let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
                         block.as_deref(), None, false, offset, limit)?;
-                    let mut res = page.entities(include_points, include_occluded)?;
+                    let res = page.entities(include_points, include_occluded)?;
                     if json {
-                        let rows = std::mem::take(&mut res.entities);
-                        print_query_page(
+                        print_query_entities_page(
                             &res,
-                            &rows,
-                            QueryPagePrintOpts {
-                                field: "entities",
-                                pattern: None,
+                            None,
+                            QueryStreamOpts {
                                 axes: with_axes.then_some((&layout, !no_rotate)),
                                 file: &file,
                                 layout: &layout,
