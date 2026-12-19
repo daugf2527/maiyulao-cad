@@ -229,6 +229,13 @@ impl ArgSpec {
             ArgType::ObjectArray => {
                 obj.insert("items".into(), json!({ "type": "object" }));
             }
+            ArgType::Bbox => {
+                // Array bounds follow parse_bbox_value; these keywords do not constrain CSV.
+                // Two-coordinate points such as axes.locate have an explicit schema override.
+                obj.insert("items".into(), json!({ "type": "number" }));
+                obj.insert("minItems".into(), json!(4));
+                obj.insert("maxItems".into(), json!(4));
+            }
             _ => {}
         }
         if let Some(default_val) = self.parsed_default() {
