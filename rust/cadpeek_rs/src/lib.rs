@@ -42,6 +42,7 @@ pub mod render;
 pub mod rich_ir;
 pub mod rule_pack_ctx;
 pub mod runtime_report;
+pub(crate) mod scale_consensus;
 pub mod scene_ir;
 pub mod shx_font;
 pub mod sidecar_accore;

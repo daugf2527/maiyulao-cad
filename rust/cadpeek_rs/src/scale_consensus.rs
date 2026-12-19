@@ -1,0 +1,1049 @@
+//! Multi-source physical scale consensus & engineering sanity checks (Issue #212).
+//!
+//! Layers deterministic, multi-witness evidence from `SceneEntity` on top of
+//! `resolve_m_per_cad_with_vote` without weakening any V5/V6 fail-closed safety guardrails:
+//!
+//! 1. **NTS abstention**: explicit `NTS` / `NOT TO SCALE` / `无比例` with no dimensions or
+//!    scale bar fails closed (`Hallucination Rate == 0%`).
+//! 2. **Fake `$INSUNITS=1 (Inches)` physical sanity override**: detects metric drawings authored
+//!    on an English `acad.dwt` template (`doorWidthCheck` on 90° door-swing arcs + metric cues).
+//! 3. **Directional Case-B disambiguation**: resolves standard `DIMLFAC` (e.g. `10.0`) when an
+//!    explicit drawing unit note runs in the *opposite* direction of a header→note conversion
+//!    (`header=mm, note=cm, DIMLFAC=10` cannot convert mm→cm, so `DIMLFAC` is a drawing scale).
+//! 4. **Unitless Case-D corroboration**: resolves `$INSUNITS=0 + DIMLFAC=10/100` when a second
+//!    independent physical witness (explicit unit note, enclosed claimed-area label `24.0m²`,
+//!    or graphic scale bar) agrees within ±3%.
+//! 5. **Graphic scale bar reader**: extracts `m_per_cad` from collinear numeric scale bars
+//!    (`0 — 50 — 100 — 150 — 200m`) requiring ≥3 linear ticks and an explicit physical unit.
+//! 6. **Consistent bare-numeric override witness**: recovers scale on drawings whose dimensions
+//!    all carry bare numeric overrides (e.g. PDF-imported or block-scaled CAD sheets) by
+//!    requiring an explicit unit note, filtering out equal-length elevation/level tags, and
+//!    demanding ≥3 agreeing overrides across ≥2 distinct lengths with ≥2× runner-up dominance
+//!    (inspired by `ajflow/pdf2takeoff`, Apache-2.0).
+
+use regex::Regex;
+use std::sync::OnceLock;
+
+use crate::scene_ir::SceneEntity;
+use crate::{
+    round_sig12, CalibratedScale, DeclaredUnitVote, DimScaleSample, UnitMismatchWarning,
+};
+
+/// Plausible physical door leaf width range in meters (`doorWidthCheck`).
+const DOOR_MIN_M: f64 = 0.55;
+const DOOR_MAX_M: f64 = 1.35;
+/// Above this implied door leaf width (m) under `$INSUNITS=Inches`, the template header is suspect.
+const DOOR_IMPLAUSIBLE_INCHES_M: f64 = 2.5;
+
+/// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
+const PREFERRED_SCALE_DENOMS: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 12.0, 20.0, 24.0, 25.0, 48.0, 50.0, 75.0, 96.0, 100.0, 120.0, 150.0,
+    192.0, 200.0, 240.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 2000.0,
+    2500.0, 5000.0,
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct GraphicScaleBarVote {
+    pub m_per_cad: f64,
+    pub tick_count: usize,
+    pub max_dev: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OverrideDimConsensus {
+    pub ratio: f64,
+    pub support: usize,
+    pub spread: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SceneScaleEvidence {
+    pub is_nts: bool,
+    pub graphic_scale_bar: Option<GraphicScaleBarVote>,
+    pub override_dim_consensus: Option<OverrideDimConsensus>,
+    pub printed_scale_ratios: Vec<f64>,
+    /// `(claimed_area_m2, enclosing_closed_entity_area_cad)`
+    pub area_label_witnesses: Vec<(f64, f64)>,
+    pub door_arc_radii_cad: Vec<f64>,
+    pub has_cjk_text: bool,
+    pub has_imperial_dim_format: bool,
+    pub has_metric_range_dims: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScaleTickToken {
+    value: f64,
+    unit_to_m: Option<f64>,
+    cx: f64,
+    cy: f64,
+    height: f64,
+}
+
+#[derive(Debug, Clone)]
+struct StandaloneUnitToken {
+    unit_to_m: f64,
+    cx: f64,
+    cy: f64,
+}
+
+fn unit_str_to_m(u: &str) -> Option<f64> {
+    match u.trim().to_ascii_lowercase().as_str() {
+        "mm" | "毫米" => Some(1e-3),
+        "cm" | "厘米" => Some(1e-2),
+        "dm" | "分米" => Some(1e-1),
+        "m" | "米" => Some(1.0),
+        "km" | "千米" | "公里" => Some(1000.0),
+        "ft" | "feet" | "'" => Some(0.3048),
+        "in" | "inch" | "inches" | "\"" => Some(0.0254),
+        _ => None,
+    }
+}
+
+fn parse_scale_tick_token(raw: &str) -> Option<(f64, Option<f64>)> {
+    static TICK_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 20 {
+        return None;
+    }
+    let re = TICK_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)^(\d+(?:\.\d+)?)\s*(mm|cm|dm|km|m|ft|毫米|厘米|分米|千米|公里|米)?$").ok()
+        })
+        .as_ref()?;
+    let caps = re.captures(s)?;
+    let val: f64 = caps.get(1)?.as_str().parse().ok()?;
+    if !val.is_finite() || val < 0.0 || val > 100_000.0 {
+        return None;
+    }
+    let unit = caps.get(2).and_then(|m| unit_str_to_m(m.as_str()));
+    Some((val, unit))
+}
+
+fn parse_pure_positive_number(raw: &str) -> Option<f64> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '{' | '}' | ' ' | '\t'));
+    // Strip leading MText formatting prefixes such as `\A1;` or `\f...;`
+    let s = if let Some(idx) = cleaned.rfind(';') {
+        cleaned[idx + 1..].trim()
+    } else {
+        cleaned
+    };
+    if s.is_empty() || s.len() > 16 {
+        return None;
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',')) {
+        return None;
+    }
+    let norm = if s.contains(',') && !s.contains('.') {
+        // Reject ambiguous decimals unless standard thousands grouping `1,200`
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() >= 2 && parts[1..].iter().all(|p| p.len() == 3) {
+            s.replace(',', "")
+        } else {
+            return None;
+        }
+    } else {
+        s.replace(',', "")
+    };
+    let v: f64 = norm.parse().ok()?;
+    (v.is_finite() && v > 0.0 && v < 1e7).then_some(v)
+}
+
+fn parse_nts_cue(raw: &str) -> bool {
+    static NTS_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = NTS_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:\b(?:n\.?\s*t\.?\s*s\.?|not\s+to\s+scale)\b|无比例|不按比例)").ok()
+        })
+        .as_ref();
+    re.is_some_and(|r| r.is_match(raw))
+}
+
+fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
+    static RATIO_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RATIO_RE
+        .get_or_init(|| Regex::new(r"(?:^|[^0-9])1\s*[:：]\s*(\d{1,5})(?:[^0-9]|$)").ok())
+        .as_ref()
+    else {
+        return;
+    };
+    for caps in re.captures_iter(raw) {
+        if let Some(m) = caps.get(1) {
+            if let Ok(denom) = m.as_str().parse::<f64>() {
+                if PREFERRED_SCALE_DENOMS
+                    .iter()
+                    .any(|&p| (denom - p).abs() <= 1e-6)
+                {
+                    out.push(denom);
+                }
+            }
+        }
+    }
+}
+
+fn bbox_intersects_filter(bbox: [f64; 4], filter: [f64; 4]) -> bool {
+    bbox[2] >= filter[0] && bbox[0] <= filter[2] && bbox[3] >= filter[1] && bbox[1] <= filter[3]
+}
+
+fn detect_graphic_scale_bar(
+    ticks: &[ScaleTickToken],
+    unit_tokens: &[StandaloneUnitToken],
+) -> Option<GraphicScaleBarVote> {
+    if ticks.len() < 3 {
+        return None;
+    }
+
+    let mut candidates: Vec<GraphicScaleBarVote> = Vec::new();
+    for horizontal in [true, false] {
+        // Group tokens by alignment on the transverse axis.
+        let mut indexed: Vec<(usize, f64, f64)> = ticks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if horizontal {
+                    (i, t.cy, t.cx)
+                } else {
+                    (i, t.cx, t.cy)
+                }
+            })
+            .collect();
+        indexed.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+
+        let mut band_start = 0usize;
+        while band_start < indexed.len() {
+            let anchor_t = indexed[band_start].1;
+            let anchor_h = ticks[indexed[band_start].0].height.abs().max(1.0);
+            let tol = (anchor_h * 1.25).max(2.0);
+            let mut band_end = band_start + 1;
+            while band_end < indexed.len() && (indexed[band_end].1 - anchor_t).abs() <= tol {
+                band_end += 1;
+            }
+            if band_end - band_start >= 3 {
+                let mut row: Vec<&ScaleTickToken> = indexed[band_start..band_end]
+                    .iter()
+                    .map(|&(idx, _, _)| &ticks[idx])
+                    .collect();
+                row.sort_by(|a, b| {
+                    let pa = if horizontal { a.cx } else { a.cy };
+                    let pb = if horizontal { b.cx } else { b.cy };
+                    pa.total_cmp(&pb)
+                });
+
+                // Try every `0` token in this band as the left/bottom origin of a scale bar.
+                for start in 0..row.len() {
+                    if row[start].value.abs() > 1e-9 {
+                        continue;
+                    }
+                    let p0 = if horizontal { row[start].cx } else { row[start].cy };
+                    let mut seq: Vec<&ScaleTickToken> = vec![row[start]];
+                    for cand in row.iter().skip(start + 1) {
+                        let pc = if horizontal { cand.cx } else { cand.cy };
+                        let prev = *seq.last().unwrap();
+                        let pp = if horizontal { prev.cx } else { prev.cy };
+                        if cand.value <= prev.value + 1e-9 || pc <= pp + 1e-6 {
+                            continue;
+                        }
+                        if seq.len() == 1 {
+                            seq.push(cand);
+                        } else {
+                            let first_dv = seq[1].value - seq[0].value;
+                            let first_dp =
+                                (if horizontal { seq[1].cx } else { seq[1].cy }) - p0;
+                            let slope = first_dp / first_dv;
+                            let cur_slope = (pc - p0) / (cand.value - seq[0].value);
+                            if (cur_slope - slope).abs() / slope.max(1e-12) <= 0.14 {
+                                seq.push(cand);
+                            } else if seq.len() >= 3 {
+                                break;
+                            }
+                        }
+                        if seq.len() >= 10 {
+                            break;
+                        }
+                    }
+                    if seq.len() < 3 {
+                        continue;
+                    }
+                    // Determine explicit physical unit from ticks or an adjacent unit token.
+                    let mut units: Vec<f64> = seq.iter().filter_map(|t| t.unit_to_m).collect();
+                    if units.is_empty() {
+                        let last = *seq.last().unwrap();
+                        let reach = (last.height.abs() * 4.0).max(
+                            (if horizontal { last.cx - row[start].cx } else { last.cy - row[start].cy })
+                                * 0.25,
+                        );
+                        for ut in unit_tokens {
+                            let d = (ut.cx - last.cx).hypot(ut.cy - last.cy);
+                            if d <= reach {
+                                units.push(ut.unit_to_m);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(&u_m) = units.first() else {
+                        continue;
+                    };
+                    if units.iter().any(|&u| (u - u_m).abs() / u_m > 0.01) {
+                        continue;
+                    }
+                    let last = *seq.last().unwrap();
+                    let span_cad = (if horizontal { last.cx } else { last.cy }) - p0;
+                    let span_val = last.value - seq[0].value;
+                    if span_cad <= 1e-6 || span_val <= 1e-6 {
+                        continue;
+                    }
+                    let slope = span_cad / span_val;
+                    let mut max_dev = 0.0f64;
+                    let mut linear_ok = true;
+                    for tk in seq.iter().skip(1) {
+                        let dp = (if horizontal { tk.cx } else { tk.cy }) - p0;
+                        let dv = tk.value - seq[0].value;
+                        let dev = ((dp / dv) - slope).abs() / slope;
+                        max_dev = max_dev.max(dev);
+                        if dev > 0.12 {
+                            linear_ok = false;
+                            break;
+                        }
+                    }
+                    if !linear_ok {
+                        continue;
+                    }
+                    let m_per_cad = (span_val * u_m) / span_cad;
+                    if m_per_cad.is_finite() && m_per_cad > 1e-6 && m_per_cad < 1e4 {
+                        candidates.push(GraphicScaleBarVote {
+                            m_per_cad,
+                            tick_count: seq.len(),
+                            max_dev,
+                        });
+                    }
+                }
+            }
+            band_start = band_end;
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    // Prefer the bar with the most ticks (and lowest linearity deviation); reject if two bars disagree > 5%.
+    candidates.sort_by(|a, b| {
+        b.tick_count
+            .cmp(&a.tick_count)
+            .then_with(|| a.max_dev.total_cmp(&b.max_dev))
+    });
+    let best = candidates[0].clone();
+    if candidates
+        .iter()
+        .skip(1)
+        .any(|c| (c.m_per_cad - best.m_per_cad).abs() / best.m_per_cad > 0.05)
+    {
+        return None;
+    }
+    Some(best)
+}
+
+/// Consensus over bare-numeric overridden dimensions (`override_val / measured_cad`).
+/// Mirrors `pdf2takeoff::dimensions.ts::dimensionScale` with order-independent 1D mode finding:
+///   - Drops level/elevation tags (same drawn length with different printed values);
+///   - Finds the densest `±5%` relative window (completely invariant to entity ordering);
+///   - Requires `support >= 3`, `>= 2` distinct lengths (`max/min >= 1.15`), and
+///     `support >= 2 * runner_up_support`.
+fn detect_override_dim_consensus(raw_pairs: &[(f64, f64)]) -> Option<OverrideDimConsensus> {
+    if raw_pairs.len() < 3 {
+        return None;
+    }
+    // Filter out level/ceiling tags that share the same line length for different printed numbers.
+    let mut filtered: Vec<(f64, f64, f64)> = raw_pairs
+        .iter()
+        .copied()
+        .filter(|&(val, meas)| {
+            !raw_pairs.iter().any(|&(ov, om)| {
+                (val - ov).abs() / val.max(ov).max(1e-12) > 0.02
+                    && (meas - om).abs() / meas.max(om).max(1e-12) < 0.01
+            })
+        })
+        .map(|(val, meas)| (val, meas, val / meas))
+        .filter(|&(_, _, r)| r.is_finite() && r > 1e-4 && r < 1e6)
+        .collect();
+
+    if filtered.len() < 3 {
+        return None;
+    }
+    filtered.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    // Order-independent sliding-window mode search: pick the `±5%` band with maximum support
+    // (tie-break: tighter relative spread).
+    let find_best_band = |items: &[(f64, f64, f64)]| -> Option<(usize, usize)> {
+        if items.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize, f64)> = None;
+        let mut right = 0usize;
+        for left in 0..items.len() {
+            let lo = items[left].2;
+            // Band `[lo, hi]` fits within ±5% of its midpoint iff `hi / lo <= 1.05 / 0.95`.
+            let max_hi = lo * (1.05 / 0.95);
+            while right < items.len() && items[right].2 <= max_hi {
+                right += 1;
+            }
+            let count = right - left;
+            let spread = (items[right - 1].2 - lo) / lo.max(1e-12);
+            let better = match best {
+                None => true,
+                Some((bl, br, bs)) => {
+                    let bc = br - bl;
+                    count > bc || (count == bc && spread < bs)
+                }
+            };
+            if better {
+                best = Some((left, right, spread));
+            }
+        }
+        best.map(|(l, r, _)| (l, r))
+    };
+
+    let (top_l, top_r) = find_best_band(&filtered)?;
+    let top_members = &filtered[top_l..top_r];
+    let support = top_members.len();
+
+    // Find largest rival mode strictly outside the winning band.
+    let mut remainder: Vec<(f64, f64, f64)> = Vec::with_capacity(filtered.len() - support);
+    remainder.extend_from_slice(&filtered[..top_l]);
+    remainder.extend_from_slice(&filtered[top_r..]);
+    let runner_up = find_best_band(&remainder)
+        .map(|(l, r)| r - l)
+        .unwrap_or(0);
+
+    if support < 3 || (runner_up > 0 && support < 2 * runner_up) {
+        return None;
+    }
+    // Require genuinely distinct drawn lengths (prevents constant repeated fake overrides).
+    let mut min_m = f64::INFINITY;
+    let mut max_m = 0.0f64;
+    for &(_, meas, _) in top_members {
+        min_m = min_m.min(meas);
+        max_m = max_m.max(meas);
+    }
+    if !(min_m > 0.0 && max_m / min_m >= 1.15) {
+        return None;
+    }
+    let med = if support % 2 == 1 {
+        top_members[support / 2].2
+    } else {
+        0.5 * (top_members[support / 2 - 1].2 + top_members[support / 2].2)
+    };
+    let spread = top_members
+        .iter()
+        .map(|m| (m.2 - med).abs() / med.max(1e-12))
+        .fold(0.0f64, f64::max);
+    Some(OverrideDimConsensus {
+        ratio: med,
+        support,
+        spread,
+    })
+}
+
+impl SceneScaleEvidence {
+    pub(crate) fn extract(
+        entities: &[SceneEntity],
+        norm_bbox: Option<[f64; 4]>,
+        include_occluded: bool,
+        host_only: bool,
+    ) -> Self {
+        let mut ev = Self::default();
+        let mut ticks: Vec<ScaleTickToken> = Vec::new();
+        let mut unit_tokens: Vec<StandaloneUnitToken> = Vec::new();
+        let mut override_pairs: Vec<(f64, f64)> = Vec::new();
+        let mut closed_polys: Vec<([f64; 4], f64)> = Vec::new();
+        let mut area_texts: Vec<(f64, f64, f64)> = Vec::new(); // (cx, cy, claimed_m2)
+        let mut metric_dim_count = 0usize;
+
+        for e in entities {
+            if host_only && e.source_document_id != 0 {
+                continue;
+            }
+            if !include_occluded && e.occluded_by_wipeout {
+                continue;
+            }
+            if let Some(nb) = norm_bbox {
+                if !bbox_intersects_filter(e.bbox, nb) {
+                    continue;
+                }
+            }
+            let cx = 0.5 * (e.bbox[0] + e.bbox[2]);
+            let cy = 0.5 * (e.bbox[1] + e.bbox[3]);
+
+            // 1. Collect closed entity areas for area-label cross-check witness.
+            if e.closed && e.area.is_finite() && e.area > 1e-6 {
+                closed_polys.push((e.bbox, e.area));
+            }
+
+            // 2. Detect 90-degree door-swing arcs (`ARC` with length ≈ (π/2) * r and w ≈ h).
+            if e.etype == "ARC" && e.length.is_finite() && e.length > 1e-6 {
+                let w = (e.bbox[2] - e.bbox[0]).abs();
+                let h = (e.bbox[3] - e.bbox[1]).abs();
+                if w > 1e-6 && h > 1e-6 && (w - h).abs() / w.max(h) <= 0.15 {
+                    let r = 0.5 * (w + h);
+                    let arc_ratio = e.length / r;
+                    if (1.30..=1.85).contains(&arc_ratio) {
+                        ev.door_arc_radii_cad.push(r);
+                    }
+                }
+            }
+
+            // 3. Inspect DIMENSION entities (override witness + imperial/metric format cues).
+            if let Some(ref dim) = e.dimension {
+                if let Some(ref shown) = e.text {
+                    if shown.contains('\'') || shown.contains('"') {
+                        ev.has_imperial_dim_format = true;
+                    } else if let Some(v) = parse_pure_positive_number(shown) {
+                        if (500.0..=60_000.0).contains(&v) {
+                            metric_dim_count += 1;
+                        }
+                    }
+                }
+                if dim.dimension_type != "angular" {
+                    if let (Some(ref ov), Some(meas)) = (&dim.override_text, dim.measured_cad) {
+                        let ov_t = ov.trim();
+                        if !ov_t.is_empty() && !ov_t.contains("<>") && meas.is_finite() && meas > 1e-6
+                        {
+                            if let Some(val) = parse_pure_positive_number(ov_t) {
+                                override_pairs.push((val, meas.abs()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Inspect text entities for NTS, scale notes, CJK, graphic scale bar, and area labels.
+            if let Some(ref txt) = e.text {
+                let s = txt.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if !ev.has_cjk_text
+                    && s.chars()
+                        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                {
+                    ev.has_cjk_text = true;
+                }
+                if parse_nts_cue(s) {
+                    ev.is_nts = true;
+                }
+                extract_printed_scale_ratios(s, &mut ev.printed_scale_ratios);
+
+                if matches!(e.etype.as_str(), "TEXT" | "MTEXT") {
+                    if let Some((val, unit_to_m)) = parse_scale_tick_token(s) {
+                        ticks.push(ScaleTickToken {
+                            value: val,
+                            unit_to_m,
+                            cx,
+                            cy,
+                            height: e.height.abs().max((e.bbox[3] - e.bbox[1]).abs()),
+                        });
+                    } else if s.len() <= 8 {
+                        if let Some(u_m) = unit_str_to_m(s) {
+                            unit_tokens.push(StandaloneUnitToken {
+                                unit_to_m: u_m,
+                                cx,
+                                cy,
+                            });
+                        }
+                    }
+                    if s.len() <= 32 {
+                        if let Some(area_m2) = cad_kernel::format_units::parse_claimed_area_m2(s) {
+                            if area_m2.is_finite() && area_m2 > 0.05 && area_m2 < 1e7 {
+                                area_texts.push((cx, cy, area_m2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ev.has_metric_range_dims = metric_dim_count >= 2;
+        ev.graphic_scale_bar = detect_graphic_scale_bar(&ticks, &unit_tokens);
+        ev.override_dim_consensus = detect_override_dim_consensus(&override_pairs);
+
+        // Pair each claimed-area label with its smallest enclosing closed polygon (never an outer frame).
+        for (ax, ay, area_m2) in area_texts {
+            let best_poly = closed_polys
+                .iter()
+                .filter(|&&(bb, _)| ax >= bb[0] && ax <= bb[2] && ay >= bb[1] && ay <= bb[3])
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some(&(_, poly_area_cad)) = best_poly {
+                ev.area_label_witnesses.push((area_m2, poly_area_cad));
+            }
+        }
+
+        ev
+    }
+}
+
+/// Multi-source scale resolver layering `SceneScaleEvidence` onto `resolve_m_per_cad_with_vote`.
+/// Preserves every V5/V6 fail-closed guardrail while recovering real-world Chinese & international
+/// drawings via independent physical corroboration.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_m_per_cad_with_scene_evidence(
+    explicit_to_m: Option<f64>,
+    scale_arg: Option<f64>,
+    header_insunits: i16,
+    header_to_m: Option<f64>,
+    raw_unit_mismatch: Option<&UnitMismatchWarning>,
+    declared_unit_vote: &DeclaredUnitVote,
+    samples: &[DimScaleSample],
+    fallback_calibrated: Option<&CalibratedScale>,
+    evidence: &SceneScaleEvidence,
+) -> (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+) {
+    // Rule 0: Explicit NTS sheet with zero calibrating dims & no graphic scale bar abstains cleanly.
+    if explicit_to_m.is_none()
+        && scale_arg.is_none()
+        && evidence.is_nts
+        && samples.is_empty()
+        && evidence.graphic_scale_bar.is_none()
+        && evidence.override_dim_consensus.is_none()
+    {
+        return (
+            None,
+            None,
+            "uncalibrated".to_string(),
+            Some("not_to_scale".to_string()),
+            false,
+        );
+    }
+
+    let (mut resolved, mut cal_opt, mut source, mut reason, mut emit_warn) =
+        crate::resolve_m_per_cad_with_vote(
+            explicit_to_m,
+            scale_arg,
+            header_insunits,
+            header_to_m,
+            raw_unit_mismatch,
+            declared_unit_vote,
+            samples,
+            fallback_calibrated,
+        );
+
+    if explicit_to_m.is_some() || scale_arg.is_some() {
+        return (resolved, cal_opt, source, reason, emit_warn);
+    }
+
+    // Never bypass explicit conflicting unit declarations (`P0-6` / `BOMB-7`).
+    if declared_unit_vote.conflict_reason().is_some() {
+        return (resolved, cal_opt, source, reason, emit_warn);
+    }
+
+    let note_m = declared_unit_vote
+        .verified_len_to_m()
+        .or_else(|| raw_unit_mismatch.map(|w| w.declared_scale_to_m));
+    let has_dimpost = samples.iter().any(|s| s.dimpost_unit_to_m.is_some());
+    let has_explicit_em = samples.iter().any(|s| s.explicit_m_per_cad.is_some());
+
+    // Rule 1: Physical sanity override (`doorWidthCheck`) for fake `$INSUNITS=1 (Inches)` templates
+    // on un-noted metric millimeter drawings (zero false positives on real imperial drawings).
+    if resolved.is_some()
+        && source == "insunits"
+        && header_insunits == 1
+        && note_m.is_none()
+        && !has_dimpost
+        && !has_explicit_em
+        && !evidence.has_imperial_dim_format
+        && !evidence.door_arc_radii_cad.is_empty()
+    {
+        let mut radii = evidence.door_arc_radii_cad.clone();
+        radii.sort_by(f64::total_cmp);
+        let med_r = radii[radii.len() / 2];
+        let implied_inches_m = med_r * 0.0254;
+        let implied_mm_m = med_r * 0.001;
+        let has_metric_cues = evidence.has_cjk_text
+            || !evidence.printed_scale_ratios.is_empty()
+            || evidence.has_metric_range_dims;
+        if implied_inches_m > DOOR_IMPLAUSIBLE_INCHES_M
+            && (DOOR_MIN_M..=DOOR_MAX_M).contains(&implied_mm_m)
+            && has_metric_cues
+        {
+            if let Some(ref mut cal) = cal_opt {
+                cal.confidence = "medium";
+            }
+            return (
+                Some(0.001),
+                cal_opt,
+                "physical_sanity_fake_inches_to_mm".to_string(),
+                None,
+                true,
+            );
+        }
+    }
+
+    // Rule 2: Directional Case-B disambiguation (e.g. `$INSUNITS=4 (mm)`, `DIMLFAC=10.0`,
+    // explicit unit note `"以cm计"` -> `hm/nm = 0.1 != 10.0`, so `DIMLFAC=10` CANNOT be a
+    // header->note unit conversion; it is unambiguously a drawing scale in `nm`).
+    // Strictly preserves `test_v5_plan_gates.py` where `cm(0.01) -> mm(0.001)` has `hm/nm == 10.0 == dimlfac`.
+    if resolved.is_none()
+        && reason.as_deref() == Some("dimlfac_scale_or_unit_ambiguous")
+        && !has_dimpost
+        && !has_explicit_em
+    {
+        if let (Some(ref mut cal), Some(hm), Some(nm)) =
+            (cal_opt.as_mut(), (header_insunits != 0).then_some(header_to_m).flatten(), note_m)
+        {
+            let dimlfac = cal.value;
+            let conv_ratio = hm / nm;
+            let matches_header_to_note_conv =
+                (dimlfac - conv_ratio).abs() / conv_ratio.max(1e-12) <= 0.05;
+            if !matches_header_to_note_conv && cal.n_dims >= 3 && cal.spread <= 0.02 {
+                let m_per_cad = round_sig12(dimlfac * nm);
+                cal.confidence = "medium";
+                return (
+                    Some(m_per_cad),
+                    cal_opt,
+                    "note×dimlfac_scale".to_string(),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+
+    // Rule 3: Unitless Case-D (`$INSUNITS == 0` + standard `DIMLFAC`) corroboration via:
+    //   (a) explicit unit note (no header unit exists to convert from),
+    //   (b) enclosed claimed-area label (`24.0m²` vs `loop_area_cad`), or
+    //   (c) graphic scale bar agreement.
+    if resolved.is_none()
+        && reason.as_deref() == Some("dimlfac_scale_or_unit_ambiguous")
+        && header_insunits == 0
+        && !has_dimpost
+        && !has_explicit_em
+    {
+        if let Some(ref mut cal) = cal_opt {
+            let dimlfac = cal.value;
+            if cal.n_dims >= 3 && cal.spread <= 0.02 {
+                if let Some(nm) = note_m {
+                    let m_per_cad = round_sig12(dimlfac * nm);
+                    cal.confidence = "medium";
+                    return (
+                        Some(m_per_cad),
+                        cal_opt,
+                        "note×dimlfac_unitless".to_string(),
+                        None,
+                        false,
+                    );
+                }
+                // Check standard metric display units `[mm, cm, m]` against independent physical witnesses.
+                const METRIC_UNITS: &[f64] = &[0.001, 0.01, 1.0];
+                if let Some(ref bar) = evidence.graphic_scale_bar {
+                    let matches: Vec<f64> = METRIC_UNITS
+                        .iter()
+                        .copied()
+                        .filter(|&u| ((dimlfac * u) - bar.m_per_cad).abs() / bar.m_per_cad <= 0.05)
+                        .collect();
+                    if matches.len() == 1 {
+                        let m_per_cad = round_sig12(dimlfac * matches[0]);
+                        cal.confidence = "high";
+                        return (
+                            Some(m_per_cad),
+                            cal_opt,
+                            "dimlfac×scale_bar_corroborated".to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                }
+                if !evidence.area_label_witnesses.is_empty() {
+                    let matches: Vec<f64> = METRIC_UNITS
+                        .iter()
+                        .copied()
+                        .filter(|&u| {
+                            let cand = dimlfac * u;
+                            evidence.area_label_witnesses.iter().any(|&(a_m2, a_cad)| {
+                                let w_m = (a_m2 / a_cad).sqrt();
+                                (cand - w_m).abs() / w_m.max(1e-12) <= 0.03
+                            })
+                        })
+                        .collect();
+                    if matches.len() == 1 {
+                        let m_per_cad = round_sig12(dimlfac * matches[0]);
+                        cal.confidence = "medium";
+                        return (
+                            Some(m_per_cad),
+                            cal_opt,
+                            "dimlfac×area_label_corroborated".to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule 4: Graphic scale bar fallback when zero associative dimensions exist (`CN-DWG-03`).
+    if resolved.is_none() && reason.as_deref() == Some("no_calibrating_dimensions") {
+        if let Some(ref bar) = evidence.graphic_scale_bar {
+            let m_per_cad = round_sig12(bar.m_per_cad);
+            resolved = Some(m_per_cad);
+            cal_opt = Some(CalibratedScale {
+                value: round_sig12(bar.m_per_cad / header_to_m.unwrap_or(1.0)),
+                n_dims: bar.tick_count,
+                spread: round_sig12(bar.max_dev),
+                confidence: "medium",
+            });
+            source = "graphic_scale_bar".to_string();
+            reason = None;
+            emit_warn = false;
+            return (resolved, cal_opt, source, reason, emit_warn);
+        }
+
+        // Rule 5: Consistent bare-numeric overridden dimensions + verified unit note (`CN-DWG-05/06`).
+        if let (Some(nm), Some(ref ov)) = (note_m, &evidence.override_dim_consensus) {
+            let m_per_cad = round_sig12(ov.ratio * nm);
+            resolved = Some(m_per_cad);
+            cal_opt = Some(CalibratedScale {
+                value: round_sig12(ov.ratio),
+                n_dims: ov.support,
+                spread: round_sig12(ov.spread),
+                confidence: "medium",
+            });
+            source = "note×override_dim_consensus".to_string();
+            reason = None;
+            emit_warn = false;
+            return (resolved, cal_opt, source, reason, emit_warn);
+        }
+    }
+
+    (resolved, cal_opt, source, reason, emit_warn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tick(val: f64, unit: Option<f64>, cx: f64, cy: f64) -> ScaleTickToken {
+        ScaleTickToken {
+            value: val,
+            unit_to_m: unit,
+            cx,
+            cy,
+            height: 5.0,
+        }
+    }
+
+    #[test]
+    fn graphic_scale_bar_resolves_200m_bar_and_rejects_unitless_axis_numbers() {
+        // Real-world `0 50 100 150 200m` bar spanning 200 CAD units -> 1.0 m/CAD
+        let ticks = vec![
+            mk_tick(0.0, None, 100.0, 50.0),
+            mk_tick(50.0, None, 151.0, 50.0),
+            mk_tick(100.0, None, 200.5, 50.0),
+            mk_tick(150.0, None, 249.8, 50.0),
+            mk_tick(200.0, Some(1.0), 300.2, 50.0),
+        ];
+        let bar = detect_graphic_scale_bar(&ticks, &[]).expect("should detect scale bar");
+        assert!((bar.m_per_cad - 1.0).abs() < 0.01);
+        assert_eq!(bar.tick_count, 5);
+
+        // Same sequence WITHOUT any physical unit suffix -> must NOT fire (rejects grid numbers)
+        let unitless: Vec<ScaleTickToken> = ticks
+            .into_iter()
+            .map(|mut t| {
+                t.unit_to_m = None;
+                t
+            })
+            .collect();
+        assert!(detect_graphic_scale_bar(&unitless, &[]).is_none());
+    }
+
+    #[test]
+    fn override_dim_consensus_filters_level_tags_and_recovers_dominant_scale() {
+        // 5 proportional overrides at ratio ~53.42 + 2 equal-length elevation tags + 1 outlier
+        let pairs = vec![
+            (1200.0, 22.464),
+            (783.0, 14.656),
+            (2830.0, 52.978),
+            (15183.0, 284.226),
+            (939.0, 17.578),
+            // Two elevation tags on identical 10.0-unit line -> dropped by level-tag filter
+            (2930.0, 10.0),
+            (3150.0, 10.0),
+            // One detail outlier
+            (4700.0, 74.74),
+        ];
+        let ov = detect_override_dim_consensus(&pairs).expect("consensus expected");
+        assert!((ov.ratio - 53.42).abs() < 0.05);
+        assert_eq!(ov.support, 5);
+
+        // Constant repeated length (distinct lengths fail) -> rejected
+        let constant = vec![(1200.0, 20.0), (1200.0, 20.0), (1200.0, 20.0)];
+        assert!(detect_override_dim_consensus(&constant).is_none());
+
+        // Order-invariance test: a jittered main mode (~519) must not split when an extreme
+        // member (~492 or ~534) arrives first, while a 50/50 multi-scale sheet still rejects.
+        let jittered = vec![
+            (7000.0, 14.225), // 492.09 (low edge)
+            (6000.0, 11.329), // 529.61 (high edge)
+            (9000.0, 17.347), // 518.82
+            (7000.0, 13.492), // 518.83
+            (9000.0, 17.461), // 515.43
+            (9000.0, 17.672), // 509.28
+            (4700.0, 74.740), // 62.88 (detail outlier)
+        ];
+        let mut reversed = jittered.clone();
+        reversed.reverse();
+        let ov_a = detect_override_dim_consensus(&jittered).expect("order-invariant mode");
+        let ov_b = detect_override_dim_consensus(&reversed).expect("reversed order mode");
+        assert!((ov_a.ratio - ov_b.ratio).abs() < 1e-9);
+        assert_eq!(ov_a.support, ov_b.support);
+        assert!(ov_a.support >= 5);
+
+        // 50/50 split multi-scale overrides -> rejected (support < 2 * runner_up)
+        let split = vec![
+            (1000.0, 10.0), (2000.0, 20.0), (3000.0, 30.0),
+            (1000.0, 50.0), (2000.0, 100.0), (3000.0, 150.0),
+        ];
+        assert!(detect_override_dim_consensus(&split).is_none());
+    }
+
+    #[test]
+    fn directional_case_b_preserves_v5_guardrail_and_unlocks_cm_note_on_mm_header() {
+        let samples = vec![
+            DimScaleSample {
+                bbox: [0.0; 4],
+                dimlfac: 10.0,
+                dimpost_unit_to_m: None,
+                explicit_m_per_cad: None,
+            };
+            5
+        ];
+        let ev = SceneScaleEvidence::default();
+
+        // V5 guardrail: $INSUNITS=5 (cm, 0.01) + DIMLFAC=10 + note=mm (0.001) -> hm/nm == 10.0 -> MUST stay ambiguous!
+        let vote_mm = DeclaredUnitVote::Verified {
+            code: 4,
+            name: "millimeters",
+            len_to_m: 0.001,
+            area_to_m2: 1e-6,
+            evidence: "单位以mm计".into(),
+        };
+        let (m_v5, _, _, rsn_v5, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            5,
+            Some(0.01),
+            None,
+            &vote_mm,
+            &samples,
+            None,
+            &ev,
+        );
+        assert!(m_v5.is_none());
+        assert_eq!(rsn_v5.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+
+        // Opposite direction: $INSUNITS=4 (mm, 0.001) + DIMLFAC=10 + note=cm (0.01) -> hm/nm = 0.1 != 10 -> 0.10 m/CAD
+        let vote_cm = DeclaredUnitVote::Verified {
+            code: 5,
+            name: "centimeters",
+            len_to_m: 0.01,
+            area_to_m2: 1e-4,
+            evidence: "图中单位尺寸以cm计".into(),
+        };
+        let (m_ok, _, src_ok, rsn_ok, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            4,
+            Some(0.001),
+            None,
+            &vote_cm,
+            &samples,
+            None,
+            &ev,
+        );
+        assert!((m_ok.unwrap() - 0.10).abs() < 1e-9);
+        assert_eq!(src_ok, "note×dimlfac_scale");
+        assert!(rsn_ok.is_none());
+    }
+
+    #[test]
+    fn fake_inches_door_width_check_overrides_mm_and_spares_real_imperial() {
+        let samples = vec![
+            DimScaleSample {
+                bbox: [0.0; 4],
+                dimlfac: 1.0,
+                dimpost_unit_to_m: None,
+                explicit_m_per_cad: None,
+            };
+            4
+        ];
+        // Fake Inches Chinese metric drawing: 900mm door arc + CJK + 1:100
+        let fake_ev = SceneScaleEvidence {
+            door_arc_radii_cad: vec![900.0],
+            has_cjk_text: true,
+            printed_scale_ratios: vec![100.0],
+            has_metric_range_dims: true,
+            has_imperial_dim_format: false,
+            ..Default::default()
+        };
+        let (m_fix, _, src_fix, _, warn_fix) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            1,
+            Some(0.0254),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &fake_ev,
+        );
+        assert!((m_fix.unwrap() - 0.001).abs() < 1e-9);
+        assert_eq!(src_fix, "physical_sanity_fake_inches_to_mm");
+        assert!(warn_fix);
+
+        // Real US imperial drawing: 36" door arc + 12'-0" dim format -> stays 0.0254!
+        let real_imp = SceneScaleEvidence {
+            door_arc_radii_cad: vec![36.0],
+            has_imperial_dim_format: true,
+            ..Default::default()
+        };
+        let (m_imp, _, src_imp, _, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            1,
+            Some(0.0254),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &real_imp,
+        );
+        assert!((m_imp.unwrap() - 0.0254).abs() < 1e-9);
+        assert_eq!(src_imp, "insunits");
+    }
+
+    #[test]
+    fn nts_uncalibrated_sheet_strictly_abstains() {
+        let ev = SceneScaleEvidence {
+            is_nts: true,
+            ..Default::default()
+        };
+        let (m, _, src, rsn, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            0,
+            None,
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &[],
+            None,
+            &ev,
+        );
+        assert!(m.is_none());
+        assert_eq!(src, "uncalibrated");
+        assert_eq!(rsn.as_deref(), Some("not_to_scale"));
+    }
+}

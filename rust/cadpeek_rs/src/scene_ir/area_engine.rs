@@ -3208,8 +3208,14 @@ pub(super) fn scaled_closed_loops(
         norm_bbox.is_some(),
     );
     let local_dim_samples = scene.dim_samples_view(norm_bbox);
+    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
+        &scene.entities,
+        norm_bbox,
+        include_occluded,
+        false,
+    );
     let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        crate::resolve_m_per_cad_with_vote(
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,
             scale_arg,
             scene.units.insunits_code,
@@ -3218,6 +3224,7 @@ pub(super) fn scaled_closed_loops(
             &declared_unit_vote,
             &local_dim_samples,
             None,
+            &scene_evidence,
         );
     // Guarantee by construction: every loop's `area_m2` uses the EXACT SAME `resolved_to_m`
     // as `total_net_area_m2` (so `loops[].area_m2` and `total_net_area_m2` can NEVER contradict).
