@@ -729,6 +729,62 @@ def check_p2() -> list[str]:
                 f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(SRC_ROOT)} contains production .unwrap() at lines {hits[:5]}"
             )
 
+    # Wave 1 permanent architecture ratchets (#189, #190, #192):
+    # 1) Zero RulePack thread_local! implicit global state:
+    tls_ban_re = re.compile(r"\b(?:ACTIVE_RULE_PACK|enter_active_rule_pack|ActiveRulePackGuard)\b")
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in unwrap_test_only:
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if tls_ban_re.search(code)
+        ]
+        if hits:
+            errors.append(
+                f"[P2-ZERO-RULEPACK-TLS] {p.relative_to(SRC_ROOT)} resurrects RulePack TLS at lines {hits[:5]}"
+            )
+
+    # 2) Single production writeback gate (only writeback/ may invoke DwgWriter/DxfWriter write_to*):
+    writer_re = re.compile(r"DwgWriter::write_to|DxfWriter::new\([^)]*\)\.write_to")
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        rel = str(p.relative_to(SRC_ROOT))
+        if p.name in unwrap_test_only or rel.startswith("writeback/"):
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if writer_re.search(code)
+        ]
+        if hits:
+            errors.append(
+                f"[P2-SINGLE-WRITEBACK-GATE] {rel} bypasses writeback/ transaction gate at lines {hits[:5]}"
+            )
+
+    # 3) Single-source curve/bulge/conic kernel guards:
+    shallow_src = (SRC_ROOT / "scene_ir/shallow.rs").read_text(encoding="utf-8")
+    if "cad_kernel::curves::shallow" not in shallow_src:
+        errors.append("[P2-SINGLE-CURVE-KERNEL] scene_ir/shallow.rs must delegate to cad_kernel::curves::shallow")
+    tarch_bin_prod = "\n".join(
+        code for _, code in strip_tests_and_comments((SRC_ROOT / "domains/tarch_binary.rs").read_text(encoding="utf-8"))
+    )
+    if "cad_kernel::curves::" not in tarch_bin_prod:
+        errors.append("[P2-SINGLE-CURVE-KERNEL] domains/tarch_binary.rs must consume cad_kernel::curves")
+    wcs_view_prod = "\n".join(
+        code for _, code in strip_tests_and_comments((SRC_ROOT / "wcs_view.rs").read_text(encoding="utf-8"))
+    )
+    if "project_circle" not in wcs_view_prod or "0.25).tan()" in wcs_view_prod:
+        errors.append("[P2-SINGLE-CURVE-KERNEL] wcs_view.rs must use project_circle without tan(sweep/4) singularity")
+
+    # 4) Monotonic downward ratchet for v7_bridge.rs until Wave 2 deletes it completely:
+    v7_path = SRC_ROOT / "v7_bridge.rs"
+    if v7_path.exists():
+        v7_lines = len(v7_path.read_text(encoding="utf-8").splitlines())
+        if v7_lines > 2480:
+            errors.append(
+                f"[P2-V7-BRIDGE-RATCHET] v7_bridge.rs grew to {v7_lines} lines > 2480 (monotonic ratchet)"
+            )
+
     return errors
 
 
