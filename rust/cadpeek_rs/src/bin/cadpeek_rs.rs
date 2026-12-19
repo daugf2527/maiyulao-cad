@@ -3055,7 +3055,7 @@ fn run() -> Result<(), CadError> {
                     limit,
                 };
                 if json {
-                    let res = command_dispatch::execute_match_symbol(&req)?.outcome;
+                    let res = command_dispatch::execute_match_symbol(&req)?;
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing symbol match: {e}"))?;
                     if with_axes {

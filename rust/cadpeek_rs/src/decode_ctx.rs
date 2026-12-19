@@ -14,7 +14,7 @@
 
 use crate::shx_font::ShxFontRegistry;
 use acadrust::entities::{AttributeDefinition, AttributeEntity};
-use acadrust::io::dxf::code_page::{decode_legacy_escapes_in, encoding_from_code_page, LegacyEncoding};
+use acadrust::io::dxf::code_page::{encoding_from_code_page, LegacyEncoding};
 use acadrust::objects::ObjectType;
 use acadrust::types::Handle;
 use acadrust::CadDocument;
@@ -260,7 +260,6 @@ impl DocDecodeCtx {
         raw: &str,
         font_name: &str,
     ) -> acadrust::entities::mtext_format::MTextDocument {
-        use acadrust::entities::mtext_format::{parse_mtext, StackingType};
         let (with_rebar, inferred_by_name) =
             apply_private_pua_decoder(raw, font_name, Some(&self.shx_registry));
         if inferred_by_name {
@@ -268,99 +267,21 @@ impl DocDecodeCtx {
                 .store(true, Ordering::Relaxed);
         }
 
-        let pre = preprocess_mtext_for_acadrust(&with_rebar, self.legacy_encoding);
-        let mut doc = parse_mtext(&pre, false);
-
-        for para in &mut doc.paragraphs {
-            let mut previous_digit = false;
-            for span in &mut para.spans {
-                let font_name = span.properties.font.as_ref()
-                    .map(|f| f.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(font_name);
-                if let Some(ref st) = span.stacking {
-                    let nt_raw = self.decode_text(&st.numerator, font_name);
-                    let dt_raw = self.decode_text(&st.denominator, font_name);
-                    let nt = nt_raw.trim();
-                    let dt = dt_raw.trim();
-                    let cleaned = match st.stacking_type {
-                        StackingType::Limit => {
-                            if dt.is_empty() {
-                                crate::map_unicode_superscript(nt)
-                                    .unwrap_or_else(|| nt.to_string())
-                            } else if nt.is_empty() {
-                                crate::map_unicode_subscript(dt)
-                                    .unwrap_or_else(|| dt.to_string())
-                            } else if let (Some(pos), Some(neg)) =
-                                (nt.strip_prefix('+'), dt.strip_prefix('-'))
-                            {
-                                if !pos.is_empty() && pos == neg {
-                                    format!("±{pos}")
-                                } else {
-                                    format!("{nt}/{dt}")
-                                }
-                            } else {
-                                format!("{nt}/{dt}")
-                            }
-                        }
-                        StackingType::Diagonal | StackingType::Horizontal => {
-                            if dt.is_empty() {
-                                nt.to_string()
-                            } else if nt.is_empty() {
-                                dt.to_string()
-                            } else {
-                                format!("{nt}/{dt}")
-                            }
-                        }
-                        StackingType::Decimal => {
-                            if dt.is_empty() {
-                                nt.to_string()
-                            } else if nt.is_empty() {
-                                format!(".{dt}")
-                            } else {
-                                format!("{nt}.{dt}")
-                            }
-                        }
-                    };
-                    span.text = if previous_digit && cleaned.starts_with(|c: char| c.is_ascii_digit()) {
-                        format!(" {cleaned}")
-                    } else {
-                        cleaned
-                    };
-                } else {
-                    span.text = self.decode_text(&span.text, font_name).replace(['\u{00A0}', '\t'], " ");
-                }
-                if let Some(ch) = span.text.chars().next_back() {
-                    previous_digit = ch.is_ascii_digit();
-                }
-            }
-        }
-        doc
+        let mappers = cad_kernel::mtext::MTextStackMappers {
+            superscript: crate::map_unicode_superscript,
+            subscript: crate::map_unicode_subscript,
+        };
+        cad_kernel::mtext::parse_mtext_spans_with_mappers(
+            &with_rebar,
+            font_name,
+            Some(self.legacy_encoding),
+            mappers,
+            |piece, eff_font| self.decode_text(piece, eff_font),
+        )
     }
 
     pub(crate) fn plain_mtext(doc: &acadrust::entities::mtext_format::MTextDocument) -> String {
-        let mut lines: Vec<String> = Vec::with_capacity(doc.paragraphs.len());
-        for para in &doc.paragraphs {
-            let line_buf: String = para.spans.iter().map(|s| s.text.as_str()).collect();
-            for sub in line_buf.replace('\r', "").split('\n') {
-                let mut collapsed = String::with_capacity(sub.len());
-                let mut prev_ws = true;
-                for ch in sub.chars() {
-                    if ch.is_whitespace() {
-                        if !prev_ws {
-                            collapsed.push(' ');
-                            prev_ws = true;
-                        }
-                    } else {
-                        collapsed.push(ch);
-                        prev_ws = false;
-                    }
-                }
-                let trimmed = collapsed.trim();
-                if !trimmed.is_empty() {
-                    lines.push(trimmed.to_string());
-                }
-            }
-        }
-        lines.join("\n")
+        cad_kernel::mtext::plain_mtext(doc)
     }
 
     /// Resolve an entity's extension dictionary (`xdictionary -> ACAD_FIELD`) evaluated text if present.
@@ -532,20 +453,9 @@ fn resolve_field_handle_recursive_inner(
     res
 }
 
-/// Normalize lowercase `\m+N` / `\u+` escapes to uppercase so `acadrust::io::dxf::code_page::decode_legacy_escapes_in`
-/// handles all `\M+1..5` (Shift-JIS, Big5, EUC-KR, Johab, GBK) and `\U+XXXX` (incl. UTF-16 surrogates).
+/// Normalize lowercase `\m+N` / `\u+` escapes to uppercase via `cad_kernel::mtext`.
 fn decode_mif_and_unicode_escapes(s: &str, legacy_encoding: LegacyEncoding) -> String {
-    let has_mif = s.contains("\\M+") || s.contains("\\m+");
-    let has_uni = s.contains("\\U+") || s.contains("\\u+");
-    if !has_mif && !has_uni {
-        return s.to_string();
-    }
-    let normalized = if s.contains("\\m+") || s.contains("\\u+") {
-        s.replace("\\m+", "\\M+").replace("\\u+", "\\U+")
-    } else {
-        s.to_string()
-    };
-    decode_legacy_escapes_in(&normalized, legacy_encoding)
+    cad_kernel::mtext::decode_mif_and_unicode_escapes(s, legacy_encoding)
 }
 
 /// Full explicit decoder using a supplied `ShxFontRegistry` and `$DWGCODEPAGE` (zero TLS).
@@ -566,113 +476,8 @@ pub fn decode_cad_text_with_registry(
     (cleaned, undecodable, rebar_inferred)
 }
 
-/// Deterministic single-pass MTEXT pre-adapter before `acadrust::entities::mtext_format::parse_mtext` (`V6-01`):
-/// 1. Decodes `\M+1..5` (Shift-JIS/Big5/EUC-KR/Johab/GBK) & `\U+XXXX` via `acadrust`.
-/// 2. Normalizes binary-DWG soft `\r`/`\n` line-wraps while keeping explicit `\P`/`\N`.
-/// 3. Converts `\X` (dimension line separator) to `\P`.
-/// 4. Outside `\p...;` paragraph headers, converts body tab `\t` (not followed by `<num>;`)
-///    into real `'\t'` so `acadrust` `parser.rs:636` never swallows the remainder of the paragraph.
-/// 5. Inserts empty `{}` after `\C<n>;` (and `\c`, `\H`, `\W`, `\Q`, `\T`, `\A`) when immediately
-///    followed by text digits (e.g. `\C1;2400` -> `\C1;{}2400`) so `acadrust`'s greedy gradient-color
-///    scanner (`parser.rs:675`) never eats pure-numeric text bodies!
+/// Deterministic single-pass MTEXT pre-adapter delegated to `cad_kernel::mtext`.
+#[allow(dead_code)]
 pub(crate) fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding) -> String {
-    let raw_decoded = decode_mif_and_unicode_escapes(raw, legacy_encoding);
-    let chars: Vec<char> = raw_decoded.chars().collect();
-    let n = chars.len();
-    let mut pre = String::with_capacity(raw_decoded.len() + 16);
-    let mut i = 0usize;
-    while i < n {
-        let c = chars[i];
-        if c == '\r' || c == '\n' {
-            i += 1;
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            if pre
-                .chars()
-                .last()
-                .is_some_and(|p| p.is_ascii_alphanumeric())
-                && chars
-                    .get(i)
-                    .copied()
-                    .is_some_and(|nx| nx.is_ascii_alphanumeric())
-            {
-                pre.push(' ');
-            }
-            continue;
-        }
-        if c == '\\' && i + 1 < n {
-            let nx = chars[i + 1];
-            match nx {
-                '\\' | '{' | '}' => {
-                    pre.push('\\');
-                    pre.push(nx);
-                    i += 2;
-                    continue;
-                }
-                'X' => {
-                    pre.push_str("\\P");
-                    i += 2;
-                    continue;
-                }
-                't' => {
-                    // Body tab `\t` vs rare semicolon-terminated numeric tab-stop `\t4;`
-                    let mut j = i + 2;
-                    let mut has_digit = false;
-                    while j < n && (chars[j].is_ascii_digit() || chars[j] == '.') {
-                        if chars[j].is_ascii_digit() {
-                            has_digit = true;
-                        }
-                        j += 1;
-                    }
-                    if has_digit && j < n && chars[j] == ';' {
-                        for &ch in &chars[i..=j] {
-                            pre.push(ch);
-                        }
-                        i = j + 1;
-                    } else {
-                        pre.push('\t');
-                        i += 2;
-                    }
-                    continue;
-                }
-                'p' => {
-                    // Paragraph formatting header `\p...;` — copy verbatim up to `;`
-                    if let Some(rel_semi) = chars[i + 2..].iter().position(|&ch| ch == ';') {
-                        let end = i + 2 + rel_semi;
-                        for &ch in &chars[i..=end] {
-                            pre.push(ch);
-                        }
-                        i = end + 1;
-                        continue;
-                    }
-                }
-                'C' | 'c' | 'H' | 'W' | 'Q' | 'T' | 'A' => {
-                    if let Some(rel_semi) = chars[i + 2..].iter().position(|&ch| ch == ';') {
-                        let end = i + 2 + rel_semi;
-                        for &ch in &chars[i..=end] {
-                            pre.push(ch);
-                        }
-                        i = end + 1;
-                        // Guard against acadrust `parse_aci_color` / truecolor consuming trailing
-                        // body digits (`\C1;2400`, `\c1;2400`, `\C1;100;200`) by terminating with `{}` (`P1-8`).
-                        if matches!(nx, 'C' | 'c')
-                            && i < n
-                            && (chars[i].is_ascii_digit()
-                                || chars[i] == '+'
-                                || chars[i] == '-'
-                                || chars[i] == '.')
-                        {
-                            pre.push_str("{}");
-                        }
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        pre.push(c);
-        i += 1;
-    }
-    pre
+    cad_kernel::mtext::preprocess_mtext_for_acadrust(raw, legacy_encoding)
 }

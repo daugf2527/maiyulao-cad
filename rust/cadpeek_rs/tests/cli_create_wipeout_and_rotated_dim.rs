@@ -168,6 +168,71 @@ fn wipeout_round_trips_through_create_and_edit_in_dxf_and_dwg() {
 }
 
 #[test]
+fn wipeout_rejects_repeated_interior_vertex_but_accepts_explicit_closure() {
+    let dir = temp_dir();
+    // Two loops meeting at the repeated origin have nonzero signed area and no
+    // adjacent duplicate. Signed zero denotes the same CAD coordinate.
+    let repeated = [
+        [0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0],
+        [-0.0, 0.0], [-3.0, 1.0], [-1.0, 3.0],
+    ];
+    let closed = [[0, 0], [6, 0], [6, 6], [3, 2], [0, 6], [0, 0]];
+    let spec = dir.path().join("mask.json");
+    for ext in ["dxf", "dwg"] {
+        let good = dir.path().join(format!("good.{ext}"));
+        let bad = dir.path().join(format!("bad.{ext}"));
+        let edited = dir.path().join(format!("bad-edit.{ext}"));
+
+        std::fs::write(&spec, json!({
+            "units": "mm",
+            "entities": [{"type": "wipeout", "points": closed}]
+        }).to_string()).unwrap();
+        let create = run_json(&[
+            "annotate", "--create", path_str(&spec), "-o", path_str(&good), "--json",
+        ]);
+        assert_eq!(create["readback_verified"], true);
+        let doc = read_native(&good);
+        let Some(EntityType::Wipeout(mask)) = doc.entities().find(|e| matches!(e, EntityType::Wipeout(_))) else {
+            panic!("expected polygonal WIPEOUT");
+        };
+        let mut verts = mask.world_boundary_vertices();
+        if verts.first() == verts.last() {
+            verts.pop();
+        }
+        assert_eq!(verts.len(), closed.len() - 1);
+        for (v, [x, y]) in verts.iter().zip(closed) {
+            assert!((v.x - f64::from(x)).abs() < 1e-8 && (v.y - f64::from(y)).abs() < 1e-8);
+        }
+
+        for (input, mode, target, request) in [
+            (None, "--create", &bad, json!({
+                "units": "mm",
+                "entities": [{"type": "wipeout", "points": repeated}]
+            })),
+            (Some(&good), "--edit", &edited, json!({
+                "snapshot_version": create["snapshot_version"],
+                "operations": [{"op": "add", "type": "wipeout", "points": repeated}]
+            })),
+        ] {
+            std::fs::write(&spec, request.to_string()).unwrap();
+            let original = std::fs::read(&good).unwrap();
+            let mut args = vec!["annotate"];
+            args.extend(input.map(|p| path_str(p)));
+            args.extend([mode, path_str(&spec), "-o", path_str(target), "--json"]);
+            let out = cli(&args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.status.success(), "repeated WIPEOUT vertex was written: {stdout}");
+            assert!(stderr.contains("distinct finite boundary vertices") ||
+                    stdout.contains("distinct finite boundary vertices"), "{stdout}
+{stderr}");
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&good).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn rotated_linear_dimension_and_explicit_text_position_round_trip() {
     let dir = temp_dir();
     let deg30 = 30.0_f64;

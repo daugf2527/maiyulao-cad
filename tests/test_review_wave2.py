@@ -473,6 +473,8 @@ def test_symbol_query_validates_min_score_on_empty_drawing(tmp_path):
     assert valid.returncode == 0, (valid.stdout, valid.stderr)
     result = json.loads(valid.stdout)
     assert result["total_matches"] == 0
+    assert result["offset"] == 0
+    assert "next_offset" in result and result["next_offset"] is None
     assert "empty_drawing" in result["degraded_reasons"]
 
     invalid = run_cli(*args, *bad, "--json")

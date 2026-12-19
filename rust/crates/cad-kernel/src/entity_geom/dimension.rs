@@ -1,0 +1,537 @@
+//! Canonical single-source geometry extraction and style-override resolution for
+//! `DIMENSION` entities.
+//!
+//! Pure, `acadrust`-only implementation with zero domain or filesystem dependencies.
+
+use acadrust::entities::{Dimension, DimensionBase};
+use acadrust::tables::DimStyle;
+use acadrust::{CadDocument, EntityType};
+use serde::Serialize;
+
+/// Circular arc primitive inside a dimension's anonymous `*D` block.
+#[derive(Debug, Clone, Serialize)]
+pub struct DimensionArcGraphic {
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub start_deg: f64,
+    pub end_deg: f64,
+}
+
+/// Typed graphic primitives extracted from a dimension's anonymous `*D` block
+/// (keeping extension/dimension lines, arrowhead solids, and arcs separate from text boxes).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DimensionGraphics {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<[[f64; 2]; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub solids: Vec<Vec<[f64; 2]>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<DimensionArcGraphic>,
+}
+
+impl DimensionGraphics {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.solids.is_empty() && self.arcs.is_empty()
+    }
+}
+
+/// Canonical structured geometry for a `DIMENSION` entity in target 2D coordinates.
+#[derive(Debug, Clone, Serialize)]
+pub struct DimensionGeometry {
+    pub dimension_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defpoint1: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defpoint2: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dim_line_point: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_middle_point: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_cad: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimlfac: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<DimensionGraphics>,
+}
+
+/// Convert a DIMENSION entity's OCS `text_middle_point` (DXF group 11/21/31) to WCS XY.
+/// Returns `None` when coordinates or extrusion normal are non-finite.
+pub fn dimension_text_middle_wcs(base: &DimensionBase) -> Option<(f64, f64)> {
+    let p = base.text_middle_point;
+    let n = base.normal;
+    if !(p.x.is_finite()
+        && p.y.is_finite()
+        && p.z.is_finite()
+        && n.x.is_finite()
+        && n.y.is_finite()
+        && n.z.is_finite())
+    {
+        return None;
+    }
+    let (wx, wy) = crate::transform::ocs_to_wcs_2d(n, p.x, p.y, p.z);
+    (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
+}
+
+/// Resolve effective `(DIMLFAC, DIMPOST, DIMLUNIT, dimpost_from_header)` for a `DIMENSION`
+/// by applying its `DimStyle` and any `ACAD`/`DSTYLE` extended-data overrides.
+pub fn resolve_dim_style_overrides_with_source(
+    doc: &CadDocument,
+    d: &Dimension,
+) -> (Option<f64>, String, i16, bool) {
+    let base = d.base();
+    let style = doc.dim_styles.get(&base.style_name);
+
+    // Delegate all `ACAD`/`DSTYLE` overrides (including `DIMLFAC` 144, `DIMLUNIT` 277,
+    // `DIMSCALE` 40, `DIMDEC` 271, and string `DIMPOST` code 3) to official
+    // `acadrust::tables::DimStyle::with_overrides()`.
+    let base_style = style.cloned().unwrap_or_else(|| {
+        let mut s = DimStyle::standard();
+        if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
+            s.dimlfac = doc.header.dim_linear_scale;
+        }
+        s
+    });
+    let eff_style = base_style
+        .with_overrides(&base.common.extended_data)
+        .unwrap_or(base_style);
+
+    let normalize_dimpost = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.is_empty() || t == "." || t == "<>" {
+            String::new()
+        } else {
+            raw.to_string()
+        }
+    };
+
+    let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
+        .then_some(eff_style.dimlfac);
+    let (dimpost, dimpost_from_header) = if style.is_some() {
+        // Style exists: honor ONLY the style (plus any DSTYLE XData override); never fall back
+        // to header `$DIMPOST` (which is merely the active-style default for newly created dims).
+        (normalize_dimpost(&eff_style.dimpost), false)
+    } else if !eff_style.dimpost.trim().is_empty() {
+        // Missing style, but DSTYLE XData explicitly specified/cleared DIMPOST (code 3).
+        (normalize_dimpost(&eff_style.dimpost), false)
+    } else {
+        let hp = normalize_dimpost(&doc.header.dim_post);
+        let from_header = !hp.is_empty();
+        (hp, from_header)
+    };
+    let dimlunit = eff_style.dimlunit;
+    (dimlfac, dimpost, dimlunit, dimpost_from_header)
+}
+
+/// Resolve effective `(DIMLFAC, DIMPOST, DIMLUNIT)` for a `DIMENSION`.
+pub fn resolve_dim_style_overrides(
+    doc: &CadDocument,
+    d: &Dimension,
+) -> (Option<f64>, String, i16) {
+    let (dimlfac, dimpost, dimlunit, _) = resolve_dim_style_overrides_with_source(doc, d);
+    (dimlfac, dimpost, dimlunit)
+}
+
+/// Resolve positive finite linear scale factor (`DIMLFAC`) from `DimStyle` + `DSTYLE` overrides.
+pub fn resolve_dimlfac(doc: &CadDocument, d: &Dimension) -> Option<f64> {
+    let (f_opt, _, _) = resolve_dim_style_overrides(doc, d);
+    f_opt.filter(|&f| f.is_finite() && f > 0.0)
+}
+
+/// Extract canonical `DimensionGeometry` (definition points, measurement axis, angle,
+/// text anchor, and optional typed `*D` block graphics) under caller-provided transforms.
+pub fn extract_dimension_geometry(
+    doc: &CadDocument,
+    d: &Dimension,
+    measured_cad: f64,
+    override_text: Option<String>,
+    include_graphics: bool,
+    xform_pt: impl Fn(f64, f64) -> Option<[f64; 2]>,
+    xform_dir: impl Fn(f64, f64) -> Option<[f64; 2]>,
+) -> DimensionGeometry {
+    let base = d.base();
+    let is_angular = matches!(d, Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_));
+
+    let (dimension_type, raw_p1, raw_p2, raw_lp, direction, angle_deg) = match d {
+        Dimension::Linear(dl) => {
+            let (rx, ry) = (dl.rotation.cos(), dl.rotation.sin());
+            let dir = xform_dir(rx, ry);
+            let deg = dir.map(|[ux, uy]| {
+                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
+            });
+            (
+                "linear",
+                Some((dl.first_point.x, dl.first_point.y)),
+                Some((dl.second_point.x, dl.second_point.y)),
+                Some((dl.definition_point.x, dl.definition_point.y)),
+                dir,
+                deg,
+            )
+        }
+        Dimension::Aligned(da) => {
+            let dir = xform_dir(
+                da.second_point.x - da.first_point.x,
+                da.second_point.y - da.first_point.y,
+            );
+            let deg = dir.map(|[ux, uy]| {
+                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
+            });
+            (
+                "aligned",
+                Some((da.first_point.x, da.first_point.y)),
+                Some((da.second_point.x, da.second_point.y)),
+                Some((da.definition_point.x, da.definition_point.y)),
+                dir,
+                deg,
+            )
+        }
+        Dimension::Radius(dr) => (
+            "radius",
+            Some((dr.angle_vertex.x, dr.angle_vertex.y)),
+            Some((dr.definition_point.x, dr.definition_point.y)),
+            Some((dr.definition_point.x, dr.definition_point.y)),
+            xform_dir(
+                dr.definition_point.x - dr.angle_vertex.x,
+                dr.definition_point.y - dr.angle_vertex.y,
+            ),
+            None,
+        ),
+        Dimension::Diameter(dd) => (
+            "diameter",
+            Some((dd.angle_vertex.x, dd.angle_vertex.y)),
+            Some((dd.definition_point.x, dd.definition_point.y)),
+            Some((dd.definition_point.x, dd.definition_point.y)),
+            xform_dir(
+                dd.definition_point.x - dd.angle_vertex.x,
+                dd.definition_point.y - dd.angle_vertex.y,
+            ),
+            None,
+        ),
+        Dimension::Angular2Ln(da2) => (
+            "angular_2ln",
+            Some((da2.first_point.x, da2.first_point.y)),
+            Some((da2.second_point.x, da2.second_point.y)),
+            Some((da2.dimension_arc.x, da2.dimension_arc.y)),
+            None,
+            measured_cad
+                .is_finite()
+                .then(|| (measured_cad * 1000.0).round() / 1000.0),
+        ),
+        Dimension::Angular3Pt(da3) => (
+            "angular_3pt",
+            Some((da3.first_point.x, da3.first_point.y)),
+            Some((da3.second_point.x, da3.second_point.y)),
+            Some((da3.definition_point.x, da3.definition_point.y)),
+            None,
+            measured_cad
+                .is_finite()
+                .then(|| (measured_cad * 1000.0).round() / 1000.0),
+        ),
+        Dimension::Ordinate(do_) => {
+            let (x_ax, y_ax) = do_.local_axes();
+            let ax = if do_.is_ordinate_type_x { x_ax } else { y_ax };
+            (
+                if do_.is_ordinate_type_x {
+                    "ordinate_x"
+                } else {
+                    "ordinate_y"
+                },
+                Some((do_.feature_location.x, do_.feature_location.y)),
+                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
+                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
+                xform_dir(ax.x, ax.y),
+                None,
+            )
+        }
+        Dimension::Arc(da) => (
+            "arc",
+            Some((da.first_extension_point.x, da.first_extension_point.y)),
+            Some((da.second_extension_point.x, da.second_extension_point.y)),
+            Some((da.definition_point.x, da.definition_point.y)),
+            xform_dir(
+                da.second_extension_point.x - da.first_extension_point.x,
+                da.second_extension_point.y - da.first_extension_point.y,
+            ),
+            None,
+        ),
+        Dimension::LargeRadial(dlr) => (
+            "large_radial",
+            Some((dlr.override_center.x, dlr.override_center.y)),
+            Some((dlr.chord_point.x, dlr.chord_point.y)),
+            Some((dlr.definition_point.x, dlr.definition_point.y)),
+            xform_dir(
+                dlr.chord_point.x - dlr.override_center.x,
+                dlr.chord_point.y - dlr.override_center.y,
+            ),
+            None,
+        ),
+    };
+
+    let text_middle_point =
+        dimension_text_middle_wcs(base).and_then(|(mw_x, mw_y)| xform_pt(mw_x, mw_y));
+    let resolved_dimlfac = if is_angular {
+        None
+    } else {
+        resolve_dimlfac(doc, d)
+    };
+    let graphics = if include_graphics {
+        let g = extract_dimension_graphics(doc, d, &xform_pt);
+        (!g.is_empty()).then_some(g)
+    } else {
+        None
+    };
+
+    DimensionGeometry {
+        dimension_type,
+        defpoint1: raw_p1.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        defpoint2: raw_p2.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        dim_line_point: raw_lp.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        text_middle_point,
+        direction,
+        angle_deg: angle_deg.filter(|v| v.is_finite()),
+        measured_cad: measured_cad.is_finite().then_some(measured_cad),
+        override_text: override_text.filter(|s| !s.is_empty()),
+        dimlfac: resolved_dimlfac,
+        graphics,
+    }
+}
+
+/// Extract typed geometric primitives (`lines`, `solids`, `arcs`) from a dimension's
+/// anonymous `*D` block so callers can distinguish extension/dimension lines from arrowheads.
+fn extract_dimension_graphics(
+    doc: &CadDocument,
+    d: &Dimension,
+    xform_pt: &impl Fn(f64, f64) -> Option<[f64; 2]>,
+) -> DimensionGraphics {
+    let mut out = DimensionGraphics::default();
+    let base = d.base();
+    let bname = base.block_name.trim();
+    if bname.is_empty() {
+        return out;
+    }
+    let Some(dbr) = doc.block_records.get(bname) else {
+        return out;
+    };
+    let dbp = crate::expander::block_base_point(doc, bname);
+    let ox = base.insertion_point.x - dbp.x;
+    let oy = base.insertion_point.y - dbp.y;
+    let shift_x = if ox.is_finite() { ox } else { 0.0 };
+    let shift_y = if oy.is_finite() { oy } else { 0.0 };
+
+    for &bh in dbr.entity_handles.iter().take(256) {
+        let Some(be) = doc.get_entity(bh) else {
+            continue;
+        };
+        if be.common().invisible {
+            continue;
+        }
+        match be {
+            EntityType::Line(ln) => {
+                if let (Some(a), Some(b)) = (
+                    xform_pt(ln.start.x + shift_x, ln.start.y + shift_y),
+                    xform_pt(ln.end.x + shift_x, ln.end.y + shift_y),
+                ) {
+                    out.lines.push([a, b]);
+                }
+            }
+            EntityType::LwPolyline(pl) => {
+                let n = pl.vertices.len();
+                if n >= 2 {
+                    let count = if pl.is_closed { n } else { n - 1 };
+                    for i in 0..count {
+                        let v0 = &pl.vertices[i];
+                        let v1 = &pl.vertices[(i + 1) % n];
+                        if let (Some(a), Some(b)) = (
+                            xform_pt(v0.location.x + shift_x, v0.location.y + shift_y),
+                            xform_pt(v1.location.x + shift_x, v1.location.y + shift_y),
+                        ) {
+                            out.lines.push([a, b]);
+                        }
+                    }
+                }
+            }
+            EntityType::Solid(so) => {
+                let raw = [
+                    so.first_corner,
+                    so.second_corner,
+                    so.fourth_corner,
+                    so.third_corner,
+                ];
+                let mut poly: Vec<[f64; 2]> = Vec::with_capacity(4);
+                for p in raw {
+                    let (ox_p, oy_p) = crate::transform::ocs_to_wcs_2d(so.normal, p.x, p.y, p.z);
+                    if let Some(pt) = xform_pt(ox_p + shift_x, oy_p + shift_y) {
+                        if poly
+                            .last()
+                            .is_none_or(|&prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-9)
+                        {
+                            poly.push(pt);
+                        }
+                    }
+                }
+                if poly.len() >= 3 {
+                    out.solids.push(poly);
+                }
+            }
+            EntityType::Arc(arc) => {
+                let (cx, cy) = crate::transform::ocs_to_wcs_2d(
+                    arc.normal,
+                    arc.center.x,
+                    arc.center.y,
+                    arc.center.z,
+                );
+                let (px, py) = crate::transform::ocs_to_wcs_2d(
+                    arc.normal,
+                    arc.center.x + arc.radius,
+                    arc.center.y,
+                    arc.center.z,
+                );
+                if let (Some(c), Some(p)) = (
+                    xform_pt(cx + shift_x, cy + shift_y),
+                    xform_pt(px + shift_x, py + shift_y),
+                ) {
+                    let r = (p[0] - c[0]).hypot(p[1] - c[1]);
+                    if r.is_finite() && r > 0.0 {
+                        out.arcs.push(DimensionArcGraphic {
+                            center: c,
+                            radius: r,
+                            start_deg: arc.start_angle.to_degrees(),
+                            end_deg: arc.end_angle.to_degrees(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{
+        DimensionAngular2Ln, DimensionLinear, DimensionType, Line, Solid,
+    };
+    use acadrust::tables::{BlockRecord, DimStyle};
+    use acadrust::types::Vector3;
+    use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+    #[test]
+    fn dimension_text_middle_wcs_transforms_ocs_and_rejects_non_finite() {
+        let mut base = DimensionBase::new(DimensionType::Linear);
+        base.text_middle_point = Vector3::new(12.0, 34.0, 0.0);
+        base.normal = Vector3::new(0.0, 0.0, -1.0);
+        let (wx, wy) = dimension_text_middle_wcs(&base).expect("valid wcs");
+        assert!((wx - (-12.0)).abs() < 1e-9);
+        assert!((wy - 34.0).abs() < 1e-9);
+
+        base.text_middle_point = Vector3::new(f64::NAN, 0.0, 0.0);
+        assert!(dimension_text_middle_wcs(&base).is_none());
+    }
+
+    #[test]
+    fn resolve_dimlfac_respects_style_and_dstyle_xdata_override() {
+        let mut doc = CadDocument::new();
+        let mut st = DimStyle::new("SCALE_2X");
+        st.dimlfac = 2.0;
+        st.dimpost = "<>mm".to_string();
+        doc.dim_styles.add(st).expect("add style");
+
+        let mut dl = DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+        );
+        dl.base.style_name = "SCALE_2X".to_string();
+        let dim = Dimension::Linear(dl.clone());
+        assert_eq!(resolve_dimlfac(&doc, &dim), Some(2.0));
+        let (lf, post, _, from_hdr) = resolve_dim_style_overrides_with_source(&doc, &dim);
+        assert_eq!(lf, Some(2.0));
+        assert_eq!(post, "<>mm");
+        assert!(!from_hdr);
+
+        // Apply ACAD/DSTYLE XData override for DIMLFAC (code 144 -> 5.0)
+        let mut rec = ExtendedDataRecord::new("ACAD");
+        rec.add_value(XDataValue::String("DSTYLE".to_string()));
+        rec.add_value(XDataValue::ControlString("{".to_string()));
+        rec.add_value(XDataValue::Integer16(144));
+        rec.add_value(XDataValue::Real(5.0));
+        rec.add_value(XDataValue::ControlString("}".to_string()));
+        dl.base.common.extended_data.add_record(rec);
+        let dim_ov = Dimension::Linear(dl);
+        assert_eq!(resolve_dimlfac(&doc, &dim_ov), Some(5.0));
+    }
+
+    #[test]
+    fn extract_dimension_geometry_handles_linear_graphics_and_angular_no_dimlfac() {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("*D1");
+        br.handle = doc.allocate_handle();
+        br.block_entity_handle = doc.allocate_handle();
+        br.block_end_handle = doc.allocate_handle();
+        br.flags.anonymous = true;
+        let blk_handle = br.handle;
+        doc.block_records.add(br).expect("add *D1");
+
+        let mut l = Line::from_coords(0.0, 0.0, 0.0, 50.0, 0.0, 0.0);
+        l.common.owner_handle = blk_handle;
+        let mut s = Solid::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(2.0, 1.0, 0.0),
+            Vector3::new(2.0, -1.0, 0.0),
+            Vector3::new(2.0, -1.0, 0.0),
+        );
+        s.common.owner_handle = blk_handle;
+        doc.add_entity(EntityType::Line(l)).expect("add line");
+        doc.add_entity(EntityType::Solid(s)).expect("add solid");
+
+        let mut dl = DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(50.0, 0.0, 0.0),
+        );
+        dl.base.block_name = "*D1".to_string();
+        dl.base.text_middle_point = Vector3::new(25.0, 5.0, 0.0);
+        let geom = extract_dimension_geometry(
+            &doc,
+            &Dimension::Linear(dl),
+            50.0,
+            None,
+            true,
+            |x, y| Some([x, y]),
+            |dx, dy| {
+                let len = dx.hypot(dy);
+                (len > 1e-12).then_some([dx / len, dy / len])
+            },
+        );
+        assert_eq!(geom.dimension_type, "linear");
+        assert_eq!(geom.text_middle_point, Some([25.0, 5.0]));
+        assert_eq!(geom.dimlfac, Some(1.0));
+        let g = geom.graphics.expect("graphics");
+        assert_eq!(g.lines.len(), 1);
+        assert_eq!(g.solids.len(), 1);
+
+        let ang = Dimension::Angular2Ln(DimensionAngular2Ln::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(0.0, 10.0, 0.0),
+        ));
+        let ang_geom = extract_dimension_geometry(
+            &doc,
+            &ang,
+            90.0,
+            None,
+            false,
+            |x, y| Some([x, y]),
+            |_, _| None,
+        );
+        assert_eq!(ang_geom.dimension_type, "angular_2ln");
+        assert_eq!(ang_geom.dimlfac, None);
+        assert_eq!(ang_geom.angle_deg, Some(90.0));
+    }
+}

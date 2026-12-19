@@ -1,4 +1,4 @@
-use acadrust::{CadDocument, Color, EntityType, Handle};
+use acadrust::{CadDocument, Handle};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -166,47 +166,6 @@ impl<'a> DocViewContext<'a> {
         resolve_primary_style_font(&self.text_style_fonts, style)
     }
 
-    #[inline]
-    pub(crate) fn effective_entity_layer<'b>(
-        c_layer: &'b str,
-        parent_layer: &'b str,
-        depth: usize,
-    ) -> &'b str {
-        cad_kernel::effective_child_layer(c_layer, parent_layer, depth)
-    }
-
-    #[inline]
-    pub(crate) fn effective_entity_visible(
-        e: &EntityType,
-        eff_layer: &str,
-        layer_states: &HashMap<String, LayerState>,
-    ) -> bool {
-        if e.common().invisible {
-            return false;
-        }
-        layer_states
-            .get(&eff_layer.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    }
-
-    #[inline]
-    pub(crate) fn resolve_effective_entity_color(
-        color: Color,
-        eff_layer: &str,
-        layer_states: &HashMap<String, LayerState>,
-        parent_color: (u16, Option<[u8; 3]>),
-    ) -> (u16, Option<[u8; 3]>) {
-        match color {
-            Color::Rgb { r, g, b } => (7, Some([r, g, b])),
-            Color::ByBlock | Color::Index(0) => parent_color,
-            Color::ByLayer | Color::None => crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
-                .map(|ls| (ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
-                .unwrap_or((7, None)),
-            Color::Index(idx) => (u16::from(idx), None),
-        }
-    }
-
     /// Clone layer states with PaperSpace viewport frozen-layer overrides applied.
     pub(crate) fn viewport_layer_states(
         &self,
@@ -291,37 +250,4 @@ impl ExtractionAccum {
             spline_error_counts: BTreeMap::new(),
         }
     }
-}
-
-/// Per-recursion read-only frame for `collect_block_annotations`.
-pub(crate) struct BlockWalkFrame<'a> {
-    pub layer_states: &'a HashMap<String, LayerState>,
-    pub parent_mat: SceneMat2D,
-    pub parent_layer: &'a str,
-    pub parent_color: (u16, Option<[u8; 3]>),
-    pub clips: &'a [crate::scene_ir::ActiveClip],
-    pub rotation: Rotation2D,
-    pub depth: usize,
-    pub space_tag: Option<&'a str>,
-}
-
-impl<'a> BlockWalkFrame<'a> {
-    #[inline]
-    pub(crate) fn in_clip(&self, wx: f64, wy: f64) -> bool {
-        self.clips.iter().all(|clip| clip.passes(wx, wy))
-    }
-}
-
-/// Mutable output sink for `collect_block_annotations`.
-pub(crate) struct BlockWalkSink<'a> {
-    pub stack: &'a mut Vec<String>,
-    pub referenced_styles: &'a mut HashSet<String>,
-    pub texts: &'a mut Vec<TextItem>,
-    pub dims: &'a mut Vec<DimItem>,
-    pub tables: &'a mut Vec<NativeTableItem>,
-    pub anchors: Option<&'a mut Vec<GeomAnchorEntry>>,
-    pub proxy_banners_filtered: &'a mut usize,
-    pub minsert_cells_truncated: &'a mut usize,
-    pub table_non_finite_bbox_count: &'a mut usize,
-    pub visit_budget: &'a mut usize,
 }
