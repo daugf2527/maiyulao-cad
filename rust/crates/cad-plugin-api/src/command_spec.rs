@@ -1048,6 +1048,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
                 {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
                     "type":{"const":"position"},"handle_hex":{"type":"string"},"point":{"enum":["origin","start","end"],"default":"origin","description":"XY insertion point or circle/arc center (origin), or LINE start/end."},"expected":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tolerance":{"type":"number","minimum":0}}}
             ]}},
+        "expected_changes":{"type":"object","additionalProperties":false,"properties":{"modified":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"added":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"removed":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"description":"Closed-world check: after staging, diff the source against the staged file; the top-level Model handle sets (handles or batch IDs) must equal these exactly or nothing is published. diff does not see invisible-layer entities, lineweight or linetype, explode/join representation changes, or moves within its tolerance."},
         "operations":"#,operations_schema!(),r#"
     }
 }"#);
@@ -1214,7 +1215,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "annotations_added", "audit_anomalies_added", "elicitation",
             "input_snapshot_version", "snapshot_version", "entities", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
-            "published", "impact", "assertions_checked",
+            "published", "impact", "assertions_checked", "closed_world",
             "executed",
         ],
         examples: &[

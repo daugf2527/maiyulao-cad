@@ -347,6 +347,27 @@ and publishes nothing. `impact.details` before/after entries now include
 TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
 `text_override` (null when none).
 
+### Closed-world check with `expected_changes`
+
+Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level Model entity the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `diff` compares the source with the staged file in Model. A handle present in both files counts as modified, only in the staged file as added, and only in the source as removed. If any set differs from the declaration, nothing is published, including for `dry_run`, and the error starts with `LOSSY_WRITE_REFUSED: expected_changes mismatch`.
+
+The result then carries `"closed_world": {"basis": "diff", "modified": [...], "added": [...], "removed": [...], "representation_only": N, "unresolved": N}`. `representation_only` and `unresolved` are reported but not compared.
+
+Linked updates are changes too: dimensions, hatches and other dependents updated by association propagation must be listed in `expected_changes`. Run the edit with `dry_run` first and read `impact` or `closed_world` to obtain the complete set.
+
+diff does not see everything. It does not compare lineweight or linetype. Entities on invisible (off or frozen) layers are not compared. Exploding or joining straight segments is a representation-only change and is not listed. A move smaller than diff's scale-adaptive tolerance counts as unchanged. Declaring such an entity as modified refuses the edit; leave `expected_changes` out and use `changed_handles` for those edits.
+
+On drawings close to the memory budget, the extra diff can fail; the edit is then refused with `LOSSY_WRITE_REFUSED: closed-world diff failed` rather than published unchecked.
+
+The closed-world check reuses diff, which shares the reader with the writer; it is an invariant, not an independent oracle (see scripts/eval/edit_oracle.py).
+
+```json
+{"snapshot_version": "...",
+ "operations": [{"op": "set", "handle_hex": "A3", "value": "ROOM_102"},
+                {"op": "add", "type": "line", "id": "edge", "from": [0, 0], "to": [100, 0]}],
+ "expected_changes": {"modified": ["A3"], "added": ["edge"]}}
+```
+
 For Model `measure` and `measure --only lengths`, `length_basis.by_reason`
 separates linear geometry, projected geometry, multiline and excluded rows
 using the same selection as `total_linear_length` (before XCLIP). Counts

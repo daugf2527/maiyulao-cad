@@ -2,6 +2,7 @@
 mod associative;
 mod attributes;
 mod batch;
+mod closed_world;
 mod curves;
 mod dependencies;
 mod derive;

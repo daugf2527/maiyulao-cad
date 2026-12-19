@@ -1476,6 +1476,9 @@ pub struct DiffItem {
     pub handle: String,
     pub bbox: [f64; 4],
     pub detail: String,
+    /// file_a handle of a matched or removed entity; in-memory only, never serialized.
+    #[serde(skip)]
+    pub source_handle: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -3857,6 +3860,7 @@ pub fn diff_impl_opts_with_theme(
                 handle: eb.handle.clone(),
                 bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
                 detail,
+                source_handle: Some(ea.handle.clone()),
             });
         }
     }
@@ -4047,6 +4051,7 @@ pub fn diff_impl_opts_with_theme(
                             handle: eb.handle.clone(),
                             bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
                             detail: "topologically equivalent segment multiset (explode/join)".to_string(),
+                            source_handle: None,
                         });
                     }
                 }
@@ -4073,6 +4078,7 @@ pub fn diff_impl_opts_with_theme(
                 } else {
                     format!("added text '{}'", eb.text_val)
                 },
+                source_handle: None,
             });
         }
     }
@@ -4093,6 +4099,7 @@ pub fn diff_impl_opts_with_theme(
                     } else {
                         format!("removed text '{}'", ea.text_val)
                     },
+                    source_handle: Some(ea.handle.clone()),
                 });
             }
         }
