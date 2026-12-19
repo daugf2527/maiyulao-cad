@@ -1062,10 +1062,12 @@ fn try_read_outline_at(data: &[u8], offset: i64, limit: i64) -> Option<TchOutlin
     }
     let flags = reader.read_bits(8)? as u8;
     let count = reader.read_bits(8)? as usize;
-    // A polygon section needs at least three vertices: a two-vertex "outline"
-    // is a line segment, and accepting one turns a partially scanned rectangle
-    // (e.g. an edge exactly on a coordinate axis) into a falsely drawn line.
-    if count < 3 || count > 64 {
+    // A polygon section needs at least three vertices — with one exception:
+    // two vertices both carrying arc bulges close into a circular section
+    // (round columns). A straight two-vertex "outline" is a line segment, and
+    // accepting one turns a partially scanned rectangle (e.g. an edge exactly
+    // on a coordinate axis) into a falsely drawn line.
+    if count < 2 || count > 64 {
         return None;
     }
     let mut vertices = Vec::with_capacity(count);
@@ -1080,6 +1082,9 @@ fn try_read_outline_at(data: &[u8], offset: i64, limit: i64) -> Option<TchOutlin
             return None;
         }
         vertices.push(TchOutlineVertex { x, y, bulge });
+    }
+    if vertices.len() == 2 && vertices.iter().any(|v| v.bulge == 0.0) {
+        return None;
     }
     Some(TchOutline {
         flags,
@@ -1202,6 +1207,16 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
             }
         }
     }
+    // The end vertex is the FIRST axis-aligned distinct triple after the start
+    // pair: the class layout writes start copies then the end, with label anchors
+    // and scan artifacts trailing behind. Taking the last candidate instead lets
+    // a late re-read window preempt the genuine end and draw the segment
+    // truncated or reversed. A stricter elevation-consistency requirement was
+    // tried and rejected: it cost 112 corpus pipes whose endpoints coincide
+    // bit-exactly with the validated network, so the genuine end evidently does
+    // not carry a predictable Z. The residual theoretical risk — a diagonal
+    // run's end skipped in favour of an axis-sharing artifact — stays documented
+    // until the class layout is mapped exactly.
     let end_xy = start_xy.and_then(|s| {
         seq.iter()
             .filter(|t| t.0 > start_end_bit)
@@ -1214,10 +1229,15 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     match (start_xy, end_xy) {
         (Some(s), Some(e)) => {
             let len = (e[0] - s[0]).hypot(e[1] - s[1]);
-            // Only degenerate coincidence is rejected: the duplicated-start
-            // structural signature is the evidence, and vertex-chain runs carry
-            // no length ceiling — a real riser can span a whole plant.
-            if len > 1.0 {
+            // Empirically load-bearing bound: removing the ceiling was tried
+            // and immediately admitted scan-artifact endpoints hundreds of
+            // thousands of units outside every sheet frame, so unlike the
+            // vertex-chain family (whose contiguity self-validates over any
+            // length), the elevation-pair fallback keeps a span ceiling. The
+            // end-candidate bit-window selection is the noise source; the
+            // ceiling stands until the class layout is mapped exactly.
+            const MAX_ELEVATION_PAIR_SPAN: f64 = 100_000.0;
+            if len > 1.0 && len < MAX_ELEVATION_PAIR_SPAN {
                 Some(vec![s, e])
             } else {
                 None

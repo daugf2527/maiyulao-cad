@@ -1160,7 +1160,7 @@ pub fn synthesize_tarch_primitives(
         // render — except once native decoding recovered geometry the proxy
         // never yields (DWG custom-object proxies are not extracted by the
         // reader), so a natively decoded point set must win over the skip.
-        if ent.has_proxy_graphics && ent.points.is_empty() {
+        if ent.has_proxy_graphics && ent.points.is_empty() && ent.center.is_none() {
             continue;
         }
         let aci = match ent.kind {
