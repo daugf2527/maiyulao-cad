@@ -50,6 +50,34 @@ test("search treats a leading dash in CAD label text as a literal pattern", () =
   assert.deepEqual(cad.search(file, "REV"), ["search", "--json", file, "--", "REV"]);
 });
 
+test("CAD helpers pass leading-dash drawing and output filenames literally", async () => {
+  const file = "-draft with spaces.dxf";
+  const next = "--revised.dxf";
+  const local = name => `.${path.sep}${name}`;
+  const inspectArgs = ["inspect", local(file), "--json", "--full"];
+  assert.deepEqual(cad.inspect(file, ["--full"]), inspectArgs);
+  assert.deepEqual(await cad.inspectAsync(file, ["--full"]), inspectArgs);
+  assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
+    "search", "--json", "--layout", "Model", local(file), "--", "-A",
+  ]);
+  assert.deepEqual(JSON.parse(cad.crop(file, "-detail.png", ["--theme", "color"])), [
+    "crop", local(file), "-o", local("-detail.png"), "--theme", "color",
+  ]);
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "--sheet.pdf")), [
+    "pdf", local(file), "-o", local("--sheet.pdf"),
+  ]);
+  assert.deepEqual(cad.audit(file), ["audit", local(file), "--json"]);
+  assert.deepEqual(cad.stats(file), ["stats", local(file), "--json"]);
+  assert.deepEqual(cad.diff(file, next), ["diff", local(file), local(next), "--json"]);
+
+  const ordinary = path.join("drawings", "ground floor.dxf");
+  assert.deepEqual(cad.inspect(ordinary), ["inspect", ordinary, "--json"]);
+  assert.deepEqual(cad.inspect(path.resolve(file)), ["inspect", path.resolve(file), "--json"]);
+  const rawArgs = ["inspect", file, "--json"];
+  assert.deepEqual(JSON.parse(cad.run(rawArgs)), rawArgs);
+  assert.deepEqual(await cad.runJsonAsync(rawArgs), rawArgs);
+});
+
 test("drain both pipes, enforce per-stream limits and support backpressure", async () => {
   assert.equal((await cad.runAsync(["both"])).length, 400000);
   for (const which of ["out", "err"]) {

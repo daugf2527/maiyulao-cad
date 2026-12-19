@@ -246,37 +246,44 @@ async function runJsonAsync(args, opts = {}) {
   return JSON.parse(await runAsync(args, opts));
 }
 
+// A relative filename such as "-draft.dxf" must reach the CLI as a path.
+function drawingPathArg(filename) {
+  return typeof filename === "string" && filename.length > 1 && filename.startsWith("-")
+    ? `.${path.sep}${filename}`
+    : filename;
+}
+
 function inspectAsync(file, extraArgs = [], opts = {}) {
-  return runJsonAsync(["inspect", file, "--json", ...extraArgs], opts);
+  return runJsonAsync(["inspect", drawingPathArg(file), "--json", ...extraArgs], opts);
 }
 
 function inspect(file, extraArgs = []) {
-  return JSON.parse(run(["inspect", file, "--json", ...extraArgs]));
+  return JSON.parse(run(["inspect", drawingPathArg(file), "--json", ...extraArgs]));
 }
 
 function search(file, pattern, extraArgs = []) {
   // Search strings such as "-A" are CAD label text, not CLI options.
-  return JSON.parse(run(["search", "--json", ...extraArgs, file, "--", pattern]));
+  return JSON.parse(run(["search", "--json", ...extraArgs, drawingPathArg(file), "--", pattern]));
 }
 
 function crop(file, outputPath, extraArgs = []) {
-  return run(["crop", file, "-o", outputPath, ...extraArgs]);
+  return run(["crop", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
 }
 
 function exportPdf(file, outputPath, extraArgs = []) {
-  return run(["pdf", file, "-o", outputPath, ...extraArgs]);
+  return run(["pdf", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
 }
 
 function audit(file, extraArgs = []) {
-  return JSON.parse(run(["audit", file, "--json", ...extraArgs]));
+  return JSON.parse(run(["audit", drawingPathArg(file), "--json", ...extraArgs]));
 }
 
 function stats(file, extraArgs = []) {
-  return JSON.parse(run(["stats", file, "--json", ...extraArgs]));
+  return JSON.parse(run(["stats", drawingPathArg(file), "--json", ...extraArgs]));
 }
 
 function diff(oldFile, newFile, extraArgs = []) {
-  return JSON.parse(run(["diff", oldFile, newFile, "--json", ...extraArgs]));
+  return JSON.parse(run(["diff", drawingPathArg(oldFile), drawingPathArg(newFile), "--json", ...extraArgs]));
 }
 
 function doctor() {
