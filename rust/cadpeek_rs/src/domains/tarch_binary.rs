@@ -1189,9 +1189,16 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // genuine elevations repeat across duplicated copies or consistent chains,
     // while overlap noise lands in the z slot once. A one-off noise z must not
     // exclude genuine vertices whose ordinate happens to share its value.
+    // Zero is excluded: it is the compressed-zero elevation most pipes carry,
+    // and a pipe legitimately touching the x=0 or y=0 axis must not collide
+    // with it. Non-finite scan noise is excluded as well.
     let repeated_z: Vec<f64> = {
-        let mut zs: Vec<f64> = seq.iter().map(|t| t.3).collect();
-        zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut zs: Vec<f64> = seq
+            .iter()
+            .map(|t| t.3)
+            .filter(|z| z.is_finite() && z.abs() > 1e-9)
+            .collect();
+        zs.sort_by(f64::total_cmp);
         let mut out: Vec<f64> = Vec::new();
         let mut i = 0;
         while i < zs.len() {
@@ -1263,16 +1270,24 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
         }
         if verts.len() >= 2 {
             let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
-            // Overlap scan windows rotate stored ordinates through triple
-            // slots: an elevation value reappearing as a horizontal ordinate
-            // is the signature of such a re-windowed artifact, because sheet
-            // coordinates never numerically equal pipe elevations in this
-            // object class.
-            let rotated = verts.iter().any(|v| {
-                repeated_z
-                    .iter()
-                    .any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
-            });
+            // The collision gate applies only to chains with a diagonal
+            // segment. A fully rectilinear chain decodes on axis sharing and
+            // elevation consistency alone — as it did before diagonal runs
+            // were accepted — so it cannot regress where a gridline ordinate
+            // numerically equals a pipe elevation (both are exact multiples
+            // of a few hundred millimetres near the origin). Diagonal chains
+            // are where the re-windowed overlap artifacts live: an elevation
+            // value reappearing as a horizontal ordinate is the signature of
+            // such a rotation, so those chains keep the gate.
+            let rectilinear = verts
+                .windows(2)
+                .all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6);
+            let rotated = !rectilinear
+                && verts.iter().any(|v| {
+                    repeated_z
+                        .iter()
+                        .any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
+                });
             if z_consistent && !rotated && verts.len() > best.len() {
                 best = verts;
             }
@@ -1317,17 +1332,29 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // run's end skipped in favour of an axis-sharing artifact — stays documented
     // until the class layout is mapped exactly.
     let end_xy = start_xy.and_then(|s| {
-        seq.iter()
+        // Axis-aligned candidates in bit order. A non-colliding candidate is
+        // preferred, but when every candidate collides the first is kept
+        // anyway: the segment is axis-aligned by construction, and an end on
+        // a gridline ordinate that numerically equals the pipe elevation is
+        // legitimate — collision evidence must not regress segments this
+        // fallback decoded before the diagonal-run gate existed.
+        let mut candidates = seq
+            .iter()
             .filter(|t| t.0 > start_end_bit)
             .filter(|t| {
                 !same_xy(t.2, s) && ((t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6)
             })
-            .filter(|t| {
-                !repeated_z
-                    .iter()
-                    .any(|z| (t.2[0] - z).abs() < 1e-6 || (t.2[1] - z).abs() < 1e-6)
-            })
-            .min_by_key(|t| t.0)
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|t| t.0);
+        let collides = |xy: [f64; 2]| {
+            repeated_z
+                .iter()
+                .any(|z| (xy[0] - z).abs() < 1e-6 || (xy[1] - z).abs() < 1e-6)
+        };
+        candidates
+            .iter()
+            .find(|t| !collides(t.2))
+            .or_else(|| candidates.first())
             .map(|t| t.2)
     });
     match (start_xy, end_xy) {
@@ -1751,6 +1778,54 @@ mod tests {
             extract_inline_pipe_run(&triples).is_none(),
             "inconsistent-elevation chain must not decode as a pipe"
         );
+    }
+
+    fn triple(start_bit: i64, end_bit: i64, x: f64, y: f64, z: f64) -> TchPointTriple {
+        TchPointTriple {
+            start_bit,
+            end_bit,
+            values: [x, y, z],
+            height_after: None,
+        }
+    }
+
+    #[test]
+    fn test_extract_pipe_run_nan_elevation_does_not_panic() {
+        // Scan noise can carry non-finite bit-doubles; extraction must reject
+        // quietly instead of panicking in the elevation sort.
+        let triples = vec![
+            triple(0, 100, 30000.0, 40000.0, f64::NAN),
+            triple(100, 200, 30100.0, 40000.0, f64::NAN),
+        ];
+        assert!(extract_inline_pipe_run(&triples).is_none());
+    }
+
+    #[test]
+    fn test_extract_pipe_run_accepts_pipe_on_zero_axis() {
+        // A rectilinear pipe lying on the x=0 axis with the compressed-zero
+        // elevation: zero is the commonest genuine elevation, so it must never
+        // count as collision evidence.
+        let triples = vec![
+            triple(0, 100, 0.0, 40000.0, 0.0),
+            triple(100, 200, 0.0, 40100.0, 0.0),
+        ];
+        let run = extract_inline_pipe_run(&triples).expect("x=0 pipe must decode");
+        assert_eq!(run, vec![[0.0, 40000.0], [0.0, 40100.0]]);
+    }
+
+    #[test]
+    fn test_extract_pipe_run_accepts_gridline_ordinate_equal_to_elevation() {
+        // Near the origin a gridline ordinate numerically equals a pipe
+        // elevation (both exact multiples of a few hundred millimetres): a
+        // rectilinear chain at x=3000 with z=3000 repeated across vertices is
+        // genuine, and the diagonal-artifact gate must not reject it.
+        let triples = vec![
+            triple(0, 100, 3000.0, 40000.0, 3000.0),
+            triple(100, 200, 3000.0, 40100.0, 3000.0),
+        ];
+        let run = extract_inline_pipe_run(&triples)
+            .expect("rectilinear pipe colliding with its own elevation must decode");
+        assert_eq!(run, vec![[3000.0, 40000.0], [3000.0, 40100.0]]);
     }
 
     #[test]
