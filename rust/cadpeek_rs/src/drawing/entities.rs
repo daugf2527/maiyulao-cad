@@ -104,11 +104,13 @@ pub(super) fn add_item(
             if points.len() >= 2 && points.first() == points.last() {
                 points.pop();
             }
+            let mut seen = std::collections::HashSet::with_capacity(points.len().min(4096));
+            // Match coordinate equality for signed zero as well as ordinary finite values.
+            let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
             if !(3..=4096).contains(&points.len())
                 || points
                     .iter()
-                    .any(|p| !p[0].is_finite() || !p[1].is_finite())
-                || points.windows(2).any(|w| w[0] == w[1])
+                    .any(|&[x, y]| !x.is_finite() || !y.is_finite() || !seen.insert([bits(x), bits(y)]))
             {
                 return Err("wipeout requires 3..4096 distinct finite boundary vertices".into());
             }
