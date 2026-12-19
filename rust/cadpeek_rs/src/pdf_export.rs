@@ -1855,6 +1855,14 @@ pub fn export_pdf_options(
     })
 }
 
+/// Split-frame PDFs use the bounds of each detected sheet, not a single crop.
+pub fn validate_split_frame_pdf_crop(has_crop: bool) -> Result<(), String> {
+    if has_crop {
+        return Err("InvalidArgs: split-frame PDF export does not support bbox or norm; omit the crop or export one cropped PDF".into());
+    }
+    Ok(())
+}
+
 /// Export multiple frame bounding boxes from one layout into a multi-page vector PDF.
 #[allow(clippy::too_many_arguments)]
 pub fn export_pdf_frames(

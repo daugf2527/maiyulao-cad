@@ -27,7 +27,7 @@ use _rust_core::batch_frames::{
 };
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
-use _rust_core::pdf_export::export_pdf_options;
+use _rust_core::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop};
 use _rust_core::render::{
     compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
     RenderOutcome,
@@ -2395,6 +2395,7 @@ fn execute_pdf_cmd(
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     if split_frames {
+        validate_split_frame_pdf_crop(bbox.is_some() || norm.is_some())?;
         let res = split_frames_export_rs(
             file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
         )?;
@@ -4178,6 +4179,9 @@ fn run() -> Result<(), String> {
                         ));
                     }
                 };
+                if export_pdf {
+                    validate_split_frame_pdf_crop(bbox.is_some() || norm.is_some())?;
+                }
                 let res = split_frames_export_with_shx_rs(
                     &file,
                     &out,

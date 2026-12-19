@@ -14,7 +14,7 @@ use crate::domains::{
     enrich_audit_json_with_domain_filtered_returning_grid,
 };
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::pdf_export::export_pdf_options;
+use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop};
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels_opts, resolve_raster_out_path,
 };
@@ -2319,6 +2319,14 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
     out
 }
 
+fn validate_split_pdf_crop_args(args: &Value) -> Result<(), String> {
+    validate_split_frame_pdf_crop(
+        ["bbox", "norm"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|v| !v.is_null())),
+    )
+}
+
 fn tool_cad_crop(
     args: &Value,
     config: &McpServerConfig,
@@ -2359,6 +2367,9 @@ fn tool_cad_crop(
                 ));
             }
         };
+        if export_pdf {
+            validate_split_pdf_crop_args(args)?;
+        }
         let res = split_frames_export_with_shx_rs(
             file,
             out,
@@ -2527,6 +2538,7 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String>
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
     if split_frames {
+        validate_split_pdf_crop_args(args)?;
         let res = split_frames_export_rs(
             file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
         )?;
