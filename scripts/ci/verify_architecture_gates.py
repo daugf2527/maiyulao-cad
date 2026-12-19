@@ -934,6 +934,64 @@ def check_p2() -> list[str]:
             f"[P2-TMA-BUDGET-RATCHET] production clippy::too_many_arguments={tma_count} > {max_tma_budget}"
         )
 
+    # 5c) Wave 4 T1A/T1B permanent ratchet: zero post-hoc `.as_object_mut(` JSON patching
+    # across the 5 primary response-assembly modules (only `json_projection.rs` handles --fields/--budget-tokens).
+    for rel in (
+        "inspect_engine.rs",
+        "command_dispatch.rs",
+        "bin/cadpeek_rs.rs",
+        "mcp_stdio.rs",
+        "tiles.rs",
+    ):
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if ".as_object_mut(" in code
+        ]
+        if hits:
+            errors.append(
+                f"[P2-ZERO-JSON-PATCHING] {rel} reintroduced post-hoc .as_object_mut( at lines {hits[:5]}"
+            )
+
+    domains_mod = SRC_ROOT / "domains/mod.rs"
+    if domains_mod.exists():
+        dom_hits = [
+            ln
+            for ln, code in strip_tests_and_comments(domains_mod.read_text(encoding="utf-8"))
+            if ".as_object_mut(" in code
+        ]
+        if len(dom_hits) > 4:
+            errors.append(
+                f"[P2-ZERO-JSON-PATCHING] domains/mod.rs .as_object_mut( count={len(dom_hits)} > 4 (legacy compat cap)"
+            )
+
+    # 5d) Wave 4 T4/T2B permanent ratchet: zero raw `[f64; 6]` affine arrays in production code
+    # (only `cad-kernel/{mat2d,transform}.rs` array bridges and non-matrix `const ...: [f64; 6]` tables are allowed).
+    raw_mat6_re = re.compile(r"\[f64;\s*6\]")
+    const_mat6_re = re.compile(r"\bconst\s+[A-Z0-9_]+\s*:\s*\[f64;\s*6\]")
+    for scan_root in (SRC_ROOT, kernel_src):
+        if not scan_root.exists():
+            continue
+        for p in sorted(scan_root.rglob("*.rs")):
+            if p.name in unwrap_test_only or p.name in {"mat2d.rs", "transform.rs"}:
+                continue
+            rel_str = p.relative_to(REPO).as_posix()
+            # `inspect_engine/context.rs::mat2d_to_array` is a #[cfg(test)]-gated helper
+            if rel_str == "rust/cadpeek_rs/src/inspect_engine/context.rs":
+                continue
+            hits = [
+                ln
+                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                if raw_mat6_re.search(code) and not const_mat6_re.search(code)
+            ]
+            if hits:
+                errors.append(
+                    f"[P2-NO-RAW-MAT6] {rel_str} uses raw [f64; 6] instead of KernelMat2D at lines {hits[:5]}"
+                )
+
     return errors
 
 
