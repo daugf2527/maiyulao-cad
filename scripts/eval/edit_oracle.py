@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent ezdxf spot check of verified edits (second-layer oracle, DXF only).
+"""Independent ezdxf spot check of verified edits (second-layer oracle).
 
 For each sample in the fixed manifest (default tests/fixtures/edit_oracle_samples.json) the
 script materializes the source drawing (`annotate --create` from examples/*.json, or a copy of
@@ -22,14 +22,18 @@ These checks are the independent oracle (basis "independent_ezdxf"). The editor'
 closed-world result is computed by `diff`, which shares the reader with the writer; it is
 only an invariant and is reported separately under `invariants` (edit_published).
 
-The default mode runs every sample as DXF, since ezdxf cannot read DWG. A sample's
-`formats` only decides whether a future DWG mode (--dwg, through an ODA conversion) includes
-it; this script does not provide that mode yet.
+The default mode runs every sample as DXF. ezdxf cannot read DWG, so --dwg runs only the
+samples whose `formats` contain "dwg": the source and the output are written as DWG, the ODA
+File Converter (scripts/oracle_eval.py oda_convert, binary from $ODA_BIN) turns both into
+DXF, and ezdxf selects the target on the converted source and applies the same checks to the
+two converted files (basis "independent_ezdxf_via_oda"). A failed conversion fails the sample
+through an extra `oda_convert` check; a missing converter exits 2 instead of passing.
 
 Reports stay local (default .oracle_eval/edit_oracle/report.json, gitignored).
 
 Usage:
   python scripts/eval/edit_oracle.py [--cli <binary>] [--samples <json>] [--out <dir>] [--only <id>]
+  ODA_BIN=<ODAFileConverter> python scripts/eval/edit_oracle.py --dwg [--out <dir>]
 """
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ import common
 SAMPLES = common.REPO / "tests" / "fixtures" / "edit_oracle_samples.json"
 DEFAULT_OUT = common.OUT / "edit_oracle"
 BASIS = "independent_ezdxf"
+ODA_BASIS = "independent_ezdxf_via_oda"
 SOURCE_KINDS = ("create", "fixture")
 FORMATS = ("dxf", "dwg")
 SELECT_KEYS = {"handle", "etype", "layer", "text", "attrib", "index"}
@@ -211,9 +216,36 @@ def check(src_doc, out_doc, handle: str, expect: dict) -> list[dict]:
     return [target_value, handle_set, undeclared, audit_errors]
 
 
+def oda_dxf(dwgs: list[Path]) -> list[Path]:
+    """DXF conversions of `dwgs` through ODA; RuntimeError if any conversion failed."""
+    import oracle_eval  # main() puts scripts/ on sys.path and sets oracle_eval.ODA_BIN
+
+    converted = oracle_eval.oda_convert(dwgs)
+    failed = [p.name for p in dwgs if converted.get(p) is None]
+    if failed:
+        raise RuntimeError(f"ODA File Converter could not convert {', '.join(failed)}")
+    return [converted[p] for p in dwgs]
+
+
+def oda_pair(src: Path, out: Path) -> tuple[Path, Path]:
+    src_dxf, out_dxf = oda_dxf([src, out])
+    return src_dxf, out_dxf
+
+
+def _oda_check(exc: RuntimeError) -> dict:
+    return {"name": "oda_convert", "ok": False, "detail": str(exc)}
+
+
 def run_sample(sample: dict, fmt: str, cli: str, workdir: Path) -> dict:
+    via_oda = fmt == "dwg"
+    basis = ODA_BASIS if via_oda else BASIS
     source = materialize(sample, fmt, workdir, cli)
-    src_doc = ezdxf.readfile(source)
+    try:
+        src_dxf = oda_dxf([source])[0] if via_oda else source
+    except RuntimeError as exc:
+        return {"sample": sample["id"], "format": fmt, "ok": False, "basis": basis, "handle": None,
+                "checks": [_oda_check(exc)], "invariants": []}
+    src_doc = ezdxf.readfile(src_dxf)
     handle = select_target(src_doc, sample["select"])
     snapshot = run_cli(cli, ["query", source, "--layout", "Model", "--json"])["snapshot_version"]
     spec = build_spec(sample, snapshot, handle)
@@ -232,10 +264,20 @@ def run_sample(sample: dict, fmt: str, cli: str, workdir: Path) -> dict:
                      "ok": response.get("published") is True
                      and isinstance(closed_world, dict) and closed_world.get("modified") == [handle],
                      "detail": {"published": response.get("published"), "closed_world": closed_world}}
-    if output.is_file():
+    if output.is_file() and via_oda:
+        try:
+            src_dxf, out_dxf = oda_pair(source, output)
+        except RuntimeError as exc:
+            checks = [_oda_check(exc)]
+        else:
+            converted = {"name": "oda_convert", "ok": True,
+                         "detail": {"source_dxf": src_dxf.name, "output_dxf": out_dxf.name}}
+            checks = [converted, *check(ezdxf.readfile(src_dxf), ezdxf.readfile(out_dxf), handle,
+                                        sample["expect"])]
+    elif output.is_file():
         checks = check(src_doc, ezdxf.readfile(output), handle, sample["expect"])
     ok = published["ok"] and bool(checks) and all(c["ok"] for c in checks)
-    return {"sample": sample["id"], "format": fmt, "ok": ok, "basis": BASIS, "handle": handle,
+    return {"sample": sample["id"], "format": fmt, "ok": ok, "basis": basis, "handle": handle,
             "checks": checks, "invariants": [published]}
 
 
@@ -245,9 +287,22 @@ def main(argv=None) -> int:
     parser.add_argument("--samples", type=Path, default=SAMPLES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--only", default=None, help="run a single sample id")
+    parser.add_argument("--dwg", action="store_true",
+                        help="run the DWG samples through ODA (needs ODA_BIN)")
     args = parser.parse_args(argv)
+    fmt, basis = ("dwg", ODA_BASIS) if args.dwg else ("dxf", BASIS)
+    if args.dwg:
+        oda = Path(os.environ.get("ODA_BIN", ""))
+        if not os.environ.get("ODA_BIN") or not oda.is_file():
+            print(f"ODA File Converter not found at {oda}; set ODA_BIN", file=sys.stderr)
+            return 2
+        sys.path.insert(0, str(common.REPO / "scripts"))
+        import oracle_eval
+        oracle_eval.ODA_BIN = oda
     cli = args.cli or common.cad_bin()
     samples = load_samples(args.samples)
+    if args.dwg:
+        samples = [s for s in samples if "dwg" in s["formats"]]
     if args.only is not None:
         samples = [s for s in samples if s["id"] == args.only]
         if not samples:
@@ -255,14 +310,14 @@ def main(argv=None) -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="edit-oracle-") as tmp:
         for sample in samples:
-            result = run_sample(sample, "dxf", cli, Path(tmp) / sample["id"])
+            result = run_sample(sample, fmt, cli, Path(tmp) / sample["id"])
             results.append(result)
             failed = [c["name"] for c in result["checks"] + result["invariants"] if not c["ok"]]
             print(f"{result['sample']:<24} {result['format']}  "
                   f"{'ok' if result['ok'] else 'FAIL ' + ','.join(failed)}")
     passed = sum(r["ok"] for r in results)
     report = {
-        "_meta": {"kind": "edit-oracle-report", "basis": BASIS,
+        "_meta": {"kind": "edit-oracle-report", "basis": basis,
                   "binary_sha16": common.sha16(cli), "samples_sha16": common.sha16(args.samples)},
         "results": results,
         "passed": passed,
@@ -271,7 +326,7 @@ def main(argv=None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n",
                                           encoding="utf-8")
-    print(f"passed {passed}/{len(results)} (basis {BASIS}) -> {args.out / 'report.json'}")
+    print(f"passed {passed}/{len(results)} (basis {basis}) -> {args.out / 'report.json'}")
     return 0 if results and passed == len(results) else 1
 
 

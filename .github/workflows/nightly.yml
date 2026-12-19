@@ -89,6 +89,24 @@ jobs:
           if full_pass < base["full_pass"]:
               raise SystemExit(f"Regression: {full_pass} < {base['full_pass']}")
           PY
+      - name: Optional edit oracle on DWG samples (ODA→DXF→ezdxf)
+        env:
+          ODA_APPIMAGE_URL: ${{ secrets.ODA_APPIMAGE_URL }}
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: |
+          if [ -z "$ODA_APPIMAGE_URL" ] || [ ! -x /tmp/oda/squashfs-root/usr/bin/ODAFileConverter ]; then
+            echo "ODA not available; skipping DWG edit oracle."
+            exit 0
+          fi
+          ODA_BIN=/tmp/oda/squashfs-root/usr/bin/ODAFileConverter \
+            .venv/bin/python scripts/eval/edit_oracle.py --dwg --out verification/edit_oracle_dwg
+      - name: Retain DWG edit oracle report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: edit-oracle-dwg
+          path: verification/edit_oracle_dwg
+          if-no-files-found: ignore
 
   upstream-acadrust-main:
     name: Non-blocking acadrust main compatibility check
