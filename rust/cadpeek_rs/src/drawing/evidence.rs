@@ -189,13 +189,14 @@ fn equivalent(a: &EntityType, b: &EntityType) -> bool {
 
 /// Untouched objects have already passed the clone identity and whole-file
 /// fidelity guards. Check the remaining objects against the actual readback.
+/// Returns the impact JSON and its modified handles.
 pub(super) fn verify(
     original: &CadDocument,
     working: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
     assertions: &[Assertion],
-) -> Result<Value, String> {
+) -> Result<(Value, BTreeSet<Handle>), String> {
     let model = original
         .block_records
         .get("*Model_Space")
@@ -236,6 +237,7 @@ pub(super) fn verify(
             .verify(batch, read, &changed)
             .map_err(|e| format!("InvalidArgs: assertions[{i}]: {e}"))?;
     }
+    let modified_set: BTreeSet<Handle> = modified.iter().copied().collect();
     let handles = |mut ids: Vec<Handle>| {
         ids.sort_unstable();
         ids.into_iter().map(hex).collect::<Vec<_>>()
@@ -248,9 +250,10 @@ pub(super) fn verify(
                "after":read.get_entity(h).map(facts)})
         })
         .collect();
-    Ok(
+    Ok((
         json!({"scope":"top_level_model","basis":"transaction_readback",
         "added":handles(added),"removed":handles(removed),"modified":handles(modified),
         "details_truncated":details.len()<changed.len(),"details":details}),
-    )
+        modified_set,
+    ))
 }

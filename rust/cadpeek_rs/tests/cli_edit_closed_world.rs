@@ -1,10 +1,12 @@
 #![cfg(feature = "cli")]
 //! 编辑的闭世界检查 expected_changes —— CLI 黑盒测试
-//! - 暂存输出后用 diff 动词比较源文件与暂存文件（Model），diff 报告的句柄按“句柄存在性”归一：
-//!   源与暂存的顶层 Model 句柄集合都含 → modified，仅暂存 → added，仅源 → removed；
+//! - 暂存输出后：added / removed = 暂存与源的顶层 Model 句柄集合之差（与几何无关）；
+//!   modified = 回读 impact.modified，且必须与 diff 报告的 modified（共享句柄，含远距离移动
+//!   即同一句柄同时 removed + added）一致；
 //!   三个集合必须与声明逐一相等，否则以 EXPECTED_CHANGES_MISMATCH
 //!   （`ExpectedChangesMismatch: modified expected [..] got [..]; added ...; removed ...`，一次列出三个集合）拒绝；
-//!   diff 无法确认时以 CLOSED_WORLD_UNVERIFIED（`ClosedWorldUnverified: ...`）拒绝；
+//!   diff 无法确认（与回读不一致、未解析曲线、modified 超出列出上限）时以
+//!   CLOSED_WORLD_UNVERIFIED（`ClosedWorldUnverified: ...`）拒绝；
 //!   都不创建输出文件、不残留 `.cad-review-` 暂存文件；dry_run 同样执行。
 //! - 声明时响应带 closed_world；不声明时响应没有 closed_world 键，diff 的 --json 输出不含内存字段。
 //! - diff 与写入共用同一读取器，这里验证的是不变量，不是独立 oracle。
@@ -158,6 +160,60 @@ fn create(tmp: &Path, ext: &str) -> Fixture {
     }
 }
 
+/// 用给定实体合成图纸，返回 (路径, snapshot_version, 按创建顺序的句柄)
+fn create_entities(tmp: &Path, tag: &str, entities: Value) -> (PathBuf, Value, Vec<String>) {
+    let spec = tmp.join(format!("{tag}.create.json"));
+    std::fs::write(&spec, json!({"units": "mm", "entities": entities}).to_string())
+        .expect("write create spec");
+    let path = tmp.join(format!("{tag}.dxf"));
+    let created = run_cli_json(
+        tmp,
+        &format!("{tag}-create"),
+        &[
+            "annotate",
+            "--create",
+            path_str(&spec),
+            "-o",
+            path_str(&path),
+            "--json",
+        ],
+    );
+    let handles = created["entities"]
+        .as_array()
+        .expect("entities array")
+        .iter()
+        .map(|e| {
+            e["handle_hex"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tag}: handle_hex in {created}"))
+                .to_owned()
+        })
+        .collect();
+    (path, created["snapshot_version"].clone(), handles)
+}
+
+/// 不带 expected_changes 的 dry_run，返回 impact.<set>
+fn dry_impact(tmp: &Path, tag: &str, src: &Path, snapshot: &Value, ops: &Value, set: &str) -> Vec<String> {
+    let (_, v) = edit_ok(
+        tmp,
+        tag,
+        src,
+        &request(snapshot, ops.clone(), json!({"dry_run": true})),
+        &tmp.join(format!("{tag}.dxf")),
+    );
+    v["impact"][set]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: impact.{set} in {v}"))
+        .iter()
+        .map(|h| h.as_str().expect("handle string").to_owned())
+        .collect()
+}
+
+/// CLOSED_WORLD_UNVERIFIED 的 stderr 前缀
+fn unverified(detail: &str) -> String {
+    format!("error [CLOSED_WORLD_UNVERIFIED]: ClosedWorldUnverified: {detail}")
+}
+
 /// torture_master.dxf 的临时副本及其 snapshot_version（取自 query）
 fn torture_copy(tmp: &Path) -> (PathBuf, Value) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/torture_master.dxf");
@@ -309,8 +365,8 @@ fn text_edit_exact_expected_changes_publishes() {
         assert_eq!(v["published"], true, "{ext}: {v}");
         assert_eq!(
             v["closed_world"],
-            json!({"basis": "diff", "modified": [f.text], "added": [], "removed": [],
-                   "representation_only": 0, "unresolved": 0}),
+            json!({"basis": "readback+diff", "modified": [f.text], "added": [], "removed": [],
+                   "representation_only": 0}),
             "{ext}: {v}"
         );
         assert!(out.exists(), "{ext}: output missing");
@@ -596,23 +652,291 @@ fn torture_master_single_text_edit_is_exact() {
     );
 }
 
-/// TEXT 98 在冻结图层上，diff 看不到它：声明为 modified 会被拒（fail closed）
+/// TEXT 98 在冻结图层上，diff 看不到它：回读报告 modified 而 diff 没有，
+/// 不论声明为 modified 还是不声明都以 CLOSED_WORLD_UNVERIFIED 拒绝（fail closed）
 #[test]
 fn invisible_entity_edit_fails_closed() {
     let tmp = hermetic_tempdir();
     let (copy, snapshot) = torture_copy(tmp.path());
+    let message = unverified("readback modified [98] but diff modified []");
+    for (tag, declared) in [
+        ("frozen-declared", json!({"modified": ["98"]})),
+        ("frozen-empty", json!({})),
+    ] {
+        let stderr = edit_refused(
+            tmp.path(),
+            tag,
+            &copy,
+            &request(
+                &snapshot,
+                json!([{"op": "set", "handle_hex": "98", "value": "X"}]),
+                json!({"expected_changes": declared}),
+            ),
+            &tmp.path().join(format!("{tag}.dxf")),
+        );
+        assert!(stderr.contains(&message), "{tag}: expected {message:?} in {stderr}");
+    }
+}
+
+/// 删除 LINE 后在原位重建同几何 LINE：diff 看不出变化，句柄集合差仍报告 added 与 removed
+#[test]
+fn same_geometry_delete_and_recreate_refuses_undeclared() {
+    let tmp = hermetic_tempdir();
+    let f = create(tmp.path(), "dxf");
+    let ops = json!([
+        {"op": "delete", "etype": "LINE", "handle_hex": f.line},
+        {"op": "add", "type": "line", "id": "n", "from": [0, 0], "to": [1000, 0]}
+    ]);
+    let new_handle = dry_impact(tmp.path(), "recreate-dry", &f.path, &f.snapshot, &ops, "added")
+        .pop()
+        .expect("one added handle");
     let stderr = edit_refused(
         tmp.path(),
-        "frozen",
-        &copy,
+        "recreate-empty",
+        &f.path,
+        &request(&f.snapshot, ops.clone(), json!({"expected_changes": {}})),
+        &tmp.path().join("recreate-empty.dxf"),
+    );
+    let message = mismatch([
+        (&[], &[]),
+        (&[], &[new_handle.as_str()]),
+        (&[], &[f.line.as_str()]),
+    ]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "recreate-ok",
+        &f.path,
+        &request(
+            &f.snapshot,
+            ops,
+            json!({"expected_changes": {"added": ["n"], "removed": [f.line]}}),
+        ),
+        &tmp.path().join("recreate-ok.dxf"),
+    );
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(set_of(&v, "added"), vec![new_handle], "{v}");
+    assert_eq!(set_of(&v, "removed"), vec![f.line.clone()], "{v}");
+    assert!(set_of(&v, "modified").is_empty(), "{v}");
+}
+
+/// join 把两条 LINE 合成一条 LWPOLYLINE：diff 只把它当作表示变化，集合差报告增删
+#[test]
+fn join_requires_declared_added_and_removed() {
+    let tmp = hermetic_tempdir();
+    let (path, snapshot, h) = create_entities(
+        tmp.path(),
+        "join",
+        json!([
+            {"type": "line", "from": [0, 0], "to": [100, 0]},
+            {"type": "line", "from": [100, 0], "to": [100, 100]}
+        ]),
+    );
+    let (a, b) = (h[0].as_str(), h[1].as_str());
+    let ops = json!([{"op": "join", "id": "j", "handles": [a, b]}]);
+    let joined = dry_impact(tmp.path(), "join-dry", &path, &snapshot, &ops, "added")
+        .pop()
+        .expect("one added handle");
+    let stderr = edit_refused(
+        tmp.path(),
+        "join-empty",
+        &path,
+        &request(&snapshot, ops.clone(), json!({"expected_changes": {}})),
+        &tmp.path().join("join-empty.dxf"),
+    );
+    let removed = sorted_handles(&[a, b]);
+    let message = mismatch([(&[], &[]), (&[], &[joined.as_str()]), (&[], &removed)]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "join-ok",
+        &path,
         &request(
             &snapshot,
-            json!([{"op": "set", "handle_hex": "98", "value": "X"}]),
-            json!({"expected_changes": {"modified": ["98"]}}),
+            ops,
+            json!({"expected_changes": {"added": ["j"], "removed": [a, b]}}),
         ),
-        &tmp.path().join("frozen.dxf"),
+        &tmp.path().join("join-ok.dxf"),
     );
-    let message = mismatch([(&["98"], &[]), (&[], &[]), (&[], &[])]);
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(set_of(&v, "added"), vec![joined], "{v}");
+    assert!(v["closed_world"]["representation_only"].is_u64(), "{v}");
+}
+
+/// 删除冻结图层上的 TEXT 98：diff 看不到它，但句柄集合差报告 removed
+#[test]
+fn frozen_layer_delete_requires_removed() {
+    let tmp = hermetic_tempdir();
+    let (copy, snapshot) = torture_copy(tmp.path());
+    let ops = json!([{"op": "delete", "etype": "TEXT", "handle_hex": "98"}]);
+    let stderr = edit_refused(
+        tmp.path(),
+        "frozen-delete-empty",
+        &copy,
+        &request(&snapshot, ops.clone(), json!({"expected_changes": {}})),
+        &tmp.path().join("frozen-delete-empty.dxf"),
+    );
+    let message = mismatch([(&[], &[]), (&[], &[]), (&[], &["98"])]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "frozen-delete-ok",
+        &copy,
+        &request(&snapshot, ops, json!({"expected_changes": {"removed": ["98"]}})),
+        &tmp.path().join("frozen-delete-ok.dxf"),
+    );
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(set_of(&v, "removed"), vec!["98".to_owned()], "{v}");
+}
+
+/// 两条重合 LINE 删除句柄较大者：diff 可能把剩下的一条配给被删的一条，集合差不受影响
+#[test]
+fn coincident_line_delete_publishes_removed_larger_handle() {
+    let tmp = hermetic_tempdir();
+    let (path, snapshot, h) = create_entities(
+        tmp.path(),
+        "coincident",
+        json!([
+            {"type": "text", "at": [0, 200], "value": "ALPHA", "height": 50},
+            {"type": "line", "from": [0, 0], "to": [1000, 0]},
+            {"type": "line", "from": [0, 0], "to": [1000, 0]}
+        ]),
+    );
+    let lines = sorted_handles(&[h[1].as_str(), h[2].as_str()]);
+    let larger = lines[1];
+    let ops = json!([{"op": "delete", "etype": "LINE", "handle_hex": larger}]);
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "coincident-ok",
+        &path,
+        &request(&snapshot, ops.clone(), json!({"expected_changes": {"removed": [larger]}})),
+        &tmp.path().join("coincident-ok.dxf"),
+    );
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(
+        v["closed_world"],
+        json!({"basis": "readback+diff", "modified": [], "added": [], "removed": [larger],
+               "representation_only": 0}),
+        "{v}"
+    );
+    let stderr = edit_refused(
+        tmp.path(),
+        "coincident-empty",
+        &path,
+        &request(&snapshot, ops, json!({"expected_changes": {}})),
+        &tmp.path().join("coincident-empty.dxf"),
+    );
+    let message = mismatch([(&[], &[]), (&[], &[]), (&[], &[larger])]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+}
+
+/// 远距离移动：diff 对同一句柄报告 removed + added，仍按 modified 计
+#[test]
+fn far_move_publishes_modified() {
+    let tmp = hermetic_tempdir();
+    let f = create(tmp.path(), "dxf");
+    let ops = json!([{"op": "move", "etype": "LINE", "handle_hex": f.line, "delta": [0, 5000]}]);
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "far-move-ok",
+        &f.path,
+        &request(&f.snapshot, ops.clone(), json!({"expected_changes": {"modified": [f.line]}})),
+        &tmp.path().join("far-move-ok.dxf"),
+    );
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(set_of(&v, "modified"), vec![f.line.clone()], "{v}");
+    let stderr = edit_refused(
+        tmp.path(),
+        "far-move-empty",
+        &f.path,
+        &request(&f.snapshot, ops, json!({"expected_changes": {}})),
+        &tmp.path().join("far-move-empty.dxf"),
+    );
+    let message = mismatch([(&[], &[f.line.as_str()]), (&[], &[]), (&[], &[])]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+}
+
+/// 只改线宽：回读报告 modified，diff 不比较线宽，以 CLOSED_WORLD_UNVERIFIED 拒绝
+#[test]
+fn lineweight_edit_fails_closed() {
+    let tmp = hermetic_tempdir();
+    let f = create(tmp.path(), "dxf");
+    let stderr = edit_refused(
+        tmp.path(),
+        "lineweight",
+        &f.path,
+        &request(
+            &f.snapshot,
+            json!([{"op": "set", "handle_hex": f.line, "lineweight": 50}]),
+            json!({"expected_changes": {"modified": [f.line]}}),
+        ),
+        &tmp.path().join("lineweight.dxf"),
+    );
+    let message = unverified(&format!("readback modified [{}] but diff modified []", f.line));
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+}
+
+/// array 510 列：509 个新增超过 diff 的列出上限，增删由句柄集合差得出，不受上限影响
+#[test]
+fn array_beyond_list_limit_publishes() {
+    let tmp = hermetic_tempdir();
+    let (path, snapshot, h) = create_entities(
+        tmp.path(),
+        "array",
+        json!([{"type": "line", "from": [0, 0], "to": [10, 0]}]),
+    );
+    let ops = json!([{"op": "array", "handle_hex": h[0], "rows": 1, "cols": 510, "spacing": [20, 0]}]);
+    let added = dry_impact(tmp.path(), "array-dry", &path, &snapshot, &ops, "added");
+    assert_eq!(added.len(), 509);
+    let (_, v) = edit_ok(
+        tmp.path(),
+        "array-ok",
+        &path,
+        &request(&snapshot, ops, json!({"expected_changes": {"added": added}})),
+        &tmp.path().join("array-ok.dxf"),
+    );
+    assert_eq!(v["published"], true, "{v}");
+    assert_eq!(set_of(&v, "added").len(), 509, "{v}");
+}
+
+/// 501 个 modified 超过 diff 的列出上限：无法逐一确认，以 CLOSED_WORLD_UNVERIFIED 拒绝
+#[test]
+fn modified_beyond_list_limit_refuses() {
+    let tmp = hermetic_tempdir();
+    let lines: Vec<Value> = (0..501)
+        .map(|i| json!({"type": "line", "from": [0, 10 * i], "to": [100, 10 * i]}))
+        .collect();
+    let (path, snapshot, h) = create_entities(tmp.path(), "many", Value::Array(lines));
+    let ops: Vec<Value> = h
+        .iter()
+        // 沿线方向移动 1：远小于线间距，diff 按几何把每条线配给自己并报为 modified
+        .map(|handle| json!({"op": "move", "etype": "LINE", "handle_hex": handle, "delta": [1, 0]}))
+        .collect();
+    let ops = Value::Array(ops);
+    // 先确认 diff 把这批移动全部报为 modified（而不是增删或不变）
+    let out = tmp.path().join("many-plain.dxf");
+    edit_ok(tmp.path(), "many-plain", &path, &request(&snapshot, ops.clone(), json!({})), &out);
+    let d = run_cli_json(
+        tmp.path(),
+        "many-diff",
+        &["diff", path_str(&path), path_str(&out), "--json"],
+    );
+    assert_eq!(
+        (&d["modified"], &d["added"], &d["removed"]),
+        (&json!(501), &json!(0), &json!(0)),
+        "diff summary"
+    );
+    let stderr = edit_refused(
+        tmp.path(),
+        "many-declared",
+        &path,
+        &request(&snapshot, ops, json!({"expected_changes": {"modified": h}})),
+        &tmp.path().join("many-declared.dxf"),
+    );
+    let message = unverified("diff listed 500 of 501 modified entities (limit 500); split the batch");
     assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
 }
 

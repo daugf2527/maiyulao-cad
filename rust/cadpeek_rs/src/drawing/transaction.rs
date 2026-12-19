@@ -136,6 +136,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         None => BTreeSet::new(),
     };
     let mut staged_model = BTreeSet::new();
+    let mut readback_modified = BTreeSet::new();
     let mut impact = Value::Null;
     let staged = writeback::stage_native(target, dwg, &working, |read| {
         super::parameters::verify(&working, read)?;
@@ -149,8 +150,11 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
             op.verify(read)?;
         }
         super::associative::verify_readback(original, read, &batch)?;
-        impact = super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
+        let (verified, modified) =
+            super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
+        impact = verified;
         if expected_changes.is_some() {
+            readback_modified = modified;
             staged_model = super::closed_world::model_handles(read)?;
         }
         Ok(())
@@ -161,6 +165,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
             &staged,
             &source_model,
             &staged_model,
+            &readback_modified,
             exp,
         )?),
         None => None,

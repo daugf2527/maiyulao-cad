@@ -1,6 +1,7 @@
-//! Closed-world check: diff the source against the staged file and require the
-//! declared top-level Model handle sets. diff shares the reader with the writer,
-//! so this is an invariant, not an independent oracle.
+//! Closed-world check: require the declared top-level Model handle sets. added
+//! and removed come from the source and staged handle sets; modified comes from
+//! the readback and must agree with diff. diff shares the reader with the
+//! writer, so this is an invariant, not an independent oracle.
 use super::batch::{handle, hex, Batch};
 use acadrust::Handle;
 use serde::Deserialize;
@@ -88,11 +89,47 @@ fn listed(set: &BTreeSet<Handle>) -> Vec<String> {
     set.iter().copied().map(hex).collect()
 }
 
+/// diff facts the closed-world check relies on.
+struct DiffEvidence {
+    /// file_b handles of listed `modified` items.
+    modified: Vec<String>,
+    /// Handles listed both as added (file_b) and as removed (file_a): far moves.
+    moved: Vec<String>,
+    /// diff's total modified count; listed items stop at DIFF_CHANGES_LIMIT.
+    modified_total: usize,
+    listed_changes: usize,
+    total_changes: usize,
+    representation_only: usize,
+    unresolved: usize,
+}
+
+impl DiffEvidence {
+    fn new(outcome: &crate::topology::DiffOutcome) -> Self {
+        let listed = |status: &'static str| outcome.changes.iter().filter(move |c| c.status == status);
+        let removed: BTreeSet<&String> = listed("removed")
+            .filter_map(|c| c.source_handle.as_ref())
+            .collect();
+        DiffEvidence {
+            modified: listed("modified").map(|c| c.handle.clone()).collect(),
+            moved: listed("added")
+                .filter(|c| removed.contains(&c.handle))
+                .map(|c| c.handle.clone())
+                .collect(),
+            modified_total: outcome.modified,
+            listed_changes: outcome.changes.len(),
+            total_changes: outcome.total_changes,
+            representation_only: outcome.representation_only_changes.len(),
+            unresolved: outcome.unresolved_a + outcome.unresolved_b,
+        }
+    }
+}
+
 pub(super) fn compare(
     source: &str,
     staged: &std::path::Path,
     source_model: &BTreeSet<Handle>,
     staged_model: &BTreeSet<Handle>,
+    readback_modified: &BTreeSet<Handle>,
     expected: &Resolved,
 ) -> Result<Value, String> {
     let staged_str = staged
@@ -105,36 +142,73 @@ pub(super) fn compare(
         /* redline_jpg */ None, /* auto_align: a staged copy is never realigned */ false,
     )
     .map_err(|e| format!("ClosedWorldUnverified: diff failed: {e}"))?;
-    if outcome.changes_truncated || outcome.total_changes > outcome.changes.len() {
-        return Err("ClosedWorldUnverified: diff truncated".into());
+    judge(
+        source_model,
+        staged_model,
+        readback_modified,
+        &DiffEvidence::new(&outcome),
+        expected,
+    )
+}
+
+/// added/removed are the top-level Model handle-set differences; diff pairs
+/// entities by geometry and cannot tell them. modified is the readback's set and
+/// must agree with what diff reports on shared handles. Whether the edit can be
+/// confirmed is decided before the declaration is compared.
+fn judge(
+    source_model: &BTreeSet<Handle>,
+    staged_model: &BTreeSet<Handle>,
+    readback_modified: &BTreeSet<Handle>,
+    diff: &DiffEvidence,
+    expected: &Resolved,
+) -> Result<Value, String> {
+    let limit = crate::topology::DIFF_CHANGES_LIMIT;
+    if diff.unresolved > 0 {
+        return Err(format!(
+            "ClosedWorldUnverified: diff could not resolve {} curves",
+            diff.unresolved
+        ));
     }
-    // diff pairs entities by geometry, so a reported pair may join two handles.
-    // Classify every reported handle by where it exists instead.
-    let mut actual = Resolved {
-        modified: BTreeSet::new(),
-        added: BTreeSet::new(),
-        removed: BTreeSet::new(),
-    };
-    let reported = outcome
-        .changes
-        .iter()
-        .flat_map(|c| std::iter::once(&c.handle).chain(c.source_handle.as_ref()));
-    for s in reported {
+    if diff.modified.len() < diff.modified_total {
+        return Err(format!(
+            "ClosedWorldUnverified: diff listed {} of {} modified entities (limit {limit}); split the batch",
+            diff.modified.len(),
+            diff.modified_total
+        ));
+    }
+    let mut diff_modified = BTreeSet::new();
+    for s in diff.modified.iter().chain(&diff.moved) {
         let h = handle(s)
             .map_err(|_| format!("ClosedWorldUnverified: diff reported invalid handle {s}"))?;
-        let set = match (source_model.contains(&h), staged_model.contains(&h)) {
-            (true, true) => &mut actual.modified,
-            (false, true) => &mut actual.added,
-            (true, false) => &mut actual.removed,
-            (false, false) => {
-                return Err(format!(
-                    "ClosedWorldUnverified: diff reported unknown handle {}",
-                    hex(h)
-                ))
-            }
-        };
-        set.insert(h);
+        if !staged_model.contains(&h) {
+            return Err(format!(
+                "ClosedWorldUnverified: diff reported unknown handle {}",
+                hex(h)
+            ));
+        }
+        // A new entity paired with a removed one is covered by the set difference.
+        if source_model.contains(&h) {
+            diff_modified.insert(h);
+        }
     }
+    if diff_modified != *readback_modified {
+        if diff.listed_changes < diff.total_changes {
+            return Err(format!(
+                "ClosedWorldUnverified: diff listed {} of {} changes (limit {limit}); split the batch",
+                diff.listed_changes, diff.total_changes
+            ));
+        }
+        return Err(format!(
+            "ClosedWorldUnverified: readback modified [{}] but diff modified [{}]",
+            listed(readback_modified).join(", "),
+            listed(&diff_modified).join(", ")
+        ));
+    }
+    let actual = Resolved {
+        modified: diff_modified,
+        added: staged_model.difference(source_model).copied().collect(),
+        removed: source_model.difference(staged_model).copied().collect(),
+    };
     if expected.named() != actual.named() {
         let parts: Vec<String> = expected
             .named()
@@ -150,9 +224,192 @@ pub(super) fn compare(
             .collect();
         return Err(format!("ExpectedChangesMismatch: {}", parts.join("; ")));
     }
-    Ok(
-        json!({"basis":"diff","modified":listed(&actual.modified),"added":listed(&actual.added),
-        "removed":listed(&actual.removed),"representation_only":outcome.representation_only_changes.len(),
-        "unresolved":outcome.unresolved_a + outcome.unresolved_b}),
-    )
+    Ok(json!({"basis":"readback+diff","modified":listed(&actual.modified),
+        "added":listed(&actual.added),"removed":listed(&actual.removed),
+        "representation_only":diff.representation_only}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(handles: &[u64]) -> BTreeSet<Handle> {
+        handles.iter().copied().map(Handle::new).collect()
+    }
+
+    fn strings(handles: &[&str]) -> Vec<String> {
+        handles.iter().map(|h| h.to_string()).collect()
+    }
+
+    /// One modified entity 0x33 that diff lists.
+    fn evidence() -> DiffEvidence {
+        DiffEvidence {
+            modified: strings(&["33"]),
+            moved: Vec::new(),
+            modified_total: 1,
+            listed_changes: 1,
+            total_changes: 1,
+            representation_only: 0,
+            unresolved: 0,
+        }
+    }
+
+    fn declared(modified: &[u64], added: &[u64], removed: &[u64]) -> Resolved {
+        Resolved {
+            modified: set(modified),
+            added: set(added),
+            removed: set(removed),
+        }
+    }
+
+    fn run(diff: &DiffEvidence, readback: &[u64], expected: &Resolved) -> Result<Value, String> {
+        judge(&set(&[0x32, 0x33]), &set(&[0x32, 0x33]), &set(readback), diff, expected)
+    }
+
+    #[test]
+    fn exact_declaration_reports_json() {
+        let v = run(&evidence(), &[0x33], &declared(&[0x33], &[], &[])).unwrap();
+        assert_eq!(
+            v,
+            json!({"basis":"readback+diff","modified":["33"],"added":[],"removed":[],
+                   "representation_only":0})
+        );
+    }
+
+    #[test]
+    fn unresolved_curves_refuse() {
+        let diff = DiffEvidence {
+            unresolved: 1,
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: diff could not resolve 1 curves"
+        );
+    }
+
+    #[test]
+    fn unlisted_modified_refuses() {
+        let diff = DiffEvidence {
+            modified_total: 2,
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: diff listed 1 of 2 modified entities (limit 500); split the batch"
+        );
+    }
+
+    #[test]
+    fn unknown_diff_handle_refuses() {
+        let diff = DiffEvidence {
+            modified: strings(&["99"]),
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: diff reported unknown handle 99"
+        );
+    }
+
+    #[test]
+    fn invalid_diff_handle_refuses() {
+        let diff = DiffEvidence {
+            modified: strings(&["zz"]),
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[], &declared(&[], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: diff reported invalid handle zz"
+        );
+    }
+
+    /// diff pairs a new entity with a removed one: the set difference reports both.
+    #[test]
+    fn staged_only_diff_handle_is_ignored() {
+        let diff = DiffEvidence {
+            modified: strings(&["40"]),
+            ..evidence()
+        };
+        let v = judge(
+            &set(&[0x32, 0x33]),
+            &set(&[0x32, 0x40]),
+            &set(&[]),
+            &diff,
+            &declared(&[], &[0x40], &[0x33]),
+        )
+        .unwrap();
+        assert_eq!(v["added"], json!(["40"]));
+        assert_eq!(v["removed"], json!(["33"]));
+        assert_eq!(v["modified"], json!([]));
+    }
+
+    #[test]
+    fn far_move_counts_as_modified() {
+        let diff = DiffEvidence {
+            modified: Vec::new(),
+            moved: strings(&["33"]),
+            modified_total: 0,
+            listed_changes: 2,
+            total_changes: 2,
+            ..evidence()
+        };
+        let v = run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap();
+        assert_eq!(v["modified"], json!(["33"]));
+    }
+
+    #[test]
+    fn truncated_changes_refuse_when_diff_disagrees() {
+        let diff = DiffEvidence {
+            modified: Vec::new(),
+            modified_total: 0,
+            listed_changes: 500,
+            total_changes: 600,
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: diff listed 500 of 600 changes (limit 500); split the batch"
+        );
+    }
+
+    #[test]
+    fn readback_and_diff_disagree() {
+        let diff = DiffEvidence {
+            modified: Vec::new(),
+            modified_total: 0,
+            ..evidence()
+        };
+        assert_eq!(
+            run(&diff, &[0x33], &declared(&[0x33], &[], &[])).unwrap_err(),
+            "ClosedWorldUnverified: readback modified [33] but diff modified []"
+        );
+    }
+
+    /// The verifiability checks run before the declaration is compared.
+    #[test]
+    fn unverified_wins_over_mismatch() {
+        let diff = DiffEvidence {
+            unresolved: 2,
+            ..evidence()
+        };
+        assert!(run(&diff, &[0x33], &declared(&[], &[], &[]))
+            .unwrap_err()
+            .starts_with("ClosedWorldUnverified:"));
+    }
+
+    #[test]
+    fn mismatch_lists_all_three_sets() {
+        assert_eq!(
+            judge(
+                &set(&[0x32, 0x33]),
+                &set(&[0x33, 0x40]),
+                &set(&[0x33]),
+                &evidence(),
+                &declared(&[], &[], &[]),
+            )
+            .unwrap_err(),
+            "ExpectedChangesMismatch: modified expected [] got [33]; added expected [] got [40]; removed expected [] got [32]"
+        );
+    }
 }

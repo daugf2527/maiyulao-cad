@@ -1468,6 +1468,9 @@ pub(crate) fn audit_doc_filtered_with_source(
 // ===========================================================================
 // 3. PURE-RUST 3-TIER REVISION DIFF (`diff` + Redline PDF/JPG)
 // ===========================================================================
+/// Maximum items listed in DiffOutcome::changes and representation_only_changes; counts stay exact.
+pub const DIFF_CHANGES_LIMIT: usize = 500;
+
 #[derive(Serialize, Clone)]
 pub struct DiffItem {
     pub status: &'static str, // "added" | "removed" | "modified"
@@ -3852,7 +3855,7 @@ pub fn diff_impl_opts_with_theme(
             "geometry shifted/resized".to_string()
         };
         revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [210, 30, 180]));
-        if changes.len() < 500 {
+        if changes.len() < DIFF_CHANGES_LIMIT {
             changes.push(DiffItem {
                 status: "modified",
                 entity_type: eb.etype.to_string(),
@@ -4043,7 +4046,7 @@ pub fn diff_impl_opts_with_theme(
                 for bi in sorted_rep_b {
                     matched_b[bi] = true;
                     let eb = &ents_b[bi];
-                    if representation_only_changes.len() < 500 {
+                    if representation_only_changes.len() < DIFF_CHANGES_LIMIT {
                         representation_only_changes.push(DiffItem {
                             status: "representation_only",
                             entity_type: eb.etype.to_string(),
@@ -4066,7 +4069,7 @@ pub fn diff_impl_opts_with_theme(
         }
         added += 1;
         revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [20, 165, 65]));
-        if changes.len() < 500 {
+        if changes.len() < DIFF_CHANGES_LIMIT {
             changes.push(DiffItem {
                 status: "added",
                 entity_type: eb.etype.to_string(),
@@ -4087,7 +4090,7 @@ pub fn diff_impl_opts_with_theme(
         if !matched_a[ai] {
             removed += 1;
             revclouds.push((ea.bbox.0, ea.bbox.1, ea.bbox.2, ea.bbox.3, [215, 35, 35]));
-            if changes.len() < 500 {
+            if changes.len() < DIFF_CHANGES_LIMIT {
                 changes.push(DiffItem {
                     status: "removed",
                     entity_type: ea.etype.to_string(),
