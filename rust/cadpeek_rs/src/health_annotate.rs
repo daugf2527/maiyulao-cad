@@ -655,12 +655,13 @@ fn health_for_scope(
     let mut vis_filtered = 0usize;
     let mut layer_zero_filtered = 0usize;
     let mut kept_handles: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (h_hex, _etype, ly, _aci, x0, y0, x1, y1) in &inspect.entity_rows {
+    for row in &inspect.entity_rows {
+        let ly = &row.layer;
         if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
             continue;
         }
         if let Some(b) = nb {
-            if *x1 < b[0] || *x0 > b[2] || *y1 < b[1] || *y0 > b[3] {
+            if row.xmax < b[0] || row.xmin > b[2] || row.ymax < b[1] || row.ymin > b[3] {
                 continue;
             }
         }
@@ -668,7 +669,7 @@ fn health_for_scope(
         if ly == "0" {
             layer_zero_filtered += 1;
         }
-        kept_handles.insert(h_hex.clone());
+        kept_handles.insert(row.handle.clone());
     }
     let text_filtered = inspect
         .texts

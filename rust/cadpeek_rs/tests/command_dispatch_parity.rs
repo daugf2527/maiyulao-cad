@@ -324,10 +324,9 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         shx_dir: None,
         layers: None,
     };
-    assert_eq!(
-        classify_error_message(&bad_tile.validate().unwrap_err()).error_code(),
-        Some(CadErrorCode::UnsupportedFormat)
-    );
+    let tile_err = bad_tile.validate().unwrap_err();
+    assert_eq!(tile_err.code(), CadErrorCode::UnsupportedFormat);
+    assert_eq!(tile_err.classify().exit_code, 2);
 
     // Query / Measure / Stats / Loops / MatchSymbol / Audit checks
     assert!(QueryFlagSpec {

@@ -27,7 +27,7 @@ use crate::dimensions_scale::StatsOutput;
 use crate::domains::aec::{self, AxisGrid, AxisLocation, CrossCheckReport, OverlayCheckReport};
 use crate::domains::attach_axis_locations_to_json;
 use crate::domains::mcad::{self, PmiReport};
-use crate::error_classify;
+use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
     annotate_review_dxf_with_strict_opts, compute_health_rs, AnnotateReviewOutcome,
     DrawingHealthReport, ReviewAnnotation,
@@ -73,8 +73,8 @@ pub fn with_command_context<T>(
     target_file: &Path,
     ctx: ContextOpts<'_>,
     attach_elicitation_verb: Option<VerbKind>,
-    build: impl FnOnce(&RulePack) -> Result<(T, Value), String>,
-) -> Result<(T, Value), String> {
+    build: impl FnOnce(&RulePack) -> Result<(T, Value), CadError>,
+) -> Result<(T, Value), CadError> {
     let (source_file, pack) =
         v7_bridge::resolve_rule_pack_readonly(target_file, ctx.context)?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
@@ -122,12 +122,11 @@ pub fn validate_stats_csv_mode(
     csv_requested: bool,
     layout: &str,
     full_stats: bool,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     if csv_requested && (layout.eq_ignore_ascii_case("all") || !full_stats) {
-        return Err(
-            "InvalidArgs: CSV export (--csv-dir / csv_dir) requires full statistics for one layout; choose Model or a named layout without loops or instances"
-                .into(),
-        );
+        return Err(CadError::invalid_args(
+            "CSV export (--csv-dir / csv_dir) requires full statistics for one layout; choose Model or a named layout without loops or instances",
+        ));
     }
     Ok(())
 }
@@ -149,25 +148,27 @@ pub fn canonical_query_group(value: &str) -> Option<&'static str> {
 }
 
 /// Parse a `"xmin,ymin,xmax,ymax"` string strictly into 4 finite coordinates.
-pub fn parse_bbox4_str(s: &str) -> Result<(f64, f64, f64, f64), String> {
+pub fn parse_bbox4_str(s: &str) -> Result<(f64, f64, f64, f64), CadError> {
     let parts: Vec<&str> = s.split(',').map(|x| x.trim()).collect();
     if parts.len() != 4 {
-        return Err(format!("Expected 4 comma-separated numbers, got: '{s}'"));
+        return Err(CadError::invalid_bbox(format!(
+            "Expected 4 comma-separated numbers, got: '{s}'"
+        )));
     }
     let x0: f64 = parts[0]
         .parse()
-        .map_err(|_| format!("Invalid float: {}", parts[0]))?;
+        .map_err(|_| CadError::invalid_bbox(format!("Invalid float: {}", parts[0])))?;
     let y0: f64 = parts[1]
         .parse()
-        .map_err(|_| format!("Invalid float: {}", parts[1]))?;
+        .map_err(|_| CadError::invalid_bbox(format!("Invalid float: {}", parts[1])))?;
     let x1: f64 = parts[2]
         .parse()
-        .map_err(|_| format!("Invalid float: {}", parts[2]))?;
+        .map_err(|_| CadError::invalid_bbox(format!("Invalid float: {}", parts[2])))?;
     let y1: f64 = parts[3]
         .parse()
-        .map_err(|_| format!("Invalid float: {}", parts[3]))?;
+        .map_err(|_| CadError::invalid_bbox(format!("Invalid float: {}", parts[3])))?;
     if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return Err("BBox coordinates must be finite".to_string());
+        return Err(CadError::invalid_bbox("BBox coordinates must be finite"));
     }
     Ok((x0, y0, x1, y1))
 }
@@ -185,15 +186,15 @@ pub fn resolve_bbox_or_norm_coords(
     bbox: Option<(f64, f64, f64, f64)>,
     norm: Option<(f64, f64, f64, f64)>,
     full_norm_unbounded: bool,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     if let Some((x0, y0, x1, y1)) = bbox {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Err("InvalidBBox: coordinates must be finite".to_string());
+            return Err(CadError::invalid_bbox("coordinates must be finite"));
         }
         return Ok(Some((x0, y0, x1, y1)));
     }
     if let Some((u0, v0, u1, v1)) = norm {
-        error_classify::validate_norm4(u0, v0, u1, v1)?;
+        error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         if full_norm_unbounded
             && u0.min(u1) <= 0.0
             && v0.min(v1) <= 0.0
@@ -218,7 +219,7 @@ pub fn resolve_bbox_or_norm_coords(
 pub fn resolve_measure_norm_layout(
     file: &str,
     layout: &str,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>), CadError> {
     if !layout.is_empty() && !layout.eq_ignore_ascii_case("auto") {
         return Ok((layout.to_string(), None));
     }
@@ -233,36 +234,40 @@ pub fn validate_audit_line_faces(
     file: &str,
     layout: &str,
     line_faces: bool,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     if line_faces
         && (layout.eq_ignore_ascii_case("all")
             || Path::new(file).is_dir()
             || v7_bridge::is_dst_path(Path::new(file)))
     {
-        return Err(
-            "InvalidArgs: line_faces requires one drawing and a single layout".into(),
-        );
+        return Err(CadError::invalid_args(
+            "line_faces requires one drawing and a single layout",
+        ));
     }
     Ok(())
 }
 
 /// Parse a `"x,y"` / `"x y"` point string strictly, returning `InvalidPoint` on malformed input.
-pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), String> {
+pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), CadError> {
     let parts: Vec<&str> = pt_str
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
         .collect();
     if parts.len() != 2 {
-        return Err(format!("InvalidPoint: expected 'x,y', got '{pt_str}'"));
+        return Err(CadError::invalid_point(format!(
+            "expected 'x,y', got '{pt_str}'"
+        )));
     }
     let x: f64 = parts[0]
         .parse()
-        .map_err(|_| format!("InvalidPoint: non-numeric x in '{pt_str}'"))?;
+        .map_err(|_| CadError::invalid_point(format!("non-numeric x in '{pt_str}'")))?;
     let y: f64 = parts[1]
         .parse()
-        .map_err(|_| format!("InvalidPoint: non-numeric y in '{pt_str}'"))?;
+        .map_err(|_| CadError::invalid_point(format!("non-numeric y in '{pt_str}'")))?;
     if !x.is_finite() || !y.is_finite() {
-        return Err(format!("InvalidPoint: non-finite coordinate in '{pt_str}'"));
+        return Err(CadError::invalid_point(format!(
+            "non-finite coordinate in '{pt_str}'"
+        )));
     }
     Ok((x, y))
 }
@@ -310,18 +315,22 @@ pub struct InspectRequest<'a> {
 
 impl<'a> InspectRequest<'a> {
     /// Fail-closed validation for `inspect` requests shared by CLI and MCP.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.layout.trim().is_empty() {
-            return Err("InvalidArgs: 'layout' must not be empty".to_string());
+            return Err(CadError::invalid_args("'layout' must not be empty"));
         }
         if let Some(preview) = self.preview {
             if preview.out.trim().is_empty() {
-                return Err("InvalidArgs: --preview output path must not be empty".to_string());
+                return Err(CadError::invalid_args(
+                    "--preview output path must not be empty",
+                ));
             }
-            error_classify::validate_theme(preview.theme)?;
+            error_classify::validate_theme_typed(preview.theme)?;
         }
         Ok(())
     }
@@ -357,7 +366,7 @@ pub fn inspect_single_layout_base(
     cached: &CachedCadDoc,
     layout: &str,
     single_layout: bool,
-) -> Result<(Value, usize), String> {
+) -> Result<(Value, usize), CadError> {
     let (res, frames) = inspect_for_output_scoped(
         req.file,
         cached,
@@ -390,7 +399,7 @@ pub fn inspect_single_layout_enriched(
     single_layout: bool,
     source_file: Option<&Path>,
     pack: &RulePack,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let (mut val, texts_len) = inspect_single_layout_base(req, cached, layout, single_layout)?;
     let fields_set = v7_bridge::parse_fields_set(req.fields);
     {
@@ -429,7 +438,7 @@ pub fn inspect_single_layout_enriched(
 pub fn inspect_all_layouts_base(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
-) -> Result<(InspectOutput, Value), String> {
+) -> Result<(InspectOutput, Value), CadError> {
     let layout_names = list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
@@ -459,7 +468,7 @@ pub fn inspect_all_layouts_base(
         }
         layouts_inspected.push(obj_val);
     }
-    let res0 = primary_res.ok_or_else(|| "EmptyFile: no inspectable layouts found".to_string())?;
+    let res0 = primary_res.ok_or_else(|| CadError::empty_drawing("no inspectable layouts found"))?;
     let top_obj = json!({
         "ok": true,
         "multi_layout": true,
@@ -475,7 +484,7 @@ pub fn execute_inspect_dst(
     req: &InspectRequest<'_>,
     source_file: Option<&Path>,
     pack: &RulePack,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let path = Path::new(req.file);
     let mut val = v7_bridge::inspect_dst_path(path)?;
     if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file, pack) {
@@ -493,7 +502,7 @@ pub fn execute_inspect_directory(
     out_dir: &str,
     source_file: Option<&Path>,
     pack: &RulePack,
-) -> Result<(BatchCatalogOutcome, Value), String> {
+) -> Result<(BatchCatalogOutcome, Value), CadError> {
     let t0 = std::time::Instant::now();
     let mut batch_res = inspect_directory_rs(
         req.file,
@@ -505,7 +514,7 @@ pub fn execute_inspect_directory(
     )?;
     batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     let mut val = serde_json::to_value(&batch_res)
-        .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
+        .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
     if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file, pack) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("context_applied".into(), ctx_v);
@@ -579,7 +588,7 @@ pub fn validate_split_frames_out_and_format(
     out: &str,
     format: Option<&str>,
     has_crop: bool,
-) -> Result<bool, String> {
+) -> Result<bool, CadError> {
     let ext = Path::new(out)
         .extension()
         .and_then(|e| e.to_str())
@@ -588,17 +597,17 @@ pub fn validate_split_frames_out_and_format(
         ext.as_deref(),
         Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")
     ) {
-        return Err(format!(
-            "InvalidArgs: --split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
-        ));
+        return Err(CadError::invalid_args(format!(
+            "--split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
+        )));
     }
     let export_pdf = match format.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("jpg") | Some("jpeg") => false,
         Some("pdf") => true,
         Some(other) => {
-            return Err(format!(
-                "InvalidFormat: --split-frames supports --format jpg|jpeg|pdf (got '{other}')"
-            ));
+            return Err(CadError::invalid_format(format!(
+                "--split-frames supports --format jpg|jpeg|pdf (got '{other}')"
+            )));
         }
     };
     if export_pdf {
@@ -611,38 +620,41 @@ pub fn validate_split_frames_out_and_format(
 pub fn validate_render_format_for_ext(
     ext_lower: Option<&str>,
     format: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     let Some(fmt) = format else {
         return Ok(());
     };
     if matches!(ext_lower, Some("pdf" | "svg" | "glb")) {
-        return Err(
-            "InvalidFormat: --format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
-                .to_string(),
-        );
+        return Err(CadError::invalid_format(
+            "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb",
+        ));
     }
     match fmt.trim().to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" => Ok(()),
-        other => Err(format!(
-            "InvalidFormat: invalid 'format' '{other}' (expected 'png', 'jpg', or 'jpeg')"
-        )),
+        other => Err(CadError::invalid_format(format!(
+            "invalid 'format' '{other}' (expected 'png', 'jpg', or 'jpeg')"
+        ))),
     }
 }
 
 impl<'a> RenderRequest<'a> {
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
-    pub fn validate_and_route(&self) -> Result<RenderRoute, String> {
+    pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.out.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'out'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'out'",
+            ));
         }
         if self.layout.trim().is_empty() {
-            return Err("InvalidArgs: 'layout' must not be empty".to_string());
+            return Err(CadError::invalid_args("'layout' must not be empty"));
         }
         if self.stb_layers.is_some() && !self.plot {
-            return Err("InvalidArgs: stb_layers requires plot".to_string());
+            return Err(CadError::invalid_args("stb_layers requires plot"));
         }
         if self.plot
             && (!self.out.to_ascii_lowercase().ends_with(".pdf")
@@ -652,15 +664,17 @@ impl<'a> RenderRequest<'a> {
                 || self.source.is_some()
                 || self.export_cad_dir.is_some())
         {
-            return Err("InvalidArgs: plot requires full layout PDF output".to_string());
+            return Err(CadError::invalid_args(
+                "plot requires full layout PDF output",
+            ));
         }
         if let Some((x0, y0, x1, y1)) = self.bbox {
             if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                return Err("InvalidBBox: coordinates must be finite".to_string());
+                return Err(CadError::invalid_bbox("coordinates must be finite"));
             }
         }
         if let Some((u0, v0, u1, v1)) = self.norm {
-            error_classify::validate_norm4(u0, v0, u1, v1)?;
+            error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
@@ -668,20 +682,20 @@ impl<'a> RenderRequest<'a> {
         if self.preview {
             return Ok(RenderRoute::Preview);
         }
-        error_classify::validate_theme(self.theme)?;
+        error_classify::validate_theme_typed(self.theme)?;
         if self.tiles {
             if let Some(fmt) = self.format {
                 let low = fmt.trim().to_ascii_lowercase();
                 if !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson") {
-                    return Err(format!(
-                        "UnsupportedTileFormat: '{fmt}' (expected 'png', 'jpg', or 'geojson')"
-                    ));
+                    return Err(CadError::unsupported_format_usage(format!(
+                        "'{fmt}' (expected 'png', 'jpg', or 'geojson')"
+                    )));
                 }
             }
             return Ok(RenderRoute::Tiles);
         }
         if self.export_cad_dir.is_some() {
-            error_classify::validate_cad_format(self.cad_format)?;
+            error_classify::validate_cad_format_typed(self.cad_format)?;
             return Ok(RenderRoute::ExportCad);
         }
         if self.split_frames {
@@ -736,24 +750,28 @@ pub enum RasterRenderOutput {
 }
 
 impl<'a> RasterRenderRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.out.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'out'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'out'",
+            ));
         }
-        error_classify::validate_theme(self.theme)?;
+        error_classify::validate_theme_typed(self.theme)?;
         if self.split_frames && self.split_frames_pdf {
             validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
         } else if let Some((u0, v0, u1, v1)) = self.norm {
-            error_classify::validate_norm4(u0, v0, u1, v1)?;
+            error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         Ok(())
     }
 }
 
-pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, String> {
+pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
         let res = split_frames_export_with_shx_rs(
@@ -827,27 +845,31 @@ pub enum PdfRenderOutput {
 }
 
 impl<'a> PdfRenderRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.out.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'out'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'out'",
+            ));
         }
         if self.stb_layers.is_some() && !self.plot {
-            return Err("InvalidArgs: stb_layers requires plot".to_string());
+            return Err(CadError::invalid_args("stb_layers requires plot"));
         }
-        error_classify::validate_theme(self.theme)?;
+        error_classify::validate_theme_typed(self.theme)?;
         if self.split_frames {
             validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
         } else if let Some((u0, v0, u1, v1)) = self.norm {
-            error_classify::validate_norm4(u0, v0, u1, v1)?;
+            error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         Ok(())
     }
 }
 
-pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput, String> {
+pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
         let res = split_frames_export_rs(
@@ -907,22 +929,26 @@ pub struct SvgRenderRequest<'a> {
 }
 
 impl<'a> SvgRenderRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.out.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'out'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'out'",
+            ));
         }
-        error_classify::validate_theme(self.theme)?;
+        error_classify::validate_theme_typed(self.theme)?;
         if let Some((u0, v0, u1, v1)) = self.norm {
-            error_classify::validate_norm4(u0, v0, u1, v1)?;
+            error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         Ok(())
     }
 }
 
-pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome, String> {
+pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome, CadError> {
     req.validate()?;
     let resolved_bbox = resolve_bbox_or_norm_coords(
         req.file,
@@ -944,6 +970,7 @@ pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome
         req.layers,
         req.font,
     )
+    .map_err(CadError::from)
 }
 
 /// Strongly-typed tile pyramid render request shared by CLI (`render --tiles`/`tile`) and MCP (`cad_render`/`cad_tile`).
@@ -967,26 +994,30 @@ pub struct TileRenderRequest<'a> {
 }
 
 impl<'a> TileRenderRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         if self.out.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'out'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'out'",
+            ));
         }
-        error_classify::validate_theme(self.theme)?;
+        error_classify::validate_theme_typed(self.theme)?;
         let low = self.format.trim().to_ascii_lowercase();
         if !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson") {
-            return Err(format!(
-                "UnsupportedTileFormat: '{}' (expected 'png', 'jpg', or 'geojson')",
+            return Err(CadError::unsupported_format_usage(format!(
+                "'{}' (expected 'png', 'jpg', or 'geojson')",
                 self.format
-            ));
+            )));
         }
         Ok(())
     }
 }
 
-pub fn execute_tile_render(req: &TileRenderRequest<'_>) -> Result<TilePyramidOutcome, String> {
+pub fn execute_tile_render(req: &TileRenderRequest<'_>) -> Result<TilePyramidOutcome, CadError> {
     req.validate()?;
     generate_tiles_with_opts_and_layers_rs(
         req.file,
@@ -1005,6 +1036,7 @@ pub fn execute_tile_render(req: &TileRenderRequest<'_>) -> Result<TilePyramidOut
         req.gcps,
         req.layers,
     )
+    .map_err(CadError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,39 +1063,36 @@ pub struct QueryFlagSpec<'a> {
 
 impl<'a> QueryFlagSpec<'a> {
     /// Validate mutually exclusive query flags and return the canonical `group_by` key if set.
-    pub fn validate(&self) -> Result<Option<&'static str>, String> {
+    pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let group = match self.group_by {
             Some(raw) => Some(canonical_query_group(raw).ok_or_else(|| {
-                format!(
-                    "InvalidArgs: invalid 'group_by' '{raw}' (expected 'layer', 'type', or 'block_name')"
-                )
+                CadError::invalid_args(format!(
+                    "invalid 'group_by' '{raw}' (expected 'layer', 'type', or 'block_name')"
+                ))
             })?),
             None => None,
         };
         let aggregate = group.is_some() || self.count_only;
         if aggregate && (self.has_text || self.has_like_bbox || self.has_source || self.offset != 0)
         {
-            return Err(
-                "InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into(),
-            );
+            return Err(CadError::invalid_args(
+                "counts cannot combine with text, source, like_bbox or offset",
+            ));
         }
         if self.has_like_bbox && (self.has_text || self.has_instances || self.has_block) {
-            return Err(
-                "InvalidArgs: `like_bbox` cannot be combined with `text`, `instances`, or `block`"
-                    .to_string(),
-            );
+            return Err(CadError::invalid_args(
+                "`like_bbox` cannot be combined with `text`, `instances`, or `block`",
+            ));
         }
         if self.has_instances && self.has_text {
-            return Err(
-                "InvalidArgs: `instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`"
-                    .to_string(),
-            );
+            return Err(CadError::invalid_args(
+                "`instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`",
+            ));
         }
         if self.include_blocks && (!self.has_instances || aggregate) {
-            return Err(
-                "InvalidArgs: `include_blocks` requires `instances` (without `count_only` or `group_by`)"
-                    .to_string(),
-            );
+            return Err(CadError::invalid_args(
+                "`include_blocks` requires `instances` (without `count_only` or `group_by`)",
+            ));
         }
         if self.has_text
             && self.is_dir
@@ -1072,10 +1101,9 @@ impl<'a> QueryFlagSpec<'a> {
                 || self.has_layer_filter
                 || self.has_type_filter)
         {
-            return Err(
-                "InvalidArgs: directory catalog text search does not accept `block`, `bbox`, `norm`, `layer`, or `type`"
-                    .to_string(),
-            );
+            return Err(CadError::invalid_args(
+                "directory catalog text search does not accept `block`, `bbox`, `norm`, `layer`, or `type`",
+            ));
         }
         Ok(group)
     }
@@ -1097,18 +1125,20 @@ pub struct MatchSymbolRequest<'a> {
 }
 
 impl<'a> MatchSymbolRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         let [x0, y0, x1, y1] = self.sample_bbox;
-        error_classify::validate_region_bbox((x0, y0, x1, y1))?;
-        error_classify::validate_min_score(self.min_score)?;
+        error_classify::validate_region_bbox_typed((x0, y0, x1, y1))?;
+        error_classify::validate_min_score_typed(self.min_score)?;
         Ok(())
     }
 }
 
-pub fn execute_match_symbol(req: &MatchSymbolRequest<'_>) -> Result<SymbolMatchPage, String> {
+pub fn execute_match_symbol(req: &MatchSymbolRequest<'_>) -> Result<SymbolMatchPage, CadError> {
     req.validate()?;
     match_symbol_file_paged_rs(
         req.file,
@@ -1122,6 +1152,7 @@ pub fn execute_match_symbol(req: &MatchSymbolRequest<'_>) -> Result<SymbolMatchP
         req.offset,
         req.limit,
     )
+    .map_err(CadError::from)
 }
 
 /// Shared measure flag conflict & numeric contract enforced identically by CLI `measure` and MCP `cad_measure`.
@@ -1145,7 +1176,7 @@ pub struct MeasureFlagSpec<'a> {
 
 impl<'a> MeasureFlagSpec<'a> {
     /// Validate measure options and return canonical `only` mode (`Some("blocks"|"lengths")`) if set.
-    pub fn validate(&self) -> Result<Option<&'static str>, String> {
+    pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let only_canon = self.only.and_then(canonical_measure_only);
         if self.only.is_some()
             && (only_canon.is_none()
@@ -1159,24 +1190,24 @@ impl<'a> MeasureFlagSpec<'a> {
                 || self.has_source
                 || self.layout.eq_ignore_ascii_case("all"))
         {
-            return Err(
-                "InvalidArgs: only requires a single layout without other measurement modes".into(),
-            );
+            return Err(CadError::invalid_args(
+                "only requires a single layout without other measurement modes",
+            ));
         }
         validate_stats_csv_mode(self.has_csv_dir, self.layout, !self.loops && !self.instances)?;
         if (self.line_faces || self.mixed_faces)
             && (self.instances || self.layout.eq_ignore_ascii_case("all"))
         {
-            return Err(
-                "InvalidArgs: face reports require a single layout without instances".into(),
-            );
+            return Err(CadError::invalid_args(
+                "face reports require a single layout without instances",
+            ));
         }
         if let Some(u) = self.unit {
-            error_classify::validate_unit(u)?;
+            error_classify::validate_unit_typed(u)?;
         }
-        error_classify::validate_scale(self.scale)?;
-        error_classify::validate_gap_tol(self.gap_tol)?;
-        error_classify::validate_finite_nonneg("--min-area", self.min_area)?;
+        error_classify::validate_scale_typed(self.scale)?;
+        error_classify::validate_gap_tol_typed(self.gap_tol)?;
+        error_classify::validate_finite_nonneg_typed("--min-area", self.min_area)?;
         Ok(only_canon)
     }
 }
@@ -1198,24 +1229,26 @@ pub struct StatsRequest<'a> {
 }
 
 impl<'a> StatsRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
         validate_stats_csv_mode(self.csv_dir.is_some(), self.layout, true)?;
         if let Some(u) = self.unit {
-            error_classify::validate_unit(u)?;
+            error_classify::validate_unit_typed(u)?;
         }
-        error_classify::validate_scale(self.scale)?;
-        error_classify::validate_gap_tol(self.gap_tol)?;
+        error_classify::validate_scale_typed(self.scale)?;
+        error_classify::validate_gap_tol_typed(self.gap_tol)?;
         if let Some(bb) = self.bbox {
-            error_classify::validate_region_bbox(bb)?;
+            error_classify::validate_region_bbox_typed(bb)?;
         }
         Ok(())
     }
 }
 
-pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, String> {
+pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
     req.validate()?;
     let res = stats_impl_with_all_opts(
         req.file,
@@ -1254,24 +1287,26 @@ pub struct LoopsRequest<'a> {
 }
 
 impl<'a> LoopsRequest<'a> {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CadError> {
         if self.file.trim().is_empty() {
-            return Err("InvalidArgs: missing required string argument 'file'".to_string());
+            return Err(CadError::invalid_args(
+                "missing required string argument 'file'",
+            ));
         }
-        error_classify::validate_finite_nonneg("--min-area", Some(self.min_area))?;
+        error_classify::validate_finite_nonneg_typed("--min-area", Some(self.min_area))?;
         if let Some(u) = self.unit {
-            error_classify::validate_unit(u)?;
+            error_classify::validate_unit_typed(u)?;
         }
-        error_classify::validate_scale(self.scale)?;
-        error_classify::validate_gap_tol(self.gap_tol)?;
+        error_classify::validate_scale_typed(self.scale)?;
+        error_classify::validate_gap_tol_typed(self.gap_tol)?;
         if let Some([x0, y0, x1, y1]) = self.bbox {
-            error_classify::validate_region_bbox((x0, y0, x1, y1))?;
+            error_classify::validate_region_bbox_typed((x0, y0, x1, y1))?;
         }
         Ok(())
     }
 }
 
-pub fn execute_loops(req: &LoopsRequest<'_>) -> Result<ClosedLoopsResult, String> {
+pub fn execute_loops(req: &LoopsRequest<'_>) -> Result<ClosedLoopsResult, CadError> {
     req.validate()?;
     extract_closed_loops_rs_with_all_opts(
         req.file,
@@ -1288,6 +1323,7 @@ pub fn execute_loops(req: &LoopsRequest<'_>) -> Result<ClosedLoopsResult, String
         req.gap_tol,
         req.include_occluded,
     )
+    .map_err(CadError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,13 +1339,13 @@ pub struct AxesRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-pub fn execute_axes(req: AxesRequest<'_>) -> Result<(AxisGrid, Option<AxisLocation>, Value), String> {
+pub fn execute_axes(req: AxesRequest<'_>) -> Result<(AxisGrid, Option<AxisLocation>, Value), CadError> {
     let ((grid, located), val) =
         with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
             let grid = aec::extract_axis_grid_rs(req.file, req.layout, req.auto_rotate)?;
             let located = req.locate.and_then(|(x, y)| grid.locate_point(x, y));
             let mut val = serde_json::to_value(&grid)
-                .map_err(|e| format!("Failed serializing axis grid: {e}"))?;
+                .map_err(|e| CadError::runtime(format!("Failed serializing axis grid: {e}")))?;
             if let Some(ref loc) = located {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert(
@@ -1331,11 +1367,14 @@ pub struct CrossCheckRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-pub fn execute_cross_check(req: CrossCheckRequest<'_>) -> Result<(CrossCheckReport, Value), String> {
+pub fn execute_cross_check(
+    req: CrossCheckRequest<'_>,
+) -> Result<(CrossCheckReport, Value), CadError> {
     with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
         let rep = aec::cross_check_schedule_rs(req.file, req.layout, req.auto_rotate)?;
-        let val = serde_json::to_value(&rep)
-            .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
+        let val = serde_json::to_value(&rep).map_err(|e| {
+            CadError::runtime(format!("Failed serializing cross_check result: {e}"))
+        })?;
         Ok((rep, val))
     })
 }
@@ -1354,11 +1393,13 @@ pub struct OverlayCheckRequest<'a> {
 
 pub fn execute_overlay_check(
     req: OverlayCheckRequest<'_>,
-) -> Result<(OverlayCheckReport, Value), String> {
+) -> Result<(OverlayCheckReport, Value), CadError> {
     if req.files.len() < 2 {
-        return Err("InvalidArgs: 'files' must contain at least 2 CAD paths".to_string());
+        return Err(CadError::invalid_args(
+            "'files' must contain at least 2 CAD paths",
+        ));
     }
-    error_classify::validate_finite_nonneg("--clash-tol", Some(req.clash_tol))?;
+    error_classify::validate_finite_nonneg_typed("--clash-tol", Some(req.clash_tol))?;
     with_command_context(Path::new(&req.files[0]), req.ctx, None, |_pack| {
         let rep = aec::overlay_check_rs(
             req.files,
@@ -1369,8 +1410,9 @@ pub fn execute_overlay_check(
             req.clash_tol,
             req.limit,
         )?;
-        let val = serde_json::to_value(&rep)
-            .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
+        let val = serde_json::to_value(&rep).map_err(|e| {
+            CadError::runtime(format!("Failed serializing overlay_check result: {e}"))
+        })?;
         Ok((rep, val))
     })
 }
@@ -1383,11 +1425,11 @@ pub struct PmiRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(PmiReport, Value), String> {
+pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(PmiReport, Value), CadError> {
     with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
         let rep = mcad::extract_pmi_rs(req.file, req.layout, req.auto_rotate)?;
         let val = serde_json::to_value(&rep)
-            .map_err(|e| format!("Failed serializing pmi result: {e}"))?;
+            .map_err(|e| CadError::runtime(format!("Failed serializing pmi result: {e}")))?;
         Ok((rep, val))
     })
 }
@@ -1410,7 +1452,7 @@ pub struct DiffRequest<'a> {
 
 /// The response `doc_id` is file_b's identity, recorded in the request slot by the diff
 /// itself; file_a's identity is not reported.
-pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), String> {
+pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadError> {
     crate::with_request_snapshot(req.file_b, || {
         let (res, mut val) = with_command_context(
             Path::new(req.file_b),
@@ -1435,8 +1477,9 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), String
                     req.auto_align,
                     req.theme,
                 )?;
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing diff result: {e}"))?;
+                let mut val = serde_json::to_value(&res).map_err(|e| {
+                    CadError::runtime(format!("Failed serializing diff result: {e}"))
+                })?;
                 if req.with_axes {
                     attach_axis_locations_to_json(&mut val, req.file_b, req.layout, req.auto_rotate)?;
                 }
@@ -1468,7 +1511,7 @@ pub struct AnnotateRequest<'a> {
 
 pub fn execute_annotate(
     req: AnnotateRequest<'_>,
-) -> Result<(AnnotateReviewOutcome, Value), String> {
+) -> Result<(AnnotateReviewOutcome, Value), CadError> {
     execute_annotate_with_status(req).0
 }
 
@@ -1477,7 +1520,7 @@ pub fn execute_annotate(
 /// A successful result ends with `"executed": true`.
 pub fn execute_annotate_with_status(
     req: AnnotateRequest<'_>,
-) -> (Result<(AnnotateReviewOutcome, Value), String>, bool) {
+) -> (Result<(AnnotateReviewOutcome, Value), CadError>, bool) {
     let published = std::cell::Cell::new(false);
     let result = with_command_context(
         Path::new(req.file),
@@ -1496,8 +1539,9 @@ pub fn execute_annotate_with_status(
                 req.strict_lossless,
             )?;
             published.set(true);
-            let val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
+            let val = serde_json::to_value(&res).map_err(|e| {
+                CadError::runtime(format!("Failed serializing annotate result: {e}"))
+            })?;
             Ok((res, val))
         },
     )
@@ -1517,10 +1561,10 @@ pub struct HealthRequest<'a> {
     pub auto_rotate: bool,
 }
 
-pub fn execute_health(req: HealthRequest<'_>) -> Result<(DrawingHealthReport, Value), String> {
+pub fn execute_health(req: HealthRequest<'_>) -> Result<(DrawingHealthReport, Value), CadError> {
     let res = compute_health_rs(req.file, req.layout, req.auto_rotate)?;
     let val = serde_json::to_value(&res)
-        .map_err(|e| format!("Failed serializing health result: {e}"))?;
+        .map_err(|e| CadError::runtime(format!("Failed serializing health result: {e}")))?;
     Ok((res, val))
 }
 
@@ -1626,7 +1670,7 @@ impl MultiLayoutMeasureAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error_classify::{classify_error_message, CadErrorCode};
+    use crate::error_classify::CadErrorCode;
 
     fn sample_inspect_req<'a>() -> InspectRequest<'a> {
         InspectRequest {
@@ -1699,7 +1743,7 @@ mod tests {
 
         req.file = "   ";
         let err = req.validate().unwrap_err();
-        assert_eq!(classify_error_message(&err).error_code(), Some(CadErrorCode::InvalidArgs));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
 
         let mut bad_layout = sample_inspect_req();
         bad_layout.layout = "";
@@ -1715,7 +1759,7 @@ mod tests {
             max_kb: 98,
         });
         let err = bad_preview.validate().unwrap_err();
-        assert_eq!(classify_error_message(&err).error_code(), Some(CadErrorCode::InvalidArgs));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
     }
 
     #[test]
@@ -1735,13 +1779,14 @@ mod tests {
         // Format rejected for non-raster extensions
         req.format = Some("png");
         let err = req.validate_and_route().unwrap_err();
-        assert_eq!(classify_error_message(&err).error_code(), Some(CadErrorCode::InvalidArgs));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
 
         // Plot rules
         let mut plot_bad = sample_render_req();
         plot_bad.stb_layers = Some("{\"0\":\"Normal\"}");
         let err = plot_bad.validate_and_route().unwrap_err();
-        assert!(err.contains("stb_layers requires plot"));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        assert!(err.to_string().contains("stb_layers requires plot"));
 
         plot_bad.plot = true;
         plot_bad.out = "out.png";
@@ -1755,7 +1800,9 @@ mod tests {
         sf.split_frames = true;
         sf.out = "bad.pdf";
         let err = sf.validate_and_route().unwrap_err();
-        assert!(err.contains("InvalidArgs") && err.contains("--format pdf"));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        let err_str = err.to_string();
+        assert!(err_str.contains("InvalidArgs") && err_str.contains("--format pdf"));
 
         sf.out = "./frames_dir";
         sf.format = Some("pdf");
@@ -1770,7 +1817,8 @@ mod tests {
         sf.bbox = None;
         sf.format = Some("png");
         let err = sf.validate_and_route().unwrap_err();
-        assert!(err.starts_with("InvalidFormat:"));
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        assert!(err.to_string().starts_with("InvalidFormat:"));
 
         // Tiles format rejection
         let mut tile = sample_render_req();
@@ -1778,11 +1826,8 @@ mod tests {
         tile.out = "./tiles";
         tile.format = Some("webp");
         let err = tile.validate_and_route().unwrap_err();
-        assert_eq!(
-            classify_error_message(&err).error_code(),
-            Some(CadErrorCode::UnsupportedFormat)
-        );
-        assert_eq!(classify_error_message(&err).exit_code, 2);
+        assert_eq!(err.code(), CadErrorCode::UnsupportedFormat);
+        assert_eq!(err.classify().exit_code, 2);
 
         // Export CAD format rejection
         let mut cad = sample_render_req();
@@ -1796,14 +1841,14 @@ mod tests {
         let mut bad_bb = sample_render_req();
         bad_bb.bbox = Some((0.0, f64::NAN, 10.0, 10.0));
         assert_eq!(
-            classify_error_message(&bad_bb.validate_and_route().unwrap_err()).error_code(),
-            Some(CadErrorCode::InvalidBBox)
+            bad_bb.validate_and_route().unwrap_err().code(),
+            CadErrorCode::InvalidBBox
         );
         let mut bad_norm = sample_render_req();
         bad_norm.norm = Some((0.5, 0.0, 0.5, 1.0));
         assert_eq!(
-            classify_error_message(&bad_norm.validate_and_route().unwrap_err()).error_code(),
-            Some(CadErrorCode::InvalidBBox)
+            bad_norm.validate_and_route().unwrap_err().code(),
+            CadErrorCode::InvalidBBox
         );
     }
 
@@ -1896,22 +1941,19 @@ mod tests {
             unit: Some("cubit"),
             ..Default::default()
         };
-        assert_eq!(
-            classify_error_message(&bad_unit.validate().unwrap_err()).error_code(),
-            Some(CadErrorCode::InvalidArgs)
-        );
+        assert_eq!(bad_unit.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
     }
 
     #[test]
     fn sub_request_validators_and_bbox_parser() {
         assert_eq!(parse_bbox4_str("-10, 20, 30.5, 40").unwrap(), (-10.0, 20.0, 30.5, 40.0));
         assert_eq!(
-            classify_error_message(&parse_bbox4_str("1,2").unwrap_err()).error_code(),
-            Some(CadErrorCode::InvalidBBox)
+            parse_bbox4_str("1,2").unwrap_err().code(),
+            CadErrorCode::InvalidBBox
         );
         assert_eq!(
-            classify_error_message(&parse_bbox4_str("nan,0,1,1").unwrap_err()).error_code(),
-            Some(CadErrorCode::InvalidBBox)
+            parse_bbox4_str("nan,0,1,1").unwrap_err().code(),
+            CadErrorCode::InvalidBBox
         );
 
         let bad_stats = StatsRequest {

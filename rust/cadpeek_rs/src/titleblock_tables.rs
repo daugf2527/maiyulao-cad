@@ -1138,8 +1138,9 @@ pub(crate) fn extract_grid_tables_rs(
             if uniq_ys.len() < 3 {
                 continue;
             }
-            let y_top = uniq_ys[0];
-            let y_bot = *uniq_ys.last().unwrap();
+            let (Some(&y_top), Some(&y_bot)) = (uniq_ys.first(), uniq_ys.last()) else {
+                continue;
+            };
             let tw = gx1 - gx0;
             let th = y_top - y_bot;
             if th < med_th * 3.5 || tw / th.max(eps_3l) > 20.0 || th / tw.max(eps_3l) > 20.0 {
@@ -1422,12 +1423,14 @@ pub(crate) fn extract_title_block_layered_rs(
 pub(crate) fn score_title_block_candidate_unified(
     tb_grid: &[Vec<String>],
     gt_opt: Option<&GridTableItem>,
-    explicit_cells: Option<(&[(usize, usize, usize, usize, f64, f64, String)], usize, usize)>,
+    explicit_cells: Option<(&[crate::cad_protocol::TitleBlockGridCell], usize, usize)>,
     tb_bbox: [f64; 4],
     texts: &[TextItem],
     captured_non_title_vals: &HashSet<String>,
     use_domain_exclusions: bool,
 ) -> Option<TitleCandidate> {
+    use crate::cad_protocol::TitleBlockGridCell;
+
     if tb_grid.is_empty() && explicit_cells.is_none_or(|(c, _, _)| c.is_empty()) {
         return None;
     }
@@ -1445,7 +1448,8 @@ pub(crate) fn score_title_block_candidate_unified(
         .collect();
     let mut all_hs: Vec<f64> = Vec::new();
     if let Some((ec, _, _)) = explicit_cells {
-        for &(_, _, _, _, _, h, _) in ec {
+        for cell in ec {
+            let h = cell.max_height;
             if h.is_finite() && h > 1e-6 {
                 all_hs.push(h);
             }
@@ -1490,13 +1494,21 @@ pub(crate) fn score_title_block_candidate_unified(
         best_h
     };
 
-    // Build deduplicated cell list with (r, c, rowspan, colspan, area_ratio, hint_h, text)
-    let mut cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = Vec::new();
+    // Build deduplicated cell list using structured TitleBlockGridCell records.
+    let mut cells: Vec<TitleBlockGridCell> = Vec::new();
     if let Some((ec, _, _)) = explicit_cells {
-        for (r, c, rs, cs, ar, h, txt) in ec {
-            let t = txt.trim();
+        for cell in ec {
+            let t = cell.text.trim();
             if !t.is_empty() {
-                cells.push((*r, *c, (*rs).max(1), (*cs).max(1), *ar, *h, t.to_string()));
+                cells.push(TitleBlockGridCell {
+                    row: cell.row,
+                    col: cell.col,
+                    rowspan: cell.rowspan.max(1),
+                    colspan: cell.colspan.max(1),
+                    area_ratio: cell.area_ratio,
+                    max_height: cell.max_height,
+                    text: t.to_string(),
+                });
             }
         }
     }
@@ -1506,15 +1518,15 @@ pub(crate) fn score_title_block_candidate_unified(
                 for cell in &gt.cells {
                     let txt = cell.text.trim();
                     if !txt.is_empty() {
-                        cells.push((
-                            cell.r0,
-                            cell.c0,
-                            cell.rowspan.max(1),
-                            cell.colspan.max(1),
-                            cell.area_ratio,
-                            0.0,
-                            txt.to_string(),
-                        ));
+                        cells.push(TitleBlockGridCell {
+                            row: cell.r0,
+                            col: cell.c0,
+                            rowspan: cell.rowspan.max(1),
+                            colspan: cell.colspan.max(1),
+                            area_ratio: cell.area_ratio,
+                            max_height: 0.0,
+                            text: txt.to_string(),
+                        });
                     }
                 }
             }
@@ -1526,7 +1538,15 @@ pub(crate) fn score_title_block_candidate_unified(
             for (c, txt) in row.iter().enumerate() {
                 let t = txt.trim();
                 if !t.is_empty() && seen_text.insert(t.to_string()) {
-                    cells.push((r, c, 1, 1, 0.0, 0.0, t.to_string()));
+                    cells.push(TitleBlockGridCell {
+                        row: r,
+                        col: c,
+                        rowspan: 1,
+                        colspan: 1,
+                        area_ratio: 0.0,
+                        max_height: 0.0,
+                        text: t.to_string(),
+                    });
                 }
             }
         }
@@ -1540,15 +1560,15 @@ pub(crate) fn score_title_block_candidate_unified(
     } else {
         (tb_grid.len(), tb_grid.iter().map(|r| r.len()).max().unwrap_or(0))
     };
-    let has_2d_merged_box = cells.iter().any(|(_, _, rs, cs, _, _, _)| *rs >= 2 && *cs >= 2);
+    let has_2d_merged_box = cells.iter().any(|c| c.rowspan >= 2 && c.colspan >= 2);
     let max_span = cells
         .iter()
-        .map(|(_, _, rs, cs, _, _, _)| rs * cs)
+        .map(|c| c.rowspan * c.colspan)
         .max()
         .unwrap_or(1);
     let max_area_ratio = cells
         .iter()
-        .map(|(_, _, _, _, ar, _, _)| *ar)
+        .map(|c| c.area_ratio)
         .fold(0.0_f64, f64::max);
 
     let is_code_or_numeric = |s: &str| -> bool {
@@ -1611,7 +1631,16 @@ pub(crate) fn score_title_block_candidate_unified(
     }
 
     let mut best: Option<(TitleCandidate, f64, f64)> = None;
-    for (r, c, rs, cs, area_ratio, hint_h, txt) in cells {
+    for cell in cells {
+        let TitleBlockGridCell {
+            row: r,
+            col: c,
+            rowspan: rs,
+            colspan: cs,
+            area_ratio,
+            max_height: hint_h,
+            text: txt,
+        } = cell;
         let trimmed = txt.trim();
         // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
         // structurally an unfilled field label, never a drawing title value.

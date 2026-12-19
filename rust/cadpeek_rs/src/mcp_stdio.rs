@@ -19,6 +19,7 @@ use crate::domains::{
     attach_axis_locations_to_json, attach_axis_locations_with_grid,
     enrich_audit_json_with_domain_filtered_returning_grid,
 };
+use crate::error_classify::CadError;
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::render::resolve_raster_out_path;
 use crate::scene_ir::{
@@ -940,7 +941,17 @@ fn run_tool(
     })
 }
 
-fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) -> Result<(), String> {
+impl From<CadError> for output::ToolFailure {
+    fn from(err: CadError) -> Self {
+        let _ = err.classify();
+        Self {
+            message: err.to_string(),
+            executed: None,
+        }
+    }
+}
+
+fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) -> Result<(), CadError> {
     use cad_plugin_api::ArgType;
     if val.is_null() {
         return Ok(());
@@ -967,27 +978,27 @@ fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) 
         ArgType::ObjectArray => val.is_array() || val.is_object(),
     };
     if !ok {
-        return Err(format!(
-            "InvalidArgs: argument '{key}' expects {}, got {}",
+        return Err(CadError::invalid_args(format!(
+            "argument '{key}' expects {}, got {}",
             arg_type.cli_type_name(),
             val
-        ));
+        )));
     }
     Ok(())
 }
 
-fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), String> {
+fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), CadError> {
     let Some(obj) = args.as_object() else {
         return Ok(());
     };
     if let Some(s) = obj.get("theme").and_then(Value::as_str) {
-        crate::error_classify::validate_theme(s)?;
+        crate::error_classify::validate_theme_typed(s)?;
     }
     if let Some(s) = obj.get("domain").and_then(Value::as_str) {
-        crate::error_classify::validate_domain(s)?;
+        crate::error_classify::validate_domain_typed(s)?;
     }
     if let Some(s) = obj.get("cad_format").and_then(Value::as_str) {
-        crate::error_classify::validate_cad_format(s)?;
+        crate::error_classify::validate_cad_format_typed(s)?;
     }
     if let Some(s) = obj.get("format").and_then(Value::as_str) {
         let low = s.trim().to_ascii_lowercase();
@@ -1001,8 +1012,8 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
             matches!(low.as_str(), "png" | "jpg" | "jpeg")
         };
         if !valid {
-            return Err(format!(
-                "InvalidFormat: invalid 'format' '{s}' (expected {})",
+            return Err(CadError::invalid_format(format!(
+                "invalid 'format' '{s}' (expected {})",
                 if is_tiles {
                     "'png', 'jpg', 'jpeg', or 'geojson'"
                 } else if is_split {
@@ -1010,53 +1021,55 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
                 } else {
                     "'png', 'jpg', or 'jpeg'"
                 }
-            ));
+            )));
         }
     }
     if let Some(s) = obj.get("unit").and_then(Value::as_str) {
-        crate::error_classify::validate_unit(s)?;
+        crate::error_classify::validate_unit_typed(s)?;
     }
     if let Some(s) = obj.get("only").and_then(Value::as_str) {
         if canonical_measure_only(s).is_none() {
-            return Err(format!(
-                "InvalidArgs: invalid 'only' '{s}' (expected 'blocks' or 'lengths')"
-            ));
+            return Err(CadError::invalid_args(format!(
+                "invalid 'only' '{s}' (expected 'blocks' or 'lengths')"
+            )));
         }
     }
     if let Some(s) = obj.get("group_by").and_then(Value::as_str) {
         if canonical_query_group(s).is_none() {
-            return Err(format!(
-                "InvalidArgs: invalid 'group_by' '{s}' (expected 'layer', 'type', or 'block_name')"
-            ));
+            return Err(CadError::invalid_args(format!(
+                "invalid 'group_by' '{s}' (expected 'layer', 'type', or 'block_name')"
+            )));
         }
     }
     if let Some(v) = obj.get("gap_tol").filter(|v| !v.is_null()) {
-        crate::error_classify::validate_gap_tol(v.as_f64())?;
+        crate::error_classify::validate_gap_tol_typed(v.as_f64())?;
     }
     if let Some(v) = obj.get("min_area").filter(|v| !v.is_null()) {
-        crate::error_classify::validate_finite_nonneg("min_area", v.as_f64())?;
+        crate::error_classify::validate_finite_nonneg_typed("min_area", v.as_f64())?;
     }
     if let Some(v) = obj.get("tol").filter(|v| !v.is_null()) {
-        crate::error_classify::validate_finite_nonneg("tol", v.as_f64())?;
+        crate::error_classify::validate_finite_nonneg_typed("tol", v.as_f64())?;
     }
     if let Some(v) = obj.get("clash_tol").filter(|v| !v.is_null()) {
-        crate::error_classify::validate_finite_nonneg("clash_tol", v.as_f64())?;
+        crate::error_classify::validate_finite_nonneg_typed("clash_tol", v.as_f64())?;
     }
     if let Some(v) = obj.get("min_score").filter(|v| !v.is_null()) {
         if let Some(ms) = v.as_f64() {
-            crate::error_classify::validate_min_score(ms)?;
+            crate::error_classify::validate_min_score_typed(ms)?;
         }
     }
     if let Some(v) = obj.get("scale").filter(|v| !v.is_null()) {
-        crate::error_classify::validate_scale(v.as_f64())?;
+        crate::error_classify::validate_scale_typed(v.as_f64())?;
     }
     Ok(())
 }
 
-fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), String> {
+fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), CadError> {
     use cad_plugin_api::ArgType;
     let Some(obj) = args.as_object() else {
-        return Err("InvalidArgs: tool arguments must be a JSON object".to_string());
+        return Err(CadError::invalid_args(
+            "tool arguments must be a JSON object",
+        ));
     };
     if let Some(v) = obj.get("allow_external_xrefs") {
         validate_arg_type("allow_external_xrefs", v, ArgType::Boolean)?;
@@ -1105,7 +1118,9 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
                     && arg.to_mcp_property_schema()["type"] == "object"
                 {
                     if !v.is_null() && !v.is_object() {
-                        return Err(format!("InvalidArgs: argument '{key}' expects an object"));
+                        return Err(CadError::invalid_args(format!(
+                            "argument '{key}' expects an object"
+                        )));
                     }
                 } else {
                     validate_arg_type(key, v, arg.arg_type)?;
@@ -1128,13 +1143,17 @@ fn dispatch_tool(
     config: &McpServerConfig,
 ) -> Result<(Value, Option<Vec<u8>>), output::ToolFailure> {
     // Rejected before anything ran, so an annotate call reports that it did not execute.
-    let rejected = |message: String| output::ToolFailure {
-        message,
-        executed: (name == "cad_annotate").then_some(false),
+    let rejected = |err: CadError| {
+        let _ = err.classify();
+        output::ToolFailure {
+            message: err.to_string(),
+            executed: (name == "cad_annotate").then_some(false),
+        }
     };
     validate_mcp_args_against_spec(name, args).map_err(rejected)?;
-    let allow_ext = policy::resolve_effective_allow_external_xrefs(args, config.allow_external_xrefs)
-        .map_err(rejected)?;
+    let allow_ext =
+        policy::resolve_effective_allow_external_xrefs(args, config.allow_external_xrefs)
+            .map_err(|msg| rejected(CadError::from(msg)))?;
     let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
     match name {
         // 7 orthogonal core tools
@@ -1162,7 +1181,7 @@ fn dispatch_tool(
         "cad_health" => tool_cad_health(args).map(|v| (v, None)),
         "cad_tile" => tool_cad_tile(args, config).map(|v| (v, None)),
         "cad_batch" => tool_cad_batch(args, config).map(|v| (v, None)),
-        _ => Err(format!("UnknownTool: '{name}'")),
+        _ => Err(CadError::unknown_tool(format!("'{name}'"))),
     }
     .map_err(output::ToolFailure::from)
 }
@@ -1171,12 +1190,12 @@ fn dispatch_tool(
 // Argument extraction helpers
 // ---------------------------------------------------------------------------
 
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, CadError> {
     args.get(key)
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("InvalidArgs: missing required string argument '{key}'"))
+        .ok_or_else(|| CadError::invalid_args(format!("missing required string argument '{key}'")))
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1213,7 +1232,7 @@ fn opt_f64(args: &Value, key: &str, default: f64) -> f64 {
 
 /// Extract an array of file paths WITHOUT splitting array elements on commas
 /// (so filenames like `"Plan, Rev A.dwg"` remain intact).
-fn opt_path_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+fn opt_path_list(args: &Value, key: &str) -> Result<Vec<String>, CadError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(arr)) => {
@@ -1221,7 +1240,9 @@ fn opt_path_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
             for item in arr {
                 let s = item
                     .as_str()
-                    .ok_or_else(|| format!("InvalidArgs: '{key}' array elements must be strings"))?
+                    .ok_or_else(|| {
+                        CadError::invalid_args(format!("'{key}' array elements must be strings"))
+                    })?
                     .trim();
                 if !s.is_empty() {
                     out.push(s.to_string());
@@ -1237,7 +1258,9 @@ fn opt_path_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
                 Ok(vec![t.to_string()])
             }
         }
-        Some(other) => Err(format!("InvalidArgs: '{key}' must be an array of file paths, got {other}")),
+        Some(other) => Err(CadError::invalid_args(format!(
+            "'{key}' must be an array of file paths, got {other}"
+        ))),
     }
 }
 
@@ -1259,59 +1282,61 @@ fn opt_string_list(args: &Value, key: &str) -> Vec<String> {
     }
 }
 
-fn parse_bbox_value(val: &Value) -> Result<(f64, f64, f64, f64), String> {
+fn parse_bbox_value(val: &Value) -> Result<(f64, f64, f64, f64), CadError> {
     if let Some(s) = val.as_str() {
         let parts: Vec<&str> = s.split(',').map(|x| x.trim()).collect();
         if parts.len() != 4 {
-            return Err(format!(
-                "InvalidBBox: expected 4 comma-separated numbers, got '{s}'"
-            ));
+            return Err(CadError::invalid_bbox(format!(
+                "expected 4 comma-separated numbers, got '{s}'"
+            )));
         }
         let x0: f64 = parts[0]
             .parse()
-            .map_err(|_| format!("InvalidBBox: invalid float '{}'", parts[0]))?;
+            .map_err(|_| CadError::invalid_bbox(format!("invalid float '{}'", parts[0])))?;
         let y0: f64 = parts[1]
             .parse()
-            .map_err(|_| format!("InvalidBBox: invalid float '{}'", parts[1]))?;
+            .map_err(|_| CadError::invalid_bbox(format!("invalid float '{}'", parts[1])))?;
         let x1: f64 = parts[2]
             .parse()
-            .map_err(|_| format!("InvalidBBox: invalid float '{}'", parts[2]))?;
+            .map_err(|_| CadError::invalid_bbox(format!("invalid float '{}'", parts[2])))?;
         let y1: f64 = parts[3]
             .parse()
-            .map_err(|_| format!("InvalidBBox: invalid float '{}'", parts[3]))?;
+            .map_err(|_| CadError::invalid_bbox(format!("invalid float '{}'", parts[3])))?;
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Err("InvalidBBox: coordinates must be finite".to_string());
+            return Err(CadError::invalid_bbox("coordinates must be finite"));
         }
         return Ok((x0, y0, x1, y1));
     }
     if let Some(arr) = val.as_array() {
         if arr.len() != 4 {
-            return Err(format!(
-                "InvalidBBox: expected 4-element array, got length {}",
+            return Err(CadError::invalid_bbox(format!(
+                "expected 4-element array, got length {}",
                 arr.len()
-            ));
+            )));
         }
         let x0 = arr[0]
             .as_f64()
-            .ok_or_else(|| "InvalidBBox: element 0 must be a number".to_string())?;
+            .ok_or_else(|| CadError::invalid_bbox("element 0 must be a number"))?;
         let y0 = arr[1]
             .as_f64()
-            .ok_or_else(|| "InvalidBBox: element 1 must be a number".to_string())?;
+            .ok_or_else(|| CadError::invalid_bbox("element 1 must be a number"))?;
         let x1 = arr[2]
             .as_f64()
-            .ok_or_else(|| "InvalidBBox: element 2 must be a number".to_string())?;
+            .ok_or_else(|| CadError::invalid_bbox("element 2 must be a number"))?;
         let y1 = arr[3]
             .as_f64()
-            .ok_or_else(|| "InvalidBBox: element 3 must be a number".to_string())?;
+            .ok_or_else(|| CadError::invalid_bbox("element 3 must be a number"))?;
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Err("InvalidBBox: coordinates must be finite".to_string());
+            return Err(CadError::invalid_bbox("coordinates must be finite"));
         }
         return Ok((x0, y0, x1, y1));
     }
-    Err("InvalidBBox: expected 'xmin,ymin,xmax,ymax' string or [xmin,ymin,xmax,ymax] array".to_string())
+    Err(CadError::invalid_bbox(
+        "expected 'xmin,ymin,xmax,ymax' string or [xmin,ymin,xmax,ymax] array",
+    ))
 }
 
-fn opt_bbox4(args: &Value, key: &str) -> Result<Option<(f64, f64, f64, f64)>, String> {
+fn opt_bbox4(args: &Value, key: &str) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match args.get(key).filter(|v| !v.is_null()) {
         Some(v) => Ok(Some(parse_bbox_value(v)?)),
         None => Ok(None),
@@ -1324,7 +1349,7 @@ fn resolve_bbox_or_norm_cached(
     file: &str,
     layout: &str,
     auto_rotate: bool,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     resolve_bbox_or_norm_cached_opts(args, file, layout, auto_rotate, false)
 }
 
@@ -1334,7 +1359,7 @@ fn resolve_bbox_or_norm_cached_opts(
     layout: &str,
     auto_rotate: bool,
     full_norm_unbounded: bool,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     command_dispatch::resolve_bbox_or_norm_coords(
         file,
         layout,
@@ -1353,7 +1378,7 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 // 15 Consolidated High-Cohesion MCP Tool Implementations
 // ---------------------------------------------------------------------------
 
-fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let req = InspectRequest {
@@ -1415,7 +1440,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Str
         | command_dispatch::InspectTarget::FileSingleLayout => {}
     }
 
-    crate::with_request_snapshot(req.file, || -> Result<Value, String> {
+    crate::with_request_snapshot(req.file, || -> Result<Value, CadError> {
         let cached = load_cad_doc_cached(req.file)?;
         if req.layout.eq_ignore_ascii_case("all") {
             let (primary_res, mut top_val) =
@@ -1489,7 +1514,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Str
     })
 }
 
-fn tool_cad_search(args: &Value) -> Result<Value, String> {
+fn tool_cad_search(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let pattern = req_str(args, "pattern")?;
     let is_regex = opt_bool(args, "regex", false);
@@ -1499,21 +1524,25 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
 
     if Path::new(file).is_dir() {
         let out = search_dir_or_catalog_rs(file, pattern, is_regex, layout, !no_rotate, limit)?;
-        return serde_json::to_value(&out)
-            .map_err(|e| format!("Failed serializing catalog search result: {e}"));
+        return serde_json::to_value(&out).map_err(|e| {
+            CadError::runtime(format!("Failed serializing catalog search result: {e}"))
+        });
     }
 
     let out = search_file_rs(file, pattern, is_regex, layout, !no_rotate, limit)?;
-    serde_json::to_value(&out).map_err(|e| format!("Failed serializing search result: {e}"))
+    serde_json::to_value(&out)
+        .map_err(|e| CadError::runtime(format!("Failed serializing search result: {e}")))
 }
 
-fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, String> {
+fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let sample_bb = opt_bbox4(args, "like_bbox")?
         .or(opt_bbox4(args, "sample_bbox")?)
-        .ok_or_else(|| "InvalidArgs: missing required bbox 'like_bbox' or 'sample_bbox'".to_string())?;
+        .ok_or_else(|| {
+            CadError::invalid_args("missing required bbox 'like_bbox' or 'sample_bbox'")
+        })?;
     let min_score = opt_f64(args, "min_score", 0.85);
     let allow_scale = opt_bool(args, "allow_scale", false);
     let allow_mirror = opt_bool(args, "allow_mirror", false);
@@ -1539,28 +1568,29 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, S
     } else {
         serde_json::to_value(&page.outcome)
     };
-    result.map_err(|e| format!("Failed serializing symbol_match result: {e}"))
+    result.map_err(|e| CadError::runtime(format!("Failed serializing symbol_match result: {e}")))
 }
 
-fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value,String> {
+fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value, CadError> {
     for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
         "instances","include_blocks","loops","line_faces","mixed_faces","block","block_name","text","pattern",
         "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
         "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
         if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
-            return Err(format!("InvalidArgs: source conflicts with {name}"));
+            return Err(CadError::invalid_args(format!("source conflicts with {name}")));
         }
     }
     crate::scene_ir::source::run(req_str(args,"file")?, opt_str(args,"layout").unwrap_or("auto"),
         !opt_bool(args,"no_rotate",false), req_str(args,"source")?,action)
+        .map_err(CadError::from)
 }
 
-fn tool_cad_query(args: &Value) -> Result<Value, String> {
+fn tool_cad_query(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     crate::with_request_snapshot(file, || query_with_context(args, file))
 }
 
-fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
+fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     let link_field = if args.get("dependencies").is_some_and(|v| !v.is_null()) {
         "dependencies"
     } else {
@@ -1586,7 +1616,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
         } else {
             crate::drawing::suggest_links
         };
-        return query(file, key, opt_str(args, "layout").unwrap_or("auto"), filters);
+        return query(file, key, opt_str(args, "layout").unwrap_or("auto"), filters)
+            .map_err(CadError::from);
     }
     let with_axes = opt_bool(args, "with_axes", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1709,7 +1740,7 @@ fn tool_cad_query_inner(
     is_instances: bool,
     aggregate: bool,
     group: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1726,7 +1757,8 @@ fn tool_cad_query_inner(
         let bbox = resolve_bbox_or_norm_cached_opts(args,file,layout,!no_rotate,true)?
             .map(|(x,y,u,v)| [x,y,u,v]);
         return QueryPage::counts(file,layout,!no_rotate,bbox,&layers,&types,block_name,
-            is_instances, include_occluded, group);
+            is_instances, include_occluded, group)
+            .map_err(CadError::from);
     }
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
@@ -1738,10 +1770,9 @@ fn tool_cad_query_inner(
                 .iter()
                 .any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
             if spatial || block_name.is_some() || !layers.is_empty() || !types.is_empty() {
-                return Err(
-                    "InvalidArgs: directory catalog text search does not accept `block`, `bbox`, `norm`, `layer`, or `type`"
-                        .to_string(),
-                );
+                return Err(CadError::invalid_args(
+                    "directory catalog text search does not accept `block`, `bbox`, `norm`, `layer`, or `type`",
+                ));
             }
             let out = crate::batch_frames::search_dir_or_catalog_paged_rs(
                 file,
@@ -1752,8 +1783,9 @@ fn tool_cad_query_inner(
                 offset,
                 eff_limit,
             )?;
-            return serde_json::to_value(&out)
-                .map_err(|e| format!("Failed serializing catalog search result: {e}"));
+            return serde_json::to_value(&out).map_err(|e| {
+                CadError::runtime(format!("Failed serializing catalog search result: {e}"))
+            });
         }
         // Unified NormalizedScene pipeline for ALL `cad_query(text=...)` calls (`P1-7`, `P1-10`, `BOMB-4`, `BOMB-10`):
         // identical `SceneEntityOut` element schema with or without `block`, honoring `include_occluded`.
@@ -1764,7 +1796,8 @@ fn tool_cad_query_inner(
                 Some((pattern, is_regex)), false, include_points, include_occluded, offset, eff_limit,
                 |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
-            );
+            )
+            .map_err(CadError::from);
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1791,7 +1824,8 @@ fn tool_cad_query_inner(
             None, is_instances, include_points, include_occluded, offset, limit,
             |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
-        );
+        )
+        .map_err(CadError::from);
     }
 
     // Resolve `--norm` in `query`'s OWN target layout (`layout`, which maps `"auto"` via
@@ -1803,21 +1837,23 @@ fn tool_cad_query_inner(
         let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &[], block_name,
             None, true, offset, limit)?;
         let res = page.instances()?;
-        return serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing block instances result: {e}"));
+        return serde_json::to_value(&res).map_err(|e| {
+            CadError::runtime(format!("Failed serializing block instances result: {e}"))
+        });
     }
 
     let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &types, block_name,
         None, false, offset, limit)?;
     let res = page.entities(include_points, include_occluded)?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing query result: {e}"))
+    serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing query result: {e}")))
 }
 
 fn run_stats_or_instances_tool(
     args: &Value,
     default_limit: usize,
     config: &McpServerConfig,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1848,7 +1884,8 @@ fn run_stats_or_instances_tool(
                 None, true, false, false, offset, limit,
                 |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
-            );
+            )
+            .map_err(CadError::from);
         }
         let mut layouts_data = Vec::with_capacity(layout_names.len());
         let mut agg = crate::command_dispatch::MultiLayoutMeasureAggregator::new(false);
@@ -1911,7 +1948,7 @@ fn run_stats_or_instances_tool(
     Ok(val)
 }
 
-fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     crate::command_dispatch::validate_stats_csv_mode(
         opt_str(args, "csv_dir").is_some(),
         opt_str(args, "layout").unwrap_or("auto"),
@@ -1920,7 +1957,7 @@ fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, Strin
     run_stats_or_instances_tool(args, 500, config)
 }
 
-fn tool_cad_loops(args: &Value) -> Result<Value, String> {
+fn tool_cad_loops(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1988,10 +2025,11 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         gap_tol,
         include_occluded,
     })?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
+    serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing loops result: {e}")))
 }
 
-fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     crate::with_measure_snapshot(file, || measure_with_context(args, file, config))
 }
@@ -2000,7 +2038,7 @@ fn measure_with_context(
     args: &Value,
     file: &str,
     config: &McpServerConfig,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let line_faces = opt_bool(args, "line_faces", false);
     let mixed_faces = opt_bool(args, "mixed_faces", false);
     let has_source = args.get("source").is_some_and(|v| !v.is_null());
@@ -2157,7 +2195,7 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
 fn tool_cad_crop(
     args: &Value,
     config: &McpServerConfig,
-) -> Result<(Value, Option<Vec<u8>>), String> {
+) -> Result<(Value, Option<Vec<u8>>), CadError> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2189,9 +2227,9 @@ fn tool_cad_crop(
             None | Some("jpg") | Some("jpeg") => false,
             Some("pdf") => true,
             Some(other) => {
-                return Err(format!(
-                    "InvalidFormat: split_frames supports 'format' jpg|jpeg|pdf (got '{other}')"
-                ));
+                return Err(CadError::invalid_format(format!(
+                    "split_frames supports 'format' jpg|jpeg|pdf (got '{other}')"
+                )));
             }
         }
     } else {
@@ -2308,7 +2346,7 @@ fn tool_cad_crop(
     }
 }
 
-fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
@@ -2329,10 +2367,11 @@ fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, String>
         font: opt_str(args, "font"),
         layers: (!layers.is_empty()).then_some(layers.as_slice()),
     })?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
+    serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing SVG result: {e}")))
 }
 
-fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let split_frames = opt_bool(args, "split_frames", false);
@@ -2363,24 +2402,25 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String>
         plot: opt_bool(args, "plot", false),
         stb_layers: opt_str(args, "stb_layers"),
     })? {
-        PdfRenderOutput::SplitFrames(res) => serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing split-frames PDF result: {e}")),
+        PdfRenderOutput::SplitFrames(res) => serde_json::to_value(&res).map_err(|e| {
+            CadError::runtime(format!("Failed serializing split-frames PDF result: {e}"))
+        }),
         PdfRenderOutput::Document(res) => serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing PDF result: {e}")),
+            .map_err(|e| CadError::runtime(format!("Failed serializing PDF result: {e}"))),
     }
 }
 
 fn tool_cad_render(
     args: &Value,
     config: &McpServerConfig,
-) -> Result<(Value, Option<Vec<u8>>), String> {
+) -> Result<(Value, Option<Vec<u8>>), CadError> {
     let file = req_str(args, "file")?;
     let is_tiles = opt_bool(args, "tiles", false);
     let export_cad_dir = opt_str(args, "export_cad_dir");
     let eff_out = opt_str(args, "out")
         .or_else(|| if is_tiles { opt_str(args, "out_dir") } else { None })
         .or(export_cad_dir)
-        .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
+        .ok_or_else(|| CadError::invalid_args("missing required string argument 'out'"))?;
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -2435,7 +2475,7 @@ fn tool_cad_render(
         },
     };
     let route = render_req.validate_and_route()?;
-    crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), String> {
+    crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), CadError> {
         if route == RenderRoute::Source {
             let out = req_str(args, "out")?;
             policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
@@ -2571,7 +2611,7 @@ fn tool_cad_render(
     })
 }
 
-fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2595,7 +2635,8 @@ fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
 
     if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
         let res = detect_frames_rs(file, layout, !no_rotate)?;
-        serde_json::to_value(&res).map_err(|e| format!("Failed serializing frames result: {e}"))
+        serde_json::to_value(&res)
+            .map_err(|e| CadError::runtime(format!("Failed serializing frames result: {e}")))
     } else {
         let res = export_frames_unified_with_cad_rs(
             file,
@@ -2612,11 +2653,12 @@ fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, Stri
             None,
             false,
         )?;
-        serde_json::to_value(&res).map_err(|e| format!("Failed serializing frames export: {e}"))
+        serde_json::to_value(&res)
+            .map_err(|e| CadError::runtime(format!("Failed serializing frames export: {e}")))
     }
 }
 
-fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let input_dir = req_str(args, "input_dir")?;
     let out_dir = req_str(args, "out_dir")?;
     policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[input_dir], config)?;
@@ -2643,17 +2685,17 @@ fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, Strin
         }))
     } else {
         serde_json::to_value(&batch_res)
-            .map_err(|e| format!("Failed serializing batch catalog result: {e}"))
+            .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))
     }
 }
 
-fn tool_cad_audit(args: &Value) -> Result<Value, String> {
+fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     command_dispatch::validate_audit_line_faces(file, layout, opt_bool(args, "line_faces", false))?;
     let no_rotate = opt_bool(args, "no_rotate", false);
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
-    crate::error_classify::validate_domain(raw_domain)?;
+    crate::error_classify::validate_domain_typed(raw_domain)?;
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
@@ -2683,7 +2725,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         return Ok(val);
     }
 
-    crate::with_request_snapshot(file, || -> Result<Value, String> {
+    crate::with_request_snapshot(file, || -> Result<Value, CadError> {
         let domain = v7_bridge::resolve_audit_domain(raw_domain, &pack);
         let mut layers = opt_string_list(args, "layers");
         if layers.is_empty() {
@@ -2872,7 +2914,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     })
 }
 
-fn tool_cad_axes(args: &Value) -> Result<Value, String> {
+fn tool_cad_axes(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
@@ -2885,13 +2927,13 @@ fn tool_cad_axes(args: &Value) -> Result<Value, String> {
             if arr.len() == 2 {
                 match (arr[0].as_f64(), arr[1].as_f64()) {
                     (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
-                    _ => return Err("InvalidPoint: expected finite [x, y] numbers".to_string()),
+                    _ => return Err(CadError::invalid_point("expected finite [x, y] numbers")),
                 }
             } else {
-                return Err("InvalidPoint: expected [x, y] array of length 2".to_string());
+                return Err(CadError::invalid_point("expected [x, y] array of length 2"));
             }
         } else {
-            return Err("InvalidPoint: expected 'x,y' string or [x, y] array".to_string());
+            return Err(CadError::invalid_point("expected 'x,y' string or [x, y] array"));
         }
     } else {
         None
@@ -2909,7 +2951,7 @@ fn tool_cad_axes(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
+fn tool_cad_cross_check(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
@@ -2929,7 +2971,7 @@ fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
+fn tool_cad_overlay_check(args: &Value) -> Result<Value, CadError> {
     let files = opt_path_list(args, "files")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
@@ -2957,7 +2999,7 @@ fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
+fn tool_cad_pmi(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
@@ -2975,7 +3017,7 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_diff(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_diff(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file_a = req_str(args, "file_a")?;
     let file_b = req_str(args, "file_b")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
@@ -3016,7 +3058,7 @@ fn run_tile_tool_with_out(
     args: &Value,
     out_dir: &str,
     config: &McpServerConfig,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[file], config)?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -3072,17 +3114,18 @@ fn run_tile_tool_with_out(
         shx_dir,
         layers: layers_opt,
     })?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
+    serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing tile result: {e}")))
 }
 
-fn tool_cad_tile(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+fn tool_cad_tile(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let out_dir = opt_str(args, "out_dir")
         .or_else(|| opt_str(args, "out"))
-        .ok_or_else(|| "InvalidArgs: missing required string argument 'out_dir'".to_string())?;
+        .ok_or_else(|| CadError::invalid_args("missing required string argument 'out_dir'"))?;
     run_tile_tool_with_out(args, out_dir, config)
 }
 
-fn tool_cad_health(args: &Value) -> Result<Value, String> {
+fn tool_cad_health(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -3094,7 +3137,7 @@ fn tool_cad_health(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String> {
+fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, CadError> {
     let arr_val = if val.is_array() {
         val.clone()
     } else if let Some(n) = val.get("notes").filter(|v| v.is_array()) {
@@ -3102,17 +3145,22 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
     } else if let Some(a) = val.get("annotations").filter(|v| v.is_array()) {
         a.clone()
     } else {
-        return Err("InvalidArgs: expected JSON array or object with 'notes' array".to_string());
+        return Err(CadError::invalid_args(
+            "expected JSON array or object with 'notes' array",
+        ));
     };
     serde_json::from_value::<Vec<ReviewAnnotation>>(arr_val)
-        .map_err(|e| format!("InvalidArgs: invalid review annotation schema: {e}"))
+        .map_err(|e| CadError::invalid_args(format!("invalid review annotation schema: {e}")))
 }
 
 fn tool_cad_annotate(args: &Value, config: &McpServerConfig) -> Result<Value, output::ToolFailure> {
     let published = std::cell::Cell::new(false);
-    annotate_inner(args, config, &published).map_err(|m| output::ToolFailure {
-        message: m,
-        executed: Some(published.get()),
+    annotate_inner(args, config, &published).map_err(|err| {
+        let _ = err.classify();
+        output::ToolFailure {
+            message: err.to_string(),
+            executed: Some(published.get()),
+        }
     })
 }
 
@@ -3123,25 +3171,29 @@ fn annotate_inner(
     args: &Value,
     config: &McpServerConfig,
     published: &std::cell::Cell<bool>,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     let out = req_str(args, "out")?;
     let non_null_count = args
         .as_object()
         .map(|obj| obj.iter().filter(|(_, v)| !v.is_null()).count());
     if let Some(spec) = args.get("create").filter(|v| !v.is_null()) {
         if non_null_count != Some(2) {
-            return Err("InvalidArgs: create accepts only create and out, without a source file or review options".into());
+            return Err(CadError::invalid_args(
+                "create accepts only create and out, without a source file or review options",
+            ));
         }
         policy::validate_mcp_output_path(out, OutputTargetKind::File, &[], config)?;
-        return crate::drawing::create(spec, out);
+        return crate::drawing::create(spec, out).map_err(CadError::from);
     }
     let file = req_str(args, "file")?;
     if let Some(spec) = args.get("edit").filter(|v| !v.is_null()) {
         if non_null_count != Some(3) {
-            return Err("InvalidArgs: edit accepts only file, edit and out".into());
+            return Err(CadError::invalid_args(
+                "edit accepts only file, edit and out",
+            ));
         }
         policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-        return crate::drawing::edit(file, spec, out);
+        return crate::drawing::edit(file, spec, out).map_err(CadError::from);
     }
     policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
@@ -3159,15 +3211,18 @@ fn annotate_inner(
     }
     if let Some(nj) = opt_str(args, "notes_json") {
         let parsed: Value = if nj.starts_with('[') || nj.starts_with('{') {
-            serde_json::from_str(nj).map_err(|e| format!("InvalidArgs: invalid notes_json: {e}"))?
+            serde_json::from_str(nj)
+                .map_err(|e| CadError::invalid_args(format!("invalid notes_json: {e}")))?
         } else {
             if !Path::new(nj).exists() {
-                return Err(format!("FileNotFound: notes_json file does not exist: {nj}"));
+                return Err(CadError::file_not_found(format!(
+                    "notes_json file does not exist: {nj}"
+                )));
             }
             let raw = fs::read_to_string(nj)
-                .map_err(|e| format!("Failed reading notes_json '{nj}': {e}"))?;
+                .map_err(|e| CadError::runtime(format!("Failed reading notes_json '{nj}': {e}")))?;
             serde_json::from_str(&raw)
-                .map_err(|e| format!("InvalidArgs: invalid notes_json '{nj}': {e}"))?
+                .map_err(|e| CadError::invalid_args(format!("invalid notes_json '{nj}': {e}")))?
         };
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
@@ -3940,11 +3995,11 @@ mod tests {
         let bad_norm_args = json!({ "file": "dummy.dwg", "norm": "0.0,0.0,1.5,1.0" });
         let err = resolve_bbox_or_norm_cached(&bad_norm_args, "dummy.dwg", "auto", true).err();
         assert!(err
-            .as_deref()
-            .is_some_and(|m| m.contains("--norm expects normalized [0.0..1.0] fractions")));
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("--norm expects normalized [0.0..1.0] fractions")));
         assert_eq!(
-            classify_mcp_error(err.as_deref().unwrap_or("")),
-            "INVALID_BBOX"
+            err.as_ref().map(|e| e.classify().code),
+            Some("INVALID_BBOX")
         );
     }
 

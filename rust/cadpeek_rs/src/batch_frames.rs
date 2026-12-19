@@ -1118,7 +1118,7 @@ struct SubViewExtractionResult {
 fn extract_sub_views_in_frame(
     frame_id: usize,
     frame_bbox: [f64; 4],
-    entity_rows: &[(String, String, String, u16, f64, f64, f64, f64)],
+    entity_rows: &[crate::EntityRow],
     frame_texts: &[TextItem],
     frame_dims: &[&DimItem],
     exclude_boxes: &[[f64; 4]],
@@ -1154,8 +1154,14 @@ fn extract_sub_views_in_frame(
 
     let mut geom_boxes: Vec<([f64; 4], usize)> = Vec::new();
     let mut horiz_lines: Vec<[f64; 4]> = Vec::new();
-    for (_h, et, _ly, _aci, x0, y0, x1, y1) in entity_rows {
-        let (bx0, by0, bx1, by1) = (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1));
+    for row in entity_rows {
+        let et = &row.dxftype;
+        let (bx0, by0, bx1, by1) = (
+            row.xmin.min(row.xmax),
+            row.ymin.min(row.ymax),
+            row.xmin.max(row.xmax),
+            row.ymin.max(row.ymax),
+        );
         if bx1 < frame_bbox[0] - pad
             || bx0 > frame_bbox[2] + pad
             || by1 < frame_bbox[1] - pad
@@ -1895,7 +1901,7 @@ pub fn detect_frames_from_loaded(
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();
                 let aci = crate::entity_aci_rs(e, &layer_states);
-                canon_rows.push((h_hex, dt, ly, aci, eb.0, eb.1, eb.2, eb.3));
+                canon_rows.push(crate::EntityRow::from_bbox(h_hex, dt, ly, aci, eb));
             }
         }
         ci.entity_rows = canon_rows;
@@ -2200,8 +2206,9 @@ pub fn detect_frames_from_loaded(
                 let tol_y = fh * 0.02;
                 let mut h_ys: Vec<f64> = Vec::new();
                 let mut v_xs: Vec<f64> = Vec::new();
-                for (_, dt, _, _, ex0, ey0, ex1, ey1) in &inspect.entity_rows {
-                    let (ex0, ey0, ex1, ey1) = (*ex0, *ey0, *ex1, *ey1);
+                for row in &inspect.entity_rows {
+                    let dt = &row.dxftype;
+                    let (ex0, ey0, ex1, ey1) = (row.xmin, row.ymin, row.xmax, row.ymax);
                     if !matches!(dt.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE") {
                         continue;
                     }

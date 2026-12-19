@@ -2521,6 +2521,61 @@ pub struct PaperLayoutSummary {
     pub title_block_budget_capped: bool,
 }
 
+/// Compact R*Tree entity row: `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
+/// Serializes as an 8-element JSON tuple to preserve wire compatibility with `--include-entities`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityRow {
+    pub handle: String,
+    pub dxftype: String,
+    pub layer: String,
+    pub aci: u16,
+    pub xmin: f64,
+    pub ymin: f64,
+    pub xmax: f64,
+    pub ymax: f64,
+}
+
+impl EntityRow {
+    #[inline]
+    pub fn from_bbox(
+        handle: String,
+        dxftype: String,
+        layer: String,
+        aci: u16,
+        bbox: (f64, f64, f64, f64),
+    ) -> Self {
+        Self {
+            handle,
+            dxftype,
+            layer,
+            aci,
+            xmin: bbox.0,
+            ymin: bbox.1,
+            xmax: bbox.2,
+            ymax: bbox.3,
+        }
+    }
+}
+
+impl Serialize for EntityRow {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeTuple;
+        let mut tup = serializer.serialize_tuple(8)?;
+        tup.serialize_element(&self.handle)?;
+        tup.serialize_element(&self.dxftype)?;
+        tup.serialize_element(&self.layer)?;
+        tup.serialize_element(&self.aci)?;
+        tup.serialize_element(&self.xmin)?;
+        tup.serialize_element(&self.ymin)?;
+        tup.serialize_element(&self.xmax)?;
+        tup.serialize_element(&self.ymax)?;
+        tup.end()
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct InspectOutput {
     pub ok: bool,
@@ -2580,11 +2635,11 @@ pub struct InspectOutput {
     pub calibrated_scale: Option<CalibratedScale>,
     pub warning_counts: BTreeMap<String, usize>,
     pub warning_samples: BTreeMap<String, Vec<String>>,
-    /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
+    /// Compact R*Tree entity rows (serialized as 8-element JSON arrays when `--include-entities` is set).
     #[serde(skip_serializing)]
     pub entity_rows_total: usize,
     #[serde(skip_serializing)]
-    pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
+    pub entity_rows: Vec<EntityRow>,
     pub geodata: Option<tiles::GeoDataInfo>,
     pub diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo>,
     pub stitched_tables: Vec<advanced_tables::StitchedTableItem>,

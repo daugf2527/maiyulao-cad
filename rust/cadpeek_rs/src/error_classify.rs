@@ -266,6 +266,51 @@ impl CadError {
         Self::InvalidArgs(msg.into())
     }
 
+    pub fn invalid_format(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("InvalidFormat:") {
+            Self::InvalidArgs(msg)
+        } else {
+            Self::InvalidArgs(format!("InvalidFormat: {msg}"))
+        }
+    }
+
+    pub fn invalid_point(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("InvalidPoint:") {
+            Self::InvalidArgs(msg)
+        } else {
+            Self::InvalidArgs(format!("InvalidPoint: {msg}"))
+        }
+    }
+
+    pub fn invalid_unit(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("InvalidUnit:") {
+            Self::InvalidArgs(msg)
+        } else {
+            Self::InvalidArgs(format!("InvalidUnit: {msg}"))
+        }
+    }
+
+    pub fn invalid_scale(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("InvalidScale:") {
+            Self::InvalidArgs(msg)
+        } else {
+            Self::InvalidArgs(format!("InvalidScale: {msg}"))
+        }
+    }
+
+    pub fn invalid_gap_tol(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("InvalidGapTol:") {
+            Self::InvalidArgs(msg)
+        } else {
+            Self::InvalidArgs(format!("InvalidGapTol: {msg}"))
+        }
+    }
+
     pub fn empty_drawing(msg: impl Into<String>) -> Self {
         Self::EmptyDrawing(msg.into())
     }
@@ -599,6 +644,18 @@ impl From<CadError> for String {
     }
 }
 
+impl From<String> for CadError {
+    fn from(msg: String) -> Self {
+        Self::from_message(&msg)
+    }
+}
+
+impl From<&str> for CadError {
+    fn from(msg: &str) -> Self {
+        Self::from_message(msg)
+    }
+}
+
 fn has_invalid_bbox_prefix(trimmed: &str) -> bool {
     trimmed.starts_with("InvalidBBox:")
         || trimmed.starts_with("--norm expects")
@@ -694,128 +751,180 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
     CadError::from_message(msg).classify()
 }
 
-/// Validate `--domain` value for `audit`.
-pub fn validate_domain(raw: &str) -> Result<&'static str, String> {
+/// Validate `--domain` value for `audit`, returning a typed [`CadError`].
+pub fn validate_domain_typed(raw: &str) -> Result<&'static str, CadError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "core" => Ok("core"),
         "auto" => Ok("auto"),
         "aec" => Ok("aec"),
         "mcad" => Ok("mcad"),
-        other => Err(format!(
-            "InvalidArgs: invalid --domain '{other}' (expected core, auto, aec, or mcad)"
-        )),
+        other => Err(CadError::invalid_args(format!(
+            "invalid --domain '{other}' (expected core, auto, aec, or mcad)"
+        ))),
+    }
+}
+
+/// Validate `--domain` value for `audit`.
+pub fn validate_domain(raw: &str) -> Result<&'static str, String> {
+    validate_domain_typed(raw).map_err(String::from)
+}
+
+/// Validate `--theme` value across raster, PDF, SVG, tiles, frames, and diff redline outputs.
+pub fn validate_theme_typed(raw: &str) -> Result<(), CadError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "color" | "light" | "white" | "dark" | "black" | "bw" | "mono" | "monochrome"
+        | "grayscale" | "greyscale" => Ok(()),
+        other => Err(CadError::invalid_args(format!(
+            "invalid --theme '{other}' (expected color, light, dark, or bw)"
+        ))),
     }
 }
 
 /// Validate `--theme` value across raster, PDF, SVG, tiles, frames, and diff redline outputs.
 pub fn validate_theme(raw: &str) -> Result<(), String> {
+    validate_theme_typed(raw).map_err(String::from)
+}
+
+/// Validate `--cad-format` / `cad_format` (`dwg` | `dxf`), returning a typed [`CadError`].
+pub fn validate_cad_format_typed(raw: &str) -> Result<&'static str, CadError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "color" | "light" | "white" | "dark" | "black" | "bw" | "mono" | "monochrome"
-        | "grayscale" | "greyscale" => Ok(()),
-        other => Err(format!(
-            "InvalidArgs: invalid --theme '{other}' (expected color, light, dark, or bw)"
-        )),
+        "dwg" => Ok("dwg"),
+        "dxf" => Ok("dxf"),
+        _ => Err(CadError::invalid_args(format!(
+            "invalid 'cad_format' '{raw}' (expected 'dwg' or 'dxf')"
+        ))),
     }
 }
 
 /// Validate `--cad-format` / `cad_format` (`dwg` | `dxf`).
 pub fn validate_cad_format(raw: &str) -> Result<&'static str, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "dwg" => Ok("dwg"),
-        "dxf" => Ok("dxf"),
-        _ => Err(format!(
-            "InvalidArgs: invalid 'cad_format' '{raw}' (expected 'dwg' or 'dxf')"
-        )),
-    }
+    validate_cad_format_typed(raw).map_err(String::from)
 }
 
-/// Validate `--unit` / `unit` (`auto|mm|cm|m|in|ft`).
-pub fn validate_unit(raw: &str) -> Result<(), String> {
+/// Validate `--unit` / `unit` (`auto|mm|cm|m|in|ft`), returning a typed [`CadError`].
+pub fn validate_unit_typed(raw: &str) -> Result<(), CadError> {
     let u = raw.trim().to_ascii_lowercase();
     if u.is_empty()
         || (u != "auto"
             && cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit").is_none())
     {
-        return Err(format!(
-            "InvalidUnit: unsupported 'unit' '{raw}', expected auto|mm|cm|m|in|ft"
-        ));
+        return Err(CadError::invalid_unit(format!(
+            "unsupported 'unit' '{raw}', expected auto|mm|cm|m|in|ft"
+        )));
     }
     Ok(())
 }
 
-/// Validate `--scale` / `scale` (must be finite and > 0 when supplied).
-pub fn validate_scale(scale: Option<f64>) -> Result<Option<f64>, String> {
+/// Validate `--unit` / `unit` (`auto|mm|cm|m|in|ft`).
+pub fn validate_unit(raw: &str) -> Result<(), String> {
+    validate_unit_typed(raw).map_err(String::from)
+}
+
+/// Validate `--scale` / `scale` (must be finite and > 0 when supplied), returning a typed [`CadError`].
+pub fn validate_scale_typed(scale: Option<f64>) -> Result<Option<f64>, CadError> {
     if let Some(sc) = scale {
         if !sc.is_finite() || sc <= 0.0 {
-            return Err(format!(
-                "InvalidScale: 'scale' must be finite and > 0 (got {sc})"
-            ));
+            return Err(CadError::invalid_scale(format!(
+                "'scale' must be finite and > 0 (got {sc})"
+            )));
         }
     }
     Ok(scale)
 }
 
-/// Validate `--gap-tol` (must be finite and >= 0 when supplied).
-pub fn validate_gap_tol(gap_tol: Option<f64>) -> Result<Option<f64>, String> {
+/// Validate `--scale` / `scale` (must be finite and > 0 when supplied).
+pub fn validate_scale(scale: Option<f64>) -> Result<Option<f64>, String> {
+    validate_scale_typed(scale).map_err(String::from)
+}
+
+/// Validate `--gap-tol` (must be finite and >= 0 when supplied), returning a typed [`CadError`].
+pub fn validate_gap_tol_typed(gap_tol: Option<f64>) -> Result<Option<f64>, CadError> {
     if let Some(gt) = gap_tol {
         if !gt.is_finite() || gt < 0.0 {
-            return Err(format!(
-                "InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"
-            ));
+            return Err(CadError::invalid_gap_tol(format!(
+                "--gap-tol must be finite and >= 0 (got {gt})"
+            )));
         }
     }
     Ok(gap_tol)
 }
 
-/// Validate a finite non-negative floating-point option (`--tol`, `--min-area`, `--clash-tol`).
-pub fn validate_finite_nonneg(flag: &str, val: Option<f64>) -> Result<Option<f64>, String> {
+/// Validate `--gap-tol` (must be finite and >= 0 when supplied).
+pub fn validate_gap_tol(gap_tol: Option<f64>) -> Result<Option<f64>, String> {
+    validate_gap_tol_typed(gap_tol).map_err(String::from)
+}
+
+/// Validate a finite non-negative floating-point option (`--tol`, `--min-area`, `--clash-tol`), returning a typed [`CadError`].
+pub fn validate_finite_nonneg_typed(flag: &str, val: Option<f64>) -> Result<Option<f64>, CadError> {
     if let Some(v) = val {
         if !v.is_finite() || v < 0.0 {
-            return Err(format!(
-                "InvalidArgs: {flag} must be finite and >= 0 (got {v})"
-            ));
+            return Err(CadError::invalid_args(format!(
+                "{flag} must be finite and >= 0 (got {v})"
+            )));
         }
+    }
+    Ok(val)
+}
+
+/// Validate a finite non-negative floating-point option (`--tol`, `--min-area`, `--clash-tol`).
+pub fn validate_finite_nonneg(flag: &str, val: Option<f64>) -> Result<Option<f64>, String> {
+    validate_finite_nonneg_typed(flag, val).map_err(String::from)
+}
+
+/// Validate `--min-score` (must be finite and within [0.0, 1.0]), returning a typed [`CadError`].
+pub fn validate_min_score_typed(val: f64) -> Result<f64, CadError> {
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(CadError::invalid_args(format!(
+            "--min-score must be finite and in [0.0..1.0] (got {val})"
+        )));
     }
     Ok(val)
 }
 
 /// Validate `--min-score` (must be finite and within [0.0, 1.0]).
 pub fn validate_min_score(val: f64) -> Result<f64, String> {
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(format!(
-            "InvalidArgs: --min-score must be finite and in [0.0..1.0] (got {val})"
-        ));
-    }
-    Ok(val)
+    validate_min_score_typed(val).map_err(String::from)
 }
 
-/// Validate normalized `[0.0..1.0]` non-degenerate `--norm` bounds `(u0, v0, u1, v1)`.
-pub fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
+/// Validate normalized `[0.0..1.0]` non-degenerate `--norm` bounds `(u0, v0, u1, v1)`, returning a typed [`CadError`].
+pub fn validate_norm4_typed(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), CadError> {
     if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
         || !(0.0..=1.0).contains(&u0)
         || !(0.0..=1.0).contains(&v0)
         || !(0.0..=1.0).contains(&u1)
         || !(0.0..=1.0).contains(&v1)
     {
-        return Err(format!(
+        return Err(CadError::invalid_bbox(format!(
             "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
-        ));
+        )));
     }
     if u0 == u1 || v0 == v1 {
-        return Err(format!(
+        return Err(CadError::invalid_bbox(format!(
             "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
-        ));
+        )));
     }
     Ok(())
 }
 
-/// Validate a 4-tuple region bounding box `(x0, y0, x1, y1)` and normalize to `[xmin, ymin, xmax, ymax]`.
-pub fn validate_region_bbox(bb: (f64, f64, f64, f64)) -> Result<[f64; 4], String> {
+/// Validate normalized `[0.0..1.0]` non-degenerate `--norm` bounds `(u0, v0, u1, v1)`.
+pub fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
+    validate_norm4_typed(u0, v0, u1, v1).map_err(String::from)
+}
+
+/// Validate a 4-tuple region bounding box `(x0, y0, x1, y1)` and normalize to `[xmin, ymin, xmax, ymax]`, returning a typed [`CadError`].
+pub fn validate_region_bbox_typed(bb: (f64, f64, f64, f64)) -> Result<[f64; 4], CadError> {
     let (x0, y0, x1, y1) = bb;
     if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-        return Err("InvalidBBox: region_bbox coordinates must be finite".to_string());
+        return Err(CadError::invalid_bbox(
+            "region_bbox coordinates must be finite",
+        ));
     }
     Ok([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+/// Validate a 4-tuple region bounding box `(x0, y0, x1, y1)` and normalize to `[xmin, ymin, xmax, ymax]`.
+pub fn validate_region_bbox(bb: (f64, f64, f64, f64)) -> Result<[f64; 4], String> {
+    validate_region_bbox_typed(bb).map_err(String::from)
 }
 
 #[cfg(test)]
@@ -1028,5 +1137,43 @@ mod tests {
         assert!(validate_norm4(-0.1, 0.0, 1.0, 1.0).is_err());
         assert!(validate_norm4(0.5, 0.0, 0.5, 1.0).is_err());
         assert!(validate_region_bbox((f64::NAN, 0.0, 10.0, 10.0)).is_err());
+    }
+
+    #[test]
+    fn typed_validators_and_string_conversion() {
+        let fmt_err = CadError::invalid_format("bad format");
+        assert_eq!(fmt_err.code(), CadErrorCode::InvalidArgs);
+        assert_eq!(fmt_err.to_string(), "InvalidFormat: bad format");
+
+        let pt_err = CadError::invalid_point("expected x,y");
+        assert_eq!(pt_err.code(), CadErrorCode::InvalidArgs);
+        assert_eq!(pt_err.to_string(), "InvalidPoint: expected x,y");
+
+        let from_str: CadError = "FileNotFound: /missing.dwg".to_string().into();
+        assert_eq!(from_str.code(), CadErrorCode::FileNotFound);
+        assert_eq!(from_str.exit_code(), 1);
+
+        assert_eq!(
+            validate_theme_typed("neon").unwrap_err().code(),
+            CadErrorCode::InvalidArgs
+        );
+        assert_eq!(
+            validate_unit_typed("furlong").unwrap_err().code(),
+            CadErrorCode::InvalidArgs
+        );
+        assert!(validate_unit_typed("furlong")
+            .unwrap_err()
+            .to_string()
+            .starts_with("InvalidUnit:"));
+        assert_eq!(
+            validate_norm4_typed(0.5, 0.0, 0.5, 1.0).unwrap_err().code(),
+            CadErrorCode::InvalidBBox
+        );
+        assert_eq!(
+            validate_region_bbox_typed((f64::NAN, 0.0, 1.0, 1.0))
+                .unwrap_err()
+                .code(),
+            CadErrorCode::InvalidBBox
+        );
     }
 }

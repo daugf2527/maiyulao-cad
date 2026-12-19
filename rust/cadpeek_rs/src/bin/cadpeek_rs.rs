@@ -30,6 +30,7 @@ use _rust_core::command_dispatch::{
     RasterRenderOutput, RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest,
     SvgRenderRequest, TileRenderRequest,
 };
+use _rust_core::error_classify::CadError;
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
 use _rust_core::render::{load_font_bytes, render_file_ex, RenderOutcome};
@@ -1443,16 +1444,16 @@ AI AGENT NOTES:
     },
 }
 
-fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
+fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), CadError> {
     command_dispatch::parse_bbox4_str(s)
 }
 
 #[cfg(test)]
-fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
-    _rust_core::error_classify::validate_norm4(u0, v0, u1, v1)
+fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), CadError> {
+    _rust_core::error_classify::validate_norm4_typed(u0, v0, u1, v1)
 }
 
-fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, String> {
+fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, CadError> {
     command_dispatch::resolve_measure_norm_layout(file, layout).map(|(resolved, _)| resolved)
 }
 
@@ -1463,7 +1464,7 @@ fn resolve_bbox_or_norm_opts(
     bbox: Option<&str>,
     norm: Option<&str>,
     full_norm_unbounded: bool,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     let bb = bbox.map(parse_bbox4).transpose()?;
     let nm = norm.map(parse_bbox4).transpose()?;
     command_dispatch::resolve_bbox_or_norm_coords(
@@ -1562,7 +1563,7 @@ fn inspect_all_layouts_payload(
     req: &InspectRequest<'_>,
     cached: &_rust_core::CachedCadDoc,
     preview_out: Option<&RenderOutcome>,
-) -> Result<(InspectOutput, Value), String> {
+) -> Result<(InspectOutput, Value), CadError> {
     let (res0, top_obj) = command_dispatch::inspect_all_layouts_base(req, cached)?;
     Ok((
         res0,
@@ -2075,7 +2076,7 @@ fn execute_instances_cmd(
     execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
 }
 
-fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), String> {
+fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
     let res = command_dispatch::execute_stats(req)?;
     if json {
         print_json_pretty(&res)?;
@@ -2107,7 +2108,7 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), String> {
+fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError> {
     let res = command_dispatch::execute_loops(req)?;
     if json {
         print_json_pretty(&res)?;
@@ -2141,7 +2142,7 @@ fn execute_crop_cmd(
     req: &RasterRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     match command_dispatch::execute_raster_render(req)? {
         RasterRenderOutput::SplitFrames(res) => {
             if json {
@@ -2224,7 +2225,7 @@ fn execute_pdf_cmd(
     req: &PdfRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     match command_dispatch::execute_pdf_render(req)? {
         PdfRenderOutput::SplitFrames(res) => {
             if json {
@@ -2279,7 +2280,7 @@ fn execute_svg_cmd(
     req: &SvgRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     let res = command_dispatch::execute_svg_render(req)?;
     if json {
         let mut val = serde_json::to_value(&res)
@@ -2301,7 +2302,7 @@ fn execute_svg_cmd(
     Ok(())
 }
 
-fn execute_match_symbol_cmd(req: &MatchSymbolRequest<'_>, json: bool) -> Result<(), String> {
+fn execute_match_symbol_cmd(req: &MatchSymbolRequest<'_>, json: bool) -> Result<(), CadError> {
     let res = command_dispatch::execute_match_symbol(req)?.outcome;
     if json {
         print_json_pretty(&res)?;
@@ -2336,7 +2337,7 @@ fn execute_tile_cmd(
     req: &TileRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     let res = command_dispatch::execute_tile_render(req)?;
     if json {
         let mut val = serde_json::to_value(&res)
@@ -2377,7 +2378,7 @@ fn execute_tile_cmd(
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), CadError> {
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(ver_out) = format_top_level_version_args(&raw_args) {
         println!("{ver_out}");
@@ -2501,7 +2502,7 @@ fn run() -> Result<(), String> {
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }
-        Commands::Inspect(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
+        Commands::Inspect(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
             let InspectArgs {
                 file,
                 layout,
@@ -2967,7 +2968,7 @@ fn run() -> Result<(), String> {
             context,
             save_context,
             json,
-        } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
+        } => _rust_core::with_request_snapshot(&file, || -> Result<(), CadError> {
             let kinds = parse_csv_list(&entity_type);
             if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
                 let filters = source.is_some()
@@ -3001,7 +3002,8 @@ fn run() -> Result<(), String> {
                 // doc_id, so CLI, MCP and Python return the same JSON.
                 _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 let res = query(&file, key, &layout, filters)?;
-                return print_json_pretty(&res);
+                print_json_pretty(&res)?;
+                return Ok(());
             }
             let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
             let layers_parsed = parse_csv_list(&layer);
@@ -3031,14 +3033,16 @@ fn run() -> Result<(), String> {
                     obj.insert("snapshot_version".into(), json!(doc_id));
                 }
                 attach_agent_fields(&mut counts, Some(&doc_id));
-                return print_json_pretty(&counts);
+                print_json_pretty(&counts)?;
+                return Ok(());
             }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
                 let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 attach_agent_fields(&mut result, Some(&doc_id));
-                return print_json_pretty(&result);
+                print_json_pretty(&result)?;
+                return Ok(());
             }
             // Text output has no JSON finalization step, so an explicit cursor binding is
             // still checked before any work.
@@ -3420,7 +3424,7 @@ fn run() -> Result<(), String> {
                 json,
             )?;
         }
-        Commands::Measure(boxed) => _rust_core::with_measure_snapshot(&boxed.file.clone(), || -> Result<(), String> {
+        Commands::Measure(boxed) => _rust_core::with_measure_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
             let MeasureArgs {
                 file,
                 source,
@@ -3470,7 +3474,8 @@ fn run() -> Result<(), String> {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
                 attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                return print_json_pretty(&val);
+                print_json_pretty(&val)?;
+                return Ok(());
             }
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -3633,7 +3638,11 @@ fn run() -> Result<(), String> {
                     None
                 };
                 if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
-                    return std::io::stdout().lock().write_all(&bytes).map_err(|e| e.to_string());
+                    std::io::stdout()
+                        .lock()
+                        .write_all(&bytes)
+                        .map_err(|e| CadError::runtime(e.to_string()))?;
+                    return Ok(());
                 }
                 if let Some(mode) = only_canon {
                     let mut val = _rust_core::measure_only(
@@ -3645,7 +3654,8 @@ fn run() -> Result<(), String> {
                     }
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                    return print_json_pretty(&val);
+                    print_json_pretty(&val)?;
+                    return Ok(());
                 }
                 let attach_faces = |val: &mut Value, active: &str| -> Result<(), String> {
                     if line_faces || mixed_faces {
@@ -3806,7 +3816,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), String> {
+        Commands::Render(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
             let RenderArgs {
                 plot,
                 stb_layers,
@@ -3889,7 +3899,8 @@ fn run() -> Result<(), String> {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
                 attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
-                return print_json_pretty(&val);
+                print_json_pretty(&val)?;
+                return Ok(());
             }
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -4139,7 +4150,7 @@ fn run() -> Result<(), String> {
                 json,
             )?;
         }
-        Commands::Crop(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), String> {
+        Commands::Crop(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
             let CropArgs {
                 file,
                 out,
@@ -4185,7 +4196,7 @@ fn run() -> Result<(), String> {
             )?;
             Ok(())
         })?,
-        Commands::Pdf(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
+        Commands::Pdf(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
             let PdfArgs {
                 file,
                 out,
@@ -4368,7 +4379,7 @@ fn run() -> Result<(), String> {
             context,
             save_context,
             json,
-        } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
+        } => _rust_core::with_request_snapshot(&file, || -> Result<(), CadError> {
             command_dispatch::validate_audit_line_faces(&file, &layout, line_faces)?;
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -5004,7 +5015,7 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        Commands::Svg(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
+        Commands::Svg(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
             let SvgArgs {
                 file,
                 out,
@@ -5150,24 +5161,25 @@ fn main() -> ExitCode {
     let want_json = std::env::args().any(|a| a == "--json");
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let classified = _rust_core::error_classify::classify_error_message(&e);
+        Err(err) => {
+            let classified = err.classify();
+            let message = err.to_string();
             let error_code = classified.code;
             let hint = classified.hint;
             if want_json {
                 let envelope = json!({
                     "ok": false,
                     "error_code": error_code,
-                    "message": e,
+                    "message": message,
                     "hint": hint,
                 });
                 match serde_json::to_string_pretty(&envelope) {
                     Ok(s) => println!("{s}"),
-                    Err(ser_err) => eprintln!("error [{error_code}]: {e} (json serialize failed: {ser_err})"),
+                    Err(ser_err) => eprintln!("error [{error_code}]: {message} (json serialize failed: {ser_err})"),
                 }
-                eprintln!("error [{error_code}]: {e}");
+                eprintln!("error [{error_code}]: {message}");
             } else {
-                eprintln!("error: {e}");
+                eprintln!("error: {message}");
             }
             ExitCode::from(classified.exit_code)
         }
@@ -5543,11 +5555,11 @@ mod tests {
 
         let err_range = validate_norm4(-0.1, 0.0, 1.0, 1.0).err();
         assert!(err_range
-            .as_deref()
-            .is_some_and(|m| m.contains("--norm expects normalized [0.0..1.0] fractions")));
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("--norm expects normalized [0.0..1.0] fractions")));
         assert_eq!(
-            classify_error(err_range.as_deref().unwrap_or("")).0,
-            "INVALID_BBOX"
+            err_range.as_ref().map(|e| e.classify().code),
+            Some("INVALID_BBOX")
         );
         assert!(validate_norm4(0.0, 0.0, 1.1, 1.0).is_err());
         assert!(validate_norm4(f64::NAN, 0.0, 1.0, 1.0).is_err());

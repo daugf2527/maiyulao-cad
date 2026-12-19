@@ -959,8 +959,7 @@ pub(crate) fn is_strict_ratio_scale_bnf(v: &str) -> bool {
     av.is_finite() && bv.is_finite() && av > 0.0 && bv > 0.0 && av <= 100_000.0 && bv <= 1_000_000.0
 }
 
-/// Named replacement for the raw 7-tuple `(row, col, rowspan, colspan, area_ratio, max_height, text)`
-/// used when forwarding explicit title-block cells into unified candidate scoring.
+/// Structured title-block cell forwarded directly into unified candidate scoring.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TitleBlockGridCell {
     pub row: usize,
@@ -970,23 +969,6 @@ pub(crate) struct TitleBlockGridCell {
     pub area_ratio: f64,
     pub max_height: f64,
     pub text: String,
-}
-
-impl TitleBlockGridCell {
-    #[inline]
-    pub(crate) fn into_scoring_tuple(
-        self,
-    ) -> (usize, usize, usize, usize, f64, f64, String) {
-        (
-            self.row,
-            self.col,
-            self.rowspan,
-            self.colspan,
-            self.area_ratio,
-            self.max_height,
-            self.text,
-        )
-    }
 }
 
 struct TitleBlockScoreInputs<'a> {
@@ -1001,16 +983,10 @@ struct TitleBlockScoreInputs<'a> {
 }
 
 fn score_title_block_cells(input: &TitleBlockScoreInputs<'_>) -> Option<TitleCandidate> {
-    let tuples: Vec<(usize, usize, usize, usize, f64, f64, String)> = input
-        .cells
-        .iter()
-        .cloned()
-        .map(TitleBlockGridCell::into_scoring_tuple)
-        .collect();
     crate::score_title_block_candidate_unified(
         input.grid,
         None,
-        Some((&tuples, input.n_rows, input.n_cols)),
+        Some((input.cells, input.n_rows, input.n_cols)),
         input.tb_bbox,
         input.texts,
         input.captured_non_title,
@@ -3668,20 +3644,46 @@ mod tests {
     }
 
     #[test]
-    fn test_title_block_grid_cell_into_scoring_tuple() {
-        let cell = TitleBlockGridCell {
-            row: 2,
-            col: 1,
-            rowspan: 3,
-            colspan: 4,
-            area_ratio: 0.25,
-            max_height: 5.5,
-            text: "MAIN PLAN".to_string(),
-        };
-        assert_eq!(
-            cell.into_scoring_tuple(),
-            (2, 1, 3, 4, 0.25, 5.5, "MAIN PLAN".to_string())
-        );
+    fn test_title_block_grid_cell_unified_scoring() {
+        let cells = vec![
+            TitleBlockGridCell {
+                row: 0,
+                col: 0,
+                rowspan: 1,
+                colspan: 1,
+                area_ratio: 0.1,
+                max_height: 2.5,
+                text: "A-101".to_string(),
+            },
+            TitleBlockGridCell {
+                row: 2,
+                col: 1,
+                rowspan: 3,
+                colspan: 4,
+                area_ratio: 0.25,
+                max_height: 5.5,
+                text: "MAIN FLOOR PLAN".to_string(),
+            },
+        ];
+        let grid = vec![
+            vec!["A-101".to_string()],
+            vec!["".to_string()],
+            vec!["".to_string(), "MAIN FLOOR PLAN".to_string()],
+        ];
+        let empty = HashSet::new();
+        let cand = score_title_block_cells(&TitleBlockScoreInputs {
+            grid: &grid,
+            cells: &cells,
+            n_rows: 5,
+            n_cols: 5,
+            tb_bbox: [0.0, 0.0, 100.0, 50.0],
+            texts: &[],
+            captured_non_title: &empty,
+            use_domain_exclusions: false,
+        });
+        let cand = cand.expect("expected prominent title block cell candidate");
+        assert_eq!(cand.text, "MAIN FLOOR PLAN");
+        assert_eq!(cand.cell, [2, 1]);
     }
 
     #[test]

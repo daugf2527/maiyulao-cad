@@ -416,7 +416,9 @@ fn collect_block_annotations(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let sub = cad_kernel::as_insert(other).unwrap();
+                let Some(sub) = cad_kernel::as_insert(other) else {
+                    continue;
+                };
                 extract_block_insert_attribs(ctx, other, sub, &meta, parent_mat, frame, sink);
                 let sub_bp = cad_kernel::block_base_point(ctx.doc, &sub.block_name);
                 let local_clip = ctx.xclip_index.get(sub);
@@ -675,7 +677,9 @@ fn extract_active_layout_entities(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    continue;
+                };
                 extract_top_insert_attribs(ctx, other, ins, &h_hex_str, (aci, rgb), accum);
                 let bp = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
                 let local_clip = ctx.xclip_index.get(ins);
@@ -841,7 +845,9 @@ fn collect_paper_layouts_summary(
                     extract_table_entity(ctx, pe, tb, &placement, &mut tsink);
                 }
                 other if cad_kernel::is_insert(other) => {
-                    let ins = cad_kernel::as_insert(other).unwrap();
+                    let Some(ins) = cad_kernel::as_insert(other) else {
+                        continue;
+                    };
                     extract_paperspace_insert_attribs(
                         ctx,
                         other,
@@ -1152,11 +1158,7 @@ fn inspect_with_rows(
         None => None,
     };
 
-    let entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> = accum
-        .entity_rows
-        .into_iter()
-        .map(EntityRow::into_tuple)
-        .collect();
+    let entity_rows = accum.entity_rows;
 
     crate::cache_version::check_cancelled()?;
     Ok(InspectOutput {
@@ -2960,19 +2962,14 @@ mod tests {
             7,
             (-1.5, 2.5, 10.0, 20.0),
         );
-        let tup = row.into_tuple();
+        assert_eq!(row.handle, "1A2B");
+        assert_eq!(row.dxftype, "LINE");
+        assert_eq!(row.layer, "WALL");
+        assert_eq!(row.aci, 7);
+        assert_eq!((row.xmin, row.ymin, row.xmax, row.ymax), (-1.5, 2.5, 10.0, 20.0));
         assert_eq!(
-            tup,
-            (
-                "1A2B".to_string(),
-                "LINE".to_string(),
-                "WALL".to_string(),
-                7u16,
-                -1.5,
-                2.5,
-                10.0,
-                20.0
-            )
+            serde_json::to_value(&row).unwrap(),
+            serde_json::json!(["1A2B", "LINE", "WALL", 7, -1.5, 2.5, 10.0, 20.0])
         );
     }
 

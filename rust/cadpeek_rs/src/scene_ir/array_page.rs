@@ -123,8 +123,8 @@ pub(super) fn plan(
             if to > from {
                 let cells = grid_cells(g.ins, g.base).ok_or("Invalid grid")?;
                 selected
-                    .get_mut(&g.ins.common.handle)
-                    .unwrap()
+                    .entry(g.ins.common.handle)
+                    .or_default()
                     .extend(cells.skip(from).take(to - from));
             }
             at += g.count;
@@ -172,8 +172,8 @@ pub(super) fn plan(
         for r in &ranks[start..end] {
             let g = &grids[r.grid];
             selected
-                .get_mut(&g.ins.common.handle)
-                .unwrap()
+                .entry(g.ins.common.handle)
+                .or_default()
                 .push(InsertCellSe3::new(g.ins, g.base, None, r.row, r.col));
         }
     }

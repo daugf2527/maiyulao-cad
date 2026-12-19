@@ -104,54 +104,7 @@ pub(crate) fn resolve_primary_style_font<'a>(
         .unwrap_or("")
 }
 
-/// Named replacement for the raw 8-tuple entity row `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct EntityRow {
-    pub handle: String,
-    pub dxftype: String,
-    pub layer: String,
-    pub aci: u16,
-    pub xmin: f64,
-    pub ymin: f64,
-    pub xmax: f64,
-    pub ymax: f64,
-}
-
-impl EntityRow {
-    #[inline]
-    pub(crate) fn from_bbox(
-        handle: String,
-        dxftype: String,
-        layer: String,
-        aci: u16,
-        bbox: (f64, f64, f64, f64),
-    ) -> Self {
-        Self {
-            handle,
-            dxftype,
-            layer,
-            aci,
-            xmin: bbox.0,
-            ymin: bbox.1,
-            xmax: bbox.2,
-            ymax: bbox.3,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn into_tuple(self) -> (String, String, String, u16, f64, f64, f64, f64) {
-        (
-            self.handle,
-            self.dxftype,
-            self.layer,
-            self.aci,
-            self.xmin,
-            self.ymin,
-            self.xmax,
-            self.ymax,
-        )
-    }
-}
+pub(crate) use crate::dimensions_scale::EntityRow;
 
 /// Unified read-only per-document view context shared across inspection stages.
 pub(crate) struct DocViewContext<'a> {
