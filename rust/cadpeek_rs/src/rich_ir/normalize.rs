@@ -453,27 +453,6 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
-/// Sample OCS bulge polyline vertices `(x, y, bulge)` into transformed 2D world coordinates.
-fn sample_ocs_bulge_world(
-    verts: impl ExactSizeIterator<Item = ([f64; 2], f64)>,
-    closed: bool,
-    normal: acadrust::types::Vector3,
-    elevation: f64,
-    px_scale: f64,
-    world: &Mat4,
-) -> Vec<[f64; 2]> {
-    let mut points = Vec::with_capacity(verts.len() + 8);
-    let axes = world.mul(&Mat4::from_ocs_arbitrary_axis(normal));
-    crate::curves::visit_placed_bulge_poly(
-        verts, closed, &axes,
-        |theta, r| ((r * theta * px_scale / 3.0).ceil() as usize).clamp(4, 48),
-        |[x, y]| {
-            points.push(axes.apply_xyz_xy(x, y, elevation).into());
-        },
-    );
-    points
-}
-
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
 /// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
 #[allow(clippy::too_many_arguments)]
@@ -2433,29 +2412,110 @@ impl<'a> RichBuildCtx<'a> {
             &lt_name,
             (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
         );
-        let handle_hex = || -> Option<String> {
-            if c.handle.is_null() {
-                None
-            } else {
-                Some(format!("{:X}", c.handle.value()))
-            }
+        let ctx = EmitCtx {
+            e,
+            c,
+            world,
+            mat,
+            mat_scale,
+            px_scale,
+            eff_layer,
+            eff_layer_lower,
+            parent_color,
+            eff_color,
+            lw_mm_x100,
+            lt_name,
+            alpha_u8,
+            style_id,
+            clip_id,
+            depth,
         };
 
         match e {
+            EntityType::Line(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_)
+            | EntityType::Polyline3D(_)
+            | EntityType::Polyline(_)
+            | EntityType::Spline(_)
+            | EntityType::MLine(_) => self.emit_linear_or_polyline(&ctx, stack),
+            EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
+                self.emit_conic_entity(&ctx)
+            }
+            EntityType::Solid(_)
+            | EntityType::Wipeout(_)
+            | EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_)
+            | EntityType::PolygonMesh(_)
+            | EntityType::Face3D(_)
+            | EntityType::Solid3D(_)
+            | EntityType::Region(_)
+            | EntityType::Surface(_)
+            | EntityType::Body(_) => self.emit_solid_or_surface(&ctx),
+            EntityType::Hatch(h) => self.emit_hatch_entity(h, &ctx),
+            EntityType::Leader(_) | EntityType::MultiLeader(_) => {
+                self.emit_leader_or_multileader(&ctx)
+            }
+            EntityType::Dimension(_) | EntityType::Table(_) => {
+                self.emit_dimension_or_table(&ctx, stack)
+            }
+            EntityType::Text(_)
+            | EntityType::MText(_)
+            | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_) => self.emit_text_or_attrib(&ctx),
+            EntityType::Tolerance(tol) => self.emit_tolerance_entity(tol, &ctx),
+            other if cad_kernel::is_insert(other) => {
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    self.emit_insert_entity(ins, &ctx, stack);
+                }
+            }
+            EntityType::Point(_)
+            | EntityType::Ray(_)
+            | EntityType::XLine(_)
+            | EntityType::Viewport(_)
+            | EntityType::RasterImage(_)
+            | EntityType::Ole2Frame(_)
+            | EntityType::Underlay(_)
+            | EntityType::Helix(_)
+            | EntityType::Shape(_)
+            | EntityType::Extended(_)
+            | EntityType::Unknown(_) => self.emit_misc_or_proxy(&ctx, stack),
+            _ => {}
+        }
+    }
+
+    fn emit_linear_or_polyline(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
+        let &EmitCtx {
+            e,
+            c,
+            world,
+            mat,
+            mat_scale,
+            px_scale,
+            eff_layer,
+            eff_color,
+            style_id,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
+        let lt_name = ctx.lt_name.as_str();
+        match e {
             EntityType::Line(l) => {
-                let p0 = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
-                let p1 = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+                let Some(line) = crate::entity_geom::polyline::extract_line(l, &world) else {
+                    return self.skip_entity(e, "nonfinite_projection");
+                };
                 if self.subpixel_cull
-                    && (p1.0 - p0.0).abs() * self.px_per_unit < 0.3
-                    && (p1.1 - p0.1).abs() * self.px_per_unit < 0.3
+                    && (line.end[0] - line.start[0]).abs() * self.px_per_unit < 0.3
+                    && (line.end[1] - line.start[1]).abs() * self.px_per_unit < 0.3
                 {
                     return self.skip_entity(e, "subpixel");
                 }
                 self.emit_polyline_with_linetype(
-                    vec![[p0.0, p0.1], [p1.0, p1.1]],
+                    vec![line.start, line.end],
                     false,
                     style_id,
-                    &lt_name,
+                    lt_name,
                     c.linetype_scale,
                     1.0,
                     0.0,
@@ -2466,12 +2526,16 @@ impl<'a> RichBuildCtx<'a> {
                 if lp.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
+                let Some(spec) = crate::entity_geom::polyline::extract_lwpolyline_plane(lp, &world)
+                else {
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
+                };
                 if lwpolyline_filled_vertex_width(lp).is_some() {
                     let wverts: Vec<(f64, f64, f64, f64)> = lp
                         .vertices
                         .iter()
                         .map(|v| {
-                            let (wx, wy) = world.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
+                            let (wx, wy) = spec.plane.apply_xy(v.location.x, v.location.y);
                             (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
                         })
                         .collect();
@@ -2504,14 +2568,8 @@ impl<'a> RichBuildCtx<'a> {
                     });
                     return;
                 }
-                let world_pts = sample_ocs_bulge_world(
-                    lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                    lp.is_closed,
-                    lp.normal,
-                    lp.elevation,
-                    px_scale,
-                    &world,
-                );
+                let world_pts =
+                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
                 let cw_world = if lp.constant_width > 1e-6 {
                     lp.constant_width * mat_scale
                 } else {
@@ -2521,7 +2579,7 @@ impl<'a> RichBuildCtx<'a> {
                     world_pts,
                     lp.is_closed,
                     style_id,
-                    &lt_name,
+                    lt_name,
                     c.linetype_scale,
                     1.0,
                     cw_world,
@@ -2532,20 +2590,16 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let closed = p.flags.is_closed();
-                let wpts = sample_ocs_bulge_world(
-                    p.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                    closed,
-                    p.normal,
-                    p.elevation,
-                    px_scale,
-                    &world,
-                );
+                let Some(spec) = crate::entity_geom::polyline::extract_polyline2d_plane(p, &world)
+                else {
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
+                };
+                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
                 self.emit_polyline_with_linetype(
                     wpts,
-                    closed,
+                    spec.closed,
                     style_id,
-                    &lt_name,
+                    lt_name,
                     c.linetype_scale,
                     1.0,
                     0.0,
@@ -2553,22 +2607,14 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Polyline3D(p) => {
-                if p.vertices.len() < 2 {
+                let Some(poly) = crate::entity_geom::polyline::extract_polyline3d(p, &world) else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
-                }
-                let wpts: Vec<[f64; 2]> = p
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) = world.apply_xyz_xy(v.position.x, v.position.y, v.position.z);
-                        [wx, wy]
-                    })
-                    .collect();
+                };
                 self.emit_polyline_with_linetype(
-                    wpts,
-                    p.flags.closed,
+                    poly.points,
+                    poly.closed,
                     style_id,
-                    &lt_name,
+                    lt_name,
                     c.linetype_scale,
                     1.0,
                     0.0,
@@ -2591,94 +2637,7 @@ impl<'a> RichBuildCtx<'a> {
                     wpts,
                     p.flags.is_closed(),
                     style_id,
-                    &lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
-                );
-            }
-            EntityType::Circle(ci) => {
-                let r = ci.radius.abs();
-                let r_px = r * px_scale;
-                if self.subpixel_cull && r_px < 0.25 {
-                    return self.skip_entity(e, "subpixel");
-                }
-                let Some(arc) = world.project_circle(ci.center, ci.radius, ci.normal, 0., TAU) else {
-                    self.note_unsupported("CIRCLE");
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let sx = arc.u.0.hypot(arc.u.1);
-                let sy = arc.v.0.hypot(arc.v.1);
-                let scale_ref = sx.max(sy);
-                let dot = arc.u.0 * arc.v.0 + arc.u.1 * arc.v.1;
-                let uniform_scale = (sx - sy).abs() <= 1e-6 * scale_ref
-                    && dot.abs() <= 1e-6 * scale_ref * scale_ref;
-                let is_complex_lt = self.expand_complex_linetypes
-                    && self
-                        .complex_linetypes
-                        .get(&lt_name.to_ascii_lowercase())
-                        .map(|lt| linetype::is_complex_linetype(lt))
-                        .unwrap_or(false);
-                if uniform_scale && !is_complex_lt {
-                    self.primitives.push(RichPrimitive::Circle {
-                        center: arc.center.into(),
-                        radius: sx,
-                        style: style_id,
-                        width_mul: 1.0,
-                        force_solid: false,
-                        clip_id,
-                    });
-                } else {
-                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let pts = self.curves.samples(arc, steps, false);
-                    self.emit_polyline_with_linetype(
-                        pts,
-                        true,
-                        style_id,
-                        &lt_name,
-                        c.linetype_scale,
-                        1.0,
-                        0.0,
-                        clip_id,
-                    );
-                }
-            }
-            EntityType::Arc(ar) => {
-                let Some(arc) = world.project_circle(ar.center, ar.radius, ar.normal, ar.start_angle, ar.end_angle) else {
-                    self.note_unsupported("ARC");
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let arc_px = ar.radius.abs() * arc.sweep * px_scale;
-                if self.subpixel_cull && arc_px < 0.3 {
-                    return self.skip_entity(e, "subpixel");
-                }
-                let closed = arc.full();
-                let steps = ((arc_px / 3.0).ceil() as usize).clamp(if closed { 12 } else { 6 }, 72);
-                let pts = self.curves.samples(arc, steps, !closed);
-                self.emit_polyline_with_linetype(
-                    pts,
-                    closed,
-                    style_id,
-                    &lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
-                );
-            }
-            EntityType::Ellipse(el) => {
-                let Some(arc) = world.project_ellipse(el) else {
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
-                let steps = ((radius * arc.sweep * self.px_per_unit / 3.0).ceil() as usize).clamp(12, 72);
-                let pts = self.curves.samples(arc, steps, !arc.full());
-                self.emit_polyline_with_linetype(
-                    pts,
-                    arc.full(),
-                    style_id,
-                    &lt_name,
+                    lt_name,
                     c.linetype_scale,
                     1.0,
                     0.0,
@@ -2700,7 +2659,7 @@ impl<'a> RichBuildCtx<'a> {
                                 wpts,
                                 closed,
                                 style_id,
-                                &lt_name,
+                                lt_name,
                                 c.linetype_scale,
                                 1.0,
                                 0.0,
@@ -2718,7 +2677,7 @@ impl<'a> RichBuildCtx<'a> {
                             sub,
                             &world,
                             eff_color,
-                            &lt_name,
+                            lt_name,
                             eff_layer,
                             clip_id,
                             depth + 1,
@@ -2738,7 +2697,7 @@ impl<'a> RichBuildCtx<'a> {
                         wpts,
                         (ml.flags.bits() & 2) != 0,
                         style_id,
-                        &lt_name,
+                        lt_name,
                         c.linetype_scale,
                         1.0,
                         0.0,
@@ -2746,12 +2705,124 @@ impl<'a> RichBuildCtx<'a> {
                     );
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn emit_conic_entity(&mut self, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            c,
+            world,
+            px_scale,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let lt_name = ctx.lt_name.as_str();
+        match e {
+            EntityType::Circle(ci) => {
+                let r = ci.radius.abs();
+                let r_px = r * px_scale;
+                if self.subpixel_cull && r_px < 0.25 {
+                    return self.skip_entity(e, "subpixel");
+                }
+                let Some(ex) = crate::entity_geom::conic::extract_circle(ci, &world) else {
+                    self.note_unsupported("CIRCLE");
+                    return self.skip_entity(e, "invalid_conic");
+                };
+                let is_complex_lt = self.expand_complex_linetypes
+                    && self
+                        .complex_linetypes
+                        .get(&lt_name.to_ascii_lowercase())
+                        .map(|lt| linetype::is_complex_linetype(lt))
+                        .unwrap_or(false);
+                if ex.is_uniform_circle && !is_complex_lt {
+                    self.primitives.push(RichPrimitive::Circle {
+                        center: ex.arc.center.into(),
+                        radius: ex.arc.u.0.hypot(ex.arc.u.1),
+                        style: style_id,
+                        width_mul: 1.0,
+                        force_solid: false,
+                        clip_id,
+                    });
+                } else {
+                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
+                    let pts = self.curves.samples(ex.arc, steps, false);
+                    self.emit_polyline_with_linetype(
+                        pts,
+                        true,
+                        style_id,
+                        lt_name,
+                        c.linetype_scale,
+                        1.0,
+                        0.0,
+                        clip_id,
+                    );
+                }
+            }
+            EntityType::Arc(ar) => {
+                let Some(ex) = crate::entity_geom::conic::extract_arc(ar, &world) else {
+                    self.note_unsupported("ARC");
+                    return self.skip_entity(e, "invalid_conic");
+                };
+                let arc_px = ar.radius.abs() * ex.arc.sweep * px_scale;
+                if self.subpixel_cull && arc_px < 0.3 {
+                    return self.skip_entity(e, "subpixel");
+                }
+                let steps =
+                    ((arc_px / 3.0).ceil() as usize).clamp(if ex.is_closed { 12 } else { 6 }, 72);
+                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+                self.emit_polyline_with_linetype(
+                    pts,
+                    ex.is_closed,
+                    style_id,
+                    lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Ellipse(el) => {
+                let Some(ex) = crate::entity_geom::conic::extract_ellipse(el, &world) else {
+                    return self.skip_entity(e, "invalid_conic");
+                };
+                let steps =
+                    ((ex.major_radius * ex.arc.sweep * self.px_per_unit / 3.0).ceil() as usize)
+                        .clamp(12, 72);
+                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+                self.emit_polyline_with_linetype(
+                    pts,
+                    ex.is_closed,
+                    style_id,
+                    lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_solid_or_surface(&mut self, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            world,
+            mat,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        match e {
             EntityType::Solid(so) => {
-                // AutoCAD SOLID uses bow-tie order: 1, 2, 4, 3
-                let corners = [so.first_corner, so.second_corner, so.fourth_corner, so.third_corner];
-                let ring = corners.into_iter().map(|p| world.apply_ocs_xy(so.normal, p.x, p.y, p.z).into()).collect();
+                let Some(poly) = crate::entity_geom::solid_mask::extract_solid(so, &world) else {
+                    return self.skip_entity(e, "nonfinite_projection");
+                };
                 self.primitives.push(RichPrimitive::FilledContours {
-                    contours: vec![ring],
+                    contours: vec![poly.points],
                     fill_rule: RichFillRule::EvenOdd,
                     use_fill_palette: true,
                     alpha_override: None,
@@ -2760,10 +2831,36 @@ impl<'a> RichBuildCtx<'a> {
                     clip_id,
                 });
             }
+            EntityType::Wipeout(w) => {
+                if let Some(poly) = crate::entity_geom::solid_mask::extract_wipeout(w, &world) {
+                    self.primitives.push(RichPrimitive::WipeoutMask {
+                        polygon: poly.points,
+                        style: style_id,
+                        clip_id,
+                    });
+                } else {
+                    self.skip_entity(e, "invalid_mask_boundary");
+                }
+            }
+            EntityType::Face3D(face) => {
+                let segments = crate::entity_geom::solid_mask::extract_face3d_edges(face, &world);
+                if !segments.is_empty() {
+                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
+                        crate::rich_ir::StrokeSegmentsData {
+                            segments,
+                            style: style_id,
+                            width_mul: 1.0,
+                            force_solid: false,
+                            hatch_clip_loops: None,
+                            hatch_tiling: None,
+                            clip_id,
+                        },
+                    )));
+                }
+            }
             EntityType::Mesh(_)
             | EntityType::PolyfaceMesh(_)
-            | EntityType::PolygonMesh(_)
-            | EntityType::Face3D(_) => {
+            | EntityType::PolygonMesh(_) => {
                 let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
                 if !edges.is_empty() {
                     let segments: Vec<([f64; 2], [f64; 2])> = edges
@@ -2774,18 +2871,70 @@ impl<'a> RichBuildCtx<'a> {
                             ([wa.0, wa.1], [wb.0, wb.1])
                         })
                         .collect();
-                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
-                        segments,
-                        style: style_id,
-                        width_mul: 1.0,
-                        force_solid: false,
-                        hatch_clip_loops: None,
-                        hatch_tiling: None,
-                        clip_id,
-                    })));
+                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
+                        crate::rich_ir::StrokeSegmentsData {
+                            segments,
+                            style: style_id,
+                            width_mul: 1.0,
+                            force_solid: false,
+                            hatch_clip_loops: None,
+                            hatch_tiling: None,
+                            clip_id,
+                        },
+                    )));
                 }
             }
-            EntityType::Hatch(h) => {
+            EntityType::Solid3D(_)
+            | EntityType::Region(_)
+            | EntityType::Surface(_)
+            | EntityType::Body(_) => {
+                let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
+                if exploded.is_empty() {
+                    self.note_unsupported("3DSOLID");
+                } else {
+                    self.exploded_fallbacks += 1;
+                    let camera = explode_bridge::OrthoCamera3D::from_linear_transform(&world);
+                    for sub in &exploded {
+                        for (mut wpts, closed) in
+                            explode_bridge::project_exploded_entity_2d(sub, &camera)
+                        {
+                            for p in &mut wpts {
+                                p[0] += mat.tx;
+                                p[1] += mat.ty;
+                            }
+                            if wpts.len() >= 2 {
+                                self.primitives.push(RichPrimitive::StrokePolyline {
+                                    pts: wpts,
+                                    closed,
+                                    style: style_id,
+                                    width_mul: 1.0,
+                                    constant_width_world: 0.0,
+                                    force_solid: false,
+                                    explicit_dash_px: None,
+                                    clip_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_hatch_entity(&mut self, h: &acadrust::entities::Hatch, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            world,
+            eff_layer,
+            parent_color,
+            lw_mm_x100,
+            alpha_u8,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let eff_layer_lower = ctx.eff_layer_lower.as_str();
                 if self.subpixel_cull && h.paths.len() > 2048 {
                     return self.skip_entity(e, "hatch_path_limit");
                 }
@@ -3018,18 +3167,24 @@ impl<'a> RichBuildCtx<'a> {
                         });
                     }
                 }
-            }
+    }
+
+    fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            world,
+            mat,
+            mat_scale,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let handle_hex = || ctx.handle_hex();
+        match e {
             EntityType::Leader(ld) => {
-                if ld.vertices.len() >= 2 {
-                    // DXF LEADER group 10/20/30 vertices are WCS (consistent with scene_ir.rs).
-                    let wpts: Vec<[f64; 2]> = ld
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) = mat.apply(v.x, v.y);
-                            [wx, wy]
-                        })
-                        .collect();
+                if let Some(poly) =
+                    crate::entity_geom::polyline::extract_leader_polyline(ld, &world)
+                {
                     if ld.arrow_enabled {
                         let size = self
                             .doc
@@ -3037,15 +3192,15 @@ impl<'a> RichBuildCtx<'a> {
                             .get(&ld.dimension_style)
                             .map_or(ld.arrow_size, |s| s.dimasz * s.dimscale);
                         self.emit_leader_head(
-                            wpts[0],
-                            wpts[1],
+                            poly.points[0],
+                            poly.points[1],
                             size * mat_scale,
                             style_id,
                             clip_id,
                         );
                     }
                     self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: wpts,
+                        pts: poly.points,
                         closed: false,
                         style: style_id,
                         width_mul: 1.0,
@@ -3125,6 +3280,27 @@ impl<'a> RichBuildCtx<'a> {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
+        let &EmitCtx {
+            e,
+            world,
+            mat,
+            mat_scale,
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            style_id,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
+        let lt_name = ctx.lt_name.as_str();
+        let handle_hex = || ctx.handle_hex();
+        match e {
             EntityType::Dimension(d) => {
                 let base = d.base();
                 let bname = base.block_name.trim();
@@ -3325,6 +3501,27 @@ impl<'a> RichBuildCtx<'a> {
                     self.note_unsupported("ACAD_TABLE_EMPTY");
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn emit_text_or_attrib(&mut self, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            mat,
+            mat_scale,
+            eff_layer,
+            parent_color,
+            lw_mm_x100,
+            alpha_u8,
+            style_id,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
+        let eff_layer_lower = ctx.eff_layer_lower.as_str();
+        let handle_hex = || ctx.handle_hex();
+        match e {
             EntityType::Text(t) => {
                 let sfont = self.style_font_name(&t.style);
                 let field_txt = self.decode_ctx.resolve_entity_field_text(
@@ -3433,7 +3630,12 @@ impl<'a> RichBuildCtx<'a> {
                 let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
                 for (i, run) in layout.runs.into_iter().enumerate() {
                     let style = if let Some(color) = run.color() {
-                        let color = resolve_entity_color(color, &eff_layer_lower, eff_layer_states, parent_color);
+                        let ls = if self.vp_layer_overrides.is_empty() {
+                            &self.layer_states
+                        } else {
+                            &self.vp_layer_overrides
+                        };
+                        let color = resolve_entity_color(color, eff_layer_lower, ls, parent_color);
                         self.styles.intern_ref(eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
                     } else {
                         style_id
@@ -3620,7 +3822,19 @@ impl<'a> RichBuildCtx<'a> {
                     })));
                 }
             }
-            EntityType::Tolerance(tol) => {
+            _ => {}
+        }
+    }
+
+    fn emit_tolerance_entity(&mut self, tol: &acadrust::entities::Tolerance, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            mat,
+            mat_scale,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let handle_hex = || ctx.handle_hex();
                 let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
                 let base_rot = tol.direction.y.atan2(tol.direction.x);
                 let cr = base_rot.cos();
@@ -3943,71 +4157,27 @@ impl<'a> RichBuildCtx<'a> {
                         })));
                     }
                 }
-            }
-            EntityType::Point(pt) => {
-                let (wx, wy) = mat.apply(pt.location.x, pt.location.y);
-                self.primitives.push(RichPrimitive::PointMarker {
-                    pos: [wx, wy],
-                    style: style_id,
-                    clip_id,
-                });
-            }
-            EntityType::Ray(r) => {
-                let dlen = r.direction.x.hypot(r.direction.y);
-                if dlen > 1e-9 {
-                    let span = self.view_span_world;
-                    let p0 = mat.apply(r.base_point.x, r.base_point.y);
-                    let p1 = mat.apply(
-                        r.base_point.x + (r.direction.x / dlen) * span,
-                        r.base_point.y + (r.direction.y / dlen) * span,
-                    );
-                    self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
-                        closed: false,
-                        style: style_id,
-                        width_mul: 0.75,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id,
-                    });
-                }
-            }
-            EntityType::XLine(xl) => {
-                let dlen = xl.direction.x.hypot(xl.direction.y);
-                if dlen > 1e-9 {
-                    let span = self.view_span_world;
-                    let ux = xl.direction.x / dlen;
-                    let uy = xl.direction.y / dlen;
-                    let p0 = mat.apply(xl.base_point.x - ux * span, xl.base_point.y - uy * span);
-                    let p1 = mat.apply(xl.base_point.x + ux * span, xl.base_point.y + uy * span);
-                    self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
-                        closed: false,
-                        style: style_id,
-                        width_mul: 0.75,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id,
-                    });
-                }
-            }
-            EntityType::Wipeout(w) => {
-                let verts = w.world_boundary_vertices();
-                if verts.len() >= 3 {
-                    let polygon = crate::scene_ir::project_mask(&world, &verts);
-                    self.primitives.push(RichPrimitive::WipeoutMask {
-                        polygon,
-                        style: style_id,
-                        clip_id,
-                    });
-                } else {
-                    self.skip_entity(e, "invalid_mask_boundary");
-                }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+    }
+
+    fn emit_insert_entity(
+        &mut self,
+        ins: &acadrust::entities::Insert,
+        ctx: &EmitCtx<'_>,
+        stack: &mut Vec<String>,
+    ) {
+        let &EmitCtx {
+            e,
+            world,
+            mat,
+            mat_scale,
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
+        let lt_name = ctx.lt_name.as_str();
                 let clip_base = self.xclip_index.get(ins)
                     .map(|_| cad_kernel::block_base_point(self.doc, &ins.block_name));
 
@@ -4195,37 +4365,73 @@ impl<'a> RichBuildCtx<'a> {
                 if trace_attr {
                     self.trace_path.pop();
                 }
+    }
+
+    fn emit_misc_or_proxy(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
+        let &EmitCtx {
+            e,
+            c,
+            world,
+            mat,
+            mat_scale,
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            style_id,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
+        let lt_name = ctx.lt_name.as_str();
+        let handle_hex = || ctx.handle_hex();
+        match e {
+            EntityType::Point(pt) => {
+                let (wx, wy) = mat.apply(pt.location.x, pt.location.y);
+                self.primitives.push(RichPrimitive::PointMarker {
+                    pos: [wx, wy],
+                    style: style_id,
+                    clip_id,
+                });
             }
-            EntityType::Solid3D(_)
-            | EntityType::Region(_)
-            | EntityType::Surface(_)
-            | EntityType::Body(_) => {
-                let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
-                if exploded.is_empty() {
-                    self.note_unsupported("3DSOLID");
-                } else {
-                    self.exploded_fallbacks += 1;
-                    let camera = explode_bridge::OrthoCamera3D::from_linear_transform(&world);
-                    for sub in &exploded {
-                        for (mut wpts, closed) in explode_bridge::project_exploded_entity_2d(sub, &camera) {
-                            for p in &mut wpts {
-                                p[0] += mat.tx;
-                                p[1] += mat.ty;
-                            }
-                            if wpts.len() >= 2 {
-                                self.primitives.push(RichPrimitive::StrokePolyline {
-                                    pts: wpts,
-                                    closed,
-                                    style: style_id,
-                                    width_mul: 1.0,
-                                    constant_width_world: 0.0,
-                                    force_solid: false,
-                                    explicit_dash_px: None,
-                                    clip_id,
-                                });
-                            }
-                        }
-                    }
+            EntityType::Ray(r) => {
+                let dlen = r.direction.x.hypot(r.direction.y);
+                if dlen > 1e-9 {
+                    let span = self.view_span_world;
+                    let p0 = mat.apply(r.base_point.x, r.base_point.y);
+                    let p1 = mat.apply(
+                        r.base_point.x + (r.direction.x / dlen) * span,
+                        r.base_point.y + (r.direction.y / dlen) * span,
+                    );
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
+                        closed: false,
+                        style: style_id,
+                        width_mul: 0.75,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::XLine(xl) => {
+                let dlen = xl.direction.x.hypot(xl.direction.y);
+                if dlen > 1e-9 {
+                    let span = self.view_span_world;
+                    let ux = xl.direction.x / dlen;
+                    let uy = xl.direction.y / dlen;
+                    let p0 = mat.apply(xl.base_point.x - ux * span, xl.base_point.y - uy * span);
+                    let p1 = mat.apply(xl.base_point.x + ux * span, xl.base_point.y + uy * span);
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
+                        closed: false,
+                        style: style_id,
+                        width_mul: 0.75,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
                 }
             }
             EntityType::Viewport(_) => {
@@ -4449,6 +4655,38 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Shared resolved per-entity context passed from `RichBuilder::emit_entity` to entity-cluster
+/// emitters so the dispatcher stays concise without re-resolving style/transform state.
+struct EmitCtx<'b> {
+    e: &'b EntityType,
+    c: &'b acadrust::entities::EntityCommon,
+    world: Mat4,
+    mat: Mat2D,
+    mat_scale: f64,
+    px_scale: f64,
+    eff_layer: &'b str,
+    eff_layer_lower: String,
+    parent_color: ResolvedColor,
+    eff_color: ResolvedColor,
+    lw_mm_x100: Option<u16>,
+    lt_name: String,
+    alpha_u8: u8,
+    style_id: StyleId,
+    clip_id: Option<u32>,
+    depth: usize,
+}
+
+impl EmitCtx<'_> {
+    #[inline]
+    fn handle_hex(&self) -> Option<String> {
+        if self.c.handle.is_null() {
+            None
+        } else {
+            Some(format!("{:X}", self.c.handle.value()))
         }
     }
 }

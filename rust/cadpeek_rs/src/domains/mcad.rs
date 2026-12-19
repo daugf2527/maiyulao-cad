@@ -419,10 +419,13 @@ fn parse_all_iso286_fits_with_spans(text: &str) -> Vec<(Iso286FitResult, (usize,
         if e_idx < bytes.len() && (bytes[e_idx].is_ascii_alphanumeric() || bytes[e_idx] == b'_') {
             continue;
         }
-        let Ok(nominal) = caps.get(1).unwrap().as_str().replace(',', ".").parse::<f64>() else {
+        let (Some(m1), Some(m2), Some(m3)) = (caps.get(1), caps.get(2), caps.get(3)) else {
             continue;
         };
-        let z1_str = format!("{}{}", caps.get(2).unwrap().as_str(), caps.get(3).unwrap().as_str());
+        let Ok(nominal) = m1.as_str().replace(',', ".").parse::<f64>() else {
+            continue;
+        };
+        let z1_str = format!("{}{}", m2.as_str(), m3.as_str());
         let Some(z1) = solve_iso286_zone(nominal, &z1_str) else {
             continue;
         };
@@ -949,9 +952,11 @@ fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
     });
     if let Some(re) = sym_re {
         if let Some(caps) = re.captures(txt) {
-            if let Ok(v) = caps.get(1).unwrap().as_str().parse::<f64>() {
-                if v > 0.0 && v < 100.0 {
-                    return Some((r4(v), r4(-v)));
+            if let Some(m1) = caps.get(1) {
+                if let Ok(v) = m1.as_str().parse::<f64>() {
+                    if v > 0.0 && v < 100.0 {
+                        return Some((r4(v), r4(-v)));
+                    }
                 }
             }
         }
@@ -1601,7 +1606,9 @@ pub fn extract_pmi_from_doc(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    return;
+                };
                 // Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`);
                 // block child recursion is handled by `cad_kernel::walk_entity_dag_with_mat4`.
                 for att in &ins.attributes {

@@ -1,0 +1,611 @@
+use acadrust::EntityType;
+use std::collections::HashSet;
+use std::path::Path;
+
+use super::context::DocViewContext;
+use super::{
+    build_text_rows_rs, dedup_and_stitch_texts_rs, extract_callout_clusters_rs,
+    extract_vertical_labels_rs, norm_coord, CalloutExclusions,
+};
+use crate::advanced_tables;
+use crate::dimensions_scale::{
+    detect_dominant_text_angle_with_samples, has_axis_aligned_outer_border, rot_bbox_aabb,
+    rotate_text_item_copy, CalloutClusterItem, DesignNoteBlock, GridTableItem, NativeTableItem,
+    TextRowItem, TitleBlockInfo, VerticalLabelItem,
+};
+use crate::doc_loader::entity_is_visible;
+use crate::fidelity_ext;
+use crate::geometry_core::{
+    compute_smart_bbox_rs, entity_bbox_rotated_indexed, is_finite_box, BBoxDict, TextItem,
+};
+use crate::rot_xy;
+use crate::scene_ir;
+use crate::titleblock_tables::{
+    extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_rs,
+};
+
+/// Result of shared WIPEOUT occlusion filtering & XREF text projection.
+pub(crate) struct WipeoutXrefResult {
+    pub occluded_entities_count: usize,
+    pub xref_cycle_cnt: usize,
+}
+
+/// Options for shared WIPEOUT occlusion filtering & XREF text projection.
+pub(crate) struct WipeoutXrefOpts<'a> {
+    pub host: &'a Path,
+    pub raw_layout: &'a str,
+    pub auto_rotate: bool,
+    pub include_occluded: bool,
+    pub policy: &'a fidelity_ext::XrefSandboxPolicy,
+}
+
+/// Apply single-source-of-truth WIPEOUT occlusion & XREF text projection shared with
+/// `NormalizedScene` (`P1-7`, `BOMB-4`, `P1-D`, Cut 2).
+pub(crate) fn apply_wipeout_and_xref_texts(
+    ctx: &DocViewContext<'_>,
+    opts: &WipeoutXrefOpts<'_>,
+    deps: &mut fidelity_ext::XrefDependencies,
+    texts: &mut Vec<TextItem>,
+) -> WipeoutXrefResult {
+    let mut occluded_entities_count = 0usize;
+    let mut xref_cycle_cnt = 0usize;
+    let xref_names_lower: HashSet<String> = ctx
+        .doc
+        .block_records
+        .iter()
+        .filter(|b| fidelity_ext::is_xref_block(b))
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
+
+    if !scene_ir::doc_has_any_wipeout_or_xref(ctx.doc) {
+        return WipeoutXrefResult {
+            occluded_entities_count,
+            xref_cycle_cnt,
+        };
+    }
+
+    if let Ok(scene) = scene_ir::build_normalized_scene_tracked(
+        ctx.doc,
+        opts.host,
+        opts.raw_layout,
+        opts.auto_rotate,
+        &[],
+        opts.policy,
+        deps,
+    ) {
+        occluded_entities_count = scene.occluded_entities_count;
+        xref_cycle_cnt = scene.xref_cycle_count();
+        if !opts.include_occluded && occluded_entities_count > 0 {
+            let occ_ents: Vec<&scene_ir::SceneEntity> = scene
+                .entities
+                .iter()
+                .filter(|e| e.occluded_by_wipeout && e.text.is_some())
+                .collect();
+            if !occ_ents.is_empty() {
+                texts.retain(|t| {
+                    let is_occ = occ_ents.iter().any(|oe| {
+                        let handle_match = match t.handle.as_deref() {
+                            Some(h) => h.eq_ignore_ascii_case(&oe.handle_hex),
+                            None => oe.text.as_deref() == Some(t.text.as_str()),
+                        };
+                        if !handle_match {
+                            return false;
+                        }
+                        let oe_span = (oe.bbox[2] - oe.bbox[0])
+                            .abs()
+                            .max((oe.bbox[3] - oe.bbox[1]).abs());
+                        let eps = oe_span.max(t.height.abs()).max(1e-9) * 0.05;
+                        if let Some(vb) = t.visual_bbox {
+                            vb[0] <= oe.bbox[2] + eps
+                                && vb[2] >= oe.bbox[0] - eps
+                                && vb[1] <= oe.bbox[3] + eps
+                                && vb[3] >= oe.bbox[1] - eps
+                        } else {
+                            let pad = oe_span.max(t.height.abs()).max(1e-9) * 0.25;
+                            (t.cx >= oe.bbox[0] - pad
+                                && t.cx <= oe.bbox[2] + pad
+                                && t.cy >= oe.bbox[1] - pad
+                                && t.cy <= oe.bbox[3] + pad)
+                                || (t.x >= oe.bbox[0] - pad
+                                    && t.x <= oe.bbox[2] + pad
+                                    && t.y >= oe.bbox[1] - pad
+                                    && t.y <= oe.bbox[3] + pad)
+                        }
+                    });
+                    !is_occ
+                });
+            }
+        }
+        if !xref_names_lower.is_empty() {
+            let any_text_filter: HashSet<String> =
+                std::iter::once("any_text".to_string()).collect();
+            for se in &scene.entities {
+                if !opts.include_occluded && se.occluded_by_wipeout {
+                    continue;
+                }
+                let from_xref = se
+                    .block_path
+                    .iter()
+                    .any(|bn| xref_names_lower.contains(&bn.to_ascii_lowercase()));
+                if !from_xref {
+                    continue;
+                }
+                let Some(ref raw_txt) = se.text else {
+                    continue;
+                };
+                let txt = raw_txt.trim();
+                if txt.is_empty() {
+                    continue;
+                }
+                if !crate::measure_search::entity_matches_type_filter_with_text(
+                    &se.etype,
+                    Some(txt),
+                    &any_text_filter,
+                ) {
+                    continue;
+                }
+                let (ax, ay) = se
+                    .points
+                    .first()
+                    .map(|p| (p[0], p[1]))
+                    .unwrap_or_else(|| {
+                        (
+                            0.5 * (se.bbox[0] + se.bbox[2]),
+                            0.5 * (se.bbox[1] + se.bbox[3]),
+                        )
+                    });
+                let cx = 0.5 * (se.bbox[0] + se.bbox[2]);
+                let cy = 0.5 * (se.bbox[1] + se.bbox[3]);
+                let h_upper = se.handle_hex.to_ascii_uppercase();
+                let visual_bbox =
+                    if is_finite_box((se.bbox[0], se.bbox[1], se.bbox[2], se.bbox[3])) {
+                        Some(se.bbox)
+                    } else {
+                        None
+                    };
+                texts.push(TextItem {
+                    x: ax,
+                    y: ay,
+                    cx,
+                    cy,
+                    text: txt.to_string(),
+                    etype: se.etype.clone(),
+                    layer: se.layer.clone(),
+                    aci: if se.aci == 0 { 7 } else { se.aci },
+                    rgb: se.rgb,
+                    height: norm_coord(se.height),
+                    handle: if h_upper.is_empty() {
+                        None
+                    } else {
+                        Some(h_upper)
+                    },
+                    visual_bbox,
+                });
+            }
+        }
+    }
+
+    WipeoutXrefResult {
+        occluded_entities_count,
+        xref_cycle_cnt,
+    }
+}
+
+/// Precomputed upright layout artifacts reused when an upright title block or outer border
+/// overrides dominant oblique text rotation.
+struct PrecomputedZeroLayout {
+    grid_tables: Vec<GridTableItem>,
+    grid_tables_total: usize,
+    grid_tables_truncated: bool,
+    grid_tables_skipped_reason: Option<String>,
+    title_block: Option<TitleBlockInfo>,
+}
+
+/// Named output struct replacing the 13-element tuple returned by layout semantic analysis.
+pub(crate) struct LayoutSemanticResult {
+    pub text_rows: Vec<TextRowItem>,
+    pub vertical_labels: Vec<VerticalLabelItem>,
+    pub grid_tables: Vec<GridTableItem>,
+    pub grid_tables_total: usize,
+    pub grid_tables_truncated: bool,
+    pub grid_tables_skipped_reason: Option<String>,
+    pub title_block: Option<TitleBlockInfo>,
+    pub design_notes: Vec<DesignNoteBlock>,
+    pub callout_clusters: Vec<CalloutClusterItem>,
+    pub ole_tables: Vec<advanced_tables::OleTableItem>,
+    pub pslg_budget_capped: bool,
+    pub layout_rot_rad: f64,
+    pub layout_canon_bbox: Option<BBoxDict>,
+    pub layout_canon_grid_bboxes: Vec<[f64; 4]>,
+    pub layout_canon_note_bboxes: Vec<[f64; 4]>,
+    pub layout_canon_tb_bbox: Option<[f64; 4]>,
+}
+
+/// Read-only inputs to layout semantic analysis.
+pub(crate) struct LayoutAnalysisInput<'a> {
+    pub raw_layout: &'a str,
+    pub ents: &'a [&'a EntityType],
+    pub visible_entities: usize,
+    pub lossless_texts: &'a [TextItem],
+    pub dedup_texts: &'a [TextItem],
+    pub native_tables: &'a [NativeTableItem],
+    pub bbox: Option<&'a BBoxDict>,
+}
+
+fn detect_guarded_layout_rotation(
+    ctx: &DocViewContext<'_>,
+    input: &LayoutAnalysisInput<'_>,
+    pslg_budget_capped: &mut bool,
+) -> (f64, Option<PrecomputedZeroLayout>) {
+    let layout_plot_info = crate::cad_protocol::extract_layout_plot_info(ctx.doc, input.raw_layout);
+    let (cand_rot_rad, angle_samples) = detect_dominant_text_angle_with_samples(
+        ctx.doc,
+        input.ents,
+        &ctx.layer_states,
+        ctx.rotation.do_rot,
+        ctx.rotation.ucs_deg,
+    );
+    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
+    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
+    let mut layout_rot_rad = if !input.raw_layout.eq_ignore_ascii_case("Model")
+        && layout_plot_info.as_ref().is_some_and(|pi| {
+            pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0
+        }) {
+        0.0
+    } else {
+        cand_rot_rad
+    };
+    let mut precomputed_zero_layout: Option<PrecomputedZeroLayout> = None;
+
+    if layout_rot_rad.abs() > 2.0_f64.to_radians() {
+        use std::f64::consts::{PI, TAU};
+        let upright_tol = 3.0_f64.to_radians();
+        let upright_w: usize = angle_samples
+            .iter()
+            .filter(|&&(_, _, ang, _)| {
+                let mut d = (ang + PI).rem_euclid(TAU) - PI;
+                if d < -PI {
+                    d += TAU;
+                }
+                d.abs() <= upright_tol
+            })
+            .map(|&(_, _, _, w)| w)
+            .sum();
+        if upright_w >= 6 {
+            let (z_gt, z_tot, z_trunc, z_skip) = extract_grid_tables_rs(
+                ctx.doc,
+                input.ents,
+                &ctx.layer_states,
+                input.dedup_texts,
+                input.native_tables,
+                input.bbox,
+                ctx.rotation.do_rot,
+                ctx.rotation.cos_a,
+                ctx.rotation.sin_a,
+            );
+            let z_tb = extract_title_block_layered_rs(
+                ctx.doc,
+                &ctx.decode_ctx,
+                input.ents,
+                &ctx.layer_states,
+                &ctx.text_style_fonts,
+                &ctx.blk_bboxes,
+                input.dedup_texts,
+                &z_gt,
+                input.native_tables,
+                input.bbox,
+                ctx.rotation.do_rot,
+                ctx.rotation.cos_a,
+                ctx.rotation.sin_a,
+                pslg_budget_capped,
+            );
+            let mut has_upright_tb = false;
+            if let Some(ref tb) = z_tb {
+                let text_bbox = tb.text_bbox();
+                let pad = ((text_bbox[2] - text_bbox[0])
+                    .max(text_bbox[3] - text_bbox[1])
+                    * 0.05)
+                    .max(1e-4);
+                let (mut tb_up, mut tb_tot) = (0usize, 0usize);
+                for &(sx, sy, ang, w) in &angle_samples {
+                    if sx >= text_bbox[0] - pad
+                        && sx <= text_bbox[2] + pad
+                        && sy >= text_bbox[1] - pad
+                        && sy <= text_bbox[3] + pad
+                    {
+                        tb_tot += w;
+                        let mut d = (ang + PI).rem_euclid(TAU) - PI;
+                        if d < -PI {
+                            d += TAU;
+                        }
+                        if d.abs() <= upright_tol {
+                            tb_up += w;
+                        }
+                    }
+                }
+                if tb_tot > 0 && tb_up * 2 >= tb_tot {
+                    has_upright_tb = true;
+                }
+            }
+            let rot_deg_mod90 = layout_rot_rad.to_degrees().abs().rem_euclid(90.0);
+            let is_oblique_angle = rot_deg_mod90 > 5.0 && rot_deg_mod90 < 85.0;
+            let has_upright_border = !has_upright_tb
+                && is_oblique_angle
+                && upright_w >= 12
+                && has_axis_aligned_outer_border(
+                    ctx.doc,
+                    input.ents,
+                    &ctx.layer_states,
+                    ctx.rotation.do_rot,
+                    ctx.rotation.cos_a,
+                    ctx.rotation.sin_a,
+                    input.bbox,
+                );
+            if has_upright_tb || has_upright_border {
+                crate::rule_telemetry::record_hit("layout.rotation_guarded_upright_frame");
+                layout_rot_rad = 0.0;
+                precomputed_zero_layout = Some(PrecomputedZeroLayout {
+                    grid_tables: z_gt,
+                    grid_tables_total: z_tot,
+                    grid_tables_truncated: z_trunc,
+                    grid_tables_skipped_reason: z_skip,
+                    title_block: z_tb,
+                });
+            }
+        }
+    }
+
+    (layout_rot_rad, precomputed_zero_layout)
+}
+
+/// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
+/// and callout clusters in either the canonical rotated frame or the upright layout frame.
+pub(crate) fn analyze_layout_semantics(
+    ctx: &DocViewContext<'_>,
+    input: &LayoutAnalysisInput<'_>,
+) -> Result<LayoutSemanticResult, String> {
+    crate::cache_version::check_cancelled()?;
+    let mut pslg_budget_capped = false;
+    let (layout_rot_rad, precomputed_zero_layout) =
+        detect_guarded_layout_rotation(ctx, input, &mut pslg_budget_capped);
+    let do_layout_rot = layout_rot_rad.abs() > 2.0_f64.to_radians();
+    if do_layout_rot {
+        crate::rule_telemetry::record_hit("layout.rotation_normalized");
+    }
+
+    let ole_tables =
+        advanced_tables::extract_ole_tables_for_layout_rs(ctx.doc, input.raw_layout, &ctx.layer_states);
+
+    if do_layout_rot {
+        let lcos = (-layout_rot_rad).cos();
+        let lsin = (-layout_rot_rad).sin();
+        let icos = layout_rot_rad.cos();
+        let isin = layout_rot_rad.sin();
+        let comb_rot = ctx.rotation.combined_with_layout_rot(layout_rot_rad);
+
+        let rot_raw_texts: Vec<TextItem> = input
+            .lossless_texts
+            .iter()
+            .map(|t| rotate_text_item_copy(t, lcos, lsin))
+            .collect();
+        let canon_texts = dedup_and_stitch_texts_rs(rot_raw_texts);
+        let canon_native_tables: Vec<NativeTableItem> = input
+            .native_tables
+            .iter()
+            .map(|nt| {
+                let mut c = nt.clone();
+                c.bbox = rot_bbox_aabb(nt.bbox, lcos, lsin);
+                c
+            })
+            .collect();
+        let canon_ole_tables: Vec<advanced_tables::OleTableItem> = ole_tables
+            .iter()
+            .map(|ot| {
+                let mut c = ot.clone();
+                c.bbox = rot_bbox_aabb(ot.bbox, lcos, lsin);
+                c
+            })
+            .collect();
+        let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
+            Vec::with_capacity(input.visible_entities.min(65536));
+        for &e in input.ents {
+            if !entity_is_visible(e, &ctx.layer_states) {
+                continue;
+            }
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                ctx.doc,
+                e,
+                &ctx.blk_bboxes,
+                Some(&ctx.xclip_index),
+                comb_rot.cos_a,
+                comb_rot.sin_a,
+                true,
+            ) {
+                canon_boxes.push(eb);
+            }
+        }
+        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
+
+        let mut text_rows = build_text_rows_rs(&canon_texts);
+        let mut vertical_labels = extract_vertical_labels_rs(&canon_texts);
+        let (mut grid_tables, grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason) =
+            extract_grid_tables_rs(
+                ctx.doc,
+                input.ents,
+                &ctx.layer_states,
+                &canon_texts,
+                &canon_native_tables,
+                canon_bbox.as_ref(),
+                true,
+                comb_rot.cos_a,
+                comb_rot.sin_a,
+            );
+        let mut title_block = extract_title_block_layered_rs(
+            ctx.doc,
+            &ctx.decode_ctx,
+            input.ents,
+            &ctx.layer_states,
+            &ctx.text_style_fonts,
+            &ctx.blk_bboxes,
+            &canon_texts,
+            &grid_tables,
+            &canon_native_tables,
+            canon_bbox.as_ref(),
+            true,
+            comb_rot.cos_a,
+            comb_rot.sin_a,
+            &mut pslg_budget_capped,
+        );
+        let mut design_notes = extract_design_notes_rs(
+            &canon_texts,
+            &grid_tables,
+            &canon_native_tables,
+            &canon_ole_tables,
+            title_block.as_ref(),
+        );
+        let mut callout_clusters = extract_callout_clusters_rs(
+            input.ents,
+            &ctx.layer_states,
+            &canon_texts,
+            &CalloutExclusions {
+                native_tables: &canon_native_tables,
+                grid_tables: &grid_tables,
+                title_block: title_block.as_ref(),
+                design_notes: &design_notes,
+            },
+            comb_rot,
+        );
+
+        let layout_canon_grid_bboxes: Vec<[f64; 4]> = grid_tables.iter().map(|g| g.bbox).collect();
+        let layout_canon_note_bboxes: Vec<[f64; 4]> = design_notes.iter().map(|n| n.bbox).collect();
+        let layout_canon_tb_bbox = title_block.as_ref().map(|t| t.bbox);
+
+        for row in &mut text_rows {
+            let (wx, wy) = rot_xy(row.x_min, row.y, icos, isin);
+            let (wx2, _) = rot_xy(row.x_max, row.y, icos, isin);
+            row.y = norm_coord(wy);
+            row.x_min = norm_coord(wx.min(wx2));
+            row.x_max = norm_coord(wx.max(wx2));
+        }
+        for v in &mut vertical_labels {
+            let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
+            v.x = norm_coord(wx);
+            v.y = norm_coord(wy);
+            v.bbox = rot_bbox_aabb(v.bbox, icos, isin);
+        }
+        for g in &mut grid_tables {
+            g.bbox = rot_bbox_aabb(g.bbox, icos, isin);
+        }
+        if let Some(ref mut t) = title_block {
+            t.bbox = rot_bbox_aabb(t.bbox, icos, isin);
+        }
+        for n in &mut design_notes {
+            n.bbox = rot_bbox_aabb(n.bbox, icos, isin);
+        }
+        for c in &mut callout_clusters {
+            let (wx, wy) = rot_xy(c.x, c.y, icos, isin);
+            c.x = norm_coord(wx);
+            c.y = norm_coord(wy);
+            c.bbox = rot_bbox_aabb(c.bbox, icos, isin);
+        }
+
+        return Ok(LayoutSemanticResult {
+            text_rows,
+            vertical_labels,
+            grid_tables,
+            grid_tables_total,
+            grid_tables_truncated,
+            grid_tables_skipped_reason,
+            title_block,
+            design_notes,
+            callout_clusters,
+            ole_tables,
+            pslg_budget_capped,
+            layout_rot_rad,
+            layout_canon_bbox: canon_bbox,
+            layout_canon_grid_bboxes,
+            layout_canon_note_bboxes,
+            layout_canon_tb_bbox,
+        });
+    }
+
+    let text_rows = build_text_rows_rs(input.dedup_texts);
+    let vertical_labels = extract_vertical_labels_rs(input.dedup_texts);
+    let (grid_tables, grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason, title_block) =
+        if let Some(pre) = precomputed_zero_layout {
+            (
+                pre.grid_tables,
+                pre.grid_tables_total,
+                pre.grid_tables_truncated,
+                pre.grid_tables_skipped_reason,
+                pre.title_block,
+            )
+        } else {
+            let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
+                ctx.doc,
+                input.ents,
+                &ctx.layer_states,
+                input.dedup_texts,
+                input.native_tables,
+                input.bbox,
+                ctx.rotation.do_rot,
+                ctx.rotation.cos_a,
+                ctx.rotation.sin_a,
+            );
+            let tb = extract_title_block_layered_rs(
+                ctx.doc,
+                &ctx.decode_ctx,
+                input.ents,
+                &ctx.layer_states,
+                &ctx.text_style_fonts,
+                &ctx.blk_bboxes,
+                input.dedup_texts,
+                &gt,
+                input.native_tables,
+                input.bbox,
+                ctx.rotation.do_rot,
+                ctx.rotation.cos_a,
+                ctx.rotation.sin_a,
+                &mut pslg_budget_capped,
+            );
+            (gt, gt_tot, gt_trunc, gt_skip, tb)
+        };
+    let design_notes = extract_design_notes_rs(
+        input.dedup_texts,
+        &grid_tables,
+        input.native_tables,
+        &ole_tables,
+        title_block.as_ref(),
+    );
+    let callout_clusters = extract_callout_clusters_rs(
+        input.ents,
+        &ctx.layer_states,
+        input.dedup_texts,
+        &CalloutExclusions {
+            native_tables: input.native_tables,
+            grid_tables: &grid_tables,
+            title_block: title_block.as_ref(),
+            design_notes: &design_notes,
+        },
+        ctx.rotation,
+    );
+
+    Ok(LayoutSemanticResult {
+        text_rows,
+        vertical_labels,
+        grid_tables,
+        grid_tables_total,
+        grid_tables_truncated,
+        grid_tables_skipped_reason,
+        title_block,
+        design_notes,
+        callout_clusters,
+        ole_tables,
+        pslg_budget_capped,
+        layout_rot_rad: 0.0,
+        layout_canon_bbox: None,
+        layout_canon_grid_bboxes: Vec::new(),
+        layout_canon_note_bboxes: Vec::new(),
+        layout_canon_tb_bbox: None,
+    })
+}

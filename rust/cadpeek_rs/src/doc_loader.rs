@@ -303,21 +303,19 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         {
             return (0, 0, None);
         }
-        match e {
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let (rows, cols, clamped) =
-                    cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
-                let reps = (rows as u64).saturating_mul(cols as u64);
-                let (per, inner_clamped, cycle_idx) =
-                    block_cost(doc, &ins.block_name, layer_states, depth, memo, stack, steps);
-                let cost = 1u64
-                    .saturating_add(reps.saturating_mul(per))
-                    .saturating_add(ins.attributes.len() as u64);
-                let clamped_total = usize::from(clamped).saturating_add(inner_clamped);
-                (cost, clamped_total, cycle_idx)
-            }
-            _ => (1, 0, None),
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            let (rows, cols, clamped) =
+                cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
+            let reps = (rows as u64).saturating_mul(cols as u64);
+            let (per, inner_clamped, cycle_idx) =
+                block_cost(doc, &ins.block_name, layer_states, depth, memo, stack, steps);
+            let cost = 1u64
+                .saturating_add(reps.saturating_mul(per))
+                .saturating_add(ins.attributes.len() as u64);
+            let clamped_total = usize::from(clamped).saturating_add(inner_clamped);
+            (cost, clamped_total, cycle_idx)
+        } else {
+            (1, 0, None)
         }
     }
     fn block_cost(

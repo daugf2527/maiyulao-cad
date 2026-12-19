@@ -406,17 +406,17 @@ pub fn extract_arrow_attributions_from_doc(
                                 }
                             }
                             if lp.is_closed && pts.len() >= 3 {
-                                let first = pts[0];
-                                let last = *pts.last().unwrap();
-                                if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
-                                    emit_shape(
-                                        top_handle,
-                                        top_layer,
-                                        targets,
-                                        nodes,
-                                        acc_bb,
-                                        TargetShape::Segment(last, first),
-                                    );
+                                if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                                    if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                        emit_shape(
+                                            top_handle,
+                                            top_layer,
+                                            targets,
+                                            nodes,
+                                            acc_bb,
+                                            TargetShape::Segment(last, first),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -441,17 +441,17 @@ pub fn extract_arrow_attributions_from_doc(
                                 }
                             }
                             if closed && pts.len() >= 3 {
-                                let first = pts[0];
-                                let last = *pts.last().unwrap();
-                                if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
-                                    emit_shape(
-                                        top_handle,
-                                        top_layer,
-                                        targets,
-                                        nodes,
-                                        acc_bb,
-                                        TargetShape::Segment(last, first),
-                                    );
+                                if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                                    if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                        emit_shape(
+                                            top_handle,
+                                            top_layer,
+                                            targets,
+                                            nodes,
+                                            acc_bb,
+                                            TargetShape::Segment(last, first),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -495,8 +495,7 @@ pub fn extract_arrow_attributions_from_doc(
                         let w_arc = crate::wcs_view::arc_wcs(a);
                         let r_w = w_arc.radius * 0.5 * (col_x + col_y);
                         if r_w > geom_eps {
-                            if uniform_pos && w_arc.wcs_angles.is_some() {
-                                let (w_sa, w_ea) = w_arc.wcs_angles.unwrap();
+                            if let Some((w_sa, w_ea)) = w_arc.wcs_angles.filter(|_| uniform_pos) {
                                 let center = xf_pt(w_arc.center[0], w_arc.center[1]);
                                 let extra_rot = mat_rot + if do_rot { rad } else { 0.0 };
                                 emit_shape(
@@ -597,17 +596,17 @@ pub fn extract_arrow_attributions_from_doc(
                         }
                     }
                     if lp.is_closed && pts.len() >= 3 {
-                        let first = pts[0];
-                        let last = *pts.last().unwrap();
-                        if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
-                            push_target(
-                                &mut targets,
-                                &mut target_nodes,
-                                &handle,
-                                etype,
-                                &layer,
-                                TargetShape::Segment(last, first),
-                            );
+                        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                            if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                push_target(
+                                    &mut targets,
+                                    &mut target_nodes,
+                                    &handle,
+                                    etype,
+                                    &layer,
+                                    TargetShape::Segment(last, first),
+                                );
+                            }
                         }
                     }
                 }
@@ -642,17 +641,17 @@ pub fn extract_arrow_attributions_from_doc(
                         }
                     }
                     if closed && pts.len() >= 3 {
-                        let first = pts[0];
-                        let last = *pts.last().unwrap();
-                        if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
-                            push_target(
-                                &mut targets,
-                                &mut target_nodes,
-                                &handle,
-                                etype,
-                                &layer,
-                                TargetShape::Segment(last, first),
-                            );
+                        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                            if (first[0] - last[0]).hypot(first[1] - last[1]) > geom_eps {
+                                push_target(
+                                    &mut targets,
+                                    &mut target_nodes,
+                                    &handle,
+                                    etype,
+                                    &layer,
+                                    TargetShape::Segment(last, first),
+                                );
+                            }
                         }
                     }
                 }
@@ -708,7 +707,9 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    continue;
+                };
                 // Recurse into INSERT block entities with canonical guard/base_point/layer-0
                 // rules and index their actual transformed boundary curves (never a filled BBox!).
                 let mut ins_acc_bb: Option<[f64; 4]> = None;
@@ -919,8 +920,9 @@ pub fn extract_arrow_attributions_from_doc(
 
     // 2. Native LEADER attributions
     for (handle, pts) in &native_leaders {
-        let first = pts[0];
-        let last = *pts.last().unwrap();
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+            continue;
+        };
         // Usually vertices[0] is arrowhead tip, vertices[last] is text tail.
         let near_last = texts
             .iter()

@@ -1380,16 +1380,19 @@ pub(crate) fn compute_scale_zones_for_loops(
         return Vec::new();
     }
     // Group samples into distinct `dimlfac` modes (5% gap)
-    let mut clusters: Vec<Vec<usize>> = vec![vec![sorted_idx[0]]];
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = vec![sorted_idx[0]];
+    let mut prev_val = samples[sorted_idx[0]].dimlfac;
     for &idx in sorted_idx.iter().skip(1) {
-        let prev_val = samples[*clusters.last().unwrap().last().unwrap()].dimlfac;
         let cur_val = samples[idx].dimlfac;
         if (cur_val - prev_val) / prev_val.max(1e-12) > 0.05 {
-            clusters.push(vec![idx]);
+            clusters.push(std::mem::replace(&mut current, vec![idx]));
         } else {
-            clusters.last_mut().unwrap().push(idx);
+            current.push(idx);
         }
+        prev_val = cur_val;
     }
+    clusters.push(current);
     if clusters.len() < 2 {
         return Vec::new();
     }
@@ -2461,21 +2464,22 @@ pub fn detect_unit_mismatch_for_doc(
                     }
                 }
                 other if cad_kernel::is_insert(other) => {
-                    let ins = cad_kernel::as_insert(other).unwrap();
-                    for att in &ins.attributes {
-                        let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                        if att.flags.invisible
-                            || att.common.invisible
-                            || !layer_states
-                                .get(&att_ly.to_ascii_lowercase())
-                                .map(|ls| ls.visible)
-                                .unwrap_or(true)
-                        {
-                            continue;
-                        }
-                        let s = decode_ctx.decode_text(&att.value, "");
-                        if !s.is_empty() {
-                            snippets.push(s);
+                    if let Some(ins) = cad_kernel::as_insert(other) {
+                        for att in &ins.attributes {
+                            let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                            if att.flags.invisible
+                                || att.common.invisible
+                                || !layer_states
+                                    .get(&att_ly.to_ascii_lowercase())
+                                    .map(|ls| ls.visible)
+                                    .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            let s = decode_ctx.decode_text(&att.value, "");
+                            if !s.is_empty() {
+                                snippets.push(s);
+                            }
                         }
                     }
                 }
@@ -2892,16 +2896,17 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                     }
                 }
                 other if cad_kernel::is_insert(other) => {
-                    let ins = cad_kernel::as_insert(other).unwrap();
-                    for att in &ins.attributes {
-                        if att.flags.invisible || att.common.invisible {
-                            continue;
-                        }
-                        let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
-                        if w > 0 {
-                            if let Some(a) = dir_angle(att.rotation) {
-                                let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
-                                samples.push((ox, oy, a, w));
+                    if let Some(ins) = cad_kernel::as_insert(other) {
+                        for att in &ins.attributes {
+                            if att.flags.invisible || att.common.invisible {
+                                continue;
+                            }
+                            let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
+                            if w > 0 {
+                                if let Some(a) = dir_angle(att.rotation) {
+                                    let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
+                                    samples.push((ox, oy, a, w));
+                                }
                             }
                         }
                     }

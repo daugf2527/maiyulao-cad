@@ -7,28 +7,28 @@
 
 use crate::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
-    search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
+    search_dir_or_catalog_rs,
+};
+use crate::command_dispatch::{
+    self, canonical_measure_only, canonical_query_group, ContextOpts, InspectRequest, LoopsRequest,
+    MatchSymbolRequest, MeasureFlagSpec, PdfRenderOutput, PdfRenderRequest, QueryFlagSpec,
+    RasterRenderOutput, RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest,
+    SvgRenderRequest, TileRenderRequest,
 };
 use crate::domains::{
     attach_axis_locations_to_json, attach_axis_locations_with_grid,
     enrich_audit_json_with_domain_filtered_returning_grid,
 };
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop};
-use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_labels_opts, resolve_raster_out_path,
-};
+use crate::render::resolve_raster_out_path;
 use crate::scene_ir::{
     query_layouts_paged, QueryPage,
 };
-use crate::svg_labels::export_svg_with_font;
-use crate::symbol_match::match_symbol_file_paged_rs;
-use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
+use crate::tiles::{parse_gcp_arg, GcpPoint};
 use crate::v7_bridge;
 use crate::{
-    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output_scoped,
-    list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
-    truncate_json_array, CORE_VERSION,
+    list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs, truncate_json_array,
+    CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
 use serde_json::{json, Value};
@@ -976,21 +976,6 @@ fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) 
     Ok(())
 }
 
-// Match the MCP enum policy without changing case-sensitive drawing data or CLI flags.
-fn canonical_measure_only(value: &str) -> Option<&'static str> {
-    let value = value.trim();
-    ["blocks", "lengths"]
-        .into_iter()
-        .find(|mode| mode.eq_ignore_ascii_case(value))
-}
-
-fn canonical_query_group(value: &str) -> Option<&'static str> {
-    let value = value.trim();
-    ["layer", "type", "block_name"]
-        .into_iter()
-        .find(|group| group.eq_ignore_ascii_case(value))
-}
-
 fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), String> {
     let Some(obj) = args.as_object() else {
         return Ok(());
@@ -1002,11 +987,7 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
         crate::error_classify::validate_domain(s)?;
     }
     if let Some(s) = obj.get("cad_format").and_then(Value::as_str) {
-        if !matches!(s.trim().to_ascii_lowercase().as_str(), "dwg" | "dxf") {
-            return Err(format!(
-                "InvalidArgs: invalid 'cad_format' '{s}' (expected 'dwg' or 'dxf')"
-            ));
-        }
+        crate::error_classify::validate_cad_format(s)?;
     }
     if let Some(s) = obj.get("format").and_then(Value::as_str) {
         let low = s.trim().to_ascii_lowercase();
@@ -1033,14 +1014,7 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
         }
     }
     if let Some(s) = obj.get("unit").and_then(Value::as_str) {
-        let u = s.trim().to_ascii_lowercase();
-        if u.is_empty()
-            || (u != "auto" && cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit").is_none())
-        {
-            return Err(format!(
-                "InvalidUnit: unsupported 'unit' '{s}', expected auto|mm|cm|m|in|ft"
-            ));
-        }
+        crate::error_classify::validate_unit(s)?;
     }
     if let Some(s) = obj.get("only").and_then(Value::as_str) {
         if canonical_measure_only(s).is_none() {
@@ -1074,13 +1048,7 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
         }
     }
     if let Some(v) = obj.get("scale").filter(|v| !v.is_null()) {
-        if let Some(sc) = v.as_f64() {
-            if !sc.is_finite() || sc <= 0.0 {
-                return Err(format!(
-                    "InvalidScale: 'scale' must be finite and > 0 (got {sc})"
-                ));
-            }
-        }
+        crate::error_classify::validate_scale(v.as_f64())?;
     }
     Ok(())
 }
@@ -1350,6 +1318,7 @@ fn opt_bbox4(args: &Value, key: &str) -> Result<Option<(f64, f64, f64, f64)>, St
     }
 }
 
+#[cfg(test)]
 fn resolve_bbox_or_norm_cached(
     args: &Value,
     file: &str,
@@ -1366,40 +1335,14 @@ fn resolve_bbox_or_norm_cached_opts(
     auto_rotate: bool,
     full_norm_unbounded: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, String> {
-    if let Some(bb) = opt_bbox4(args, "bbox")? {
-        return Ok(Some(bb));
-    }
-    if let Some(n_val) = args.get("norm").filter(|v| !v.is_null()) {
-        let (u0, v0, u1, v1) = parse_bbox_value(n_val)?;
-        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
-            || !(0.0..=1.0).contains(&u0)
-            || !(0.0..=1.0).contains(&v0)
-            || !(0.0..=1.0).contains(&u1)
-            || !(0.0..=1.0).contains(&v1)
-        {
-            return Err(format!(
-                "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
-            ));
-        }
-        if u0 == u1 || v0 == v1 {
-            return Err(format!(
-                "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
-            ));
-        }
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
-            return Ok(None);
-        }
-        let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
-        return Ok(Some(crate::render::overview_window((xmin,ymin,xmax,ymax), [u0,v0,u1,v1])));
-    }
-    Ok(None)
+    command_dispatch::resolve_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        opt_bbox4(args, "bbox")?,
+        opt_bbox4(args, "norm")?,
+        full_norm_unbounded,
+    )
 }
 
 fn classify_mcp_error(msg: &str) -> &'static str {
@@ -1410,191 +1353,74 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 // 15 Consolidated High-Cohesion MCP Tool Implementations
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn inspect_single_layout_base_mcp_value(
-    file: &str,
-    cached: &crate::CachedCadDoc,
-    layout: &str,
-    single_layout: bool,
-    no_rotate: bool,
-    fields: Option<&str>,
-    full: bool,
-    max_texts: usize,
-    include_entities: bool,
-    include_occluded: bool,
-) -> Result<(Value, usize), String> {
-    let (res, frames) = inspect_for_output_scoped(
-        file, cached, layout, !no_rotate, include_occluded, fields, include_entities, single_layout,
-    )?;
-    let texts_len = res.texts.len();
-    let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-    if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
-        attach_frames_to_inspect_obj(obj, fr);
-    }
-    Ok((val, texts_len))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inspect_single_layout_mcp_value(
-    file: &str,
-    cached: &crate::CachedCadDoc,
-    layout: &str,
-    single_layout: bool,
-    no_rotate: bool,
-    fields: Option<&str>,
-    full: bool,
-    max_texts: usize,
-    include_entities: bool,
-    include_occluded: bool,
-    budget_tokens: Option<usize>,
-    sheet_set: Option<&str>,
-    source_file: Option<&Path>,
-    pack: &cad_plugin_api::RulePack,
-) -> Result<Value, String> {
-    let (mut val, texts_len) = inspect_single_layout_base_mcp_value(
-        file,
-        cached,
-        layout,
-        single_layout,
-        no_rotate,
-        fields,
-        full,
-        max_texts,
-        include_entities,
-        include_occluded,
-    )?;
-    let fields_set = v7_bridge::parse_fields_set(fields);
-    {
-        let snap = v7_bridge::summary_inputs(&val);
-        if let Some(obj) = val.as_object_mut() {
-            v7_bridge::attach_inspect_native_enrichments_with_opts(
-                obj,
-                &cached.doc,
-                texts_len,
-                fields_set.as_ref(),
-                Some(Path::new(file)),
-                sheet_set.map(Path::new),
-            );
-            v7_bridge::attach_elicitation_and_context(
-                obj,
-                VerbKind::Inspect,
-                &cached.doc,
-                Some(&snap),
-                None,
-                source_file,
-                pack,
-                fields_set.as_ref(),
-            );
-        }
-    }
-    if let Some(bt) = budget_tokens {
-        if let Some(obj) = val.as_object_mut() {
-            crate::apply_inspect_token_budget(obj, bt, file);
-        }
-    }
-    Ok(val)
-}
-
 fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
-    let layout = opt_str(args, "layout").unwrap_or("auto");
-    let no_rotate = opt_bool(args, "no_rotate", false);
-    let fields = opt_str(args, "fields");
-    let full = opt_bool(args, "full", false);
-    let max_texts = opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS);
-    let include_entities = opt_bool(args, "include_entities", false);
-    let include_occluded = opt_bool(args, "include_occluded", false);
-    let budget_tokens = args
-        .get("budget_tokens")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-        .filter(|&n| n > 0);
-    let sheet_set = opt_str(args, "sheet_set");
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
-    let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-
-    if v7_bridge::is_dst_path(Path::new(file)) {
-        let mut val = v7_bridge::inspect_dst_path(Path::new(file))?;
-        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("context_applied".into(), ctx_v);
-            }
-        }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-        crate::doc_identity::attach_agent_fields(&mut val, None);
-        return Ok(val);
-    }
-
-    if Path::new(file).is_dir() {
-        let default_out = Path::new(file)
-            .join(".cadpeek_catalog")
-            .to_string_lossy()
-            .into_owned();
-        let out_dir = opt_str(args, "out")
-            .or_else(|| opt_str(args, "out_dir"))
-            .unwrap_or(&default_out);
-        policy::validate_mcp_output_path(
-            out_dir,
-            OutputTargetKind::Directory,
-            &[file],
-            config,
-        )?;
-        let recursive = opt_bool(args, "recursive", true);
-        let max_files = args
+    let req = InspectRequest {
+        file,
+        layout: opt_str(args, "layout").unwrap_or("auto"),
+        auto_rotate: !opt_bool(args, "no_rotate", false),
+        fields: opt_str(args, "fields"),
+        full: opt_bool(args, "full", false),
+        include_entities: opt_bool(args, "include_entities", false),
+        include_occluded: opt_bool(args, "include_occluded", false),
+        max_texts: opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS),
+        budget_tokens: args
+            .get("budget_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .filter(|&n| n > 0),
+        sheet_set: opt_str(args, "sheet_set"),
+        out: opt_str(args, "out").or_else(|| opt_str(args, "out_dir")),
+        recursive: opt_bool(args, "recursive", true),
+        max_files: args
             .get("max_files")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
-        let t0 = std::time::Instant::now();
-        let mut batch_res =
-            crate::batch_frames::inspect_directory_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
-        batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
-        let mut val = serde_json::to_value(&batch_res)
-            .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
-        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("context_applied".into(), ctx_v);
-            }
+            .map(|n| n as usize),
+        preview: None,
+        ctx: ContextOpts {
+            context: context_arg.as_deref(),
+            save_context: opt_bool(args, "save_context", false),
+        },
+    };
+    req.validate()?;
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack_readonly(Path::new(req.file), req.ctx.context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+
+    match req.target_kind() {
+        command_dispatch::InspectTarget::SheetSetDst => {
+            let mut val = command_dispatch::execute_inspect_dst(&req, source_file.as_deref(), &pack)?;
+            crate::doc_identity::attach_agent_fields(&mut val, None);
+            return Ok(val);
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-        crate::doc_identity::attach_agent_fields(&mut val, None);
-        return Ok(val);
+        command_dispatch::InspectTarget::Directory => {
+            let out_dir = req.default_catalog_out_dir();
+            policy::validate_mcp_output_path(
+                &out_dir,
+                OutputTargetKind::Directory,
+                &[req.file],
+                config,
+            )?;
+            let (_, mut val) = command_dispatch::execute_inspect_directory(
+                &req,
+                &out_dir,
+                source_file.as_deref(),
+                &pack,
+            )?;
+            crate::doc_identity::attach_agent_fields(&mut val, None);
+            return Ok(val);
+        }
+        command_dispatch::InspectTarget::FileAllLayouts
+        | command_dispatch::InspectTarget::FileSingleLayout => {}
     }
 
-    crate::with_request_snapshot(file, || -> Result<Value, String> {
-        let cached = load_cad_doc_cached(file)?;
-        if layout.eq_ignore_ascii_case("all") {
-            let layout_names = crate::list_target_layouts_for_all(&cached.doc, &crate::build_layer_states(&cached.doc));
-            let mut layouts_inspected = Vec::with_capacity(layout_names.len());
-            let mut primary_texts_len = 0usize;
-            for (idx, lay) in layout_names.iter().enumerate() {
-                let (v, tlen) = inspect_single_layout_base_mcp_value(
-                    file,
-                    &cached,
-                    lay,
-                    false,
-                    no_rotate,
-                    fields,
-                    full,
-                    max_texts,
-                    include_entities,
-                    include_occluded,
-                )?;
-                if idx == 0 {
-                    primary_texts_len = tlen;
-                }
-                layouts_inspected.push(v);
-            }
-            let mut top_val = json!({
-                "ok": true,
-                "multi_layout": true,
-                "active_layout": "all",
-                "layout_count": layouts_inspected.len(),
-                "layouts_inspected": layouts_inspected,
-            });
-            let fields_set = v7_bridge::parse_fields_set(fields);
+    crate::with_request_snapshot(req.file, || -> Result<Value, String> {
+        let cached = load_cad_doc_cached(req.file)?;
+        if req.layout.eq_ignore_ascii_case("all") {
+            let (primary_res, mut top_val) =
+                command_dispatch::inspect_all_layouts_base(&req, &cached)?;
+            let fields_set = v7_bridge::parse_fields_set(req.fields);
             {
                 let snap = top_val
                     .get("layouts_inspected")
@@ -1606,10 +1432,10 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Str
                     v7_bridge::attach_inspect_native_enrichments_with_opts(
                         top_obj,
                         &cached.doc,
-                        primary_texts_len,
+                        primary_res.texts.len(),
                         fields_set.as_ref(),
-                        Some(Path::new(file)),
-                        sheet_set.map(Path::new),
+                        Some(Path::new(req.file)),
+                        req.sheet_set.map(Path::new),
                     );
                     v7_bridge::attach_elicitation_and_context(
                         top_obj,
@@ -1623,34 +1449,42 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Str
                     );
                 }
             }
-            if let Some(bt) = budget_tokens {
+            if let Some(bt) = req.budget_tokens {
                 if let Some(top_obj) = top_val.as_object_mut() {
-                    crate::apply_multi_layout_inspect_token_budget(top_obj, bt, file);
+                    crate::apply_multi_layout_inspect_token_budget(top_obj, bt, req.file);
                 }
             }
-            v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut top_val))?;
-            crate::doc_identity::attach_agent_fields(&mut top_val, crate::request_doc_id_or_derive(file).as_deref());
+            v7_bridge::finalize_saved_context_in_json(
+                Path::new(req.file),
+                &pack,
+                req.ctx.save_context,
+                Some(&mut top_val),
+            )?;
+            crate::doc_identity::attach_agent_fields(
+                &mut top_val,
+                crate::request_doc_id_or_derive(req.file).as_deref(),
+            );
             return Ok(top_val);
         }
 
-        let mut val = inspect_single_layout_mcp_value(
-            file,
+        let mut val = command_dispatch::inspect_single_layout_enriched(
+            &req,
             &cached,
-            layout,
+            req.layout,
             true,
-            no_rotate,
-            fields,
-            full,
-            max_texts,
-            include_entities,
-            include_occluded,
-            budget_tokens,
-            sheet_set,
             source_file.as_deref(),
             &pack,
         )?;
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        v7_bridge::finalize_saved_context_in_json(
+            Path::new(req.file),
+            &pack,
+            req.ctx.save_context,
+            Some(&mut val),
+        )?;
+        crate::doc_identity::attach_agent_fields(
+            &mut val,
+            crate::request_doc_id_or_derive(req.file).as_deref(),
+        );
         Ok(val)
     })
 }
@@ -1688,18 +1522,18 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, S
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let page = match_symbol_file_paged_rs(
+    let page = command_dispatch::execute_match_symbol(&MatchSymbolRequest {
         file,
-        [sample_bb.0, sample_bb.1, sample_bb.2, sample_bb.3],
+        sample_bbox: [sample_bb.0, sample_bb.1, sample_bb.2, sample_bb.3],
         layout,
-        !no_rotate,
+        auto_rotate: !no_rotate,
         min_score,
         allow_scale,
         allow_mirror,
-        &layers,
-        offset.unwrap_or_default(),
+        layers: &layers,
+        offset: offset.unwrap_or_default(),
         limit,
-    )?;
+    })?;
     let result = if offset.is_some() {
         serde_json::to_value(&page)
     } else {
@@ -1765,34 +1599,43 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
-    let types = ["types","type","entity_types","entity_type"].iter()
-        .map(|key| opt_string_list(args,key)).find(|v| !v.is_empty()).unwrap_or_default();
-    let group = opt_str(args, "group_by").and_then(canonical_query_group);
-    let aggregate = group.is_some() || opt_bool(args,"count_only",false);
-    let has_instances = crate::scene_ir::instance_mode(&types, opt_bool(args,"instances",false),group)?;
-    if aggregate && (has_text || has_like || args.get("source").is_some_and(|v| !v.is_null()) || opt_usize(args,"offset",0)!=0) {
-        return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
-    }
-    let has_block = opt_str(args, "block_name").or_else(|| opt_str(args, "block")).is_some();
-    if has_like && (has_text || has_instances || has_block) {
-        return Err(
-            "InvalidArgs: `like_bbox` cannot be combined with `text`, `instances`, or `block`"
-                .to_string(),
-        );
-    }
-    if has_instances && has_text {
-        return Err(
-            "InvalidArgs: `instances=true` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`"
-                .to_string(),
-        );
-    }
+    let types = ["types", "type", "entity_types", "entity_type"]
+        .iter()
+        .map(|key| opt_string_list(args, key))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let raw_group = opt_str(args, "group_by");
+    let group_hint = raw_group.and_then(canonical_query_group);
+    let count_only = opt_bool(args, "count_only", false);
+    let has_instances =
+        crate::scene_ir::instance_mode(&types, opt_bool(args, "instances", false), group_hint)?;
+    let has_block = opt_str(args, "block_name")
+        .or_else(|| opt_str(args, "block"))
+        .is_some();
     let include_blocks = opt_bool(args, "include_blocks", false);
-    if include_blocks && (!has_instances || aggregate) {
-        return Err(
-            "InvalidArgs: `include_blocks=true` requires `instances=true` (without `count_only` or `group_by`)"
-                .to_string(),
-        );
+    let mut layer_check = opt_string_list(args, "layers");
+    if layer_check.is_empty() {
+        layer_check = opt_string_list(args, "layer");
     }
+    let group = QueryFlagSpec {
+        has_source: args.get("source").is_some_and(|v| !v.is_null()),
+        has_text,
+        has_like_bbox: has_like,
+        has_instances,
+        include_blocks,
+        has_block,
+        count_only,
+        group_by: raw_group,
+        offset: opt_usize(args, "offset", 0),
+        is_dir: Path::new(file).is_dir(),
+        has_spatial_filter: ["bbox", "norm"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|v| !v.is_null())),
+        has_layer_filter: !layer_check.is_empty(),
+        has_type_filter: !types.is_empty(),
+    }
+    .validate()?;
+    let aggregate = group.is_some() || count_only;
     let snapshot_version = opt_str(args, "snapshot_version");
     let mut val = if args.get("source").is_some_and(|v| !v.is_null()) {
         source_action(args, crate::scene_ir::source::Action::Query {
@@ -2029,16 +1872,8 @@ fn run_stats_or_instances_tool(
         return Ok(agg.into_json(layouts_data));
     }
 
-    let (norm_layout, layout_selection_reason): (String, Option<String>) =
-        if layout.eq_ignore_ascii_case("auto") {
-            let cached = load_cad_doc_cached(file)?;
-            let ls = crate::build_layer_states(&cached.doc);
-            let (resolved, reason, _) =
-                crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?;
-            (resolved, Some(reason))
-        } else {
-            (layout.to_string(), None)
-        };
+    let (norm_layout, layout_selection_reason) =
+        command_dispatch::resolve_measure_norm_layout(file, layout)?;
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?;
 
     if instances {
@@ -2054,21 +1889,19 @@ fn run_stats_or_instances_tool(
         return Ok(val);
     }
 
-    let res = crate::stats_impl_with_all_opts(
+    let res = command_dispatch::execute_stats(&StatsRequest {
         file,
         layout,
-        !no_rotate,
-        layer_csv.as_deref(),
+        auto_rotate: !no_rotate,
+        layer_csv: layer_csv.as_deref(),
         bbox,
         unit,
         scale,
+        csv_dir,
         include_nonplot_layers,
         gap_tol,
         include_occluded,
-    )?;
-    if let Some(dir) = csv_dir {
-        crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
-    }
+    })?;
 
     let mut val = serde_json::to_value(&res)
         .map_err(|e| format!("Failed serializing stats result: {e}"))?;
@@ -2136,21 +1969,15 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         return Ok(agg.into_json(layouts_data));
     }
 
-    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
-        let cached = load_cad_doc_cached(file)?;
-        let ls = crate::build_layer_states(&cached.doc);
-        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
-    } else {
-        layout.to_string()
-    };
+    let (norm_layout, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
-    let res = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
+    let res = command_dispatch::execute_loops(&LoopsRequest {
         file,
         layout,
-        !no_rotate,
-        &layers,
+        auto_rotate: !no_rotate,
+        layers: &layers,
         bbox,
         min_area,
         include_vertices,
@@ -2160,7 +1987,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         include_nonplot_layers,
         gap_tol,
         include_occluded,
-    )?;
+    })?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
 
@@ -2174,29 +2001,30 @@ fn measure_with_context(
     file: &str,
     config: &McpServerConfig,
 ) -> Result<Value, String> {
-    let only = opt_str(args, "only").and_then(canonical_measure_only);
-    if args.get("only").is_some_and(|v| !v.is_null()) && (only.is_none()
-        || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
-        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
-        || opt_str(args,"layout").is_some_and(|l| l.eq_ignore_ascii_case("all")))
-    {
-        return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
+    let line_faces = opt_bool(args, "line_faces", false);
+    let mixed_faces = opt_bool(args, "mixed_faces", false);
+    let has_source = args.get("source").is_some_and(|v| !v.is_null());
+    let only = MeasureFlagSpec {
+        layout: opt_str(args, "layout").unwrap_or("auto"),
+        only: opt_str(args, "only"),
+        loops: opt_bool(args, "loops", false),
+        instances: opt_bool(args, "instances", false),
+        line_faces,
+        mixed_faces,
+        has_csv_dir: opt_str(args, "csv_dir").is_some(),
+        has_gap_tol: args.get("gap_tol").is_some_and(|v| !v.is_null()),
+        has_block: opt_str(args, "block").or_else(|| opt_str(args, "block_filter")).is_some(),
+        has_source,
+        unit: opt_str(args, "unit"),
+        scale: args.get("scale").and_then(|v| v.as_f64()),
+        gap_tol: args.get("gap_tol").and_then(|v| v.as_f64()),
+        min_area: args.get("min_area").and_then(|v| v.as_f64()),
     }
-    if args.get("source").is_some_and(|v| !v.is_null()) {
+    .validate()?;
+    if has_source {
         let mut val = source_action(args, crate::scene_ir::source::Action::Measure)?;
         crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
         return Ok(val);
-    }
-    crate::command_dispatch::validate_stats_csv_mode(
-        opt_str(args, "csv_dir").is_some(),
-        opt_str(args, "layout").unwrap_or("auto"),
-        !opt_bool(args, "loops", false) && !opt_bool(args, "instances", false),
-    )?;
-    let line_faces = opt_bool(args, "line_faces", false);
-    let mixed_faces = opt_bool(args, "mixed_faces", false);
-    if (line_faces || mixed_faces) && (opt_bool(args, "instances", false)
-        || opt_str(args, "layout").is_some_and(|s| s.eq_ignore_ascii_case("all"))) {
-        return Err("InvalidArgs: face reports require a single layout without instances".into());
     }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
@@ -2227,10 +2055,7 @@ fn measure_with_context(
         let rotate = !opt_bool(args, "no_rotate", false);
         let mut layers = opt_string_list(args, "layers");
         if layers.is_empty() { layers = opt_string_list(args, "layer"); }
-        let cached = load_cad_doc_cached(file)?;
-        let active = crate::resolve_measure_layout_with_reason(
-            &cached.doc, layout, &crate::build_layer_states(&cached.doc),
-        )?.0;
+        let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
         let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, rotate, true)?;
         crate::measure_only(file, layout, rotate, &layers, bounds, eff_unit, eff_scale,
             opt_bool(args, "include_nonplot_layers", false), opt_bool(args, "include_occluded", false), mode)?
@@ -2329,14 +2154,6 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
     out
 }
 
-fn validate_split_pdf_crop_args(args: &Value) -> Result<(), String> {
-    validate_split_frame_pdf_crop(
-        ["bbox", "norm"]
-            .iter()
-            .any(|key| args.get(*key).is_some_and(|v| !v.is_null())),
-    )
-}
-
 fn tool_cad_crop(
     args: &Value,
     config: &McpServerConfig,
@@ -2364,8 +2181,8 @@ fn tool_cad_crop(
     };
     policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
 
-    if split_frames {
-        let export_pdf = match opt_str(args, "format")
+    let split_frames_pdf = if split_frames {
+        match opt_str(args, "format")
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
@@ -2376,67 +2193,52 @@ fn tool_cad_crop(
                     "InvalidFormat: split_frames supports 'format' jpg|jpeg|pdf (got '{other}')"
                 ));
             }
-        };
-        if export_pdf {
-            validate_split_pdf_crop_args(args)?;
         }
-        let res = split_frames_export_with_shx_rs(
-            file,
-            out,
-            layout,
-            !no_rotate,
-            theme,
-            max_px,
-            max_kb,
-            export_pdf,
-            ctb,
-            font,
-            grid,
-            shx_dir,
-        )?;
-        let val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-        return Ok((val, None));
-    }
+    } else {
+        false
+    };
 
-    let resolved_bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+    let bbox = opt_bbox4(args, "bbox")?;
+    let norm = opt_bbox4(args, "norm")?;
 
     let mut revclouds: Vec<(f64, f64, f64, f64, [u8; 3])> = Vec::new();
     let mut labels_out_path: Option<&str> = None;
-    if let Some(lj) = labels_json {
-        if lj.starts_with('[') || lj.starts_with('{') {
-            if let Ok(parsed) = serde_json::from_str::<Value>(lj) {
-                revclouds = parse_revcloud_boxes_from_json(&parsed);
-            }
-        } else {
-            let p = Path::new(lj);
-            let mut is_explicit_revcloud_input = false;
-            if p.is_file() {
-                if let Ok(raw) = fs::read_to_string(p) {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                        revclouds = parse_revcloud_boxes_from_json(&parsed);
-                        if !revclouds.is_empty() {
-                            is_explicit_revcloud_input = true;
+    if !split_frames {
+        if let Some(lj) = labels_json {
+            if lj.starts_with('[') || lj.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(lj) {
+                    revclouds = parse_revcloud_boxes_from_json(&parsed);
+                }
+            } else {
+                let p = Path::new(lj);
+                let mut is_explicit_revcloud_input = false;
+                if p.is_file() {
+                    if let Ok(raw) = fs::read_to_string(p) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                            revclouds = parse_revcloud_boxes_from_json(&parsed);
+                            if !revclouds.is_empty() {
+                                is_explicit_revcloud_input = true;
+                            }
                         }
                     }
                 }
-            }
-            if !is_explicit_revcloud_input {
-                policy::validate_mcp_output_path(lj, OutputTargetKind::File, &[file], config)?;
-                let trimmed_lj = lj.trim();
-                let resolved_lj = if Path::new(trimmed_lj).is_absolute() {
-                    std::path::PathBuf::from(trimmed_lj)
-                } else {
-                    config.startup_cwd.join(trimmed_lj)
-                };
-                let allow_idempotent =
-                    crate::svg_labels::is_existing_labels_json_export(&resolved_lj);
-                policy::check_labels_json_overwrite(
-                    lj,
-                    overwrite || allow_idempotent,
-                    &config.startup_cwd,
-                )?;
-                labels_out_path = Some(lj);
+                if !is_explicit_revcloud_input {
+                    policy::validate_mcp_output_path(lj, OutputTargetKind::File, &[file], config)?;
+                    let trimmed_lj = lj.trim();
+                    let resolved_lj = if Path::new(trimmed_lj).is_absolute() {
+                        std::path::PathBuf::from(trimmed_lj)
+                    } else {
+                        config.startup_cwd.join(trimmed_lj)
+                    };
+                    let allow_idempotent =
+                        crate::svg_labels::is_existing_labels_json_export(&resolved_lj);
+                    policy::check_labels_json_overwrite(
+                        lj,
+                        overwrite || allow_idempotent,
+                        &config.startup_cwd,
+                    )?;
+                    labels_out_path = Some(lj);
+                }
             }
         }
     }
@@ -2446,94 +2248,93 @@ fn tool_cad_crop(
         layers = opt_string_list(args, "layer");
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-    let (outcome, labels) = render_file_with_labels_opts(
+
+    match command_dispatch::execute_raster_render(&RasterRenderRequest {
         file,
         out,
         layout,
-        !no_rotate,
+        auto_rotate: !no_rotate,
         theme,
-        resolved_bbox,
+        bbox,
+        norm,
         max_px,
         max_kb,
-        font,
         ctb,
         grid,
-        &revclouds,
+        font,
+        split_frames,
+        split_frames_pdf,
         shx_dir,
-        layers_opt,
-        labels_out_path,
-        overwrite,
-    )?;
+        labels_json: labels_out_path,
+        allow_labels_overwrite: overwrite,
+        revclouds: &revclouds,
+        layers: layers_opt,
+    })? {
+        RasterRenderOutput::SplitFrames(res) => {
+            let val = serde_json::to_value(&res)
+                .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
+            Ok((val, None))
+        }
+        RasterRenderOutput::Image(outcome, labels) => {
+            let mut val = serde_json::to_value(&outcome)
+                .map_err(|e| format!("Failed serializing render result: {e}"))?;
 
-    let mut val = serde_json::to_value(&outcome)
-        .map_err(|e| format!("Failed serializing render result: {e}"))?;
+            if let Some(lo) = labels {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "labels_json".into(),
+                        json!({
+                            "out_json_path": lo.out_json_path,
+                            "label_count": lo.label_count,
+                            "image_width": lo.image_width,
+                            "image_height": lo.image_height,
+                        }),
+                    );
+                    obj.insert("labels_count".into(), json!(lo.label_count));
+                }
+            }
 
-    if let Some(lo) = labels {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(
-                "labels_json".into(),
-                json!({
-                    "out_json_path": lo.out_json_path,
-                    "label_count": lo.label_count,
-                    "image_width": lo.image_width,
-                    "image_height": lo.image_height,
-                }),
-            );
-            obj.insert("labels_count".into(), json!(lo.label_count));
+            let img_bytes = if return_base64 {
+                let bytes = fs::read(&outcome.out_path).map_err(|e| {
+                    format!("Failed reading rendered image '{}': {e}", outcome.out_path)
+                })?;
+                Some(bytes)
+            } else {
+                None
+            };
+
+            Ok((val, img_bytes))
         }
     }
-
-    let img_bytes = if return_base64 {
-        let bytes = fs::read(&outcome.out_path)
-            .map_err(|e| format!("Failed reading rendered image '{}': {e}", outcome.out_path))?;
-        Some(bytes)
-    } else {
-        None
-    };
-
-    Ok((val, img_bytes))
 }
 
 fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-    let layout = opt_str(args, "layout").unwrap_or("auto");
-    let no_rotate = opt_bool(args, "no_rotate", false);
-    let theme = opt_str(args, "theme").unwrap_or("color");
-    let max_px = opt_u32(args, "max_px", 1600).clamp(8, 4096);
-    let ctb = opt_str(args, "ctb");
-    let resolved_bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-
-    let res = export_svg_with_font(
+    let res = command_dispatch::execute_svg_render(&SvgRenderRequest {
         file,
         out,
-        layout,
-        !no_rotate,
-        theme,
-        resolved_bbox,
-        max_px,
-        ctb,
-        layers_opt,
-        opt_str(args, "font"),
-    )?;
+        layout: opt_str(args, "layout").unwrap_or("auto"),
+        auto_rotate: !opt_bool(args, "no_rotate", false),
+        theme: opt_str(args, "theme").unwrap_or("color"),
+        bbox: opt_bbox4(args, "bbox")?,
+        norm: opt_bbox4(args, "norm")?,
+        max_px: opt_u32(args, "max_px", 1600).clamp(8, 4096),
+        ctb: opt_str(args, "ctb"),
+        font: opt_str(args, "font"),
+        layers: (!layers.is_empty()).then_some(layers.as_slice()),
+    })?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
 }
 
 fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
-    let layout = opt_str(args, "layout").unwrap_or("auto");
-    let no_rotate = opt_bool(args, "no_rotate", false);
-    let theme = opt_str(args, "theme").unwrap_or("color");
-    let ctb = opt_str(args, "ctb");
-    let grid = opt_bool(args, "grid", false);
-    let font = opt_str(args, "font");
     let split_frames = opt_bool(args, "split_frames", false);
     let out_kind = if split_frames {
         OutputTargetKind::Directory
@@ -2545,55 +2346,97 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String>
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-
-    if split_frames {
-        validate_split_pdf_crop_args(args)?;
-        let res = split_frames_export_rs(
-            file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
-        )?;
-        return serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing split-frames PDF result: {e}"));
-    }
-
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
-    let res = export_pdf_options(
+    match command_dispatch::execute_pdf_render(&PdfRenderRequest {
         file,
         out,
-        layout,
-        !no_rotate,
-        theme,
-        bbox,
-        font,
-        ctb,
-        grid,
-        layers_opt,
-        opt_bool(args, "plot", false),
-        opt_str(args, "stb_layers"),
-    )?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
+        layout: opt_str(args, "layout").unwrap_or("auto"),
+        auto_rotate: !opt_bool(args, "no_rotate", false),
+        theme: opt_str(args, "theme").unwrap_or("color"),
+        bbox: opt_bbox4(args, "bbox")?,
+        norm: opt_bbox4(args, "norm")?,
+        full_norm_unbounded: true,
+        ctb: opt_str(args, "ctb"),
+        grid: opt_bool(args, "grid", false),
+        font: opt_str(args, "font"),
+        split_frames,
+        layers: (!layers.is_empty()).then_some(layers.as_slice()),
+        plot: opt_bool(args, "plot", false),
+        stb_layers: opt_str(args, "stb_layers"),
+    })? {
+        PdfRenderOutput::SplitFrames(res) => serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing split-frames PDF result: {e}")),
+        PdfRenderOutput::Document(res) => serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing PDF result: {e}")),
+    }
 }
 
 fn tool_cad_render(
     args: &Value,
     config: &McpServerConfig,
 ) -> Result<(Value, Option<Vec<u8>>), String> {
-    if args.get("stb_layers").filter(|v| !v.is_null()).is_some() && !opt_bool(args, "plot", false) {
-        return Err("InvalidArgs: stb_layers requires plot".into());
-    }
-    if opt_bool(args, "plot", false)
-        && (!req_str(args, "out")?.to_ascii_lowercase().ends_with(".pdf")
-            || ["preview", "tiles", "split_frames"]
-                .iter()
-                .any(|k| opt_bool(args, k, false))
-            || args.get("source").filter(|v| !v.is_null()).is_some()
-            || args.get("export_cad_dir").filter(|v| !v.is_null()).is_some())
-    {
-        return Err("InvalidArgs: plot requires full layout PDF output".into());
-    }
     let file = req_str(args, "file")?;
+    let is_tiles = opt_bool(args, "tiles", false);
+    let export_cad_dir = opt_str(args, "export_cad_dir");
+    let eff_out = opt_str(args, "out")
+        .or_else(|| if is_tiles { opt_str(args, "out_dir") } else { None })
+        .or(export_cad_dir)
+        .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let render_req = RenderRequest {
+        file,
+        out: eff_out,
+        layout: opt_str(args, "layout").unwrap_or("auto"),
+        auto_rotate: !opt_bool(args, "no_rotate", false),
+        theme: opt_str(args, "theme").unwrap_or("color"),
+        bbox: opt_bbox4(args, "bbox")?,
+        norm: opt_bbox4(args, "norm")?,
+        layers: &layers,
+        max_px: opt_u32(args, "max_px", 1200).clamp(8, 4096),
+        max_kb: opt_usize(args, "max_kb", 100),
+        ctb: opt_str(args, "ctb"),
+        grid: opt_bool(args, "grid", false),
+        font: opt_str(args, "font"),
+        shx_dir: opt_str(args, "shx_dir"),
+        labels_json: opt_str(args, "labels_json"),
+        overwrite: opt_bool(args, "overwrite", false),
+        plot: opt_bool(args, "plot", false),
+        stb_layers: args
+            .get("stb_layers")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("stb_layers").filter(|v| !v.is_null()).map(|_| "")),
+        source: args
+            .get("source")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("source").filter(|v| !v.is_null()).map(|_| "")),
+        preview: opt_bool(args, "preview", false),
+        chord_tol: args.get("chord_tol").and_then(|v| v.as_f64()),
+        close_gaps: args.get("close_gaps").and_then(|v| v.as_f64()),
+        split_frames: opt_bool(args, "split_frames", false),
+        export_cad_dir,
+        cad_format: opt_str(args, "cad_format").unwrap_or("dwg"),
+        tiles: is_tiles,
+        min_zoom: opt_u32(args, "min_zoom", 0),
+        max_zoom: opt_u32(args, "max_zoom", 4),
+        tile_size: opt_u32(args, "tile_size", 256),
+        format: opt_str(args, "format"),
+        epsg: args
+            .get("epsg")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        ctx: ContextOpts {
+            context: context_arg.as_deref(),
+            save_context: opt_bool(args, "save_context", false),
+        },
+    };
+    let route = render_req.validate_and_route()?;
     crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), String> {
-        if args.get("source").filter(|v| !v.is_null()).is_some() {
+        if route == RenderRoute::Source {
             let out = req_str(args, "out")?;
             policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
             let mut result = source_action(args, crate::scene_ir::source::Action::Render {
@@ -2602,139 +2445,128 @@ fn tool_cad_render(
             crate::doc_identity::attach_agent_fields(&mut result, crate::request_doc_id_or_derive(file).as_deref());
             return Ok((result,None));
         }
-        let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
-        let save_context = opt_bool(args, "save_context", false);
         let (source_file, pack) =
-            v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
+            v7_bridge::resolve_rule_pack_readonly(Path::new(file), render_req.ctx.context)?;
         let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
-        let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
-            let out = req_str(args, "out")?;
-            policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-            let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
-            (
-                serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
-                None,
-            )
-        } else if opt_bool(args, "tiles", false) {
-            let out_dir = opt_str(args, "out")
-                .or_else(|| opt_str(args, "out_dir"))
-                .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
-            (run_tile_tool_with_out(args, out_dir, config)?, None)
-        } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
-            let layout = opt_str(args, "layout").unwrap_or("auto");
-            let no_rotate = opt_bool(args, "no_rotate", false);
-            let split_frames = opt_bool(args, "split_frames", false);
-            let out = opt_str(args, "out");
-            let out_is_pdf = out
-                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                .map(|e| e.eq_ignore_ascii_case("pdf"))
-                .unwrap_or(false);
-            let exp_dir = opt_str(args, "export_dir")
-                .or_else(|| if split_frames && !out_is_pdf { out } else { None });
-            let exp_pdf = opt_str(args, "export_pdf")
-                .or_else(|| if out_is_pdf { out } else { None });
-            policy::validate_mcp_output_path(export_cad_dir, OutputTargetKind::Directory, &[file], config)?;
-            if let Some(d) = exp_dir {
-                policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+        let (mut val, img_bytes) = match route {
+            RenderRoute::Source => unreachable!(),
+            RenderRoute::Preview => {
+                let out = req_str(args, "out")?;
+                policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
+                let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
+                (
+                    serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                    None,
+                )
             }
-            if let Some(p) = exp_pdf {
-                policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
-            }
-            let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
-            let theme = opt_str(args, "theme").unwrap_or("color");
-            let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
-            let max_kb = opt_usize(args, "max_kb", 100);
-            let ctb = opt_str(args, "ctb");
-            let font = opt_str(args, "font");
-            let grid = opt_bool(args, "grid", false);
-            let res = export_frames_unified_with_cad_rs(
-                file,
-                layout,
-                !no_rotate,
-                exp_dir,
-                exp_pdf,
-                Some(export_cad_dir),
-                cad_format,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                font,
-                grid,
-            )?;
-            (
-                serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
-                None,
-            )
-        } else if opt_bool(args, "split_frames", false) {
-            let out = req_str(args, "out")?;
-            let ext = Path::new(out)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if matches!(ext.as_deref(), Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")) {
-                return Err(format!(
-                    "InvalidArgs: split_frames expects 'out' to be an output directory, not a file path '{out}'; pass an output directory and format='pdf' for per-frame PDFs and <out>/frames_all.pdf"
-                ));
-            }
-            tool_cad_crop(args, config)?
-        } else {
-            let out = req_str(args, "out")?;
-            let ext = Path::new(out)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            match ext.as_deref() {
-                Some("pdf") | Some("svg") | Some("glb") if opt_str(args, "format").is_some() => {
-                    return Err(
-                        "InvalidFormat: 'format' (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
-                            .to_string(),
-                    );
-                }
-                Some("glb") => {
-                    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-                    let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
-                    let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
-                    let res = crate::rich_ir::explode_bridge::export_document_glb_file(
-                        file,
-                        out,
-                        chord_tol,
-                        close_gaps,
+            RenderRoute::Tiles => (run_tile_tool_with_out(args, render_req.out, config)?, None),
+            RenderRoute::ExportCad => {
+                let export_cad_dir = render_req.export_cad_dir.expect("route ExportCad");
+                let out = opt_str(args, "out");
+                let out_is_pdf = out
+                    .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+                let exp_dir = opt_str(args, "export_dir")
+                    .or_else(|| if render_req.split_frames && !out_is_pdf { out } else { None });
+                let exp_pdf = opt_str(args, "export_pdf")
+                    .or_else(|| if out_is_pdf { out } else { None });
+                policy::validate_mcp_output_path(
+                    export_cad_dir,
+                    OutputTargetKind::Directory,
+                    &[file],
+                    config,
+                )?;
+                if let Some(d) = exp_dir {
+                    policy::validate_mcp_output_path(
+                        d,
+                        OutputTargetKind::Directory,
+                        &[file],
+                        config,
                     )?;
-                    (
-                        serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
-                        None,
-                    )
                 }
-                Some("pdf") => (tool_cad_pdf(args, config)?, None),
-                Some("svg") => (tool_cad_svg(args, config)?, None),
-                _ => {
-                    // Honor an explicit raster format: rewrite the output
-                    // extension so it matches the encoded bytes instead of
-                    // silently ignoring `format`.
-                    match opt_str(args, "format") {
-                        Some(format) => {
-                            policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-                            let resolved = resolve_raster_out_path(out, Some(format))?;
-                            let mut adjusted = args.clone();
-                            adjusted["out"] = json!(resolved);
-                            tool_cad_crop(&adjusted, config)?
-                        }
-                        None => tool_cad_crop(args, config)?,
+                if let Some(p) = exp_pdf {
+                    policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
+                }
+                let res = export_frames_unified_with_cad_rs(
+                    file,
+                    render_req.layout,
+                    render_req.auto_rotate,
+                    exp_dir,
+                    exp_pdf,
+                    Some(export_cad_dir),
+                    render_req.cad_format,
+                    render_req.theme,
+                    render_req.max_px,
+                    render_req.max_kb,
+                    render_req.ctb,
+                    render_req.font,
+                    render_req.grid,
+                )?;
+                (
+                    serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
+                    None,
+                )
+            }
+            RenderRoute::SplitFrames { .. } => tool_cad_crop(args, config)?,
+            RenderRoute::Glb => {
+                let out = req_str(args, "out")?;
+                policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
+                let res = crate::rich_ir::explode_bridge::export_document_glb_file(
+                    file,
+                    out,
+                    render_req.chord_tol,
+                    render_req.close_gaps,
+                )?;
+                (
+                    serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                    None,
+                )
+            }
+            RenderRoute::Pdf => (tool_cad_pdf(args, config)?, None),
+            RenderRoute::Svg => (tool_cad_svg(args, config)?, None),
+            RenderRoute::Raster => {
+                let out = req_str(args, "out")?;
+                match render_req.format {
+                    Some(format) => {
+                        policy::validate_mcp_output_path(
+                            out,
+                            OutputTargetKind::File,
+                            &[file],
+                            config,
+                        )?;
+                        let resolved = resolve_raster_out_path(out, Some(format))?;
+                        let mut adjusted = args.clone();
+                        adjusted["out"] = json!(resolved);
+                        tool_cad_crop(&adjusted, config)?
                     }
+                    None => tool_cad_crop(args, config)?,
                 }
             }
         };
 
         if let Ok(cached) = load_cad_doc_cached(file) {
             v7_bridge::enrich_response(
-                &mut val, VerbKind::Render, &cached.doc, false, source_file.as_deref(), &pack,
+                &mut val,
+                VerbKind::Render,
+                &cached.doc,
+                false,
+                source_file.as_deref(),
+                &pack,
             );
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        v7_bridge::finalize_saved_context_in_json(
+            Path::new(file),
+            &pack,
+            render_req.ctx.save_context,
+            Some(&mut val),
+        )?;
+        crate::doc_identity::attach_agent_fields(
+            &mut val,
+            crate::request_doc_id_or_derive(file).as_deref(),
+        );
         Ok((val, img_bytes))
     })
 }
@@ -2818,10 +2650,7 @@ fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, Strin
 fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
-    if opt_bool(args, "line_faces", false) && (layout.eq_ignore_ascii_case("all")
-        || Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file))) {
-        return Err("InvalidArgs: line_faces requires one drawing and a single layout".into());
-    }
+    command_dispatch::validate_audit_line_faces(file, layout, opt_bool(args, "line_faces", false))?;
     let no_rotate = opt_bool(args, "no_rotate", false);
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
     crate::error_classify::validate_domain(raw_domain)?;
@@ -2958,13 +2787,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             return Ok(out_val);
         }
 
-        let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
-            let cached = load_cad_doc_cached(file)?;
-            let ls = crate::build_layer_states(&cached.doc);
-            crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
-        } else {
-            layout.to_string()
-        };
+        let (norm_layout, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
         let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
@@ -3232,23 +3055,23 @@ fn run_tile_tool_with_out(
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
-    let res = generate_tiles_with_opts_and_layers_rs(
+    let res = command_dispatch::execute_tile_render(&TileRenderRequest {
         file,
-        out_dir,
+        out: out_dir,
         layout,
-        !no_rotate,
+        auto_rotate: !no_rotate,
         theme,
         min_zoom,
         max_zoom,
         tile_size,
         format,
         epsg,
-        font,
+        gcps: &gcps,
         ctb,
+        font,
         shx_dir,
-        &gcps,
-        layers_opt,
-    )?;
+        layers: layers_opt,
+    })?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
 }
 

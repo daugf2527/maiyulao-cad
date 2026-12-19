@@ -206,13 +206,6 @@ pub(crate) fn attdef_value(
     }
 }
 
-pub(crate) fn project_mask(world: &Mat4, vertices: &[acadrust::Vector3]) -> Vec<[f64; 2]> {
-    vertices.iter().map(|p| {
-        let (x, y) = world.apply_xyz_xy(p.x, p.y, p.z);
-        [x, y]
-    }).collect()
-}
-
 impl<'a> BuildCtx<'a> {
     fn skipped(&self, handle: u64, kind: &str, space: &str, reason: &str) {
         crate::cad_trace!("scene.skip", "document"=>self.source_document_id,
@@ -424,17 +417,7 @@ impl<'a> BuildCtx<'a> {
         let project = |p: acadrust::types::Vector3| world.apply_xyz_xy(p.x, p.y, p.z);
         match e {
             EntityType::Line(ln) => {
-                let (x0, y0) = project(ln.start);
-                let (x1, y1) = project(ln.end);
-                if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-                    return None;
-                }
-                let pts = vec![[x0, y0], [x1, y1]];
-                let bbox = bbox_from_points(&pts)?;
-                // Translation can erase a short edge from the placed endpoints.
-                let delta = world.transform_vector(ln.end - ln.start);
-                let len = delta.x.hypot(delta.y);
-                let rot_deg = delta.y.atan2(delta.x).to_degrees();
+                let ex = crate::entity_geom::polyline::extract_line(ln, &world)?;
                 self.push_entity(
                     SceneEntity {
                         handle,
@@ -443,19 +426,19 @@ impl<'a> BuildCtx<'a> {
                         layer: eff_layer,
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
-                        bbox,
+                        bbox: ex.bbox,
                         text: None,
-                        points: pts,
-                        length: len,
+                        points: vec![ex.start, ex.end],
+                        length: ex.length,
                         area: 0.0,
                         closed: false,
                         height: 0.0,
-                        rotation_deg: rot_deg,
+                        rotation_deg: ex.rotation_deg,
                         ..Default::default()
                     },
                     clips,
                 );
-                return Some(bbox);
+                return Some(ex.bbox);
             }
             EntityType::Point(pt) => {
                 let (wx, wy) = project(pt.location);
@@ -486,17 +469,15 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::LwPolyline(lp) => {
+                let spec = crate::entity_geom::polyline::extract_lwpolyline_plane(lp, &world)?;
                 return self.visit_planar_polyline(
-                    lp.vertices.iter().map(|v| ((v.location.x, v.location.y), v.bulge)).collect(),
-                    lp.is_closed, lp.normal, lp.elevation, world,
-                    handle, handle_hex, etype, eff_layer, space, block_path, clips,
+                    spec, handle, handle_hex, etype, eff_layer, space, block_path, clips,
                 );
             }
             EntityType::Polyline2D(p2) => {
+                let spec = crate::entity_geom::polyline::extract_polyline2d_plane(p2, &world)?;
                 return self.visit_planar_polyline(
-                    p2.vertices.iter().map(|v| ((v.location.x, v.location.y), v.bulge)).collect(),
-                    p2.flags.is_closed(), p2.normal, p2.elevation, world,
-                    handle, handle_hex, etype, eff_layer, space, block_path, clips,
+                    spec, handle, handle_hex, etype, eff_layer, space, block_path, clips,
                 );
             }
             EntityType::Polyline(p) => {
@@ -535,25 +516,33 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Polyline3D(p3) => {
-                if p3.vertices.len() < 2 {
-                    return None;
-                }
-                let pts: Vec<[f64; 2]> = p3
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) = project(v.position);
-                        [wx, wy]
-                    })
-                    .collect();
-                let bbox = bbox_from_points(&pts)?;
-                let closed = p3.flags.closed;
-                let len = polyline_perimeter(&pts, closed);
-                let area = if closed {
-                    contour_signed_area(&pts).abs()
-                } else {
-                    0.0
-                };
+                let ex = crate::entity_geom::polyline::extract_polyline3d(p3, &world)?;
+                self.push_entity(
+                    SceneEntity {
+                        handle,
+                        handle_hex,
+                        etype,
+                        layer: eff_layer,
+                        space: space.to_string(),
+                        block_path: Arc::clone(block_path),
+                        bbox: ex.bbox,
+                        text: None,
+                        points: ex.points,
+                        length: ex.length,
+                        area: ex.area,
+                        closed: ex.closed,
+                        height: 0.0,
+                        rotation_deg: 0.0,
+                        ..Default::default()
+                    },
+                    clips,
+                );
+                return Some(ex.bbox);
+            }
+            EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
+                let ex = crate::entity_geom::conic::extract_conic(e, &world)?;
+                let geometry = conic_geometry(ex.arc, &mut self.definitions.curves)?;
+                let bbox = ex.bbox;
                 self.push_entity(
                     SceneEntity {
                         handle,
@@ -563,40 +552,8 @@ impl<'a> BuildCtx<'a> {
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
                         bbox,
-                        text: None,
-                        points: pts,
-                        length: len,
-                        area,
-                        closed,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        ..Default::default()
-                    },
-                    clips,
-                );
-                return Some(bbox);
-            }
-            EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
-                let m = world;
-                let arc = match e {
-                    EntityType::Circle(ci) => m.project_circle(ci.center, ci.radius, ci.normal, 0.0, TAU),
-                    EntityType::Arc(ar) => m.project_circle(
-                        ar.center, ar.radius, ar.normal, ar.start_angle, ar.end_angle,
-                    ),
-                    EntityType::Ellipse(el) => m.project_ellipse(el),
-                    _ => unreachable!(),
-                }?;
-                let geometry = conic_geometry(arc, &mut self.definitions.curves)?;
-                let bbox = geometry.bbox;
-                let rotation_deg = if matches!(e, EntityType::Ellipse(_)) {
-                    arc.u.1.atan2(arc.u.0).to_degrees()
-                } else {
-                    0.0
-                };
-                self.push_entity(
-                    SceneEntity {
-                        handle, handle_hex, etype, layer: eff_layer, space: space.to_string(),
-                        block_path: Arc::clone(block_path), rotation_deg, ..geometry
+                        rotation_deg: ex.rotation_deg,
+                        ..geometry
                     },
                     clips,
                 );
@@ -681,22 +638,7 @@ impl<'a> BuildCtx<'a> {
                 return bounds;
             }
             EntityType::Solid(so) => {
-                let raw = [
-                    so.first_corner,
-                    so.second_corner,
-                    so.fourth_corner,
-                    so.third_corner,
-                ];
-                let pts: Vec<[f64; 2]> = raw
-                    .iter()
-                    .map(|p| {
-                        let (wx, wy) = world.apply_ocs_xy(so.normal, p.x, p.y, p.z);
-                        [wx, wy]
-                    })
-                    .collect();
-                let bbox = bbox_from_points(&pts)?;
-                let len = polyline_perimeter(&pts, true);
-                let area = contour_signed_area(&pts).abs();
+                let ex = crate::entity_geom::solid_mask::extract_solid(so, &world)?;
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::SolidCorners,
@@ -706,11 +648,11 @@ impl<'a> BuildCtx<'a> {
                         layer: eff_layer,
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
-                        bbox,
+                        bbox: ex.bbox,
                         text: None,
-                        points: pts,
-                        length: len,
-                        area,
+                        points: ex.points,
+                        length: ex.perimeter,
+                        area: ex.area,
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
@@ -718,17 +660,10 @@ impl<'a> BuildCtx<'a> {
                     },
                     clips,
                 );
-                return Some(bbox);
+                return Some(ex.bbox);
             }
             EntityType::Wipeout(w) => {
-                let verts = w.world_boundary_vertices();
-                if verts.len() < 3 {
-                    return None;
-                }
-                let pts = project_mask(&world, &verts);
-                let bbox = bbox_from_points(&pts)?;
-                let len = polyline_perimeter(&pts, true);
-                let area = contour_signed_area(&pts).abs();
+                let ex = crate::entity_geom::solid_mask::extract_wipeout(w, &world)?;
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::MaskBoundary,
@@ -738,11 +673,11 @@ impl<'a> BuildCtx<'a> {
                         layer: eff_layer,
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
-                        bbox,
+                        bbox: ex.bbox,
                         text: None,
-                        points: pts,
-                        length: len,
-                        area,
+                        points: ex.points,
+                        length: ex.perimeter,
+                        area: ex.area,
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
@@ -750,7 +685,7 @@ impl<'a> BuildCtx<'a> {
                     },
                     clips,
                 );
-                return Some(bbox);
+                return Some(ex.bbox);
             }
             EntityType::Hatch(h) => {
                 let plane = crate::hatch_plane(h, &world);
@@ -1012,19 +947,7 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Leader(ld) => {
-                if ld.vertices.len() < 2 {
-                    return None;
-                }
-                let pts: Vec<[f64; 2]> = ld
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) = mat.apply(v.x, v.y);
-                        [wx, wy]
-                    })
-                    .collect();
-                let bbox = bbox_from_points(&pts)?;
-                let len = polyline_perimeter(&pts, false);
+                let ex = crate::entity_geom::polyline::extract_leader_polyline(ld, &world)?;
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::Leader,
@@ -1034,10 +957,10 @@ impl<'a> BuildCtx<'a> {
                         layer: eff_layer,
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
-                        bbox,
+                        bbox: ex.bbox,
                         text: None,
-                        points: pts,
-                        length: len,
+                        points: ex.points,
+                        length: ex.length,
                         area: 0.0,
                         closed: false,
                         height: 0.0,
@@ -1046,7 +969,7 @@ impl<'a> BuildCtx<'a> {
                     },
                     clips,
                 );
-                return Some(bbox);
+                return Some(ex.bbox);
             }
             EntityType::Ray(r) => {
                 let (wx, wy) = mat.apply(r.base_point.x, r.base_point.y);
@@ -1638,11 +1561,7 @@ impl<'a> BuildCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn visit_planar_polyline(
         &mut self,
-        raw: Vec<((f64, f64), f64)>,
-        closed: bool,
-        normal: acadrust::types::Vector3,
-        elevation: f64,
-        world: Mat4,
+        spec: crate::entity_geom::polyline::PlanarPolylineSpec,
         handle: u64,
         handle_hex: String,
         etype: String,
@@ -1651,12 +1570,12 @@ impl<'a> BuildCtx<'a> {
         block_path: &Arc<[String]>,
         clips: &[ActiveClip],
     ) -> Option<[f64; 4]> {
+        let raw = spec.raw_vertices;
+        let closed = spec.closed;
         raw.first()?;
         // Do not create a closing edge in block-local units. Open paths go
         // through the same world-space noding and gap policy as loose lines.
-        let plane = world.mul(&Mat4::from_ocs_arbitrary_axis(normal))
-            .mul(&Mat4::translation(0.0, 0.0, elevation));
-        let mat = SceneMat2D::projected(plane);
+        let mat = SceneMat2D::projected(spec.plane);
         let (pts, len, area, seg_curvatures) = tessellate_poly_world_with_curvatures(
             &raw,
             closed,

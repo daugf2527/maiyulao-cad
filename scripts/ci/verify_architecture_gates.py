@@ -418,8 +418,8 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 3300:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 3300 (monotonic split ratchet)")
+    if scene_ir_lines > 3220:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 3220 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
@@ -550,6 +550,91 @@ def check_p2() -> list[str]:
         errors.append(
             "[P2-SINGLE-HATCH-GEOM] scene_ir must consume crate::entity_geom::hatch::extract_hatch_geometry"
         )
+
+    # Single-source solid_mask / conic / polyline parity guards (Direction 3):
+    for mod_name in ("solid_mask", "conic", "polyline"):
+        needle = f"entity_geom::{mod_name}::"
+        for rel in ("scene_ir.rs", "rich_ir/normalize.rs"):
+            p = SRC_ROOT / rel
+            if p.exists():
+                prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+                if needle not in prod_text:
+                    errors.append(
+                        f"[P2-SINGLE-ENTITY-GEOM] {rel} must consume crate::{needle}*"
+                    )
+
+    # Monotonic too_many_arguments ratchet (Directions 1 & 2):
+    for rel in ("bin/cadpeek_rs.rs", "mcp_stdio.rs", "inspect_engine.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            c = p.read_text(encoding="utf-8").count("clippy::too_many_arguments")
+            if c > 0:
+                errors.append(
+                    f"[P2-DISPATCH-NO-TMA] {rel} has {c} #[allow(clippy::too_many_arguments)] (ratchet == 0)"
+                )
+    total_tma = sum(
+        p.read_text(encoding="utf-8").count("clippy::too_many_arguments")
+        for p in sorted(SRC_ROOT.rglob("*.rs"))
+    )
+    if total_tma > 152:
+        errors.append(
+            f"[P2-TMA-RATCHET] rust/cadpeek_rs/src has {total_tma} clippy::too_many_arguments > 152 (monotonic ratchet)"
+        )
+
+    # Monotonic god-function decomposition ratchets (Directions 2 & 3):
+    for rel, fn_name, max_lines in (
+        ("inspect_engine.rs", "inspect_with_rows", 260),
+        ("rich_ir/normalize.rs", "emit_entity", 220),
+    ):
+        p = SRC_ROOT / rel
+        if p.exists():
+            src_lines = p.read_text(encoding="utf-8").splitlines()
+            fn_re = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+{re.escape(fn_name)}\b")
+            for idx, line in enumerate(src_lines):
+                if fn_re.match(line):
+                    depth = 0
+                    seen = False
+                    end_idx = idx
+                    while end_idx < len(src_lines):
+                        for ch in src_lines[end_idx]:
+                            if ch == "{":
+                                depth += 1
+                                seen = True
+                            elif ch == "}":
+                                depth -= 1
+                        if seen and depth == 0:
+                            span = end_idx - idx + 1
+                            if span > max_lines:
+                                errors.append(
+                                    f"[P2-GOD-FN-RATCHET] {rel}::{fn_name} grew to {span} lines > {max_lines}"
+                                )
+                            break
+                        end_idx += 1
+                    break
+
+    # Monotonic production .unwrap() zero-regression guard for cleaned modules (Direction 3):
+    for rel in (
+        "domains/arrow_attr.rs",
+        "domains/mcad.rs",
+        "domains/aec_rooms.rs",
+        "dimensions_scale.rs",
+        "batch_frames.rs",
+        "doc_loader.rs",
+        "entity_geom/solid_mask.rs",
+        "entity_geom/conic.rs",
+        "entity_geom/polyline.rs",
+    ):
+        p = SRC_ROOT / rel
+        if p.exists():
+            hits = [
+                ln
+                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                if ".unwrap()" in code
+            ]
+            if hits:
+                errors.append(
+                    f"[P2-CLEAN-UNWRAP] {rel} reintroduced production .unwrap() at lines {hits[:5]}"
+                )
 
     return errors
 

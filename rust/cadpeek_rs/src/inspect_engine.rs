@@ -29,6 +29,30 @@ use crate::dimensions_scale::*;
 use crate::titleblock_tables::*;
 use crate::measure_search::*;
 
+mod context;
+mod diagnostics;
+mod entity_extract;
+mod layout_analysis;
+mod table_extract;
+
+pub(crate) use context::{resolve_primary_style_font, DocViewContext, EntityRow, Rotation2D};
+use context::{mat2d_to_array, BlockWalkFrame, BlockWalkSink, ExtractionAccum};
+use diagnostics::{collect_inspect_diagnostics, DiagnosticsInput};
+use entity_extract::{
+    extract_block_attrib, extract_block_const_attdef, extract_block_insert_attribs,
+    extract_block_mtext, extract_block_multileader, extract_block_proxy_or_tarch,
+    extract_block_text, extract_block_tolerance, extract_paperspace_insert_attribs,
+    extract_paperspace_mtext, extract_paperspace_text, extract_top_insert_attribs,
+    extract_top_mtext, extract_top_multileader, extract_top_proxy_or_tarch, extract_top_text,
+    extract_top_tolerance, record_positioned_warning, record_raster_image_warning,
+    EntityStyleMeta,
+};
+use layout_analysis::{
+    analyze_layout_semantics, apply_wipeout_and_xref_texts, LayoutAnalysisInput,
+};
+use scene_ir::SceneMat2D;
+use table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
+
 // ---------------------------------------------------------------------------
 // Core inspect & stats implementations
 // ---------------------------------------------------------------------------
@@ -176,7 +200,18 @@ pub fn inspect_doc_rs_with_opts(
     auto_rotate: bool,
     include_occluded: bool,
 ) -> Result<InspectOutput, String> {
-    inspect_with_rows(path_str, doc, probe, layout_arg, auto_rotate, include_occluded, true, true)
+    inspect_with_rows(
+        path_str,
+        doc,
+        probe,
+        InspectRunOptions {
+            layout_arg,
+            auto_rotate,
+            include_occluded,
+            retain_rows: true,
+            discover_paper: true,
+        },
+    )
 }
 
 /// CLI and MCP share a document snapshot and only retain rows needed for frame detection or output.
@@ -209,8 +244,16 @@ pub fn inspect_for_output_scoped(
     let rows = include_entities && wants("entity_rows");
     let discover_paper = single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
     let mut res = inspect_with_rows(
-        file, &cached.doc, cached.probe.clone(), layout, rotate, include_occluded, rows || frames,
-        discover_paper,
+        file,
+        &cached.doc,
+        cached.probe.clone(),
+        InspectRunOptions {
+            layout_arg: layout,
+            auto_rotate: rotate,
+            include_occluded,
+            retain_rows: rows || frames,
+            discover_paper,
+        },
     )?;
     let detected = if frames && res.visible_entities > 0 {
         crate::cache_version::check_cancelled()?;
@@ -222,1219 +265,357 @@ pub fn inspect_for_output_scoped(
     Ok((res, detected))
 }
 
-fn inspect_with_rows(
-    path_str: &str, doc: &CadDocument, probe: ProbeInfo, layout_arg: &str,
-    auto_rotate: bool, include_occluded: bool, retain_rows: bool, discover_paper: bool,
-) -> Result<InspectOutput, String> {
-    crate::cache_version::check_cancelled()?;
-    crate::cad_trace!("inspect.extract", "retain_rows" => retain_rows);
-    let _inspection = crate::memory_budget::reserve("inspect", doc.entities().count().saturating_mul(512))?;
-    let path = Path::new(path_str);
-    // XREFs resolve from the scene's host path under the same sandbox policy, so the texts
-    // and the document identity derived from the tracked dependencies match the scene.
-    let host = scene_ir::scene_host_path(path);
-    let policy = fidelity_ext::current_xref_sandbox_policy(&host);
-    let mut deps = fidelity_ext::XrefDependencies::default();
-    let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
-    let layer_states = build_layer_states(doc);
-    let text_styles = build_text_style_map(doc);
-    let text_style_fonts = render::build_text_style_font_map(doc);
-    let xclip_index = crate::scene_ir::build_xclip_index(doc);
-    let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
-    let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
-    let (raw_layout, br_h, ents, layouts, layout_selection_reason) =
-        resolve_active_layout_with_reason(doc, layout_arg, &layer_states)?;
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
-    } else {
-        0.0
+struct InspectRunOptions<'a> {
+    layout_arg: &'a str,
+    auto_rotate: bool,
+    include_occluded: bool,
+    retain_rows: bool,
+    discover_paper: bool,
+}
+
+/// Thin delegation to [`SceneMat2D::apply`] (zero hand-rolled affine math).
+#[inline]
+fn affine_apply(m: SceneMat2D, x: f64, y: f64) -> (f64, f64) {
+    m.apply(x, y)
+}
+
+/// Recursive block-annotation walker (TEXT/MTEXT/ATTRIB/constant ATTDEF/MULTILEADER/TOLERANCE/
+/// TABLE/DIMENSION/proxy/TArch + nested INSERT with per-cell XCLIP).
+fn collect_block_annotations(
+    ctx: &DocViewContext<'_>,
+    bname: &str,
+    frame: &BlockWalkFrame<'_>,
+    sink: &mut BlockWalkSink<'_>,
+) {
+    if *sink.visit_budget == 0 || bname.is_empty() {
+        return;
+    }
+    *sink.visit_budget -= 1;
+    let Some(br) = cad_kernel::resolve_block_record(ctx.doc, bname) else {
+        return;
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
-
-    let mut visible_entities = 0usize;
-    let mut proxy_fallback_extracted_count = 0usize;
-    let mut unextracted_proxy_count = 0usize;
-    let mut proxy_banners_filtered = 0usize;
-    let mut unexploded_acis_count = 0usize;
-    let proxy_banners = crate::cad_protocol::ProxyBannerRegistry::from_doc(doc);
-    let mut entity_types: BTreeMap<String, usize> = BTreeMap::new();
-    let mut layers_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut aci_counts: BTreeMap<u16, usize> = BTreeMap::new();
-    let mut texts: Vec<TextItem> = Vec::new();
-    let mut dims: Vec<DimItem> = Vec::new();
-    let mut native_tables: Vec<NativeTableItem> = Vec::new();
-    let mut has_3d: BTreeMap<String, usize> = BTreeMap::new();
-    let mut warning_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut warning_samples: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
-    let mut box_is_text: Vec<bool> = Vec::with_capacity(ents.len());
-    let mut minsert_cells_truncated: usize = 0;
-    let mut table_non_finite_bbox_count: usize = 0;
-    let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
-        Vec::with_capacity(if retain_rows { ents.len() } else { 0 });
-    let mut entity_rows_total = 0;
-    let mut geom_anchors: Vec<GeomAnchorEntry> = Vec::with_capacity(ents.len().min(8192));
-    let mut referenced_styles: HashSet<String> = HashSet::new();
-
-    #[inline]
-    fn affine_mul(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
-        [
-            lhs[0] * rhs[0] + lhs[1] * rhs[2],
-            lhs[0] * rhs[1] + lhs[1] * rhs[3],
-            lhs[2] * rhs[0] + lhs[3] * rhs[2],
-            lhs[2] * rhs[1] + lhs[3] * rhs[3],
-            lhs[0] * rhs[4] + lhs[1] * rhs[5] + lhs[4],
-            lhs[2] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
-        ]
-    }
-
-    #[inline]
-    fn affine_apply(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
-        (m[0] * x + m[1] * y + m[4], m[2] * x + m[3] * y + m[5])
-    }
-
-    #[inline]
-    fn affine_scale_est(m: [f64; 6]) -> f64 {
-        0.5 * (m[0].hypot(m[2]) + m[1].hypot(m[3]))
-    }
-
-    fn style_font_name<'a>(
-        text_style_fonts: &'a HashMap<String, (String, String)>,
-        style: &str,
-    ) -> &'a str {
-        text_style_fonts
-            .get(&style.to_ascii_lowercase())
-            .map(|(p, b)| if !p.is_empty() { p.as_str() } else { b.as_str() })
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn eff_entity_layer<'a>(
-        c_layer: &'a str,
-        parent_layer: &'a str,
-        depth: usize,
-    ) -> &'a str {
-        cad_kernel::effective_child_layer(c_layer, parent_layer, depth)
-    }
-
-    fn eff_entity_visible(
-        e: &EntityType,
-        eff_layer: &str,
-        layer_states: &HashMap<String, LayerState>,
-    ) -> bool {
-        if e.common().invisible {
-            return false;
+    sink.stack.push(bname.to_string());
+    for &h in ctx.sort_index.handle_view(br.handle, &br.entity_handles).iter() {
+        if crate::mcp_stdio::request_cancelled() {
+            break;
         }
-        layer_states
-            .get(&eff_layer.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    }
-
-    fn resolve_effective_entity_color(
-        color: Color,
-        eff_layer: &str,
-        layer_states: &HashMap<String, LayerState>,
-        parent_color: (u16, Option<[u8; 3]>),
-    ) -> (u16, Option<[u8; 3]>) {
-        match color {
-            Color::Rgb { r, g, b } => (7, Some([r, g, b])),
-            Color::ByBlock | Color::Index(0) => parent_color,
-            Color::ByLayer | Color::None => crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
-                .map(|ls| (ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
-                .unwrap_or((7, None)),
-            Color::Index(idx) => (u16::from(idx), None),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn extract_table_entity(
-        doc: &CadDocument,
-        decode_ctx: &decode_ctx::DocDecodeCtx,
-        e: &EntityType,
-        tb: &acadrust::entities::Table,
-        ly: &str,
-        aci: u16,
-        rgb: Option<[u8; 3]>,
-        mat: [f64; 6],
-        blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-        xclip_index: &crate::scene_ir::XClipIndex,
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-        space_tag: Option<&str>,
-        out_texts: &mut Vec<TextItem>,
-        out_tables: &mut Vec<NativeTableItem>,
-        non_finite_table_count: &mut usize,
-    ) {
-        let handle_str = Some(format!("{:X}", tb.common.handle.value()));
-        let raw_bb = entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false)
-            .unwrap_or((tb.insertion_point.x, tb.insertion_point.y, tb.insertion_point.x, tb.insertion_point.y));
-        let bb = {
-            let corners = [
-                affine_apply(mat, raw_bb.0, raw_bb.1),
-                affine_apply(mat, raw_bb.2, raw_bb.1),
-                affine_apply(mat, raw_bb.2, raw_bb.3),
-                affine_apply(mat, raw_bb.0, raw_bb.3),
-            ];
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (wx, wy) in corners {
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                xmin = xmin.min(rx);
-                ymin = ymin.min(ry);
-                xmax = xmax.max(rx);
-                ymax = ymax.max(ry);
-            }
-            if is_finite_box((xmin, ymin, xmax, ymax)) {
-                (xmin, ymin, xmax, ymax)
-            } else {
-                // Never fabricate `(0, 0, 0, 0)` for a table with non-finite coordinates (#5.16).
-                *non_finite_table_count += 1;
-                return;
-            }
+        let Some(be) = ctx.doc.get_entity(h) else {
+            continue;
         };
-
-        let mut cell_count = 0usize;
-        let mut blk_texts: Vec<(f64, f64, String)> = Vec::new();
-        if !tb.block_name.is_empty() {
-            if let Some(tbr) = doc.block_records.get(&tb.block_name) {
-                for &bh in &tbr.entity_handles {
-                    if let Some(be) = doc.get_entity(bh) {
-                        match be {
-                            EntityType::MText(m) => {
-                                let s = decode_ctx
-                                    .strip_mtext(&m.value, "")
-                                    .replace('\n', " ")
-                                    .trim()
-                                    .to_string();
-                                if !s.is_empty() {
-                                    let (wx, wy) = affine_apply(
-                                        mat,
-                                        tb.insertion_point.x + m.insertion_point.x,
-                                        tb.insertion_point.y + m.insertion_point.y,
-                                    );
-                                    let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                    blk_texts.push((rx, ry, s));
-                                }
-                            }
-                            EntityType::Text(t) => {
-                                let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
-                                if !s.is_empty() {
-                                    let (wx, wy) = affine_apply(
-                                        mat,
-                                        tb.insertion_point.x + t.insertion_point.x,
-                                        tb.insertion_point.y + t.insertion_point.y,
-                                    );
-                                    let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                    blk_texts.push((rx, ry, s));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        let mut seen_cell_texts: HashSet<String> = HashSet::new();
-        let n_rows_usize = tb.rows.len();
-        let n_cols_usize = tb
-            .rows
-            .iter()
-            .map(|r| r.cells.len())
-            .max()
-            .unwrap_or(0)
-            .max(tb.columns.len());
-        let mut grid_2d: Vec<Vec<String>> = vec![vec![String::new(); n_cols_usize]; n_rows_usize];
-        let mut cells_meta: Vec<GridCellItem> = Vec::new();
-        let merged_layout = hatch_table::MergedTableLayout::from_table_with_doc(Some(doc), tb);
-
-        for (r_idx, row) in tb.rows.iter().enumerate() {
-            for (c_idx, cell) in row.cells.iter().enumerate() {
-                let ctxt = resolve_table_cell_text(doc, cell);
-                if !ctxt.is_empty() {
-                    cell_count += 1;
-                    seen_cell_texts.insert(ctxt.clone());
-                    if r_idx < n_rows_usize && c_idx < n_cols_usize {
-                        grid_2d[r_idx][c_idx] = ctxt.clone();
-                    }
-                    let Some(layout) = &merged_layout else { continue };
-                    let bounds = layout.cell_bounds(r_idx, c_idx, |x, y| {
-                        let (x, y) = affine_apply(mat, x, y);
-                        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
-                    });
-                    let cx = (bounds[0] + bounds[2]) * 0.5;
-                    let cy = (bounds[1] + bounds[3]) * 0.5;
-                    out_texts.push(TextItem {
-                        x: cx,
-                        y: cy,
-                        cx,
-                        cy,
-                        text: ctxt,
-                        etype: "ACAD_TABLE_CELL".to_string(),
-                        layer: ly.to_string(),
-                        aci,
-                        rgb,
-                        height: 0.0,
-                        handle: handle_str.clone(),
-                        visual_bbox: None,
-                    });
-                }
-            }
-        }
-        if let Some(ref ml) = merged_layout {
-            for r_idx in 0..n_rows_usize {
-                for c_idx in 0..n_cols_usize {
-                    if let Some((r0, c0, rowspan, colspan)) = ml.anchor_span(r_idx, c_idx) {
-                        let txt = grid_2d[r0][c0].clone();
-                        if !txt.is_empty() {
-                            cells_meta.push(GridCellItem {
-                                r0,
-                                c0,
-                                rowspan,
-                                colspan,
-                                text: txt.clone(),
-                                area_ratio: ((rowspan * colspan) as f64)
-                                    / ((n_rows_usize * n_cols_usize).max(1) as f64),
-                            });
-                            if rowspan > 1 || colspan > 1 {
-                                let r_end = (r0 + rowspan).min(n_rows_usize);
-                                let c_end = (c0 + colspan).min(n_cols_usize);
-                                for row_cells in grid_2d.iter_mut().take(r_end).skip(r0) {
-                                    for cell in row_cells.iter_mut().take(c_end).skip(c0) {
-                                        if cell.is_empty() {
-                                            *cell = txt.clone();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for r_idx in 0..n_rows_usize {
-                for c_idx in 0..n_cols_usize {
-                    let txt = &grid_2d[r_idx][c_idx];
-                    if !txt.is_empty() {
-                        cells_meta.push(GridCellItem {
-                            r0: r_idx,
-                            c0: c_idx,
-                            rowspan: 1,
-                            colspan: 1,
-                            text: txt.clone(),
-                            area_ratio: 1.0 / ((n_rows_usize * n_cols_usize).max(1) as f64),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Build rows_out AFTER merged-cell inheritance so rows matches grid!
-        let mut rows_out: Vec<String> = grid_2d
-            .iter()
-            .filter_map(|r| {
-                let non_empty: Vec<&str> = r.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if non_empty.is_empty() {
-                    None
-                } else {
-                    Some(
-                        r.iter()
-                            .map(|s| s.trim())
-                            .collect::<Vec<_>>()
-                            .join("  |  ")
-                            .trim_end_matches(|c| c == ' ' || c == '|')
-                            .trim()
-                            .to_string(),
-                    )
-                }
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let mut extra_formula_vals = Vec::new();
-        for (bx, by, btxt) in blk_texts {
-            if !seen_cell_texts.contains(&btxt) {
-                seen_cell_texts.insert(btxt.clone());
-                cell_count += 1;
-                out_texts.push(TextItem {
-                    x: bx,
-                    y: by,
-                    cx: bx,
-                    cy: by,
-                    text: btxt.clone(),
-                    etype: "ACAD_TABLE_FIELD".to_string(),
-                    layer: ly.to_string(),
-                    aci,
-                    rgb,
-                    height: 0.0,
-                    handle: handle_str.clone(),
-                    visual_bbox: None,
-                });
-                extra_formula_vals.push(btxt);
-            }
-        }
-        for &fh in &tb.field_handles {
-            let ftxt = resolve_field_object_text(doc, fh, 0).replace('\n', " ").trim().to_string();
-            if !ftxt.is_empty() && !seen_cell_texts.contains(&ftxt) {
-                seen_cell_texts.insert(ftxt.clone());
-                cell_count += 1;
-                let fcx = 0.5 * (bb.0 + bb.2);
-                let fcy = 0.5 * (bb.1 + bb.3);
-                out_texts.push(TextItem {
-                    x: fcx,
-                    y: fcy,
-                    cx: fcx,
-                    cy: fcy,
-                    text: ftxt.clone(),
-                    etype: "ACAD_TABLE_FIELD".to_string(),
-                    layer: ly.to_string(),
-                    aci,
-                    rgb,
-                    height: 0.0,
-                    handle: handle_str.clone(),
-                    visual_bbox: None,
-                });
-                extra_formula_vals.push(ftxt);
-            }
-        }
-        if !extra_formula_vals.is_empty() {
-            rows_out.push(format!("[formula_cells] {}", extra_formula_vals.join("  |  ")));
-        }
-        if !rows_out.is_empty() {
-            let first_row_title = grid_2d.first().and_then(|r| {
-                let non_empty: Vec<&str> = r.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if !non_empty.is_empty()
-                    && non_empty.iter().all(|&s| s == non_empty[0])
-                    && non_empty[0].chars().count() >= 3
-                {
-                    Some(non_empty[0].to_string())
-                } else {
-                    None
-                }
-            });
-            out_tables.push(NativeTableItem {
-                source: "acad_table",
-                layer: ly.to_string(),
-                table_title: first_row_title,
-                bbox: [
-                    norm_coord(bb.0),
-                    norm_coord(bb.1),
-                    norm_coord(bb.2),
-                    norm_coord(bb.3),
-                ],
-                row_count: n_rows_usize,
-                col_count: n_cols_usize,
-                cell_count,
-                rows: rows_out,
-                grid: grid_2d,
-                cells: cells_meta,
-                handle: handle_str,
-                space: space_tag.map(str::to_string),
-            });
-        }
-    }
-
-    // Recursive helper for nested INSERT text + DIMENSION + TABLE + MULTILEADER + TOLERANCE extraction
-    #[allow(clippy::too_many_arguments)]
-    fn collect_block_annotations(
-        doc: &CadDocument,
-        decode_ctx: &decode_ctx::DocDecodeCtx,
-        bname: &str,
-        layer_states: &HashMap<String, LayerState>,
-        text_styles: &HashMap<String, (f64, f64)>,
-        text_style_fonts: &HashMap<String, (String, String)>,
-        blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-        xclip_index: &crate::scene_ir::XClipIndex,
-        sort_index: &crate::rich_ir::SortOrderIndex<'_>,
-        anno_active_scale_name: &str,
-        parent_mat: [f64; 6],
-        parent_layer: &str,
-        parent_color: (u16, Option<[u8; 3]>),
-        clips: &[crate::scene_ir::ActiveClip],
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-        depth: usize,
-        stack: &mut Vec<String>,
-        space_tag: Option<&str>,
-        referenced_styles: &mut HashSet<String>,
-        out_texts: &mut Vec<TextItem>,
-        out_dims: &mut Vec<DimItem>,
-        out_tables: &mut Vec<NativeTableItem>,
-        out_anchors: &mut Option<&mut Vec<GeomAnchorEntry>>,
-        proxy_banners: &crate::cad_protocol::ProxyBannerRegistry,
-        proxy_banners_filtered: &mut usize,
-        minsert_cells_truncated: &mut usize,
-        table_non_finite_bbox_count: &mut usize,
-        visit_budget: &mut usize,
-    ) {
-        if *visit_budget == 0 || bname.is_empty() {
-            return;
-        }
-        *visit_budget -= 1;
-        let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
-            return;
-        };
-        let sc = affine_scale_est(parent_mat);
-        let in_clip = |wx: f64, wy: f64| -> bool {
-            clips.iter().all(|clip| clip.passes(wx, wy))
-        };
-        stack.push(bname.to_string());
-        for &h in sort_index.handle_view(br.handle, &br.entity_handles).iter() {
-            if crate::mcp_stdio::request_cancelled() {
-                break;
-            }
-            let Some(be) = doc.get_entity(h) else {
-                continue;
-            };
-            let eff_ly = eff_entity_layer(&be.common().layer, parent_layer, depth);
-            if !eff_entity_visible(be, eff_ly, layer_states) {
-                continue;
-            }
-            let Some((anno_dx, anno_dy)) =
-                crate::scene_ir::evaluate_entity_annotative_shift(doc, be, anno_active_scale_name)
-            else {
-                continue;
-            };
-            let parent_mat = if anno_dx != 0.0 || anno_dy != 0.0 {
-                affine_mul(parent_mat, [1.0, 0.0, 0.0, 1.0, anno_dx, anno_dy])
-            } else {
-                parent_mat
-            };
-            let ly = eff_ly.to_string();
-            let (aci, rgb) =
-                resolve_effective_entity_color(be.common().color, eff_ly, layer_states, parent_color);
-            let h_hex = Some(format!("{:X}", be.common().handle.value()));
-            match be {
-                EntityType::Text(t) => {
-                    referenced_styles.insert(t.style.to_ascii_lowercase());
-                    let sfont = style_font_name(text_style_fonts, &t.style);
-                    let txt = decode_ctx
-                        .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
-                        .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
-                        .trim()
-                        .to_string();
-                    if !txt.is_empty() {
-                        let (ox, oy) = text_anchor_ocs(t);
-                        let (wx, wy) = affine_apply(parent_mat, ox, oy);
-                        if !in_clip(wx, wy) {
-                            continue;
-                        }
-                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                        let (cox, coy) = text_entity_visual_center_ocs(t, &txt, text_styles);
-                        let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
-                        let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
-                        let vb = visual_corners_aabb_xf(
-                            text_visual_corners_2d(t, decode_ctx),
-                            Some(parent_mat),
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                        );
-                        out_texts.push(TextItem {
-                            x: rx,
-                            y: ry,
-                            cx: rcx,
-                            cy: rcy,
-                            text: txt,
-                            etype: "TEXT".to_string(),
-                            layer: ly,
-                            aci,
-                            rgb,
-                            height: norm_coord(t.height * sc),
-                            handle: h_hex,
-                            visual_bbox: vb,
-                        });
-                    }
-                }
-                EntityType::MText(m) => {
-                    referenced_styles.insert(m.style.to_ascii_lowercase());
-                    let sfont = style_font_name(text_style_fonts, &m.style);
-                    let txt = decode_ctx
-                        .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
-                        .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
-                    if !txt.is_empty() {
-                        let (wx, wy) = affine_apply(parent_mat, m.insertion_point.x, m.insertion_point.y);
-                        if !in_clip(wx, wy) {
-                            continue;
-                        }
-                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                        let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, text_styles);
-                        let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
-                        let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
-                        let vb = visual_corners_aabb_xf(
-                            mtext_visual_corners_2d(m, decode_ctx),
-                            Some(parent_mat),
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                        );
-                        out_texts.push(TextItem {
-                            x: rx,
-                            y: ry,
-                            cx: rcx,
-                            cy: rcy,
-                            text: txt,
-                            etype: "MTEXT".to_string(),
-                            layer: ly,
-                            aci,
-                            rgb,
-                            height: norm_coord(m.height * sc),
-                            handle: h_hex,
-                            visual_bbox: vb,
-                        });
-                    }
-                }
-                EntityType::AttributeEntity(att) => {
-                    if !att.flags.invisible {
-                        referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                        let txt = decode_ctx.extract_attrib_text(
-                            doc,
-                            att,
-                            style_font_name(text_style_fonts, &att.text_style),
-                        );
-                        if !txt.is_empty() {
-                            let (ox, oy) = attrib_anchor_xy(att);
-                            let (wx, wy) = affine_apply(parent_mat, ox, oy);
-                            if in_clip(wx, wy) {
-                                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att, decode_ctx),
-                                    Some(parent_mat),
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                );
-                                out_texts.push(TextItem {
-                                    x: rx,
-                                    y: ry,
-                                    cx: rx,
-                                    cy: ry,
-                                    text: txt,
-                                    etype: "ATTRIB".to_string(),
-                                    layer: ly,
-                                    aci,
-                                    rgb,
-                                    height: norm_coord(att.height * sc),
-                                    handle: h_hex,
-                                    visual_bbox: vb,
-                                });
-                            }
-                        }
-                    }
-                }
-                EntityType::AttributeDefinition(attdef) => {
-                    // AutoCAD protocol: constant ATTDEF inside a block definition (depth > 0) renders
-                    // once per INSERT (no companion ATTRIB entity is emitted by AutoCAD for constant attributes).
-                    if depth > 0 && attdef.flags.constant && !attdef.flags.invisible {
-                        referenced_styles.insert(attdef.text_style.to_ascii_lowercase());
-                        let txt = decode_ctx.extract_attdef_text(
-                            doc,
-                            attdef,
-                            style_font_name(text_style_fonts, &attdef.text_style),
-                            &attdef.default_value,
-                        );
-                        if !txt.is_empty() {
-                            let (ox, oy) = ocs_xy(
-                                attdef.normal.z,
-                                attdef.insertion_point.x,
-                                attdef.insertion_point.y,
-                            );
-                            let (wx, wy) = affine_apply(parent_mat, ox, oy);
-                            if in_clip(wx, wy) {
-                                let (rx, ry) =
-                                    if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                let h_w = (attdef.height * sc).abs();
-                                let est_w = estimate_cad_text_width(
-                                    &txt,
-                                    h_w.max(1e-4),
-                                    attdef.width_factor.abs().max(0.1),
-                                );
-                                let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
-                                out_texts.push(TextItem {
-                                    x: rx,
-                                    y: ry,
-                                    cx: rx + 0.5 * est_w,
-                                    cy: ry + 0.5 * h_w,
-                                    text: txt,
-                                    etype: "ATTRIB".to_string(),
-                                    layer: ly,
-                                    aci,
-                                    rgb,
-                                    height: norm_coord(attdef.height * sc),
-                                    handle: h_hex,
-                                    visual_bbox: vb,
-                                });
-                            }
-                        }
-                    }
-                }
-                EntityType::MultiLeader(ml) => {
-                    if matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
-                        continue;
-                    }
-                    let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
-                    if !txt.is_empty() {
-                        let pt = ml.context.text_location;
-                        let (wx, wy) = affine_apply(parent_mat, pt.x, pt.y);
-                        if in_clip(wx, wy) {
-                            let h_w = ml.context.text_height.abs() * sc;
-                            let est_w = estimate_cad_text_width(&txt, h_w.max(1e-3), 0.78);
-                            let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
-                            let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
-                            let cx_ocs = if left_dir && !right_dir {
-                                pt.x - 0.5 * est_w / sc.max(1e-9)
-                            } else {
-                                pt.x + 0.5 * est_w / sc.max(1e-9)
-                            };
-                            let (cwx, cwy) = affine_apply(parent_mat, cx_ocs, pt.y);
-                            let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                            let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
-                            out_texts.push(TextItem {
-                                x: rx,
-                                y: ry,
-                                cx: rcx,
-                                cy: rcy,
-                                text: txt,
-                                etype: "MULTILEADER".to_string(),
-                                layer: ly,
-                                aci,
-                                rgb,
-                                height: norm_coord(ml.context.text_height * sc),
-                                handle: h_hex,
-                                visual_bbox: None,
-                            });
-                        }
-                    }
-                }
-                EntityType::Tolerance(tol) => {
-                    let txt = crate::protocol::tolerance_display(&decode_ctx, &tol.text);
-                    if !txt.is_empty() {
-                        let (wx, wy) = affine_apply(parent_mat, tol.insertion_point.x, tol.insertion_point.y);
-                        if in_clip(wx, wy) {
-                            let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                            out_texts.push(TextItem {
-                                x: rx,
-                                y: ry,
-                                cx: rx,
-                                cy: ry,
-                                text: txt,
-                                etype: "TOLERANCE".to_string(),
-                                layer: ly,
-                                aci,
-                                rgb,
-                                height: 0.0,
-                                handle: h_hex,
-                                visual_bbox: None,
-                            });
-                        }
-                    }
-                }
-                EntityType::Table(tb) => {
-                    extract_table_entity(
-                        doc,
-                        decode_ctx,
-                        be,
-                        tb,
-                        &ly,
-                        aci,
-                        rgb,
-                        parent_mat,
-                        blk_bboxes,
-                        xclip_index,
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                        space_tag,
-                        out_texts,
-                        out_tables,
-                        table_non_finite_bbox_count,
-                    );
-                }
-                EntityType::Dimension(d) => {
-                    let base = d.base();
-                    if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
-                        let (wx, wy) = affine_apply(parent_mat, mw_x, mw_y);
-                        if in_clip(wx, wy) {
-                            if let Some(item) = build_dim_item_rs(
-                                doc,
-                                d,
-                                parent_mat,
-                                sc,
-                                do_rot,
-                                cos_a,
-                                sin_a,
-                                ly,
-                                aci,
-                                h_hex,
-                            ) {
-                                out_dims.push(item);
-                            }
-                        }
-                    }
-                }
-                EntityType::Line(_)
-                | EntityType::LwPolyline(_)
-                | EntityType::Polyline2D(_)
-                | EntityType::Circle(_)
-                | EntityType::Arc(_) => {
-                    if let Some(ref mut anchors_vec) = *out_anchors {
-                        if let Some(ref h) = h_hex {
-                            push_geom_anchors_for_entity(
-                                be,
-                                h,
-                                &ly,
-                                parent_mat,
-                                do_rot,
-                                cos_a,
-                                sin_a,
-                                anchors_vec,
-                            );
-                        }
-                    }
-                }
-                other if cad_kernel::is_insert(other) => {
-                    let sub = cad_kernel::as_insert(other).unwrap();
-                    for att in &sub.attributes {
-                        if att.flags.invisible || att.common.invisible {
-                            continue;
-                        }
-                        let att_ly = eff_entity_layer(&att.common.layer, &ly, depth + 1);
-                        if !eff_entity_visible(be, att_ly, layer_states) {
-                            continue;
-                        }
-                        referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                        let txt = decode_ctx.extract_attrib_text(
-                            doc,
-                            att,
-                            style_font_name(text_style_fonts, &att.text_style),
-                        );
-                        if !txt.is_empty() {
-                            let (ox, oy) = attrib_anchor_xy(att);
-                            let (wx, wy) = affine_apply(parent_mat, ox, oy);
-                            if in_clip(wx, wy) {
-                                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                let att_h = if !att.common.handle.is_null() {
-                                    Some(format!("{:X}", att.common.handle.value()))
-                                } else {
-                                    h_hex.clone()
-                                };
-                                let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att, decode_ctx),
-                                    Some(parent_mat),
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                );
-                                let (att_aci, att_rgb) = resolve_effective_entity_color(
-                                    att.common.color,
-                                    att_ly,
-                                    layer_states,
-                                    (aci, rgb),
-                                );
-                                out_texts.push(TextItem {
-                                    x: rx,
-                                    y: ry,
-                                    cx: rx,
-                                    cy: ry,
-                                    text: txt,
-                                    etype: "ATTRIB".to_string(),
-                                    layer: att_ly.to_string(),
-                                    aci: att_aci,
-                                    rgb: att_rgb,
-                                    height: norm_coord(att.height * sc),
-                                    handle: att_h,
-                                    visual_bbox: vb,
-                                });
-                            }
-                        }
-                    }
-                    let sub_bp = cad_kernel::block_base_point(doc, &sub.block_name);
-                    let local_clip = xclip_index.get(sub);
-                    let mut next_clips = clips.to_vec();
-                    let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                        * (cad_kernel::MAX_MINSERT_DIM as usize);
-                    let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
-                        sub,
-                        sub_bp,
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                        max_cells,
-                    );
-                    if truncated {
-                        *minsert_cells_truncated += 1;
-                    }
-                    if cad_kernel::check_block_expand(depth, &sub.block_name, stack)
-                        != cad_kernel::BlockExpandGuard::Allow
-                    {
-                        continue;
-                    }
-                    for cell in cells {
-                        let next_mat = affine_mul(parent_mat, cell.mat2d());
-                        if let Some(clip) = local_clip {
-                            next_clips.truncate(clips.len());
-                            next_clips.push(crate::scene_ir::ActiveClip::new(
-                                clip.placed(|x, y| affine_apply(next_mat, x, y)), clip.inverted,
-                            ));
-                        }
-                        collect_block_annotations(
-                            doc,
-                            decode_ctx,
-                            &sub.block_name,
-                            layer_states,
-                            text_styles,
-                            text_style_fonts,
-                            blk_bboxes,
-                            xclip_index,
-                            sort_index,
-                            anno_active_scale_name,
-                            next_mat,
-                            &ly,
-                            (aci, rgb),
-                            &next_clips,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                            depth + 1,
-                            stack,
-                            space_tag,
-                            referenced_styles,
-                            out_texts,
-                            out_dims,
-                            out_tables,
-                            out_anchors,
-                            proxy_banners,
-                            proxy_banners_filtered,
-                            minsert_cells_truncated,
-                            table_non_finite_bbox_count,
-                            visit_budget,
-                        );
-                    }
-                }
-                EntityType::Unknown(_) | EntityType::Extended(_) => {
-                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(be, doc.header.dim_scale);
-                    if let Some(dec) = decoded_tarch.as_ref() {
-                        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-                            if let (Some(center), Some(txt), Some(height)) =
-                                (dec.center, dec.label.as_ref(), dec.height)
-                            {
-                                let txt = txt.trim().to_string();
-                                if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                                    let (wx, wy) = affine_apply(parent_mat, center[0], center[1]);
-                                    if wx.is_finite() && wy.is_finite() && in_clip(wx, wy) {
-                                        let (rx, ry) = if do_rot {
-                                            rot_xy(wx, wy, cos_a, sin_a)
-                                        } else {
-                                            (wx, wy)
-                                        };
-                                        let world_h = height * sc;
-                                        let est_w = estimate_cad_text_width(
-                                            &txt,
-                                            world_h.abs().max(1e-3),
-                                            0.85,
-                                        );
-                                        out_texts.push(TextItem {
-                                            x: rx,
-                                            y: ry,
-                                            cx: rx + 0.5 * est_w,
-                                            cy: ry,
-                                            text: txt,
-                                            etype: dec.dxf_class.clone(),
-                                            layer: ly.clone(),
-                                            aci,
-                                            rgb,
-                                            height: norm_coord(world_h),
-                                            handle: h_hex.clone(),
-                                            visual_bbox: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if decoded_tarch.is_none() {
-                        if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, decode_ctx) {
-                            if !pf.is_placeholder {
-                                let p_etype = proxy_text_etype(&pf.class_name);
-                                for (tx, ty, th, raw_txt) in pf.texts {
-                                    let txt = decode_ctx.strip_mtext(&raw_txt, "");
-                                    if txt.is_empty() {
-                                        continue;
-                                    }
-                                    if proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                                        *proxy_banners_filtered += 1;
-                                        continue;
-                                    }
-                                    let (wx, wy) = affine_apply(parent_mat, tx, ty);
-                                    if !wx.is_finite() || !wy.is_finite() || !in_clip(wx, wy) {
-                                        continue;
-                                    }
-                                    let (rx, ry) = if do_rot {
-                                        rot_xy(wx, wy, cos_a, sin_a)
-                                    } else {
-                                        (wx, wy)
-                                    };
-                                    out_texts.push(TextItem {
-                                        x: rx,
-                                        y: ry,
-                                        cx: rx,
-                                        cy: ry,
-                                        text: txt,
-                                        etype: p_etype.to_string(),
-                                        layer: ly.clone(),
-                                        aci,
-                                        rgb,
-                                        height: norm_coord((th * sc).abs()),
-                                        handle: h_hex.clone(),
-                                        visual_bbox: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        stack.pop();
-    }
-
-    let mut blk_stack: Vec<String> = Vec::new();
-    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
-    let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
-    for &e in ordered_ents.iter() {
-        crate::cache_version::check_cancelled()?;
-        // AutoCAD protocol (`V6-06`): turning OFF/freezing a PaperSpace VIEWPORT's layer hides
-        // ONLY the viewport frame border — ModelSpace contents projected through the viewport
-        // MUST still be extracted, matching `scene_ir.rs` and `rich_ir/normalize.rs`!
-        if !raw_layout.eq_ignore_ascii_case("Model") {
-            if let EntityType::Viewport(vp) = e {
-                if crate::render::is_renderable_ps_viewport(vp) {
-                    let vp_frozen = crate::scene_ir::build_vp_frozen_set(doc, vp);
-                    let mut vp_layer_states = layer_states.clone();
-                    for fz in &vp_frozen {
-                        vp_layer_states
-                            .entry(fz.clone())
-                            .and_modify(|ls| ls.visible = false)
-                            .or_insert(LayerState {
-                                visible: false,
-                                frozen: true,
-                                off: false,
-                                plottable: true,
-                                aci: 7,
-                                true_color: None,
-                                linetype: String::new(),
-                                lineweight_mm: None,
-                                transparency_alpha: 255,
-                                handle: Handle::NULL,
-                                canonical_name: fz.clone(),
-                            });
-                    }
-                    let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
-                    let vp_mat = [m.a, m.b, m.c, m.d, m.tx, m.ty];
-                    let rect_poly = vec![
-                        [vp.center.x - 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
-                        [vp.center.x + 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
-                        [vp.center.x + 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
-                        [vp.center.x - 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
-                    ];
-                    let mut vp_clips = vec![crate::scene_ir::ActiveClip::new(rect_poly, false)];
-                    if let Some(poly) = crate::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
-                        if poly.len() >= 3 {
-                            vp_clips.push(crate::scene_ir::ActiveClip::new(poly, false));
-                        }
-                    }
-                    let vp_tag = format!("{raw_layout}:VP{}", vp.id);
-                    collect_block_annotations(
-                        doc,
-                        &decode_ctx,
-                        "*Model_Space",
-                        &vp_layer_states,
-                        &text_styles,
-                        &text_style_fonts,
-                        &blk_bboxes,
-                        &xclip_index,
-                        &sort_index,
-                        anno_active_scale_name.as_str(),
-                        vp_mat,
-                        "",
-                        (7, None),
-                        &vp_clips,
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                        0,
-                        &mut blk_stack,
-                        Some(&vp_tag),
-                        &mut referenced_styles,
-                        &mut texts,
-                        &mut dims,
-                        &mut native_tables,
-                        &mut None,
-                        &proxy_banners,
-                        &mut proxy_banners_filtered,
-                        &mut minsert_cells_truncated,
-                        &mut table_non_finite_bbox_count,
-                        &mut blk_visit_budget,
-                    );
-                }
-            }
-        }
-        if !entity_is_visible(e, &layer_states) {
+        let eff_ly =
+            DocViewContext::effective_entity_layer(&be.common().layer, frame.parent_layer, frame.depth);
+        if !DocViewContext::effective_entity_visible(be, eff_ly, frame.layer_states) {
             continue;
         }
-        let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
-            doc,
-            e,
-            anno_active_scale_name.as_str(),
+        let Some((anno_dx, anno_dy)) = crate::scene_ir::evaluate_entity_annotative_shift(
+            ctx.doc,
+            be,
+            ctx.anno_active_scale_name.as_str(),
         ) else {
             continue;
         };
-        let has_anno_xf = !anno_mat.is_identity();
-        let anno_m6: Option<[f64; 6]> = has_anno_xf
-            .then_some([anno_mat.a, anno_mat.b, anno_mat.c, anno_mat.d, anno_mat.tx, anno_mat.ty]);
-        visible_entities += 1;
-        let dt = dxftype_name(e);
-        let ly = e.common().layer.clone();
-        let (aci, rgb) =
-            resolve_effective_entity_color(e.common().color, &ly, &layer_states, (7, None));
-        let h_hex_str = format!("{:X}", e.common().handle.value());
-        *entity_types.entry(dt.to_string()).or_insert(0) += 1;
-        *layers_counts.entry(ly.clone()).or_insert(0) += 1;
-        *aci_counts.entry(aci).or_insert(0) += 1;
+        let parent_mat = if anno_dx != 0.0 || anno_dy != 0.0 {
+            frame.parent_mat.mul(&SceneMat2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: anno_dx,
+                ty: anno_dy,
+            })
+        } else {
+            frame.parent_mat
+        };
+        let sc = parent_mat.scale_est();
+        let ly = eff_ly.to_string();
+        let (aci, rgb) = DocViewContext::resolve_effective_entity_color(
+            be.common().color,
+            eff_ly,
+            frame.layer_states,
+            frame.parent_color,
+        );
+        let h_hex = Some(format!("{:X}", be.common().handle.value()));
+        let meta = EntityStyleMeta {
+            layer: ly.clone(),
+            aci,
+            rgb,
+            handle: h_hex.clone(),
+        };
 
-        if let Some(eb) = annotated_entity_bbox(doc, e, &blk_bboxes, &xclip_index, &anno_mat, cos_a, sin_a, do_rot) {
-            boxes.push(eb);
-            box_is_text.push(crate::geometry_core::is_text_like_entity(e));
-            entity_rows_total += 1;
-            if retain_rows {
-                entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+        match be {
+            EntityType::Text(t) => extract_block_text(ctx, t, meta, parent_mat, frame, sink),
+            EntityType::MText(m) => extract_block_mtext(ctx, m, meta, parent_mat, frame, sink),
+            EntityType::AttributeEntity(att) => {
+                extract_block_attrib(ctx, att, meta, parent_mat, frame, sink)
             }
-        } else if let EntityType::Spline(sp) = e {
-            if let Err(err_code) = crate::curves::trace_spline(sp, |p| p) {
-                *spline_error_counts.entry(err_code).or_insert(0) += 1;
-            }
-        }
-
-        match e {
-            EntityType::Text(t) => {
-                referenced_styles.insert(t.style.to_ascii_lowercase());
-                let sfont = style_font_name(&text_style_fonts, &t.style);
-                let txt = decode_ctx
-                    .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
-                    .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
-                    .trim()
-                    .to_string();
-                if !txt.is_empty() {
-                    let (raw_ox, raw_oy) = text_anchor_ocs(t);
-                    let (ox, oy) = if has_anno_xf { anno_mat.apply(raw_ox, raw_oy) } else { (raw_ox, raw_oy) };
-                    let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                    let (raw_cox, raw_coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
-                    let (cox, coy) = if has_anno_xf { anno_mat.apply(raw_cox, raw_coy) } else { (raw_cox, raw_coy) };
-                    let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
-                    let vb = visual_corners_aabb_xf(
-                        text_visual_corners_2d(t, &decode_ctx),
-                        anno_m6,
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                    );
-                    let eff_h = if has_anno_xf { t.height * anno_mat.scale_est() } else { t.height };
-                    texts.push(TextItem {
-                        x: rx,
-                        y: ry,
-                        cx: rcx,
-                        cy: rcy,
-                        text: txt,
-                        etype: "TEXT".to_string(),
-                        layer: ly,
-                        aci,
-                        rgb,
-                        height: norm_coord(eff_h),
-                        handle: Some(h_hex_str),
-                        visual_bbox: vb,
-                    });
-                }
-            }
-            EntityType::MText(m) => {
-                referenced_styles.insert(m.style.to_ascii_lowercase());
-                let sfont = style_font_name(&text_style_fonts, &m.style);
-                let txt = decode_ctx
-                    .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
-                    .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
-                if !txt.is_empty() {
-                    let (ox, oy) = if has_anno_xf {
-                        anno_mat.apply(m.insertion_point.x, m.insertion_point.y)
-                    } else {
-                        (m.insertion_point.x, m.insertion_point.y)
-                    };
-                    let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                    let (raw_cox, raw_coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
-                    let (cox, coy) = if has_anno_xf { anno_mat.apply(raw_cox, raw_coy) } else { (raw_cox, raw_coy) };
-                    let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
-                    let vb = visual_corners_aabb_xf(
-                        mtext_visual_corners_2d(m, &decode_ctx),
-                        anno_m6,
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                    );
-                    let eff_h = if has_anno_xf { m.height * anno_mat.scale_est() } else { m.height };
-                    texts.push(TextItem {
-                        x: rx,
-                        y: ry,
-                        cx: rcx,
-                        cy: rcy,
-                        text: txt,
-                        etype: "MTEXT".to_string(),
-                        layer: ly,
-                        aci,
-                        rgb,
-                        height: norm_coord(eff_h),
-                        handle: Some(h_hex_str),
-                        visual_bbox: vb,
-                    });
-                }
+            EntityType::AttributeDefinition(attdef) => {
+                extract_block_const_attdef(ctx, attdef, meta, parent_mat, frame, sink)
             }
             EntityType::MultiLeader(ml) => {
-                if !matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
-                    let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
-                    if !txt.is_empty() {
-                        let pt = ml.context.text_location;
-                        let est_w = estimate_cad_text_width(&txt, ml.context.text_height.abs().max(1e-3), 0.78);
-                        let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
-                        let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
-                        let cx_ocs = if left_dir && !right_dir {
-                            pt.x - 0.5 * est_w
-                        } else {
-                            pt.x + 0.5 * est_w
-                        };
-                        let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
-                        let (rcx, rcy) = if do_rot { rot_xy(cx_ocs, pt.y, cos_a, sin_a) } else { (cx_ocs, pt.y) };
-                        texts.push(TextItem {
-                            x: rx,
-                            y: ry,
-                            cx: rcx,
-                            cy: rcy,
-                            text: txt,
-                            etype: "MULTILEADER".to_string(),
-                            layer: ly,
+                extract_block_multileader(ctx, ml, meta, parent_mat, frame, sink)
+            }
+            EntityType::Tolerance(tol) => {
+                extract_block_tolerance(ctx, tol, meta, parent_mat, frame, sink)
+            }
+            EntityType::Table(tb) => {
+                let placement = TablePlacement {
+                    layer: &ly,
+                    aci,
+                    rgb,
+                    mat: parent_mat,
+                    rotation: frame.rotation,
+                    space_tag: frame.space_tag,
+                };
+                let mut tsink = TableOutputSink {
+                    out_texts: sink.texts,
+                    out_tables: sink.tables,
+                    non_finite_table_count: sink.table_non_finite_bbox_count,
+                };
+                extract_table_entity(ctx, be, tb, &placement, &mut tsink);
+            }
+            EntityType::Dimension(d) => {
+                let base = d.base();
+                if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                    let (wx, wy) = parent_mat.apply(mw_x, mw_y);
+                    if frame.in_clip(wx, wy) {
+                        if let Some(item) = build_dim_item_rs(
+                            ctx.doc,
+                            d,
+                            mat2d_to_array(parent_mat),
+                            sc,
+                            frame.rotation.do_rot,
+                            frame.rotation.cos_a,
+                            frame.rotation.sin_a,
+                            ly,
                             aci,
-                            rgb,
-                            height: norm_coord(ml.context.text_height),
-                            handle: Some(h_hex_str),
-                            visual_bbox: None,
-                        });
+                            h_hex,
+                        ) {
+                            sink.dims.push(item);
+                        }
                     }
                 }
             }
+            EntityType::Line(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_)
+            | EntityType::Circle(_)
+            | EntityType::Arc(_) => {
+                if let Some(ref mut anchors_vec) = sink.anchors {
+                    if let Some(ref h_str) = h_hex {
+                        push_geom_anchors_for_entity(
+                            be,
+                            h_str,
+                            &ly,
+                            mat2d_to_array(parent_mat),
+                            frame.rotation.do_rot,
+                            frame.rotation.cos_a,
+                            frame.rotation.sin_a,
+                            anchors_vec,
+                        );
+                    }
+                }
+            }
+            other if cad_kernel::is_insert(other) => {
+                let sub = cad_kernel::as_insert(other).unwrap();
+                extract_block_insert_attribs(ctx, other, sub, &meta, parent_mat, frame, sink);
+                let sub_bp = cad_kernel::block_base_point(ctx.doc, &sub.block_name);
+                let local_clip = ctx.xclip_index.get(sub);
+                let mut next_clips = frame.clips.to_vec();
+                let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                    * (cad_kernel::MAX_MINSERT_DIM as usize);
+                let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
+                    sub,
+                    sub_bp,
+                    None,
+                    cad_kernel::MAX_MINSERT_DIM,
+                    max_cells,
+                );
+                if truncated {
+                    *sink.minsert_cells_truncated += 1;
+                }
+                if cad_kernel::check_block_expand(frame.depth, &sub.block_name, sink.stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
+                    continue;
+                }
+                for cell in cells {
+                    let next_mat = parent_mat.mul(&SceneMat2D::projected(cell.mat4));
+                    if let Some(clip) = local_clip {
+                        next_clips.truncate(frame.clips.len());
+                        next_clips.push(crate::scene_ir::ActiveClip::new(
+                            clip.placed(|x, y| affine_apply(next_mat, x, y)),
+                            clip.inverted,
+                        ));
+                    }
+                    let next_frame = BlockWalkFrame {
+                        layer_states: frame.layer_states,
+                        parent_mat: next_mat,
+                        parent_layer: &ly,
+                        parent_color: (aci, rgb),
+                        clips: &next_clips,
+                        rotation: frame.rotation,
+                        depth: frame.depth + 1,
+                        space_tag: frame.space_tag,
+                    };
+                    collect_block_annotations(ctx, &sub.block_name, &next_frame, sink);
+                }
+            }
+            EntityType::Unknown(_) | EntityType::Extended(_) => {
+                extract_block_proxy_or_tarch(ctx, be, &meta, parent_mat, frame, sink);
+            }
+            _ => {}
+        }
+    }
+    sink.stack.pop();
+}
+
+/// Project `*Model_Space` annotations through a PaperSpace `VIEWPORT` (AutoCAD `V6-06`:
+/// viewport frame layer visibility never hides projected ModelSpace contents).
+fn extract_viewport_model_annotations(
+    ctx: &DocViewContext<'_>,
+    raw_layout: &str,
+    vp: &acadrust::entities::Viewport,
+    blk_stack: &mut Vec<String>,
+    blk_visit_budget: &mut usize,
+    accum: &mut ExtractionAccum,
+) {
+    if !crate::render::is_renderable_ps_viewport(vp) {
+        return;
+    }
+    let vp_layer_states = ctx.viewport_layer_states(vp);
+    let vp_mat = crate::scene_ir::viewport_model_to_paper_mat(vp);
+    let rect_poly = vec![
+        [vp.center.x - 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
+        [vp.center.x + 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
+        [vp.center.x + 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
+        [vp.center.x - 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
+    ];
+    let mut vp_clips = vec![crate::scene_ir::ActiveClip::new(rect_poly, false)];
+    if let Some(poly) = crate::scene_ir::extract_vp_clip_polygon_paper(ctx.doc, vp) {
+        if poly.len() >= 3 {
+            vp_clips.push(crate::scene_ir::ActiveClip::new(poly, false));
+        }
+    }
+    let vp_tag = format!("{raw_layout}:VP{}", vp.id);
+    let frame = BlockWalkFrame {
+        layer_states: &vp_layer_states,
+        parent_mat: vp_mat,
+        parent_layer: "",
+        parent_color: (7, None),
+        clips: &vp_clips,
+        rotation: ctx.rotation,
+        depth: 0,
+        space_tag: Some(&vp_tag),
+    };
+    let mut sink = BlockWalkSink {
+        stack: blk_stack,
+        referenced_styles: &mut accum.referenced_styles,
+        texts: &mut accum.texts,
+        dims: &mut accum.dims,
+        tables: &mut accum.native_tables,
+        anchors: None,
+        proxy_banners_filtered: &mut accum.proxy_banners_filtered,
+        minsert_cells_truncated: &mut accum.minsert_cells_truncated,
+        table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
+        visit_budget: blk_visit_budget,
+    };
+    collect_block_annotations(ctx, "*Model_Space", &frame, &mut sink);
+}
+
+/// Stage 1: Traverse active layout entities in sort order, collecting visible entity counts,
+/// bounding boxes, `EntityRow`s, annotations, tables, dimensions, and warnings.
+fn extract_active_layout_entities(
+    ctx: &DocViewContext<'_>,
+    raw_layout: &str,
+    br_h: Handle,
+    ents: &[&EntityType],
+    retain_rows: bool,
+    blk_visit_budget: &mut usize,
+    accum: &mut ExtractionAccum,
+) -> Result<(), String> {
+    let mut blk_stack: Vec<String> = Vec::new();
+    let ordered_ents = ctx.sort_index.entity_view(br_h, ents.into());
+
+    for &e in ordered_ents.iter() {
+        crate::cache_version::check_cancelled()?;
+        if !raw_layout.eq_ignore_ascii_case("Model") {
+            if let EntityType::Viewport(vp) = e {
+                extract_viewport_model_annotations(
+                    ctx,
+                    raw_layout,
+                    vp,
+                    &mut blk_stack,
+                    blk_visit_budget,
+                    accum,
+                );
+            }
+        }
+        if !entity_is_visible(e, &ctx.layer_states) {
+            continue;
+        }
+        let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
+            ctx.doc,
+            e,
+            ctx.anno_active_scale_name.as_str(),
+        ) else {
+            continue;
+        };
+        let anno_opt = (!anno_mat.is_identity()).then_some(anno_mat);
+        accum.visible_entities += 1;
+        let dt = dxftype_name(e);
+        let ly = e.common().layer.clone();
+        let (aci, rgb) = DocViewContext::resolve_effective_entity_color(
+            e.common().color,
+            &ly,
+            &ctx.layer_states,
+            (7, None),
+        );
+        let h_hex_str = format!("{:X}", e.common().handle.value());
+        *accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
+        *accum.layers_counts.entry(ly.clone()).or_insert(0) += 1;
+        *accum.aci_counts.entry(aci).or_insert(0) += 1;
+
+        if let Some(eb) = annotated_entity_bbox(
+            ctx.doc,
+            e,
+            &ctx.blk_bboxes,
+            &ctx.xclip_index,
+            &anno_mat,
+            ctx.rotation.cos_a,
+            ctx.rotation.sin_a,
+            ctx.rotation.do_rot,
+        ) {
+            accum.boxes.push(eb);
+            accum
+                .box_is_text
+                .push(crate::geometry_core::is_text_like_entity(e));
+            accum.entity_rows_total += 1;
+            if retain_rows {
+                accum.entity_rows.push(EntityRow::from_bbox(
+                    h_hex_str.clone(),
+                    dt.to_string(),
+                    ly.clone(),
+                    aci,
+                    eb,
+                ));
+            }
+        } else if let EntityType::Spline(sp) = e {
+            if let Err(err_code) = crate::curves::trace_spline(sp, |p| p) {
+                *accum.spline_error_counts.entry(err_code).or_insert(0) += 1;
+            }
+        }
+
+        let meta = EntityStyleMeta {
+            layer: ly.clone(),
+            aci,
+            rgb,
+            handle: Some(h_hex_str.clone()),
+        };
+
+        match e {
+            EntityType::Text(t) => extract_top_text(ctx, t, meta, anno_opt, accum),
+            EntityType::MText(m) => extract_top_mtext(ctx, m, meta, anno_opt, accum),
+            EntityType::MultiLeader(ml) => extract_top_multileader(ctx, ml, meta, accum),
             EntityType::Line(_)
             | EntityType::LwPolyline(_)
             | EntityType::Polyline2D(_)
@@ -1444,133 +625,60 @@ fn inspect_with_rows(
                     e,
                     &h_hex_str,
                     &ly,
-                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                    &mut geom_anchors,
+                    mat2d_to_array(SceneMat2D::identity()),
+                    ctx.rotation.do_rot,
+                    ctx.rotation.cos_a,
+                    ctx.rotation.sin_a,
+                    &mut accum.geom_anchors,
                 );
             }
             EntityType::Dimension(d) => {
                 if let Some(item) = build_dim_item_rs(
-                    doc,
+                    ctx.doc,
                     d,
-                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    mat2d_to_array(SceneMat2D::identity()),
                     1.0,
-                    do_rot,
-                    cos_a,
-                    sin_a,
+                    ctx.rotation.do_rot,
+                    ctx.rotation.cos_a,
+                    ctx.rotation.sin_a,
                     ly,
                     aci,
                     Some(h_hex_str),
                 ) {
-                    dims.push(item);
+                    accum.dims.push(item);
                 }
             }
             EntityType::Table(tb) => {
-                extract_table_entity(
-                    doc,
-                    &decode_ctx,
-                    e,
-                    tb,
-                    &ly,
+                let placement = TablePlacement {
+                    layer: &ly,
                     aci,
                     rgb,
-                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                    &blk_bboxes,
-                    &xclip_index,
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                    None,
-                    &mut texts,
-                    &mut native_tables,
-                    &mut table_non_finite_bbox_count,
-                );
+                    mat: SceneMat2D::identity(),
+                    rotation: ctx.rotation,
+                    space_tag: None,
+                };
+                let mut tsink = TableOutputSink {
+                    out_texts: &mut accum.texts,
+                    out_tables: &mut accum.native_tables,
+                    non_finite_table_count: &mut accum.table_non_finite_bbox_count,
+                };
+                extract_table_entity(ctx, e, tb, &placement, &mut tsink);
             }
-            EntityType::Tolerance(tol) => {
-                let txt = crate::protocol::tolerance_display(&decode_ctx, &tol.text);
-                if !txt.is_empty() {
-                    let (rx, ry) = if do_rot {
-                        rot_xy(tol.insertion_point.x, tol.insertion_point.y, cos_a, sin_a)
-                    } else {
-                        (tol.insertion_point.x, tol.insertion_point.y)
-                    };
-                    texts.push(TextItem {
-                        x: rx,
-                        y: ry,
-                        cx: rx,
-                        cy: ry,
-                        text: txt,
-                        etype: "TOLERANCE".to_string(),
-                        layer: ly,
-                        aci,
-                        rgb,
-                        height: 0.0,
-                        handle: Some(h_hex_str),
-                        visual_bbox: None,
-                    });
-                }
-            }
+            EntityType::Tolerance(tol) => extract_top_tolerance(ctx, tol, meta, accum),
             EntityType::AttributeDefinition(attdef) => {
                 // Uninstantiated ATTDEF templates are NOT physical drawing text; keep font style
                 // tracking only (still queryable explicitly via `query --type ATTDEF`).
                 if !attdef.flags.invisible {
-                    referenced_styles.insert(attdef.text_style.to_ascii_lowercase());
+                    accum
+                        .referenced_styles
+                        .insert(attdef.text_style.to_ascii_lowercase());
                 }
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                for att in &ins.attributes {
-                    let att_ly = eff_entity_layer(&att.common.layer, &ins.common.layer, 1);
-                    if att.flags.invisible || att.common.invisible || !eff_entity_visible(other, att_ly, &layer_states) {
-                        continue;
-                    }
-                    referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                    let txt = decode_ctx.extract_attrib_text(
-                        doc,
-                        att,
-                        style_font_name(&text_style_fonts, &att.text_style),
-                    );
-                    if !txt.is_empty() {
-                        let (ox, oy) = attrib_anchor_xy(att);
-                        let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                        let att_h = if !att.common.handle.is_null() {
-                            format!("{:X}", att.common.handle.value())
-                        } else {
-                            h_hex_str.clone()
-                        };
-                        let vb = visual_corners_aabb_xf(
-                            attrib_visual_corners_2d(att, &decode_ctx),
-                            None,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                        );
-                        let (att_aci, att_rgb) = resolve_effective_entity_color(
-                            att.common.color,
-                            att_ly,
-                            &layer_states,
-                            (aci, rgb),
-                        );
-                        texts.push(TextItem {
-                            x: rx,
-                            y: ry,
-                            cx: rx,
-                            cy: ry,
-                            text: txt,
-                            etype: "ATTRIB".to_string(),
-                            layer: att_ly.to_owned(),
-                            aci: att_aci,
-                            rgb: att_rgb,
-                            height: norm_coord(att.height),
-                            handle: Some(att_h),
-                            visual_bbox: vb,
-                        });
-                    }
-                }
-                let bp = cad_kernel::block_base_point(doc, &ins.block_name);
-                let local_clip = xclip_index.get(ins);
+                extract_top_insert_attribs(ctx, other, ins, &h_hex_str, (aci, rgb), accum);
+                let bp = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
+                let local_clip = ctx.xclip_index.get(ins);
                 let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
                     * (cad_kernel::MAX_MINSERT_DIM as usize);
                 let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
@@ -1581,7 +689,7 @@ fn inspect_with_rows(
                     max_cells,
                 );
                 if truncated {
-                    minsert_cells_truncated += 1;
+                    accum.minsert_cells_truncated += 1;
                 }
                 if cad_kernel::check_block_expand(0, &ins.block_name, &blk_stack)
                     != cad_kernel::BlockExpandGuard::Allow
@@ -1589,341 +697,366 @@ fn inspect_with_rows(
                     continue;
                 }
                 for cell in cells {
-                    let mat = cell.mat2d();
-                    let top_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
-                        clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
-                    ));
-                    collect_block_annotations(
-                        doc,
-                        &decode_ctx,
-                        &ins.block_name,
-                        &layer_states,
-                        &text_styles,
-                        &text_style_fonts,
-                        &blk_bboxes,
-                        &xclip_index,
-                        &sort_index,
-                        anno_active_scale_name.as_str(),
-                        mat,
-                        &ly,
-                        (aci, rgb),
-                        top_clips.as_slice(),
-                        do_rot,
-                        cos_a,
-                        sin_a,
-                        1,
-                        &mut blk_stack,
-                        None,
-                        &mut referenced_styles,
-                        &mut texts,
-                        &mut dims,
-                        &mut native_tables,
-                        &mut Some(&mut geom_anchors),
-                        &proxy_banners,
-                        &mut proxy_banners_filtered,
-                        &mut minsert_cells_truncated,
-                        &mut table_non_finite_bbox_count,
-                        &mut blk_visit_budget,
-                    );
+                    let mat = SceneMat2D::projected(cell.mat4);
+                    let top_clips = local_clip.map(|clip| {
+                        crate::scene_ir::ActiveClip::new(
+                            clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
+                            clip.inverted,
+                        )
+                    });
+                    let frame = BlockWalkFrame {
+                        layer_states: &ctx.layer_states,
+                        parent_mat: mat,
+                        parent_layer: &ly,
+                        parent_color: (aci, rgb),
+                        clips: top_clips.as_slice(),
+                        rotation: ctx.rotation,
+                        depth: 1,
+                        space_tag: None,
+                    };
+                    let mut sink = BlockWalkSink {
+                        stack: &mut blk_stack,
+                        referenced_styles: &mut accum.referenced_styles,
+                        texts: &mut accum.texts,
+                        dims: &mut accum.dims,
+                        tables: &mut accum.native_tables,
+                        anchors: Some(&mut accum.geom_anchors),
+                        proxy_banners_filtered: &mut accum.proxy_banners_filtered,
+                        minsert_cells_truncated: &mut accum.minsert_cells_truncated,
+                        table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
+                        visit_budget: blk_visit_budget,
+                    };
+                    collect_block_annotations(ctx, &ins.block_name, &frame, &mut sink);
                 }
             }
             EntityType::Viewport(_) => {}
             EntityType::RasterImage(img) => {
-                *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
-                let samples = warning_samples.entry(dt.to_string()).or_default();
-                if samples.len() < 5 {
-                    let mut fname = img.file_path.trim().to_string();
-                    if fname.is_empty() {
-                        if let Some(dh) = img.definition_handle {
-                            if let Some(ObjectType::ImageDefinition(def)) = doc.objects.get(&dh) {
-                                fname = def.file_name.trim().to_string();
-                            }
-                        }
-                    }
-                    let label = if !fname.is_empty() {
-                        format!("{} (layer={}, at=({:.1},{:.1}))", fname, ly, img.insertion_point.x, img.insertion_point.y)
-                    } else {
-                        format!("layer={}, at=({:.1},{:.1})", ly, img.insertion_point.x, img.insertion_point.y)
-                    };
-                    samples.push(label);
-                }
+                record_raster_image_warning(ctx, img, dt, &ly, accum);
             }
             EntityType::Ole2Frame(_) | EntityType::Underlay(_) | EntityType::Wipeout(_) => {
-                *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
-                let samples = warning_samples.entry(dt.to_string()).or_default();
-                if samples.len() < 5 {
-                    if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_index), cos_a, sin_a, do_rot) {
-                        samples.push(format!("layer={}, at=({:.1},{:.1})", ly, 0.5 * (eb.0 + eb.2), 0.5 * (eb.1 + eb.3)));
-                    } else {
-                        samples.push(format!("layer={ly}"));
-                    }
-                }
+                record_positioned_warning(ctx, e, dt, &ly, accum);
             }
             EntityType::Solid3D(_)
             | EntityType::Surface(_)
             | EntityType::Body(_)
             | EntityType::Region(_) => {
-                *has_3d.entry(dt.to_string()).or_insert(0) += 1;
+                *accum.has_3d.entry(dt.to_string()).or_insert(0) += 1;
                 if crate::rich_ir::explode_bridge::explode_acis_or_mline(e).is_empty() {
-                    unexploded_acis_count += 1;
+                    accum.unexploded_acis_count += 1;
                 }
             }
             EntityType::Face3D(_)
             | EntityType::Mesh(_)
             | EntityType::PolyfaceMesh(_)
             | EntityType::PolygonMesh(_) => {
-                *has_3d.entry(dt.to_string()).or_insert(0) += 1;
+                *accum.has_3d.entry(dt.to_string()).or_insert(0) += 1;
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, doc.header.dim_scale);
-                if let Some(dec) = decoded_tarch.as_ref() {
-                    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-                        if let (Some(center), Some(txt), Some(height)) =
-                            (dec.center, dec.label.as_ref(), dec.height)
-                        {
-                            let txt = txt.trim().to_string();
-                            if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                                let (rx, ry) = if do_rot {
-                                    rot_xy(center[0], center[1], cos_a, sin_a)
-                                } else {
-                                    (center[0], center[1])
-                                };
-                                let est_w =
-                                    estimate_cad_text_width(&txt, height.abs().max(1e-3), 0.85);
-                                texts.push(TextItem {
-                                    x: rx,
-                                    y: ry,
-                                    cx: rx + 0.5 * est_w,
-                                    cy: ry,
-                                    text: txt,
-                                    etype: dec.dxf_class.clone(),
-                                    layer: ly.clone(),
-                                    aci,
-                                    rgb,
-                                    height: norm_coord(height),
-                                    handle: Some(h_hex_str.clone()),
-                                    visual_bbox: None,
-                                });
-                            }
-                        }
-                    }
-                }
-                let is_tarch = decoded_tarch.is_some();
-                if !is_tarch {
-                    let is_opaque_proxy = match e {
-                        EntityType::Unknown(_) => true,
-                        EntityType::Extended(ext) => {
-                            matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
-                        }
-                        _ => false,
-                    };
-                    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx) {
-                        if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
-                            if is_opaque_proxy {
-                                proxy_fallback_extracted_count += 1;
-                            }
-                            let p_etype = proxy_text_etype(&pf.class_name);
-                            for (tx, ty, th, raw_txt) in pf.texts {
-                                let txt = decode_ctx.strip_mtext(&raw_txt, "");
-                                if txt.is_empty() || !tx.is_finite() || !ty.is_finite() {
-                                    continue;
-                                }
-                                if proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                                    proxy_banners_filtered += 1;
-                                    continue;
-                                }
-                                let (rx, ry) = if do_rot {
-                                    rot_xy(tx, ty, cos_a, sin_a)
-                                } else {
-                                    (tx, ty)
-                                };
-                                texts.push(TextItem {
-                                    x: rx,
-                                    y: ry,
-                                    cx: rx,
-                                    cy: ry,
-                                    text: txt,
-                                    etype: p_etype.to_string(),
-                                    layer: ly.clone(),
-                                    aci,
-                                    rgb,
-                                    height: norm_coord(th.abs()),
-                                    handle: Some(h_hex_str.clone()),
-                                    visual_bbox: None,
-                                });
-                            }
-                        } else if is_opaque_proxy {
-                            unextracted_proxy_count += 1;
-                            let samples = warning_samples
-                                .entry("ACAD_PROXY_UNEXTRACTED".to_string())
-                                .or_default();
-                            if samples.len() < 5 {
-                                samples.push(format!("{} (layer={}, handle={})", pf.class_name, ly, h_hex_str));
-                            }
-                        }
-                    } else if is_opaque_proxy {
-                        unextracted_proxy_count += 1;
-                        let samples = warning_samples
-                            .entry("ACAD_PROXY_UNEXTRACTED".to_string())
-                            .or_default();
-                        if samples.len() < 5 {
-                            samples.push(format!("layer={}, handle={}", ly, h_hex_str));
-                        }
-                    }
-                }
+                extract_top_proxy_or_tarch(ctx, e, &meta, &h_hex_str, accum);
             }
             _ => {}
         }
     }
+    Ok(())
+}
 
-    // Single-source-of-truth WIPEOUT occlusion & XREF text projection shared with `NormalizedScene`
-    // (`P1-7`, `BOMB-4`, `P1-D`, Cut 2): invokes scene build whenever the drawing has >= 1 `WIPEOUT`
-    // OR external XREF so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent across
-    // both WIPEOUT occlusion and external-reference (XREF) texts without duplicating XREF loading.
-    crate::cache_version::check_cancelled()?;
-    let mut occluded_entities_count = 0usize;
-    // circular XREF chains are a nested-resolution failure invisible to the
-    // top-level status scan; they surface through the same scene build inspect
-    // already performs, at zero extra resolution cost
-    let mut xref_cycle_cnt = 0usize;
-    let xref_names_lower: HashSet<String> = doc
-        .block_records
-        .iter()
-        .filter(|b| fidelity_ext::is_xref_block(b))
-        .map(|b| b.name.to_ascii_lowercase())
-        .collect();
-    if scene_ir::doc_has_any_wipeout_or_xref(doc) {
-        if let Ok(scene) = scene_ir::build_normalized_scene_tracked(
-            doc,
-            &host,
-            &raw_layout,
-            auto_rotate,
-            &[],
-            &policy,
-            &mut deps,
-        ) {
-            occluded_entities_count = scene.occluded_entities_count;
-            xref_cycle_cnt = scene.xref_cycle_count();
-            if !include_occluded && occluded_entities_count > 0 {
-                let occ_ents: Vec<&scene_ir::SceneEntity> = scene
-                    .entities
-                    .iter()
-                    .filter(|e| e.occluded_by_wipeout && e.text.is_some())
-                    .collect();
-                if !occ_ents.is_empty() {
-                    texts.retain(|t| {
-                        let is_occ = occ_ents.iter().any(|oe| {
-                            let handle_match = match t.handle.as_deref() {
-                                Some(h) => h.eq_ignore_ascii_case(&oe.handle_hex),
-                                None => oe.text.as_deref() == Some(t.text.as_str()),
-                            };
-                            if !handle_match {
-                                return false;
-                            }
-                            let oe_span = (oe.bbox[2] - oe.bbox[0])
-                                .abs()
-                                .max((oe.bbox[3] - oe.bbox[1]).abs());
-                            let eps = oe_span.max(t.height.abs()).max(1e-9) * 0.05;
-                            if let Some(vb) = t.visual_bbox {
-                                vb[0] <= oe.bbox[2] + eps
-                                    && vb[2] >= oe.bbox[0] - eps
-                                    && vb[1] <= oe.bbox[3] + eps
-                                    && vb[3] >= oe.bbox[1] - eps
-                            } else {
-                                let pad = oe_span.max(t.height.abs()).max(1e-9) * 0.25;
-                                (t.cx >= oe.bbox[0] - pad
-                                    && t.cx <= oe.bbox[2] + pad
-                                    && t.cy >= oe.bbox[1] - pad
-                                    && t.cy <= oe.bbox[3] + pad)
-                                    || (t.x >= oe.bbox[0] - pad
-                                        && t.x <= oe.bbox[2] + pad
-                                        && t.y >= oe.bbox[1] - pad
-                                        && t.y <= oe.bbox[3] + pad)
-                            }
-                        });
-                        !is_occ
-                    });
-                }
+/// Stage 5: Discover PaperSpace layout title blocks / tables / notes (and merge into active
+/// Model output in `auto`/hybrid mode).
+fn collect_paper_layouts_summary(
+    ctx: &DocViewContext<'_>,
+    layouts: &[LayoutSummary],
+    hybrid: bool,
+    blk_visit_budget: &mut usize,
+    accum: &mut ExtractionAccum,
+    sem: &mut layout_analysis::LayoutSemanticResult,
+) -> Result<Vec<PaperLayoutSummary>, String> {
+    let mut paper_layouts_summary: Vec<PaperLayoutSummary> = Vec::new();
+    let id_rot = Rotation2D::identity();
+
+    for ls_sum in layouts {
+        crate::cache_version::check_cancelled()?;
+        if ls_sum.raw_name.eq_ignore_ascii_case("Model") || ls_sum.entities == 0 {
+            continue;
+        }
+        let ps_ents = layout_entities(ctx.doc, ls_sum.block_handle);
+        let mut ps_styles = HashSet::new();
+        let mut ps_banners_filtered = 0usize;
+        let mut ps_texts: Vec<TextItem> = Vec::new();
+        let mut ps_dims: Vec<DimItem> = Vec::new();
+        let mut ps_native_tables: Vec<NativeTableItem> = Vec::new();
+        let mut ps_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut ps_stack: Vec<String> = Vec::new();
+
+        for &pe in &ps_ents {
+            crate::cache_version::check_cancelled()?;
+            if !entity_is_visible(pe, &ctx.layer_states) {
+                continue;
             }
-            if !xref_names_lower.is_empty() {
-                let any_text_filter: HashSet<String> =
-                    std::iter::once("any_text".to_string()).collect();
-                for se in &scene.entities {
-                    if !include_occluded && se.occluded_by_wipeout {
-                        continue;
-                    }
-                    let from_xref = se
-                        .block_path
-                        .iter()
-                        .any(|bn| xref_names_lower.contains(&bn.to_ascii_lowercase()));
-                    if !from_xref {
-                        continue;
-                    }
-                    let Some(ref raw_txt) = se.text else {
-                        continue;
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                ctx.doc,
+                pe,
+                &ctx.blk_bboxes,
+                Some(&ctx.xclip_index),
+                1.0,
+                0.0,
+                false,
+            ) {
+                ps_boxes.push(eb);
+            }
+            let ply = pe.common().layer.clone();
+            let (paci, prgb) = DocViewContext::resolve_effective_entity_color(
+                pe.common().color,
+                &ply,
+                &ctx.layer_states,
+                (7, None),
+            );
+            let ph_hex = format!("{:X}", pe.common().handle.value());
+            let meta = EntityStyleMeta {
+                layer: ply.clone(),
+                aci: paci,
+                rgb: prgb,
+                handle: Some(ph_hex.clone()),
+            };
+            match pe {
+                EntityType::Text(t) => {
+                    extract_paperspace_text(ctx, t, meta, &mut ps_styles, &mut ps_texts)
+                }
+                EntityType::MText(m) => {
+                    extract_paperspace_mtext(ctx, m, meta, &mut ps_styles, &mut ps_texts)
+                }
+                EntityType::Table(tb) => {
+                    let placement = TablePlacement {
+                        layer: &ply,
+                        aci: paci,
+                        rgb: prgb,
+                        mat: SceneMat2D::identity(),
+                        rotation: id_rot,
+                        space_tag: Some(&ls_sum.name),
                     };
-                    let txt = raw_txt.trim();
-                    if txt.is_empty() {
+                    let mut tsink = TableOutputSink {
+                        out_texts: &mut ps_texts,
+                        out_tables: &mut ps_native_tables,
+                        non_finite_table_count: &mut accum.table_non_finite_bbox_count,
+                    };
+                    extract_table_entity(ctx, pe, tb, &placement, &mut tsink);
+                }
+                other if cad_kernel::is_insert(other) => {
+                    let ins = cad_kernel::as_insert(other).unwrap();
+                    extract_paperspace_insert_attribs(
+                        ctx,
+                        other,
+                        ins,
+                        &ph_hex,
+                        (paci, prgb),
+                        &mut ps_styles,
+                        &mut ps_texts,
+                    );
+                    let bp = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
+                    let local_clip = ctx.xclip_index.get(ins);
+                    let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                        * (cad_kernel::MAX_MINSERT_DIM as usize);
+                    let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
+                        ins,
+                        bp,
+                        None,
+                        cad_kernel::MAX_MINSERT_DIM,
+                        max_cells,
+                    );
+                    if truncated {
+                        accum.minsert_cells_truncated += 1;
+                    }
+                    if cad_kernel::check_block_expand(0, &ins.block_name, &ps_stack)
+                        != cad_kernel::BlockExpandGuard::Allow
+                    {
                         continue;
                     }
-                    if !crate::measure_search::entity_matches_type_filter_with_text(
-                        &se.etype,
-                        Some(txt),
-                        &any_text_filter,
-                    ) {
-                        continue;
-                    }
-                    let (ax, ay) = se
-                        .points
-                        .first()
-                        .map(|p| (p[0], p[1]))
-                        .unwrap_or_else(|| {
-                            (
-                                0.5 * (se.bbox[0] + se.bbox[2]),
-                                0.5 * (se.bbox[1] + se.bbox[3]),
+                    for cell in cells {
+                        let mat = SceneMat2D::projected(cell.mat4);
+                        let ps_clips = local_clip.map(|clip| {
+                            crate::scene_ir::ActiveClip::new(
+                                clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
+                                clip.inverted,
                             )
                         });
-                    let cx = 0.5 * (se.bbox[0] + se.bbox[2]);
-                    let cy = 0.5 * (se.bbox[1] + se.bbox[3]);
-                    let (rx, ry) = (ax, ay);
-                    let h_upper = se.handle_hex.to_ascii_uppercase();
-                    let visual_bbox = if is_finite_box((
-                        se.bbox[0], se.bbox[1], se.bbox[2], se.bbox[3],
-                    )) {
-                        Some(se.bbox)
-                    } else {
-                        None
-                    };
-                    texts.push(TextItem {
-                        x: rx,
-                        y: ry,
-                        cx,
-                        cy,
-                        text: txt.to_string(),
-                        etype: se.etype.clone(),
-                        layer: se.layer.clone(),
-                        aci: if se.aci == 0 { 7 } else { se.aci },
-                        rgb: se.rgb,
-                        height: norm_coord(se.height),
-                        handle: if h_upper.is_empty() {
-                            None
-                        } else {
-                            Some(h_upper)
-                        },
-                        visual_bbox,
-                    });
+                        let frame = BlockWalkFrame {
+                            layer_states: &ctx.layer_states,
+                            parent_mat: mat,
+                            parent_layer: &ply,
+                            parent_color: (paci, prgb),
+                            clips: ps_clips.as_slice(),
+                            rotation: id_rot,
+                            depth: 1,
+                            space_tag: Some(ls_sum.name.as_str()),
+                        };
+                        let mut sink = BlockWalkSink {
+                            stack: &mut ps_stack,
+                            referenced_styles: &mut ps_styles,
+                            texts: &mut ps_texts,
+                            dims: &mut ps_dims,
+                            tables: &mut ps_native_tables,
+                            anchors: None,
+                            proxy_banners_filtered: &mut ps_banners_filtered,
+                            minsert_cells_truncated: &mut accum.minsert_cells_truncated,
+                            table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
+                            visit_budget: blk_visit_budget,
+                        };
+                        collect_block_annotations(ctx, &ins.block_name, &frame, &mut sink);
+                    }
                 }
+                _ => {}
             }
         }
+        if hybrid {
+            accum.referenced_styles.extend(ps_styles);
+            accum.proxy_banners_filtered += ps_banners_filtered;
+        }
+        if ps_texts.is_empty() && ps_native_tables.is_empty() {
+            continue;
+        }
+        let ps_texts = dedup_and_stitch_texts_rs(ps_texts);
+        let ps_bbox = compute_smart_bbox_rs(&ps_boxes);
+        let (mut ps_grid_tables, ps_gt_tot, ps_gt_trunc, _) = extract_grid_tables_rs(
+            ctx.doc,
+            &ps_ents,
+            &ctx.layer_states,
+            &ps_texts,
+            &ps_native_tables,
+            ps_bbox.as_ref(),
+            false,
+            1.0,
+            0.0,
+        );
+        for gt in &mut ps_grid_tables {
+            gt.space = Some(ls_sum.name.clone());
+        }
+        let mut ps_pslg_capped = false;
+        let ps_tb = extract_title_block_layered_rs(
+            ctx.doc,
+            &ctx.decode_ctx,
+            &ps_ents,
+            &ctx.layer_states,
+            &ctx.text_style_fonts,
+            &ctx.blk_bboxes,
+            &ps_texts,
+            &ps_grid_tables,
+            &ps_native_tables,
+            ps_bbox.as_ref(),
+            false,
+            1.0,
+            0.0,
+            &mut ps_pslg_capped,
+        );
+        if hybrid && ps_pslg_capped {
+            sem.pslg_budget_capped = true;
+        }
+        let mut ps_notes = extract_design_notes_rs(
+            &ps_texts,
+            &ps_grid_tables,
+            &ps_native_tables,
+            &[],
+            ps_tb.as_ref(),
+        );
+        for dn in &mut ps_notes {
+            dn.space = Some(ls_sum.name.clone());
+        }
+        paper_layouts_summary.push(PaperLayoutSummary {
+            name: ls_sum.name.clone(),
+            title_block: ps_tb,
+            design_notes_count: ps_notes.len(),
+            grid_tables_count: ps_grid_tables.len(),
+            native_tables_count: ps_native_tables.len(),
+            native_table_titles: ps_native_tables
+                .iter()
+                .filter_map(|t| t.table_title.clone())
+                .collect(),
+            title_block_budget_capped: ps_pslg_capped,
+        });
+        if !hybrid {
+            continue;
+        }
+        accum.native_tables.extend(ps_native_tables);
+        sem.grid_tables_total += ps_gt_tot;
+        if ps_gt_trunc || sem.grid_tables.len() + ps_grid_tables.len() > 64 {
+            sem.grid_tables_truncated = true;
+        }
+        for gt in ps_grid_tables {
+            if sem.grid_tables.len() >= 64 {
+                sem.grid_tables_truncated = true;
+                break;
+            }
+            sem.grid_tables.push(gt);
+        }
+        sem.design_notes.extend(ps_notes);
     }
 
+    Ok(paper_layouts_summary)
+}
+
+/// Top-level inspection pipeline orchestrator (`DocViewContext` -> active layout extraction ->
+/// WIPEOUT/XREF sync -> smart bbox & dim binding -> semantic layout analysis -> PaperSpace
+/// discovery -> diagnostics & `InspectOutput`).
+fn inspect_with_rows(
+    path_str: &str,
+    doc: &CadDocument,
+    probe: ProbeInfo,
+    opts: InspectRunOptions<'_>,
+) -> Result<InspectOutput, String> {
+    crate::cache_version::check_cancelled()?;
+    crate::cad_trace!("inspect.extract", "retain_rows" => opts.retain_rows);
+    let _inspection =
+        crate::memory_budget::reserve("inspect", doc.entities().count().saturating_mul(512))?;
+    let path = Path::new(path_str);
+    // XREFs resolve from the scene's host path under the same sandbox policy, so the texts
+    // and the document identity derived from the tracked dependencies match the scene.
+    let host = scene_ir::scene_host_path(path);
+    let policy = fidelity_ext::current_xref_sandbox_policy(&host);
+    let mut deps = fidelity_ext::XrefDependencies::default();
+
+    let mut ctx = DocViewContext::new(doc, Some(path));
+    let (raw_layout, br_h, ents, layouts, layout_selection_reason) =
+        resolve_active_layout_with_reason(doc, opts.layout_arg, &ctx.layer_states)?;
+    let ucs_deg = if opts.auto_rotate {
+        detect_ucs_deg(doc, &raw_layout, &ents, &ctx.layer_states)
+    } else {
+        0.0
+    };
+    ctx.set_rotation(Rotation2D::from_ucs_deg(ucs_deg));
+
+    let mut accum = ExtractionAccum::with_capacity(ents.len(), opts.retain_rows);
+    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
+
+    extract_active_layout_entities(
+        &ctx,
+        &raw_layout,
+        br_h,
+        &ents,
+        opts.retain_rows,
+        &mut blk_visit_budget,
+        &mut accum,
+    )?;
+
+    crate::cache_version::check_cancelled()?;
+    let wipeout_xref = apply_wipeout_and_xref_texts(
+        &ctx,
+        &layout_analysis::WipeoutXrefOpts {
+            host: &host,
+            raw_layout: &raw_layout,
+            auto_rotate: opts.auto_rotate,
+            include_occluded: opts.include_occluded,
+            policy: &policy,
+        },
+        &mut deps,
+        &mut accum.texts,
+    );
+
     // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
-    // analyzers (title block, grid tables, design notes, callouts). Keep `inspect.texts` strictly
-    // physical (excluding synthetic STITCHED_TOKEN and template ATTDEF) so `inspect.texts_total`
-    // matches `query --type ANY_TEXT` losslessly while `stitched_tokens_total` is reported separately.
-    let dedup_texts = dedup_and_stitch_texts_rs(texts.clone());
-    let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(texts);
-    dims.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    // analyzers. Keep `inspect.texts` strictly physical for lossless parity with `query --type ANY_TEXT`.
+    let dedup_texts = dedup_and_stitch_texts_rs(accum.texts.clone());
+    let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(accum.texts);
+    accum.texts = Vec::new();
+    accum
+        .dims
+        .sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
 
     let xrefs: Vec<String> = doc
         .block_records
@@ -1932,1006 +1065,86 @@ fn inspect_with_rows(
         .map(|b| b.name.clone())
         .collect();
 
-    // Canonical sheet bbox + full extents bbox reusing already-collected `boxes` (matches
-    // PreparedLayout::prepare across inspect, render, pdf, tiles without duplicating SortOrderIndex).
     let bbox_details = rich_ir::normalize::compute_smart_bbox_details_for_inspect(
         doc,
         path,
         &raw_layout,
         &ents,
-        &layer_states,
-        &blk_bboxes,
-        &xclip_index,
-        cos_a,
-        sin_a,
-        do_rot,
-        visible_entities,
-        &mut boxes,
-        &mut box_is_text,
+        &ctx.layer_states,
+        &ctx.blk_bboxes,
+        &ctx.xclip_index,
+        ctx.rotation.cos_a,
+        ctx.rotation.sin_a,
+        ctx.rotation.do_rot,
+        accum.visible_entities,
+        &mut accum.boxes,
+        &mut accum.box_is_text,
     );
-    let sheet_bbox = bbox_details
-        .map(|r| BBoxDict::from_bounds(r.sheet.0, r.sheet.1, r.sheet.2, r.sheet.3));
+    let sheet_bbox =
+        bbox_details.map(|r| BBoxDict::from_bounds(r.sheet.0, r.sheet.1, r.sheet.2, r.sheet.3));
     let extents_bbox = bbox_details
         .map(|r| BBoxDict::from_bounds(r.extents.0, r.extents.1, r.extents.2, r.extents.3));
     let bbox_outliers_excluded = bbox_details.map(|r| r.outliers_excluded).unwrap_or(0);
     let bbox = sheet_bbox.clone();
-    drop(boxes);
-    drop(box_is_text);
-    bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
+    accum.boxes = Vec::new();
+    accum.box_is_text = Vec::new();
+    bind_dim_targets_rs(
+        &mut accum.dims,
+        &accum.geom_anchors,
+        &dedup_texts,
+        bbox.as_ref(),
+    );
 
-    // 4.3 Rotation normalization: detect dominant sheet text orientation (char-weighted mode)
-    // so rotated drawings (e.g. 30° / 90°) yield identical layout semantics even with `--no-rotate`,
-    // while NEVER tilting an upright (`0°`) outer border or title block when only an oblique main
-    // view (e.g. a 37° route alignment) accounts for >= 55% of sheet text characters.
-    let layout_plot_info = crate::cad_protocol::extract_layout_plot_info(doc, &raw_layout);
-    let (cand_rot_rad, angle_samples) =
-        detect_dominant_text_angle_with_samples(doc, &ents, &layer_states, do_rot, ucs_deg);
-    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
-    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
-    let mut layout_rot_rad = if !raw_layout.eq_ignore_ascii_case("Model")
-        && layout_plot_info
-            .as_ref()
-            .is_some_and(|pi| pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0)
-    {
-        0.0
-    } else {
-        cand_rot_rad
-    };
-    let mut precomputed_zero_layout: Option<(
-        Vec<GridTableItem>,
-        usize,
-        bool,
-        Option<String>,
-        Option<TitleBlockInfo>,
-    )> = None;
-    crate::cache_version::check_cancelled()?;
-    let mut pslg_budget_capped = false;
-    if layout_rot_rad.abs() > 2.0_f64.to_radians() {
-        use std::f64::consts::{PI, TAU};
-        let upright_tol = 3.0_f64.to_radians();
-        let upright_w: usize = angle_samples
-            .iter()
-            .filter(|&&(_, _, ang, _)| {
-                let mut d = (ang + PI).rem_euclid(TAU) - PI;
-                if d < -PI {
-                    d += TAU;
-                }
-                d.abs() <= upright_tol
-            })
-            .map(|&(_, _, _, w)| w)
-            .sum();
-        if upright_w >= 6 {
-            let (z_gt, z_tot, z_trunc, z_skip) = extract_grid_tables_rs(
-                doc,
-                &ents,
-                &layer_states,
-                &dedup_texts,
-                &native_tables,
-                bbox.as_ref(),
-                do_rot,
-                cos_a,
-                sin_a,
-            );
-            let z_tb = extract_title_block_layered_rs(
-                doc,
-                &decode_ctx,
-                &ents,
-                &layer_states,
-                &text_style_fonts,
-                &blk_bboxes,
-                &dedup_texts,
-                &z_gt,
-                &native_tables,
-                bbox.as_ref(),
-                do_rot,
-                cos_a,
-                sin_a,
-                &mut pslg_budget_capped,
-            );
-            let mut has_upright_tb = false;
-            if let Some(ref tb) = z_tb {
-                let text_bbox = tb.text_bbox();
-                let pad = ((text_bbox[2] - text_bbox[0]).max(text_bbox[3] - text_bbox[1]) * 0.05).max(1e-4);
-                let (mut tb_up, mut tb_tot) = (0usize, 0usize);
-                for &(sx, sy, ang, w) in &angle_samples {
-                    if sx >= text_bbox[0] - pad
-                        && sx <= text_bbox[2] + pad
-                        && sy >= text_bbox[1] - pad
-                        && sy <= text_bbox[3] + pad
-                    {
-                        tb_tot += w;
-                        let mut d = (ang + PI).rem_euclid(TAU) - PI;
-                        if d < -PI {
-                            d += TAU;
-                        }
-                        if d.abs() <= upright_tol {
-                            tb_up += w;
-                        }
-                    }
-                }
-                if tb_tot > 0 && tb_up * 2 >= tb_tot {
-                    has_upright_tb = true;
-                }
-            }
-            let rot_deg_mod90 = layout_rot_rad.to_degrees().abs().rem_euclid(90.0);
-            let is_oblique_angle = rot_deg_mod90 > 5.0 && rot_deg_mod90 < 85.0;
-            let has_upright_border = !has_upright_tb
-                && is_oblique_angle
-                && upright_w >= 12
-                && has_axis_aligned_outer_border(
-                    doc,
-                    &ents,
-                    &layer_states,
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                    bbox.as_ref(),
-                );
-            if has_upright_tb || has_upright_border {
-                rule_telemetry::record_hit("layout.rotation_guarded_upright_frame");
-                layout_rot_rad = 0.0;
-                precomputed_zero_layout = Some((z_gt, z_tot, z_trunc, z_skip, z_tb));
-            }
-        }
-    }
-    let do_layout_rot = layout_rot_rad.abs() > 2.0_f64.to_radians();
-    if do_layout_rot {
-        rule_telemetry::record_hit("layout.rotation_normalized");
-    }
-
-    // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables.
-    // When `do_layout_rot`, normalize working geometry/texts into the canonical horizontal frame
-    // (`-layout_rot_rad`), run layout analyzers there, and transform output bboxes/points back.
-    let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
-    let (
-        text_rows,
-        vertical_labels,
-        mut grid_tables,
-        mut grid_tables_total,
-        mut grid_tables_truncated,
-        grid_tables_skipped_reason,
-        title_block,
-        mut design_notes,
-        callout_clusters,
-        layout_canon_bbox,
-        layout_canon_grid_bboxes,
-        layout_canon_note_bboxes,
-        layout_canon_tb_bbox,
-    ) = if do_layout_rot {
-        let lcos = (-layout_rot_rad).cos();
-        let lsin = (-layout_rot_rad).sin();
-        let icos = layout_rot_rad.cos();
-        let isin = layout_rot_rad.sin();
-        let total_rad = (if do_rot { -ucs_deg.to_radians() } else { 0.0 }) - layout_rot_rad;
-        let (comb_cos, comb_sin) = (total_rad.cos(), total_rad.sin());
-
-        let rot_raw_texts: Vec<TextItem> = lossless_texts
-            .iter()
-            .map(|t| rotate_text_item_copy(t, lcos, lsin))
-            .collect();
-        let canon_texts = dedup_and_stitch_texts_rs(rot_raw_texts);
-        let canon_native_tables: Vec<NativeTableItem> = native_tables
-            .iter()
-            .map(|nt| {
-                let mut c = nt.clone();
-                c.bbox = rot_bbox_aabb(nt.bbox, lcos, lsin);
-                c
-            })
-            .collect();
-        let canon_ole_tables: Vec<advanced_tables::OleTableItem> = ole_tables
-            .iter()
-            .map(|ot| {
-                let mut c = ot.clone();
-                c.bbox = rot_bbox_aabb(ot.bbox, lcos, lsin);
-                c
-            })
-            .collect();
-        let mut canon_boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(visible_entities.min(65536));
-        for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
-                continue;
-            }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &blk_bboxes,
-                Some(&xclip_index),
-                comb_cos,
-                comb_sin,
-                true,
-            ) {
-                canon_boxes.push(eb);
-            }
-        }
-        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| bbox.clone());
-
-        let mut tr = build_text_rows_rs(&canon_texts);
-        let mut vl = extract_vertical_labels_rs(&canon_texts);
-        let (mut gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
-            doc,
-            &ents,
-            &layer_states,
-            &canon_texts,
-            &canon_native_tables,
-            canon_bbox.as_ref(),
-            true,
-            comb_cos,
-            comb_sin,
-        );
-        let mut tb = extract_title_block_layered_rs(
-            doc,
-            &decode_ctx,
-            &ents,
-            &layer_states,
-            &text_style_fonts,
-            &blk_bboxes,
-            &canon_texts,
-            &gt,
-            &canon_native_tables,
-            canon_bbox.as_ref(),
-            true,
-            comb_cos,
-            comb_sin,
-            &mut pslg_budget_capped,
-        );
-        let mut dn = extract_design_notes_rs(
-            &canon_texts,
-            &gt,
-            &canon_native_tables,
-            &canon_ole_tables,
-            tb.as_ref(),
-        );
-        let mut cc = extract_callout_clusters_rs(
-            &ents,
-            &layer_states,
-            &canon_texts,
-            &canon_native_tables,
-            &gt,
-            tb.as_ref(),
-            &dn,
-            true,
-            comb_cos,
-            comb_sin,
-        );
-
-        let canon_gt_bbs: Vec<[f64; 4]> = gt.iter().map(|g| g.bbox).collect();
-        let canon_dn_bbs: Vec<[f64; 4]> = dn.iter().map(|n| n.bbox).collect();
-        let canon_tb_bb = tb.as_ref().map(|t| t.bbox);
-
-        for row in &mut tr {
-            let (wx, wy) = rot_xy(row.x_min, row.y, icos, isin);
-            let (wx2, _) = rot_xy(row.x_max, row.y, icos, isin);
-            row.y = norm_coord(wy);
-            row.x_min = norm_coord(wx.min(wx2));
-            row.x_max = norm_coord(wx.max(wx2));
-        }
-        for v in &mut vl {
-            let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
-            v.x = norm_coord(wx);
-            v.y = norm_coord(wy);
-            v.bbox = rot_bbox_aabb(v.bbox, icos, isin);
-        }
-        for g in &mut gt {
-            g.bbox = rot_bbox_aabb(g.bbox, icos, isin);
-        }
-        if let Some(ref mut t) = tb {
-            t.bbox = rot_bbox_aabb(t.bbox, icos, isin);
-        }
-        for n in &mut dn {
-            n.bbox = rot_bbox_aabb(n.bbox, icos, isin);
-        }
-        for c in &mut cc {
-            let (wx, wy) = rot_xy(c.x, c.y, icos, isin);
-            c.x = norm_coord(wx);
-            c.y = norm_coord(wy);
-            c.bbox = rot_bbox_aabb(c.bbox, icos, isin);
-        }
-        (
-            tr,
-            vl,
-            gt,
-            gt_tot,
-            gt_trunc,
-            gt_skip,
-            tb,
-            dn,
-            cc,
-            canon_bbox,
-            canon_gt_bbs,
-            canon_dn_bbs,
-            canon_tb_bb,
-        )
-    } else {
-        let tr = build_text_rows_rs(&dedup_texts);
-        let vl = extract_vertical_labels_rs(&dedup_texts);
-        let (gt, gt_tot, gt_trunc, gt_skip, tb) =
-            if let Some((z_gt, z_tot, z_trunc, z_skip, z_tb)) = precomputed_zero_layout {
-                (z_gt, z_tot, z_trunc, z_skip, z_tb)
-            } else {
-                let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
-                    doc,
-                    &ents,
-                    &layer_states,
-                    &dedup_texts,
-                    &native_tables,
-                    bbox.as_ref(),
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                );
-                let tb = extract_title_block_layered_rs(
-                    doc,
-                    &decode_ctx,
-                    &ents,
-                    &layer_states,
-                    &text_style_fonts,
-                    &blk_bboxes,
-                    &dedup_texts,
-                    &gt,
-                    &native_tables,
-                    bbox.as_ref(),
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                    &mut pslg_budget_capped,
-                );
-                (gt, gt_tot, gt_trunc, gt_skip, tb)
-            };
-        let dn = extract_design_notes_rs(
-            &dedup_texts,
-            &gt,
-            &native_tables,
-            &ole_tables,
-            tb.as_ref(),
-        );
-        let cc = extract_callout_clusters_rs(
-            &ents,
-            &layer_states,
-            &dedup_texts,
-            &native_tables,
-            &gt,
-            tb.as_ref(),
-            &dn,
-            do_rot,
-            cos_a,
-            sin_a,
-        );
-        (
-            tr,
-            vl,
-            gt,
-            gt_tot,
-            gt_trunc,
-            gt_skip,
-            tb,
-            dn,
-            cc,
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        )
-    };
+    let mut sem = analyze_layout_semantics(
+        &ctx,
+        &LayoutAnalysisInput {
+            raw_layout: &raw_layout,
+            ents: &ents,
+            visible_entities: accum.visible_entities,
+            lossless_texts: &lossless_texts,
+            dedup_texts: &dedup_texts,
+            native_tables: &accum.native_tables,
+            bbox: bbox.as_ref(),
+        },
+    )?;
 
     // Auto Model retains its historical hybrid output. Explicit Model only advertises
     // paper content in summaries. The "all" caller already inspects each layout.
-    let mut paper_layouts_summary: Vec<PaperLayoutSummary> = Vec::new();
-    let hybrid = layout_arg.is_empty() || layout_arg.eq_ignore_ascii_case("auto");
-    if (hybrid || discover_paper) && raw_layout.eq_ignore_ascii_case("Model") {
-        for ls_sum in &layouts {
-            crate::cache_version::check_cancelled()?;
-            if ls_sum.raw_name.eq_ignore_ascii_case("Model") || ls_sum.entities == 0 {
-                continue;
-            }
-            let ps_ents = layout_entities(doc, ls_sum.block_handle);
-            let mut ps_styles = HashSet::new();
-            let mut ps_banners_filtered = 0;
-            let mut ps_texts: Vec<TextItem> = Vec::new();
-            let mut ps_dims: Vec<DimItem> = Vec::new();
-            let mut ps_native_tables: Vec<NativeTableItem> = Vec::new();
-            let mut ps_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-            let mut ps_stack: Vec<String> = Vec::new();
-            for &pe in &ps_ents {
-                crate::cache_version::check_cancelled()?;
-                if !entity_is_visible(pe, &layer_states) {
-                    continue;
-                }
-                if let Some(eb) =
-                    entity_bbox_rotated_indexed(doc, pe, &blk_bboxes, Some(&xclip_index), 1.0, 0.0, false)
-                {
-                    ps_boxes.push(eb);
-                }
-                let ply = pe.common().layer.clone();
-                let (paci, prgb) = resolve_effective_entity_color(
-                    pe.common().color,
-                    &ply,
-                    &layer_states,
-                    (7, None),
-                );
-                let ph_hex = format!("{:X}", pe.common().handle.value());
-                match pe {
-                    EntityType::Text(t) => {
-                        ps_styles.insert(t.style.to_ascii_lowercase());
-                        let sfont = style_font_name(&text_style_fonts, &t.style);
-                        let txt = decode_ctx
-                            .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
-                            .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
-                            .trim()
-                            .to_string();
-                        if !txt.is_empty() {
-                            let (ox, oy) = text_anchor_ocs(t);
-                            let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
-                            let vb = visual_corners_aabb_xf(
-                                text_visual_corners_2d(t, &decode_ctx),
-                                None,
-                                false,
-                                1.0,
-                                0.0,
-                            );
-                            ps_texts.push(TextItem {
-                                x: norm_coord(ox),
-                                y: norm_coord(oy),
-                                cx: cox,
-                                cy: coy,
-                                text: txt,
-                                etype: "TEXT".to_string(),
-                                layer: ply,
-                                aci: paci,
-                                rgb: prgb,
-                                height: norm_coord(t.height),
-                                handle: Some(ph_hex),
-                                visual_bbox: vb,
-                            });
-                        }
-                    }
-                    EntityType::MText(m) => {
-                        ps_styles.insert(m.style.to_ascii_lowercase());
-                        let sfont = style_font_name(&text_style_fonts, &m.style);
-                        let txt = decode_ctx
-                            .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
-                            .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
-                        if !txt.is_empty() {
-                            let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
-                            let vb = visual_corners_aabb_xf(
-                                mtext_visual_corners_2d(m, &decode_ctx),
-                                None,
-                                false,
-                                1.0,
-                                0.0,
-                            );
-                            ps_texts.push(TextItem {
-                                x: norm_coord(m.insertion_point.x),
-                                y: norm_coord(m.insertion_point.y),
-                                cx: cox,
-                                cy: coy,
-                                text: txt,
-                                etype: "MTEXT".to_string(),
-                                layer: ply,
-                                aci: paci,
-                                rgb: prgb,
-                                height: norm_coord(m.height),
-                                handle: Some(ph_hex),
-                                visual_bbox: vb,
-                            });
-                        }
-                    }
-                    EntityType::Table(tb) => {
-                        extract_table_entity(
-                            doc,
-                            &decode_ctx,
-                            pe,
-                            tb,
-                            &ply,
-                            paci,
-                            prgb,
-                            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                            &blk_bboxes,
-                            &xclip_index,
-                            false,
-                            1.0,
-                            0.0,
-                            Some(&ls_sum.name),
-                            &mut ps_texts,
-                            &mut ps_native_tables,
-                            &mut table_non_finite_bbox_count,
-                        );
-                    }
-                    other if cad_kernel::is_insert(other) => {
-                        let ins = cad_kernel::as_insert(other).unwrap();
-                        for att in &ins.attributes {
-                            let att_ly = eff_entity_layer(&att.common.layer, &ins.common.layer, 1);
-                            if att.flags.invisible || att.common.invisible || !eff_entity_visible(other, att_ly, &layer_states) {
-                                continue;
-                            }
-                            ps_styles.insert(att.text_style.to_ascii_lowercase());
-                            let txt = decode_ctx.extract_attrib_text(
-                                doc,
-                                att,
-                                style_font_name(&text_style_fonts, &att.text_style),
-                            );
-                            if !txt.is_empty() {
-                                let (ox, oy) = attrib_anchor_xy(att);
-                                let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att, &decode_ctx),
-                                    None,
-                                    false,
-                                    1.0,
-                                    0.0,
-                                );
-                                let (att_aci, att_rgb) = resolve_effective_entity_color(
-                                    att.common.color,
-                                    att_ly,
-                                    &layer_states,
-                                    (paci, prgb),
-                                );
-                                ps_texts.push(TextItem {
-                                    x: norm_coord(ox),
-                                    y: norm_coord(oy),
-                                    cx: ox,
-                                    cy: oy,
-                                    text: txt,
-                                    etype: "ATTRIB".to_string(),
-                                    layer: att_ly.to_owned(),
-                                    aci: att_aci,
-                                    rgb: att_rgb,
-                                    height: norm_coord(att.height),
-                                    handle: Some(ph_hex.clone()),
-                                    visual_bbox: vb,
-                                });
-                            }
-                        }
-                        let bp = cad_kernel::block_base_point(doc, &ins.block_name);
-                        let local_clip = xclip_index.get(ins);
-                        let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
-                            * (cad_kernel::MAX_MINSERT_DIM as usize);
-                        let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
-                            ins,
-                            bp,
-                            None,
-                            cad_kernel::MAX_MINSERT_DIM,
-                            max_cells,
-                        );
-                        if truncated {
-                            minsert_cells_truncated += 1;
-                        }
-                        if cad_kernel::check_block_expand(0, &ins.block_name, &ps_stack)
-                            != cad_kernel::BlockExpandGuard::Allow
-                        {
-                            continue;
-                        }
-                        for cell in cells {
-                            let mat = cell.mat2d();
-                            let ps_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
-                                clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
-                            ));
-                            collect_block_annotations(
-                                doc,
-                                &decode_ctx,
-                                &ins.block_name,
-                                &layer_states,
-                                &text_styles,
-                                &text_style_fonts,
-                                &blk_bboxes,
-                                &xclip_index,
-                                &sort_index,
-                                anno_active_scale_name.as_str(),
-                                mat,
-                                &ply,
-                                (paci, prgb),
-                                ps_clips.as_slice(),
-                                false,
-                                1.0,
-                                0.0,
-                                1,
-                                &mut ps_stack,
-                                Some(ls_sum.name.as_str()),
-                                &mut ps_styles,
-                                &mut ps_texts,
-                                &mut ps_dims,
-                                &mut ps_native_tables,
-                                &mut None,
-                                &proxy_banners,
-                                &mut ps_banners_filtered,
-                                &mut minsert_cells_truncated,
-                                &mut table_non_finite_bbox_count,
-                                &mut blk_visit_budget,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if hybrid {
-                referenced_styles.extend(ps_styles);
-                proxy_banners_filtered += ps_banners_filtered;
-            }
-            if ps_texts.is_empty() && ps_native_tables.is_empty() {
-                continue;
-            }
-            let ps_texts = dedup_and_stitch_texts_rs(ps_texts);
-            let ps_bbox = compute_smart_bbox_rs(&ps_boxes);
-            let (mut ps_grid_tables, ps_gt_tot, ps_gt_trunc, _) = extract_grid_tables_rs(
-                doc,
-                &ps_ents,
-                &layer_states,
-                &ps_texts,
-                &ps_native_tables,
-                ps_bbox.as_ref(),
-                false,
-                1.0,
-                0.0,
-            );
-            for gt in &mut ps_grid_tables {
-                gt.space = Some(ls_sum.name.clone());
-            }
-            let mut ps_pslg_capped = false;
-            let ps_tb = extract_title_block_layered_rs(
-                doc,
-                &decode_ctx,
-                &ps_ents,
-                &layer_states,
-                &text_style_fonts,
-                &blk_bboxes,
-                &ps_texts,
-                &ps_grid_tables,
-                &ps_native_tables,
-                ps_bbox.as_ref(),
-                false,
-                1.0,
-                0.0,
-                &mut ps_pslg_capped,
-            );
-            if hybrid && ps_pslg_capped {
-                pslg_budget_capped = true;
-            }
-            let mut ps_notes = extract_design_notes_rs(
-                &ps_texts,
-                &ps_grid_tables,
-                &ps_native_tables,
-                &[],
-                ps_tb.as_ref(),
-            );
-            for dn in &mut ps_notes {
-                dn.space = Some(ls_sum.name.clone());
-            }
-            paper_layouts_summary.push(PaperLayoutSummary {
-                name: ls_sum.name.clone(),
-                title_block: ps_tb,
-                design_notes_count: ps_notes.len(),
-                grid_tables_count: ps_grid_tables.len(),
-                native_tables_count: ps_native_tables.len(),
-                native_table_titles: ps_native_tables.iter().filter_map(|t| t.table_title.clone()).collect(),
-                title_block_budget_capped: ps_pslg_capped,
-            });
-            if !hybrid {
-                continue;
-            }
-            native_tables.extend(ps_native_tables);
-            grid_tables_total += ps_gt_tot;
-            if ps_gt_trunc || grid_tables.len() + ps_grid_tables.len() > 64 {
-                grid_tables_truncated = true;
-            }
-            for gt in ps_grid_tables {
-                if grid_tables.len() >= 64 {
-                    grid_tables_truncated = true;
-                    break;
-                }
-                grid_tables.push(gt);
-            }
-            design_notes.extend(ps_notes);
-        }
-    }
-
-    let mut solid_3d_count: usize = *has_3d.get("3DSOLID").unwrap_or(&0)
-        + *has_3d.get("SURFACE").unwrap_or(&0)
-        + *has_3d.get("MESH").unwrap_or(&0)
-        + *has_3d.get("POLYFACE").unwrap_or(&0)
-        + *has_3d.get("POLYFACE_MESH").unwrap_or(&0)
-        + *has_3d.get("POLYGONMESH").unwrap_or(&0);
-    let mut denom_3d = visible_entities.max(1);
-    // If active layout is PaperSpace with VIEWPORT(s), also inspect *Model_Space for 3D solids
-    if !raw_layout.eq_ignore_ascii_case("Model")
-        && entity_types.get("VIEWPORT").copied().unwrap_or(0) > 0
-    {
-        if let Some(mbr) = doc.block_records.get("*Model_Space") {
-            let mut m_vis = 0usize;
-            let mut m_3d = 0usize;
-            for &mh in &mbr.entity_handles {
-                if let Some(me) = doc.get_entity(mh) {
-                    if !entity_is_visible(me, &layer_states) {
-                        continue;
-                    }
-                    m_vis += 1;
-                    let k3d = match me {
-                        EntityType::Solid3D(_) => Some("3DSOLID"),
-                        EntityType::Surface(_) => Some("SURFACE"),
-                        EntityType::Mesh(_) => Some("MESH"),
-                        EntityType::PolyfaceMesh(_) => Some("POLYFACE"),
-                        EntityType::PolygonMesh(_) => Some("POLYGONMESH"),
-                        _ => None,
-                    };
-                    if let Some(k) = k3d {
-                        m_3d += 1;
-                        *has_3d.entry(k.to_string()).or_insert(0) += 1;
-                    }
-                }
-            }
-            if m_3d > solid_3d_count {
-                solid_3d_count = m_3d;
-                denom_3d = m_vis.max(1);
-            }
-        }
-    }
-    let (needs_oda_fallback, oda_fallback_reason) = if solid_3d_count >= 5
-        && (solid_3d_count * 2 >= denom_3d
-            || (solid_3d_count >= 20 && dedup_texts.len() < 15))
-    {
-        (
-            true,
-            Some(format!("3d_solid_dominant({solid_3d_count}/{denom_3d})")),
-        )
-    } else {
-        (false, None)
-    };
-
-    let rich_other_layouts: Vec<LayoutSummary> = layouts
-        .iter()
-        .filter(|l| l.raw_name != raw_layout && (l.entities >= 20 || l.annotations >= 5 || l.direct_native_tables > 0))
-        .cloned()
-        .collect();
-    let paper_titles: HashMap<_, _> = paper_layouts_summary.iter()
-        .filter_map(|p| Some((p.name.as_str(), p.title_block.as_ref()?.drawing_title.as_ref()?)))
-        .collect();
-    let other_layouts: Vec<OtherLayoutHint> = layouts
-        .iter()
-        .filter(|l| l.raw_name != raw_layout && l.entities > 0)
-        .map(|l| OtherLayoutHint {
-            name: l.name.clone(),
-            entities: l.entities,
-            texts: l.annotations,
-            direct_native_tables: l.direct_native_tables,
-            drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
-            hint: format!("Re-run with --layout \"{}\"", l.name),
-        })
-        .collect();
-
-    let geodata = tiles::extract_geodata_rs(doc, probe.dxf_has_geodata_marker.then_some(path));
-    let diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo> =
-        advanced_tables::detect_all_diagonal_headers_rs(
-            doc,
-            &ents,
-            &grid_tables,
-            &dedup_texts,
-            do_rot,
-            cos_a,
-            sin_a,
-        )
-        .into_iter()
-        .map(|(_, info)| info)
-        .collect();
-    let stitched_tables = advanced_tables::stitch_split_tables_rs(&grid_tables, &native_tables);
-    if proxy_fallback_extracted_count > 0 {
-        warning_counts.insert(
-            "ACAD_PROXY_FALLBACK".to_string(),
-            proxy_fallback_extracted_count,
-        );
-    }
-    if unextracted_proxy_count > 0 {
-        warning_counts.insert(
-            "ACAD_PROXY_UNEXTRACTED".to_string(),
-            unextracted_proxy_count,
-        );
-    }
-    let unrendered_ole = ole_tables.iter().filter(|o| !o.extracted).count();
-    let (needs_oda_fallback, oda_fallback_reason) = if needs_oda_fallback {
-        (needs_oda_fallback, oda_fallback_reason)
-    } else if unrendered_ole > 0 {
-        (true, Some(format!("ole2frame_unrendered({unrendered_ole})")))
-    } else if probe.tianzheng_suspected {
-        (true, Some("tianzheng_suspected".to_string()))
-    } else if probe.unknown_entities > 0 {
-        (
-            true,
-            Some(format!("unknown_entities({})", probe.unknown_entities)),
-        )
-    } else if unextracted_proxy_count > 0 {
-        (
-            true,
-            Some(format!(
-                "unextracted_proxy_entities({unextracted_proxy_count})"
-            )),
-        )
-    } else {
-        (false, None)
-    };
-    let xref_status = fidelity_ext::collect_xref_status_rs(doc, path);
-
-    // Missing SHX font telemetry (check referenced TextStyle .shx names against doc_dir + CADPEEK_SHX_DIR / standard dirs)
-    let shx_reg = &decode_ctx.shx_registry;
-    let mut missing_shx_seen: HashSet<String> = HashSet::new();
-    let mut missing_shx_fonts: Vec<String> = Vec::new();
-    // With no direct text, dimensions, inserts and viewports can still reference styles.
-    let check_all_styles = referenced_styles.is_empty() && entity_types.keys().any(|kind| {
-        !matches!(kind.as_str(), "LINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE"
-            | "POINT" | "LWPOLYLINE" | "POLYLINE" | "SOLID" | "3DFACE")
-    });
-    for ts in doc.text_styles.iter().filter(|ts| {
-        check_all_styles || referenced_styles.contains(&ts.name.to_ascii_lowercase())
-    }) {
-        for (fname, is_big) in [(&ts.font_file, false), (&ts.big_font_file, true)] {
-            let trimmed = fname.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
-            if is_ttf {
-                continue;
-            }
-            if lower.ends_with(".shx") || is_big || !lower.contains('.') {
-                if shx_reg.get(trimmed).is_none() && missing_shx_seen.insert(lower) {
-                    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_string();
-                    missing_shx_fonts.push(base);
-                }
-            }
-        }
-    }
-    missing_shx_fonts.sort();
-    let calibrated_scale = compute_calibrated_scale_from_dims(&dims);
-    let raw_unit_mismatch = detect_unit_mismatch_from_texts(
-        doc.header.insertion_units,
-        design_notes
-            .iter()
-            .map(|n| n.text.as_str())
-            .chain(dedup_texts.iter().map(|t| t.text.as_str())),
-    );
-    let (_, _, _, emit_unit_warn) = resolve_area_m2_calibration(
-        None,
-        None,
-        doc.header.insertion_units,
-        None,
-        raw_unit_mismatch.as_ref(),
-        calibrated_scale.as_ref(),
-    );
-    let unit_mismatch_warning = if emit_unit_warn {
-        raw_unit_mismatch
-    } else {
-        None
-    };
-
-    let (depth_truncated_count, cycle_refs_count) = count_block_limits(doc, &ents, &layer_states);
-    if depth_truncated_count > 0 {
-        warning_counts.insert("block_depth_truncated".to_string(), depth_truncated_count);
-    }
-    if cycle_refs_count > 0 {
-        warning_counts.insert("block_cycle_refs".to_string(), cycle_refs_count);
-    }
-    if probe.invalid_entities > 0 {
-        warning_counts.insert("invalid_coordinates".to_string(), probe.invalid_entities);
-        let invalid_samples = probe.clean_invalid_entity_samples();
-        if !invalid_samples.is_empty() {
-            warning_samples.insert("invalid_coordinates".to_string(), invalid_samples);
-        }
-    }
-    let unresolved_br = probe.unresolved_block_records();
-    if unresolved_br > 0 {
-        warning_counts.insert("unresolved_block_records".to_string(), unresolved_br);
-    }
-    let degen_dropped = probe.degenerate_entities_dropped();
-    if degen_dropped > 0 {
-        warning_counts.insert("degenerate_entities_dropped".to_string(), degen_dropped);
-        let degen_samples = probe.degenerate_entity_samples();
-        if !degen_samples.is_empty() {
-            warning_samples.insert("degenerate_entities_dropped".to_string(), degen_samples);
-        }
-    }
-    let missing_xrefs_cnt = xref_status
-        .iter()
-        .filter(|x| !x.found && !x.blocked_by_sandbox)
-        .count();
-    if missing_xrefs_cnt > 0 {
-        warning_counts.insert("missing_xrefs".to_string(), missing_xrefs_cnt);
-    }
-    if xref_cycle_cnt > 0 {
-        warning_counts.insert("xref_cycle_truncated".to_string(), xref_cycle_cnt);
-    }
-    if probe.minsert_clamped_count > 0 {
-        warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
-    }
-    if minsert_cells_truncated > 0 {
-        warning_counts.insert("minsert_cells_truncated".to_string(), minsert_cells_truncated);
-    }
-    if table_non_finite_bbox_count > 0 {
-        warning_counts.insert(
-            "table_non_finite_bbox".to_string(),
-            table_non_finite_bbox_count,
-        );
-    }
-    for (&err_code, &cnt) in &spline_error_counts {
-        *warning_counts.entry(err_code.to_string()).or_insert(0) += cnt;
-    }
-
-    let mut degraded_reasons: Vec<String> = Vec::new();
-    for (&err_code, &cnt) in &spline_error_counts {
-        let tag = if cnt > 1 {
-            format!("{err_code}({cnt})")
+    let hybrid = opts.layout_arg.is_empty() || opts.layout_arg.eq_ignore_ascii_case("auto");
+    let paper_layouts_summary =
+        if (hybrid || opts.discover_paper) && raw_layout.eq_ignore_ascii_case("Model") {
+            collect_paper_layouts_summary(
+                &ctx,
+                &layouts,
+                hybrid,
+                &mut blk_visit_budget,
+                &mut accum,
+                &mut sem,
+            )?
         } else {
-            err_code.to_string()
+            Vec::new()
         };
-        if !degraded_reasons.iter().any(|r| r == &tag) {
-            degraded_reasons.push(tag);
-        }
-    }
-    if grid_tables_skipped_reason.as_deref() == Some("segment_budget_exhausted") {
-        degraded_reasons.push("grid_tables_segment_budget_exhausted".into());
-    }
-    if solid_3d_count >= 5
-        && (solid_3d_count * 2 >= denom_3d || (solid_3d_count >= 20 && dedup_texts.len() < 15))
-    {
-        degraded_reasons.push(format!("3d_solid_dominant({solid_3d_count}/{denom_3d})"));
-    }
-    if unrendered_ole > 0 {
-        degraded_reasons.push(format!("ole2frame_unrendered({unrendered_ole})"));
-    }
-    if probe.tianzheng_suspected {
-        degraded_reasons.push("tianzheng_suspected".to_string());
-    }
-    if probe.unknown_entities > 0 {
-        degraded_reasons.push(format!("unknown_entities({})", probe.unknown_entities));
-    }
-    if unextracted_proxy_count > 0 {
-        degraded_reasons.push(format!("unextracted_proxy_entities({unextracted_proxy_count})"));
-    }
-    if proxy_banners_filtered > 0 {
-        warning_counts.insert("proxy_class_banners_filtered".to_string(), proxy_banners_filtered);
-        degraded_reasons.push(format!("proxy_class_banners_filtered({proxy_banners_filtered})"));
-    }
-    if unexploded_acis_count > 0 {
-        warning_counts.insert("acis_sab_3dsolid_unexploded".to_string(), unexploded_acis_count);
-        degraded_reasons.push(format!("acis_sab_3dsolid_unexploded({unexploded_acis_count})"));
-    }
-    if probe.invalid_entities > 0 {
-        degraded_reasons.push(format!("invalid_coordinates({})", probe.invalid_entities));
-    }
-    if degen_dropped > 0 {
-        degraded_reasons.push(format!("degenerate_entities_dropped({degen_dropped})"));
-    }
-    if missing_xrefs_cnt > 0 {
-        degraded_reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs_cnt));
-    }
-    if xref_cycle_cnt > 0 {
-        degraded_reasons.push(DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_cnt));
-    }
-    if depth_truncated_count > 0 {
-        degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));
-    }
-    if minsert_cells_truncated > 0 {
-        degraded_reasons.push(format!("minsert_cells_truncated({minsert_cells_truncated})"));
-    }
-    if table_non_finite_bbox_count > 0 {
-        degraded_reasons.push(format!("table_non_finite_bbox({table_non_finite_bbox_count})"));
-    }
-    if cycle_refs_count > 0 {
-        degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
-    }
-    if !missing_shx_fonts.is_empty() {
-        degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
-    }
-    if pslg_budget_capped {
-        degraded_reasons.push("titleblock_pslg_budget_capped".to_string());
-    }
-    append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
-    let degraded = !degraded_reasons.is_empty();
-    let dynamic_fields = collect_dynamic_fields_rs(doc);
-    let (undecodable_percent_codes, rebar_font_inferred_by_name) = decode_ctx.snapshot_telemetry();
-    if undecodable_percent_codes > 0 {
-        *warning_counts
-            .entry("undecodable_percent_code".to_string())
-            .or_insert(0) += undecodable_percent_codes;
-    }
 
-    // Inside a request for this path string: the version the request loaded (or parsed) the
-    // host at, plus the dependencies tracked above. An identity already recorded wins.
+    let diag = collect_inspect_diagnostics(
+        &ctx,
+        &DiagnosticsInput {
+            path,
+            probe: &probe,
+            raw_layout: &raw_layout,
+            ents: &ents,
+            layouts: &layouts,
+            paper_layouts_summary: &paper_layouts_summary,
+            dedup_texts: &dedup_texts,
+            grid_tables: &sem.grid_tables,
+            grid_tables_skipped_reason: sem.grid_tables_skipped_reason.as_deref(),
+            design_notes: &sem.design_notes,
+            ole_tables: &sem.ole_tables,
+            xref_cycle_cnt: wipeout_xref.xref_cycle_cnt,
+            pslg_budget_capped: sem.pslg_budget_capped,
+        },
+        &mut accum,
+    );
+
     let doc_id = match crate::doc_loader::request_host_version(path_str) {
         Some(version) => Some(
             crate::doc_loader::derive_request_identity(path_str, version, &deps, &policy, &host)?.0,
@@ -2939,70 +1152,76 @@ fn inspect_with_rows(
         None => None,
     };
 
+    let entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> = accum
+        .entity_rows
+        .into_iter()
+        .map(EntityRow::into_tuple)
+        .collect();
+
     crate::cache_version::check_cancelled()?;
     Ok(InspectOutput {
         ok: true,
         doc_id,
         probe,
-        active_layout: decode_ctx.decode_text(&raw_layout, ""),
+        active_layout: ctx.decode_ctx.decode_text(&raw_layout, ""),
         raw_layout,
         layout_selection_reason,
         ucs_deg,
-        visible_entities,
+        visible_entities: accum.visible_entities,
         bbox,
         sheet_bbox,
         extents_bbox,
         bbox_outliers_excluded,
         layouts,
-        rich_other_layouts,
-        other_layouts,
-        entity_types,
-        layers_counts,
-        aci_counts,
+        rich_other_layouts: diag.rich_other_layouts,
+        other_layouts: diag.other_layouts,
+        entity_types: accum.entity_types,
+        layers_counts: accum.layers_counts,
+        aci_counts: accum.aci_counts,
         texts: lossless_texts,
-        text_rows,
-        vertical_labels,
-        callout_clusters,
-        dims,
-        native_tables,
-        grid_tables,
-        grid_tables_total,
-        grid_tables_truncated,
-        grid_tables_skipped_reason,
-        design_notes,
-        title_block,
+        text_rows: sem.text_rows,
+        vertical_labels: sem.vertical_labels,
+        callout_clusters: sem.callout_clusters,
+        dims: accum.dims,
+        native_tables: accum.native_tables,
+        grid_tables: sem.grid_tables,
+        grid_tables_total: sem.grid_tables_total,
+        grid_tables_truncated: sem.grid_tables_truncated,
+        grid_tables_skipped_reason: sem.grid_tables_skipped_reason,
+        design_notes: sem.design_notes,
+        title_block: sem.title_block,
         xrefs,
-        has_3d,
-        needs_oda_fallback,
-        oda_fallback_reason,
-        degraded,
-        degraded_reasons,
+        has_3d: accum.has_3d,
+        needs_oda_fallback: diag.needs_oda_fallback,
+        oda_fallback_reason: diag.oda_fallback_reason,
+        degraded: diag.degraded,
+        degraded_reasons: diag.degraded_reasons,
         degraded_hints: Vec::new(),
-        calibrated_scale,
-        warning_counts,
-        warning_samples,
+        calibrated_scale: diag.calibrated_scale,
+        warning_counts: accum.warning_counts,
+        warning_samples: accum.warning_samples,
         entity_rows,
-        entity_rows_total,
-        geodata,
-        diagonal_headers,
-        stitched_tables,
-        ole_tables,
-        xref_status,
-        missing_shx_fonts,
-        rebar_font_inferred_by_name,
-        undecodable_percent_codes,
-        unit_mismatch_warning,
-        depth_truncated_count,
-        cycle_refs_count,
+        entity_rows_total: accum.entity_rows_total,
+        geodata: diag.geodata,
+        diagonal_headers: diag.diagonal_headers,
+        stitched_tables: diag.stitched_tables,
+        ole_tables: sem.ole_tables,
+        xref_status: diag.xref_status,
+        missing_shx_fonts: diag.missing_shx_fonts,
+        rebar_font_inferred_by_name: diag.rebar_font_inferred_by_name,
+        undecodable_percent_codes: diag.undecodable_percent_codes,
+        unit_mismatch_warning: diag.unit_mismatch_warning,
+        depth_truncated_count: diag.depth_truncated_count,
+        cycle_refs_count: diag.cycle_refs_count,
         stitched_tokens_total,
-        occluded_entities_count,
+        occluded_entities_count: wipeout_xref.occluded_entities_count,
         paper_layouts_summary,
-        dynamic_fields,
-        layout_rot_rad: if do_layout_rot { layout_rot_rad } else { 0.0 },
-        layout_canon_bbox,
-        layout_canon_grid_bboxes,
-        layout_canon_note_bboxes,
-        layout_canon_tb_bbox,
+        dynamic_fields: diag.dynamic_fields,
+        layout_rot_rad: sem.layout_rot_rad,
+        layout_canon_bbox: sem.layout_canon_bbox,
+        layout_canon_grid_bboxes: sem.layout_canon_grid_bboxes,
+        layout_canon_note_bboxes: sem.layout_canon_note_bboxes,
+        layout_canon_tb_bbox: sem.layout_canon_tb_bbox,
     })
 }
 
@@ -4305,22 +2524,23 @@ pub(crate) fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabe
     out
 }
 
+pub(crate) struct CalloutExclusions<'a> {
+    pub native_tables: &'a [NativeTableItem],
+    pub grid_tables: &'a [GridTableItem],
+    pub title_block: Option<&'a TitleBlockInfo>,
+    pub design_notes: &'a [DesignNoteBlock],
+}
+
 /// Generic, zero-domain spatial callout clustering for vertically stacked / leader-bar annotations
 /// (e.g. two-line equipment callouts split across separate TEXT/MULTILEADER entities or layers).
 /// Strictly excludes table cells, title blocks, design notes, single-char vertical labels,
 /// and long vertical lists/legends (>= 5 unbarred rows).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_callout_clusters_rs(
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     texts: &[TextItem],
-    native_tables: &[NativeTableItem],
-    grid_tables: &[GridTableItem],
-    title_block: Option<&TitleBlockInfo>,
-    design_notes: &[DesignNoteBlock],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
+    excl: &CalloutExclusions<'_>,
+    rotation: Rotation2D,
 ) -> Vec<CalloutClusterItem> {
     if texts.len() < 2 {
         return Vec::new();
@@ -4332,8 +2552,8 @@ pub(crate) fn extract_callout_clusters_rs(
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return;
         }
-        let (rx0, ry0) = if do_rot { rot_xy(x0, y0, cos_a, sin_a) } else { (x0, y0) };
-        let (rx1, ry1) = if do_rot { rot_xy(x1, y1, cos_a, sin_a) } else { (x1, y1) };
+        let (rx0, ry0) = rotation.rotate_xy(x0, y0);
+        let (rx1, ry1) = rotation.rotate_xy(x1, y1);
         let dx = (rx1 - rx0).abs();
         let dy = (ry1 - ry0).abs();
         if dx > 1e-4 && dy <= dx * 0.12 {
@@ -4387,10 +2607,10 @@ pub(crate) fn extract_callout_clusters_rs(
     extract_callout_clusters_from_parts(
         texts,
         &hsegs,
-        native_tables,
-        grid_tables,
-        title_block,
-        design_notes,
+        excl.native_tables,
+        excl.grid_tables,
+        excl.title_block,
+        excl.design_notes,
     )
 }
 
@@ -4653,5 +2873,210 @@ pub(crate) fn extract_callout_clusters_from_parts(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::tables::TextStyle;
+    use diagnostics::{
+        build_other_layout_hints, collect_missing_shx_fonts, compute_3d_solid_dominance,
+        resolve_oda_fallback, Solid3DDominance,
+    };
+
+    #[test]
+    fn test_doc_view_context_primary_font_priority_and_cjk_rebar_decode() {
+        let mut doc = CadDocument::new();
+        doc.header.code_page = "ANSI_936".to_string();
+
+        let mut tssd = TextStyle::new("TSSD_REBAR");
+        tssd.font_file = "tssdeng.shx".to_string();
+        tssd.big_font_file = "hztxt.shx".to_string();
+        let _ = doc.text_styles.add(tssd);
+
+        let mut big_only = TextStyle::new("BIG_ONLY");
+        big_only.font_file = String::new();
+        big_only.big_font_file = "gbcbig.shx".to_string();
+        let _ = doc.text_styles.add(big_only);
+
+        let ctx = DocViewContext::new(&doc, None);
+        assert_eq!(ctx.primary_decode_font("tssd_rebar"), "tssdeng.shx");
+        assert_eq!(ctx.primary_decode_font("TSSD_REBAR"), "tssdeng.shx");
+        assert_eq!(ctx.primary_decode_font("big_only"), "gbcbig.shx");
+        assert_eq!(ctx.primary_decode_font("nonexistent"), "");
+
+        // Primary font preserves single-byte rebar PUA glyph decoding while `$DWGCODEPAGE`
+        // independently decodes CJK escapes without relying on `big_font_file`.
+        let font = ctx.primary_decode_font("TSSD_REBAR");
+        let decoded = ctx.decode_ctx.decode_text("%%13012@200 \\U+6881", font);
+        assert!(decoded.contains("Φ(Ⅰ)"), "expected rebar decode, got: {decoded}");
+        assert!(decoded.contains('梁'), "expected CJK unicode decode, got: {decoded}");
+    }
+
+    #[test]
+    fn test_scene_mat2d_affine_parity_and_rotation2d() {
+        let m1 = SceneMat2D {
+            a: 2.0,
+            b: 0.0,
+            c: 0.0,
+            d: -2.0,
+            tx: 10.0,
+            ty: 20.0,
+        };
+        let shift = SceneMat2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 3.0,
+            ty: -4.0,
+        };
+        let composed = m1.mul(&shift);
+        assert_eq!(affine_apply(composed, 1.0, 2.0), (18.0, 24.0));
+        assert!((composed.scale_est() - m1.scale_est()).abs() < 1e-12);
+        assert_eq!(mat2d_to_array(composed), [2.0, 0.0, 0.0, -2.0, 16.0, 28.0]);
+
+        let id = Rotation2D::from_ucs_deg(0.5);
+        assert!(!id.do_rot);
+        assert_eq!(id.rotate_xy(3.0, 4.0), (3.0, 4.0));
+
+        let r90 = Rotation2D::from_ucs_deg(90.0);
+        assert!(r90.do_rot);
+        let (rx, ry) = r90.rotate_xy(1.0, 0.0);
+        assert!(rx.abs() < 1e-12 && (ry + 1.0).abs() < 1e-12);
+
+        let comb = r90.combined_with_layout_rot(-std::f64::consts::FRAC_PI_2);
+        assert!(comb.do_rot);
+        let (cx, cy) = comb.rotate_xy(5.0, -7.0);
+        assert!((cx - 5.0).abs() < 1e-12 && (cy + 7.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_entity_row_round_trip() {
+        let row = EntityRow::from_bbox(
+            "1A2B".to_string(),
+            "LINE".to_string(),
+            "WALL".to_string(),
+            7,
+            (-1.5, 2.5, 10.0, 20.0),
+        );
+        let tup = row.into_tuple();
+        assert_eq!(
+            tup,
+            (
+                "1A2B".to_string(),
+                "LINE".to_string(),
+                "WALL".to_string(),
+                7u16,
+                -1.5,
+                2.5,
+                10.0,
+                20.0
+            )
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_pure_helpers() {
+        let non_dom = Solid3DDominance {
+            solid_3d_count: 2,
+            denom_3d: 20,
+            dominant: false,
+            reason: None,
+        };
+        assert_eq!(resolve_oda_fallback(&non_dom, 0, false, 0, 0), (false, None));
+        assert_eq!(
+            resolve_oda_fallback(&non_dom, 0, false, 0, 3),
+            (true, Some("unextracted_proxy_entities(3)".to_string()))
+        );
+        assert_eq!(
+            resolve_oda_fallback(&non_dom, 2, true, 5, 3),
+            (true, Some("ole2frame_unrendered(2)".to_string()))
+        );
+
+        let dom = Solid3DDominance {
+            solid_3d_count: 10,
+            denom_3d: 12,
+            dominant: true,
+            reason: Some("3d_solid_dominant(10/12)".to_string()),
+        };
+        assert_eq!(
+            resolve_oda_fallback(&dom, 2, true, 5, 3),
+            (true, Some("3d_solid_dominant(10/12)".to_string()))
+        );
+
+        let mut doc = CadDocument::new();
+        let mut st = TextStyle::new("S1");
+        st.font_file = "fonts/custom_missing_alpha.shx".to_string();
+        st.big_font_file = "C:\\cad\\custom_missing_big.shx".to_string();
+        let _ = doc.text_styles.add(st);
+        let mut ttf = TextStyle::new("S2");
+        ttf.font_file = "arial.ttf".to_string();
+        let _ = doc.text_styles.add(ttf);
+
+        let ctx = DocViewContext::new(&doc, None);
+        let mut refs = HashSet::new();
+        refs.insert("s1".to_string());
+        refs.insert("s2".to_string());
+        let missing = collect_missing_shx_fonts(
+            &doc,
+            &ctx.decode_ctx.shx_registry,
+            &refs,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            missing,
+            vec![
+                "custom_missing_alpha.shx".to_string(),
+                "custom_missing_big.shx".to_string()
+            ]
+        );
+
+        let mut has_3d = BTreeMap::new();
+        has_3d.insert("3DSOLID".to_string(), 6);
+        let dom_calc = compute_3d_solid_dominance(
+            &ctx,
+            "Model",
+            10,
+            2,
+            &BTreeMap::new(),
+            &mut has_3d,
+        );
+        assert!(dom_calc.dominant);
+        assert_eq!(dom_calc.reason.as_deref(), Some("3d_solid_dominant(6/10)"));
+
+        let layouts = vec![
+            LayoutSummary {
+                name: "Model".to_string(),
+                raw_name: "Model".to_string(),
+                entities: 100,
+                annotations: 10,
+                direct_native_tables: 0,
+                block_handle: Handle::NULL,
+            },
+            LayoutSummary {
+                name: "Sheet1".to_string(),
+                raw_name: "Sheet1".to_string(),
+                entities: 25,
+                annotations: 8,
+                direct_native_tables: 1,
+                block_handle: Handle::NULL,
+            },
+            LayoutSummary {
+                name: "Empty".to_string(),
+                raw_name: "Empty".to_string(),
+                entities: 0,
+                annotations: 0,
+                direct_native_tables: 0,
+                block_handle: Handle::NULL,
+            },
+        ];
+        let (rich, other) = build_other_layout_hints(&layouts, "Model", &[]);
+        assert_eq!(rich.len(), 1);
+        assert_eq!(rich[0].name, "Sheet1");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].name, "Sheet1");
+        assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
+    }
 }
 

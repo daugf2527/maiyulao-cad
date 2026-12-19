@@ -959,6 +959,65 @@ pub(crate) fn is_strict_ratio_scale_bnf(v: &str) -> bool {
     av.is_finite() && bv.is_finite() && av > 0.0 && bv > 0.0 && av <= 100_000.0 && bv <= 1_000_000.0
 }
 
+/// Named replacement for the raw 7-tuple `(row, col, rowspan, colspan, area_ratio, max_height, text)`
+/// used when forwarding explicit title-block cells into unified candidate scoring.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TitleBlockGridCell {
+    pub row: usize,
+    pub col: usize,
+    pub rowspan: usize,
+    pub colspan: usize,
+    pub area_ratio: f64,
+    pub max_height: f64,
+    pub text: String,
+}
+
+impl TitleBlockGridCell {
+    #[inline]
+    pub(crate) fn into_scoring_tuple(
+        self,
+    ) -> (usize, usize, usize, usize, f64, f64, String) {
+        (
+            self.row,
+            self.col,
+            self.rowspan,
+            self.colspan,
+            self.area_ratio,
+            self.max_height,
+            self.text,
+        )
+    }
+}
+
+struct TitleBlockScoreInputs<'a> {
+    grid: &'a [Vec<String>],
+    cells: &'a [TitleBlockGridCell],
+    n_rows: usize,
+    n_cols: usize,
+    tb_bbox: [f64; 4],
+    texts: &'a [TextItem],
+    captured_non_title: &'a HashSet<String>,
+    use_domain_exclusions: bool,
+}
+
+fn score_title_block_cells(input: &TitleBlockScoreInputs<'_>) -> Option<TitleCandidate> {
+    let tuples: Vec<(usize, usize, usize, usize, f64, f64, String)> = input
+        .cells
+        .iter()
+        .cloned()
+        .map(TitleBlockGridCell::into_scoring_tuple)
+        .collect();
+    crate::score_title_block_candidate_unified(
+        input.grid,
+        None,
+        Some((&tuples, input.n_rows, input.n_cols)),
+        input.tb_bbox,
+        input.texts,
+        input.captured_non_title,
+        input.use_domain_exclusions,
+    )
+}
+
 /// Extract an authoritative `TitleBlockInfo` directly from Level 1 (`INSERT.attributes` JOIN
 /// `BlockRecord.ATTDEF` + constant `ATTDEF` + `ObjectType::Field`) and `doc.summary_info`.
 #[allow(clippy::too_many_arguments)]
@@ -1028,10 +1087,8 @@ pub fn extract_protocol_title_block(
                 || layer_states.get(&layer.to_ascii_lowercase()).is_some_and(|s| !s.visible) {
                 continue;
             }
-            let font = text_style_fonts
-                .get(&att.text_style.to_ascii_lowercase())
-                .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
-                .unwrap_or("");
+            let font =
+                crate::inspect_engine::resolve_primary_style_font(text_style_fonts, &att.text_style);
             let mut val = decode_ctx
                 .extract_attrib_text(doc, att, font)
                 .trim()
@@ -1102,10 +1159,10 @@ pub fn extract_protocol_title_block(
                 if seen_tags_lower.contains(&tag.to_ascii_uppercase()) {
                     continue;
                 }
-                let font = text_style_fonts
-                    .get(&ad.text_style.to_ascii_lowercase())
-                    .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
-                    .unwrap_or("");
+                let font = crate::inspect_engine::resolve_primary_style_font(
+                    text_style_fonts,
+                    &ad.text_style,
+                );
                 let val = decode_ctx
                     .extract_attdef_text(doc, ad, font, &ad.default_value)
                     .trim()
@@ -1435,12 +1492,20 @@ pub fn extract_protocol_title_block(
             }
         }
     }
-    let attrib_cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = cand
+    let attrib_cells: Vec<TitleBlockGridCell> = cand
         .attribs
         .iter()
         .enumerate()
         .filter(|(_, ja)| !ja.value.trim().is_empty())
-        .map(|(i, ja)| (i, 0, 1, 1, 0.0, ja.height.abs(), ja.value.clone()))
+        .map(|(i, ja)| TitleBlockGridCell {
+            row: i,
+            col: 0,
+            rowspan: 1,
+            colspan: 1,
+            area_ratio: 0.0,
+            max_height: ja.height.abs(),
+            text: ja.value.clone(),
+        })
         .collect();
     let drawing_title_candidate = drawing_title
         .as_ref()
@@ -1452,15 +1517,16 @@ pub fn extract_protocol_title_block(
         })
         .or(summary_title_cand)
         .or_else(|| {
-            crate::score_title_block_candidate_unified(
-                &grid,
-                None,
-                Some((&attrib_cells, grid.len().max(1), 1)),
-                cand.bbox,
-                &[],
-                &captured_non_title,
-                !ablated,
-            )
+            score_title_block_cells(&TitleBlockScoreInputs {
+                grid: &grid,
+                cells: &attrib_cells,
+                n_rows: grid.len().max(1),
+                n_cols: 1,
+                tb_bbox: cand.bbox,
+                texts: &[],
+                captured_non_title: &captured_non_title,
+                use_domain_exclusions: !ablated,
+            })
         });
 
     crate::cad_trace!(
@@ -3286,7 +3352,7 @@ pub fn extract_pslg_title_block(
     row_bands.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut grid: Vec<Vec<String>> = Vec::new();
     let mut raw_rows: Vec<String> = Vec::new();
-    let mut pslg_cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = Vec::new();
+    let mut pslg_cells: Vec<TitleBlockGridCell> = Vec::new();
     for (r_idx, (_, mut idxs)) in row_bands.into_iter().enumerate() {
         idxs.sort_by(|&a, &b| faces[a].bbox[0].total_cmp(&faces[b].bbox[0]));
         let mut row: Vec<String> = Vec::with_capacity(idxs.len());
@@ -3301,7 +3367,15 @@ pub fn extract_pslg_title_block(
             let rs = y1i.saturating_sub(y0i).max(1);
             let ar = faces[fi].area / complex_area;
             if !columnar_band_faces.contains(&fi) {
-                pslg_cells.push((r_idx, c_idx, rs, cs, ar, faces[fi].max_h, txt.clone()));
+                pslg_cells.push(TitleBlockGridCell {
+                    row: r_idx,
+                    col: c_idx,
+                    rowspan: rs,
+                    colspan: cs,
+                    area_ratio: ar,
+                    max_height: faces[fi].max_h,
+                    text: txt.clone(),
+                });
             }
             row.push(txt);
         }
@@ -3326,15 +3400,16 @@ pub fn extract_pslg_title_block(
             }
         }
     }
-    let unified_candidate = crate::score_title_block_candidate_unified(
-        &grid,
-        None,
-        Some((&pslg_cells, n_grid_rows, n_grid_cols)),
+    let unified_candidate = score_title_block_cells(&TitleBlockScoreInputs {
+        grid: &grid,
+        cells: &pslg_cells,
+        n_rows: n_grid_rows,
+        n_cols: n_grid_cols,
         tb_bbox,
         texts,
-        &captured_non_title,
-        !ablated,
-    );
+        captured_non_title: &captured_non_title,
+        use_domain_exclusions: !ablated,
+    });
 
     build_tb_from_fields(
         "pslg_2cell",
@@ -3590,5 +3665,87 @@ mod tests {
             classify_attrib_slot("PROJECT_NAME", "Project Name:", None),
             AttribSlot::Project
         );
+    }
+
+    #[test]
+    fn test_title_block_grid_cell_into_scoring_tuple() {
+        let cell = TitleBlockGridCell {
+            row: 2,
+            col: 1,
+            rowspan: 3,
+            colspan: 4,
+            area_ratio: 0.25,
+            max_height: 5.5,
+            text: "MAIN PLAN".to_string(),
+        };
+        assert_eq!(
+            cell.into_scoring_tuple(),
+            (2, 1, 3, 4, 0.25, 5.5, "MAIN PLAN".to_string())
+        );
+    }
+
+    #[test]
+    fn test_protocol_title_block_uses_primary_font_for_attrib_rebar_and_cjk() {
+        let mut doc = CadDocument::new();
+        doc.header.code_page = "ANSI_936".to_string();
+
+        let mut ts = acadrust::tables::TextStyle::new("TB_REBAR");
+        ts.font_file = "tssdeng.shx".to_string();
+        ts.big_font_file = "hztxt.shx".to_string();
+        let _ = doc.text_styles.add(ts);
+
+        let mut br = acadrust::tables::BlockRecord::new("TB_BLK");
+        br.handle = doc.allocate_handle();
+        let _ = doc.block_records.add(br);
+
+        let mut ins = acadrust::entities::Insert::new("TB_BLK", acadrust::types::Vector3::ZERO);
+        ins.common.handle = doc.allocate_handle();
+        ins.common.layer = "0".to_string();
+
+        let mut att_title = acadrust::entities::AttributeEntity::default();
+        att_title.common.handle = doc.allocate_handle();
+        att_title.common.layer = "0".to_string();
+        att_title.tag = "DRAWING_TITLE".to_string();
+        att_title.value = "%%13012 \\U+6881\\U+914D\\U+7B4B\\U+56FE".to_string();
+        att_title.text_style = "TB_REBAR".to_string();
+        att_title.height = 5.0;
+        att_title.insertion_point = acadrust::types::Vector3::new(10.0, 10.0, 0.0);
+
+        let mut att_no = acadrust::entities::AttributeEntity::default();
+        att_no.common.handle = doc.allocate_handle();
+        att_no.common.layer = "0".to_string();
+        att_no.tag = "DRAWING_NO".to_string();
+        att_no.value = "S-101".to_string();
+        att_no.text_style = "TB_REBAR".to_string();
+        att_no.height = 3.5;
+        att_no.insertion_point = acadrust::types::Vector3::new(10.0, 4.0, 0.0);
+
+        ins.attributes.push(att_title);
+        ins.attributes.push(att_no);
+        let ent = EntityType::Insert(ins);
+
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+        let layer_states = crate::build_layer_states(&doc);
+        let text_style_fonts = crate::render::build_text_style_font_map(&doc);
+        let blk_bboxes = HashMap::new();
+        let ents = vec![&ent];
+
+        let tb = extract_protocol_title_block(
+            &doc,
+            &decode_ctx,
+            &ents,
+            &layer_states,
+            &text_style_fonts,
+            &blk_bboxes,
+            false,
+            1.0,
+            0.0,
+            None,
+        )
+        .expect("expected protocol title block from INSERT ATTRIBs");
+        let title = tb.drawing_title.as_deref().unwrap_or("");
+        assert!(title.contains("Φ(Ⅰ)12"), "expected rebar glyph via primary font, got: {title}");
+        assert!(title.contains("梁配筋图"), "expected CJK text via codepage, got: {title}");
+        assert_eq!(tb.drawing_no.as_deref(), Some("S-101"));
     }
 }

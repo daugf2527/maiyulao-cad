@@ -620,7 +620,9 @@ fn block_looks_like_border_rec(
                 check_seg(p0.0, p0.1, p1.0, p1.1);
             }
             other if child_depth < 2 && cad_kernel::is_insert(other) => {
-                let sub = cad_kernel::as_insert(other).unwrap();
+                let Some(sub) = cad_kernel::as_insert(other) else {
+                    continue;
+                };
                 let sub_base = cad_kernel::block_base_point(doc, &sub.block_name);
                 let (cells, _) = cad_kernel::expand_insert_cells_se3(
                     sub,
@@ -1657,7 +1659,9 @@ fn collect_raw_frame_candidates(
                 push_hv_seg(p0, p1, &ly);
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    continue;
+                };
                 let Some(&local_bb) = blk_bboxes.get(&ins.block_name).or_else(|| {
                     blk_bboxes
                         .iter()

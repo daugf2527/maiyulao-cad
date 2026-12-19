@@ -835,7 +835,9 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    return in_opening_block;
+                };
                 for att in &ins.attributes {
                     let att_vis_ly = cad_kernel::effective_child_layer(&att.common.layer, vis_ly, 1);
                     let att_layer = cad_kernel::effective_child_layer(&att.common.layer, &layer, 1);

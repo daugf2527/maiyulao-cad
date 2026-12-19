@@ -21,24 +21,24 @@ use _rust_core::domains::{
 };
 
 use _rust_core::batch_frames::{
-    batch_catalog_rs, detect_frames_rs,
-    export_frames_unified_with_cad_rs, search_catalog_rs, search_dir_or_catalog_rs,
-    split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
+    batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
+    search_dir_or_catalog_rs, FramesOutput,
+};
+use _rust_core::command_dispatch::{
+    self, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget, LoopsRequest,
+    MatchSymbolRequest, MeasureFlagSpec, PdfRenderOutput, PdfRenderRequest, QueryFlagSpec,
+    RasterRenderOutput, RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest,
+    SvgRenderRequest, TileRenderRequest,
 };
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
-use _rust_core::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop};
-use _rust_core::render::{
-    compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
-    RenderOutcome,
-};
+use _rust_core::render::{load_font_bytes, render_file_ex, RenderOutcome};
 use _rust_core::scene_ir::{
     clear_scene_cache, extract_closed_loops_rs_with_all_opts,
     query_layouts_paged, QueryPage,
 };
-use _rust_core::svg_labels::export_svg_with_font;
 use _rust_core::symbol_match::match_symbol_file_paged_rs;
-use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
+use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::v7_bridge::{self, finalize_measure_json};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
@@ -1444,57 +1444,16 @@ AI AGENT NOTES:
 }
 
 fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
-    let parts: Vec<&str> = s.split(',').map(|x| x.trim()).collect();
-    if parts.len() != 4 {
-        return Err(format!("Expected 4 comma-separated numbers, got: '{s}'"));
-    }
-    let x0: f64 = parts[0].parse().map_err(|_| format!("Invalid float: {}", parts[0]))?;
-    let y0: f64 = parts[1].parse().map_err(|_| format!("Invalid float: {}", parts[1]))?;
-    let x1: f64 = parts[2].parse().map_err(|_| format!("Invalid float: {}", parts[2]))?;
-    let y1: f64 = parts[3].parse().map_err(|_| format!("Invalid float: {}", parts[3]))?;
-    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return Err("BBox coordinates must be finite".to_string());
-    }
-    Ok((x0, y0, x1, y1))
+    command_dispatch::parse_bbox4_str(s)
 }
 
+#[cfg(test)]
 fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
-    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
-        || !(0.0..=1.0).contains(&u0)
-        || !(0.0..=1.0).contains(&v0)
-        || !(0.0..=1.0).contains(&u1)
-        || !(0.0..=1.0).contains(&v1)
-    {
-        return Err(format!(
-            "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
-        ));
-    }
-    if u0 == u1 || v0 == v1 {
-        return Err(format!(
-            "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
-        ));
-    }
-    Ok(())
-}
-
-fn resolve_bbox_or_norm(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
-    resolve_bbox_or_norm_opts(file, layout, auto_rotate, bbox, norm, false)
+    _rust_core::error_classify::validate_norm4(u0, v0, u1, v1)
 }
 
 fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, String> {
-    if !layout.is_empty() && !layout.eq_ignore_ascii_case("auto") {
-        return Ok(layout.to_string());
-    }
-    let cached = load_cad_doc_cached(file)?;
-    let layer_states = build_layer_states(&cached.doc);
-    let (eff, _, _) = resolve_measure_layout_with_reason(&cached.doc, layout, &layer_states)?;
-    Ok(eff)
+    command_dispatch::resolve_measure_norm_layout(file, layout).map(|(resolved, _)| resolved)
 }
 
 fn resolve_bbox_or_norm_opts(
@@ -1505,26 +1464,16 @@ fn resolve_bbox_or_norm_opts(
     norm: Option<&str>,
     full_norm_unbounded: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, String> {
-    if let Some(b) = bbox {
-        Ok(Some(parse_bbox4(b)?))
-    } else if let Some(n) = norm {
-        let (u0, v0, u1, v1) = parse_bbox4(n)?;
-        validate_norm4(u0, v0, u1, v1)?;
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
-            return Ok(None);
-        }
-        let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
-        Ok(Some(_rust_core::render::overview_window((xmin,ymin,xmax,ymax), [u0,v0,u1,v1])))
-    } else {
-        Ok(None)
-    }
+    let bb = bbox.map(parse_bbox4).transpose()?;
+    let nm = norm.map(parse_bbox4).transpose()?;
+    command_dispatch::resolve_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        bb,
+        nm,
+        full_norm_unbounded,
+    )
 }
 
 fn parse_review_note_arg(raw: &str) -> Result<ReviewAnnotation, String> {
@@ -1609,43 +1558,12 @@ fn format_inspect_json(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_all_layouts_payload(
-    file: &str,
+    req: &InspectRequest<'_>,
     cached: &_rust_core::CachedCadDoc,
     preview_out: Option<&RenderOutcome>,
-    fields: Option<&str>,
-    full: bool,
-    include_entities: bool,
-    include_occluded: bool,
-    max_texts: usize,
-    no_rotate: bool,
 ) -> Result<(InspectOutput, Value), String> {
-    let layout_names = _rust_core::list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
-    let mut primary_res: Option<InspectOutput> = None;
-    let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
-    for lay in &layout_names {
-        let (res, frames) = _rust_core::inspect_for_output_scoped(
-            file, cached, lay, !no_rotate, include_occluded, fields, include_entities, false,
-        )?;
-        let mut obj_val =
-            format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-        if let (Some(fr), Some(m)) = (frames.as_ref(), obj_val.as_object_mut()) {
-            attach_frames_to_inspect_obj(m, fr);
-        }
-        if primary_res.is_none() {
-            primary_res = Some(res);
-        }
-        layouts_inspected.push(obj_val);
-    }
-    let res0 = primary_res.ok_or_else(|| "EmptyFile: no inspectable layouts found".to_string())?;
-    let top_obj = json!({
-        "ok": true,
-        "multi_layout": true,
-        "active_layout": "all",
-        "layout_count": layouts_inspected.len(),
-        "layouts_inspected": layouts_inspected,
-    });
+    let (res0, top_obj) = command_dispatch::inspect_all_layouts_base(req, cached)?;
     Ok((
         res0,
         json!({
@@ -1822,26 +1740,29 @@ impl<T: serde::Serialize> serde::Serialize for ResponseRows<'_, T> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct QueryPagePrintOpts<'a> {
+    field: &'static str,
+    pattern: Option<&'a str>,
+    axes: Option<(&'a str, bool)>,
+    block_defs: Option<Vec<Value>>,
+    file: &'a str,
+    source_file: Option<&'a Path>,
+    pack: &'a cad_plugin_api::RulePack,
+    expected: Option<&'a str>,
+}
+
 fn print_query_page<T: serde::Serialize>(
     metadata: &impl serde::Serialize,
     rows: &[T],
-    field: &'static str,
-    pattern: Option<&str>,
-    axes: Option<(&str, bool)>,
-    block_defs: Option<Vec<Value>>,
-    file: &str,
-    source_file: Option<&Path>,
-    pack: &cad_plugin_api::RulePack,
-    expected: Option<&str>,
+    opts: QueryPagePrintOpts<'_>,
 ) -> Result<(), String> {
     let mut val = serde_json::to_value(metadata).map_err(|e| e.to_string())?;
-    if let Some(blocks) = block_defs {
+    if let Some(blocks) = opts.block_defs {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("blocks".into(), Value::Array(blocks));
         }
     }
-    if let Some(pattern) = pattern {
+    if let Some(pattern) = opts.pattern {
         val["query"] = json!(pattern);
         val["hit_count"] = val["total"].clone();
         val["returned_hits"] = val["returned"].clone();
@@ -1849,20 +1770,31 @@ fn print_query_page<T: serde::Serialize>(
     }
     // Axis annotations mutate individual rows. Preserve the original hits
     // alias before annotating the entities in this mode.
-    if let Some((layout, rotate)) = axes {
-        val[field] = serde_json::to_value(rows).map_err(|e| e.to_string())?;
-        if pattern.is_some() {
-            val["hits"] = val[field].clone();
+    if let Some((layout, rotate)) = opts.axes {
+        val[opts.field] = serde_json::to_value(rows).map_err(|e| e.to_string())?;
+        if opts.pattern.is_some() {
+            val["hits"] = val[opts.field].clone();
         }
-        attach_axis_locations_to_json(&mut val, file, layout, rotate)?;
+        attach_axis_locations_to_json(&mut val, opts.file, layout, rotate)?;
     }
-    let doc_id = finalize_query_json(&mut val, file, field == "instances", source_file, pack, expected)?;
+    let doc_id = finalize_query_json(
+        &mut val,
+        opts.file,
+        opts.field == "instances",
+        opts.source_file,
+        opts.pack,
+        opts.expected,
+    )?;
     attach_agent_fields(&mut val, doc_id.as_deref());
-    if axes.is_some() {
+    if opts.axes.is_some() {
         return print_json_pretty(&val);
     }
     let summary = val.as_object().ok_or("missing query summary")?;
-    print_json_pretty(&ResponseRows { summary, field, rows })
+    print_json_pretty(&ResponseRows {
+        summary,
+        field: opts.field,
+        rows,
+    })
 }
 
 fn finalize_render_json(
@@ -2143,36 +2075,8 @@ fn execute_instances_cmd(
     execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_stats_cmd(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    layer: Option<&str>,
-    bb: Option<(f64, f64, f64, f64)>,
-    unit: Option<&str>,
-    scale: Option<f64>,
-    csv_dir: Option<&str>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
-    json: bool,
-) -> Result<(), String> {
-    let res = stats_impl_with_all_opts(
-        file,
-        layout,
-        !no_rotate,
-        layer,
-        bb,
-        unit,
-        scale,
-        include_nonplot_layers,
-        gap_tol,
-        include_occluded,
-    )?;
-    if let Some(dir) = csv_dir {
-        _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
-    }
+fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), String> {
+    let res = command_dispatch::execute_stats(req)?;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -2203,38 +2107,8 @@ fn execute_stats_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_loops_cmd(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    layers: &[String],
-    bb: Option<[f64; 4]>,
-    min_area: f64,
-    no_vertices: bool,
-    limit: usize,
-    unit: Option<&str>,
-    scale: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
-    json: bool,
-) -> Result<(), String> {
-    let res = extract_closed_loops_rs_with_all_opts(
-        file,
-        layout,
-        !no_rotate,
-        layers,
-        bb,
-        min_area,
-        !no_vertices,
-        limit,
-        unit,
-        scale,
-        include_nonplot_layers,
-        gap_tol,
-        include_occluded,
-    )?;
+fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), String> {
+    let res = command_dispatch::execute_loops(req)?;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -2263,225 +2137,154 @@ fn execute_loops_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_crop_cmd(
-    file: &str,
-    out: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    max_px: u32,
-    max_kb: usize,
-    ctb: Option<&str>,
-    grid: bool,
-    font: Option<&str>,
-    split_frames: bool,
-    shx_dir: Option<&str>,
-    labels_json: Option<&str>,
-    layers: Option<&[String]>,
+    req: &RasterRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    if split_frames {
-        let res = split_frames_export_with_shx_rs(
-            file,
-            out,
-            layout,
-            !no_rotate,
-            theme,
-            max_px,
-            max_kb,
-            false,
-            ctb,
-            font,
-            grid,
-            shx_dir,
-        )?;
-        if json {
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx)?;
-            print_json_pretty(&val)?;
-        } else {
-            println!(
-                "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
-                res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
-            );
-            for it in &res.items {
+    match command_dispatch::execute_raster_render(req)? {
+        RasterRenderOutput::SplitFrames(res) => {
+            if json {
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
+                finalize_render_json(&mut val, req.file, v7_ctx)?;
+                print_json_pretty(&val)?;
+            } else if req.split_frames_pdf {
                 println!(
-                    "  #{:>2} {} {} -> {:?}",
-                    it.index,
-                    it.drawing_no.as_deref().unwrap_or("-"),
-                    it.drawing_title.as_deref().unwrap_or(""),
-                    it.jpg_path
+                    "Split Frames PDF -> {} ({} frames, combined={:?})",
+                    res.out_dir, res.frame_count, res.combined_pdf_path
                 );
+                for it in &res.items {
+                    println!(
+                        "  #{:>2} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.pdf_path
+                    );
+                }
+            } else {
+                println!(
+                    "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
+                    res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
+                );
+                for it in &res.items {
+                    println!(
+                        "  #{:>2} {} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.drawing_title.as_deref().unwrap_or(""),
+                        it.jpg_path
+                    );
+                }
             }
         }
-        return Ok(());
-    }
-    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let (res, labels_out) = render_file_with_labels(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        resolved_bbox,
-        max_px,
-        max_kb,
-        font,
-        ctb,
-        grid,
-        &[],
-        shx_dir,
-        layers,
-        labels_json,
-    )?;
-    if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing crop result: {e}"))?;
-        if let Some(ref lo) = labels_out {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "labels_json".into(),
-                    json!({
-                        "out_json_path": lo.out_json_path,
-                        "label_count": lo.label_count,
-                        "image_width": lo.image_width,
-                        "image_height": lo.image_height,
-                    }),
+        RasterRenderOutput::Image(res, labels_out) => {
+            if json {
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing crop result: {e}"))?;
+                if let Some(ref lo) = labels_out {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "labels_json".into(),
+                            json!({
+                                "out_json_path": lo.out_json_path,
+                                "label_count": lo.label_count,
+                                "image_width": lo.image_width,
+                                "image_height": lo.image_height,
+                            }),
+                        );
+                    }
+                }
+                finalize_render_json(&mut val, req.file, v7_ctx)?;
+                print_json_pretty(&val)?;
+            } else {
+                println!(
+                    "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
+                    res.out_path,
+                    res.width,
+                    res.height,
+                    res.size_kb,
+                    res.drawn_primitives,
+                    res.text_drawn,
+                    res.layout
                 );
+                if let Some(ref lo) = labels_out {
+                    println!(
+                        "Labels JSON  : {} ({} labels)",
+                        lo.out_json_path, lo.label_count
+                    );
+                }
             }
-        }
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
-    } else {
-        println!(
-            "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
-            res.out_path,
-            res.width,
-            res.height,
-            res.size_kb,
-            res.drawn_primitives,
-            res.text_drawn,
-            res.layout
-        );
-        if let Some(ref lo) = labels_out {
-            println!("Labels JSON  : {} ({} labels)", lo.out_json_path, lo.label_count);
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_pdf_cmd(
-    file: &str,
-    out: &str,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    ctb: Option<&str>,
-    grid: bool,
-    font: Option<&str>,
-    split_frames: bool,
-    layers: Option<&[String]>,
-    plot: bool,
-    stb_layers: Option<&str>,
+    req: &PdfRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    if split_frames {
-        validate_split_frame_pdf_crop(bbox.is_some() || norm.is_some())?;
-        let res = split_frames_export_rs(
-            file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
-        )?;
-        if json {
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing split-frames PDF: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx)?;
-            print_json_pretty(&val)?;
-        } else {
-            println!(
-                "Split Frames PDF -> {} ({} frames, combined={:?})",
-                res.out_dir, res.frame_count, res.combined_pdf_path
-            );
-            for it in &res.items {
+    match command_dispatch::execute_pdf_render(req)? {
+        PdfRenderOutput::SplitFrames(res) => {
+            if json {
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing split-frames PDF: {e}"))?;
+                finalize_render_json(&mut val, req.file, v7_ctx)?;
+                print_json_pretty(&val)?;
+            } else {
                 println!(
-                    "  #{:>2} {} -> {:?}",
-                    it.index,
-                    it.drawing_no.as_deref().unwrap_or("-"),
-                    it.pdf_path
+                    "Split Frames PDF -> {} ({} frames, combined={:?})",
+                    res.out_dir, res.frame_count, res.combined_pdf_path
                 );
+                for it in &res.items {
+                    println!(
+                        "  #{:>2} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.pdf_path
+                    );
+                }
             }
         }
-        return Ok(());
-    }
-    let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_pdf_options(
-        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers, plot, stb_layers,
-    )?;
-    if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing PDF result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
-    } else {
-        println!(
-            "Exported Vector PDF {} ({} pages, {:.1} KB)",
-            res.out_path, res.total_pages, res.size_kb
-        );
-        for (i, p) in res.pages.iter().enumerate() {
-            println!(
-                "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
-                i + 1,
-                p.label,
-                p.width_pt,
-                p.height_pt,
-                p.drawn_primitives,
-                p.text_drawn
-            );
+        PdfRenderOutput::Document(res) => {
+            if json {
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing PDF result: {e}"))?;
+                finalize_render_json(&mut val, req.file, v7_ctx)?;
+                print_json_pretty(&val)?;
+            } else {
+                println!(
+                    "Exported Vector PDF {} ({} pages, {:.1} KB)",
+                    res.out_path, res.total_pages, res.size_kb
+                );
+                for (i, p) in res.pages.iter().enumerate() {
+                    println!(
+                        "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
+                        i + 1,
+                        p.label,
+                        p.width_pt,
+                        p.height_pt,
+                        p.drawn_primitives,
+                        p.text_drawn
+                    );
+                }
+            }
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_svg_cmd(
-    file: &str,
-    out: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    max_px: u32,
-    ctb: Option<&str>,
-    font: Option<&str>,
-    layers: Option<&[String]>,
+    req: &SvgRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_svg_with_font(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        resolved_bbox,
-        max_px,
-        ctb,
-        layers,
-        font,
-    )?;
+    let res = command_dispatch::execute_svg_render(req)?;
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing SVG result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
+        finalize_render_json(&mut val, req.file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -2498,34 +2301,8 @@ fn execute_svg_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_match_symbol_cmd(
-    file: &str,
-    sample_bbox_str: &str,
-    layout: &str,
-    no_rotate: bool,
-    layers: &[String],
-    min_score: f64,
-    allow_scale: bool,
-    allow_mirror: bool,
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let (x0, y0, x1, y1) = parse_bbox4(sample_bbox_str)?;
-    let res = match_symbol_file_paged_rs(
-        file,
-        [x0, y0, x1, y1],
-        layout,
-        !no_rotate,
-        min_score,
-        allow_scale,
-        allow_mirror,
-        layers,
-        offset,
-        limit,
-    )?
-    .outcome;
+fn execute_match_symbol_cmd(req: &MatchSymbolRequest<'_>, json: bool) -> Result<(), String> {
+    let res = command_dispatch::execute_match_symbol(req)?.outcome;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -2555,51 +2332,16 @@ fn execute_match_symbol_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_tile_cmd(
-    file: &str,
-    out: &str,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    min_zoom: u32,
-    max_zoom: u32,
-    tile_size: u32,
-    format: &str,
-    epsg: Option<u32>,
-    gcp_args: &[String],
-    ctb: Option<&str>,
-    font: Option<&str>,
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
+    req: &TileRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp_args.len());
-    for raw in gcp_args {
-        gcps.push(parse_gcp_arg(raw)?);
-    }
-    let res = generate_tiles_with_opts_and_layers_rs(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        min_zoom,
-        max_zoom,
-        tile_size,
-        format,
-        epsg,
-        font,
-        ctb,
-        shx_dir,
-        &gcps,
-        layers,
-    )?;
+    let res = command_dispatch::execute_tile_render(req)?;
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing tile result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
+        finalize_render_json(&mut val, req.file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else if let Some(ref gj) = res.geojson_path {
         println!(
@@ -2785,120 +2527,109 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *args;
+            let effective_recursive = recursive && !no_recursive;
+            let inspect_req = InspectRequest {
+                file: &file,
+                layout: &layout,
+                auto_rotate: !no_rotate,
+                fields: fields.as_deref(),
+                full,
+                include_entities,
+                include_occluded,
+                max_texts,
+                budget_tokens,
+                sheet_set: sheet_set.as_deref(),
+                out: out.as_deref(),
+                recursive: effective_recursive,
+                max_files,
+                preview: preview.as_deref().map(|p_out| InspectPreviewOpts {
+                    out: p_out,
+                    theme: &theme,
+                    ctb: ctb.as_deref(),
+                    grid,
+                    max_px,
+                    max_kb,
+                }),
+                ctx: ContextOpts {
+                    context: context.as_deref(),
+                    save_context,
+                },
+            };
+            inspect_req.validate()?;
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if v7_bridge::is_dst_path(Path::new(&file)) {
-                let mut val = v7_bridge::inspect_dst_path(Path::new(&file))?;
-                if let Some(ctx_v) =
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
-                {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("context_applied".into(), ctx_v);
+            match inspect_req.target_kind() {
+                InspectTarget::SheetSetDst => {
+                    let mut val = command_dispatch::execute_inspect_dst(
+                        &inspect_req,
+                        source_file.as_deref(),
+                        &pack,
+                    )?;
+                    if json {
+                        attach_agent_fields(&mut val, None);
+                        print_json_pretty(&val)?;
+                    } else {
+                        let sheets_n = val
+                            .pointer("/project_graph/sheets")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        println!("Sheet Set (.dst): {} (sheets={})", file, sheets_n);
                     }
                 }
-                v7_bridge::finalize_saved_context_in_json(
-                    Path::new(&file),
-                    &pack,
-                    save_context,
-                    Some(&mut val),
-                )?;
-                if json {
-                    attach_agent_fields(&mut val, None);
-                    print_json_pretty(&val)?;
-                } else {
-                    let sheets_n = val
-                        .pointer("/project_graph/sheets")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    println!("Sheet Set (.dst): {} (sheets={})", file, sheets_n);
-                }
-            } else if Path::new(&file).is_dir() {
-                let effective_recursive = recursive && !no_recursive;
-                let default_out = Path::new(&file)
-                    .join(".cadpeek_catalog")
-                    .to_string_lossy()
-                    .into_owned();
-                let out_dir = out.as_deref().unwrap_or(&default_out);
-                if json {
-                    let t0 = std::time::Instant::now();
-                    let mut res = _rust_core::batch_frames::inspect_directory_rs(
-                        &file,
-                        out_dir,
-                        effective_recursive,
-                        &layout,
-                        !no_rotate,
-                        max_files,
-                    )?;
-                    res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing batch catalog: {e}"))?;
-                    if let Some(ctx_v) =
-                        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
-                    {
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("context_applied".into(), ctx_v);
-                        }
+                InspectTarget::Directory => {
+                    let out_dir = inspect_req.default_catalog_out_dir();
+                    if json {
+                        let (_, mut val) = command_dispatch::execute_inspect_directory(
+                            &inspect_req,
+                            &out_dir,
+                            source_file.as_deref(),
+                            &pack,
+                        )?;
+                        attach_agent_fields(&mut val, None);
+                        print_json_pretty(&val)?;
+                    } else {
+                        execute_batch_cmd(
+                            &file,
+                            &out_dir,
+                            effective_recursive,
+                            &layout,
+                            no_rotate,
+                            max_files,
+                            false,
+                        )?;
+                        v7_bridge::finalize_saved_context_in_json(
+                            Path::new(&file),
+                            &pack,
+                            save_context,
+                            None,
+                        )?;
                     }
-                    v7_bridge::finalize_saved_context_in_json(
-                        Path::new(&file),
-                        &pack,
-                        save_context,
-                        Some(&mut val),
-                    )?;
-                    attach_agent_fields(&mut val, None);
-                    print_json_pretty(&val)?;
-                } else {
-                    execute_batch_cmd(
-                        &file,
-                        out_dir,
-                        effective_recursive,
-                        &layout,
-                        no_rotate,
-                        max_files,
-                        false,
-                    )?;
-                    v7_bridge::finalize_saved_context_in_json(
-                        Path::new(&file),
-                        &pack,
-                        save_context,
-                        None,
-                    )?;
                 }
-            } else if layout.eq_ignore_ascii_case("all") {
-                let preview_out = if let Some(ref p) = preview {
-                    Some(render_file_ex(
-                        &file,
-                        p,
-                        "auto",
-                        !no_rotate,
-                        &theme,
-                        None,
-                        max_px,
-                        max_kb,
-                        None,
-                        ctb.as_deref(),
-                        grid,
-                    )?)
-                } else {
-                    None
-                };
-                let cached = load_cad_doc_cached(&file)?;
-                let (res, mut val) = inspect_all_layouts_payload(
-                    &file,
-                    &cached,
-                    preview_out.as_ref(),
-                    fields.as_deref(),
-                    full,
-                    include_entities,
-                    include_occluded,
-                    max_texts,
-                    no_rotate,
-                )?;
-                let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
-                if json {
-                    {
+                InspectTarget::FileAllLayouts => {
+                    let preview_out = if let Some(ref p) = preview {
+                        Some(render_file_ex(
+                            &file,
+                            p,
+                            "auto",
+                            !no_rotate,
+                            &theme,
+                            None,
+                            max_px,
+                            max_kb,
+                            None,
+                            ctb.as_deref(),
+                            grid,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let cached = load_cad_doc_cached(&file)?;
+                    let (res, mut val) =
+                        inspect_all_layouts_payload(&inspect_req, &cached, preview_out.as_ref())?;
+                    let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
+                    if json {
                         let snap = v7_bridge::summary_inputs(&val);
                         if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
                             v7_bridge::attach_inspect_native_enrichments_with_opts(
@@ -2921,39 +2652,39 @@ fn run() -> Result<(), String> {
                             );
                         }
                     }
-                }
-                if let Some(bt) = budget_tokens {
-                    if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                        _rust_core::apply_multi_layout_inspect_token_budget(ins_obj, bt, &file);
+                    if let Some(bt) = budget_tokens {
+                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
+                            _rust_core::apply_multi_layout_inspect_token_budget(ins_obj, bt, &file);
+                        }
                     }
-                }
-                v7_bridge::finalize_saved_context_in_json(
-                    Path::new(&file),
-                    &pack,
-                    save_context,
-                    Some(&mut val),
-                )?;
-                if json {
-                    let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                    if let Some(ins_val) = val.get_mut("inspect") {
-                        attach_agent_fields(ins_val, doc_id.as_deref());
-                    }
-                    attach_agent_fields(&mut val, doc_id.as_deref());
-                    if full || fields.is_some() {
-                        print_json_pretty(&val)?;
+                    v7_bridge::finalize_saved_context_in_json(
+                        Path::new(&file),
+                        &pack,
+                        save_context,
+                        Some(&mut val),
+                    )?;
+                    if json {
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        if let Some(ins_val) = val.get_mut("inspect") {
+                            attach_agent_fields(ins_val, doc_id.as_deref());
+                        }
+                        attach_agent_fields(&mut val, doc_id.as_deref());
+                        if full || fields.is_some() {
+                            print_json_pretty(&val)?;
+                        } else {
+                            print_json_compact(&val)?;
+                        }
                     } else {
-                        print_json_compact(&val)?;
+                        let lc = val
+                            .get("inspect")
+                            .and_then(|v| v.get("layout_count"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1);
+                        println!("File         : {} (multi_layout=all, layouts={})", file, lc);
+                        println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
                     }
-                } else {
-                    let lc = val
-                        .get("inspect")
-                        .and_then(|v| v.get("layout_count"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1);
-                    println!("File         : {} (multi_layout=all, layouts={})", file, lc);
-                    println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
                 }
-            } else {
+                InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
                 let (mut res, frames_out) = inspect_for_output(
                     &file, &cached, &layout, !no_rotate, include_occluded,
@@ -3159,6 +2890,7 @@ fn run() -> Result<(), String> {
                         );
                     }
                 }
+                }
             }
             Ok(())
         })?,
@@ -3272,20 +3004,28 @@ fn run() -> Result<(), String> {
                 return print_json_pretty(&res);
             }
             let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
-            if include_blocks && (!instances || count_only || group_by.is_some()) {
-                return Err(
-                    "InvalidArgs: --include-blocks requires --instances (without --count-only or --group-by)"
-                        .into(),
-                );
+            let layers_parsed = parse_csv_list(&layer);
+            let group_canon = QueryFlagSpec {
+                has_source: source.is_some(),
+                has_text: text.is_some(),
+                has_like_bbox: like_bbox.is_some(),
+                has_instances: instances,
+                include_blocks,
+                has_block: block.is_some(),
+                count_only,
+                group_by: group_by.as_deref(),
+                offset,
+                is_dir: Path::new(&file).is_dir(),
+                has_spatial_filter: bbox.is_some() || norm.is_some(),
+                has_layer_filter: !layers_parsed.is_empty(),
+                has_type_filter: !kinds.is_empty(),
             }
-            if count_only || group_by.is_some() {
-                if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
-                    return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
-                }
+            .validate()?;
+            if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
-                let mut counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&parse_csv_list(&layer),&kinds,
-                    block.as_deref(),instances,include_occluded,group_by.as_deref())?;
+                let mut counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&layers_parsed,&kinds,
+                    block.as_deref(),instances,include_occluded,group_canon)?;
                 let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 if let Some(obj) = counts.as_object_mut() {
                     obj.insert("snapshot_version".into(), json!(doc_id));
@@ -3308,18 +3048,6 @@ fn run() -> Result<(), String> {
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if like_bbox.is_some() && (text.is_some() || instances || block.is_some()) {
-                return Err(
-                    "InvalidArgs: `--like-bbox` cannot be combined with `--text`, `--instances`, or `--block`"
-                        .to_string(),
-                );
-            }
-            if instances && text.is_some() {
-                return Err(
-                    "InvalidArgs: `--instances` cannot be combined with `--text`; omit `--instances` to filter entities by both `--block` and `--text`"
-                        .to_string(),
-                );
-            }
             if let Some(ref sample_bb) = like_bbox {
                 let layers = parse_csv_list(&layer);
                 if json {
@@ -3346,17 +3074,20 @@ fn run() -> Result<(), String> {
                     attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
+                    let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
                     execute_match_symbol_cmd(
-                        &file,
-                        sample_bb,
-                        &layout,
-                        no_rotate,
-                        &layers,
-                        min_score,
-                        allow_scale,
-                        allow_mirror,
-                        offset,
-                        limit,
+                        &MatchSymbolRequest {
+                            file: &file,
+                            sample_bbox: [x0, y0, x1, y1],
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            min_score,
+                            allow_scale,
+                            allow_mirror,
+                            layers: &layers,
+                            offset,
+                            limit,
+                        },
                         false,
                     )?;
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -3366,12 +3097,6 @@ fn run() -> Result<(), String> {
                 let etypes = parse_csv_list(&entity_type);
                 let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
                 if Path::new(&file).is_dir() {
-                    if block.is_some() || bbox.is_some() || norm.is_some() || !layers.is_empty() || !etypes.is_empty() {
-                        return Err(
-                            "InvalidArgs: directory catalog `--text` search does not accept `--block`, `--bbox`, `--norm`, `--layer`, or `--type`"
-                                .to_string(),
-                        );
-                    }
                     let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
                         &file,
                         pattern,
@@ -3460,8 +3185,18 @@ fn run() -> Result<(), String> {
                     if json {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
-                            &res, &rows, "entities", Some(pattern), with_axes.then_some((&layout, !no_rotate)),
-                            None, &file, eff_src, &pack, snapshot_version.as_deref(),
+                            &res,
+                            &rows,
+                            QueryPagePrintOpts {
+                                field: "entities",
+                                pattern: Some(pattern),
+                                axes: with_axes.then_some((&layout, !no_rotate)),
+                                block_defs: None,
+                                file: &file,
+                                source_file: eff_src,
+                                pack: &pack,
+                                expected: snapshot_version.as_deref(),
+                            },
                         )?;
                     } else {
                         println!(
@@ -3576,8 +3311,18 @@ fn run() -> Result<(), String> {
                             None
                         };
                         print_query_page(
-                            &res, &rows, "instances", None, with_axes.then_some((&layout, !no_rotate)),
-                            block_defs, &file, eff_src, &pack, snapshot_version.as_deref(),
+                            &res,
+                            &rows,
+                            QueryPagePrintOpts {
+                                field: "instances",
+                                pattern: None,
+                                axes: with_axes.then_some((&layout, !no_rotate)),
+                                block_defs,
+                                file: &file,
+                                source_file: eff_src,
+                                pack: &pack,
+                                expected: snapshot_version.as_deref(),
+                            },
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3607,8 +3352,18 @@ fn run() -> Result<(), String> {
                     if json {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
-                            &res, &rows, "entities", None, with_axes.then_some((&layout, !no_rotate)),
-                            None, &file, eff_src, &pack, snapshot_version.as_deref(),
+                            &res,
+                            &rows,
+                            QueryPagePrintOpts {
+                                field: "entities",
+                                pattern: None,
+                                axes: with_axes.then_some((&layout, !no_rotate)),
+                                block_defs: None,
+                                file: &file,
+                                source_file: eff_src,
+                                pack: &pack,
+                                expected: snapshot_version.as_deref(),
+                            },
                         )?;
                     } else {
                         println!(
@@ -3648,17 +3403,20 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let layers = parse_csv_list(&layer);
+            let (x0, y0, x1, y1) = parse_bbox4(&sample_bbox)?;
             execute_match_symbol_cmd(
-                &file,
-                &sample_bbox,
-                &layout,
-                no_rotate,
-                &layers,
-                min_score,
-                allow_scale,
-                allow_mirror,
-                0,
-                limit,
+                &MatchSymbolRequest {
+                    file: &file,
+                    sample_bbox: [x0, y0, x1, y1],
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    min_score,
+                    allow_scale,
+                    allow_mirror,
+                    layers: &layers,
+                    offset: 0,
+                    limit,
+                },
                 json,
             )?;
         }
@@ -3691,22 +3449,28 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *boxed;
-            _rust_core::command_dispatch::validate_stats_csv_mode(
-                csv_dir.is_some(),
-                &layout,
-                !loops && !instances,
-            )?;
+            let only_canon = MeasureFlagSpec {
+                layout: &layout,
+                only: only.as_deref(),
+                loops,
+                instances,
+                line_faces,
+                mixed_faces,
+                has_csv_dir: csv_dir.is_some(),
+                has_gap_tol: gap_tol.is_some(),
+                has_block: block.is_some(),
+                has_source: source.is_some(),
+                unit: unit.as_deref(),
+                scale,
+                gap_tol,
+                min_area: Some(min_area),
+            }
+            .validate()?;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
                 attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                 return print_json_pretty(&val);
-            }
-            if only.is_some() && layout.eq_ignore_ascii_case("all") {
-                return Err("InvalidArgs: --only requires one layout".into());
-            }
-            if (line_faces || mixed_faces) && (instances || layout.eq_ignore_ascii_case("all")) {
-                return Err("InvalidArgs: face reports require a single layout without instances".into());
             }
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -3839,16 +3603,8 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
-                let (norm_layout, layout_selection_reason): (String, Option<String>) =
-                    if layout.eq_ignore_ascii_case("auto") {
-                        let cached = load_cad_doc_cached(&file)?;
-                        let ls = _rust_core::build_layer_states(&cached.doc);
-                        let (resolved, reason, _) =
-                            _rust_core::resolve_measure_layout_with_reason(&cached.doc, &layout, &ls)?;
-                        (resolved, Some(reason))
-                    } else {
-                        (layout.clone(), None)
-                    };
+                let (norm_layout, layout_selection_reason) =
+                    command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
                 let bb = resolve_bbox_or_norm_opts(
                     &file,
                     &norm_layout,
@@ -3879,7 +3635,7 @@ fn run() -> Result<(), String> {
                 if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
                     return std::io::stdout().lock().write_all(&bytes).map_err(|e| e.to_string());
                 }
-                if let Some(mode) = only.as_deref() {
+                if let Some(mode) = only_canon {
                     let mut val = _rust_core::measure_only(
                         &file, &layout, !no_rotate, &layers, bb, eff_unit, eff_scale,
                         include_nonplot_layers, include_occluded, mode,
@@ -3943,19 +3699,21 @@ fn run() -> Result<(), String> {
                         measure_cache::output(cache, &val, &ResponseRows { summary, field: "loops", rows: &rows })?;
                     } else {
                         execute_loops_cmd(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
+                            &LoopsRequest {
+                                file: &file,
+                                layout: &layout,
+                                auto_rotate: !no_rotate,
+                                layers: &layers,
+                                bbox: bb_arr,
+                                min_area,
+                                include_vertices: !no_vertices,
+                                limit,
+                                unit: eff_unit,
+                                scale: eff_scale,
+                                include_nonplot_layers,
+                                gap_tol,
+                                include_occluded,
+                            },
                             false,
                         )?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -4027,17 +3785,19 @@ fn run() -> Result<(), String> {
                         measure_cache::output(cache, &val, &val)?;
                     } else {
                         execute_stats_cmd(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            csv_dir.as_deref(),
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
+                            &StatsRequest {
+                                file: &file,
+                                layout: &layout,
+                                auto_rotate: !no_rotate,
+                                layer_csv: layer_csv.as_deref(),
+                                bbox: bb,
+                                unit: eff_unit,
+                                scale: eff_scale,
+                                csv_dir: csv_dir.as_deref(),
+                                include_nonplot_layers,
+                                gap_tol,
+                                include_occluded,
+                            },
                             false,
                         )?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -4082,10 +3842,50 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *boxed;
-            if plot && !out.to_ascii_lowercase().ends_with(".pdf") {
-                return Err("InvalidArgs: plot requires PDF output".into());
-            }
-            if let Some(id) = source {
+            let bbox_parsed = bbox.as_deref().map(parse_bbox4).transpose()?;
+            let norm_parsed = norm.as_deref().map(parse_bbox4).transpose()?;
+            let layers = parse_csv_list(&layer);
+            let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
+            let render_req = RenderRequest {
+                file: &file,
+                out: &out,
+                layout: &layout,
+                auto_rotate: !no_rotate,
+                theme: &theme,
+                bbox: bbox_parsed,
+                norm: norm_parsed,
+                layers: &layers,
+                max_px,
+                max_kb,
+                ctb: ctb.as_deref(),
+                grid,
+                font: font.as_deref(),
+                shx_dir: shx_dir.as_deref(),
+                labels_json: labels_json.as_deref(),
+                overwrite: false,
+                plot,
+                stb_layers: stb_layers.as_deref(),
+                source: source.as_deref(),
+                preview,
+                chord_tol,
+                close_gaps: None,
+                split_frames,
+                export_cad_dir: export_cad_dir.as_deref(),
+                cad_format: &cad_format,
+                tiles,
+                min_zoom,
+                max_zoom,
+                tile_size,
+                format: format.as_deref(),
+                epsg,
+                ctx: ContextOpts {
+                    context: context.as_deref(),
+                    save_context,
+                },
+            };
+            let route = render_req.validate_and_route()?;
+            if route == RenderRoute::Source {
+                let id = source.expect("route Source");
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
                 attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
@@ -4095,229 +3895,204 @@ fn run() -> Result<(), String> {
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
-            let layers = parse_csv_list(&layer);
-            let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-            if preview {
-                let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx)?;
-                    print_json_pretty(&val)?;
-                } else {
-                    println!("Preview extracted [{}]: {} ({:.2} KB)", res.format, res.out_path, res.size_kb);
-                }
-            } else if tiles {
-                execute_tile_cmd(
-                    &file,
-                    &out,
-                    &layout,
-                    no_rotate,
-                    &theme,
-                    min_zoom,
-                    max_zoom,
-                    tile_size,
-                    format.as_deref().unwrap_or("png"),
-                    epsg,
-                    &gcp,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    shx_dir.as_deref(),
-                    layers_opt,
-                    json,
-                    v7_ctx,
-                )?;
-            } else if export_cad_dir.is_some() {
-                let out_is_pdf = Path::new(&out)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-                let exp_dir = if split_frames && !out_is_pdf {
-                    Some(out.as_str())
-                } else {
-                    None
-                };
-                let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
-                let res = export_frames_unified_with_cad_rs(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    exp_dir,
-                    exp_pdf,
-                    export_cad_dir.as_deref(),
-                    &cad_format,
-                    &theme,
-                    max_px,
-                    max_kb,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    grid,
-                )?;
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx)?;
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "SplitFrames CAD [{}]: {} frames -> {:?}",
-                        res.active_layout, res.frame_count, export_cad_dir
-                    );
-                }
-            } else if split_frames {
-                let ext = Path::new(&out)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase());
-                if matches!(ext.as_deref(), Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")) {
-                    return Err(format!(
-                        "InvalidArgs: --split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
-                    ));
-                }
-                let export_pdf = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                    None | Some("jpg") | Some("jpeg") => false,
-                    Some("pdf") => true,
-                    Some(other) => {
-                        return Err(format!(
-                            "InvalidFormat: --split-frames supports --format jpg|jpeg|pdf (got '{other}')"
-                        ));
-                    }
-                };
-                if export_pdf {
-                    validate_split_frame_pdf_crop(bbox.is_some() || norm.is_some())?;
-                }
-                let res = split_frames_export_with_shx_rs(
-                    &file,
-                    &out,
-                    &layout,
-                    !no_rotate,
-                    &theme,
-                    max_px,
-                    max_kb,
-                    export_pdf,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    grid,
-                    shx_dir.as_deref(),
-                )?;
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx)?;
-                    print_json_pretty(&val)?;
-                } else if export_pdf {
-                    println!(
-                        "Split Frames PDF -> {} ({} frames, combined={:?})",
-                        res.out_dir, res.frame_count, res.combined_pdf_path
-                    );
-                    for it in &res.items {
+            match route {
+                RenderRoute::Source => unreachable!(),
+                RenderRoute::Preview => {
+                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
+                    if json {
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
+                        finalize_render_json(&mut val, &file, v7_ctx)?;
+                        print_json_pretty(&val)?;
+                    } else {
                         println!(
-                            "  #{:>2} {} -> {:?}",
-                            it.index,
-                            it.drawing_no.as_deref().unwrap_or("-"),
-                            it.pdf_path
-                        );
-                    }
-                } else {
-                    println!(
-                        "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
-                        res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
-                    );
-                    for it in &res.items {
-                        println!(
-                            "  #{:>2} {} {} -> {:?}",
-                            it.index,
-                            it.drawing_no.as_deref().unwrap_or("-"),
-                            it.drawing_title.as_deref().unwrap_or(""),
-                            it.jpg_path
+                            "Preview extracted [{}]: {} ({:.2} KB)",
+                            res.format, res.out_path, res.size_kb
                         );
                     }
                 }
-            } else {
-                let ext = Path::new(&out)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase());
-                if format.is_some() && matches!(ext.as_deref(), Some("pdf" | "svg" | "glb")) {
-                    return Err(
-                        "InvalidFormat: --format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
-                            .to_string(),
-                    );
-                }
-                match ext.as_deref() {
-                    Some("glb") => {
-                        let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
-                            &file,
-                            &out,
-                            chord_tol,
-                            None,
-                        )?;
-                        if json {
-                            let mut val = serde_json::to_value(&res)
-                                .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
-                            finalize_render_json(&mut val, &file, v7_ctx)?;
-                            print_json_pretty(&val)?;
-                        } else {
-                            println!(
-                                "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
-                                res.out_path, res.size_kb, res.triangle_count, res.vertex_count, res.source_unit
-                            );
-                        }
+                RenderRoute::Tiles => {
+                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
+                    for raw in &gcp {
+                        gcps.push(parse_gcp_arg(raw)?);
                     }
-                    Some("pdf") => execute_pdf_cmd(
-                        &file,
-                        &out,
-                        &layout,
-                        no_rotate,
-                        &theme,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        ctb.as_deref(),
-                        grid,
-                        font.as_deref(),
-                        split_frames,
-                        layers_opt,
-                        plot,
-                        stb_layers.as_deref(),
+                    execute_tile_cmd(
+                        &TileRenderRequest {
+                            file: &file,
+                            out: &out,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            theme: &theme,
+                            min_zoom,
+                            max_zoom,
+                            tile_size,
+                            format: format.as_deref().unwrap_or("png"),
+                            epsg,
+                            gcps: &gcps,
+                            ctb: ctb.as_deref(),
+                            font: font.as_deref(),
+                            shx_dir: shx_dir.as_deref(),
+                            layers: layers_opt,
+                        },
                         json,
                         v7_ctx,
-                    )?,
-                    Some("svg") => execute_svg_cmd(
+                    )?;
+                }
+                RenderRoute::ExportCad => {
+                    let out_is_pdf = Path::new(&out)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false);
+                    let exp_dir = if split_frames && !out_is_pdf {
+                        Some(out.as_str())
+                    } else {
+                        None
+                    };
+                    let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
+                    let res = export_frames_unified_with_cad_rs(
                         &file,
-                        &out,
-                        bbox.as_deref(),
-                        norm.as_deref(),
                         &layout,
-                        no_rotate,
-                        &theme,
-                        max_px,
-                        ctb.as_deref(),
-                        font.as_deref(),
-                        layers_opt,
-                        json,
-                        v7_ctx,
-                    )?,
-                    _ => execute_crop_cmd(
-                        &file,
-                        &_rust_core::render::resolve_raster_out_path(&out, format.as_deref())?,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        &layout,
-                        no_rotate,
+                        !no_rotate,
+                        exp_dir,
+                        exp_pdf,
+                        export_cad_dir.as_deref(),
+                        &cad_format,
                         &theme,
                         max_px,
                         max_kb,
                         ctb.as_deref(),
-                        grid,
                         font.as_deref(),
-                        split_frames,
-                        shx_dir.as_deref(),
-                        labels_json.as_deref(),
-                        layers_opt,
+                        grid,
+                    )?;
+                    if json {
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?;
+                        finalize_render_json(&mut val, &file, v7_ctx)?;
+                        print_json_pretty(&val)?;
+                    } else {
+                        println!(
+                            "SplitFrames CAD [{}]: {} frames -> {:?}",
+                            res.active_layout, res.frame_count, export_cad_dir
+                        );
+                    }
+                }
+                RenderRoute::SplitFrames { export_pdf } => {
+                    execute_crop_cmd(
+                        &RasterRenderRequest {
+                            file: &file,
+                            out: &out,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            theme: &theme,
+                            bbox: bbox_parsed,
+                            norm: norm_parsed,
+                            max_px,
+                            max_kb,
+                            ctb: ctb.as_deref(),
+                            grid,
+                            font: font.as_deref(),
+                            split_frames: true,
+                            split_frames_pdf: export_pdf,
+                            shx_dir: shx_dir.as_deref(),
+                            labels_json: None,
+                            allow_labels_overwrite: false,
+                            revclouds: &[],
+                            layers: layers_opt,
+                        },
                         json,
                         v7_ctx,
-                    )?,
+                    )?;
+                }
+                RenderRoute::Glb => {
+                    let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
+                        &file,
+                        &out,
+                        chord_tol,
+                        None,
+                    )?;
+                    if json {
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
+                        finalize_render_json(&mut val, &file, v7_ctx)?;
+                        print_json_pretty(&val)?;
+                    } else {
+                        println!(
+                            "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
+                            res.out_path,
+                            res.size_kb,
+                            res.triangle_count,
+                            res.vertex_count,
+                            res.source_unit
+                        );
+                    }
+                }
+                RenderRoute::Pdf => execute_pdf_cmd(
+                    &PdfRenderRequest {
+                        file: &file,
+                        out: &out,
+                        layout: &layout,
+                        auto_rotate: !no_rotate,
+                        theme: &theme,
+                        bbox: bbox_parsed,
+                        norm: norm_parsed,
+                        full_norm_unbounded: false,
+                        ctb: ctb.as_deref(),
+                        grid,
+                        font: font.as_deref(),
+                        split_frames: false,
+                        layers: layers_opt,
+                        plot,
+                        stb_layers: stb_layers.as_deref(),
+                    },
+                    json,
+                    v7_ctx,
+                )?,
+                RenderRoute::Svg => execute_svg_cmd(
+                    &SvgRenderRequest {
+                        file: &file,
+                        out: &out,
+                        layout: &layout,
+                        auto_rotate: !no_rotate,
+                        theme: &theme,
+                        bbox: bbox_parsed,
+                        norm: norm_parsed,
+                        max_px,
+                        ctb: ctb.as_deref(),
+                        font: font.as_deref(),
+                        layers: layers_opt,
+                    },
+                    json,
+                    v7_ctx,
+                )?,
+                RenderRoute::Raster => {
+                    let eff_out =
+                        _rust_core::render::resolve_raster_out_path(&out, format.as_deref())?;
+                    execute_crop_cmd(
+                        &RasterRenderRequest {
+                            file: &file,
+                            out: &eff_out,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            theme: &theme,
+                            bbox: bbox_parsed,
+                            norm: norm_parsed,
+                            max_px,
+                            max_kb,
+                            ctb: ctb.as_deref(),
+                            grid,
+                            font: font.as_deref(),
+                            split_frames: false,
+                            split_frames_pdf: false,
+                            shx_dir: shx_dir.as_deref(),
+                            labels_json: labels_json.as_deref(),
+                            allow_labels_overwrite: false,
+                            revclouds: &[],
+                            layers: layers_opt,
+                        },
+                        json,
+                        v7_ctx,
+                    )?;
                 }
             }
             if !json && save_context {
@@ -4346,19 +4121,21 @@ fn run() -> Result<(), String> {
             };
             let layers = parse_csv_list(&layer);
             execute_loops_cmd(
-                &file,
-                &layout,
-                no_rotate,
-                &layers,
-                bb,
-                min_area,
-                no_vertices,
-                limit,
-                None,
-                None,
-                false,
-                gap_tol,
-                false,
+                &LoopsRequest {
+                    file: &file,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    layers: &layers,
+                    bbox: bb,
+                    min_area,
+                    include_vertices: !no_vertices,
+                    limit,
+                    unit: None,
+                    scale: None,
+                    include_nonplot_layers: false,
+                    gap_tol,
+                    include_occluded: false,
+                },
                 json,
             )?;
         }
@@ -4382,22 +4159,27 @@ fn run() -> Result<(), String> {
                 json,
             } = *boxed;
             execute_crop_cmd(
-                &file,
-                &out,
-                bbox.as_deref(),
-                norm.as_deref(),
-                &layout,
-                no_rotate,
-                &theme,
-                max_px,
-                max_kb,
-                ctb.as_deref(),
-                grid,
-                font.as_deref(),
-                split_frames,
-                shx_dir.as_deref(),
-                labels_json.as_deref(),
-                None,
+                &RasterRenderRequest {
+                    file: &file,
+                    out: &out,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    theme: &theme,
+                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px,
+                    max_kb,
+                    ctb: ctb.as_deref(),
+                    grid,
+                    font: font.as_deref(),
+                    split_frames,
+                    split_frames_pdf: false,
+                    shx_dir: shx_dir.as_deref(),
+                    labels_json: labels_json.as_deref(),
+                    allow_labels_overwrite: false,
+                    revclouds: &[],
+                    layers: None,
+                },
                 json,
                 None,
             )?;
@@ -4418,20 +4200,23 @@ fn run() -> Result<(), String> {
                 json,
             } = *args;
             execute_pdf_cmd(
-                &file,
-                &out,
-                &layout,
-                no_rotate,
-                &theme,
-                bbox.as_deref(),
-                None,
-                ctb.as_deref(),
-                grid,
-                font.as_deref(),
-                split_frames,
-                None,
-                false,
-                None,
+                &PdfRenderRequest {
+                    file: &file,
+                    out: &out,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    theme: &theme,
+                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: None,
+                    full_norm_unbounded: false,
+                    ctb: ctb.as_deref(),
+                    grid,
+                    font: font.as_deref(),
+                    split_frames,
+                    layers: None,
+                    plot: false,
+                    stb_layers: None,
+                },
                 json,
                 None,
             )?;
@@ -4545,17 +4330,19 @@ fn run() -> Result<(), String> {
                 )?;
             } else {
                 execute_stats_cmd(
-                    &file,
-                    &layout,
-                    no_rotate,
-                    layer.as_deref(),
-                    bb,
-                    None,
-                    None,
-                    csv_dir.as_deref(),
-                    false,
-                    None,
-                    false,
+                    &StatsRequest {
+                        file: &file,
+                        layout: &layout,
+                        auto_rotate: !no_rotate,
+                        layer_csv: layer.as_deref(),
+                        bbox: bb,
+                        unit: None,
+                        scale: None,
+                        csv_dir: csv_dir.as_deref(),
+                        include_nonplot_layers: false,
+                        gap_tol: None,
+                        include_occluded: false,
+                    },
                     json,
                 )?;
             }
@@ -4582,10 +4369,7 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
-            if line_faces && (layout.eq_ignore_ascii_case("all") || Path::new(&file).is_dir()
-                || v7_bridge::is_dst_path(Path::new(&file))) {
-                return Err("InvalidArgs: --line-faces requires one drawing and a single layout".into());
-            }
+            command_dispatch::validate_audit_line_faces(&file, &layout, line_faces)?;
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
@@ -4983,22 +4767,28 @@ fn run() -> Result<(), String> {
                 shx_dir,
                 json,
             } = *boxed;
+            let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
+            for raw in &gcp {
+                gcps.push(parse_gcp_arg(raw)?);
+            }
             execute_tile_cmd(
-                &file,
-                &out,
-                &layout,
-                no_rotate,
-                &theme,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                &format,
-                epsg,
-                &gcp,
-                ctb.as_deref(),
-                font.as_deref(),
-                shx_dir.as_deref(),
-                None,
+                &TileRenderRequest {
+                    file: &file,
+                    out: &out,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    theme: &theme,
+                    min_zoom,
+                    max_zoom,
+                    tile_size,
+                    format: &format,
+                    epsg,
+                    gcps: &gcps,
+                    ctb: ctb.as_deref(),
+                    font: font.as_deref(),
+                    shx_dir: shx_dir.as_deref(),
+                    layers: None,
+                },
                 json,
                 None,
             )?;
@@ -5228,17 +5018,19 @@ fn run() -> Result<(), String> {
                 json,
             } = *args;
             execute_svg_cmd(
-                &file,
-                &out,
-                bbox.as_deref(),
-                norm.as_deref(),
-                &layout,
-                no_rotate,
-                &theme,
-                max_px,
-                ctb.as_deref(),
-                None,
-                None,
+                &SvgRenderRequest {
+                    file: &file,
+                    out: &out,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    theme: &theme,
+                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px,
+                    ctb: ctb.as_deref(),
+                    font: None,
+                    layers: None,
+                },
                 json,
                 None,
             )?;

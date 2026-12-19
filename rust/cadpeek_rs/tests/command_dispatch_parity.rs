@@ -1,0 +1,603 @@
+#![cfg(feature = "cli")]
+//! CLI / MCP single-source `command_dispatch` & `CadError` parity integration tests.
+//!
+//! Covers:
+//! 1. Typed `CadErrorCode` / `CadError` -> `(code, exit_code, hint)` single-source contract.
+//! 2. Strongly-typed Request `validate()` / `validate_and_route()` fail-closed boundaries.
+//! 3. Live CLI (`maiyulao-cad`) vs in-process MCP (`handle_mcp_message_with_config`) parity on
+//!    both success paths (`inspect`, `render` raster/PDF/SVG, `query`, `measure`) and invalid-input
+//!    fail-closed error codes (`INVALID_ARGS`, `INVALID_BBOX`).
+
+use _rust_core::command_dispatch::{
+    validate_audit_line_faces, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
+    LoopsRequest, MatchSymbolRequest, MeasureFlagSpec, PdfRenderRequest, QueryFlagSpec,
+    RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest,
+    TileRenderRequest, DEFAULT_INSPECT_MAX_TEXTS, DEFAULT_RENDER_MAX_KB, DEFAULT_RENDER_MAX_PX,
+    DEFAULT_TILE_MAX_ZOOM, DEFAULT_TILE_MIN_ZOOM, DEFAULT_TILE_SIZE,
+};
+use _rust_core::error_classify::{classify_error_message, CadError, CadErrorCode};
+use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+fn hermetic_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    for (key, _) in std::env::vars_os() {
+        let k = key.to_string_lossy();
+        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+fn hermetic_tempdir() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
+    tmp
+}
+
+fn stage_fixture(tmp: &Path, name: &str) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs")
+        .join(name);
+    let dst = tmp.join(name);
+    std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {src:?} -> {dst:?}: {e}"));
+    dst
+}
+
+fn run_cli_json(args: &[&str]) -> (i32, Value) {
+    let out = hermetic_cmd()
+        .args(args)
+        .output()
+        .expect("spawn maiyulao-cad");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "CLI {args:?} (exit={code}) did not emit JSON: {e}\nstdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (code, parsed)
+}
+
+fn run_mcp_tool(tool: &str, arguments: Value, workspace: &Path) -> (bool, Value) {
+    let cfg = McpServerConfig {
+        profile: "full".to_string(),
+        workspace: Some(workspace.to_path_buf()),
+        allow_external_output: false,
+        allow_external_xrefs: false,
+        ..Default::default()
+    };
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments
+        }
+    });
+    let resp_raw =
+        handle_mcp_message_with_config(&req.to_string(), &cfg).expect("tools/call must reply");
+    let resp: Value = serde_json::from_str(&resp_raw).expect("valid json-rpc response");
+    assert!(
+        resp.get("error").is_none(),
+        "unexpected json-rpc protocol error for {tool}: {resp}"
+    );
+    let result = &resp["result"];
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text payload in MCP result: {result}"));
+    let body: Value = serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("MCP text payload is not JSON ({e}): {text}"));
+    (is_error, body)
+}
+
+#[test]
+fn typed_error_enum_matches_legacy_prefix_classification() {
+    let prefix_matrix: &[(&str, CadErrorCode, u8)] = &[
+        ("InvalidArgs: bad flag", CadErrorCode::InvalidArgs, 2),
+        ("InvalidFormat: png not allowed", CadErrorCode::InvalidArgs, 2),
+        ("InvalidUnit: cubit", CadErrorCode::InvalidArgs, 2),
+        ("InvalidScale: 0", CadErrorCode::InvalidArgs, 2),
+        ("InvalidGapTol: -1", CadErrorCode::InvalidArgs, 2),
+        ("InvalidPoint: abc", CadErrorCode::InvalidArgs, 2),
+        ("InvalidBBox: nan", CadErrorCode::InvalidBBox, 2),
+        ("Expected 4 comma-separated numbers, got: '1,2'", CadErrorCode::InvalidBBox, 2),
+        ("RulePackError: bad toml", CadErrorCode::RulePackError, 2),
+        ("UnknownTool: cad_nope", CadErrorCode::UnknownTool, 2),
+        ("FileNotFound: /no/such.dwg", CadErrorCode::FileNotFound, 1),
+        ("EmptyFile: no layouts", CadErrorCode::EmptyDrawing, 1),
+        ("UnsupportedFormat: .obj", CadErrorCode::UnsupportedFormat, 1),
+        ("UnsupportedTileFormat: webp", CadErrorCode::UnsupportedFormat, 2),
+        ("UnsupportedEPSG: 99999", CadErrorCode::UnsupportedFormat, 2),
+        ("LOSSY_WRITE_REFUSED: xdata lost", CadErrorCode::LossyWriteRefused, 1),
+        ("LOSSY_DWG_WRITE_REFUSED: R12", CadErrorCode::LossyDwgWriteRefused, 1),
+        ("ExpectedChangesMismatch: modified mismatch", CadErrorCode::ExpectedChangesMismatch, 1),
+        ("ClosedWorldUnverified: diff truncated", CadErrorCode::ClosedWorldUnverified, 1),
+        ("ResourceLimitExceeded: 16M entities", CadErrorCode::ResourceLimit, 1),
+        ("ResourceLimitExceeded: exceeds available budget", CadErrorCode::ResourceLimit, 1),
+        ("ExpansionBudgetExceeded: nested insert", CadErrorCode::ResourceLimit, 1),
+        ("OutputTooLarge: > 6 MiB", CadErrorCode::OutputTooLarge, 1),
+        ("DwgReadError: corrupt header", CadErrorCode::ParseError, 1),
+        ("InputChanged: mtime changed", CadErrorCode::InputChanged, 1),
+        ("StaleSource: gone", CadErrorCode::StaleSource, 1),
+        ("AmbiguousSource: 2 hits", CadErrorCode::AmbiguousSource, 1),
+        ("acadrust panicked while parsing", CadErrorCode::UpstreamPanic, 1),
+        ("unexpected io failure", CadErrorCode::RuntimeError, 1),
+    ];
+
+    for &(raw, expected_code, expected_exit) in prefix_matrix {
+        let err = CadError::from_message(raw);
+        assert_eq!(err.code(), expected_code, "from_message code for {raw}");
+        assert_eq!(err.exit_code(), expected_exit, "exit_code for {raw}");
+        let classified = classify_error_message(raw);
+        assert_eq!(classified, err.classify(), "classify parity for {raw}");
+        assert_eq!(classified.code, expected_code.as_str());
+        assert_eq!(classified.exit_code, expected_exit);
+        assert_eq!(classified.error_code(), Some(expected_code));
+    }
+}
+
+#[test]
+fn request_validators_enforce_all_route_and_flag_boundaries() {
+    // 1. InspectRequest
+    let mut inspect = InspectRequest {
+        file: "plan.dwg",
+        layout: "auto",
+        auto_rotate: true,
+        fields: None,
+        full: false,
+        include_entities: false,
+        include_occluded: false,
+        max_texts: DEFAULT_INSPECT_MAX_TEXTS,
+        budget_tokens: None,
+        sheet_set: None,
+        out: None,
+        recursive: true,
+        max_files: None,
+        preview: Some(InspectPreviewOpts {
+            out: "prev.jpg",
+            theme: "dark",
+            ctb: None,
+            grid: true,
+            max_px: 980,
+            max_kb: 98,
+        }),
+        ctx: ContextOpts::default(),
+    };
+    assert!(inspect.validate().is_ok());
+    assert_eq!(inspect.target_kind(), InspectTarget::FileSingleLayout);
+    assert!(inspect
+        .default_catalog_out_dir()
+        .ends_with(".cadpeek_catalog"));
+
+    inspect.preview = Some(InspectPreviewOpts {
+        out: "",
+        theme: "dark",
+        ctb: None,
+        grid: false,
+        max_px: 980,
+        max_kb: 98,
+    });
+    assert!(inspect.validate().is_err());
+
+    // 2. RenderRequest route matrix
+    let base_render = RenderRequest {
+        file: "plan.dwg",
+        out: "out.jpg",
+        layout: "auto",
+        auto_rotate: true,
+        theme: "color",
+        bbox: None,
+        norm: None,
+        layers: &[],
+        max_px: DEFAULT_RENDER_MAX_PX,
+        max_kb: DEFAULT_RENDER_MAX_KB,
+        ctb: None,
+        grid: false,
+        font: None,
+        shx_dir: None,
+        labels_json: None,
+        overwrite: false,
+        plot: false,
+        stb_layers: None,
+        source: None,
+        preview: false,
+        chord_tol: None,
+        close_gaps: None,
+        split_frames: false,
+        export_cad_dir: None,
+        cad_format: "dwg",
+        tiles: false,
+        min_zoom: DEFAULT_TILE_MIN_ZOOM,
+        max_zoom: DEFAULT_TILE_MAX_ZOOM,
+        tile_size: DEFAULT_TILE_SIZE,
+        format: None,
+        epsg: None,
+        ctx: ContextOpts::default(),
+    };
+
+    let mut r_source = base_render.clone();
+    r_source.source = Some("1A.deadbeef");
+    assert_eq!(r_source.validate_and_route().unwrap(), RenderRoute::Source);
+
+    let mut r_preview = base_render.clone();
+    r_preview.preview = true;
+    assert_eq!(r_preview.validate_and_route().unwrap(), RenderRoute::Preview);
+
+    let mut r_tiles = base_render.clone();
+    r_tiles.tiles = true;
+    r_tiles.out = "./tiles";
+    r_tiles.format = Some("geojson");
+    assert_eq!(r_tiles.validate_and_route().unwrap(), RenderRoute::Tiles);
+
+    let mut r_sf_jpg = base_render.clone();
+    r_sf_jpg.split_frames = true;
+    r_sf_jpg.out = "./frames_out";
+    assert_eq!(
+        r_sf_jpg.validate_and_route().unwrap(),
+        RenderRoute::SplitFrames { export_pdf: false }
+    );
+
+    // 3. Sub-request validators fail closed
+    let bad_pdf = PdfRenderRequest {
+        file: "plan.dwg",
+        out: "out.pdf",
+        layout: "auto",
+        auto_rotate: true,
+        theme: "color",
+        bbox: Some((0.0, 0.0, 10.0, 10.0)),
+        norm: None,
+        full_norm_unbounded: false,
+        ctb: None,
+        grid: false,
+        font: None,
+        split_frames: true,
+        layers: None,
+        plot: false,
+        stb_layers: None,
+    };
+    assert!(bad_pdf.validate().is_err());
+
+    let bad_raster = RasterRenderRequest {
+        file: "plan.dwg",
+        out: "out.jpg",
+        layout: "auto",
+        auto_rotate: true,
+        theme: "invalid_theme",
+        bbox: None,
+        norm: None,
+        max_px: 1200,
+        max_kb: 100,
+        ctb: None,
+        grid: false,
+        font: None,
+        split_frames: false,
+        split_frames_pdf: false,
+        shx_dir: None,
+        labels_json: None,
+        allow_labels_overwrite: false,
+        revclouds: &[],
+        layers: None,
+    };
+    assert!(bad_raster.validate().is_err());
+
+    let bad_svg = SvgRenderRequest {
+        file: "",
+        out: "out.svg",
+        layout: "auto",
+        auto_rotate: true,
+        theme: "color",
+        bbox: None,
+        norm: None,
+        max_px: 1600,
+        ctb: None,
+        font: None,
+        layers: None,
+    };
+    assert!(bad_svg.validate().is_err());
+
+    let bad_tile = TileRenderRequest {
+        file: "plan.dwg",
+        out: "./tiles",
+        layout: "auto",
+        auto_rotate: true,
+        theme: "color",
+        min_zoom: 0,
+        max_zoom: 2,
+        tile_size: 256,
+        format: "tiff",
+        epsg: None,
+        gcps: &[],
+        ctb: None,
+        font: None,
+        shx_dir: None,
+        layers: None,
+    };
+    assert_eq!(
+        classify_error_message(&bad_tile.validate().unwrap_err()).error_code(),
+        Some(CadErrorCode::UnsupportedFormat)
+    );
+
+    // Query / Measure / Stats / Loops / MatchSymbol / Audit checks
+    assert!(QueryFlagSpec {
+        has_instances: true,
+        has_text: true,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(MeasureFlagSpec {
+        layout: "Model",
+        only: Some("blocks"),
+        loops: true,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(StatsRequest {
+        file: "a.dwg",
+        layout: "Model",
+        auto_rotate: true,
+        layer_csv: None,
+        bbox: None,
+        unit: None,
+        scale: Some(-2.0),
+        csv_dir: None,
+        include_nonplot_layers: false,
+        gap_tol: None,
+        include_occluded: false,
+    }
+    .validate()
+    .is_err());
+    assert!(LoopsRequest {
+        file: "a.dwg",
+        layout: "Model",
+        auto_rotate: true,
+        layers: &[],
+        bbox: Some([f64::NAN, 0.0, 10.0, 10.0]),
+        min_area: 0.0,
+        include_vertices: true,
+        limit: 50,
+        unit: None,
+        scale: None,
+        include_nonplot_layers: false,
+        gap_tol: None,
+        include_occluded: false,
+    }
+    .validate()
+    .is_err());
+    assert!(MatchSymbolRequest {
+        file: "a.dwg",
+        sample_bbox: [0.0, f64::INFINITY, 10.0, 10.0],
+        layout: "auto",
+        auto_rotate: true,
+        min_score: 0.8,
+        allow_scale: false,
+        allow_mirror: false,
+        layers: &[],
+        offset: 0,
+        limit: 100,
+    }
+    .validate()
+    .is_err());
+    assert!(validate_audit_line_faces("a.dwg", "all", true).is_err());
+}
+
+#[test]
+fn cli_and_mcp_parity_on_inspect_render_query_measure() {
+    let tmp = hermetic_tempdir();
+    let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
+    let dwg_s = dwg.to_str().unwrap();
+
+    // 1. inspect single-layout parity
+    let (cli_code, cli_ins) = run_cli_json(&["inspect", dwg_s, "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_ins) = run_mcp_tool("cad_inspect", json!({ "file": dwg_s }), tmp.path());
+    assert!(!mcp_err, "MCP cad_inspect failed: {mcp_ins}");
+    let cli_inner = &cli_ins["inspect"];
+    assert_eq!(cli_inner["active_layout"], mcp_ins["active_layout"]);
+    assert_eq!(cli_inner["visible_entities"], mcp_ins["visible_entities"]);
+    assert_eq!(cli_inner["bbox"], mcp_ins["bbox"]);
+    assert_eq!(cli_inner["texts_total"], mcp_ins["texts_total"]);
+    assert_eq!(cli_inner["dims_total"], mcp_ins["dims_total"]);
+    assert_eq!(cli_ins["doc_id"], mcp_ins["doc_id"]);
+
+    // 2. inspect --layout all parity
+    let (cli_code, cli_all) = run_cli_json(&["inspect", dwg_s, "--layout", "all", "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_all) = run_mcp_tool(
+        "cad_inspect",
+        json!({ "file": dwg_s, "layout": "all" }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_inspect all failed: {mcp_all}");
+    assert_eq!(cli_all["inspect"]["layout_count"], mcp_all["layout_count"]);
+    assert_eq!(cli_all["inspect"]["active_layout"], "all");
+    assert_eq!(mcp_all["active_layout"], "all");
+
+    // 3. render raster (.jpg), vector (.pdf), and (.svg) parity
+    let cli_jpg = tmp.path().join("cli_out.jpg");
+    let mcp_jpg = tmp.path().join("mcp_out.jpg");
+    let (cli_code, cli_r) =
+        run_cli_json(&["render", dwg_s, "-o", cli_jpg.to_str().unwrap(), "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_r) = run_mcp_tool(
+        "cad_render",
+        json!({ "file": dwg_s, "out": mcp_jpg.to_str().unwrap() }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_render jpg failed: {mcp_r}");
+    assert_eq!(cli_r["layout"], mcp_r["layout"]);
+    assert_eq!(cli_r["width"], mcp_r["width"]);
+    assert_eq!(cli_r["height"], mcp_r["height"]);
+    assert_eq!(cli_r["drawn_primitives"], mcp_r["drawn_primitives"]);
+    assert_eq!(cli_r["doc_id"], mcp_r["doc_id"]);
+
+    let cli_pdf = tmp.path().join("cli_out.pdf");
+    let mcp_pdf = tmp.path().join("mcp_out.pdf");
+    let (cli_code, cli_p) =
+        run_cli_json(&["render", dwg_s, "-o", cli_pdf.to_str().unwrap(), "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_p) = run_mcp_tool(
+        "cad_render",
+        json!({ "file": dwg_s, "out": mcp_pdf.to_str().unwrap() }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_render pdf failed: {mcp_p}");
+    assert_eq!(cli_p["total_pages"], mcp_p["total_pages"]);
+    assert_eq!(cli_p["doc_id"], mcp_p["doc_id"]);
+
+    let cli_svg = tmp.path().join("cli_out.svg");
+    let mcp_svg = tmp.path().join("mcp_out.svg");
+    let (cli_code, cli_s) =
+        run_cli_json(&["render", dwg_s, "-o", cli_svg.to_str().unwrap(), "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_s) = run_mcp_tool(
+        "cad_render",
+        json!({ "file": dwg_s, "out": mcp_svg.to_str().unwrap() }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_render svg failed: {mcp_s}");
+    assert_eq!(cli_s["elements_written"], mcp_s["elements_written"]);
+    assert_eq!(cli_s["doc_id"], mcp_s["doc_id"]);
+
+    // 4. query aggregate & measure --only parity
+    let (cli_code, cli_q) =
+        run_cli_json(&["query", dwg_s, "--group-by", "layer", "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_q) = run_mcp_tool(
+        "cad_query",
+        json!({ "file": dwg_s, "group_by": "layer" }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_query failed: {mcp_q}");
+    assert_eq!(cli_q["total"], mcp_q["total"]);
+    assert_eq!(cli_q["groups"], mcp_q["groups"]);
+
+    let (cli_code, cli_m) =
+        run_cli_json(&["measure", dwg_s, "--only", "blocks", "--json"]);
+    assert_eq!(cli_code, 0);
+    let (mcp_err, mcp_m) = run_mcp_tool(
+        "cad_measure",
+        json!({ "file": dwg_s, "only": "blocks" }),
+        tmp.path(),
+    );
+    assert!(!mcp_err, "MCP cad_measure failed: {mcp_m}");
+    assert_eq!(cli_m["active_layout"], mcp_m["active_layout"]);
+    assert_eq!(cli_m["by_block"], mcp_m["by_block"]);
+}
+
+#[test]
+fn cli_and_mcp_fail_closed_with_identical_error_codes() {
+    let tmp = hermetic_tempdir();
+    let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
+    let dwg_s = dwg.to_str().unwrap();
+    let bad_pdf = tmp.path().join("bad.pdf");
+    let bad_pdf_s = bad_pdf.to_str().unwrap();
+    let bad_png = tmp.path().join("bad.png");
+    let bad_png_s = bad_png.to_str().unwrap();
+    let csv_dir = tmp.path().join("csv_out");
+    let csv_dir_s = csv_dir.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<&str>, &str, Value, &str)> = vec![
+        (
+            "render split_frames rejects file path",
+            vec!["render", dwg_s, "-o", bad_pdf_s, "--split-frames", "--json"],
+            "cad_render",
+            json!({ "file": dwg_s, "out": bad_pdf_s, "split_frames": true }),
+            "INVALID_ARGS",
+        ),
+        (
+            "render rejects raster format with .pdf",
+            vec!["render", dwg_s, "-o", bad_pdf_s, "--format", "png", "--json"],
+            "cad_render",
+            json!({ "file": dwg_s, "out": bad_pdf_s, "format": "png" }),
+            "INVALID_ARGS",
+        ),
+        (
+            "render plot rejects non-pdf output",
+            vec!["render", dwg_s, "-o", bad_png_s, "--plot", "--json"],
+            "cad_render",
+            json!({ "file": dwg_s, "out": bad_png_s, "plot": true }),
+            "INVALID_ARGS",
+        ),
+        (
+            "render rejects invalid theme",
+            vec!["render", dwg_s, "-o", bad_png_s, "--theme", "neon", "--json"],
+            "cad_render",
+            json!({ "file": dwg_s, "out": bad_png_s, "theme": "neon" }),
+            "INVALID_ARGS",
+        ),
+        (
+            "render rejects degenerate norm",
+            vec!["render", dwg_s, "-o", bad_png_s, "--norm", "0.5,0.0,0.5,1.0", "--json"],
+            "cad_render",
+            json!({ "file": dwg_s, "out": bad_png_s, "norm": "0.5,0.0,0.5,1.0" }),
+            "INVALID_BBOX",
+        ),
+        (
+            "query count_only rejects offset",
+            vec!["query", dwg_s, "--count-only", "--offset", "5", "--json"],
+            "cad_query",
+            json!({ "file": dwg_s, "count_only": true, "offset": 5 }),
+            "INVALID_ARGS",
+        ),
+        (
+            "query include_blocks requires instances",
+            vec!["query", dwg_s, "--include-blocks", "--json"],
+            "cad_query",
+            json!({ "file": dwg_s, "include_blocks": true }),
+            "INVALID_ARGS",
+        ),
+        (
+            "measure csv_dir rejects loops",
+            vec!["measure", dwg_s, "--loops", "--csv-dir", csv_dir_s, "--json"],
+            "cad_measure",
+            json!({ "file": dwg_s, "loops": true, "csv_dir": csv_dir_s }),
+            "INVALID_ARGS",
+        ),
+        (
+            "measure only rejects layout=all",
+            vec!["measure", dwg_s, "--only", "blocks", "--layout", "all", "--json"],
+            "cad_measure",
+            json!({ "file": dwg_s, "only": "blocks", "layout": "all" }),
+            "INVALID_ARGS",
+        ),
+        (
+            "audit line_faces rejects layout=all",
+            vec!["audit", dwg_s, "--line-faces", "--layout", "all", "--json"],
+            "cad_audit",
+            json!({ "file": dwg_s, "line_faces": true, "layout": "all" }),
+            "INVALID_ARGS",
+        ),
+    ];
+
+    for (label, cli_args, mcp_tool, mcp_args, expected_code) in cases {
+        let (cli_exit, cli_val) = run_cli_json(&cli_args);
+        assert_eq!(cli_exit, 2, "{label}: CLI expected exit 2, got {cli_val}");
+        assert_eq!(
+            cli_val["error_code"].as_str(),
+            Some(expected_code),
+            "{label}: CLI error_code mismatch: {cli_val}"
+        );
+
+        let (mcp_is_err, mcp_val) = run_mcp_tool(mcp_tool, mcp_args, tmp.path());
+        assert!(mcp_is_err, "{label}: MCP expected isError=true, got {mcp_val}");
+        assert_eq!(
+            mcp_val["error_code"].as_str(),
+            Some(expected_code),
+            "{label}: MCP error_code mismatch: {mcp_val}"
+        );
+    }
+}
