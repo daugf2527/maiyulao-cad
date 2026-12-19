@@ -514,3 +514,38 @@ fn bbox_clips_both_legs_of_closed_two_vertex_polylines() {
         }
     }
 }
+
+#[test]
+fn flat_world_bbox_measures_collinear_overlap_only() {
+    let tmp = hermetic_tempdir();
+    // Horizontal and vertical lines each cross one flat bbox; their intersection
+    // with the other bbox is a point, not a length. Include a closed retraced
+    // two-vertex polyline to count both clipped traversals.
+    let path = write_dxf(
+        tmp.path(),
+        "flat-bbox.dxf",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n\
+         0\nLINE\n8\n0\n10\n50\n20\n-50\n11\n50\n21\n50\n\
+         0\nLWPOLYLINE\n8\n0\n90\n2\n70\n1\n10\n100\n20\n0\n10\n0\n20\n0\n",
+    );
+    let args = ["measure", path_str(&path), "--layout", "Model", "--no-rotate"];
+    let fast_args = [&args[..], &["--only", "lengths"]].concat();
+    for (bbox, expected) in [
+        ("25,0,75,0", 150.0),
+        ("75,0,25,0", 150.0),
+        ("50,-25,50,25", 50.0),
+        ("50,0,50,0", 0.0),
+        ("-5,0,105,0", 300.0),
+        ("25,-10,75,10", 170.0),
+    ] {
+        for request in [&args[..], &fast_args[..]] {
+            let result = parse_json(request, &run_with_bbox(request, bbox));
+            assert_eq!(result["total_linear_length"], expected, "{bbox}");
+            assert_eq!(
+                result["length_basis"]["by_reason"]["linear"]["length"],
+                expected,
+                "{bbox}"
+            );
+        }
+    }
+}

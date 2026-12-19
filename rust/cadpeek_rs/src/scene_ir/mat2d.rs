@@ -332,6 +332,18 @@ pub(crate) fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut cr
     })
 }
 
+// A finite CAD bbox may collapse to a line. Such a rectangle has no polygon
+// interior to send to the overlay engine, but collinear chords can still overlap it.
+fn length_in_flat_rect(start: [f64; 2], end: [f64; 2], rect: [f64; 4], flat: usize) -> f64 {
+    if start[flat] != rect[flat] || end[flat] != rect[flat] {
+        return 0.0;
+    }
+    let axis = 1 - flat;
+    let lo = start[axis].min(end[axis]).max(rect[axis]);
+    let hi = start[axis].max(end[axis]).min(rect[axis + 2]);
+    (hi - lo).max(0.0)
+}
+
 pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
     if ent.length == 0.0 {
         return 0.0;
@@ -344,6 +356,13 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
             .map(|(start, sweep)| ArcMetric::xy(arc.u, arc.v).length(start, sweep))
             .sum();
     }
+    let flat = if nb[0] == nb[2] {
+        Some(0)
+    } else if nb[1] == nb[3] {
+        Some(1)
+    } else {
+        None
+    };
     let contour = [[nb[0], nb[1]], [nb[2], nb[1]], [nb[2], nb[3]], [nb[0], nb[3]]];
     if let Some(segs) = &ent.curve_segments {
         let mut total = 0.0_f64;
@@ -360,9 +379,13 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
                     }
                 }
                 PolyCurveSeg::Line(p0, p1) => {
-                    let line = [*p0, *p1];
-                    for clipped in clip_open_polyline_by_contour(&line, &contour) {
-                        total += polyline_perimeter(&clipped, false);
+                    if let Some(flat) = flat {
+                        total += length_in_flat_rect(*p0, *p1, nb, flat);
+                    } else {
+                        let line = [*p0, *p1];
+                        for clipped in clip_open_polyline_by_contour(&line, &contour) {
+                            total += polyline_perimeter(&clipped, false);
+                        }
                     }
                 }
             }
@@ -381,6 +404,9 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
     } else {
         &ent.points
     };
+    if let Some(flat) = flat {
+        return points.windows(2).map(|p| length_in_flat_rect(p[0], p[1], nb, flat)).sum();
+    }
     clip_open_polyline_by_contour(points, &contour).iter()
         .map(|c| polyline_perimeter(c, false)).sum()
 }
