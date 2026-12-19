@@ -85,6 +85,21 @@ pub fn with_command_context<T>(
     Ok((outcome, val))
 }
 
+/// The two exported CSV tables summarize one layout's full statistics.
+pub fn validate_stats_csv_mode(
+    csv_requested: bool,
+    layout: &str,
+    full_stats: bool,
+) -> Result<(), String> {
+    if csv_requested && (layout.eq_ignore_ascii_case("all") || !full_stats) {
+        return Err(
+            "InvalidArgs: CSV export (--csv-dir / csv_dir) requires full statistics for one layout; choose Model or a named layout without loops or instances"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Parse a `"x,y"` / `"x y"` point string strictly, returning `InvalidPoint` on malformed input.
 pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), String> {
     let parts: Vec<&str> = pt_str

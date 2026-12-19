@@ -2079,6 +2079,11 @@ fn run_stats_or_instances_tool(
 }
 
 fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    crate::command_dispatch::validate_stats_csv_mode(
+        opt_str(args, "csv_dir").is_some(),
+        opt_str(args, "layout").unwrap_or("auto"),
+        !opt_bool(args, "instances", false),
+    )?;
     run_stats_or_instances_tool(args, 500, config)
 }
 
@@ -2182,6 +2187,11 @@ fn measure_with_context(
         crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
         return Ok(val);
     }
+    crate::command_dispatch::validate_stats_csv_mode(
+        opt_str(args, "csv_dir").is_some(),
+        opt_str(args, "layout").unwrap_or("auto"),
+        !opt_bool(args, "loops", false) && !opt_bool(args, "instances", false),
+    )?;
     let line_faces = opt_bool(args, "line_faces", false);
     let mixed_faces = opt_bool(args, "mixed_faces", false);
     if (line_faces || mixed_faces) && (opt_bool(args, "instances", false)

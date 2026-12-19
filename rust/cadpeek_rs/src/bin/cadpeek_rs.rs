@@ -463,7 +463,7 @@ struct MeasureArgs {
     /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
     #[arg(long)]
     gap_tol: Option<f64>,
-    /// Optional directory to export blocks.csv & layers.csv
+    /// Export blocks.csv and layers.csv from full statistics for one layout
     #[arg(long)]
     csv_dir: Option<String>,
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
@@ -1038,7 +1038,7 @@ EXAMPLES:
         /// Maximum number of block instances to return when --instances is set (0 = unlimited)
         #[arg(long, default_value_t = 500)]
         limit: usize,
-        /// Optional directory to export BOM & layer length CSV tables
+        /// Export BOM and layer length CSV tables from one layout, without --instances
         #[arg(long)]
         csv_dir: Option<String>,
         /// Output machine-readable JSON
@@ -3690,6 +3690,11 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *boxed;
+            _rust_core::command_dispatch::validate_stats_csv_mode(
+                csv_dir.is_some(),
+                &layout,
+                !loops && !instances,
+            )?;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let mut val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
@@ -4514,6 +4519,9 @@ fn run() -> Result<(), String> {
             csv_dir,
             json,
         } => {
+            _rust_core::command_dispatch::validate_stats_csv_mode(
+                csv_dir.is_some(), &layout, !instances,
+            )?;
             let bb = match bbox {
                 Some(ref s) => Some(parse_bbox4(s)?),
                 None => None,
