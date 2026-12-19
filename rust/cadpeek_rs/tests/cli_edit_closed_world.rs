@@ -2,8 +2,10 @@
 //! 编辑的闭世界检查 expected_changes —— CLI 黑盒测试
 //! - 暂存输出后用 diff 动词比较源文件与暂存文件（Model），diff 报告的句柄按“句柄存在性”归一：
 //!   源与暂存的顶层 Model 句柄集合都含 → modified，仅暂存 → added，仅源 → removed；
-//!   三个集合必须与声明逐一相等，否则以 `LOSSY_WRITE_REFUSED: expected_changes mismatch` 拒绝，
-//!   不创建输出文件、不残留 `.cad-review-` 暂存文件；dry_run 同样执行。
+//!   三个集合必须与声明逐一相等，否则以 EXPECTED_CHANGES_MISMATCH
+//!   （`ExpectedChangesMismatch: modified expected [..] got [..]; added ...; removed ...`，一次列出三个集合）拒绝；
+//!   diff 无法确认时以 CLOSED_WORLD_UNVERIFIED（`ClosedWorldUnverified: ...`）拒绝；
+//!   都不创建输出文件、不残留 `.cad-review-` 暂存文件；dry_run 同样执行。
 //! - 声明时响应带 closed_world；不声明时响应没有 closed_world 键，diff 的 --json 输出不含内存字段。
 //! - diff 与写入共用同一读取器，这里验证的是不变量，不是独立 oracle。
 //! 夹具：`annotate --create` 在临时目录内合成 TEXT 'ALPHA' 与 LINE (0,0)-(1000,0)（DXF、DWG），
@@ -209,6 +211,17 @@ fn edit_ok(tmp: &Path, tag: &str, src: &Path, request: &Value, out: &Path) -> (S
 
 /// 编辑被拒：返回 stderr，并断言输出文件与暂存文件都不存在
 fn edit_refused(tmp: &Path, tag: &str, src: &Path, request: &Value, out: &Path) -> String {
+    edit_refused_full(tmp, tag, src, request, out).1
+}
+
+/// 编辑被拒：返回 (stdout 错误包络, stderr)，并断言输出文件与暂存文件都不存在
+fn edit_refused_full(
+    tmp: &Path,
+    tag: &str,
+    src: &Path,
+    request: &Value,
+    out: &Path,
+) -> (String, String) {
     let args = edit_args(tmp, tag, src, request, out);
     let (exit, stdout, stderr) = run_cli(
         tmp,
@@ -230,7 +243,33 @@ fn edit_refused(tmp: &Path, tag: &str, src: &Path, request: &Value, out: &Path) 
         staged.is_empty(),
         "{tag}: staging files left behind: {staged:?}"
     );
-    stderr
+    (stdout, stderr)
+}
+
+/// 三个集合都列出的 ExpectedChangesMismatch 消息
+fn mismatch(sets: [(&[&str], &[&str]); 3]) -> String {
+    let parts: Vec<String> = ["modified", "added", "removed"]
+        .iter()
+        .zip(sets)
+        .map(|(name, (exp, got))| {
+            format!(
+                "{name} expected [{}] got [{}]",
+                exp.join(", "),
+                got.join(", ")
+            )
+        })
+        .collect();
+    format!(
+        "error [EXPECTED_CHANGES_MISMATCH]: ExpectedChangesMismatch: {}",
+        parts.join("; ")
+    )
+}
+
+/// 按十六进制数值升序排列句柄
+fn sorted_handles<'a>(handles: &[&'a str]) -> Vec<&'a str> {
+    let mut out = handles.to_vec();
+    out.sort_by_key(|h| u64::from_str_radix(h, 16).expect("hex handle"));
+    out
 }
 
 /// closed_world 中某集合的句柄列表
@@ -283,7 +322,7 @@ fn undeclared_change_refuses_without_output() {
     let tmp = hermetic_tempdir();
     for ext in ["dxf", "dwg"] {
         let f = create(tmp.path(), ext);
-        let stderr = edit_refused(
+        let (stdout, stderr) = edit_refused_full(
             tmp.path(),
             &format!("undeclared-{ext}"),
             &f.path,
@@ -294,11 +333,17 @@ fn undeclared_change_refuses_without_output() {
             ),
             &tmp.path().join(format!("undeclared.{ext}")),
         );
-        let message = format!(
-            "LOSSY_WRITE_REFUSED: expected_changes mismatch: modified expected [] got [{}]",
-            f.text
-        );
+        let message = mismatch([(&[], &[f.text.as_str()]), (&[], &[]), (&[], &[])]);
         assert!(stderr.contains(&message), "{ext}: expected {message:?} in {stderr}");
+        let envelope: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{ext}: error envelope is not JSON: {e}; {stdout}"));
+        assert_eq!(envelope["error_code"], "EXPECTED_CHANGES_MISMATCH", "{ext}: {envelope}");
+        assert!(
+            envelope["hint"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("expected_changes differs")),
+            "{ext}: {envelope}"
+        );
     }
 }
 
@@ -318,10 +363,44 @@ fn extra_declaration_refuses() {
         ),
         &tmp.path().join("extra.dxf"),
     );
-    assert!(
-        stderr.contains("LOSSY_WRITE_REFUSED: expected_changes mismatch: modified expected ["),
-        "{stderr}"
+    let declared = sorted_handles(&[f.text.as_str(), f.line.as_str()]);
+    let message = mismatch([(&declared, &[f.text.as_str()]), (&[], &[]), (&[], &[])]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+}
+
+/// 多个集合同时不同：一条错误列出全部三个集合
+#[test]
+fn multi_set_mismatch_lists_all_sets() {
+    let tmp = hermetic_tempdir();
+    let f = create(tmp.path(), "dxf");
+    let ops = json!([
+        {"op": "set", "handle_hex": f.text, "value": "BETA"},
+        {"op": "add", "type": "line", "id": "new", "from": [0, 500], "to": [100, 500]}
+    ]);
+    let (_, dry) = edit_ok(
+        tmp.path(),
+        "multi-dry",
+        &f.path,
+        &request(&f.snapshot, ops.clone(), json!({"dry_run": true})),
+        &tmp.path().join("multi-dry.dxf"),
     );
+    let new_handle = dry["impact"]["added"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("impact.added[0] in {dry}"))
+        .to_owned();
+    let stderr = edit_refused(
+        tmp.path(),
+        "multi",
+        &f.path,
+        &request(&f.snapshot, ops, json!({"expected_changes": {}})),
+        &tmp.path().join("multi.dxf"),
+    );
+    let message = mismatch([
+        (&[], &[f.text.as_str()]),
+        (&[], &[new_handle.as_str()]),
+        (&[], &[]),
+    ]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
 }
 
 #[test]
@@ -419,10 +498,12 @@ fn dry_run_runs_closed_world() {
         ),
         &tmp.path().join("dry-bad.dxf"),
     );
-    assert!(
-        stderr.contains("LOSSY_WRITE_REFUSED: expected_changes mismatch: modified expected ["),
-        "{stderr}"
-    );
+    let message = mismatch([
+        (&[f.line.as_str()], &[f.text.as_str()]),
+        (&[], &[]),
+        (&[], &[]),
+    ]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
 
     let out = tmp.path().join("dry-ok.dxf");
     let (_, v) = edit_ok(
@@ -531,10 +612,8 @@ fn invisible_entity_edit_fails_closed() {
         ),
         &tmp.path().join("frozen.dxf"),
     );
-    assert!(
-        stderr.contains("LOSSY_WRITE_REFUSED: expected_changes mismatch: modified expected [98] got []"),
-        "{stderr}"
-    );
+    let message = mismatch([(&["98"], &[]), (&[], &[]), (&[], &[])]);
+    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
 }
 
 #[test]

@@ -97,13 +97,16 @@ pub(super) fn compare(
 ) -> Result<Value, String> {
     let staged_str = staged
         .to_str()
-        .ok_or("LOSSY_WRITE_REFUSED: closed-world diff needs a UTF-8 staging path")?;
+        .ok_or("ClosedWorldUnverified: staging path is not UTF-8")?;
     let outcome = crate::topology::diff_impl_opts(
-        source, staged_str, "Model", false, None, None, None, false,
+        source, staged_str, /* layout */ "Model",
+        /* auto_rotate: compare native coordinates */ false,
+        /* tol: diff's scale-adaptive default */ None, /* redline_pdf */ None,
+        /* redline_jpg */ None, /* auto_align: a staged copy is never realigned */ false,
     )
-    .map_err(|e| format!("LOSSY_WRITE_REFUSED: closed-world diff failed: {e}"))?;
+    .map_err(|e| format!("ClosedWorldUnverified: diff failed: {e}"))?;
     if outcome.changes_truncated || outcome.total_changes > outcome.changes.len() {
-        return Err("LOSSY_WRITE_REFUSED: closed-world diff truncated".into());
+        return Err("ClosedWorldUnverified: diff truncated".into());
     }
     // diff pairs entities by geometry, so a reported pair may join two handles.
     // Classify every reported handle by where it exists instead.
@@ -117,30 +120,35 @@ pub(super) fn compare(
         .iter()
         .flat_map(|c| std::iter::once(&c.handle).chain(c.source_handle.as_ref()));
     for s in reported {
-        let h = handle(s).map_err(|_| {
-            format!("LOSSY_WRITE_REFUSED: closed-world diff reported invalid handle {s}")
-        })?;
+        let h = handle(s)
+            .map_err(|_| format!("ClosedWorldUnverified: diff reported invalid handle {s}"))?;
         let set = match (source_model.contains(&h), staged_model.contains(&h)) {
             (true, true) => &mut actual.modified,
             (false, true) => &mut actual.added,
             (true, false) => &mut actual.removed,
             (false, false) => {
                 return Err(format!(
-                    "LOSSY_WRITE_REFUSED: closed-world diff reported unknown handle {}",
+                    "ClosedWorldUnverified: diff reported unknown handle {}",
                     hex(h)
                 ))
             }
         };
         set.insert(h);
     }
-    for ((name, exp), (_, got)) in expected.named().into_iter().zip(actual.named()) {
-        if exp != got {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: expected_changes mismatch: {name} expected [{}] got [{}]",
-                listed(exp).join(", "),
-                listed(got).join(", ")
-            ));
-        }
+    if expected.named() != actual.named() {
+        let parts: Vec<String> = expected
+            .named()
+            .into_iter()
+            .zip(actual.named())
+            .map(|((name, exp), (_, got))| {
+                format!(
+                    "{name} expected [{}] got [{}]",
+                    listed(exp).join(", "),
+                    listed(got).join(", ")
+                )
+            })
+            .collect();
+        return Err(format!("ExpectedChangesMismatch: {}", parts.join("; ")));
     }
     Ok(
         json!({"basis":"diff","modified":listed(&actual.modified),"added":listed(&actual.added),

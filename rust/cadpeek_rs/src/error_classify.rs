@@ -20,6 +20,8 @@ const HINT_UNSUPPORTED_FORMAT: &str =
     "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; raster/tile formats are png or jpg.";
 const HINT_LOSSY_WRITE_REFUSED: &str =
     "Output would lose metadata, XDATA/handle fidelity, or custom records; write to .dwg (matching source version) or omit --strict-lossless to accept explicitly degraded output.";
+const HINT_EXPECTED_CHANGES_MISMATCH: &str = "expected_changes differs from the edit's actual top-level Model handle sets. Set modified/added/removed to the got lists in the message (a dry_run without expected_changes lists them in impact), then retry.";
+const HINT_CLOSED_WORLD_UNVERIFIED: &str = "The closed-world check could not confirm this edit. Split the batch, or omit expected_changes and assert with changed_handles; diff does not see invisible-layer entities, lineweight/linetype, or moves within its tolerance.";
 const HINT_LOSSY_DWG_WRITE_REFUSED: &str =
     "Try .dxf with --strict-lossless to check fidelity, or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.";
 const HINT_RESOURCE_MEM: &str =
@@ -145,6 +147,20 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
             code: "LOSSY_WRITE_REFUSED",
             exit_code: 1,
             hint: HINT_LOSSY_WRITE_REFUSED,
+        };
+    }
+    if trimmed.starts_with("ExpectedChangesMismatch:") {
+        return ClassifiedError {
+            code: "EXPECTED_CHANGES_MISMATCH",
+            exit_code: 1,
+            hint: HINT_EXPECTED_CHANGES_MISMATCH,
+        };
+    }
+    if trimmed.starts_with("ClosedWorldUnverified:") {
+        return ClassifiedError {
+            code: "CLOSED_WORLD_UNVERIFIED",
+            exit_code: 1,
+            hint: HINT_CLOSED_WORLD_UNVERIFIED,
         };
     }
     if trimmed.starts_with("ResourceLimitExceeded:") && trimmed.contains("available budget") {
@@ -383,6 +399,42 @@ mod tests {
         assert_eq!(
             classify_error_message("Failed reading 'OutputTooLarge: report.dwg'").code,
             "RUNTIME_ERROR"
+        );
+    }
+
+    #[test]
+    fn closed_world_prefixes_have_own_codes() {
+        assert_eq!(
+            classify_error_message("ExpectedChangesMismatch: modified expected [] got [32]"),
+            ClassifiedError {
+                code: "EXPECTED_CHANGES_MISMATCH",
+                exit_code: 1,
+                hint: HINT_EXPECTED_CHANGES_MISMATCH,
+            }
+        );
+        assert_eq!(
+            classify_error_message("ClosedWorldUnverified: diff truncated"),
+            ClassifiedError {
+                code: "CLOSED_WORLD_UNVERIFIED",
+                exit_code: 1,
+                hint: HINT_CLOSED_WORLD_UNVERIFIED,
+            }
+        );
+        // The strict prefix wins over the ResourceLimitExceeded / LOSSY fallbacks it wraps.
+        assert_eq!(
+            classify_error_message(
+                "ClosedWorldUnverified: diff failed: ResourceLimitExceeded: x exceeds available budget"
+            )
+            .code,
+            "CLOSED_WORLD_UNVERIFIED"
+        );
+        assert_eq!(
+            classify_error_message("LOSSY_WRITE_REFUSED: unintended edit at 3"),
+            ClassifiedError {
+                code: "LOSSY_WRITE_REFUSED",
+                exit_code: 1,
+                hint: HINT_LOSSY_WRITE_REFUSED,
+            }
         );
     }
 
