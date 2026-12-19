@@ -1885,6 +1885,17 @@ impl CadGeoMapper {
     }
 
     fn bbox_cad_to_mercator(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        Self::project_bbox(b, |x, y| self.cad_to_mercator(x, y))
+    }
+
+    fn bbox_cad_to_wgs84(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        Self::project_bbox(b, |x, y| self.cad_to_wgs84(x, y))
+    }
+
+    fn project_bbox(
+        b: (f64, f64, f64, f64),
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> (f64, f64, f64, f64) {
         let xm = 0.5 * (b.0 + b.2);
         let ym = 0.5 * (b.1 + b.3);
         let pts = [
@@ -1902,7 +1913,7 @@ impl CadGeoMapper {
         let mut mx1 = f64::NEG_INFINITY;
         let mut my1 = f64::NEG_INFINITY;
         for (px, py) in pts {
-            let (mx, my) = self.cad_to_mercator(px, py);
+            let (mx, my) = project(px, py);
             if mx.is_finite() && my.is_finite() {
                 mx0 = mx0.min(mx);
                 my0 = my0.min(my);
@@ -3028,14 +3039,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
         let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
+            // GeoJSON uses WGS84 coordinates directly, including latitudes
+            // beyond the Web Mercator tile grid's approximately ±85° limit.
+            let (lon_min, lat_min, lon_max, lat_max) = m.bbox_cad_to_wgs84(cad_box);
+            let wgs84 = [lon_min, lat_min, lon_max, lat_max];
             let mbox = m.bbox_cad_to_mercator(cad_box);
-            let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
-            let (lon_max, lat_max) = mercator_to_lonlat(mbox.2, mbox.3);
-            (
-                [lon_min, lat_min, lon_max, lat_max],
-                Some([lon_min, lat_min, lon_max, lat_max]),
-                Some([mbox.0, mbox.1, mbox.2, mbox.3]),
-            )
+            (wgs84, Some(wgs84), Some([mbox.0, mbox.1, mbox.2, mbox.3]))
         } else {
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
         };
