@@ -2581,7 +2581,7 @@ pub struct InspectOutput {
     pub layout_canon_tb_bbox: Option<[f64; 4]>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct BlockStatRow {
     pub block: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2592,7 +2592,7 @@ pub struct BlockStatRow {
     pub sample_attribs: Vec<BTreeMap<String, String>>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct LayerStatRow {
     pub layer: String,
     pub entity_count: usize,
