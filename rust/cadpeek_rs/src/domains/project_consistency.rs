@@ -538,8 +538,27 @@ fn finding(code: &'static str, sheets: Vec<SheetKey>, detail: Value) -> Finding 
 
 /// Run all checks; the output depends only on the facts and `t`, never on input order.
 pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> ProjectConsistency {
+    check_with_coverage(facts, t, false)
+}
+
+/// A member cap leaves the unscanned sheets and their catalogs unknown. Keep positive
+/// observations from loaded facts but do not infer absences across the truncated project.
+pub(crate) fn check_truncated_members(facts: &ProjectFacts) -> ProjectConsistency {
+    check_with_coverage(facts, CatalogThresholds::default(), true)
+}
+
+fn check_with_coverage(
+    facts: &ProjectFacts,
+    t: CatalogThresholds,
+    members_truncated: bool,
+) -> ProjectConsistency {
     let mut findings: Vec<Finding> = Vec::new();
     let mut not_evaluated: Vec<NotEvaluated> = Vec::new();
+    if members_truncated {
+        for check in ["catalog_membership", "dangling_references"] {
+            not_evaluated.push(NotEvaluated { check, reason: "member_scan_truncated", sheet: None, field: None });
+        }
+    }
 
     // Sheets and the provided key set.
     let mut sheets: Vec<SheetEntry> = facts
@@ -597,11 +616,12 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
                 ));
             }
             match idx.by_key.get(key) {
-                None => findings.push(finding(
+                None if !members_truncated => findings.push(finding(
                     "index_listed_not_provided",
                     Vec::new(),
                     json!({ "drawing_no": row.drawing_no, "catalog": catalog_ref(cat.table) }),
                 )),
+                None => (),
                 Some(holders) => {
                     let Some(index_title) = row.title.as_deref() else { continue };
                     for s in holders {
@@ -624,7 +644,7 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
     }
     if catalogs.is_empty() {
         not_evaluated.push(NotEvaluated { check: "catalog", reason: "index_not_found", sheet: None, field: None });
-    } else {
+    } else if !members_truncated {
         let catalog_layouts: BTreeSet<(&str, &str)> =
             catalogs.iter().map(|c| (c.table.file.as_str(), c.table.layout.as_str())).collect();
         for (key, holders) in &idx.by_key {
@@ -654,7 +674,7 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
             let key = drawing_no_key(value);
             // Provided keys (including the referencing file's own number) resolve; only keys of a
             // known numbering family that no provided sheet holds dangle.
-            if idx.by_key.contains_key(&key) || !idx.in_family(&key) {
+            if members_truncated || idx.by_key.contains_key(&key) || !idx.in_family(&key) {
                 continue;
             }
             dangling_refs.push(DanglingRef {
