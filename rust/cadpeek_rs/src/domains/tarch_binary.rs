@@ -1170,9 +1170,13 @@ pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64
 ///
 /// Overlap artifacts reuse chain values at shifted bit windows, so they never
 /// participate in exact end==start adjacency — chain contiguity is the noise
-/// gate for both families. Coverage boundary: only axis-aligned runs decode
-/// today; diagonal (45°) runs are dropped rather than risked, because junk
-/// diagonals are the dominant artifact shape.
+/// gate for both families. Diagonal runs are accepted when the chain carries
+/// one consistent elevation and no vertex ordinate collides with the pipe's
+/// elevation values: re-windowed overlap artifacts rotate stored ordinates
+/// through triple slots, so an elevation value appearing as a horizontal
+/// ordinate is the structural signature of a rotated artifact. Family B keeps
+/// the axis-sharing requirement on its end candidate because its artifact
+/// density proved higher in corpus validation.
 pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2]>> {
     let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
         .iter()
@@ -1236,11 +1240,22 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
             }
         }
         if verts.len() >= 2 {
-            let axis_ok = verts
-                .windows(2)
-                .all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6);
             let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
-            if axis_ok && z_consistent && verts.len() > best.len() {
+            // Overlap scan windows rotate stored ordinates through triple
+            // slots: an elevation value reappearing as a horizontal ordinate
+            // is the signature of such a re-windowed artifact, because sheet
+            // coordinates never numerically equal pipe elevations in this
+            // object class.
+            let zset: Vec<f64> = {
+                let mut z: Vec<f64> = zs.clone();
+                z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                z.dedup();
+                z
+            };
+            let rotated = verts.iter().any(|v| {
+                zset.iter().any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
+            });
+            if z_consistent && !rotated && verts.len() > best.len() {
                 best = verts;
             }
         }
@@ -1283,11 +1298,22 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // not carry a predictable Z. The residual theoretical risk — a diagonal
     // run's end skipped in favour of an axis-sharing artifact — stays documented
     // until the class layout is mapped exactly.
+    let z_values: Vec<f64> = {
+        let mut z: Vec<f64> = seq.iter().map(|t| t.3).collect();
+        z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        z.dedup();
+        z
+    };
     let end_xy = start_xy.and_then(|s| {
         seq.iter()
             .filter(|t| t.0 > start_end_bit)
             .filter(|t| {
                 !same_xy(t.2, s) && ((t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6)
+            })
+            .filter(|t| {
+                !z_values
+                    .iter()
+                    .any(|z| (t.2[0] - z).abs() < 1e-6 || (t.2[1] - z).abs() < 1e-6)
             })
             .min_by_key(|t| t.0)
             .map(|t| t.2)
@@ -1659,6 +1685,43 @@ mod tests {
         assert!(
             extract_inline_pipe_run(&triples).is_none(),
             "unlinked triples must not fabricate a pipe run"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipe_run_accepts_diagonal_chain() {
+        // Genuine 45-degree runs: both ordinates change per link, elevation
+        // consistent, no ordinate colliding with elevation values.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 30000.0, 40000.0, 0.0);
+        write_pipe_triple(&mut w, 30100.0, 40100.0, 0.0);
+        write_pipe_triple(&mut w, 30500.0, 40100.0, 0.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        let run = extract_inline_pipe_run(&triples).expect("diagonal chain must decode");
+        assert_eq!(
+            run,
+            vec![[30000.0, 40000.0], [30100.0, 40100.0], [30500.0, 40100.0]],
+            "diagonal then horizontal chain vertices in order"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipe_run_rejects_rotated_elevation_window() {
+        // Adversarial: a re-windowed artifact chain rotates the elevation into a
+        // horizontal slot — vertex ordinate 3000.0 colliding with z=3000.0 is the
+        // structural signature; the chain must be rejected even though its Z is
+        // consistent and the bit-adjacency is contiguous.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 3000.0, 40000.0, 3000.0);
+        write_pipe_triple(&mut w, 40000.0, 3000.0, 3000.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        assert!(
+            extract_inline_pipe_run(&triples).is_none(),
+            "rotated elevation windows must not decode as pipe vertices"
         );
     }
 
