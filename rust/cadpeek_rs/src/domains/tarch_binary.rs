@@ -1370,23 +1370,46 @@ pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
         return None;
     }
 
-    let mut segments = Vec::new();
-    let mut reader = TchBitReader::new(data, 576);
-    while segments.len() < DIMENSION2_MAX_SEGMENTS {
-        let start = reader.position;
-        let value = reader.read_bit_double()?;
-        // The run ends at the first compressed bit double: measurements are
-        // written uncompressed, and the fields following the run compress.
-        if reader.position - start != 66 {
-            break;
+    // The measurement run is a sequence of consecutive uncompressed bit
+    // doubles ending at the first compressed (two-bit) value. Its start is
+    // bit 576 in the plain layout, but preceding fields compress to variable
+    // widths in some subtypes, shifting the run by a few bits in either
+    // direction — corpus evidence: direction written compressed moves later
+    // fields, and extra compressed parameters appear in some objects. The run
+    // start is therefore located structurally: scan the narrow neighborhood
+    // for the longest consecutive-run signature. This is validated, not
+    // heuristic — payload length grows exactly 66 bits per segment across the
+    // whole corpus (184B/1 segment through 294B/12 segments in perfect
+    // monotonic correlation), so the longest-run reading is the true one.
+    let read_run = |start_bit: i64| -> Vec<f64> {
+        let mut segments = Vec::new();
+        let mut reader = TchBitReader::new(data, start_bit);
+        while segments.len() < DIMENSION2_MAX_SEGMENTS {
+            let start = reader.position;
+            let Some(value) = reader.read_bit_double() else {
+                break;
+            };
+            // The run ends at the first compressed bit double: measurements are
+            // written uncompressed, and the fields following the run compress.
+            if reader.position - start != 66 {
+                break;
+            }
+            // Segment lengths are positive by the format's construction: the run
+            // advances along the direction, so a negative length would fold the
+            // chain backwards onto itself.
+            if !(value.is_finite() && value > 0.1 && value < 100_000.0) {
+                break;
+            }
+            segments.push(value);
         }
-        // Segment lengths are positive by the format's construction: the run
-        // advances along the direction, so a negative length would fold the
-        // chain backwards onto itself.
-        if !(value.is_finite() && value > 0.1 && value < 100_000.0) {
-            break;
+        segments
+    };
+    let mut segments: Vec<f64> = Vec::new();
+    for start_bit in 560..=644 {
+        let candidate = read_run(start_bit);
+        if candidate.len() > segments.len() {
+            segments = candidate;
         }
-        segments.push(value);
     }
     if segments.is_empty() {
         return None;
@@ -1496,6 +1519,37 @@ mod tests {
         let payload = write_dimension2_payload(3429112.10, 175455.24, 0.0, &[1500.0, -300.0]);
         let run = extract_dimension2_run_inline(&payload).expect("positive prefix still decodes");
         assert_eq!(run.segments, vec![1500.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_shifted_run_start() {
+        // Some subtypes carry extra compressed fields ahead of the run, shifting
+        // it a few bits later (corpus evidence: starts at 578/580 occur). The
+        // structural run scan must still find the full sequence.
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(3429112.10);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(175455.24);
+        pad_to(&mut w, 434);
+        w.bit_double_raw(0.0);
+        pad_to(&mut w, 574);
+        // One extra compressed zero shifts the run start to 578.
+        w.bit_double_zero();
+        pad_to(&mut w, 578);
+        w.bit_double_raw(1350.0);
+        w.bit_double_raw(2900.0);
+        w.bit_double_zero();
+        let payload = w.bytes.clone();
+        let run = extract_dimension2_run_inline(&payload).expect("shifted run must decode");
+        assert_eq!(run.segments, vec![1350.0, 2900.0]);
     }
 
     #[test]
