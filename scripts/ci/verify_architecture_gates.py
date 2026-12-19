@@ -129,16 +129,14 @@ STR_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
 
 def strip_tests_and_comments(text: str) -> list[tuple[int, str]]:
-    """Return production `(lineno, code)` pairs excluding `#[cfg(test)] mod ...` and line comments."""
-    m = re.search(r"#\[cfg\(test\)\]\s*mod\s+\w+", text)
-    prod = text[: m.start()] if m else text
+    """Return production `(lineno, code)` pairs excluding `#[cfg(test)]`/`#[test]` items and comments."""
     # Strip /* ... */ block comments while preserving newline count
     def _blank_block(match: re.Match[str]) -> str:
         return "\n" * match.group(0).count("\n")
 
-    prod = re.sub(r"/\*.*?\*/", _blank_block, prod, flags=re.S)
-    out: list[tuple[int, str]] = []
-    for idx, raw in enumerate(prod.splitlines(), 1):
+    cleaned = re.sub(r"/\*.*?\*/", _blank_block, text, flags=re.S)
+    code_lines: list[tuple[int, str]] = []
+    for idx, raw in enumerate(cleaned.splitlines(), 1):
         # Strip `//` line comments outside string literals
         in_str = False
         esc = False
@@ -156,7 +154,66 @@ def strip_tests_and_comments(text: str) -> list[tuple[int, str]]:
             if not in_str and ch == "/" and i + 1 < len(raw) and raw[i + 1] == "/":
                 cut = i
                 break
-        out.append((idx, raw[:cut]))
+        code_lines.append((idx, raw[:cut]))
+
+    # Skip any item annotated with `#[cfg(test)]` or `#[test]` (both `mod tests { ... }`
+    # and standalone `#[cfg(test)]` / `#[test]` functions placed mid-file).
+    out: list[tuple[int, str]] = []
+    in_test_attr = False
+    skip_brace_depth = 0
+    for idx, line in code_lines:
+        s = line.strip()
+        if skip_brace_depth > 0:
+            in_str = False
+            esc = False
+            for ch in line:
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and in_str:
+                    esc = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
+                if not in_str:
+                    if ch == "{":
+                        skip_brace_depth += 1
+                    elif ch == "}":
+                        skip_brace_depth -= 1
+            continue
+        if re.match(r"^#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]$", s):
+            in_test_attr = True
+            continue
+        if in_test_attr:
+            if not s or s.startswith("#["):
+                continue
+            in_str = False
+            esc = False
+            opened = 0
+            closed = 0
+            for ch in line:
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and in_str:
+                    esc = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
+                if not in_str:
+                    if ch == "{":
+                        opened += 1
+                    elif ch == "}":
+                        closed += 1
+            if opened > 0:
+                skip_brace_depth = opened - closed
+                in_test_attr = False
+            elif s.endswith(";"):
+                in_test_attr = False
+            continue
+        out.append((idx, line))
     return out
 
 
@@ -418,8 +475,8 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 3220:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 3220 (monotonic split ratchet)")
+    if scene_ir_lines > 2150:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 2150 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
@@ -576,15 +633,16 @@ def check_p2() -> list[str]:
         p.read_text(encoding="utf-8").count("clippy::too_many_arguments")
         for p in sorted(SRC_ROOT.rglob("*.rs"))
     )
-    if total_tma > 152:
+    if total_tma > 146:
         errors.append(
-            f"[P2-TMA-RATCHET] rust/cadpeek_rs/src has {total_tma} clippy::too_many_arguments > 152 (monotonic ratchet)"
+            f"[P2-TMA-RATCHET] rust/cadpeek_rs/src has {total_tma} clippy::too_many_arguments > 146 (monotonic ratchet)"
         )
 
-    # Monotonic god-function decomposition ratchets (Directions 2 & 3):
+    # Monotonic god-function decomposition ratchets (Directions 2 & 3 + Nail 2):
     for rel, fn_name, max_lines in (
         ("inspect_engine.rs", "inspect_with_rows", 260),
         ("rich_ir/normalize.rs", "emit_entity", 220),
+        ("scene_ir.rs", "visit_leaf_entity", 80),
     ):
         p = SRC_ROOT / rel
         if p.exists():
@@ -612,29 +670,64 @@ def check_p2() -> list[str]:
                         end_idx += 1
                     break
 
-    # Monotonic production .unwrap() zero-regression guard for cleaned modules (Direction 3):
-    for rel in (
-        "domains/arrow_attr.rs",
-        "domains/mcad.rs",
-        "domains/aec_rooms.rs",
-        "dimensions_scale.rs",
-        "batch_frames.rs",
-        "doc_loader.rs",
-        "entity_geom/solid_mask.rs",
-        "entity_geom/conic.rs",
-        "entity_geom/polyline.rs",
-    ):
-        p = SRC_ROOT / rel
-        if p.exists():
-            hits = [
-                ln
-                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-                if ".unwrap()" in code
-            ]
-            if hits:
-                errors.append(
-                    f"[P2-CLEAN-UNWRAP] {rel} reintroduced production .unwrap() at lines {hits[:5]}"
-                )
+    # Single 2D affine matrix struct across the entire crate (Nail 2):
+    mat_struct_re = re.compile(r"\bstruct\s+(?:Scene)?Mat2D\b")
+    mat_defs = []
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"):
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if mat_struct_re.search(code):
+                mat_defs.append(f"{p.relative_to(SRC_ROOT)}:{ln}")
+    if len(mat_defs) != 1 or not mat_defs[0].startswith("scene_ir/mat2d.rs:"):
+        errors.append(
+            f"[P2-SINGLE-MAT2D] expected exactly one 2D affine struct in scene_ir/mat2d.rs, found {mat_defs}"
+        )
+
+    # Typed CadError enforcement in command_dispatch (Nail 1):
+    cd_path = SRC_ROOT / "command_dispatch.rs"
+    if cd_path.exists():
+        cd_str_res = [
+            ln
+            for ln, code in strip_tests_and_comments(cd_path.read_text(encoding="utf-8"))
+            if re.search(r"->\s*Result<[^,]+,\s*String>", code)
+        ]
+        if cd_str_res:
+            errors.append(
+                f"[P2-TYPED-DISPATCH-ERROR] command_dispatch.rs must return Result<_, CadError>, not String at lines {cd_str_res[:5]}"
+            )
+
+    # Forbid reintroducing 7/8-element raw tuples for EntityRow / TitleBlockGridCell (Nail 1):
+    raw_tuple_re = re.compile(
+        r"\(String,\s*String,\s*String,\s*u16|\(usize,\s*usize,\s*usize,\s*usize,\s*f64,\s*f64,\s*String\)"
+    )
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"):
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if raw_tuple_re.search(code)
+        ]
+        if hits:
+            errors.append(
+                f"[P2-NO-RAW-78-TUPLES] {p.relative_to(SRC_ROOT)} reintroduced raw 7/8-element tuple at lines {hits[:5]}"
+            )
+
+    # Global zero production .unwrap() gate across rust/cadpeek_rs/src (Nails 1-3):
+    unwrap_test_only = {"lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"}
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in unwrap_test_only:
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if ".unwrap()" in code
+        ]
+        if hits:
+            errors.append(
+                f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(SRC_ROOT)} contains production .unwrap() at lines {hits[:5]}"
+            )
 
     return errors
 

@@ -1475,8 +1475,8 @@ pub(super) fn extract_cycles_from_open_segments_local_with_limits(
 
     let mut accepted = accepted.into_iter().peekable();
     for (cid, fids) in faces_by_comp.iter().enumerate() {
-        while accepted.peek().is_some_and(|(root, _)| *root < comp_nodes[cid][0]) {
-            cycles.push(accepted.next().unwrap().1);
+        while let Some((_, cyc)) = accepted.next_if(|(root, _)| *root < comp_nodes[cid][0]) {
+            cycles.push(cyc);
         }
         if fids.is_empty() {
             continue;

@@ -736,30 +736,35 @@ pub fn decode_binary_tarch_fields(
                 }
                 let extent = (x1 - x0).hypot(y1 - y0);
                 if extent > 1e-9 {
-                    let last = *verts.last().unwrap();
-                    // The label anchor lies on or near the polyline the real vertices
-                    // already form (often mid-segment on straight runs), while a real end
-                    // vertex extends the run beyond it. Distance-to-polyline separates the
-                    // two where vertex proximity cannot: a coaxial anchor midway along a
-                    // straight pipe is far from both endpoints yet still on the run.
-                    let seg_dist = |p: &[f64; 2], a: &[f64; 2], b: &[f64; 2]| {
-                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                        let len2 = dx * dx + dy * dy;
-                        if len2 < 1e-12 {
-                            return (p[0] - a[0]).hypot(p[1] - a[1]);
-                        }
-                        let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-                        (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
-                    };
-                    let head = &verts[..verts.len() - 1];
-                    let on_run = if head.len() >= 2 {
-                        head.windows(2)
-                            .map(|w| seg_dist(&last, &w[0], &w[1]))
-                            .fold(f64::INFINITY, f64::min)
+                    let drop_last = if let Some((&last, head)) = verts.split_last() {
+                        // The label anchor lies on or near the polyline the real vertices
+                        // already form (often mid-segment on straight runs), while a real end
+                        // vertex extends the run beyond it. Distance-to-polyline separates the
+                        // two where vertex proximity cannot: a coaxial anchor midway along a
+                        // straight pipe is far from both endpoints yet still on the run.
+                        let seg_dist = |p: &[f64; 2], a: &[f64; 2], b: &[f64; 2]| {
+                            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                            let len2 = dx * dx + dy * dy;
+                            if len2 < 1e-12 {
+                                return (p[0] - a[0]).hypot(p[1] - a[1]);
+                            }
+                            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                            (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+                        };
+                        let on_run = if head.len() >= 2 {
+                            head.windows(2)
+                                .map(|w| seg_dist(&last, &w[0], &w[1]))
+                                .fold(f64::INFINITY, f64::min)
+                        } else if let Some(&h0) = head.first() {
+                            (h0[0] - last[0]).hypot(h0[1] - last[1])
+                        } else {
+                            f64::INFINITY
+                        };
+                        on_run < extent * 0.15
                     } else {
-                        (head[0][0] - last[0]).hypot(head[0][1] - last[1])
+                        false
                     };
-                    if on_run < extent * 0.15 {
+                    if drop_last {
                         verts.pop();
                     }
                 }

@@ -1190,7 +1190,10 @@ impl NormalizedScene {
         {
             self.charge_lazy_view(bytes);
         }
-        Ok(&self.cached_canonical.get().unwrap().view)
+        self.cached_canonical
+            .get()
+            .map(|entry| &entry.view)
+            .ok_or_else(|| "canonical scene cache uninitialized".to_string())
     }
 
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached via `OnceLock`).
@@ -1295,7 +1298,10 @@ impl NormalizedScene {
         if self.cached_all_loops.set(LeasedAllLoops { loops, _lease: lease }).is_ok() {
             self.charge_lazy_view(bytes);
         }
-        Ok(&self.cached_all_loops.get().unwrap().loops)
+        self.cached_all_loops
+            .get()
+            .map(|entry| &entry.loops)
+            .ok_or_else(|| "closed loops cache uninitialized".to_string())
     }
 
     pub(super) fn solve_layout(&self, layers: bool) -> Result<CachedAllLoops, String> {
@@ -1338,7 +1344,10 @@ impl NormalizedScene {
         if self.cached_layer_loops.set(LeasedAllLoops { loops, _lease: lease }).is_ok() {
             self.charge_lazy_view(bytes);
         }
-        Ok(Cow::Borrowed(&self.cached_layer_loops.get().unwrap().loops))
+        self.cached_layer_loops
+            .get()
+            .map(|entry| Cow::Borrowed(&entry.loops))
+            .ok_or_else(|| "layer loops cache uninitialized".to_string())
     }
 
     /// Compatibility accessor. A transient failure must never initialize the scene cache.

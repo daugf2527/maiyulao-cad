@@ -738,7 +738,9 @@ pub fn detect_ucs_deg(
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    return;
+                };
                 for att in &ins.attributes {
                     if !att.flags.invisible && !att.common.invisible {
                         let att_ly = cad_kernel::effective_child_layer(
@@ -1078,7 +1080,7 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
             return crate::transform::Mat4::IDENTITY.project_ellipse(el)?.bbox();
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
+            let ins = cad_kernel::as_insert(other)?;
             let (x, y) = cad_kernel::transform::ocs_to_wcs_2d(
                 ins.normal,
                 ins.insert_point.x,
@@ -1609,30 +1611,33 @@ pub(crate) fn compute_block_bbox_rec(
             }
             let bb_opt = match e {
                 other if cad_kernel::is_insert(other) => {
-                    let sub = cad_kernel::as_insert(other).unwrap();
-                    let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
-                        doc,
-                        decode_ctx,
-                        &sub.block_name,
-                        layer_states,
-                        xclip_index,
-                        depth + 1,
-                        stack,
-                        memo,
-                        step_budget,
-                    );
-                    max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
-                    incomplete |= sub_inc;
-                    transform_insert_local_box_rotated_with_layers(
-                        doc,
-                        sub,
-                        sub_blk_box,
-                        Some(layer_states),
-                        xclip_index,
-                        1.0,
-                        0.0,
-                        false,
-                    )
+                    if let Some(sub) = cad_kernel::as_insert(other) {
+                        let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
+                            doc,
+                            decode_ctx,
+                            &sub.block_name,
+                            layer_states,
+                            xclip_index,
+                            depth + 1,
+                            stack,
+                            memo,
+                            step_budget,
+                        );
+                        max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
+                        incomplete |= sub_inc;
+                        transform_insert_local_box_rotated_with_layers(
+                            doc,
+                            sub,
+                            sub_blk_box,
+                            Some(layer_states),
+                            xclip_index,
+                            1.0,
+                            0.0,
+                            false,
+                        )
+                    } else {
+                        None
+                    }
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => {
@@ -1805,7 +1810,9 @@ pub(crate) fn expand_insert_boxes_rec(
             }
             match be {
                 other if cad_kernel::is_insert(other) => {
-                    let sub = cad_kernel::as_insert(other).unwrap();
+                    let Some(sub) = cad_kernel::as_insert(other) else {
+                        continue;
+                    };
                     expand_insert_boxes_rec(
                         doc,
                         decode_ctx,
@@ -2059,7 +2066,7 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
             return box_of_pts(&pts);
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
+            let ins = cad_kernel::as_insert(other)?;
             // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
             // eliminates cascaded rotated-AABB 41.4% bloat on sheared/rotated circles & geometry (`V6-08`),
             // falling back to cached block AABBs only for giant blocks.
@@ -2687,7 +2694,9 @@ pub(crate) fn exact_insert_bbox_mat4_with_clips(
             match e {
                 EntityType::AttributeDefinition(_) => {}
                 other if cad_kernel::is_insert(other) => {
-                    let sub = cad_kernel::as_insert(other).unwrap();
+                    let Some(sub) = cad_kernel::as_insert(other) else {
+                        continue;
+                    };
                     match exact_insert_bbox_mat4_with_clips(
                         doc,
                         sub,
