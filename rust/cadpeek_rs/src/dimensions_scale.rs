@@ -1605,6 +1605,7 @@ pub(crate) enum DegradedScope {
 pub(crate) enum DegradedReasonKind {
     MissingXrefs,
     XrefBlockedBySandbox,
+    XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
     MemoryBudgetExceeded,
@@ -1625,6 +1626,8 @@ impl DegradedReasonKind {
             Self::MissingXrefs
         } else if raw.starts_with("xref_blocked_by_sandbox(") {
             Self::XrefBlockedBySandbox
+        } else if raw.starts_with("xref_cycle_truncated(") {
+            Self::XrefCycleTruncated
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
         } else if raw.starts_with("unresolved_block_records(") {
@@ -1664,6 +1667,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs
             | Self::XrefBlockedBySandbox
+            | Self::XrefCycleTruncated
             | Self::DwgSkippedUnknownObjects
             | Self::UnresolvedBlockRecords => {
                 DegradedScope::Document
@@ -1686,6 +1690,7 @@ impl DegradedReasonKind {
             self,
             Self::MissingXrefs
                 | Self::XrefBlockedBySandbox
+                | Self::XrefCycleTruncated
                 | Self::DwgSkippedUnknownObjects
                 | Self::UnresolvedBlockRecords
         )
@@ -1696,6 +1701,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => Some("missing_xrefs"),
             Self::XrefBlockedBySandbox => Some("xref_blocked_by_sandbox"),
+            Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
@@ -1714,6 +1720,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
+            Self::XrefCycleTruncated => 1,
             Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
@@ -1730,6 +1737,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => format!("missing_xrefs({count})"),
             Self::XrefBlockedBySandbox => format!("xref_blocked_by_sandbox({count})"),
+            Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),

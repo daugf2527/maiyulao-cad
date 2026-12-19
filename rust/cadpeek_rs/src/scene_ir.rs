@@ -2729,14 +2729,15 @@ pub(crate) fn build_normalized_scene_tracked(
     policy: &crate::fidelity_ext::XrefSandboxPolicy,
     deps: &mut crate::fidelity_ext::XrefDependencies,
 ) -> Result<NormalizedScene, String> {
+    let mut failures = crate::fidelity_ext::XrefFailures::default();
     let xrefs = if host.as_os_str().is_empty() {
         Vec::new()
     } else {
         crate::fidelity_ext::resolve_xrefs_tracked(
-            doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), None,
+            doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), Some(&mut failures),
         )
     };
-    build_scene_with_references(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs)
+    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None)
 }
 
 fn build_scene_with_references(
