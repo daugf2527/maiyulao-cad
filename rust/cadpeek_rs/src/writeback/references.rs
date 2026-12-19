@@ -16,15 +16,15 @@ pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::As
 
 /// Traverse stored references, not proximity. A reactor is a notification
 /// target; its semantic dependency, if any, points in the other direction.
-pub(crate) fn visit(
+pub(crate) fn visit_typed(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     targets: &HashSet<Handle>,
-    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
-) -> Result<(), String> {
+    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), crate::CadError>,
+) -> Result<(), crate::CadError> {
     let xdata = |owner,
                  data: &ExtendedData,
-                 emit: &mut dyn FnMut(Handle, Handle, &str) -> Result<(), String>| {
+                 emit: &mut dyn FnMut(Handle, Handle, &str) -> Result<(), crate::CadError>| {
         for r in data.records() {
             for value in &r.values {
                 if let XDataValue::Handle(h) = value {
@@ -40,7 +40,7 @@ pub(crate) fn visit(
                 }
             }
         }
-        Ok::<_, String>(())
+        Ok::<_, crate::CadError>(())
     };
     for e in doc.entities() {
         let c = e.common();
@@ -93,7 +93,9 @@ pub(crate) fn visit(
             }
             ObjectType::XRecord(r) => {
                 if !r.entries_complete && !deleted.is_empty() {
-                    return Err(format!("LOSSY_WRITE_REFUSED: incomplete XRECORD {id}"));
+                    return Err(crate::CadError::lossy_write_refused(format!(
+                        "incomplete XRECORD {id}"
+                    )));
                 }
                 for h in r
                     .entries
@@ -131,30 +133,53 @@ pub(crate) fn visit(
     Ok(())
 }
 
+/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::dependencies`).
+pub(crate) fn visit(
+    doc: &CadDocument,
+    deleted: &HashSet<Handle>,
+    targets: &HashSet<Handle>,
+    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    visit_typed(doc, deleted, targets, |from, to, kind| {
+        edge(from, to, kind).map_err(crate::CadError::from)
+    })
+    .map_err(String::from)
+}
+
 pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
     kind == "HATCH boundary" || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
 }
 
+pub(crate) fn check_references_typed(
+    doc: &CadDocument,
+    deleted: &HashSet<Handle>,
+    modified: &HashSet<Handle>,
+    propagated_hatches: &HashSet<Handle>,
+) -> Result<(), crate::CadError> {
+    if modified.is_empty() && deleted.is_empty() {
+        return Ok(());
+    }
+    visit_typed(doc, deleted, modified, |owner, target, kind| {
+        let blocked_mod = modified.contains(&target)
+            && blocks_modification(doc, owner, kind)
+            && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
+        if deleted.contains(&target) || blocked_mod {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "{kind} reference from {owner} to {target} would be invalidated"
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::suggestions`).
 pub(crate) fn check_references(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     modified: &HashSet<Handle>,
     propagated_hatches: &HashSet<Handle>,
 ) -> Result<(), String> {
-    if modified.is_empty() && deleted.is_empty() {
-        return Ok(());
-    }
-    visit(doc, deleted, modified, |owner, target, kind| {
-        let blocked_mod = modified.contains(&target)
-            && blocks_modification(doc, owner, kind)
-            && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
-        if deleted.contains(&target) || blocked_mod {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: {kind} reference from {owner} to {target} would be invalidated"
-            ));
-        }
-        Ok(())
-    })
+    check_references_typed(doc, deleted, modified, propagated_hatches).map_err(String::from)
 }
 
 pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {

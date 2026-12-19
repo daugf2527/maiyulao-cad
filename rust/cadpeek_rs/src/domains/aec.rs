@@ -22,7 +22,7 @@ use crate::render::load_cached_doc;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
-use crate::scene_ir::list_block_instances_rs_opts;
+use crate::scene_ir::{list_block_instances_with_opts, BlockInstanceQueryOpts};
 use crate::{inspect_impl, rot_xy};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -1574,14 +1574,13 @@ pub(crate) fn cross_check_schedule_with_context(
             owned_grid.as_ref()
         }
     };
-    let instances = list_block_instances_rs_opts(
+    let instances = list_block_instances_with_opts(
         path_str,
         layout_arg,
-        auto_rotate,
-        None,
-        None,
-        None,
-        0,
+        &BlockInstanceQueryOpts {
+            auto_rotate,
+            ..BlockInstanceQueryOpts::default()
+        },
     )
     .ok();
     let owned_tarch;
@@ -2165,15 +2164,14 @@ impl cad_plugin_api::DomainAnalyzer for AecDomainAnalyzer {
         scene: &cad_plugin_api::SceneSummaryView,
         pack: &cad_plugin_api::RulePack,
         _elicit: &mut cad_plugin_api::ElicitationCollector,
-    ) -> serde_json::Value {
+    ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("aec.domain_analyzer");
-        serde_json::json!({
-            "domain": "aec",
-            "score": self.auto_detect_score(scene),
-            "has_seismic_grade_note": scene.calibrating_dim_stats.has_seismic_grade_note,
-            "has_concrete_grade_note": scene.calibrating_dim_stats.has_concrete_grade_note,
-            "semantic_layers_configured": pack.semantic_layers.keys().cloned().collect::<Vec<_>>(),
-            "zero_layer_ratio": scene.zero_layer_ratio(),
+        cad_plugin_api::DomainAnalysisReport::Aec(cad_plugin_api::AecAnalysisReport {
+            score: self.auto_detect_score(scene),
+            has_seismic_grade_note: scene.calibrating_dim_stats.has_seismic_grade_note,
+            has_concrete_grade_note: scene.calibrating_dim_stats.has_concrete_grade_note,
+            semantic_layers_configured: pack.semantic_layers.keys().cloned().collect(),
+            zero_layer_ratio: scene.zero_layer_ratio(),
         })
     }
 }

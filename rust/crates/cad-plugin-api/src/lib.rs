@@ -12,8 +12,10 @@ pub mod reason_codes;
 pub mod rule_pack;
 
 pub use analyzer::{
-    AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats, DomainAnalyzer, FrameSummaryBrief,
-    GapHistogramBucket, SceneSummaryView, ZeroLayerStyleCluster,
+    AecAnalysisReport, AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats,
+    CustomDomainReport, DomainAnalysisReport, DomainAnalyzer, FrameSummaryBrief,
+    GapHistogramBucket, McadAnalysisReport, SceneSummaryView, TitleblockAnalysisReport,
+    ZeroLayerStyleCluster,
 };
 pub use command_spec::{
     find_command_spec, generate_cli_schema_json, generate_command_cli_schema_json,

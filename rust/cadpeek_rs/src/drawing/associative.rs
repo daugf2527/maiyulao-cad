@@ -224,7 +224,7 @@ pub(super) struct AssociativeHatchIndex {
 }
 
 impl AssociativeHatchIndex {
-    pub fn build(doc: &CadDocument) -> Result<Self, String> {
+    pub fn build(doc: &CadDocument) -> Result<Self, crate::CadError> {
         let mut reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut candidates: HashSet<Handle> = HashSet::new();
@@ -256,7 +256,7 @@ impl AssociativeHatchIndex {
 
         let mut externally_blocked = HashSet::new();
         if !candidates.is_empty() {
-            references::visit(doc, &Default::default(), &candidates, |owner, target, kind| {
+            references::visit_typed(doc, &Default::default(), &candidates, |owner, target, kind| {
                 if !candidates.contains(&target) {
                     return Ok(());
                 }
@@ -314,7 +314,7 @@ pub(super) fn reconcile_and_propagate(
     original: &CadDocument,
     working: &mut CadDocument,
     batch: &mut Batch,
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     if !touches_any_hatch(
         original,
         batch.modified.iter().chain(&batch.deleted).copied(),
@@ -343,36 +343,36 @@ pub(super) fn reconcile_and_propagate(
 
     for h_hatch in affected_hatches {
         let Some(boundaries) = index.verified_boundaries(original, h_hatch) else {
-            return Err(format!(
-                "InvalidArgs: associative HATCH {:X} has non-reciprocal, locked or externally constrained boundary links",
+            return Err(crate::CadError::invalid_args(format!(
+                "associative HATCH {:X} has non-reciprocal, locked or externally constrained boundary links",
                 h_hatch.value()
-            ));
+            )));
         };
         if batch.deleted.contains(&h_hatch) || boundaries.iter().any(|bh| batch.deleted.contains(bh))
         {
-            return Err(format!(
-                "InvalidArgs: cannot delete associative HATCH {:X} or its boundary entities",
+            return Err(crate::CadError::invalid_args(format!(
+                "cannot delete associative HATCH {:X} or its boundary entities",
                 h_hatch.value()
-            ));
+            )));
         }
         let Some(&first_bh) = boundaries.iter().next() else {
-            return Err(format!(
-                "InvalidArgs: associative HATCH {:X} has no boundary entities",
+            return Err(crate::CadError::invalid_args(format!(
+                "associative HATCH {:X} has no boundary entities",
                 h_hatch.value()
-            ));
+            )));
         };
         let Some(&sim) = batch
             .similarities
             .get(&first_bh)
             .filter(|_| batch.touch_count(first_bh) == 1)
         else {
-            return Err(format!(
-                "InvalidArgs: associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing in-place similarity transform on {:X}",
+            return Err(crate::CadError::invalid_args(format!(
+                "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing in-place similarity transform on {:X}",
                 h_hatch.value(),
                 boundaries.len(),
                 format_handles(&boundaries),
                 first_bh.value(),
-            ));
+            )));
         };
         for &bh in &boundaries {
             match batch
@@ -382,37 +382,37 @@ pub(super) fn reconcile_and_propagate(
             {
                 Some(&s) if s == sim => {}
                 None => {
-                    return Err(format!(
-                        "InvalidArgs: associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing {:X}",
+                    return Err(crate::CadError::invalid_args(format!(
+                        "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing {:X}",
                         h_hatch.value(),
                         boundaries.len(),
                         format_handles(&boundaries),
                         bh.value(),
-                    ));
+                    )));
                 }
                 Some(_) => {
-                    return Err(format!(
-                        "InvalidArgs: associative HATCH {:X} boundary {:X} transform does not match sibling boundary transform",
+                    return Err(crate::CadError::invalid_args(format!(
+                        "associative HATCH {:X} boundary {:X} transform does not match sibling boundary transform",
                         h_hatch.value(),
                         bh.value(),
-                    ));
+                    )));
                 }
             }
         }
 
         if batch.modified.contains(&h_hatch) {
             if batch.touch_count(h_hatch) != 1 || batch.similarities.get(&h_hatch) != Some(&sim) {
-                return Err(format!(
-                    "InvalidArgs: associative HATCH {:X} transform conflicts with its boundary transform",
+                return Err(crate::CadError::invalid_args(format!(
+                    "associative HATCH {:X} transform conflicts with its boundary transform",
                     h_hatch.value(),
-                ));
+                )));
             }
             batch.propagated_hatches.insert(h_hatch, sim);
             batch.associations_updated = true;
         } else {
             let old = original
                 .get_entity(h_hatch)
-                .ok_or("missing associative HATCH")?;
+                .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
             let mut next = old.clone();
             let translation = match sim {
                 Similarity::Translate(d) => Some(d),
@@ -422,14 +422,14 @@ pub(super) fn reconcile_and_propagate(
             if crate::text_decode::entity_has_invalid_coords(&next)
                 || crate::writeback::same_geometry_payload(old, &next)
             {
-                return Err(format!(
-                    "InvalidArgs: associative HATCH {:X} geometry unchanged or beyond coordinate precision",
+                return Err(crate::CadError::invalid_args(format!(
+                    "associative HATCH {:X} geometry unchanged or beyond coordinate precision",
                     h_hatch.value(),
-                ));
+                )));
             }
             *working
                 .get_entity_mut(h_hatch)
-                .ok_or("lost associative HATCH")? = next;
+                .ok_or_else(|| crate::CadError::runtime("lost associative HATCH"))? = next;
             batch.modified.insert(h_hatch);
             batch.propagated_hatches.insert(h_hatch, sim);
             batch.associations_updated = true;
@@ -445,44 +445,46 @@ pub(super) fn verify_readback(
     original: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     for (&h_hatch, &sim) in &batch.propagated_hatches {
         let Some(EntityType::Hatch(orig_h)) = original.get_entity(h_hatch) else {
-            return Err("LOSSY_WRITE_REFUSED: missing original associative HATCH".into());
+            return Err(crate::CadError::lossy_write_refused(
+                "missing original associative HATCH",
+            ));
         };
         let Some(EntityType::Hatch(read_h)) = read.get_entity(h_hatch) else {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: missing associative HATCH {:X} on readback",
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "missing associative HATCH {:X} on readback",
                 h_hatch.value()
-            ));
+            )));
         };
         if !read_h.is_associative || orig_h.paths.len() != read_h.paths.len() {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: associative HATCH {:X} lost associativity on readback",
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "associative HATCH {:X} lost associativity on readback",
                 h_hatch.value()
-            ));
+            )));
         }
         for (op, rp) in orig_h.paths.iter().zip(&read_h.paths) {
             if op.boundary_handles != rp.boundary_handles {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: associative HATCH {:X} boundary handles changed on readback",
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "associative HATCH {:X} boundary handles changed on readback",
                     h_hatch.value()
-                ));
+                )));
             }
             for &bh in &rp.boundary_handles {
                 let Some(be) = read.get_entity(bh) else {
-                    return Err(format!(
-                        "LOSSY_WRITE_REFUSED: associative HATCH {:X} boundary {:X} missing on readback",
+                    return Err(crate::CadError::lossy_write_refused(format!(
+                        "associative HATCH {:X} boundary {:X} missing on readback",
                         h_hatch.value(),
                         bh.value()
-                    ));
+                    )));
                 };
                 if !be.common().reactors.contains(&h_hatch) {
-                    return Err(format!(
-                        "LOSSY_WRITE_REFUSED: boundary {:X} lost reactor to HATCH {:X} on readback",
+                    return Err(crate::CadError::lossy_write_refused(format!(
+                        "boundary {:X} lost reactor to HATCH {:X} on readback",
                         bh.value(),
                         h_hatch.value()
-                    ));
+                    )));
                 }
             }
         }
@@ -493,10 +495,10 @@ pub(super) fn verify_readback(
                 && a1.is_finite()
                 && (a1 - expected).abs() > 1e-5 * expected.abs().max(1.)
             {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: associative HATCH {:X} area mismatch on readback (expected {expected}, got {a1})",
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "associative HATCH {:X} area mismatch on readback (expected {expected}, got {a1})",
                     h_hatch.value()
-                ));
+                )));
             }
         }
     }

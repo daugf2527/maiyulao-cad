@@ -4,7 +4,8 @@ use cad_plugin_api::{
     generate_command_cli_schema_json, generate_mcp_tools_list, infer_unit_posteriors,
     save_or_merge_context_toml, validate_mcp_flat_schema, verify_cli_mcp_flag_parity,
     AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats, CanonicalPrimitiveDto,
-    ComplianceRule, CustomEntityRawView, CustomObjectEnabler, DomainAnalyzer, ElicitationCollector,
+    ComplianceRule, CustomDomainReport, CustomEntityRawView, CustomObjectEnabler,
+    DomainAnalysisReport, DomainAnalyzer, ElicitationCollector,
     ElicitationOption, ElicitationQuestion, EnablerOutput, EnablerRegistry, FrameSummaryBrief,
     GapHistogramBucket, McpProfile, ProjectContext, ResolutionHint, RulePack, RulePackMeta,
     SceneSummaryView, SemanticLayerRule, VerbKind, ZeroLayerStyleCluster, COMMAND_SPECS,
@@ -154,7 +155,7 @@ impl DomainAnalyzer for MockAecAnalyzer {
         scene: &SceneSummaryView,
         pack: &RulePack,
         elicit: &mut ElicitationCollector,
-    ) -> Value {
+    ) -> DomainAnalysisReport {
         if pack.context.closure_policy.is_none() && !scene.gap_histogram.is_empty() {
             elicit.push(ElicitationQuestion {
                 id: "closure_policy".to_string(),
@@ -190,10 +191,15 @@ impl DomainAnalyzer for MockAecAnalyzer {
                 }),
             });
         }
-        json!({
-            "domain": "aec_arch",
-            "frame_count": scene.detected_frame_count,
-            "unit_verified": pack.unit_conversion().is_some()
+        let mut metrics = BTreeMap::new();
+        metrics.insert("frame_count".to_string(), json!(scene.detected_frame_count));
+        metrics.insert(
+            "unit_verified".to_string(),
+            json!(pack.unit_conversion().is_some()),
+        );
+        DomainAnalysisReport::Custom(CustomDomainReport {
+            domain: "aec_arch".to_string(),
+            metrics,
         })
     }
 }
@@ -223,7 +229,13 @@ fn test_b1_domain_analyzer_registry_read_only_and_elicitation_collection() {
     let out = reg
         .analyze_domain("aec_arch", &scene, &RulePack::default(), &mut collector)
         .expect("aec analyzer ran");
-    assert_eq!(out["domain"], "aec_arch");
+    assert_eq!(out.domain_id(), "aec_arch");
+    let wire = serde_json::to_value(&out).expect("serialize custom domain report");
+    assert_eq!(wire["domain"], "aec_arch");
+    assert_eq!(wire["frame_count"], 1);
+    let roundtrip: DomainAnalysisReport =
+        serde_json::from_value(wire).expect("deserialize custom domain report");
+    assert_eq!(roundtrip, out);
 
     let env = collector.finish().expect("elicitation produced");
     assert!(!env.blocking);

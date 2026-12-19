@@ -737,28 +737,20 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
     }
 }
 
-/// Compute the v5 §2.4 three-part PaperSpace measurement breakdown (`paper`, `viewports`,
-/// `model_visible_union`) without ever summing paper-unit and model-unit areas or double-counting
-/// overlapping viewports.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_paperspace_measure_breakdown(
-    doc: &CadDocument,
-    raw_layout: &str,
-    scene_ps: &NormalizedScene,
-    layers_filter: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    include_nonplot_layers: bool,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-) -> Result<PaperSpaceMeasureBreakdown, String> {
-    paperspace_measure_with_visibility(
-        doc, raw_layout, scene_ps, layers_filter, bbox_filter, include_nonplot_layers,
-        false, unit_arg, scale_arg, None,
-    ).map(|(breakdown, _)| breakdown)
+/// Options bundle for [`paperspace_measure_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaperSpaceMeasureOpts<'a> {
+    pub layers_filter: &'a [String],
+    pub bbox_filter: Option<[f64; 4]>,
+    pub include_nonplot_layers: bool,
+    pub include_occluded: bool,
+    pub unit_arg: Option<&'a str>,
+    pub scale_arg: Option<f64>,
+    pub gap_tol: Option<f64>,
 }
 
-// The breakdown owns the rows and visibility diagnostics. Return the remaining
-// native overlay statistics alongside it so consumers never rebuild a mixed overlay.
+/// Compatibility wrapper for untouched callers (`topology.rs`); delegates to
+/// [`paperspace_measure_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paperspace_measure_with_visibility(
     doc: &CadDocument,
@@ -772,6 +764,39 @@ pub(crate) fn paperspace_measure_with_visibility(
     scale_arg: Option<f64>,
     gap_tol: Option<f64>,
 ) -> Result<(PaperSpaceMeasureBreakdown, LoopOverlaySummary), String> {
+    paperspace_measure_with_opts(
+        doc,
+        raw_layout,
+        scene_ps,
+        &PaperSpaceMeasureOpts {
+            layers_filter,
+            bbox_filter,
+            include_nonplot_layers,
+            include_occluded,
+            unit_arg,
+            scale_arg,
+            gap_tol,
+        },
+    )
+}
+
+// The breakdown owns the rows and visibility diagnostics. Return the remaining
+// native overlay statistics alongside it so consumers never rebuild a mixed overlay.
+pub(crate) fn paperspace_measure_with_opts(
+    doc: &CadDocument,
+    raw_layout: &str,
+    scene_ps: &NormalizedScene,
+    opts: &PaperSpaceMeasureOpts<'_>,
+) -> Result<(PaperSpaceMeasureBreakdown, LoopOverlaySummary), String> {
+    let PaperSpaceMeasureOpts {
+        layers_filter,
+        bbox_filter,
+        include_nonplot_layers,
+        include_occluded,
+        unit_arg,
+        scale_arg,
+        gap_tol,
+    } = *opts;
     let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,
@@ -1261,80 +1286,47 @@ pub(crate) fn paperspace_measure_with_visibility(
     }, paper_summary))
 }
 
-/// Public API 3 (explicit `auto_rotate`): Extract closed polygon loops (`i_overlay` + noded open segments).
-#[allow(clippy::too_many_arguments)]
-pub fn extract_closed_loops_rs_opts(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    layers: &[String],
-    bbox: Option<[f64; 4]>,
-    min_area: f64,
-    include_vertices: bool,
-    limit: usize,
-) -> Result<ClosedLoopsResult, String> {
-    extract_closed_loops_rs_with_unit_scale(
-        path,
-        layout,
-        auto_rotate,
-        layers,
-        bbox,
-        min_area,
-        include_vertices,
-        limit,
-        None,
-        None,
-    )
+/// Options bundle for [`extract_closed_loops_with_opts`].
+#[derive(Debug, Clone, Copy)]
+pub struct LoopExtractOpts<'a> {
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<[f64; 4]>,
+    pub min_area: f64,
+    pub include_vertices: bool,
+    pub limit: usize,
+    pub unit_arg: Option<&'a str>,
+    pub scale_arg: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
 }
 
-/// Extract closed loops with explicit `--unit auto|mm|cm|m|in|ft` and `--scale <f64>` overrides.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_closed_loops_rs_with_unit_scale(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    layers: &[String],
-    bbox: Option<[f64; 4]>,
-    min_area: f64,
-    include_vertices: bool,
-    limit: usize,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-) -> Result<ClosedLoopsResult, String> {
-    extract_closed_loops_rs_full_opts(
-        path,
-        layout,
-        auto_rotate,
-        layers,
-        bbox,
-        min_area,
-        include_vertices,
-        limit,
-        unit_arg,
-        scale_arg,
-        false,
-    )
+impl Default for LoopExtractOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            layers: &[],
+            bbox: None,
+            min_area: 0.0,
+            include_vertices: false,
+            limit: 0,
+            unit_arg: None,
+            scale_arg: None,
+            include_nonplot_layers: false,
+            gap_tol: None,
+            include_occluded: false,
+        }
+    }
 }
 
-/// Extract closed loops with explicit `--unit`, `--scale`, `--include-nonplot-layers`, and `--gap-tol`.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_closed_loops_rs_with_gap_tol(
+/// Extract closed loops with structured options (`LoopExtractOpts`).
+pub fn extract_closed_loops_with_opts(
     path: &str,
     layout: &str,
-    auto_rotate: bool,
-    layers: &[String],
-    bbox: Option<[f64; 4]>,
-    min_area: f64,
-    include_vertices: bool,
-    limit: usize,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
+    opts: &LoopExtractOpts<'_>,
 ) -> Result<ClosedLoopsResult, String> {
-    extract_closed_loops_rs_with_all_opts(
-        path,
-        layout,
+    let LoopExtractOpts {
         auto_rotate,
         layers,
         bbox,
@@ -1345,27 +1337,8 @@ pub fn extract_closed_loops_rs_with_gap_tol(
         scale_arg,
         include_nonplot_layers,
         gap_tol,
-        false,
-    )
-}
-
-/// Extract closed loops with full options including `--include-occluded`.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_closed_loops_rs_with_all_opts(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    layers: &[String],
-    bbox: Option<[f64; 4]>,
-    min_area: f64,
-    include_vertices: bool,
-    limit: usize,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
-) -> Result<ClosedLoopsResult, String> {
+        include_occluded,
+    } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let min_area = crate::error_classify::validate_finite_nonneg("--min-area", Some(min_area))?.unwrap_or(0.0);
     let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
@@ -1383,9 +1356,19 @@ pub fn extract_closed_loops_rs_with_all_opts(
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
     let scene = load_scene_snapshot(path, &effective_layout, auto_rotate, Some((&cached_doc, version)))?;
     let mut res = if is_paperspace {
-        let (bd, native) = paperspace_measure_with_visibility(
-            &cached_doc.doc, &effective_layout, &scene, layers, bbox,
-            include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
+        let (bd, native) = paperspace_measure_with_opts(
+            &cached_doc.doc,
+            &effective_layout,
+            &scene,
+            &PaperSpaceMeasureOpts {
+                layers_filter: layers,
+                bbox_filter: bbox,
+                include_nonplot_layers,
+                include_occluded,
+                unit_arg,
+                scale_arg,
+                gap_tol,
+            },
         )?;
         let mut loops = bd.paper_rows;
         loops.retain(|lp| lp.area >= min_area);
@@ -1490,9 +1473,10 @@ pub fn extract_closed_loops_rs_with_all_opts(
     Ok(res)
 }
 
-/// Extract closed loops with explicit `--unit`, `--scale`, and `--include-nonplot-layers` overrides.
+/// Compatibility wrapper for untouched CLI/MCP/PyO3 callers; delegates to
+/// [`extract_closed_loops_with_opts`].
 #[allow(clippy::too_many_arguments)]
-pub fn extract_closed_loops_rs_full_opts(
+pub fn extract_closed_loops_rs_with_all_opts(
     path: &str,
     layout: &str,
     auto_rotate: bool,
@@ -1504,25 +1488,29 @@ pub fn extract_closed_loops_rs_full_opts(
     unit_arg: Option<&str>,
     scale_arg: Option<f64>,
     include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
+    include_occluded: bool,
 ) -> Result<ClosedLoopsResult, String> {
-    extract_closed_loops_rs_with_gap_tol(
+    extract_closed_loops_with_opts(
         path,
         layout,
-        auto_rotate,
-        layers,
-        bbox,
-        min_area,
-        include_vertices,
-        limit,
-        unit_arg,
-        scale_arg,
-        include_nonplot_layers,
-        None,
+        &LoopExtractOpts {
+            auto_rotate,
+            layers,
+            bbox,
+            min_area,
+            include_vertices,
+            limit,
+            unit_arg,
+            scale_arg,
+            include_nonplot_layers,
+            gap_tol,
+            include_occluded,
+        },
     )
 }
 
 /// Public API 3: Extract closed polygon loops (`auto_rotate = true`).
-#[allow(clippy::too_many_arguments)]
 pub fn extract_closed_loops_rs(
     path: &str,
     layout: &str,
@@ -1532,15 +1520,18 @@ pub fn extract_closed_loops_rs(
     include_vertices: bool,
     limit: usize,
 ) -> Result<ClosedLoopsResult, String> {
-    extract_closed_loops_rs_opts(
+    extract_closed_loops_with_opts(
         path,
         layout,
-        true,
-        layers,
-        bbox,
-        min_area,
-        include_vertices,
-        limit,
+        &LoopExtractOpts {
+            auto_rotate: true,
+            layers,
+            bbox,
+            min_area,
+            include_vertices,
+            limit,
+            ..LoopExtractOpts::default()
+        },
     )
 }
 

@@ -1573,7 +1573,9 @@ mod tests {
         let aec_out = reg
             .analyze_domain("aec", &aec_view, &RulePack::default(), &mut elicit)
             .expect("aec analyzer output");
-        assert_eq!(aec_out["domain"], "aec");
+        assert_eq!(aec_out.domain_id(), "aec");
+        let aec_wire = serde_json::to_value(&aec_out).expect("serialize aec report");
+        assert_eq!(aec_wire["domain"], "aec");
 
         let mut doc = CadDocument::new();
         let mut txt = Text::default();

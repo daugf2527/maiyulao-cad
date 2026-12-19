@@ -1,7 +1,6 @@
 //! Length contributions in scene units. Scale and round only after aggregation.
 use super::{length_in_rect, LayerTable, SceneEntity};
 use serde::Serialize;
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -23,6 +22,22 @@ pub struct LengthContribution {
     pub length: f64,
 }
 
+/// Aggregated entity count and scaled length for one [`LengthReason`] bucket.
+#[derive(Debug, Clone, Serialize)]
+pub struct LengthReasonTotals {
+    pub count: usize,
+    pub length: f64,
+}
+
+/// Strongly-typed breakdown of Model-space linear length contributions.
+#[derive(Debug, Clone, Serialize)]
+pub struct LengthBasisReport {
+    pub scope: &'static str,
+    pub bbox: Option<[f64; 4]>,
+    pub linear_scale: f64,
+    pub by_reason: BTreeMap<LengthReason, LengthReasonTotals>,
+}
+
 /// Accumulate in the same pass and on the same rows as total_linear_length.
 #[derive(Default)]
 pub(crate) struct Breakdown(BTreeMap<LengthReason, (usize, f64)>);
@@ -34,19 +49,26 @@ impl Breakdown {
         *length += contribution.length;
     }
 
-    pub fn report(self, factor: f64, bounds: Option<[f64; 4]>) -> Value {
-        let rows: BTreeMap<_, _> = self
+    pub fn report(self, factor: f64, bounds: Option<[f64; 4]>) -> LengthBasisReport {
+        let by_reason: BTreeMap<_, _> = self
             .0
             .into_iter()
             .map(|(reason, (count, sum))| {
                 (
                     reason,
-                    json!({"count": count, "length": crate::round_sig12(sum * factor)}),
+                    LengthReasonTotals {
+                        count,
+                        length: crate::round_sig12(sum * factor),
+                    },
                 )
             })
             .collect();
-        json!({"scope":"selected_model_xy_before_xclip", "bbox":bounds,
-               "linear_scale":factor, "by_reason":rows})
+        LengthBasisReport {
+            scope: "selected_model_xy_before_xclip",
+            bbox: bounds,
+            linear_scale: factor,
+            by_reason,
+        }
     }
 }
 

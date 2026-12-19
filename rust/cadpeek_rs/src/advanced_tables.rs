@@ -66,9 +66,7 @@ pub fn detect_diagonal_headers_rs(
         &layer_states,
         table,
         texts,
-        do_rot,
-        cos_a,
-        sin_a,
+        (do_rot, cos_a, sin_a),
     )
 }
 
@@ -94,9 +92,7 @@ pub fn detect_all_diagonal_headers_rs(
             &layer_states,
             tbl,
             texts,
-            do_rot,
-            cos_a,
-            sin_a,
+            (do_rot, cos_a, sin_a),
         ) {
             out.push((idx, info));
         }
@@ -266,16 +262,13 @@ pub fn detect_diagonal_header_from_segments(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn detect_diagonal_headers_with_layers(
     doc: &CadDocument,
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     table: &GridTableItem,
     texts: &[TextItem],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
+    (do_rot, cos_a, sin_a): (bool, f64, f64),
 ) -> Option<DiagonalHeaderInfo> {
     if table.row_count < 2 || table.col_count < 2 {
         return None;
@@ -825,7 +818,7 @@ pub fn extract_ole_tables_for_layout_rs(
             let EntityType::Ole2Frame(ole) = e else {
                 return;
             };
-            let mat = mat4.to_affine2d();
+            let mat = cad_kernel::KernelMat2D::projected(*mat4);
             let bb = ole.bounding_box();
             let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
             let layer = eff_ly.to_string();
@@ -911,7 +904,11 @@ pub fn extract_ole_tables_for_layout_rs(
     out
 }
 
-fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> [f64; 4] {
+fn transform_bbox_mat(
+    bb_min: (f64, f64),
+    bb_max: (f64, f64),
+    mat: cad_kernel::KernelMat2D,
+) -> [f64; 4] {
     let corners = [
         (bb_min.0, bb_min.1),
         (bb_max.0, bb_min.1),
@@ -923,8 +920,7 @@ fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> 
     let mut xmax = f64::NEG_INFINITY;
     let mut ymax = f64::NEG_INFINITY;
     for (lx, ly) in corners {
-        let wx = mat[0] * lx + mat[1] * ly + mat[4];
-        let wy = mat[2] * lx + mat[3] * ly + mat[5];
+        let (wx, wy) = mat.apply(lx, ly);
         xmin = xmin.min(wx);
         ymin = ymin.min(wy);
         xmax = xmax.max(wx);

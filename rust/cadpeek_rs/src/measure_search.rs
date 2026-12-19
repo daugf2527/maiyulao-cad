@@ -45,6 +45,99 @@ pub(crate) fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option
     }
 }
 
+/// Structured options bundle for [`stats_impl_with_opts`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureStatsOpts<'a> {
+    pub auto_rotate: bool,
+    pub layer_filter: Option<&'a str>,
+    pub region_bbox: Option<(f64, f64, f64, f64)>,
+    pub unit_arg: Option<&'a str>,
+    pub scale_arg: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+}
+
+impl Default for MeasureStatsOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            layer_filter: None,
+            region_bbox: None,
+            unit_arg: None,
+            scale_arg: None,
+            include_nonplot_layers: false,
+            gap_tol: None,
+            include_occluded: false,
+        }
+    }
+}
+
+/// Structured options bundle for [`measure_only_typed`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureOnlyOpts<'a> {
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub include_occluded: bool,
+    pub only: &'a str,
+}
+
+/// Per-layer linear length row emitted by `measure --only lengths`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureOnlyLayerLengthRow {
+    pub layer: String,
+    pub entity_count: usize,
+    pub total_length: f64,
+    pub types: BTreeMap<String, usize>,
+}
+
+/// Narrow projection payload for [`MeasureOnlyOutput`] (`only = "blocks" | "lengths"`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "only", rename_all = "lowercase")]
+pub enum MeasureOnlyDetail {
+    Blocks {
+        total_inserts: usize,
+        by_block: Vec<BlockStatRow>,
+    },
+    Lengths {
+        total_visible_entities: usize,
+        total_linear_length: f64,
+        length_basis: scene_ir::length::LengthBasisReport,
+        by_layer: Vec<MeasureOnlyLayerLengthRow>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        xclip: Option<scene_ir::source::ModelClipLengthReport>,
+        meters_per_scaled_unit: Option<f64>,
+        scale_source: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        length_unit_unavailable_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measure_scale: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measure_unit: Option<String>,
+    },
+}
+
+/// Strongly-typed output for narrow `measure --only blocks|lengths` projections.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureOnlyOutput {
+    pub ok: bool,
+    pub active_layout: String,
+    pub layout_selection_reason: String,
+    pub units: scene_ir::DrawingUnits,
+    pub units_source: String,
+    pub degraded: bool,
+    pub degraded_reasons: Vec<String>,
+    pub depth_truncated_count: usize,
+    pub cycle_refs_count: usize,
+    pub invalid_entities_skipped: usize,
+    #[serde(flatten)]
+    pub detail: MeasureOnlyDetail,
+}
+
 pub fn stats_impl(
     path_str: &str,
     layout_arg: &str,
@@ -52,7 +145,16 @@ pub fn stats_impl(
     layer_filter: Option<&str>,
     region_bbox: Option<(f64, f64, f64, f64)>,
 ) -> Result<StatsOutput, String> {
-    stats_impl_with_measure_opts(path_str, layout_arg, auto_rotate, layer_filter, region_bbox, None, None)
+    stats_impl_with_opts(
+        path_str,
+        layout_arg,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            ..MeasureStatsOpts::default()
+        },
+    )
 }
 
 pub fn stats_impl_with_measure_opts(
@@ -64,65 +166,17 @@ pub fn stats_impl_with_measure_opts(
     unit_arg: Option<&str>,
     scale_arg: Option<f64>,
 ) -> Result<StatsOutput, String> {
-    stats_impl_with_full_opts(
+    stats_impl_with_opts(
         path_str,
         layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn stats_impl_with_full_opts(
-    path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    layer_filter: Option<&str>,
-    region_bbox: Option<(f64, f64, f64, f64)>,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-) -> Result<StatsOutput, String> {
-    stats_impl_with_gap_tol(
-        path_str,
-        layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        include_nonplot_layers,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn stats_impl_with_gap_tol(
-    path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    layer_filter: Option<&str>,
-    region_bbox: Option<(f64, f64, f64, f64)>,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-) -> Result<StatsOutput, String> {
-    stats_impl_with_all_opts(
-        path_str,
-        layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        include_nonplot_layers,
-        gap_tol,
-        false,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            unit_arg,
+            scale_arg,
+            ..MeasureStatsOpts::default()
+        },
     )
 }
 
@@ -144,17 +198,27 @@ struct Quantities<'a> {
     xclip: Option<scene_ir::source::ModelClipTotals<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_quantities<'a>(
-    scene: &'a scene_ir::NormalizedScene,
-    effective_layout: &str,
-    layer_set: &HashSet<String>,
+struct QuantityScope<'a> {
+    effective_layout: &'a str,
+    layer_set: &'a HashSet<String>,
     norm_region: Option<[f64; 4]>,
     include_nonplot_layers: bool,
     include_occluded: bool,
+}
+
+fn collect_quantities<'a>(
+    scene: &'a scene_ir::NormalizedScene,
+    scope: &QuantityScope<'_>,
     ps_breakdown: Option<&scene_ir::PaperSpaceMeasureBreakdown>,
     only: Option<&str>,
 ) -> Result<Quantities<'a>, String> {
+    let QuantityScope {
+        effective_layout,
+        layer_set,
+        norm_region,
+        include_nonplot_layers,
+        include_occluded,
+    } = *scope;
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
     struct BlkAcc {
         count: usize,
@@ -372,81 +436,163 @@ fn resolve_length_units(
     (to_m, source, reason, conflict)
 }
 
+/// Strongly-typed narrow measurement projection (`only = "blocks" | "lengths"`).
 /// Narrow projections never emit zero-valued placeholders for unrequested areas.
-#[allow(clippy::too_many_arguments)]
-pub fn measure_only(
-    path: &str, layout: &str, rotate: bool, layers: &[String],
-    bbox: Option<(f64, f64, f64, f64)>, unit: Option<&str>, scale: Option<f64>,
-    nonplot: bool, occluded: bool, only: &str,
-) -> Result<serde_json::Value, String> {
-    use serde_json::json;
+pub fn measure_only_typed(
+    path: &str,
+    layout: &str,
+    opts: &MeasureOnlyOpts<'_>,
+) -> Result<MeasureOnlyOutput, crate::CadError> {
+    let MeasureOnlyOpts {
+        auto_rotate: rotate,
+        layers,
+        bbox,
+        unit,
+        scale,
+        include_nonplot_layers: nonplot,
+        include_occluded: occluded,
+        only,
+    } = *opts;
     if !matches!(only, "blocks" | "lengths") {
-        return Err("InvalidArgs: only must be blocks or lengths".into());
+        return Err(crate::CadError::invalid_args(
+            "only must be blocks or lengths",
+        ));
     }
     let explicit_to_m = parse_explicit_unit_to_meters(unit)?;
     let factor = scale.unwrap_or(1.);
     if !factor.is_finite() || factor <= 0. {
-        return Err("InvalidScale: --scale must be finite and > 0".into());
+        return Err(crate::CadError::invalid_scale(
+            "--scale must be finite and > 0",
+        ));
     }
-    let bounds = bbox.map(crate::error_classify::validate_region_bbox).transpose()?;
+    let bounds = bbox
+        .map(crate::error_classify::validate_region_bbox)
+        .transpose()?;
     let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
-    let (active, reason, _) = resolve_measure_layout_with_reason(
-        &doc.doc, layout, &build_layer_states(&doc.doc),
-    )?;
+    let (active, reason, _) =
+        resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
     if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
-        return Err("InvalidArgs: lengths requires Model. Use full measure for paper and viewport lengths".into());
+        return Err(crate::CadError::invalid_args(
+            "lengths requires Model. Use full measure for paper and viewport lengths",
+        ));
     }
     let scene = scene_ir::load_scene_snapshot(path, &active, rotate, Some((&doc, version)))?;
     drop(doc);
-    let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
-        .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
-    let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
+    let filter: HashSet<String> = layers
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let scope = QuantityScope {
+        effective_layout: &active,
+        layer_set: &filter,
+        norm_region: bounds,
+        include_nonplot_layers: nonplot,
+        include_occluded: occluded,
+    };
+    let q = collect_quantities(&scene, &scope, None, Some(only))?;
     let mut reasons = scene.quantity_degradations();
-    let mut out = json!({
-        "ok":true, "only":only, "active_layout":scene.active_layout,
-        "layout_selection_reason":reason, "units":scene.units, "units_source":scene.units.units_source,
-        "degraded":!reasons.is_empty(), "degraded_reasons":reasons,
-        "depth_truncated_count":scene.depth_truncated_count, "cycle_refs_count":scene.cycle_refs_count,
-        "invalid_entities_skipped":scene.invalid_entities_skipped + q.skipped_nonfinite_len,
-    });
-    if only == "blocks" {
-        out["total_inserts"] = json!(q.total_inserts);
-        out["by_block"] = json!(q.by_block);
+    let detail = if only == "blocks" {
+        MeasureOnlyDetail::Blocks {
+            total_inserts: q.total_inserts,
+            by_block: q.by_block,
+        }
     } else {
         let mut rows: Vec<_> = q.layers.into_iter().collect();
-        rows.sort_by(|(a,x),(b,y)| y.entity_count.cmp(&x.entity_count).then_with(|| a.cmp(b)));
-        out["total_visible_entities"] = json!(q.vis_entities);
-        out["total_linear_length"] = json!(round_sig12(q.total_length * factor));
-        out["length_basis"] = q.breakdown.report(factor, bounds);
-        out["by_layer"] = serde_json::Value::Array(rows.into_iter().map(|(layer,row)| json!({
-            "layer":layer, "entity_count":row.entity_count,
-            "total_length":round_sig12(row.total_length * factor), "types":row.types,
-        })).collect());
-        if let Some(totals) = q.xclip {
-            let mut clip = totals.finish(None, factor, None, crate::has_doc_completeness_degradation(&reasons))?;
-            if let Some(obj) = clip.as_object_mut() {
-                obj.retain(|k, _| !k.contains("area"));
-            }
-            out["xclip"] = clip;
-        }
+        rows.sort_by(|(a, x), (b, y)| {
+            y.entity_count
+                .cmp(&x.entity_count)
+                .then_with(|| a.cmp(b))
+        });
+        let by_layer = rows
+            .into_iter()
+            .map(|(layer, row)| MeasureOnlyLayerLengthRow {
+                layer,
+                entity_count: row.entity_count,
+                total_length: round_sig12(row.total_length * factor),
+                types: row.types,
+            })
+            .collect();
+        let xclip = q
+            .xclip
+            .map(|totals| {
+                totals.finish_lengths_only(
+                    factor,
+                    crate::has_doc_completeness_degradation(&reasons),
+                )
+            })
+            .transpose()?;
         let (to_m, source, unavailable, conflict) =
             resolve_length_units(&scene, bounds, explicit_to_m, scale.is_some(), occluded);
-        out["meters_per_scaled_unit"] = json!(to_m);
-        out["scale_source"] = json!(source);
-        if let Some(reason) = unavailable {
+        if let Some(ref reason) = unavailable {
             if conflict {
                 reasons.push(reason.clone());
-                out["degraded"] = json!(true);
-                out["degraded_reasons"] = json!(reasons);
             }
-            out["length_unit_unavailable_reason"] = json!(reason);
         }
-        if scale.is_some() { out["measure_scale"] = json!(factor); }
-        if let Some(u) = unit { out["measure_unit"] = json!(u.trim()); }
-    }
-    Ok(out)
+        MeasureOnlyDetail::Lengths {
+            total_visible_entities: q.vis_entities,
+            total_linear_length: round_sig12(q.total_length * factor),
+            length_basis: q.breakdown.report(factor, bounds),
+            by_layer,
+            xclip,
+            meters_per_scaled_unit: to_m,
+            scale_source: source,
+            length_unit_unavailable_reason: unavailable,
+            measure_scale: scale.is_some().then_some(factor),
+            measure_unit: unit.map(|u| u.trim().to_string()),
+        }
+    };
+    Ok(MeasureOnlyOutput {
+        ok: true,
+        active_layout: scene.active_layout.clone(),
+        layout_selection_reason: reason,
+        units_source: scene.units.units_source.clone(),
+        units: scene.units.clone(),
+        degraded: !reasons.is_empty(),
+        degraded_reasons: reasons,
+        depth_truncated_count: scene.depth_truncated_count,
+        cycle_refs_count: scene.cycle_refs_count,
+        invalid_entities_skipped: scene.invalid_entities_skipped + q.skipped_nonfinite_len,
+        detail,
+    })
 }
 
+/// Compatibility JSON-Value wrapper for untouched CLI/MCP callers; delegates to
+/// [`measure_only_typed`].
+#[allow(clippy::too_many_arguments)]
+pub fn measure_only(
+    path: &str,
+    layout: &str,
+    rotate: bool,
+    layers: &[String],
+    bbox: Option<(f64, f64, f64, f64)>,
+    unit: Option<&str>,
+    scale: Option<f64>,
+    nonplot: bool,
+    occluded: bool,
+    only: &str,
+) -> Result<serde_json::Value, String> {
+    let typed = measure_only_typed(
+        path,
+        layout,
+        &MeasureOnlyOpts {
+            auto_rotate: rotate,
+            layers,
+            bbox,
+            unit,
+            scale,
+            include_nonplot_layers: nonplot,
+            include_occluded: occluded,
+            only,
+        },
+    )?;
+    serde_json::to_value(typed).map_err(|e| e.to_string())
+}
+
+/// Compatibility wrapper for untouched CLI/MCP/dispatch callers; delegates to
+/// [`stats_impl_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub fn stats_impl_with_all_opts(
     path_str: &str,
@@ -460,6 +606,37 @@ pub fn stats_impl_with_all_opts(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> Result<StatsOutput, String> {
+    stats_impl_with_opts(
+        path_str,
+        layout_arg,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            unit_arg,
+            scale_arg,
+            include_nonplot_layers,
+            gap_tol,
+            include_occluded,
+        },
+    )
+}
+
+pub fn stats_impl_with_opts(
+    path_str: &str,
+    layout_arg: &str,
+    opts: &MeasureStatsOpts<'_>,
+) -> Result<StatsOutput, String> {
+    let MeasureStatsOpts {
+        auto_rotate,
+        layer_filter,
+        region_bbox,
+        unit_arg,
+        scale_arg,
+        include_nonplot_layers,
+        gap_tol,
+        include_occluded,
+    } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let norm_region = region_bbox
         .map(crate::error_classify::validate_region_bbox)
@@ -505,9 +682,19 @@ pub fn stats_impl_with_all_opts(
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let (ps_breakdown, loop_summary) = if is_paperspace {
-        let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
-            &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
-            include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
+        let (bd, native) = crate::scene_ir::paperspace_measure_with_opts(
+            &cached.doc,
+            &effective_layout,
+            &scene,
+            &crate::scene_ir::PaperSpaceMeasureOpts {
+                layers_filter: &layers_vec,
+                bbox_filter: norm_region,
+                include_nonplot_layers,
+                include_occluded,
+                unit_arg,
+                scale_arg,
+                gap_tol,
+            },
         )?;
         drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
@@ -519,10 +706,14 @@ pub fn stats_impl_with_all_opts(
             &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
         ))
     };
-    let mut totals = collect_quantities(
-        &scene, &effective_layout, &layer_set, norm_region, include_nonplot_layers,
-        include_occluded, ps_breakdown.as_ref(), None,
-    )?;
+    let scope = QuantityScope {
+        effective_layout: &effective_layout,
+        layer_set: &layer_set,
+        norm_region,
+        include_nonplot_layers,
+        include_occluded,
+    };
+    let mut totals = collect_quantities(&scene, &scope, ps_breakdown.as_ref(), None)?;
     for (name, row) in &mut totals.layers {
         if let Some(&net) = loop_summary.by_layer_net_area.get(&name.to_ascii_lowercase()) {
             row.closed_area = net;
@@ -955,19 +1146,31 @@ pub(crate) fn entity_matches_type_filter_with_text(
     })
 }
 
+/// Filter + cursor bundle for [`search_inspect_output_with_opts`] and [`search_file_rs_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchFilterOpts<'a> {
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub types: &'a [String],
+    pub offset: usize,
+    pub limit: usize,
+}
+
 /// Search an inspected CAD document across texts, vertical labels, dimensions,
 /// native tables, grid tables, and design notes, supporting optional spatial/layer/type filters and pagination.
-#[allow(clippy::too_many_arguments)]
-pub fn search_inspect_output_filtered_paged(
+pub fn search_inspect_output_with_opts(
     res: &InspectOutput,
     pattern: &str,
     is_regex: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    types: &[String],
-    offset: usize,
-    limit: usize,
+    filter: &SearchFilterOpts<'_>,
 ) -> Result<SearchOutput, String> {
+    let SearchFilterOpts {
+        bbox,
+        layers,
+        types,
+        offset,
+        limit,
+    } = *filter;
     let norm_bbox = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
     let layer_set: HashSet<String> = layers
         .iter()
@@ -1304,7 +1507,16 @@ pub fn search_inspect_output_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    search_inspect_output_filtered_paged(res, pattern, is_regex, None, &[], &[], offset, limit)
+    search_inspect_output_with_opts(
+        res,
+        pattern,
+        is_regex,
+        &SearchFilterOpts {
+            offset,
+            limit,
+            ..SearchFilterOpts::default()
+        },
+    )
 }
 
 pub fn search_inspect_output(
@@ -1316,6 +1528,19 @@ pub fn search_inspect_output(
     search_inspect_output_paged(res, pattern, is_regex, 0, limit)
 }
 
+pub fn search_file_rs_with_opts(
+    path: &str,
+    pattern: &str,
+    is_regex: bool,
+    layout: &str,
+    auto_rotate: bool,
+    filter: &SearchFilterOpts<'_>,
+) -> Result<SearchOutput, String> {
+    let res = inspect_impl(path, layout, auto_rotate)?;
+    search_inspect_output_with_opts(&res, pattern, is_regex, filter)
+}
+
+/// Compatibility wrapper for untouched CLI callers; delegates to [`search_file_rs_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub fn search_file_rs_filtered_paged(
     path: &str,
@@ -1329,8 +1554,20 @@ pub fn search_file_rs_filtered_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    let res = inspect_impl(path, layout, auto_rotate)?;
-    search_inspect_output_filtered_paged(&res, pattern, is_regex, bbox, layers, types, offset, limit)
+    search_file_rs_with_opts(
+        path,
+        pattern,
+        is_regex,
+        layout,
+        auto_rotate,
+        &SearchFilterOpts {
+            bbox,
+            layers,
+            types,
+            offset,
+            limit,
+        },
+    )
 }
 
 pub fn search_file_rs_paged(
@@ -1342,7 +1579,18 @@ pub fn search_file_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    search_file_rs_filtered_paged(path, pattern, is_regex, layout, auto_rotate, None, &[], &[], offset, limit)
+    search_file_rs_with_opts(
+        path,
+        pattern,
+        is_regex,
+        layout,
+        auto_rotate,
+        &SearchFilterOpts {
+            offset,
+            limit,
+            ..SearchFilterOpts::default()
+        },
+    )
 }
 
 pub fn search_file_rs(

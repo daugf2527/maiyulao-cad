@@ -484,13 +484,21 @@ fn test_minsert_3x4_instances_and_attribs() {
         assert_eq!(serde_json::to_value(old).unwrap(), wire);
     }
     assert_eq!(cells.len(), 12);
+    let line_types = ["LINE".to_string()];
+    let chair_filter = SceneQueryFilter {
+        etypes: &line_types,
+        block_name: Some("chair"),
+        ..SceneQueryFilter::default()
+    };
     for points in [false, true] {
-        let page = query_entity_view(
-            &scene, None, &[], &["LINE".into()], Some("chair"), None, points, false, 1, 3,
-        ).unwrap();
-        let owned = query_scene_entities_in_scene_with_text_paged_opts(
-            &scene, None, &[], &["LINE".into()], Some("chair"), None, points, false, 1, 3,
-        ).unwrap();
+        let page = query_entity_view(&scene, &chair_filter, PageCursor::new(1, 3), points).unwrap();
+        let owned = query_scene_entities_in_scene_with_opts(
+            &scene,
+            &chair_filter,
+            PageCursor::new(1, 3),
+            points,
+        )
+        .unwrap();
         assert_eq!((page.total, page.returned, page.next_offset), (12, 3, Some(4)));
         assert_eq!(serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&owned).unwrap());
         for row in &page.entities {
@@ -929,13 +937,15 @@ fn test_public_apis_on_dxf_and_scene_cache() {
     assert!(!std::sync::Arc::ptr_eq(&unrotated.entity_rtree, &rotated.entity_rtree));
     assert!(unrotated.cached_canonical.get().is_none());
     assert!(rotated.cached_canonical.get().is_none());
+    let axis_layers = ["axis".to_string()];
     let q1 = query_scene_entities_rs(
         p_str,
         "Model",
-        Some([45.0, 45.0, 55.0, 55.0]),
-        &["axis".to_string()],
-        &[],
-        None,
+        &SceneQueryFilter {
+            bbox: Some([45.0, 45.0, 55.0, 55.0]),
+            layers: &axis_layers,
+            ..SceneQueryFilter::default()
+        },
         false,
         10,
     )
@@ -946,7 +956,8 @@ fn test_public_apis_on_dxf_and_scene_cache() {
     assert!(q1.entities[0].points.is_empty());
     assert!(rotated.cached_canonical.get().is_none());
 
-    let q_lim = query_scene_entities_rs(p_str, "Model", None, &[], &[], None, true, 1).unwrap();
+    let q_lim =
+        query_scene_entities_rs(p_str, "Model", &SceneQueryFilter::default(), true, 1).unwrap();
     assert_eq!(q_lim.total, 2);
     assert_eq!(q_lim.returned, 1);
     assert!(q_lim.truncated);

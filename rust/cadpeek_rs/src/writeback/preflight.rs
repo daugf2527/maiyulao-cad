@@ -140,9 +140,11 @@ fn doc_has_unencodable_legacy_text(doc: &CadDocument) -> bool {
     false
 }
 
-pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String> {
+pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::CadError> {
     if doc.version == DxfVersion::Unknown {
-        return Err("LOSSY_WRITE_REFUSED: unknown CAD version requires version upgrade".into());
+        return Err(crate::CadError::lossy_write_refused(
+            "unknown CAD version requires version upgrade",
+        ));
     }
     // Legacy DXF (< AC1021) cannot encode arbitrary UTF-8 strings without a version upgrade
     // to AC1027, and R12 (AC1009) DWG lacks R13+ CIF escape decoding. Native R13..R2004
@@ -151,10 +153,10 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String>
     if (!dwg && doc.version < DxfVersion::AC1021 && doc_has_non_ascii_text(doc))
         || (dwg && doc.version == DxfVersion::AC1009 && doc_has_unencodable_legacy_text(doc))
     {
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: non-ASCII text cannot be losslessly encoded in legacy {:?} without version upgrade",
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "non-ASCII text cannot be losslessly encoded in legacy {:?} without version upgrade",
             doc.version
-        ));
+        )));
     }
     let loss = if dwg {
         let (entities, objects) = inspect_dwg_write_losses(doc, doc.version);
@@ -165,7 +167,9 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), String>
             || !writer.proxy_format_substitutions().is_empty()
     };
     if loss {
-        return Err("LOSSY_WRITE_REFUSED: writer would omit or substitute source records".into());
+        return Err(crate::CadError::lossy_write_refused(
+            "writer would omit or substitute source records",
+        ));
     }
     Ok(())
 }
@@ -569,7 +573,7 @@ pub(crate) fn prepare_document_for_write(
     out_p: &Path,
     opts: PreflightOptions,
     degraded_reasons: &mut Vec<String>,
-) -> Result<PreflightOutcome, String> {
+) -> Result<PreflightOutcome, crate::CadError> {
     let orig_version = doc.version;
     let needs_version_upgrade = doc.version == DxfVersion::Unknown
         || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
@@ -593,16 +597,16 @@ pub(crate) fn prepare_document_for_write(
             loss_reasons.push(format!("dwg_omitted_custom_records({would_omit})"));
         }
         if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
-            let code = if opts.strict_lossless {
-                "LOSSY_WRITE_REFUSED"
-            } else {
-                "LOSSY_DWG_WRITE_REFUSED"
-            };
-            return Err(format!(
-                "{code}: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
+            let detail = format!(
+                "writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
                 out_p.display(),
                 loss_reasons.join(", ")
-            ));
+            );
+            return Err(if opts.strict_lossless {
+                crate::CadError::lossy_write_refused(detail)
+            } else {
+                crate::CadError::lossy_dwg_write_refused(detail)
+            });
         }
         if needs_version_upgrade {
             doc.version = target_ver;
@@ -619,10 +623,10 @@ pub(crate) fn prepare_document_for_write(
     } else {
         if needs_version_upgrade {
             if opts.strict_lossless {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
                     out_p.display()
-                ));
+                )));
             }
             doc.version = DxfVersion::AC1027;
         }
@@ -641,11 +645,11 @@ pub(crate) fn prepare_document_for_write(
                     proxy_subs.len()
                 ));
             }
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would be lossy ({}).",
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "writing '{}' as .dxf would be lossy ({}).",
                 out_p.display(),
                 loss_reasons.join(", ")
-            ));
+            )));
         }
         let mut warnings: Vec<String> = omissions
             .iter()
@@ -700,11 +704,11 @@ pub(crate) fn prepare_document_for_write(
         }
     }
     if opts.strict_lossless && !degraded_reasons.is_empty() {
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "refusing to publish '{}' under --strict-lossless ({}).",
             out_p.display(),
             degraded_reasons.join("; ")
-        ));
+        )));
     }
     Ok(PreflightOutcome {
         omitted_arch_records,

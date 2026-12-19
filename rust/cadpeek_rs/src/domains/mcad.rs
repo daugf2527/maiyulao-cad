@@ -1366,21 +1366,33 @@ pub fn extract_pmi_from_doc_with_pack(
 
     let insunits_to_mm = crate::rule_pack_ctx::model_unit_mm(pack, doc.header.insertion_units);
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit_mcad_entity(
-        doc: &CadDocument,
-        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-        e: &EntityType,
-        layer_states: &std::collections::HashMap<String, crate::LayerState>,
-        eff_ly: &str,
-        mat: cad_kernel::KernelMat2D,
+    #[derive(Clone, Copy)]
+    struct McadVisitCtx<'a> {
+        decode_ctx: &'a crate::decode_ctx::DocDecodeCtx,
+        layer_states: &'a std::collections::HashMap<String, crate::LayerState>,
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
         insunits_to_mm: Option<f64>,
+    }
+
+    fn visit_mcad_entity(
+        ctx: &McadVisitCtx<'_>,
+        doc: &CadDocument,
+        e: &EntityType,
+        eff_ly: &str,
+        mat: cad_kernel::KernelMat2D,
         space: &mut McadLayoutSpace,
         proxy_entities_decoded: &mut usize,
     ) {
+        let McadVisitCtx {
+            decode_ctx,
+            layer_states,
+            do_rot,
+            cos_a,
+            sin_a,
+            insunits_to_mm,
+        } = *ctx;
         let geom_meta = &mut space.geom_meta;
         let geom_nodes = &mut space.geom_nodes;
         let leaders = &mut space.leaders;
@@ -1749,6 +1761,14 @@ pub fn extract_pmi_from_doc_with_pack(
         source_layout: None,
         ..Default::default()
     };
+    let primary_visit_ctx = McadVisitCtx {
+        decode_ctx: &decode_ctx,
+        layer_states: &layer_states,
+        do_rot,
+        cos_a,
+        sin_a,
+        insunits_to_mm,
+    };
     cad_kernel::walk_entity_dag_with_mat4(
         doc,
         &ents,
@@ -1757,16 +1777,11 @@ pub fn extract_pmi_from_doc_with_pack(
         walk_opts,
         &mut |d, e, mat4, eff_ly, _depth| {
             visit_mcad_entity(
+                &primary_visit_ctx,
                 d,
-                &decode_ctx,
                 e,
-                &layer_states,
                 eff_ly,
                 cad_kernel::KernelMat2D::projected(*mat4),
-                do_rot,
-                cos_a,
-                sin_a,
-                insunits_to_mm,
                 &mut primary_space,
                 &mut proxy_entities_decoded,
             );
@@ -1812,6 +1827,14 @@ pub fn extract_pmi_from_doc_with_pack(
                 source_layout: Some(decoded_lname.clone()),
                 ..Default::default()
             };
+            let ps_visit_ctx = McadVisitCtx {
+                decode_ctx: &decode_ctx,
+                layer_states: &layer_states,
+                do_rot: false,
+                cos_a: 1.0,
+                sin_a: 0.0,
+                insunits_to_mm,
+            };
             cad_kernel::walk_entity_dag_with_mat4(
                 doc,
                 &ps_ents,
@@ -1820,16 +1843,11 @@ pub fn extract_pmi_from_doc_with_pack(
                 walk_opts,
                 &mut |d, pe, mat4, eff_ly, _depth| {
                     visit_mcad_entity(
+                        &ps_visit_ctx,
                         d,
-                        &decode_ctx,
                         pe,
-                        &layer_states,
                         eff_ly,
                         cad_kernel::KernelMat2D::projected(*mat4),
-                        false,
-                        1.0,
-                        0.0,
-                        insunits_to_mm,
                         &mut ps_space,
                         &mut proxy_entities_decoded,
                     );
@@ -2551,15 +2569,14 @@ impl cad_plugin_api::DomainAnalyzer for McadDomainAnalyzer {
         scene: &cad_plugin_api::SceneSummaryView,
         pack: &cad_plugin_api::RulePack,
         _elicit: &mut cad_plugin_api::ElicitationCollector,
-    ) -> serde_json::Value {
+    ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("mcad.domain_analyzer");
-        serde_json::json!({
-            "domain": "mcad",
-            "score": self.auto_detect_score(scene),
-            "has_general_tolerance_note": scene.calibrating_dim_stats.has_general_tolerance_note,
-            "has_untoleranced_dims": scene.calibrating_dim_stats.has_untoleranced_dims,
-            "general_standard_context": pack.context.general_standard,
-            "projection_context": pack.context.projection,
+        cad_plugin_api::DomainAnalysisReport::Mcad(cad_plugin_api::McadAnalysisReport {
+            score: self.auto_detect_score(scene),
+            has_general_tolerance_note: scene.calibrating_dim_stats.has_general_tolerance_note,
+            has_untoleranced_dims: scene.calibrating_dim_stats.has_untoleranced_dims,
+            general_standard_context: pack.context.general_standard.clone(),
+            projection_context: pack.context.projection.clone(),
         })
     }
 }

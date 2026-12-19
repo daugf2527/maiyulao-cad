@@ -449,7 +449,7 @@ pub(crate) fn dim_calibration_ratio(
 pub(crate) fn build_dim_item_rs(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
-    parent_mat: [f64; 6],
+    parent_mat: cad_kernel::KernelMat2D,
     sc: f64,
     do_rot: bool,
     cos_a: f64,
@@ -475,8 +475,7 @@ pub(crate) fn build_dim_item_rs(
         if !vx.is_finite() || !vy.is_finite() {
             return None;
         }
-        let wx = parent_mat[0] * vx + parent_mat[1] * vy + parent_mat[4];
-        let wy = parent_mat[2] * vx + parent_mat[3] * vy + parent_mat[5];
+        let (wx, wy) = parent_mat.apply(vx, vy);
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         if rx.is_finite() && ry.is_finite() {
             Some([round_sig12(rx), round_sig12(ry)])
@@ -485,8 +484,7 @@ pub(crate) fn build_dim_item_rs(
         }
     };
     let xform_dir = |dx: f64, dy: f64| -> Option<[f64; 2]> {
-        let wx = parent_mat[0] * dx + parent_mat[1] * dy;
-        let wy = parent_mat[2] * dx + parent_mat[3] * dy;
+        let (wx, wy) = parent_mat.apply_vec(dx, dy);
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         let len = rx.hypot(ry);
         if len.is_finite() && len > 1e-12 {
@@ -536,7 +534,7 @@ pub(crate) fn push_geom_anchors_for_entity(
     e: &EntityType,
     handle: &str,
     layer: &str,
-    mat: [f64; 6],
+    mat: cad_kernel::KernelMat2D,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
@@ -550,8 +548,7 @@ pub(crate) fn push_geom_anchors_for_entity(
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let wx = mat[0] * x + mat[1] * y + mat[4];
-        let wy = mat[2] * x + mat[3] * y + mat[5];
+        let (wx, wy) = mat.apply(x, y);
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
     };
@@ -1447,18 +1444,23 @@ pub(crate) fn median_f64(vals: &[f64]) -> Option<f64> {
 
 /// Single authoritative `m_per_cad` resolver used by `measure`, `measure --loops`, and `audit`.
 ///
+/// Parameter bundle for [`resolve_m_per_cad`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UnitResolveInput<'a> {
+    pub explicit_to_m: Option<f64>,
+    pub scale_arg: Option<f64>,
+    pub header_insunits: i16,
+    pub header_to_m: Option<f64>,
+    pub raw_unit_mismatch: Option<&'a UnitMismatchWarning>,
+    pub declared_note_to_m: Option<f64>,
+    pub samples: &'a [DimScaleSample],
+    pub fallback_calibrated: Option<&'a CalibratedScale>,
+}
+
 /// Physical law: `L_meters = L_cad * m_per_cad`, `A_m2 = A_cad * m_per_cad^2`.
 /// Returns `(m_per_cad, refined_calibrated_scale, scale_source, unavailable_reason, emit_unit_warn)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_m_per_cad(
-    explicit_to_m: Option<f64>,
-    scale_arg: Option<f64>,
-    header_insunits: i16,
-    header_to_m: Option<f64>,
-    raw_unit_mismatch: Option<&UnitMismatchWarning>,
-    declared_note_to_m: Option<f64>,
-    samples: &[DimScaleSample],
-    fallback_calibrated: Option<&CalibratedScale>,
+    input: &UnitResolveInput<'_>,
 ) -> (
     Option<f64>,
     Option<CalibratedScale>,
@@ -1466,7 +1468,7 @@ pub(crate) fn resolve_m_per_cad(
     Option<String>,
     bool,
 ) {
-    let vote = match declared_note_to_m {
+    let vote = match input.declared_note_to_m {
         Some(len_to_m) => DeclaredUnitVote::Verified {
             code: 0,
             name: "note",
@@ -1477,14 +1479,14 @@ pub(crate) fn resolve_m_per_cad(
         None => DeclaredUnitVote::Unspecified,
     };
     resolve_m_per_cad_with_vote(
-        explicit_to_m,
-        scale_arg,
-        header_insunits,
-        header_to_m,
-        raw_unit_mismatch,
+        input.explicit_to_m,
+        input.scale_arg,
+        input.header_insunits,
+        input.header_to_m,
+        input.raw_unit_mismatch,
         &vote,
-        samples,
-        fallback_calibrated,
+        input.samples,
+        input.fallback_calibrated,
     )
 }
 
@@ -2310,16 +2312,16 @@ pub(crate) fn resolve_area_m2_calibration(
     raw_unit_mismatch: Option<&UnitMismatchWarning>,
     calibrated: Option<&CalibratedScale>,
 ) -> (Option<f64>, String, Option<String>, bool) {
-    let (m, _cal, src, rsn, warn) = resolve_m_per_cad(
+    let (m, _cal, src, rsn, warn) = resolve_m_per_cad(&UnitResolveInput {
         explicit_to_m,
         scale_arg,
         header_insunits,
         header_to_m,
         raw_unit_mismatch,
-        raw_unit_mismatch.map(|w| w.declared_scale_to_m),
-        &[],
-        calibrated,
-    );
+        declared_note_to_m: raw_unit_mismatch.map(|w| w.declared_scale_to_m),
+        samples: &[],
+        fallback_calibrated: calibrated,
+    });
     (m, src, rsn, warn)
 }
 
@@ -2618,11 +2620,11 @@ pub struct StatsOutput {
     pub total_inserts: usize,
     pub total_linear_length: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub length_basis: Option<serde_json::Value>,
+    pub length_basis: Option<crate::scene_ir::length::LengthBasisReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meters_per_scaled_unit: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub xclip: Option<serde_json::Value>,
+    pub xclip: Option<crate::scene_ir::source::ModelClipReport>,
     pub total_closed_area: Option<f64>,
     pub net_area_error: crate::scene_ir::NetAreaError,
     pub total_net_area: Option<f64>,

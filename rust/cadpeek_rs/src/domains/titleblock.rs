@@ -1247,15 +1247,16 @@ impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
         scene: &cad_plugin_api::SceneSummaryView,
         pack: &cad_plugin_api::RulePack,
         _elicit: &mut cad_plugin_api::ElicitationCollector,
-    ) -> serde_json::Value {
+    ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("titleblock.domain_analyzer");
-        serde_json::json!({
-            "domain": "titleblock",
-            "detected_frame_count": scene.detected_frame_count,
-            "headerless_cells_count": scene.headerless_titleblock_cells.len(),
-            "custom_alias_slots": pack.titleblock_aliases.keys().cloned().collect::<Vec<_>>(),
-            "lexicon_ablation_enabled": cad_kernel::domain_lexicons_disabled(),
-        })
+        cad_plugin_api::DomainAnalysisReport::Titleblock(
+            cad_plugin_api::TitleblockAnalysisReport {
+                detected_frame_count: scene.detected_frame_count,
+                headerless_cells_count: scene.headerless_titleblock_cells.len(),
+                custom_alias_slots: pack.titleblock_aliases.keys().cloned().collect(),
+                lexicon_ablation_enabled: cad_kernel::domain_lexicons_disabled(),
+            },
+        )
     }
 }
 

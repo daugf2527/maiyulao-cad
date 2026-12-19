@@ -15,7 +15,7 @@ pub(crate) use preflight::{
     check_encoding, prepare_document_for_write, purge_dangling_handles, PreflightOptions,
 };
 pub use preflight::sanitize_doc_for_dwg_write;
-pub(crate) use references::check_references;
+pub(crate) use references::{check_references, check_references_typed};
 
 pub(crate) fn same_geometry_payload(
     a: &acadrust::EntityType,
@@ -103,23 +103,23 @@ pub(crate) fn enforce_writeback_publication_gate(
     allow_lossy_dwg: bool,
     degraded_reasons: &[String],
     readback_issues: &[String],
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     if strict_lossless && (!degraded_reasons.is_empty() || !readback_issues.is_empty()) {
         let mut all_reasons: Vec<String> = degraded_reasons.to_vec();
         if !readback_issues.is_empty() {
             all_reasons.push(format!("readback_diff({})", readback_issues.join(", ")));
         }
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "refusing to publish '{}' under --strict-lossless ({}).",
             out_p.display(),
             all_reasons.join("; ")
-        ));
+        )));
     }
     if is_dwg_out && !allow_lossy_dwg && !readback_issues.is_empty() {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "Readback would lose {}",
             readback_issues.join(", ")
-        ));
+        )));
     }
     Ok(())
 }
@@ -177,17 +177,21 @@ impl<'a> WritebackTransaction<'a> {
         self.staged.as_deref()
     }
 
-    fn verify_source_invariant(&self) -> Result<(), String> {
+    fn verify_source_invariant(&self) -> Result<(), crate::CadError> {
         let Some(src) = self.source else {
             return Ok(());
         };
         if same_target_path(src.path, self.target) {
-            return Err("InputChanged: refusing to overwrite source drawing".into());
+            return Err(crate::CadError::input_changed(
+                "refusing to overwrite source drawing",
+            ));
         }
         if let Some(expected_ver) = src.version {
             let current = crate::cache_version::FileVersion::read(src.path, None)?;
             if !expected_ver.same_content(current) {
-                return Err("InputChanged: original drawing changed during writeback".into());
+                return Err(crate::CadError::input_changed(
+                    "original drawing changed during writeback",
+                ));
             }
         }
         Ok(())
@@ -195,12 +199,14 @@ impl<'a> WritebackTransaction<'a> {
 
     pub(crate) fn stage_with_writer(
         &mut self,
-        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
-        verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-    ) -> Result<(), String> {
+        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
         if let Some(src) = self.source {
             if same_target_path(src.path, self.target) {
-                return Err("Refusing to overwrite original CAD file".into());
+                return Err(crate::CadError::runtime(
+                    "Refusing to overwrite original CAD file",
+                ));
             }
         }
         let path = stage_drawing(self.target, self.is_dwg, write, verify)?;
@@ -211,24 +217,25 @@ impl<'a> WritebackTransaction<'a> {
     pub(crate) fn stage_document(
         &mut self,
         doc: &CadDocument,
-        verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-    ) -> Result<(), String> {
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
         self.stage_with_writer(
             |writer| {
                 if is_dwg {
-                    DwgWriter::write_to_writer(writer, doc).map_err(|e| format!("DWG writer: {e}"))
+                    DwgWriter::write_to_writer(writer, doc)
+                        .map_err(|e| crate::CadError::runtime(format!("DWG writer: {e}")))
                 } else {
                     DxfWriter::new(doc)
                         .write_to_writer(writer)
-                        .map_err(|e| format!("DXF writer: {e}"))
+                        .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
                 }
             },
             verify,
         )
     }
 
-    pub(crate) fn verify_source_and_abort(mut self) -> Result<(), String> {
+    pub(crate) fn verify_source_and_abort(mut self) -> Result<(), crate::CadError> {
         self.verify_source_invariant()?;
         self.staged.take();
         Ok(())
@@ -236,10 +243,12 @@ impl<'a> WritebackTransaction<'a> {
 
     pub(crate) fn commit(
         mut self,
-        before_publish: impl FnOnce() -> Result<(), String>,
-    ) -> Result<String, String> {
+        before_publish: impl FnOnce() -> Result<(), crate::CadError>,
+    ) -> Result<String, crate::CadError> {
         let Some(staged) = self.staged.take() else {
-            return Err("Writeback transaction has no staged file to commit".into());
+            return Err(crate::CadError::runtime(
+                "Writeback transaction has no staged file to commit",
+            ));
         };
         match self.mode {
             PublishMode::Replace => {
@@ -251,7 +260,7 @@ impl<'a> WritebackTransaction<'a> {
                 before_publish()?;
                 crate::cache_version::check_cancelled()?;
                 crate::cache_version::persist_temp_path_with_umask(staged, self.target)
-                    .map_err(|e| format!("Annotation replace failed: {}", e.error))?;
+                    .map_err(|e| crate::CadError::runtime(format!("Annotation replace failed: {}", e.error)))?;
                 Ok(token)
             }
             PublishMode::CreateNew => publish_new(staged, self.target, || {
@@ -262,7 +271,24 @@ impl<'a> WritebackTransaction<'a> {
     }
 }
 
-/// Single-call checked writeback gate used by all native CAD writers.
+/// Single-call strongly-typed writeback gate used by native CAD writers.
+pub(crate) fn publish_document_checked_typed(
+    target: &Path,
+    is_dwg: bool,
+    mode: PublishMode,
+    source: Option<SourceGuard<'_>>,
+    doc: &CadDocument,
+    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+) -> Result<String, crate::CadError> {
+    let mut tx = WritebackTransaction::new(target, is_dwg, mode);
+    if let Some(src) = source {
+        tx = tx.with_source(src.path, src.version);
+    }
+    tx.stage_document(doc, verify)?;
+    tx.commit(|| Ok(()))
+}
+
+/// Compatibility `Result<String, String>` wrapper for untouched writers (`drawing::create`, `batch_frames`).
 pub(crate) fn publish_document_checked(
     target: &Path,
     is_dwg: bool,
@@ -271,12 +297,10 @@ pub(crate) fn publish_document_checked(
     doc: &CadDocument,
     verify: impl FnOnce(&CadDocument) -> Result<(), String>,
 ) -> Result<String, String> {
-    let mut tx = WritebackTransaction::new(target, is_dwg, mode);
-    if let Some(src) = source {
-        tx = tx.with_source(src.path, src.version);
-    }
-    tx.stage_document(doc, verify)?;
-    tx.commit(|| Ok(()))
+    publish_document_checked_typed(target, is_dwg, mode, source, doc, |reread| {
+        verify(reread).map_err(crate::CadError::from)
+    })
+    .map_err(String::from)
 }
 
 #[cfg(test)]
@@ -286,53 +310,55 @@ pub(crate) fn publish_annotation(
     target: &Path,
     is_dwg: bool,
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
-    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
 ) -> Result<(), String> {
     let mut tx = WritebackTransaction::new(target, is_dwg, PublishMode::Replace)
         .with_source(source, Some(version));
-    tx.stage_with_writer(write, verify)?;
-    tx.commit(|| Ok(())).map(|_| ())
+    tx.stage_with_writer(|w| write(w).map_err(crate::CadError::from), verify)
+        .map_err(String::from)?;
+    tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
 pub(crate) fn stage_drawing(
     target: &Path,
     is_dwg: bool,
-    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
-    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-) -> Result<tempfile::TempPath, String> {
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+) -> Result<tempfile::TempPath, crate::CadError> {
     use crate::cache_version::check_cancelled;
     use std::io::Write;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("Annotation directory: {e}"))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| crate::CadError::runtime(format!("Annotation directory: {e}")))?;
     check_cancelled()?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".cad-review-")
         .suffix(if is_dwg { ".dwg" } else { ".dxf" })
         .tempfile_in(parent)
-        .map_err(|e| format!("Annotation temporary file: {e}"))?;
+        .map_err(|e| crate::CadError::runtime(format!("Annotation temporary file: {e}")))?;
     {
         let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
         write(&mut writer)?;
         writer
             .flush()
-            .map_err(|e| format!("Annotation flush: {e}"))?;
+            .map_err(|e| crate::CadError::runtime(format!("Annotation flush: {e}")))?;
     }
     check_cancelled()?;
     tmp.as_file()
         .sync_all()
-        .map_err(|e| format!("Annotation sync: {e}"))?;
+        .map_err(|e| crate::CadError::runtime(format!("Annotation sync: {e}")))?;
     let path = tmp.into_temp_path();
     {
-        let (reread, probe) =
-            crate::load_cad_doc(&path).map_err(|e| format!("Annotation readback failed: {e}"))?;
+        let (reread, probe) = crate::load_cad_doc(&path)
+            .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
         if probe.recovered_errors > 0 || probe.skipped_records > 0 || probe.invalid_entities > 0 {
-            return Err(format!(
+            return Err(crate::CadError::runtime(format!(
                 "Annotation readback failed (recovered={}, skipped={}, invalid={})",
                 probe.recovered_errors, probe.skipped_records, probe.invalid_entities
-            ));
+            )));
         }
         verify(&reread)?;
     }
@@ -343,8 +369,8 @@ pub(crate) fn stage_drawing(
 pub(crate) fn publish_new(
     path: tempfile::TempPath,
     target: &Path,
-    check_source: impl FnOnce() -> Result<(), String>,
-) -> Result<String, String> {
+    check_source: impl FnOnce() -> Result<(), crate::CadError>,
+) -> Result<String, crate::CadError> {
     let key = normalized_target_lock_key(target);
     let lock = WRITEBACK_LOCKS.acquire(&key);
     let _guard = crate::cache_version::wait_for_key(&lock)?;
@@ -352,6 +378,6 @@ pub(crate) fn publish_new(
     check_source()?;
     crate::cache_version::check_cancelled()?;
     crate::cache_version::persist_noclobber_with_umask(path, target)
-        .map_err(|e| format!("Drawing publication failed: {}", e.error))?;
+        .map_err(|e| crate::CadError::runtime(format!("Drawing publication failed: {}", e.error)))?;
     Ok(token)
 }

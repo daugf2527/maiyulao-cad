@@ -26,17 +26,17 @@ pub(super) struct Resolved {
 }
 
 impl ExpectedChanges {
-    pub(super) fn resolve(&self, batch: &Batch) -> Result<Resolved, String> {
-        let set = |name: &str, keys: &[String]| -> Result<BTreeSet<Handle>, String> {
+    pub(super) fn resolve(&self, batch: &Batch) -> Result<Resolved, crate::CadError> {
+        let set = |name: &str, keys: &[String]| -> Result<BTreeSet<Handle>, crate::CadError> {
             let mut out = BTreeSet::new();
             for key in keys {
-                let h = batch
-                    .reference(key)
-                    .map_err(|e| format!("InvalidArgs: expected_changes.{name}: {e}"))?;
+                let h = batch.reference(key).map_err(|e| {
+                    crate::CadError::invalid_args(format!("expected_changes.{name}: {e}"))
+                })?;
                 if !out.insert(h) {
-                    return Err(format!(
-                        "InvalidArgs: expected_changes.{name}: duplicate {key}"
-                    ));
+                    return Err(crate::CadError::invalid_args(format!(
+                        "expected_changes.{name}: duplicate {key}"
+                    )));
                 }
             }
             Ok(out)
@@ -50,10 +50,10 @@ impl ExpectedChanges {
         for (i, (a, sa)) in named.iter().enumerate() {
             for (b, sb) in &named[i + 1..] {
                 if let Some(&h) = sa.intersection(sb).next() {
-                    return Err(format!(
-                        "InvalidArgs: expected_changes: {} listed in both {a} and {b}",
+                    return Err(crate::CadError::invalid_args(format!(
+                        "expected_changes: {} listed in both {a} and {b}",
                         hex(h)
-                    ));
+                    )));
                 }
             }
         }
@@ -72,11 +72,13 @@ impl Resolved {
 }
 
 /// Handles of the top-level Model entities of `doc`.
-pub(super) fn model_handles(doc: &acadrust::CadDocument) -> Result<BTreeSet<Handle>, String> {
+pub(super) fn model_handles(
+    doc: &acadrust::CadDocument,
+) -> Result<BTreeSet<Handle>, crate::CadError> {
     let model = doc
         .block_records
         .get("*Model_Space")
-        .ok_or("missing Model")?
+        .ok_or_else(|| crate::CadError::runtime("missing Model"))?
         .handle;
     Ok(doc
         .entities()
@@ -131,17 +133,17 @@ pub(super) fn compare(
     staged_model: &BTreeSet<Handle>,
     readback_modified: &BTreeSet<Handle>,
     expected: &Resolved,
-) -> Result<Value, String> {
+) -> Result<Value, crate::CadError> {
     let staged_str = staged
         .to_str()
-        .ok_or("ClosedWorldUnverified: staging path is not UTF-8")?;
+        .ok_or_else(|| crate::CadError::closed_world_unverified("staging path is not UTF-8"))?;
     let outcome = crate::topology::diff_impl_opts(
         source, staged_str, /* layout */ "Model",
         /* auto_rotate: compare native coordinates */ false,
         /* tol: diff's scale-adaptive default */ None, /* redline_pdf */ None,
         /* redline_jpg */ None, /* auto_align: a staged copy is never realigned */ false,
     )
-    .map_err(|e| format!("ClosedWorldUnverified: diff failed: {e}"))?;
+    .map_err(|e| crate::CadError::closed_world_unverified(format!("diff failed: {e}")))?;
     judge(
         source_model,
         staged_model,
@@ -161,30 +163,31 @@ fn judge(
     readback_modified: &BTreeSet<Handle>,
     diff: &DiffEvidence,
     expected: &Resolved,
-) -> Result<Value, String> {
+) -> Result<Value, crate::CadError> {
     let limit = crate::topology::DIFF_CHANGES_LIMIT;
     if diff.unresolved > 0 {
-        return Err(format!(
-            "ClosedWorldUnverified: diff could not resolve {} curves",
+        return Err(crate::CadError::closed_world_unverified(format!(
+            "diff could not resolve {} curves",
             diff.unresolved
-        ));
+        )));
     }
     if diff.modified.len() < diff.modified_total {
-        return Err(format!(
-            "ClosedWorldUnverified: diff listed {} of {} modified entities (limit {limit}); split the batch",
+        return Err(crate::CadError::closed_world_unverified(format!(
+            "diff listed {} of {} modified entities (limit {limit}); split the batch",
             diff.modified.len(),
             diff.modified_total
-        ));
+        )));
     }
     let mut diff_modified = BTreeSet::new();
     for s in diff.modified.iter().chain(&diff.moved) {
-        let h = handle(s)
-            .map_err(|_| format!("ClosedWorldUnverified: diff reported invalid handle {s}"))?;
+        let h = handle(s).map_err(|_| {
+            crate::CadError::closed_world_unverified(format!("diff reported invalid handle {s}"))
+        })?;
         if !staged_model.contains(&h) {
-            return Err(format!(
-                "ClosedWorldUnverified: diff reported unknown handle {}",
+            return Err(crate::CadError::closed_world_unverified(format!(
+                "diff reported unknown handle {}",
                 hex(h)
-            ));
+            )));
         }
         // A new entity paired with a removed one is covered by the set difference.
         if source_model.contains(&h) {
@@ -193,16 +196,16 @@ fn judge(
     }
     if diff_modified != *readback_modified {
         if diff.listed_changes < diff.total_changes {
-            return Err(format!(
-                "ClosedWorldUnverified: diff listed {} of {} changes (limit {limit}); split the batch",
+            return Err(crate::CadError::closed_world_unverified(format!(
+                "diff listed {} of {} changes (limit {limit}); split the batch",
                 diff.listed_changes, diff.total_changes
-            ));
+            )));
         }
-        return Err(format!(
-            "ClosedWorldUnverified: readback modified [{}] but diff modified [{}]",
+        return Err(crate::CadError::closed_world_unverified(format!(
+            "readback modified [{}] but diff modified [{}]",
             listed(readback_modified).join(", "),
             listed(&diff_modified).join(", ")
-        ));
+        )));
     }
     let actual = Resolved {
         modified: diff_modified,
@@ -222,7 +225,7 @@ fn judge(
                 )
             })
             .collect();
-        return Err(format!("ExpectedChangesMismatch: {}", parts.join("; ")));
+        return Err(crate::CadError::expected_changes_mismatch(parts.join("; ")));
     }
     Ok(json!({"basis":"readback+diff","modified":listed(&actual.modified),
         "added":listed(&actual.added),"removed":listed(&actual.removed),
@@ -264,6 +267,7 @@ mod tests {
 
     fn run(diff: &DiffEvidence, readback: &[u64], expected: &Resolved) -> Result<Value, String> {
         judge(&set(&[0x32, 0x33]), &set(&[0x32, 0x33]), &set(readback), diff, expected)
+            .map_err(String::from)
     }
 
     #[test]
@@ -408,7 +412,8 @@ mod tests {
                 &evidence(),
                 &declared(&[], &[], &[]),
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
             "ExpectedChangesMismatch: modified expected [] got [33]; added expected [] got [40]; removed expected [] got [32]"
         );
     }

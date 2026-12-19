@@ -498,7 +498,10 @@ pub(crate) fn writeback_fidelity_report(
 /// Verify document-level settings (point display, wipeout frame, dimension style metrics,
 /// paper-space layout plot configuration, and viewport parameters) survived writeback intact.
 /// Shared by `drawing::create`, `drawing::edit`, and `health_annotate` readback verification.
-pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) -> Result<(), String> {
+pub(crate) fn verify_doc_settings(
+    expected: &CadDocument,
+    actual: &CadDocument,
+) -> Result<(), crate::CadError> {
     use acadrust::objects::ObjectType;
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
     if expected.header.point_display_mode != actual.header.point_display_mode
@@ -507,16 +510,16 @@ pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) 
             actual.header.point_display_size,
         )
     {
-        return Err("point display settings changed".into());
+        return Err(crate::CadError::runtime("point display settings changed"));
     }
     if expected.wipeout_frame() != actual.wipeout_frame() {
-        return Err("wipeout frame setting changed".into());
+        return Err(crate::CadError::runtime("wipeout frame setting changed"));
     }
     for style in expected.dim_styles.iter() {
         let saved = actual
             .dim_styles
             .get(&style.name)
-            .ok_or("missing dimension style")?;
+            .ok_or_else(|| crate::CadError::runtime("missing dimension style"))?;
         if !near(style.dimtxt, saved.dimtxt)
             || !near(style.dimasz, saved.dimasz)
             || !near(style.dimtsz, saved.dimtsz)
@@ -526,7 +529,10 @@ pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) 
             || style.dimdec != saved.dimdec
             || style.dimadec != saved.dimadec
         {
-            return Err(format!("dimension style changed: {}", style.name));
+            return Err(crate::CadError::runtime(format!(
+                "dimension style changed: {}",
+                style.name
+            )));
         }
     }
     for obj in expected.objects.values() {
@@ -541,7 +547,7 @@ pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) 
                     ObjectType::Layout(v) if v.name == l.name => Some(v),
                     _ => None,
                 })
-                .ok_or("layout missing")?;
+                .ok_or_else(|| crate::CadError::runtime("layout missing"))?;
             if !near(l.paper_width, saved.paper_width)
                 || !near(l.paper_height, saved.paper_height)
                 || l.plot_paper_units != saved.plot_paper_units
@@ -556,7 +562,10 @@ pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) 
                 || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
                 || l.block_record != saved.block_record
             {
-                return Err(format!("layout settings changed: {}", l.name));
+                return Err(crate::CadError::runtime(format!(
+                    "layout settings changed: {}",
+                    l.name
+                )));
             }
         }
     }
@@ -566,9 +575,9 @@ pub(crate) fn verify_doc_settings(expected: &CadDocument, actual: &CadDocument) 
     {
         let saved = actual
             .get_entity(e.common().handle)
-            .ok_or("viewport missing")?;
+            .ok_or_else(|| crate::CadError::runtime("viewport missing"))?;
         if !conservation::same_payload(e, saved) {
-            return Err("viewport changed".into());
+            return Err(crate::CadError::runtime("viewport changed"));
         }
     }
     Ok(())

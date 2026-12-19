@@ -362,7 +362,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                         f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of the cad_kernel ablation helpers"
                     )
                 if "lexicon_ablation_enabled" in code and rel.startswith("rust/cadpeek_rs/src/domains/"):
-                    if '"lexicon_ablation_enabled"' not in code:
+                    if '"lexicon_ablation_enabled"' not in code and "lexicon_ablation_enabled:" not in code:
                         errors.append(
                             f"[ABLATION-SCATTERED] {rel}:{ln} checks ablation inside domain provider instead of hook registry boundary"
                         )
@@ -900,6 +900,39 @@ def check_p2() -> list[str]:
     ):
         if not (kernel_src / rel).exists():
             errors.append(f"[P2-KERNEL-CORE-EXTRACTED] missing extracted cad-kernel module {rel}")
+
+    # 5) Wave 4 Track 2B permanent ratchets:
+    # 5a) Built-in DomainAnalyzer implementations must return typed DomainAnalysisReport (never raw Value):
+    analyze_fn_re = re.compile(r"\bfn\s+analyze\s*\([^)]*\)\s*->\s*([^\{]+)\{", re.S)
+    for rel in ("domains/titleblock.rs", "domains/mcad.rs", "domains/aec.rs"):
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        prod = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+        m = analyze_fn_re.search(prod)
+        if not m:
+            errors.append(f"[P2-TYPED-DOMAIN-ANALYZERS] {rel} missing DomainAnalyzer::analyze implementation")
+        else:
+            ret_ty = m.group(1).strip()
+            if "Value" in ret_ty or "DomainAnalysisReport" not in ret_ty:
+                errors.append(
+                    f"[P2-TYPED-DOMAIN-ANALYZERS] {rel} fn analyze must return DomainAnalysisReport (found -> {ret_ty})"
+                )
+
+    # 5b) Production `clippy::too_many_arguments` ratchet across rust/cadpeek_rs/src/**/*.rs
+    # (Wave 4 T2B baseline: 120 -> 87; target <= 12 PyO3 FFI-only across follow-up T1B/T2C).
+    max_tma_budget = 87
+    tma_count = 0
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in unwrap_test_only:
+            continue
+        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if "clippy::too_many_arguments" in code:
+                tma_count += 1
+    if tma_count > max_tma_budget:
+        errors.append(
+            f"[P2-TMA-BUDGET-RATCHET] production clippy::too_many_arguments={tma_count} > {max_tma_budget}"
+        )
 
     return errors
 

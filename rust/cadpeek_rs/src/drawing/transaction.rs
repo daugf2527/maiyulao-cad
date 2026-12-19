@@ -23,21 +23,32 @@ struct Edit {
 }
 
 pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
+    edit_typed(file, spec, out).map_err(String::from)
+}
+
+pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::CadError> {
     let (target, format) = new_target(out)?;
     let source = Path::new(file);
-    let request = Edit::deserialize(spec).map_err(|e| format!("InvalidArgs: edit: {e}"))?;
+    let request = Edit::deserialize(spec)
+        .map_err(|e| crate::CadError::invalid_args(format!("edit: {e}")))?;
     if request.assertions.len() > 1024 {
-        return Err("InvalidArgs: edit accepts at most 1024 assertions".into());
+        return Err(crate::CadError::invalid_args(
+            "edit accepts at most 1024 assertions",
+        ));
     }
     if request.snapshot_version.trim().is_empty() || !(1..=1024).contains(&request.operations.len())
     {
-        return Err("InvalidArgs: edit requires a snapshot_version and 1..1024 operations".into());
+        return Err(crate::CadError::invalid_args(
+            "edit requires a snapshot_version and 1..1024 operations",
+        ));
     }
     if !source
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(&format))
     {
-        return Err("InvalidArgs: edits require the same input and output format".into());
+        return Err(crate::CadError::invalid_args(
+            "edits require the same input and output format",
+        ));
     }
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
     let probe = &cached.probe;
@@ -48,20 +59,24 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         + probe.unknown_entities
         != 0
     {
-        return Err("LOSSY_WRITE_REFUSED: incomplete source document".into());
+        return Err(crate::CadError::lossy_write_refused(
+            "incomplete source document",
+        ));
     }
     if original
         .block_records
         .iter()
         .any(crate::fidelity_ext::is_xref_block)
     {
-        return Err(
-            "InvalidArgs: edits of drawings with external references are unsupported".into(),
-        );
+        return Err(crate::CadError::invalid_args(
+            "edits of drawings with external references are unsupported",
+        ));
     }
     // A standalone document's snapshot token is its content version.
     if request.snapshot_version != version.token() {
-        return Err("InputChanged: query --instances again before editing".into());
+        return Err(crate::CadError::input_changed(
+            "query --instances again before editing",
+        ));
     }
     let dwg = format == "dwg";
     writeback::check_encoding(original, dwg)?;
@@ -69,7 +84,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     for e in original.entities() {
         let h = e.common().handle;
         if !members.insert(h) {
-            return Err("AmbiguousSource: duplicate entity handle".into());
+            return Err(crate::CadError::ambiguous_source("duplicate entity handle"));
         }
     }
     drop(members);
@@ -90,7 +105,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         .transpose()?;
     let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
     // Check against the untouched source, after resolving all intra-batch aliases.
-    writeback::check_references(original, &batch.deleted, &batch.modified, &propagated_hatches)?;
+    writeback::check_references_typed(original, &batch.deleted, &batch.modified, &propagated_hatches)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {
@@ -100,7 +115,9 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
                 .get_entity(h)
                 .is_some_and(|saved| std::ptr::eq(entity, saved))
         {
-            return Err(format!("LOSSY_WRITE_REFUSED: unintended edit at {h}"));
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "unintended edit at {h}"
+            )));
         }
     }
     for block in original
@@ -109,10 +126,10 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         .filter(|b| !b.is_model_space())
     {
         if working.block_records.get(&block.name) != Some(block) {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: unintended block edit at {}",
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "unintended block edit at {}",
                 block.handle
-            ));
+            )));
         }
     }
     // Expand the saved bounds for moved geometry without discarding hidden
@@ -144,10 +161,10 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         super::parameters::verify(&working, read)?;
         let issues = writeback::writeback_differences(&working, read);
         if !issues.is_empty() {
-            return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
+            return Err(crate::CadError::lossy_write_refused(issues.join(", ")));
         }
         writeback::verify_doc_settings(&working, read)
-            .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
+            .map_err(|e| crate::CadError::lossy_write_refused(e.to_string()))?;
         for op in &batch.actions {
             op.verify(read)?;
         }
@@ -163,9 +180,9 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     })?;
     let closed_world = match &expected_changes {
         Some(exp) => {
-            let staged_path = tx
-                .staged_path()
-                .ok_or_else(|| "Writeback transaction missing staged file".to_string())?;
+            let staged_path = tx.staged_path().ok_or_else(|| {
+                crate::CadError::runtime("Writeback transaction missing staged file")
+            })?;
             Some(super::closed_world::compare(
                 file,
                 staged_path,

@@ -2,30 +2,179 @@
 #![allow(clippy::all)]
 use super::*;
 
+pub use super::array_page::{QueryCountBucket, QueryCountsOpts, QueryCountsOutput};
+
+/// Compositional entity filter (`bbox ∧ layers ∧ etypes ∧ block_name ∧ text_filter ∧ include_occluded`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SceneQueryFilter<'a> {
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub etypes: &'a [String],
+    pub block_name: Option<&'a str>,
+    pub text_filter: Option<(&'a str, bool)>,
+    pub include_occluded: bool,
+}
+
+/// Deterministic cursor window (`limit == 0` means unbounded).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageCursor {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl PageCursor {
+    pub const fn new(offset: usize, limit: usize) -> Self {
+        Self { offset, limit }
+    }
+}
+
+/// Full execution options for single-layout or multi-layout scene queries.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryExecOpts<'a> {
+    pub auto_rotate: bool,
+    pub filter: SceneQueryFilter<'a>,
+    pub cursor: PageCursor,
+    pub include_points: bool,
+    pub instances: bool,
+}
+
+impl Default for QueryExecOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            filter: SceneQueryFilter::default(),
+            cursor: PageCursor::default(),
+            include_points: false,
+            instances: false,
+        }
+    }
+}
+
+/// Filter + cursor options for block instance queries.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockInstanceQueryOpts<'a> {
+    pub auto_rotate: bool,
+    pub block_filter: Option<&'a str>,
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub cursor: PageCursor,
+}
+
+impl Default for BlockInstanceQueryOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            block_filter: None,
+            bbox: None,
+            layers: &[],
+            cursor: PageCursor::default(),
+        }
+    }
+}
+
+/// Owned entity row preserving `include_points` and viewport `source_ref` fidelity
+/// without allocating an intermediate `serde_json::Value`.
+#[derive(Debug, Clone)]
+pub struct OwnedQueryEntity {
+    pub entity: SceneEntity,
+    pub include_points: bool,
+    pub viewport_ref: Option<(usize, u128)>,
+}
+
+impl Serialize for OwnedQueryEntity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        QueryEntity {
+            entity: &self.entity,
+            include_points: self.include_points,
+            viewport_ref: self.viewport_ref,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Layout-tagged row flattened directly during serialization (zero per-row `to_value` heap copy).
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutTaggedRow<T> {
+    #[serde(flatten)]
+    pub row: T,
+    pub layout: String,
+}
+
+/// Per-layout completeness/degradation diagnostics for multi-layout queries.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutQueryDiagnostic {
+    pub layout: String,
+    pub scene_truncated: bool,
+    pub cycle_refs_count: usize,
+    pub depth_truncated_count: usize,
+    pub invalid_entities_skipped: usize,
+    pub missing_shx_fonts: Vec<String>,
+    pub missing_xrefs_count: usize,
+    pub degraded_reasons: Vec<String>,
+}
+
+/// Payload section of [`MultiLayoutQueryPage`] matching exact CLI/MCP wire schema.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum MultiLayoutQueryPayload {
+    Entities {
+        entities: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+    },
+    TextEntities {
+        hits: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+        entities: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+    },
+    Instances {
+        instances: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+    },
+    TextInstances {
+        hits: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+        instances: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+    },
+}
+
+/// Strongly-typed response for multi-layout (`--layout all`) paged queries.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiLayoutQueryPage {
+    pub ok: bool,
+    pub multi_layout: bool,
+    pub active_layout: &'static str,
+    pub layout_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_hits: Option<usize>,
+    pub total: usize,
+    pub offset: usize,
+    pub returned: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout_diagnostics: Vec<LayoutQueryDiagnostic>,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub payload: MultiLayoutQueryPayload,
+}
+
 /// Query entities inside an already-built `NormalizedScene` using the full compositional
-/// predicate intersection: `bbox ∧ layer ∧ type ∧ block ∧ text`, with deterministic cursor pagination
-/// and optional `WIPEOUT` occlusion inclusion (`include_occluded`).
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_in_scene_with_text_paged_opts(
+/// predicate intersection: `bbox ∧ layer ∧ type ∧ block ∧ text`, with deterministic cursor
+/// pagination and optional `WIPEOUT` occlusion inclusion (`filter.include_occluded`).
+pub fn query_scene_entities_in_scene_with_opts(
     scene: &NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
     include_points: bool,
-    include_occluded: bool,
-    offset: usize,
-    limit: usize,
 ) -> Result<QueryResult, String> {
-    entity_page(
-        scene, bbox, layers, etypes, block_name, text_filter, include_occluded, offset, limit,
-        |_| {}, owned_query_row(include_points),
-    )
+    entity_page(scene, filter, cursor, |_| {}, owned_query_row(include_points))
 }
 
 pub(crate) fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> SceneEntity {
-    move |_, src| if include_points {
+    move |_, src| {
+        if include_points {
             src.clone()
         } else {
             SceneEntity {
@@ -63,49 +212,52 @@ pub(crate) fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEnti
                 curve_segments: None,
                 // The shared planar definition carries width evidence even
                 // when the owned compatibility path omits scene points.
-                spatial: src.spatial.as_ref().filter(|s| {
-                    matches!(s.geometry.as_ref(), spatial::Geometry::Planar { .. })
-                }).cloned(),
+                spatial: src
+                    .spatial
+                    .as_ref()
+                    .filter(|s| matches!(s.geometry.as_ref(), spatial::Geometry::Planar { .. }))
+                    .cloned(),
             }
         }
+    }
 }
 
 /// Serialize a query without copying geometry or per-instance metadata.
-#[allow(clippy::too_many_arguments)]
 pub fn query_entity_view<'a>(
     scene: &'a NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
     include_points: bool,
-    include_occluded: bool,
-    offset: usize,
-    limit: usize,
 ) -> Result<QueryResult<QueryEntity<'a>>, String> {
     entity_page(
-        scene, bbox, layers, etypes, block_name, text_filter, include_occluded, offset, limit,
-        |_| {}, |index, entity| QueryEntity {
-            entity, include_points, viewport_ref: source::viewport_ref(scene, index),
+        scene,
+        filter,
+        cursor,
+        |_| {},
+        |index, entity| QueryEntity {
+            entity,
+            include_points,
+            viewport_ref: source::viewport_ref(scene, index),
         },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn entity_page<'a, Row>(
     scene: &'a NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
-    include_occluded: bool,
-    offset: usize,
-    limit: usize,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
     mut observe: impl FnMut(&'a SceneEntity),
     project: impl Fn(usize, &'a SceneEntity) -> Row,
 ) -> Result<QueryResult<Row>, String> {
+    let SceneQueryFilter {
+        bbox,
+        layers,
+        etypes,
+        block_name,
+        text_filter,
+        include_occluded,
+    } = *filter;
+    let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
     let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
@@ -214,7 +366,9 @@ pub(crate) fn entity_page<'a, Row>(
         let (bx, by) = anchor_xy(eb);
         // Preserve the historical anchor tie-breaker without claiming a physical handle.
         fn sort_handle(e: &SceneEntity) -> &str {
-            e.contributors.as_ref().and_then(|v| v.first())
+            e.contributors
+                .as_ref()
+                .and_then(|v| v.first())
                 .map_or(&e.handle_hex, |p| &p.handle_hex)
         }
         // Full ties (e.g. one block inserted twice at one point) keep scene order, i.e. the draw-order
@@ -225,7 +379,11 @@ pub(crate) fn entity_page<'a, Row>(
 
     let slice_start = offset.min(total);
     let remain = total - slice_start;
-    let cap = if limit == 0 { remain } else { limit.min(remain) };
+    let cap = if limit == 0 {
+        remain
+    } else {
+        limit.min(remain)
+    };
     let need_prefix = slice_start + cap;
     if cap > 0 && need_prefix < total / 4 {
         matched_indices.select_nth_unstable_by(need_prefix - 1, cmp_indices);
@@ -234,8 +392,12 @@ pub(crate) fn entity_page<'a, Row>(
         matched_indices.sort_by(cmp_indices);
     }
 
-    let entities: Vec<_> = matched_indices.iter().skip(slice_start).take(cap)
-        .map(|&idx| project(idx, &scene.entities[idx])).collect();
+    let entities: Vec<_> = matched_indices
+        .iter()
+        .skip(slice_start)
+        .take(cap)
+        .map(|&idx| project(idx, &scene.entities[idx]))
+        .collect();
     let returned = entities.len();
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
@@ -249,7 +411,11 @@ pub(crate) fn entity_page<'a, Row>(
         offset: slice_start,
         returned,
         truncated: has_more || scene.truncated,
-        next_offset: if has_more { Some(slice_start + returned) } else { None },
+        next_offset: if has_more {
+            Some(slice_start + returned)
+        } else {
+            None
+        },
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
         invalid_entities_skipped: scene.invalid_entities_skipped,
@@ -260,204 +426,187 @@ pub(crate) fn entity_page<'a, Row>(
     })
 }
 
-/// Query entities inside an already-built `NormalizedScene` (excludes `WIPEOUT`-occluded entities).
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_in_scene_with_text_paged(
-    scene: &NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
-    include_points: bool,
-    offset: usize,
-    limit: usize,
-) -> Result<QueryResult, String> {
-    query_scene_entities_in_scene_with_text_paged_opts(
-        scene,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        text_filter,
-        include_points,
-        false,
-        offset,
-        limit,
-    )
-}
-
-/// Query entities from disk with compositional `bbox ∧ layer ∧ type ∧ block ∧ text` filtering
-/// and explicit `include_occluded` toggle.
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_rs_with_text_paged_opts(
+/// Query entities from disk with full structured options (`SceneQueryFilter` + `PageCursor`).
+pub fn query_scene_entities_with_opts(
     path: &str,
     layout: &str,
-    auto_rotate: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
-    include_points: bool,
-    include_occluded: bool,
-    offset: usize,
-    limit: usize,
+    opts: &QueryExecOpts<'_>,
 ) -> Result<QueryResult, String> {
-    QueryPage::load(path, layout, auto_rotate, bbox, layers, etypes, block_name, text_filter,
-        false, offset, limit)?.entity_rows(include_occluded, owned_query_row(include_points))
-}
-
-/// Query entities from disk with compositional `bbox ∧ layer ∧ type ∧ block ∧ text` filtering.
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_rs_with_text_paged(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    text_filter: Option<(&str, bool)>,
-    include_points: bool,
-    offset: usize,
-    limit: usize,
-) -> Result<QueryResult, String> {
-    query_scene_entities_rs_with_text_paged_opts(
-        path,
-        layout,
-        auto_rotate,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        text_filter,
-        include_points,
-        false,
-        offset,
-        limit,
-    )
-}
-
-/// Query entities inside an already-built `NormalizedScene` with cursor pagination.
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_in_scene_paged(
-    scene: &NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    include_points: bool,
-    offset: usize,
-    limit: usize,
-) -> QueryResult {
-    query_scene_entities_in_scene_with_text_paged(
-        scene,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        None,
-        include_points,
-        offset,
-        limit,
-    )
-    .expect("text_filter=None cannot fail regex compilation")
-}
-
-/// Query entities inside an already-built `NormalizedScene`.
-pub fn query_scene_entities_in_scene(
-    scene: &NormalizedScene,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    include_points: bool,
-    limit: usize,
-) -> QueryResult {
-    query_scene_entities_in_scene_paged(
-        scene,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        include_points,
-        0,
-        limit,
-    )
-}
-
-/// Public API 1 (explicit `auto_rotate` + cursor `offset`): Query normalized entities with RTree spatial filter.
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_rs_paged(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    include_points: bool,
-    offset: usize,
-    limit: usize,
-) -> Result<QueryResult, String> {
-    query_scene_entities_rs_with_text_paged_opts(path, layout, auto_rotate, bbox, layers,
-        etypes, block_name, None, include_points, false, offset, limit)
-}
-
-/// Public API 1 (explicit `auto_rotate`): Query normalized entities with RTree spatial filter.
-#[allow(clippy::too_many_arguments)]
-pub fn query_scene_entities_rs_opts(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
-    include_points: bool,
-    limit: usize,
-) -> Result<QueryResult, String> {
-    query_scene_entities_rs_paged(
-        path,
-        layout,
-        auto_rotate,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        include_points,
-        0,
-        limit,
-    )
+    QueryPage::load_with_opts(path, layout, opts.auto_rotate, &opts.filter, opts.cursor, false)?
+        .entity_rows(
+            opts.filter.include_occluded,
+            owned_query_row(opts.include_points),
+        )
 }
 
 /// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
-#[allow(clippy::too_many_arguments)]
 pub fn query_scene_entities_rs(
     path: &str,
     layout: &str,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    etypes: &[String],
-    block_name: Option<&str>,
+    filter: &SceneQueryFilter<'_>,
     include_points: bool,
     limit: usize,
 ) -> Result<QueryResult, String> {
-    query_scene_entities_rs_opts(
+    query_scene_entities_with_opts(
         path,
         layout,
-        true,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        include_points,
-        limit,
+        &QueryExecOpts {
+            auto_rotate: true,
+            filter: *filter,
+            cursor: PageCursor::new(0, limit),
+            include_points,
+            instances: false,
+        },
     )
 }
 
-/// Preserve per-layout ordering and count all matches even after a page fills.
+/// Strongly-typed multi-layout (`--layout all`) paged query preserving per-layout ordering
+/// and counting all matches even after a page fills, with zero per-row `to_value` allocation.
+pub fn query_layouts_paged_typed(
+    path: &str,
+    layouts: &[String],
+    opts: &QueryExecOpts<'_>,
+    mut bounds: impl FnMut(&str) -> Result<Option<[f64; 4]>, crate::CadError>,
+) -> Result<MultiLayoutQueryPage, crate::CadError> {
+    let mut entity_items: Vec<LayoutTaggedRow<OwnedQueryEntity>> = Vec::new();
+    let mut instance_items: Vec<LayoutTaggedRow<BlockInstanceRow>> = Vec::new();
+    let mut total = 0usize;
+    let mut diagnostics: Vec<LayoutQueryDiagnostic> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut scene_truncated = false;
+    let offset = opts.cursor.offset;
+    let limit = opts.cursor.limit;
+    let project_entity = owned_query_row(opts.include_points);
+
+    for layout in layouts {
+        let bbox = bounds(layout)?;
+        let collected_len = if opts.instances {
+            instance_items.len()
+        } else {
+            entity_items.len()
+        };
+        let remaining = limit.saturating_sub(collected_len);
+        // Zero means unbounded. For count-only layouts use the clamped end cursor.
+        let start = if limit != 0 && remaining == 0 {
+            usize::MAX
+        } else {
+            offset.saturating_sub(total)
+        };
+        let filter = SceneQueryFilter {
+            bbox,
+            ..opts.filter
+        };
+        let page = QueryPage::load_with_opts(
+            path,
+            layout,
+            opts.auto_rotate,
+            &filter,
+            PageCursor::new(start, remaining),
+            opts.instances,
+        )?;
+        let scene = &page.scene;
+        let issues = if opts.instances {
+            let result = page.instance_rows(Clone::clone)?;
+            total += result.total;
+            let active = result.active_layout;
+            for row in result.instances {
+                instance_items.push(LayoutTaggedRow {
+                    row,
+                    layout: active.clone(),
+                });
+            }
+            result.degraded_reasons
+        } else {
+            let result = page.entity_rows(opts.filter.include_occluded, |index, entity| {
+                OwnedQueryEntity {
+                    entity: project_entity(index, entity),
+                    include_points: opts.include_points,
+                    viewport_ref: source::viewport_ref(scene, index),
+                }
+            })?;
+            total += result.total;
+            let active = result.active_layout;
+            for row in result.entities {
+                entity_items.push(LayoutTaggedRow {
+                    row,
+                    layout: active.clone(),
+                });
+            }
+            result.degraded_reasons
+        };
+        scene_truncated |= scene.truncated;
+        if !issues.is_empty()
+            || scene.invalid_entities_skipped > 0
+            || !scene.missing_shx_fonts.is_empty()
+        {
+            diagnostics.push(LayoutQueryDiagnostic {
+                layout: scene.active_layout.clone(),
+                scene_truncated: scene.truncated,
+                cycle_refs_count: scene.cycle_refs_count,
+                depth_truncated_count: scene.depth_truncated_count,
+                invalid_entities_skipped: scene.invalid_entities_skipped,
+                missing_shx_fonts: scene.missing_shx_fonts.clone(),
+                missing_xrefs_count: scene.missing_xrefs_count,
+                degraded_reasons: issues.clone(),
+            });
+            for issue in issues {
+                if !reasons.contains(&issue) {
+                    reasons.push(issue);
+                }
+            }
+        }
+    }
+
+    let returned = if opts.instances {
+        instance_items.len()
+    } else {
+        entity_items.len()
+    };
+    let start = offset.min(total);
+    let end = start + returned;
+    let has_text = opts.filter.text_filter.is_some();
+    let payload = match (opts.instances, has_text) {
+        (true, true) => MultiLayoutQueryPayload::TextInstances {
+            hits: instance_items.clone(),
+            instances: instance_items,
+        },
+        (true, false) => MultiLayoutQueryPayload::Instances {
+            instances: instance_items,
+        },
+        (false, true) => MultiLayoutQueryPayload::TextEntities {
+            hits: entity_items.clone(),
+            entities: entity_items,
+        },
+        (false, false) => MultiLayoutQueryPayload::Entities {
+            entities: entity_items,
+        },
+    };
+    let (query, hit_count, returned_hits) = match opts.filter.text_filter {
+        Some((pattern, _)) => (Some(pattern.to_string()), Some(total), Some(returned)),
+        None => (None, None, None),
+    };
+    Ok(MultiLayoutQueryPage {
+        ok: true,
+        multi_layout: true,
+        active_layout: "all",
+        layout_count: layouts.len(),
+        query,
+        hit_count,
+        returned_hits,
+        total,
+        offset: start,
+        returned,
+        truncated: end < total || scene_truncated,
+        next_offset: (end < total).then_some(end),
+        layout_diagnostics: diagnostics,
+        degraded: !reasons.is_empty(),
+        degraded_reasons: reasons,
+        payload,
+    })
+}
+
+/// Compatibility JSON-Value wrapper for untouched CLI/MCP callers; delegates to
+/// [`query_layouts_paged_typed`].
 #[allow(clippy::too_many_arguments)]
 pub fn query_layouts_paged(
     path: &str,
@@ -474,84 +623,26 @@ pub fn query_layouts_paged(
     limit: usize,
     mut bounds: impl FnMut(&str) -> Result<Option<[f64; 4]>, String>,
 ) -> Result<serde_json::Value, String> {
-    use serde_json::{json, Value};
-    fn append<T: Serialize>(items: &mut Vec<Value>, layout: &str, rows: &[T]) -> Result<(), String> {
-        for row in rows {
-            let mut item = serde_json::to_value(row).map_err(|e| e.to_string())?;
-            item.as_object_mut().ok_or("expected layout row")?.insert("layout".into(), json!(layout));
-            items.push(item);
-        }
-        Ok(())
-    }
-    let mut items = Vec::new();
-    let mut total = 0;
-    let mut diagnostics = Vec::new();
-    let mut reasons = Vec::new();
-    let mut scene_truncated = false;
-    for layout in layouts {
-        let bbox = bounds(layout)?;
-        let remaining = limit.saturating_sub(items.len());
-        // Zero means unbounded. For count-only layouts use the clamped end cursor.
-        let start = if limit != 0 && remaining == 0 { usize::MAX } else { offset.saturating_sub(total) };
-        let page = QueryPage::load(path, layout, auto_rotate, bbox, layers, types, block, text_filter,
-            instances, start, remaining)?;
-        let scene = &page.scene;
-        let issues = if instances {
-            let result = page.instances()?;
-            total += result.total;
-            append(&mut items, &result.active_layout, &result.instances)?;
-            result.degraded_reasons
-        } else {
-            let result = page.entities(include_points, include_occluded)?;
-            total += result.total;
-            append(&mut items, &result.active_layout, &result.entities)?;
-            result.degraded_reasons
-        };
-        scene_truncated |= scene.truncated;
-        if !issues.is_empty() || scene.invalid_entities_skipped > 0 || !scene.missing_shx_fonts.is_empty() {
-            diagnostics.push(json!({
-                "layout": scene.active_layout, "scene_truncated": scene.truncated,
-                "cycle_refs_count": scene.cycle_refs_count,
-                "depth_truncated_count": scene.depth_truncated_count,
-                "invalid_entities_skipped": scene.invalid_entities_skipped,
-                "missing_shx_fonts": scene.missing_shx_fonts,
-                "missing_xrefs_count": scene.missing_xrefs_count,
-                "degraded_reasons": issues,
-            }));
-            for issue in issues {
-                if !reasons.contains(&issue) {
-                    reasons.push(issue);
-                }
-            }
-        }
-    }
-    let start = offset.min(total);
-    let end = start + items.len();
-    let mut page = json!({
-        "ok":true, "multi_layout":true, "active_layout":"all", "layout_count":layouts.len(),
-    });
-    if let Some((pattern, _)) = text_filter {
-        page["query"] = json!(pattern);
-        page["hit_count"] = json!(total);
-        page["returned_hits"] = json!(items.len());
-    }
-    page["total"] = json!(total);
-    page["offset"] = json!(start);
-    page["returned"] = json!(items.len());
-    page["truncated"] = json!(end < total || scene_truncated);
-    page["next_offset"] = json!((end < total).then_some(end));
-    if !diagnostics.is_empty() {
-        page["layout_diagnostics"] = Value::Array(diagnostics);
-    }
-    page["degraded"] = json!(!reasons.is_empty());
-    if !reasons.is_empty() {
-        page["degraded_reasons"] = json!(reasons);
-    }
-    if text_filter.is_some() {
-        page["hits"] = Value::Array(items.clone());
-    }
-    page[if instances { "instances" } else { "entities" }] = Value::Array(items);
-    Ok(page)
+    let typed = query_layouts_paged_typed(
+        path,
+        layouts,
+        &QueryExecOpts {
+            auto_rotate,
+            filter: SceneQueryFilter {
+                bbox: None,
+                layers,
+                etypes: types,
+                block_name: block,
+                text_filter,
+                include_occluded,
+            },
+            cursor: PageCursor::new(offset, limit),
+            include_points,
+            instances,
+        },
+        |lay| bounds(lay).map_err(crate::CadError::from),
+    )?;
+    serde_json::to_value(typed).map_err(|e| e.to_string())
 }
 
 /// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) with cursor pagination.
@@ -563,7 +654,15 @@ pub fn list_block_instances_in_scene_paged(
     offset: usize,
     limit: usize,
 ) -> BlockInstancesResult {
-    block_instance_page(scene, block_filter, bbox, layer_filter.as_slice(), offset, limit, |_| {}, Clone::clone)
+    block_instance_page(
+        scene,
+        block_filter,
+        bbox,
+        layer_filter.as_slice(),
+        PageCursor::new(offset, limit),
+        |_| {},
+        Clone::clone,
+    )
 }
 
 /// Borrow placement paths and attributes from the same snapshot used for filtering.
@@ -575,7 +674,15 @@ pub fn block_instance_view<'a>(
     offset: usize,
     limit: usize,
 ) -> BlockInstancesResult<&'a BlockInstanceRow> {
-    block_instance_page(scene, block_filter, bbox, layers, offset, limit, |_| {}, std::convert::identity)
+    block_instance_page(
+        scene,
+        block_filter,
+        bbox,
+        layers,
+        PageCursor::new(offset, limit),
+        |_| {},
+        std::convert::identity,
+    )
 }
 
 pub(crate) fn block_instance_page<'a, Row>(
@@ -583,13 +690,16 @@ pub(crate) fn block_instance_page<'a, Row>(
     block_filter: Option<&str>,
     bbox: Option<[f64; 4]>,
     layers: &[impl AsRef<str>],
-    offset: usize,
-    limit: usize,
+    cursor: PageCursor,
     mut observe: impl FnMut(&'a BlockInstanceRow),
     project: impl Fn(&'a BlockInstanceRow) -> Row,
 ) -> BlockInstancesResult<Row> {
+    let PageCursor { offset, limit } = cursor;
     let blk_pat = block_filter.map(str::to_ascii_lowercase);
-    let wanted: HashSet<_> = layers.iter().map(|s| s.as_ref().to_ascii_lowercase()).collect();
+    let wanted: HashSet<_> = layers
+        .iter()
+        .map(|s| s.as_ref().to_ascii_lowercase())
+        .collect();
     let mut instances = Vec::new();
     let mut total = 0;
     let mut visit = |inst: &'a BlockInstanceRow| {
@@ -612,8 +722,11 @@ pub(crate) fn block_instance_page<'a, Row>(
     if let Some(b) = bbox {
         let nb = normalize_bbox(b);
         let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
-        let mut idxs: Vec<_> = scene.block_rtree.locate_in_envelope_intersecting(env)
-            .map(|item| item.data).collect();
+        let mut idxs: Vec<_> = scene
+            .block_rtree
+            .locate_in_envelope_intersecting(env)
+            .map(|item| item.data)
+            .collect();
         idxs.sort_unstable();
         for i in idxs {
             visit(&scene.block_instances[i]);
@@ -634,7 +747,11 @@ pub(crate) fn block_instance_page<'a, Row>(
         offset: slice_start,
         returned,
         truncated: has_more || scene.truncated,
-        next_offset: if has_more { Some(slice_start + returned) } else { None },
+        next_offset: if has_more {
+            Some(slice_start + returned)
+        } else {
+            None
+        },
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
         instances,
@@ -654,7 +771,25 @@ pub fn list_block_instances_in_scene(
     list_block_instances_in_scene_paged(scene, block_filter, bbox, layer_filter, 0, limit)
 }
 
-/// Public API 2 (explicit `auto_rotate` + cursor `offset`): List expanded block instances.
+/// List expanded block instances from disk using [`BlockInstanceQueryOpts`].
+pub fn list_block_instances_with_opts(
+    path: &str,
+    layout: &str,
+    opts: &BlockInstanceQueryOpts<'_>,
+) -> Result<BlockInstancesResult, String> {
+    let filter = SceneQueryFilter {
+        bbox: opts.bbox,
+        layers: opts.layers,
+        etypes: &[],
+        block_name: opts.block_filter,
+        text_filter: None,
+        include_occluded: false,
+    };
+    QueryPage::load_with_opts(path, layout, opts.auto_rotate, &filter, opts.cursor, true)?
+        .instance_rows(Clone::clone)
+}
+
+/// Compatibility wrapper for untouched callers; delegates to [`list_block_instances_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub fn list_block_instances_rs_paged(
     path: &str,
@@ -667,30 +802,30 @@ pub fn list_block_instances_rs_paged(
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
     let layers = layer_filter.map(str::to_owned);
-    list_block_instances_multi_layer_paged(
-        path, layout, auto_rotate, block_filter, bbox, layers.as_slice(), offset, limit,
+    list_block_instances_with_opts(
+        path,
+        layout,
+        &BlockInstanceQueryOpts {
+            auto_rotate,
+            block_filter,
+            bbox,
+            layers: layers.as_slice(),
+            cursor: PageCursor::new(offset, limit),
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn list_block_instances_multi_layer_paged(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    block_filter: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    offset: usize,
-    limit: usize,
-) -> Result<BlockInstancesResult, String> {
-    QueryPage::load(path, layout, auto_rotate, bbox, layers, &[], block_filter, None, true, offset, limit)?
-        .instance_rows(Clone::clone)
-}
-
 pub(crate) fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
-    let mut reasons: Vec<_> = scene.spline_errors.iter().chain(&scene.projection_errors).cloned().collect();
+    let mut reasons: Vec<_> = scene
+        .spline_errors
+        .iter()
+        .chain(&scene.projection_errors)
+        .cloned()
+        .collect();
     if scene.missing_xrefs_count > 0 {
-        reasons.push(crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count));
+        reasons.push(
+            crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),
+        );
     }
     let xref_cycle_count = scene.xref_cycle_count();
     if xref_cycle_count > 0 {
@@ -699,7 +834,9 @@ pub(crate) fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
         );
     }
     if scene.depth_truncated_count > 0 {
-        reasons.push(crate::DegradedReasonKind::SceneTruncated.format_with_count(scene.depth_truncated_count));
+        reasons.push(
+            crate::DegradedReasonKind::SceneTruncated.format_with_count(scene.depth_truncated_count),
+        );
     }
     if scene.cycle_refs_count > 0 {
         reasons.push(format!("block_cycle_refs({})", scene.cycle_refs_count));
@@ -716,29 +853,6 @@ pub(crate) fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
     reasons
 }
 
-/// Public API 2 (explicit `auto_rotate`): List expanded block instances (including MINSERT & ATTRIBs).
-#[allow(clippy::too_many_arguments)]
-pub fn list_block_instances_rs_opts(
-    path: &str,
-    layout: &str,
-    auto_rotate: bool,
-    block_filter: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    layer_filter: Option<&str>,
-    limit: usize,
-) -> Result<BlockInstancesResult, String> {
-    list_block_instances_rs_paged(
-        path,
-        layout,
-        auto_rotate,
-        block_filter,
-        bbox,
-        layer_filter,
-        0,
-        limit,
-    )
-}
-
 /// Public API 2: List expanded block instances (`auto_rotate = true`).
 pub fn list_block_instances_rs(
     path: &str,
@@ -748,6 +862,16 @@ pub fn list_block_instances_rs(
     layer_filter: Option<&str>,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    list_block_instances_rs_opts(path, layout, true, block_filter, bbox, layer_filter, limit)
+    let layers = layer_filter.map(str::to_owned);
+    list_block_instances_with_opts(
+        path,
+        layout,
+        &BlockInstanceQueryOpts {
+            auto_rotate: true,
+            block_filter,
+            bbox,
+            layers: layers.as_slice(),
+            cursor: PageCursor::new(0, limit),
+        },
+    )
 }
-

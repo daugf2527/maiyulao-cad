@@ -90,16 +90,19 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     let p_str = blk_dxf.to_string_lossy().to_string();
 
     let ins = inspect_impl(&p_str, "Model", false).unwrap();
-    let q = crate::scene_ir::query_scene_entities_rs_opts(
+    let any_text_types = ["ANY_TEXT".to_string()];
+    let q = crate::scene_ir::query_scene_entities_with_opts(
         &p_str,
         "Model",
-        false,
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
-        false,
-        1000,
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &any_text_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 1000),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -111,14 +114,36 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     assert!(!ins.texts.iter().any(|t| t.etype == "STITCHED_TOKEN" || t.etype == "ATTDEF"));
     assert!(!q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN" || e.etype == "ATTDEF"));
     // Explicit queries still retrieve derived STITCHED_TOKEN and template ATTDEF
-    let q_st = crate::scene_ir::query_scene_entities_rs_opts(
-        &p_str, "Model", false, None, &[], &["STITCHED_TOKEN".to_string()], None, false, 100,
+    let st_types = ["STITCHED_TOKEN".to_string()];
+    let q_st = crate::scene_ir::query_scene_entities_with_opts(
+        &p_str,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &st_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 100),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(q_st.total, 1);
     assert_eq!(q_st.entities[0].text.as_deref(), Some("784"));
-    let q_ad = crate::scene_ir::query_scene_entities_rs_opts(
-        &p_str, "Model", false, None, &[], &["ATTDEF".to_string()], None, false, 100,
+    let ad_types = ["ATTDEF".to_string()];
+    let q_ad = crate::scene_ir::query_scene_entities_with_opts(
+        &p_str,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &ad_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 100),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(q_ad.total, 1);
@@ -166,8 +191,14 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     .unwrap();
     let dp = deep_dxf.to_string_lossy().to_string();
     let dins = inspect_impl(&dp, "Model", false).unwrap();
-    let dq = crate::scene_ir::query_scene_entities_rs_opts(
-        &dp, "Model", false, None, &[], &[], None, false, 1000,
+    let dq = crate::scene_ir::query_scene_entities_with_opts(
+        &dp,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            cursor: crate::scene_ir::PageCursor::new(0, 1000),
+            ..Default::default()
+        },
     )
     .unwrap();
     let dstat = stats_impl(&dp, "Model", false, None, None).unwrap();
@@ -1003,16 +1034,33 @@ fn test_tarch_dxf_probe_and_conservation_identities_a_b_c() {
     }
 
     // Identity B: query with exact bbox returns all flattened polylines
-    let q = crate::scene_ir::query_scene_entities_rs(cons_str, "Model", Some(ib_arr), &[], &[], None, false, 100)
-        .expect("query_scene_entities_rs");
+    let q = crate::scene_ir::query_scene_entities_rs(
+        cons_str,
+        "Model",
+        &crate::scene_ir::SceneQueryFilter {
+            bbox: Some(ib_arr),
+            ..Default::default()
+        },
+        false,
+        100,
+    )
+    .expect("query_scene_entities_rs");
     assert_eq!(q.total, 3, "expected 3 expanded polylines in full bbox");
 
     // Identity C (v11 D2 Even-Odd hole subtraction):
     // Outer [0..100,0..80] (8000) minus inner hole [20..40,20..40] (400) + external [120..140,10..40] (600)
     // => net = 8200.0, gross = 8600.0 across all 3 pipelines (measure == loops == audit)
     let st = stats_impl(cons_str, "Model", false, None, None).expect("stats_impl");
-    let lp = crate::scene_ir::extract_closed_loops_rs_opts(cons_str, "Model", false, &[], None, 0.0, false, 100)
-        .expect("extract_closed_loops_rs_opts");
+    let lp = crate::scene_ir::extract_closed_loops_with_opts(
+        cons_str,
+        "Model",
+        &crate::scene_ir::LoopExtractOpts {
+            auto_rotate: false,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .expect("extract_closed_loops_with_opts");
     let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
         .expect("audit_doc_filtered");
     assert!((st.total_closed_area.unwrap() - 8200.0).abs() < 1e-3, "stats area={:?}", st.total_closed_area);
@@ -1434,13 +1482,14 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     let eb = ins.extents_bbox.as_ref().unwrap();
     assert!(sb.xmax < 300.0 && eb.xmax > 49_000.0, "sheet={sb:?}, extents={eb:?}");
 
+    let any_text_types = ["ANY_TEXT".to_string()];
     let q = scene_ir::query_scene_entities_rs(
         p_dwg.to_str().unwrap(),
         "Model",
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
         false,
         100,
     )
@@ -1559,7 +1608,11 @@ fn test_phase2_clip_missing_glyphs_bad_coords_cycles_and_preflight() {
     assert!(cins.cycle_refs_count >= 1);
     assert_eq!(cins.warning_counts.get("block_cycle_refs").copied(), Some(cins.cycle_refs_count));
     let cq = scene_ir::query_scene_entities_rs(
-        cyc_dxf.to_str().unwrap(), "Model", None, &[], &[], None, false, 50,
+        cyc_dxf.to_str().unwrap(),
+        "Model",
+        &scene_ir::SceneQueryFilter::default(),
+        false,
+        50,
     )
     .expect("query cycle");
     assert!(cq.cycle_refs_count >= 1);
@@ -1638,10 +1691,7 @@ fn test_phase3_semantics_v11() {
         let q = scene_ir::query_scene_entities_rs(
             p.to_str().unwrap(),
             "Model",
-            None,
-            &[],
-            &[],
-            None,
+            &scene_ir::SceneQueryFilter::default(),
             false,
             100,
         )
@@ -2327,7 +2377,12 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
     // 2. cm drawing ($INSUNITS=5, 0.01 m/cad) with DIMLFAC=10:
     //    (a) No DIMPOST -> None (dimlfac_scale_or_unit_ambiguous)
     let s_none = vec![mk_sample(10.0, "", None); 3];
-    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_none, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_none,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(src, "uncalibrated");
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
@@ -2335,23 +2390,40 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     //    (b) Unit note ALONE (no DIMPOST) -> still None (note cannot decide alone!)
     let warn_mm = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以mm计"]);
-    let (m, cal, _, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_none, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_mm.as_ref(),
+        declared_note_to_m: Some(0.001),
+        samples: &s_none,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     //    (c) DIMPOST="<>mm" alone -> resolved (0.01 m/cad), scale_source="dimpost", confidence="medium"
     let s_mm = vec![mk_sample(10.0, "<>mm", None); 3];
-    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_mm, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.01).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
     assert_eq!(cal.unwrap().confidence, "medium");
 
     //    (d) DIMPOST="<>mm" + corroborating unit note ("图中尺寸单位均以mm计") -> confidence="high"
-    let (m, cal, src, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_mm, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_mm.as_ref(),
+        declared_note_to_m: Some(0.001),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.01).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
@@ -2359,8 +2431,12 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     // 3. inch drawing ($INSUNITS=1, 0.0254 m/cad) with DIMLFAC=1/12 + DIMPOST="<>ft"
     let s_ft = vec![mk_sample(1.0 / 12.0, "<>ft", None); 3];
-    let (m, cal, src, rsn, _) =
-        resolve_m_per_cad(None, None, 1, Some(0.0254), None, None, &s_ft, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 1,
+        header_to_m: Some(0.0254),
+        samples: &s_ft,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.0254).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
@@ -2368,28 +2444,49 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     // 4. Negative Guardrail #1: DIMPOST contradicts $INSUNITS
     //    (a) $INSUNITS=4 (mm), DIMLFAC=10, DIMPOST="<>mm" -> 10*0.001=0.01 != 0.001 -> None
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 4, Some(0.001), None, None, &s_mm, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 4,
+        header_to_m: Some(0.001),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
     assert_eq!(cal.unwrap().confidence, "low");
     //    (b) $INSUNITS=6 (m), DIMLFAC=1, DIMPOST="<>mm" -> 0.001 != 1.0 -> None
     let s_mm_unity = vec![mk_sample(1.0, "<>mm", None); 3];
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 6, Some(1.0), None, None, &s_mm_unity, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 6,
+        header_to_m: Some(1.0),
+        samples: &s_mm_unity,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     // 5. Negative Guardrail #2: DIMPOST prefix-only (`M<>`, `L=<>`) with DIMLFAC=10 -> None
     let s_pref = vec![mk_sample(10.0, "M<>", None); 3];
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_pref, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_pref,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     // 6. Negative Guardrail #3: Unit note contradicts DIMPOST ($INSUNITS=5 cm, DIMLFAC=10, DIMPOST="<>mm", note="单位：m")
     let warn_m = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以m计"]);
-    let (m, cal, _, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_m.as_ref(), Some(1.0), &s_mm, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_m.as_ref(),
+        declared_note_to_m: Some(1.0),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_unit_note"));
     assert_eq!(cal.unwrap().confidence, "low");
@@ -2481,13 +2578,14 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     );
 
     // 2. query --type ANY_TEXT (NormalizedScene) must have 100% parity with inspect.texts
+    let any_text_types = ["ANY_TEXT".to_string()];
     let q_out = scene_ir::query_scene_entities_rs(
         pstr,
         "Model",
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
         false,
         100,
     )
@@ -3274,13 +3372,14 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
     assert!(!ins.texts.iter().any(|t| t.text == "HIDDEN_FROZEN_TEXT"));
     assert!(ins.texts.iter().any(|t| t.text == "CYC_TEXT"));
 
+    let any_text_types = ["ANY_TEXT".to_string()];
     let q = scene_ir::query_scene_entities_rs(
         pstr,
         "Model",
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
         false,
         500,
     )

@@ -185,6 +185,69 @@ impl SceneSummaryView {
     }
 }
 
+/// Structured read-only report emitted by the title-block domain analyzer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleblockAnalysisReport {
+    pub detected_frame_count: usize,
+    pub headerless_cells_count: usize,
+    pub custom_alias_slots: Vec<String>,
+    pub lexicon_ablation_enabled: bool,
+}
+
+/// Structured read-only report emitted by the AEC domain analyzer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AecAnalysisReport {
+    pub score: f32,
+    pub has_seismic_grade_note: bool,
+    pub has_concrete_grade_note: bool,
+    pub semantic_layers_configured: Vec<String>,
+    pub zero_layer_ratio: f64,
+}
+
+/// Structured read-only report emitted by the MCAD domain analyzer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McadAnalysisReport {
+    pub score: f32,
+    pub has_general_tolerance_note: bool,
+    pub has_untoleranced_dims: bool,
+    pub general_standard_context: Option<String>,
+    pub projection_context: Option<String>,
+}
+
+/// Extensible report payload for third-party / custom [`DomainAnalyzer`] plugins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomDomainReport {
+    pub domain: String,
+    #[serde(default, flatten)]
+    pub metrics: BTreeMap<String, Value>,
+}
+
+/// Object-safe strongly-typed output union for all [`DomainAnalyzer`] plugins.
+///
+/// Serializes with an internal `"domain"` tag matching the wire format of every built-in
+/// domain analyzer while allowing third-party plugins to return [`CustomDomainReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "domain", rename_all = "lowercase")]
+pub enum DomainAnalysisReport {
+    Titleblock(TitleblockAnalysisReport),
+    Aec(AecAnalysisReport),
+    Mcad(McadAnalysisReport),
+    #[serde(untagged)]
+    Custom(CustomDomainReport),
+}
+
+impl DomainAnalysisReport {
+    /// Return the stable domain identifier tag carried by this report.
+    pub fn domain_id(&self) -> &str {
+        match self {
+            Self::Titleblock(_) => "titleblock",
+            Self::Aec(_) => "aec",
+            Self::Mcad(_) => "mcad",
+            Self::Custom(report) => report.domain.as_str(),
+        }
+    }
+}
+
 /// Compile-time zero-copy read-only semantic analyzer plugin trait (L1 -> L2).
 pub trait DomainAnalyzer: Send + Sync {
     /// Stable domain identifier (e.g. `"aec_arch"`, `"aec_struct"`, `"mcad_part"`, `"titleblock"`).
@@ -193,13 +256,14 @@ pub trait DomainAnalyzer: Send + Sync {
     /// Compute geometric posterior confidence in `[0.0, 1.0]` that this domain applies.
     fn auto_detect_score(&self, scene: &SceneSummaryView) -> f32;
 
-    /// Produce read-only domain analysis JSON and optionally push ambiguities into `elicit`.
+    /// Produce a strongly-typed read-only domain analysis report and optionally push
+    /// ambiguities into `elicit`.
     fn analyze(
         &self,
         scene: &SceneSummaryView,
         pack: &RulePack,
         elicit: &mut ElicitationCollector,
-    ) -> Value;
+    ) -> DomainAnalysisReport;
 }
 
 /// Deterministic registry of [`DomainAnalyzer`] plugins.
@@ -279,7 +343,7 @@ impl AnalyzerRegistry {
         scene: &SceneSummaryView,
         pack: &RulePack,
         elicit: &mut ElicitationCollector,
-    ) -> Option<Value> {
+    ) -> Option<DomainAnalysisReport> {
         self.get(domain_id)
             .map(|analyzer| analyzer.analyze(scene, pack, elicit))
     }

@@ -182,6 +182,63 @@ pub(super) fn plan(
     Ok(Some((selected, total)))
 }
 
+/// Grouped count bucket emitted by [`QueryPage::counts_typed`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum QueryCountBucket {
+    ByLayer {
+        layer: String,
+        count: usize,
+    },
+    ByType {
+        #[serde(rename = "type")]
+        entity_type: String,
+        count: usize,
+    },
+    ByBlockName {
+        block_name: String,
+        count: usize,
+    },
+}
+
+/// Strongly-typed response for count-only / grouped queries (`--count-only`, `--group-by`).
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryCountsOutput {
+    pub ok: bool,
+    pub snapshot_version: Option<String>,
+    pub active_layout: String,
+    pub total: usize,
+    pub count_only: bool,
+    pub scope: &'static str,
+    pub truncated: bool,
+    pub degraded: bool,
+    pub degraded_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<QueryCountBucket>>,
+}
+
+/// Options bundle for [`QueryPage::counts_typed`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueryCountsOpts<'a> {
+    pub auto_rotate: bool,
+    pub filter: SceneQueryFilter<'a>,
+    pub instances: bool,
+    pub group_by: Option<&'a str>,
+}
+
+impl Default for QueryCountsOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            filter: SceneQueryFilter::default(),
+            instances: false,
+            group_by: None,
+        }
+    }
+}
+
 /// Own the snapshot while the serializer borrows the selected rows.
 pub struct QueryPage<'a> {
     pub(super) scene: Arc<NormalizedScene>,
@@ -195,31 +252,30 @@ pub struct QueryPage<'a> {
 }
 
 impl<'a> QueryPage<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn load(
+    pub fn load_with_opts(
         file: &str,
         layout: &str,
         rotate: bool,
-        bbox: Option<[f64; 4]>,
-        layers: &'a [String],
-        types: &'a [String],
-        block: Option<&'a str>,
-        text: Option<(&'a str, bool)>,
+        filter: &SceneQueryFilter<'a>,
+        cursor: PageCursor,
         instances: bool,
-        offset: usize,
-        limit: usize,
     ) -> Result<Self, String> {
         let request = Request {
             instances,
-            offset,
-            limit,
+            offset: cursor.offset,
+            limit: cursor.limit,
         };
+        let bbox = filter.bbox;
+        let layers = filter.layers;
+        let types = filter.etypes;
+        let block = filter.block_name;
+        let text = filter.text_filter;
         let can_page = bbox.is_none()
             && layers.is_empty()
             && types.is_empty()
             && block.is_none()
             && text.is_none()
-            && (limit > 0 || offset == usize::MAX);
+            && (cursor.limit > 0 || cursor.offset == usize::MAX);
         let window = QueryWindow {
             instances,
             bounds: bbox
@@ -246,6 +302,37 @@ impl<'a> QueryPage<'a> {
             block,
             text,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        file: &str,
+        layout: &str,
+        rotate: bool,
+        bbox: Option<[f64; 4]>,
+        layers: &'a [String],
+        types: &'a [String],
+        block: Option<&'a str>,
+        text: Option<(&'a str, bool)>,
+        instances: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Self, String> {
+        Self::load_with_opts(
+            file,
+            layout,
+            rotate,
+            &SceneQueryFilter {
+                bbox,
+                layers,
+                etypes: types,
+                block_name: block,
+                text_filter: text,
+                include_occluded: false,
+            },
+            PageCursor::new(offset, limit),
+            instances,
+        )
     }
 
     fn offset(&self) -> usize {
@@ -277,42 +364,39 @@ impl<'a> QueryPage<'a> {
         })
     }
 
-    /// Reuse the row filters, but do not build, rank or serialize matching rows.
-    #[allow(clippy::too_many_arguments)]
-    pub fn counts(
+    /// Strongly-typed count-only / grouped query reusing row filters without building or
+    /// ranking serialized entity rows.
+    pub fn counts_typed(
         file: &str,
         layout: &str,
-        rotate: bool,
-        bbox: Option<[f64; 4]>,
-        layers: &'a [String],
-        types: &'a [String],
-        block: Option<&'a str>,
-        instances: bool,
-        occluded: bool,
-        group: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
+        opts: &QueryCountsOpts<'_>,
+    ) -> Result<QueryCountsOutput, crate::CadError> {
+        let group = opts.group_by;
         if layout.eq_ignore_ascii_case("all")
             || !matches!(group, None | Some("layer" | "block_name" | "type"))
         {
-            return Err(
-                "InvalidArgs: counts require one layout and group_by layer, type or block_name"
-                    .into(),
-            );
+            return Err(crate::CadError::invalid_args(
+                "counts require one layout and group_by layer, type or block_name",
+            ));
         }
+        let instances = opts.instances;
         // Only ungrouped counts may skip entire grids using the page planner.
         let offset = if group.is_none() { usize::MAX } else { 0 };
-        let page = Self::load(
+        let load_filter = SceneQueryFilter {
+            bbox: opts.filter.bbox,
+            layers: opts.filter.layers,
+            etypes: if instances { &[] } else { opts.filter.etypes },
+            block_name: opts.filter.block_name,
+            text_filter: None,
+            include_occluded: opts.filter.include_occluded,
+        };
+        let page = QueryPage::load_with_opts(
             file,
             layout,
-            rotate,
-            bbox,
-            layers,
-            if instances { &[] } else { types },
-            block,
-            None,
+            opts.auto_rotate,
+            &load_filter,
+            PageCursor::new(offset, 0),
             instances,
-            offset,
-            0,
         )?;
         let scene = &page.scene;
         let mut groups = BTreeMap::<&str, usize>::new();
@@ -321,11 +405,10 @@ impl<'a> QueryPage<'a> {
         } else if instances {
             block_instance_page(
                 scene,
-                block,
-                bbox,
-                layers,
-                usize::MAX,
-                0,
+                opts.filter.block_name,
+                opts.filter.bbox,
+                opts.filter.layers,
+                PageCursor::new(usize::MAX, 0),
                 |e| {
                     if let Some(field) = group {
                         let key = match field {
@@ -340,16 +423,14 @@ impl<'a> QueryPage<'a> {
             )
             .total
         } else {
+            let entity_filter = SceneQueryFilter {
+                text_filter: None,
+                ..opts.filter
+            };
             entity_page(
                 scene,
-                bbox,
-                layers,
-                types,
-                block,
-                None,
-                occluded,
-                usize::MAX,
-                0,
+                &entity_filter,
+                PageCursor::new(usize::MAX, 0),
                 |e| {
                     if let Some(field) = group {
                         *groups
@@ -362,18 +443,77 @@ impl<'a> QueryPage<'a> {
             .total
         };
         let reasons = query_input_reasons(scene);
-        let mut out = serde_json::json!({"ok":true,"snapshot_version":scene.doc_id(),
-            "active_layout":scene.active_layout,"total":total,"count_only":true,
-            "scope":if instances {"instances"} else {"entities"},"truncated":scene.truncated,
-            "degraded":!reasons.is_empty(),"degraded_reasons":reasons});
-        if let Some(field) = group {
-            out["group_by"] = serde_json::json!(field);
-            out["groups"] = groups
-                .into_iter()
-                .map(|(key, count)| serde_json::json!({(field):key,"count":count}))
-                .collect();
-        }
-        Ok(out)
+        let (group_by, group_rows) = match group {
+            Some(field) => {
+                let buckets = groups
+                    .into_iter()
+                    .map(|(key, count)| match field {
+                        "layer" => QueryCountBucket::ByLayer {
+                            layer: key.to_string(),
+                            count,
+                        },
+                        "type" => QueryCountBucket::ByType {
+                            entity_type: key.to_string(),
+                            count,
+                        },
+                        _ => QueryCountBucket::ByBlockName {
+                            block_name: key.to_string(),
+                            count,
+                        },
+                    })
+                    .collect();
+                (Some(field.to_string()), Some(buckets))
+            }
+            None => (None, None),
+        };
+        Ok(QueryCountsOutput {
+            ok: true,
+            snapshot_version: scene.doc_id().map(str::to_owned),
+            active_layout: scene.active_layout.clone(),
+            total,
+            count_only: true,
+            scope: if instances { "instances" } else { "entities" },
+            truncated: scene.truncated,
+            degraded: !reasons.is_empty(),
+            degraded_reasons: reasons,
+            group_by,
+            groups: group_rows,
+        })
+    }
+
+    /// Reuse the row filters, but do not build, rank or serialize matching rows.
+    /// Compatibility JSON-Value wrapper delegating to [`QueryPage::counts_typed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn counts(
+        file: &str,
+        layout: &str,
+        rotate: bool,
+        bbox: Option<[f64; 4]>,
+        layers: &'a [String],
+        types: &'a [String],
+        block: Option<&'a str>,
+        instances: bool,
+        occluded: bool,
+        group: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let typed = QueryPage::counts_typed(
+            file,
+            layout,
+            &QueryCountsOpts {
+                auto_rotate: rotate,
+                filter: SceneQueryFilter {
+                    bbox,
+                    layers,
+                    etypes: types,
+                    block_name: block,
+                    text_filter: None,
+                    include_occluded: occluded,
+                },
+                instances,
+                group_by: group,
+            },
+        )?;
+        serde_json::to_value(typed).map_err(|e| e.to_string())
     }
 
     pub(super) fn entity_rows<'b, R>(
@@ -384,16 +524,18 @@ impl<'a> QueryPage<'a> {
         if self.request.instances {
             return Err("InvalidArgs: expected entity query".into());
         }
+        let filter = SceneQueryFilter {
+            bbox: self.bbox,
+            layers: self.layers,
+            etypes: self.types,
+            block_name: self.block,
+            text_filter: self.text,
+            include_occluded: occluded,
+        };
         let mut page = entity_page(
             &self.scene,
-            self.bbox,
-            self.layers,
-            self.types,
-            self.block,
-            self.text,
-            occluded,
-            self.offset(),
-            self.request.limit,
+            &filter,
+            PageCursor::new(self.offset(), self.request.limit),
             |_| {},
             project,
         )?;
@@ -421,8 +563,7 @@ impl<'a> QueryPage<'a> {
             self.block,
             self.bbox,
             self.layers,
-            self.offset(),
-            self.request.limit,
+            PageCursor::new(self.offset(), self.request.limit),
             |_| {},
             project,
         );

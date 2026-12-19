@@ -9,7 +9,7 @@ use cad_kernel::expander::{
 use cad_kernel::transform::Mat4;
 use std::collections::HashSet;
 
-use super::context::{mat2d_to_array, DocViewContext, EntityRow, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, EntityRow, ExtractionAccum, Rotation2D};
 use super::entity_extract::{
     extract_attrib_entity, extract_block_const_attdef, extract_block_proxy_or_tarch,
     extract_mtext_entity, extract_multileader_text, extract_text_entity, extract_tolerance_text,
@@ -219,7 +219,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         if let Some(item) = build_dim_item_rs(
             self.ctx.doc,
             d,
-            mat2d_to_array(mat),
+            mat,
             sc,
             self.ctx.rotation.do_rot,
             self.ctx.rotation.cos_a,
@@ -405,7 +405,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     e,
                     &h_hex_str,
                     &ly,
-                    mat2d_to_array(mat),
+                    mat,
                     self.ctx.rotation.do_rot,
                     self.ctx.rotation.cos_a,
                     self.ctx.rotation.sin_a,
@@ -659,7 +659,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                         if let Some(item) = build_dim_item_rs(
                             self.ctx.doc,
                             d,
-                            mat2d_to_array(mat),
+                            mat,
                             mat.scale_est(),
                             false,
                             1.0,

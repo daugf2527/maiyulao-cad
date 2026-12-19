@@ -197,30 +197,29 @@ impl<'a> PreparedLayout<'a> {
             if need_bbox {
                 if let Some(ins) = cad_kernel::as_insert(e) {
                     if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                        let rot = Rotation2D { do_rot, cos_a, sin_a };
                         if let Some(att_bb) = xref_insert_attrib_only_bbox(
                             doc,
                             ins,
                             &layer_states,
                             &xclip_index,
                             &anno,
-                            cos_a,
-                            sin_a,
-                            do_rot,
+                            rot,
                         ) {
                             boxes.push(att_bb);
                             box_is_text.push(false);
                         }
                         let mut xboxes = Vec::new();
                         collect_prepared_xref_insert_boxes(
-                            doc,
-                            Some(&xclip_index),
+                            &XrefBoxWalk {
+                                parent_doc: doc,
+                                parent_xclip_index: Some(&xclip_index),
+                                xref_map: &prepared_xref_boxes,
+                                rot,
+                            },
                             ins,
-                            &prepared_xref_boxes,
                             anno.embedded(),
                             &[],
-                            cos_a,
-                            sin_a,
-                            do_rot,
                             0,
                             &mut xboxes,
                         );
@@ -245,15 +244,15 @@ impl<'a> PreparedLayout<'a> {
             append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes, &mut box_is_text);
             if visible_entities <= 4 {
                 expand_sparse_inserts_into_boxes(
-                    doc,
+                    &BboxScanCtx {
+                        doc,
+                        layer_states: &layer_states,
+                        xclip_index: &xclip_index,
+                        blk_bboxes: &blk_bboxes,
+                        xref_names_lower: &xref_names_lower,
+                        rot: Rotation2D { do_rot, cos_a, sin_a },
+                    },
                     &ordered_ents,
-                    &layer_states,
-                    &xclip_index,
-                    &xref_names_lower,
-                    cos_a,
-                    sin_a,
-                    do_rot,
-                    &blk_bboxes,
                     &mut boxes,
                     &mut box_is_text,
                 );
@@ -370,20 +369,53 @@ fn append_ps_viewport_boxes(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_sparse_inserts_into_boxes(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    xclip_index: &crate::scene_ir::XClipIndex,
-    xref_names_lower: &HashSet<String>,
+#[derive(Clone, Copy)]
+struct Rotation2D {
+    do_rot: bool,
     cos_a: f64,
     sin_a: f64,
-    do_rot: bool,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+}
+
+impl Rotation2D {
+    const IDENTITY: Self = Self {
+        do_rot: false,
+        cos_a: 1.0,
+        sin_a: 0.0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct BboxScanCtx<'a> {
+    doc: &'a CadDocument,
+    layer_states: &'a HashMap<String, LayerState>,
+    xclip_index: &'a crate::scene_ir::XClipIndex,
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    xref_names_lower: &'a HashSet<String>,
+    rot: Rotation2D,
+}
+
+#[derive(Clone, Copy)]
+struct XrefBoxWalk<'a, 'b> {
+    parent_doc: &'a CadDocument,
+    parent_xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+    xref_map: &'a HashMap<String, PreparedXrefBboxNode<'b>>,
+    rot: Rotation2D,
+}
+
+fn expand_sparse_inserts_into_boxes(
+    ctx: &BboxScanCtx<'_>,
+    ents: &[&EntityType],
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
 ) {
+    let BboxScanCtx {
+        doc,
+        layer_states,
+        xclip_index,
+        blk_bboxes,
+        xref_names_lower,
+        rot: Rotation2D { do_rot, cos_a, sin_a },
+    } = *ctx;
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -524,30 +556,29 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                             }
                         }
                     }
+                    let rot = Rotation2D { do_rot, cos_a, sin_a };
                     if let Some(att_bb) = xref_insert_attrib_only_bbox(
                         doc,
                         ins,
                         layer_states,
                         xclip_index,
                         &anno,
-                        cos_a,
-                        sin_a,
-                        do_rot,
+                        rot,
                     ) {
                         boxes.push(att_bb);
                         box_is_text.push(false);
                     }
                     let mut xboxes = Vec::new();
                     collect_prepared_xref_insert_boxes(
-                        doc,
-                        Some(xclip_index),
+                        &XrefBoxWalk {
+                            parent_doc: doc,
+                            parent_xclip_index: Some(xclip_index),
+                            xref_map: &prepared_xref_boxes,
+                            rot,
+                        },
                         ins,
-                        &prepared_xref_boxes,
                         anno.embedded(),
                         &[],
-                        cos_a,
-                        sin_a,
-                        do_rot,
                         0,
                         &mut xboxes,
                     );
@@ -562,15 +593,15 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
     if visible_entities <= 4 {
         expand_sparse_inserts_into_boxes(
-            doc,
+            &BboxScanCtx {
+                doc,
+                layer_states,
+                xclip_index,
+                blk_bboxes,
+                xref_names_lower: &xref_names_lower,
+                rot: Rotation2D { do_rot, cos_a, sin_a },
+            },
             ents,
-            layer_states,
-            xclip_index,
-            &xref_names_lower,
-            cos_a,
-            sin_a,
-            do_rot,
-            blk_bboxes,
             boxes,
             box_is_text,
         );
@@ -597,17 +628,15 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     res_opt
 }
 
-#[allow(clippy::too_many_arguments)]
 fn xref_insert_attrib_only_bbox(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: &crate::scene_ir::XClipIndex,
     anno: &crate::scene_ir::SceneMat2D,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
+    rot: Rotation2D,
 ) -> Option<(f64, f64, f64, f64)> {
+    let Rotation2D { do_rot, cos_a, sin_a } = rot;
     if ins.attributes.is_empty() {
         return None;
     }
@@ -771,20 +800,21 @@ impl<'a> PreparedXrefBboxNode<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_prepared_xref_insert_boxes(
-    parent_doc: &CadDocument,
-    parent_xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    walk: &XrefBoxWalk<'_, '_>,
     ins: &acadrust::entities::Insert,
-    xref_map: &HashMap<String, PreparedXrefBboxNode<'_>>,
     parent_mat: Mat4,
     clips: &[crate::scene_ir::ActiveClip],
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
     depth: usize,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
+    let XrefBoxWalk {
+        parent_doc,
+        parent_xclip_index,
+        xref_map,
+        rot,
+    } = *walk;
+    let Rotation2D { do_rot, cos_a, sin_a } = rot;
     // Resolved XREFs already have a canonical file cycle guard.
     // Each level uses a different document's block names.
     if crate::check_block_expand(depth, &ins.block_name, &[]) != crate::BlockExpandGuard::Allow {
@@ -855,9 +885,7 @@ fn collect_prepared_xref_insert_boxes(
                         &node.eff_layer_states,
                         &node.xclip_index,
                         &crate::scene_ir::SceneMat2D::identity(),
-                        1.0,
-                        0.0,
-                        false,
+                        Rotation2D::IDENTITY,
                     ) {
                         let corners = [
                             (att_bb.0, att_bb.1),
@@ -879,15 +907,15 @@ fn collect_prepared_xref_insert_boxes(
                         }
                     }
                     collect_prepared_xref_insert_boxes(
-                        &node.xref.doc,
-                        Some(&node.xclip_index),
+                        &XrefBoxWalk {
+                            parent_doc: &node.xref.doc,
+                            parent_xclip_index: Some(&node.xclip_index),
+                            xref_map: &node.children,
+                            rot,
+                        },
                         sub_ins,
-                        &node.children,
                         x_mat,
                         &next_clips,
-                        cos_a,
-                        sin_a,
-                        do_rot,
                         depth + 1,
                         out,
                     );
@@ -1208,6 +1236,46 @@ struct RichBuildCtx<'a> {
     raster_decoded_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PolylineStyle<'a> {
+    style_id: StyleId,
+    lt_name: &'a str,
+    ent_ltscale: f64,
+    width_mul: f32,
+    constant_width_world: f64,
+    clip_id: Option<u32>,
+}
+
+impl<'a> PolylineStyle<'a> {
+    #[inline]
+    fn new(style_id: StyleId, lt_name: &'a str, ent_ltscale: f64, clip_id: Option<u32>) -> Self {
+        Self {
+            style_id,
+            lt_name,
+            ent_ltscale,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            clip_id,
+        }
+    }
+
+    #[inline]
+    fn with_constant_width(mut self, constant_width_world: f64) -> Self {
+        self.constant_width_world = constant_width_world;
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalkCtx<'a> {
+    mat: &'a Mat4,
+    parent_color: ResolvedColor,
+    parent_lt: &'a str,
+    parent_layer: &'a str,
+    clip_id: Option<u32>,
+    depth: usize,
+}
+
 impl<'a> RichBuildCtx<'a> {
     fn skipped(&self, handle: u64, kind: &str, reason: &str) {
         crate::cad_trace!("render.skip", "path"=>self.trace_path,
@@ -1304,18 +1372,20 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_polyline_with_linetype(
         &mut self,
         pts: Vec<[f64; 2]>,
         closed: bool,
-        style_id: StyleId,
-        lt_name: &str,
-        ent_ltscale: f64,
-        width_mul: f32,
-        constant_width_world: f64,
-        clip_id: Option<u32>,
+        style: PolylineStyle<'_>,
     ) {
+        let PolylineStyle {
+            style_id,
+            lt_name,
+            ent_ltscale,
+            width_mul,
+            constant_width_world,
+            clip_id,
+        } = style;
         if pts.len() < 2 {
             return;
         }
@@ -2151,18 +2221,20 @@ impl<'a> RichBuildCtx<'a> {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn visit_block(
         &mut self,
         bname: &str,
-        mat: &Mat4,
-        parent_color: ResolvedColor,
-        parent_lt: &str,
-        parent_layer: &str,
-        clip_id: Option<u32>,
-        depth: usize,
+        ctx: WalkCtx<'_>,
         stack: &mut Vec<String>,
     ) {
+        let WalkCtx {
+            mat,
+            parent_color,
+            parent_lt,
+            parent_layer,
+            clip_id,
+            depth,
+        } = ctx;
         let skip_block = |reason: &str| {
             crate::cad_trace!("render.block_skip", "path"=>self.trace_path, "reason"=>reason);
         };
@@ -2239,12 +2311,14 @@ impl<'a> RichBuildCtx<'a> {
                         if let Some(xe) = xref.doc.get_entity(h) {
                             self.visit_entity(
                                 xe,
-                                &eff_mat,
-                                parent_color,
-                                parent_lt,
-                                parent_layer,
-                                clip_id,
-                                depth + 1,
+                                WalkCtx {
+                                    mat: &eff_mat,
+                                    parent_color,
+                                    parent_lt,
+                                    parent_layer,
+                                    clip_id,
+                                    depth: depth + 1,
+                                },
                                 &mut child_stack,
                             );
                         } else {
@@ -2292,12 +2366,14 @@ impl<'a> RichBuildCtx<'a> {
             if let Some(be) = self.doc.get_entity(h) {
                 self.visit_entity(
                     be,
-                    &eff_mat,
-                    parent_color,
-                    parent_lt,
-                    parent_layer,
-                    clip_id,
-                    depth + 1,
+                    WalkCtx {
+                        mat: &eff_mat,
+                        parent_color,
+                        parent_lt,
+                        parent_layer,
+                        clip_id,
+                        depth: depth + 1,
+                    },
                     stack,
                 );
             } else {
@@ -2307,21 +2383,15 @@ impl<'a> RichBuildCtx<'a> {
         stack.pop();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn visit_entity(
         &mut self,
         e: &EntityType,
-        mat: &Mat4,
-        parent_color: ResolvedColor,
-        parent_lt: &str,
-        parent_layer: &str,
-        clip_id: Option<u32>,
-        depth: usize,
+        ctx: WalkCtx<'_>,
         stack: &mut Vec<String>,
     ) {
         let start = self.primitives.len();
         let n = self.origins.ranges.len();
-        self.emit_entity(e, mat, parent_color, parent_lt, parent_layer, clip_id, depth, stack);
+        self.emit_entity(e, ctx, stack);
         let end = self.primitives.len();
         crate::cad_trace!("render.visit", "handle"=>format!("{:X}", e.common().handle.value()),
             "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
@@ -2333,18 +2403,20 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_entity(
         &mut self,
         e: &EntityType,
-        mat: &Mat4,
-        parent_color: ResolvedColor,
-        parent_lt: &str,
-        parent_layer: &str,
-        clip_id: Option<u32>,
-        depth: usize,
+        ctx: WalkCtx<'_>,
         stack: &mut Vec<String>,
     ) {
+        let WalkCtx {
+            mat,
+            parent_color,
+            parent_lt,
+            parent_layer,
+            clip_id,
+            depth,
+        } = ctx;
         let c = e.common();
         if c.invisible {
             return self.skip_entity(e, "entity_hidden");
@@ -2750,12 +2822,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     vec![line.start, line.end],
                     false,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             EntityType::LwPolyline(lp) => {
@@ -2814,12 +2881,8 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     world_pts,
                     lp.is_closed,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    cw_world,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
+                        .with_constant_width(cw_world),
                 );
             }
             EntityType::Polyline2D(p) => {
@@ -2834,12 +2897,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     wpts,
                     spec.closed,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             EntityType::Polyline3D(p) => {
@@ -2849,12 +2907,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     poly.points,
                     poly.closed,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             EntityType::Polyline(p) => {
@@ -2872,12 +2925,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     wpts,
                     p.flags.is_closed(),
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             EntityType::Spline(sp) => {
@@ -2894,12 +2942,7 @@ impl<'a> RichBuildCtx<'a> {
                             self.emit_polyline_with_linetype(
                                 wpts,
                                 closed,
-                                style_id,
-                                lt_name,
-                                c.linetype_scale,
-                                1.0,
-                                0.0,
-                                clip_id,
+                                PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                             );
                         }
                     }
@@ -2911,12 +2954,14 @@ impl<'a> RichBuildCtx<'a> {
                     for sub in &exploded {
                         self.visit_entity(
                             sub,
-                            &world,
-                            eff_color,
-                            lt_name,
-                            eff_layer,
-                            clip_id,
-                            depth + 1,
+                            WalkCtx {
+                                mat: &world,
+                                parent_color: eff_color,
+                                parent_lt: lt_name,
+                                parent_layer: eff_layer,
+                                clip_id,
+                                depth: depth + 1,
+                            },
                             stack,
                         );
                     }
@@ -2932,12 +2977,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.emit_polyline_with_linetype(
                         wpts,
                         (ml.flags.bits() & 2) != 0,
-                        style_id,
-                        lt_name,
-                        c.linetype_scale,
-                        1.0,
-                        0.0,
-                        clip_id,
+                        PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                     );
                 }
             }
@@ -2988,12 +3028,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.emit_polyline_with_linetype(
                         pts,
                         true,
-                        style_id,
-                        lt_name,
-                        c.linetype_scale,
-                        1.0,
-                        0.0,
-                        clip_id,
+                        PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                     );
                 }
             }
@@ -3012,12 +3047,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     pts,
                     ex.is_closed,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             EntityType::Ellipse(el) => {
@@ -3031,12 +3061,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_polyline_with_linetype(
                     pts,
                     ex.is_closed,
-                    style_id,
-                    lt_name,
-                    c.linetype_scale,
-                    1.0,
-                    0.0,
-                    clip_id,
+                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
             _ => {}
@@ -3541,12 +3566,14 @@ impl<'a> RichBuildCtx<'a> {
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
-                        &world,
-                        eff_color,
-                        &lt_name,
-                        eff_layer,
-                        clip_id,
-                        depth,
+                        WalkCtx {
+                            mat: &world,
+                            parent_color: eff_color,
+                            parent_lt: &lt_name,
+                            parent_layer: eff_layer,
+                            clip_id,
+                            depth,
+                        },
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
@@ -3557,12 +3584,14 @@ impl<'a> RichBuildCtx<'a> {
                         for sub in &exploded {
                             self.visit_entity(
                                 sub,
-                                &world,
-                                eff_color,
-                                &lt_name,
-                                eff_layer,
-                                clip_id,
-                                depth,
+                                WalkCtx {
+                                    mat: &world,
+                                    parent_color: eff_color,
+                                    parent_lt: &lt_name,
+                                    parent_layer: eff_layer,
+                                    clip_id,
+                                    depth,
+                                },
                                 stack,
                             );
                         }
@@ -3627,12 +3656,14 @@ impl<'a> RichBuildCtx<'a> {
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         &tb.block_name,
-                        &tmat,
-                        eff_color,
-                        &lt_name,
-                        eff_layer,
-                        clip_id,
-                        depth,
+                        WalkCtx {
+                            mat: &tmat,
+                            parent_color: eff_color,
+                            parent_lt: &lt_name,
+                            parent_layer: eff_layer,
+                            clip_id,
+                            depth,
+                        },
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
@@ -4452,12 +4483,14 @@ impl<'a> RichBuildCtx<'a> {
                     }
                     self.visit_block(
                         &ins.block_name,
-                        &sub_mat,
-                        eff_color,
-                        &lt_name,
-                        eff_layer,
-                        child_clip,
-                        depth,
+                        WalkCtx {
+                            mat: &sub_mat,
+                            parent_color: eff_color,
+                            parent_lt: &lt_name,
+                            parent_layer: eff_layer,
+                            clip_id: child_clip,
+                            depth,
+                        },
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
@@ -4746,12 +4779,7 @@ impl<'a> RichBuildCtx<'a> {
                             self.emit_polyline_with_linetype(
                                 wpts,
                                 false,
-                                style_id,
-                                &lt_name,
-                                c.linetype_scale,
-                                1.0,
-                                0.0,
-                                clip_id,
+                                PolylineStyle::new(style_id, &lt_name, c.linetype_scale, clip_id),
                             );
                         }
                     }
@@ -4760,12 +4788,14 @@ impl<'a> RichBuildCtx<'a> {
                     for sub in e.explode().into_iter().take(4096) {
                         self.visit_entity(
                             &sub,
-                            &world,
-                            eff_color,
-                            &lt_name,
-                            eff_layer,
-                            clip_id,
-                            depth + 1,
+                            WalkCtx {
+                                mat: &world,
+                                parent_color: eff_color,
+                                parent_lt: &lt_name,
+                                parent_layer: eff_layer,
+                                clip_id,
+                                depth: depth + 1,
+                            },
                             stack,
                         );
                     }

@@ -1453,7 +1453,7 @@ impl<'a> ModelClipTotals<'a> {
         scale: f64,
         area_certainty: Option<super::AreaCertainty>,
         incomplete: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<ModelClipReport, String> {
         let length = self.length * scale;
         let issue = if incomplete || self.scene.truncated {
             Some("incomplete_scene")
@@ -1462,22 +1462,30 @@ impl<'a> ModelClipTotals<'a> {
         } else {
             self.issue
         };
-        let mut result = json!({
-            "scope":"selected_model_xy_after_xclip", "method":"i_overlay_i64",
-            "clipped_entities":self.count, "sampled_entities":self.sampled,
-            "total_linear_length":issue.is_none().then(||crate::round_sig12(length)),
-            "length_unavailable_reason":issue,"total_net_area":null,"error_bound":null,
-        });
+        let mut result = ModelClipReport {
+            scope: "selected_model_xy_after_xclip",
+            method: "i_overlay_i64",
+            clipped_entities: self.count,
+            sampled_entities: self.sampled,
+            total_linear_length: issue.is_none().then(|| crate::round_sig12(length)),
+            length_unavailable_reason: issue,
+            total_net_area: None,
+            error_bound: None,
+            area_certainty: None,
+            area_scope_count: None,
+            area_policy: None,
+            area_unavailable_reason: None,
+        };
         crate::cache_version::check_cancelled()?;
         let reason = match (area_certainty, area) {
             _ if incomplete || self.scene.truncated => "incomplete_scene",
             (Some(base), Some(Ok(view))) if base.is_reliable() => {
                 let scaled = view.net * scale * scale;
                 if scaled.is_finite() {
-                    result["total_net_area"] = json!(crate::round_sig12(scaled));
-                    result["area_certainty"] = json!(base.combine(view.certainty));
-                    result["area_scope_count"] = json!(view.scopes);
-                    result["area_policy"] = json!("selected_loops_union_after_per_scope_clipping");
+                    result.total_net_area = Some(crate::round_sig12(scaled));
+                    result.area_certainty = Some(base.combine(view.certainty));
+                    result.area_scope_count = Some(view.scopes);
+                    result.area_policy = Some("selected_loops_union_after_per_scope_clipping");
                     return Ok(result);
                 }
                 "invalid_scaled_area"
@@ -1485,9 +1493,68 @@ impl<'a> ModelClipTotals<'a> {
             (_, Some(Err(reason))) => reason,
             _ => "incomplete_area",
         };
-        result["area_unavailable_reason"] = json!(reason);
+        result.area_unavailable_reason = Some(reason);
         Ok(result)
     }
+
+    pub(crate) fn finish_lengths_only(
+        self,
+        scale: f64,
+        incomplete: bool,
+    ) -> Result<ModelClipLengthReport, String> {
+        let length = self.length * scale;
+        let issue = if incomplete || self.scene.truncated {
+            Some("incomplete_scene")
+        } else if !length.is_finite() {
+            Some("invalid_scaled_length")
+        } else {
+            self.issue
+        };
+        crate::cache_version::check_cancelled()?;
+        Ok(ModelClipLengthReport {
+            scope: "selected_model_xy_after_xclip",
+            method: "i_overlay_i64",
+            clipped_entities: self.count,
+            sampled_entities: self.sampled,
+            total_linear_length: issue.is_none().then(|| crate::round_sig12(length)),
+            length_unavailable_reason: issue,
+            error_bound: None,
+        })
+    }
+}
+
+/// Strongly-typed post-XCLIP measurement report for full `measure`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelClipReport {
+    pub scope: &'static str,
+    pub method: &'static str,
+    pub clipped_entities: usize,
+    pub sampled_entities: usize,
+    pub total_linear_length: Option<f64>,
+    pub length_unavailable_reason: Option<&'static str>,
+    pub total_net_area: Option<f64>,
+    pub error_bound: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_certainty: Option<super::AreaCertainty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_scope_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_policy: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_unavailable_reason: Option<&'static str>,
+}
+
+/// Strongly-typed post-XCLIP linear-only report for `measure --only lengths`
+/// (omits all area fields by construction).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelClipLengthReport {
+    pub scope: &'static str,
+    pub method: &'static str,
+    pub clipped_entities: usize,
+    pub sampled_entities: usize,
+    pub total_linear_length: Option<f64>,
+    pub length_unavailable_reason: Option<&'static str>,
+    pub error_bound: Option<f64>,
 }
 
 fn highlightable(e: &SceneEntity) -> bool {

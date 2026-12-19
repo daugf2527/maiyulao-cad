@@ -7,6 +7,7 @@ use crate::decode_ctx;
 use crate::dimensions_scale::{DimItem, GeomAnchorEntry, NativeTableItem};
 use crate::geometry_core::{compute_block_bboxes_with_xclip, TextItem};
 use crate::render;
+#[cfg(test)]
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::build_text_style_map;
 use crate::{build_layer_states, rot_xy, LayerState};
@@ -69,8 +70,9 @@ impl Rotation2D {
     }
 }
 
-/// Convert `SceneMat2D` to `[f64; 6]` only when crossing legacy helper boundaries
-/// (`build_dim_item_rs`, `push_geom_anchors_for_entity`).
+/// Convert `SceneMat2D` to `[f64; 6]` (retained for unit tests in `inspect_engine.rs` only;
+/// all production callers pass `KernelMat2D` directly).
+#[cfg(test)]
 #[inline]
 pub(crate) fn mat2d_to_array(m: SceneMat2D) -> [f64; 6] {
     m.to_array()

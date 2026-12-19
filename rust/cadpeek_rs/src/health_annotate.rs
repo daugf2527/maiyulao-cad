@@ -23,7 +23,7 @@ use std::path::Path;
 
 pub use crate::writeback::sanitize_doc_for_dwg_write;
 use crate::writeback::{
-    enforce_writeback_publication_gate, prepare_document_for_write, publish_document_checked,
+    enforce_writeback_publication_gate, prepare_document_for_write, publish_document_checked_typed,
     same_review, same_target_path, verify_doc_settings, writeback_fidelity_report,
     PreflightOptions, PublishMode, SourceGuard,
 };
@@ -1101,6 +1101,30 @@ pub fn annotate_review_dxf_rs(
     )
 }
 
+/// Structured options bundle for [`annotate_review_dxf_typed`].
+#[derive(Debug, Clone, Copy)]
+pub struct AnnotateReviewOpts<'a> {
+    pub include_audit_anomalies: bool,
+    pub layer_name: Option<&'a str>,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub allow_lossy_dwg: bool,
+    pub strict_lossless: bool,
+}
+
+impl Default for AnnotateReviewOpts<'_> {
+    fn default() -> Self {
+        Self {
+            include_audit_anomalies: false,
+            layer_name: None,
+            layout: "auto",
+            auto_rotate: true,
+            allow_lossy_dwg: false,
+            strict_lossless: false,
+        }
+    }
+}
+
 /// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
 /// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
 ///
@@ -1116,40 +1140,20 @@ pub fn annotate_review_dxf_with_opts(
     layout: &str,
     auto_rotate: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
-    annotate_review_dxf_with_full_opts(
+    annotate_review_dxf_typed(
         input_path,
         out_dxf_path,
         notes,
-        include_audit_anomalies,
-        layer_name,
-        layout,
-        auto_rotate,
-        false,
+        &AnnotateReviewOpts {
+            include_audit_anomalies,
+            layer_name,
+            layout,
+            auto_rotate,
+            allow_lossy_dwg: false,
+            strict_lossless: false,
+        },
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn annotate_review_dxf_with_full_opts(
-    input_path: &str,
-    out_dxf_path: &str,
-    notes: &[ReviewAnnotation],
-    include_audit_anomalies: bool,
-    layer_name: Option<&str>,
-    layout: &str,
-    auto_rotate: bool,
-    allow_lossy_dwg: bool,
-) -> Result<AnnotateReviewOutcome, String> {
-    annotate_review_dxf_with_strict_opts(
-        input_path,
-        out_dxf_path,
-        notes,
-        include_audit_anomalies,
-        layer_name,
-        layout,
-        auto_rotate,
-        allow_lossy_dwg,
-        false,
-    )
+    .map_err(String::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,22 +1168,53 @@ pub fn annotate_review_dxf_with_strict_opts(
     allow_lossy_dwg: bool,
     strict_lossless: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
+    annotate_review_dxf_typed(
+        input_path,
+        out_dxf_path,
+        notes,
+        &AnnotateReviewOpts {
+            include_audit_anomalies,
+            layer_name,
+            layout,
+            auto_rotate,
+            allow_lossy_dwg,
+            strict_lossless,
+        },
+    )
+    .map_err(String::from)
+}
+
+/// Strongly-typed core implementation of AI revision-cloud annotation writeback.
+pub fn annotate_review_dxf_typed(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
+    let AnnotateReviewOpts {
+        include_audit_anomalies,
+        layer_name,
+        layout,
+        auto_rotate,
+        allow_lossy_dwg,
+        strict_lossless,
+    } = *opts;
     if strict_lossless && allow_lossy_dwg {
-        return Err(
-            "LOSSY_WRITE_REFUSED: strict_lossless cannot be combined with allow_lossy_dwg"
-                .to_string(),
-        );
+        return Err(crate::CadError::lossy_write_refused(
+            "strict_lossless cannot be combined with allow_lossy_dwg",
+        ));
     }
     if out_dxf_path.trim().is_empty() {
-        return Err("Output DXF path must not be empty".to_string());
+        return Err(crate::CadError::runtime(
+            "Output DXF path must not be empty",
+        ));
     }
     let in_p = Path::new(input_path);
     let out_p = Path::new(out_dxf_path);
     if same_target_path(in_p, out_p) {
-        return Err(
-            "Refusing to overwrite original CAD file; specify a distinct output .dxf path"
-                .to_string(),
-        );
+        return Err(crate::CadError::runtime(
+            "Refusing to overwrite original CAD file; specify a distinct output .dxf path",
+        ));
     }
 
     let is_dwg_out = out_p
@@ -1350,7 +1385,7 @@ pub fn annotate_review_dxf_with_strict_opts(
 
     let target_layout = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(in_p))
         .decode_text(&raw_layout, "");
-    publish_document_checked(
+    publish_document_checked_typed(
         out_p,
         is_dwg_out,
         PublishMode::Replace,
@@ -1403,29 +1438,31 @@ pub fn annotate_review_dxf_with_strict_opts(
             )
         },
     )
-    .map_err(|e| {
-        if e.starts_with("LOSSY_WRITE_REFUSED:") {
-            e
-        } else if strict_lossless
-            && (e.starts_with("DWG writer")
-                || e.starts_with("DXF writer")
-                || e.starts_with("Readback")
-                || e.starts_with("Review ")
-                || e.starts_with("Annotated layout")
-                || e.starts_with("Annotation readback"))
-        {
-            format!("LOSSY_WRITE_REFUSED: {e}")
-        } else if is_dwg_out
-            && !allow_lossy_dwg
-            && (e.starts_with("DWG writer")
-                || e.starts_with("Readback")
-                || e.starts_with("Review ")
-                || e.starts_with("Annotated layout")
-                || e.starts_with("Annotation readback"))
-        {
-            format!("LOSSY_DWG_WRITE_REFUSED: {e}")
-        } else {
-            e
+    .map_err(|e| match e {
+        crate::CadError::LossyWriteRefused(_) => e,
+        other => {
+            let msg = other.to_string();
+            if strict_lossless
+                && (msg.starts_with("DWG writer")
+                    || msg.starts_with("DXF writer")
+                    || msg.starts_with("Readback")
+                    || msg.starts_with("Review ")
+                    || msg.starts_with("Annotated layout")
+                    || msg.starts_with("Annotation readback"))
+            {
+                crate::CadError::lossy_write_refused(msg)
+            } else if is_dwg_out
+                && !allow_lossy_dwg
+                && (msg.starts_with("DWG writer")
+                    || msg.starts_with("Readback")
+                    || msg.starts_with("Review ")
+                    || msg.starts_with("Annotated layout")
+                    || msg.starts_with("Annotation readback"))
+            {
+                crate::CadError::lossy_dwg_write_refused(msg)
+            } else {
+                other
+            }
         }
     })?;
     Ok(AnnotateReviewOutcome {
@@ -1736,10 +1773,18 @@ mod tests {
             x: 1., y: 2., message: "复核".into(), radius: None, severity: None,
         }];
         let save = |source: &Path, target: &Path, lossy| {
-            annotate_review_dxf_with_full_opts(
-                source.to_str().unwrap(), target.to_str().unwrap(), &notes, false,
-                None, "Model", false, lossy,
+            annotate_review_dxf_typed(
+                source.to_str().unwrap(),
+                target.to_str().unwrap(),
+                &notes,
+                &AnnotateReviewOpts {
+                    layout: "Model",
+                    auto_rotate: false,
+                    allow_lossy_dwg: lossy,
+                    ..Default::default()
+                },
             )
+            .map_err(String::from)
         };
         assert!(save(&input, &output, false).unwrap_err().contains("LOSSY_DWG_WRITE_REFUSED"));
         assert_eq!(fs::read(&output).unwrap(), b"previous result");
