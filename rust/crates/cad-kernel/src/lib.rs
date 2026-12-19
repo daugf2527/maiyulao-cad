@@ -9,9 +9,14 @@ pub mod ablation;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
+pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
+pub mod geom2d;
+pub mod layer_table;
+pub mod mat2d;
 pub mod scale_context;
+pub mod sort_order;
 pub mod transform;
 
 pub use ablation::{domain_lexicons_disabled, project_consistency_disabled};
@@ -21,7 +26,22 @@ pub use canonical_scene::{
 };
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
+pub use geom2d::{
+    bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
+    orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
+    signed_walk_area, union_box, MAX_SAFE_COORD,
+};
+pub use layer_table::{
+    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
+    resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
+    NormalizedLayerState, PlottableEntity,
+};
+pub use mat2d::{
+    effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
+    KernelMat2D,
+};
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
+pub use sort_order::SortOrderIndex;
 pub use expander::{
     as_insert, block_base_point, build_layer_states, check_block_expand, compose_mat2d,
     effective_child_layer, expand_insert_cells, expand_insert_cells_checked,

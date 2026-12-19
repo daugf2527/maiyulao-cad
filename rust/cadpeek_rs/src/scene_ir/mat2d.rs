@@ -2,6 +2,10 @@
 #![allow(clippy::all)]
 use super::*;
 
+use cad_kernel::mat2d::KernelMat2D;
+
+pub use cad_kernel::mat2d::{effective_bulge, ocs_xy};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneMat2D {
     pub a: f64,
@@ -12,100 +16,95 @@ pub struct SceneMat2D {
     pub ty: f64,
 }
 
+impl From<KernelMat2D> for SceneMat2D {
+    #[inline]
+    fn from(m: KernelMat2D) -> Self {
+        Self {
+            a: m.a,
+            b: m.b,
+            c: m.c,
+            d: m.d,
+            tx: m.tx,
+            ty: m.ty,
+        }
+    }
+}
+
+impl From<SceneMat2D> for KernelMat2D {
+    #[inline]
+    fn from(m: SceneMat2D) -> Self {
+        Self {
+            a: m.a,
+            b: m.b,
+            c: m.c,
+            d: m.d,
+            tx: m.tx,
+            ty: m.ty,
+        }
+    }
+}
 
 impl SceneMat2D {
+    #[inline]
+    pub fn as_kernel(self) -> KernelMat2D {
+        KernelMat2D::from(self)
+    }
+
     pub(crate) fn projected(m: Mat4) -> Self {
-        let [a, b, c, d, tx, ty] = m.to_affine2d();
-        Self { a, b, c, d, tx, ty }
+        KernelMat2D::projected(m).into()
     }
 
     pub(crate) fn embedded(self) -> Mat4 {
-        Mat4::from_affine2d([self.a, self.b, self.c, self.d, self.tx, self.ty])
+        self.as_kernel().embedded()
     }
+
     pub fn identity() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            tx: 0.0,
-            ty: 0.0,
-        }
+        KernelMat2D::identity().into()
     }
 
     #[inline]
     pub fn is_identity(&self) -> bool {
-        (self.a - 1.0).abs() <= 1e-12
-            && self.b.abs() <= 1e-12
-            && self.c.abs() <= 1e-12
-            && (self.d - 1.0).abs() <= 1e-12
-            && self.tx.abs() <= 1e-12
-            && self.ty.abs() <= 1e-12
+        self.as_kernel().is_identity()
     }
 
     #[inline]
     pub fn det(&self) -> f64 {
-        self.a * self.d - self.b * self.c
+        self.as_kernel().det()
     }
 
     #[inline]
     pub fn is_mirrored(&self) -> bool {
-        self.det() < 0.0
+        self.as_kernel().is_mirrored()
     }
 
     #[inline]
     pub fn rotation_rad(&self) -> f64 {
-        self.c.atan2(self.a)
+        self.as_kernel().rotation_rad()
     }
 
     #[inline]
     pub fn scale_est(&self) -> f64 {
-        0.5 * (self.a.hypot(self.c) + self.b.hypot(self.d))
+        self.as_kernel().scale_est()
     }
 
     #[inline]
     pub fn is_conformal(&self) -> bool {
-        ArcMetric::xy((self.a, self.c), (self.b, self.d)).circle.is_some()
+        self.as_kernel().is_conformal()
     }
 
     #[inline]
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x + self.b * y + self.tx,
-            self.c * x + self.d * y + self.ty,
-        )
+        self.as_kernel().apply(x, y)
     }
 
     pub fn mul(&self, other: &SceneMat2D) -> SceneMat2D {
-        SceneMat2D {
-            a: self.a * other.a + self.b * other.c,
-            b: self.a * other.b + self.b * other.d,
-            c: self.c * other.a + self.d * other.c,
-            d: self.c * other.b + self.d * other.d,
-            tx: self.a * other.tx + self.b * other.ty + self.tx,
-            ty: self.c * other.tx + self.d * other.ty + self.ty,
-        }
+        self.as_kernel().mul(&other.as_kernel()).into()
     }
 
     /// Build block-definition -> parent transform for an `Insert` via the canonical SE(3) `Mat4`
     /// chain (Arbitrary Axis OCS, `base_pt` offset, and `MINSERT` `(row_idx, col_idx)` grid spacing).
     pub fn from_insert(ins: &Insert, base_pt: (f64, f64), row_idx: u16, col_idx: u16) -> Self {
-        let m4 = crate::transform::Mat4::from_insert_cell(
-            ins,
-            acadrust::types::Vector3::new(base_pt.0, base_pt.1, 0.0),
-            row_idx,
-            col_idx,
-            None,
-        );
-        let a = m4.to_affine2d();
-        Self {
-            a: a[0],
-            b: a[1],
-            c: a[2],
-            d: a[3],
-            tx: a[4],
-            ty: a[5],
-        }
+        KernelMat2D::from_insert(ins, base_pt, row_idx, col_idx).into()
     }
 
     pub fn from_insert_with_xref(
@@ -115,31 +114,7 @@ impl SceneMat2D {
         col_idx: u16,
         xref_insbase: Option<acadrust::types::Vector3>,
     ) -> Self {
-        let m4 = crate::transform::Mat4::from_insert_cell(ins, base_pt, row_idx, col_idx, xref_insbase);
-        let a = m4.to_affine2d();
-        Self {
-            a: a[0],
-            b: a[1],
-            c: a[2],
-            d: a[3],
-            tx: a[4],
-            ty: a[5],
-        }
-    }
-}
-
-#[inline]
-pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    crate::ocs_xy(normal_z, x, y)
-}
-
-/// Negate polyline bulge under reflection so arc curvature stays on the mirrored side.
-#[inline]
-pub fn effective_bulge(bulge: f64, mirrored: bool) -> f64 {
-    if mirrored {
-        -bulge
-    } else {
-        bulge
+        KernelMat2D::from_insert_with_xref(ins, base_pt, row_idx, col_idx, xref_insbase).into()
     }
 }
 
@@ -150,24 +125,12 @@ pub fn effective_text_rotation_wcs_rad(
     ent_normal: acadrust::types::Vector3,
     local_rot: f64,
 ) -> f64 {
-    let (ux, uy) =
-        cad_kernel::transform::ocs_to_wcs_2d(ent_normal, local_rot.cos(), local_rot.sin(), 0.0);
-    let wx = mat.a * ux + mat.b * uy;
-    let wy = mat.c * ux + mat.d * uy;
-    if wx.hypot(wy) < 1e-12 {
-        0.0
-    } else {
-        wy.atan2(wx)
-    }
+    cad_kernel::mat2d::effective_text_rotation_wcs_rad(&mat.as_kernel(), ent_normal, local_rot)
 }
 
 /// Transitional Z-only wrapper delegating to [`effective_text_rotation_wcs_rad`].
 pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_rot: f64) -> f64 {
-    effective_text_rotation_wcs_rad(
-        mat,
-        acadrust::types::Vector3::new(0.0, 0.0, ent_normal_z),
-        local_rot,
-    )
+    cad_kernel::mat2d::effective_text_rotation_rad(&mat.as_kernel(), ent_normal_z, local_rot)
 }
 
 /// Angular sampling for the scene, including the bulge interval iterator.

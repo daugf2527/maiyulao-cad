@@ -889,13 +889,10 @@ pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
 // ---------------------------------------------------------------------------
 // Document loading (native DWG or DXF) with panic guard & Tianzheng probe
 // ---------------------------------------------------------------------------
-pub const MAX_SAFE_COORD: f64 = 1e15;
+pub use cad_kernel::geom2d::MAX_SAFE_COORD;
 pub const DEFAULT_MAX_OLE_BYTES: usize = 64 * 1024 * 1024;
 
-#[inline]
-pub(crate) fn coord_is_valid(v: f64) -> bool {
-    v.is_finite() && v.abs() <= MAX_SAFE_COORD
-}
+pub(crate) use cad_kernel::geom2d::coord_is_valid;
 
 #[inline]
 pub(crate) fn vec3_is_valid(v: &acadrust::Vector3) -> bool {

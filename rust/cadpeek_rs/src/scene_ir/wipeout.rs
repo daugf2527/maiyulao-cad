@@ -2,64 +2,11 @@
 #![allow(clippy::all)]
 use super::*;
 
-pub(crate) fn normalize_bbox(b: [f64; 4]) -> [f64; 4] {
-    [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]
-}
-
-pub(crate) fn boxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3])
-}
-
-pub(crate) fn union_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-}
-
-pub(crate) fn bbox_from_points(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
-    if pts.is_empty() {
-        return None;
-    }
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for &[x, y] in pts {
-        if !crate::coord_is_valid(x) || !crate::coord_is_valid(y) {
-            return None;
-        }
-        b[0] = b[0].min(x);
-        b[1] = b[1].min(y);
-        b[2] = b[2].max(x);
-        b[3] = b[3].max(y);
-    }
-    Some(b)
-}
-
-pub(crate) fn polyline_perimeter(pts: &[[f64; 2]], closed: bool) -> f64 {
-    if pts.len() < 2 {
-        return 0.0;
-    }
-    use geo::{Euclidean, Length};
-    let next = pts.iter().skip(1).chain(closed.then_some(&pts[0]));
-    pts.iter().zip(next).map(|(&a, &b)| Euclidean.length(&geo::Line::new(a, b))).sum()
-}
-
-pub(crate) fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
-    signed_walk_area(pts.iter().copied())
-}
-
-// Keep the first vertex as a local origin for large world coordinates.
-pub(crate) fn signed_walk_area(mut vertices: impl Iterator<Item = [f64; 2]>) -> f64 {
-    let Some([ox, oy]) = vertices.next() else { return 0. };
-    if !ox.is_finite() || !oy.is_finite() {
-        return 0.;
-    }
-    let Some([x, y]) = vertices.next() else { return 0. };
-    let (mut ax, mut ay) = (x - ox, y - oy);
-    let mut sum = 0.;
-    for [x, y] in vertices {
-        let (bx, by) = (x - ox, y - oy);
-        sum += ax * by - bx * ay;
-        (ax, ay) = (bx, by);
-    }
-    0.5 * sum
-}
+pub(crate) use cad_kernel::geom2d::{
+    bbox_from_points, boxes_intersect, contour_signed_area, normalize_bbox, polyline_perimeter,
+    ring_edge_crosses, signed_walk_area, union_box,
+};
+pub use cad_kernel::geom2d::point_in_polygon;
 
 /// Reuse the closed geo ring across output rows, keeping the world vertices intact.
 #[derive(Default)]
@@ -125,49 +72,7 @@ pub(crate) fn polygon_centroid(pts: &[[f64; 2]]) -> [f64; 2] {
     RingBuffer::default().compute(pts, [0.0; 2])
 }
 
-/// None denotes boundary contact. For crossings use the robust orientation
-/// directly, since constructing a rounded X intercept can lose the entire gap.
-#[inline]
-pub(crate) fn ring_edge_crosses(
-    p: [f64; 2], a: [f64; 2], b: [f64; 2], eps: f64, left: bool,
-) -> Option<bool> {
-    if p[1] < a[1].min(b[1]) - eps || p[1] > a[1].max(b[1]) + eps {
-        return Some(false);
-    }
-    let straddles = (a[1] > p[1]) != (b[1] > p[1]);
-    if p[0] < a[0].min(b[0]) - eps {
-        return Some(straddles && !left);
-    }
-    if p[0] > a[0].max(b[0]) + eps {
-        return Some(straddles && left);
-    }
-    let turn = orient2d_pt(a.into(), b.into(), p.into());
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let eps2 = eps * eps;
-    if turn * turn <= eps2 * (dx * dx + dy * dy) {
-        // Test the nearer end in its own coordinates, even for tiny edges.
-        let (ax, ay) = (p[0] - a[0], p[1] - a[1]);
-        let (bx, by) = (p[0] - b[0], p[1] - b[1]);
-        let on_edge = if a == b || ax * dx + ay * dy < 0. {
-            ax * ax + ay * ay <= eps2
-        } else if bx * dx + by * dy > 0. {
-            bx * bx + by * by <= eps2
-        } else {
-            true
-        };
-        if on_edge {
-            return None;
-        }
-    }
-    Some(straddles && ((turn > 0.) == (dy > 0.)) != left)
-}
 
-/// Boundary-inclusive query using a scale-relative tolerance derived from `poly`'s extent (#75).
-pub fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
-    let eps = cad_kernel::ScaleContext::polygon_boundary_eps(poly);
-    point_in_or_on_polygon([px, py], poly, eps)
-}
 
 /// Includes segments contained in the rectangle and closed-ring boundary contacts.
 pub(crate) fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {

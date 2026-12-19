@@ -17,124 +17,12 @@ pub mod normalize;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
 
-use acadrust::objects::{ObjectType, SortEntitiesTable};
-use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use cad_kernel::sort_order::SortOrderIndex;
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
 pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
-
-// ============================================================================
-// 1. SORTENTSTABLE (DRAWORDER) Index
-// ============================================================================
-
-/// O(N) lookup table mapping `BlockRecord` handles (e.g. `*Model_Space`, `*Paper_Space`,
-/// or named blocks) to their `SORTENTSTABLE` draw-order table.
-#[derive(Default)]
-pub struct SortOrderIndex<'a> {
-    by_block_handle: HashMap<u64, &'a SortEntitiesTable>,
-}
-
-impl<'a> SortOrderIndex<'a> {
-    /// Build a `SortOrderIndex` in a single O(N) pass over `doc.objects`.
-    /// Checks both `st.block_owner_handle` (DXF 330) and extension dictionary `"ACAD_SORTENTS"`.
-    pub fn build(doc: &'a CadDocument) -> Self {
-        let mut by_block_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
-        let mut tables_by_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
-
-        // Collect and sort deterministically by handle so duplicate SORTENTSTABLE objects
-        // always resolve identically across runs (zero HashMap iteration-order jitter).
-        let mut sort_tables: Vec<&'a SortEntitiesTable> = doc
-            .objects
-            .values()
-            .filter_map(|obj| match obj {
-                ObjectType::SortEntitiesTable(st) => Some(st),
-                _ => None,
-            })
-            .collect();
-        sort_tables.sort_by_key(|st| (st.block_owner_handle.value(), st.handle.value()));
-
-        for st in sort_tables {
-            if !st.handle.is_null() {
-                tables_by_handle.insert(st.handle.value(), st);
-            }
-            if !st.block_owner_handle.is_null() {
-                // Later handles override earlier ones per AutoCAD DRAWORDER protocol.
-                by_block_handle.insert(st.block_owner_handle.value(), st);
-            }
-        }
-
-        // Secondary resolution via Dictionary("ACAD_SORTENTS") -> SortEntitiesTable
-        if !tables_by_handle.is_empty() {
-            let mut sort_dics: Vec<(u64, u64, u64)> = doc
-                .objects
-                .values()
-                .filter_map(|obj| match obj {
-                    ObjectType::Dictionary(dic) if !dic.owner.is_null() => dic
-                        .entries
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_SORTENTS"))
-                        .map(|(_, h)| (dic.owner.value(), dic.handle.value(), h.value())),
-                    _ => None,
-                })
-                .collect();
-            sort_dics.sort_unstable();
-            for (owner_h, _dic_h, st_h) in sort_dics {
-                if let Some(&st) = tables_by_handle.get(&st_h) {
-                    by_block_handle.entry(owner_h).or_insert(st);
-                }
-            }
-        }
-
-        Self { by_block_handle }
-    }
-
-    #[inline]
-    pub fn get(&self, block_record_handle: Handle) -> Option<&'a SortEntitiesTable> {
-        self.by_block_handle.get(&block_record_handle.value()).copied()
-    }
-
-    // Preserve creation order for ties. Borrow unsorted input, and reuse an
-    // owned layout's allocation when the caller no longer needs creation order.
-    fn ordered<'b, T: Clone>(
-        &self,
-        block: Handle,
-        mut rows: std::borrow::Cow<'b, [T]>,
-        handle: impl Fn(&T) -> Handle,
-    ) -> std::borrow::Cow<'b, [T]> {
-        if let Some(table) = self.get(block).filter(|t| !t.is_empty() && rows.len() > 1) {
-            rows.to_mut().sort_by_cached_key(|row| table.effective_sort_handle(handle(row)).value());
-        }
-        rows
-    }
-
-    pub(crate) fn handle_view<'b>(
-        &self,
-        block: Handle,
-        handles: &'b [Handle],
-    ) -> std::borrow::Cow<'b, [Handle]> {
-        self.ordered(block, handles.into(), |h| *h)
-    }
-
-    pub(crate) fn entity_view<'b, 'doc>(
-        &self,
-        block: Handle,
-        entities: std::borrow::Cow<'b, [&'doc EntityType]>,
-    ) -> std::borrow::Cow<'b, [&'doc EntityType]> {
-        self.ordered(block, entities, |e| e.common().handle)
-    }
-
-    /// Owned draw-order handles for callers that retain or modify the list.
-    pub fn ordered_handles(&self, block: Handle, handles: &[Handle]) -> Vec<Handle> {
-        self.handle_view(block, handles).into_owned()
-    }
-
-    /// Owned entity references in draw order.
-    pub fn ordered_entities<'b>(&self, block: Handle, ents: &[&'b EntityType]) -> Vec<&'b EntityType> {
-        self.entity_view(block, ents.into()).into_owned()
-    }
-}
 
 // ============================================================================
 // 2. Compact Deduplicated StyleTable & RichPrimitive Stream
@@ -867,9 +755,10 @@ impl RichSceneIR {
 mod tests {
     use super::*;
     use acadrust::entities::{Hatch, Line, Text};
-    use acadrust::objects::{Dictionary, SortEntitiesTable};
+    use acadrust::objects::{Dictionary, ObjectType, SortEntitiesTable};
     use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
     use acadrust::types::Vector3;
+    use acadrust::{CadDocument, EntityType, Handle};
     use std::path::Path;
 
     #[test]
@@ -911,7 +800,7 @@ mod tests {
         let mut table = SortEntitiesTable::for_block(block);
         table.add_entry(handles[0], Handle::new(3));
         table.add_entry(handles[2], Handle::new(1));
-        let index = SortOrderIndex { by_block_handle: HashMap::from([(block.value(), &table)]) };
+        let index = SortOrderIndex::from_tables(HashMap::from([(block.value(), &table)]));
         let expected = [6, 2, 8, 3].map(Handle::new);
         assert_eq!(index.handle_view(block, &handles).as_ref(), &expected);
         assert_eq!(index.ordered_handles(block, &handles), expected);
