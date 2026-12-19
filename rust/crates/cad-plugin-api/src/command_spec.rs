@@ -907,7 +907,7 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE face summary before gap repair, hole deduction and area filters. CLI requires JSON."),
-    mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
+    mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Maximum rows per dimension, anchor, or chain anomaly array per layout. Use 0 for totals without anomaly rows.", None),
     flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory (ignored for .dst sheet sets)"),
     flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning when file is a directory"),
     flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional max drawings to check when file is a directory or .dst sheet set"),
@@ -997,6 +997,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "dimension_height":{"type":"number","exclusiveMinimum":0},
         "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
         "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
+        "wipeout_frame":{"enum":[0,1,2],"description":"Drawing-wide WIPEOUT frame: 0 hidden, 1 shown and plotted, 2 shown but not plotted."},
         "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
         "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{
             "name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},
@@ -1011,15 +1012,23 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["point","line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
+            "properties":{"type":{"enum":["point","line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","wipeout","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
                 "mode":{"enum":["linear","aligned","radius","diameter","angular"],"description":"angular: vertex, from, to, offset (positive minor-sector radius)"},
+                "rotation_deg":{"type":"number","description":"Rotation in degrees. For linear dimensions, supplies the measurement direction instead of axis."},
+                "dim_line_point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Explicit Model XY point on a linear or aligned dimension line, used instead of offset."},
+                "text_middle_point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Explicit Model XY center of dimension text."},
+                "ext_line_rotation_deg":{"type":"number","description":"Extension-line rotation in degrees for a linear dimension."},
                 "baseline_from":{"type":"integer","minimum":0,"description":"Earlier linear dimension index; reuse first witness and set a new offset."},
-                "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value."},
+                "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value; wipeout: 3..4096 boundary vertices."},
                 "arrow":{"type":"boolean"},"arrow_size":{"type":"number","exclusiveMinimum":0},
                 "cells":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"Table at top left. Rectangular, up to 4096 cells."},
                 "row_height":{"type":"number","exclusiveMinimum":0},"column_width":{"type":"number","exclusiveMinimum":0}},
             "if":{"properties":{"type":{"const":"point"}}},"then":{"required":["at"]},
-            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
+            "allOf":[{"if":{"properties":{"type":{"const":"wipeout"}}},"then":{"required":["points"],"properties":{
+                "points":{"type":"array","minItems":3,"maxItems":4097,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"description":"Polygon boundary in Model XY, 3 to 4096 vertices. The first point may be repeated at the end."},
+                "show_frame":{"type":"boolean","description":"Sets the drawing-wide WIPEOUT frame mode to 1 (true) or 0 (false). Prefer top-level wipeout_frame for one setting per drawing."}
+            }}}],
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y) or rotation_deg,offset or dim_line_point,text_middle_point?,ext_line_rotation_deg?,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset/dim_line_point and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?. wipeout: points,show_frame?."
         }}
     }
 }"#);
@@ -2393,6 +2402,45 @@ pub fn verify_cli_mcp_flag_parity() -> Result<(), String> {
 #[cfg(test)]
 mod annotations_tests {
     use super::*;
+
+    #[test]
+    fn drawing_schema_advertises_native_wipeout_and_linear_dimension_options() {
+        let cli = generate_command_cli_schema_json("annotate").unwrap();
+        let tools = generate_mcp_tools_list(McpProfile::Core);
+        let annotate = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "cad_annotate")
+            .unwrap();
+        let drawing = &cli["drawing_schema"];
+        assert_eq!(drawing, &annotate["inputSchema"]["properties"]["create"]);
+        let root = &drawing["properties"];
+        assert_eq!(root["wipeout_frame"]["enum"], json!([0, 1, 2]));
+        let item = &root["entities"]["items"];
+        let props = &item["properties"];
+        assert!(props["type"]["enum"].as_array().unwrap().contains(&json!("wipeout")));
+        assert!(props["type"]["enum"].as_array().unwrap().contains(&json!("point")));
+        assert_eq!(
+            props["mode"]["enum"],
+            json!(["linear", "aligned", "radius", "diameter", "angular"])
+        );
+        assert_eq!(props["rotation_deg"]["type"], "number");
+        assert_eq!(props["ext_line_rotation_deg"]["type"], "number");
+        for name in ["dim_line_point", "text_middle_point"] {
+            assert_eq!(props[name]["type"], "array");
+            assert_eq!(props[name]["minItems"], 2);
+            assert_eq!(props[name]["maxItems"], 2);
+            assert_eq!(props[name]["items"]["type"], "number");
+        }
+        let wipeout = &item["allOf"][0];
+        assert_eq!(wipeout["if"]["properties"]["type"]["const"], "wipeout");
+        assert_eq!(wipeout["then"]["required"], json!(["points"]));
+        assert_eq!(wipeout["then"]["properties"]["points"]["minItems"], 3);
+        assert_eq!(wipeout["then"]["properties"]["points"]["items"]["minItems"], 2);
+        assert_eq!(wipeout["then"]["properties"]["points"]["items"]["maxItems"], 2);
+        assert_eq!(item["then"]["required"], json!(["at"]));
+    }
 
     #[test]
     fn every_tool_carries_truthful_annotations() {

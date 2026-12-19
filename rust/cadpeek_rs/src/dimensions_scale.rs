@@ -113,12 +113,12 @@ pub(crate) fn resolve_dim_style_overrides_with_source(
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16, bool) {
     use acadrust::tables::DimStyle;
-    use acadrust::xdata::XDataValue;
     let base = d.base();
     let style = doc.dim_styles.get(&base.style_name);
 
-    // Delegate numeric/integer `ACAD`/`DSTYLE` overrides (`DIMLFAC` 144, `DIMLUNIT` 277, `DIMSCALE` 40,
-    // `DIMDEC` 271, etc.) to official `acadrust::tables::DimStyle::with_overrides()` (PR #1177).
+    // Delegate all `ACAD`/`DSTYLE` overrides (including `DIMLFAC` 144, `DIMLUNIT` 277,
+    // `DIMSCALE` 40, `DIMDEC` 271, and string `DIMPOST` code 3) to official
+    // `acadrust::tables::DimStyle::with_overrides()`.
     let base_style = style.cloned().unwrap_or_else(|| {
         let mut s = DimStyle::standard();
         if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
@@ -130,53 +130,28 @@ pub(crate) fn resolve_dim_style_overrides_with_source(
         .with_overrides(&base.common.extended_data)
         .unwrap_or(base_style);
 
-    // Upstream `DimStyle::with_overrides` models numeric/integer codes and skips string code 3 (`DIMPOST`),
-    // so read only code 3 (`DIMPOST`) string overrides here.
-    let mut dimpost_xdata: Option<String> = None;
-    if let Some(rec) = base.common.extended_data.get_record("ACAD") {
-        let mut in_dstyle = false;
-        let vals = &rec.values;
-        for i in 0..vals.len() {
-            if matches!(&vals[i], XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")) {
-                in_dstyle = true;
-                continue;
-            }
-            if !in_dstyle {
-                continue;
-            }
-            if matches!(vals[i], XDataValue::ControlString(ref s) if s == "}") {
-                break;
-            }
-            if matches!(vals[i], XDataValue::Integer16(3)) {
-                if let Some(XDataValue::String(s)) = vals.get(i + 1) {
-                    dimpost_xdata = Some(s.clone());
-                }
-            }
+    let normalize_dimpost = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.is_empty() || t == "." || t == "<>" {
+            String::new()
+        } else {
+            raw.to_string()
         }
-    }
+    };
 
     let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
         .then_some(eff_style.dimlfac);
-    let (dimpost, dimpost_from_header) = if let Some(xd) = dimpost_xdata {
-        let s = if xd.trim() == "." { String::new() } else { xd };
-        (s, false)
-    } else if let Some(st) = style {
-        // Style exists: honor ONLY the style's own DIMPOST; never fall back to header `$DIMPOST`
-        // (which is merely the active-style default for newly created dimensions).
-        let t = st.dimpost.trim();
-        let s = if t.is_empty() || t == "." || t == "<>" {
-            String::new()
-        } else {
-            st.dimpost.clone()
-        };
-        (s, false)
+    let (dimpost, dimpost_from_header) = if style.is_some() {
+        // Style exists: honor ONLY the style (plus any DSTYLE XData override); never fall back
+        // to header `$DIMPOST` (which is merely the active-style default for newly created dims).
+        (normalize_dimpost(&eff_style.dimpost), false)
+    } else if !eff_style.dimpost.trim().is_empty() {
+        // Missing style, but DSTYLE XData explicitly specified/cleared DIMPOST (code 3).
+        (normalize_dimpost(&eff_style.dimpost), false)
     } else {
-        let hp = doc.header.dim_post.trim();
-        if hp.is_empty() || hp == "." || hp == "<>" {
-            (String::new(), false)
-        } else {
-            (doc.header.dim_post.clone(), true)
-        }
+        let hp = normalize_dimpost(&doc.header.dim_post);
+        let from_header = !hp.is_empty();
+        (hp, from_header)
     };
     let dimlunit = eff_style.dimlunit;
     (dimlfac, dimpost, dimlunit, dimpost_from_header)
@@ -1630,6 +1605,7 @@ pub(crate) enum DegradedScope {
 pub(crate) enum DegradedReasonKind {
     MissingXrefs,
     XrefBlockedBySandbox,
+    XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
     MemoryBudgetExceeded,
@@ -1650,6 +1626,8 @@ impl DegradedReasonKind {
             Self::MissingXrefs
         } else if raw.starts_with("xref_blocked_by_sandbox(") {
             Self::XrefBlockedBySandbox
+        } else if raw.starts_with("xref_cycle_truncated(") {
+            Self::XrefCycleTruncated
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
         } else if raw.starts_with("unresolved_block_records(") {
@@ -1689,6 +1667,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs
             | Self::XrefBlockedBySandbox
+            | Self::XrefCycleTruncated
             | Self::DwgSkippedUnknownObjects
             | Self::UnresolvedBlockRecords => {
                 DegradedScope::Document
@@ -1711,6 +1690,7 @@ impl DegradedReasonKind {
             self,
             Self::MissingXrefs
                 | Self::XrefBlockedBySandbox
+                | Self::XrefCycleTruncated
                 | Self::DwgSkippedUnknownObjects
                 | Self::UnresolvedBlockRecords
         )
@@ -1721,6 +1701,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => Some("missing_xrefs"),
             Self::XrefBlockedBySandbox => Some("xref_blocked_by_sandbox"),
+            Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
@@ -1739,6 +1720,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
+            Self::XrefCycleTruncated => 1,
             Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
@@ -1755,6 +1737,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => format!("missing_xrefs({count})"),
             Self::XrefBlockedBySandbox => format!("xref_blocked_by_sandbox({count})"),
+            Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
@@ -2446,101 +2429,61 @@ pub fn detect_unit_mismatch_for_doc(
     doc: &CadDocument,
     ents: &[&EntityType],
 ) -> Option<UnitMismatchWarning> {
-    fn collect_unit_texts_rec(
-        doc: &CadDocument,
-        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-        layer_states: &HashMap<String, LayerState>,
-        parent_layer: &str,
-        e: &EntityType,
-        depth: usize,
-        stack: &mut Vec<String>,
-        out: &mut Vec<String>,
-    ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
-            return;
-        }
-        let eff_ly =
-            cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        match e {
-            EntityType::MText(m) => {
-                let s = decode_ctx.strip_mtext(&m.value, "");
-                if !s.is_empty() {
-                    out.push(s);
-                }
-            }
-            EntityType::Text(t) => {
-                let s = decode_ctx.decode_text(&t.value, "");
-                if !s.is_empty() {
-                    out.push(s);
-                }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                for att in &ins.attributes {
-                    let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                    if att.flags.invisible
-                        || att.common.invisible
-                        || !layer_states
-                            .get(&att_ly.to_ascii_lowercase())
-                            .map(|ls| ls.visible)
-                            .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    let s = decode_ctx.decode_text(&att.value, "");
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
-                }
-                if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
-                    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                        stack.push(ins.block_name.clone());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                collect_unit_texts_rec(
-                                    doc,
-                                    decode_ctx,
-                                    layer_states,
-                                    eff_ly,
-                                    be,
-                                    depth + 1,
-                                    stack,
-                                    out,
-                                );
-                            }
-                        }
-                        stack.pop();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let layer_states = build_layer_states(doc);
     let mut snippets: Vec<String> = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
-    for &e in ents {
-        collect_unit_texts_rec(
-            doc,
-            &decode_ctx,
-            &layer_states,
-            "",
-            e,
-            0,
-            &mut stack,
-            &mut snippets,
-        );
-    }
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        ents,
+        &layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        (),
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 1,
+            ..Default::default()
+        },
+        &mut |_d, e, _mat4, eff_ly, _depth, ()| {
+            if snippets.len() >= 2000 {
+                return (cad_kernel::WalkControl::Stop, ());
+            }
+            match e {
+                EntityType::MText(m) => {
+                    let s = decode_ctx.strip_mtext(&m.value, "");
+                    if !s.is_empty() {
+                        snippets.push(s);
+                    }
+                }
+                EntityType::Text(t) => {
+                    let s = decode_ctx.decode_text(&t.value, "");
+                    if !s.is_empty() {
+                        snippets.push(s);
+                    }
+                }
+                other if cad_kernel::is_insert(other) => {
+                    let ins = cad_kernel::as_insert(other).unwrap();
+                    for att in &ins.attributes {
+                        let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                        if att.flags.invisible
+                            || att.common.invisible
+                            || !layer_states
+                                .get(&att_ly.to_ascii_lowercase())
+                                .map(|ls| ls.visible)
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        let s = decode_ctx.decode_text(&att.value, "");
+                        if !s.is_empty() {
+                            snippets.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (cad_kernel::WalkControl::Continue, ())
+        },
+    );
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
         snippets.iter().map(|s| s.as_str()),
@@ -2875,167 +2818,99 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
     let (ucs_cos, ucs_sin) = (ucs_offset.cos(), ucs_offset.sin());
     let mut samples: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(256);
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_angles(
-        doc: &CadDocument,
-        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-        e: &EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        mat: [f64; 6],
-        parent_layer: &str,
-        do_rot: bool,
-        ucs_offset: f64,
-        ucs_cos: f64,
-        ucs_sin: f64,
-        depth: usize,
-        stack: &mut Vec<String>,
-        out: &mut Vec<(f64, f64, f64, usize)>,
-    ) {
-        if out.len() >= 4000 {
-            return;
-        }
-        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        let dir_angle = |local_ang: f64| -> Option<f64> {
-            if !local_ang.is_finite() {
-                return None;
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    cad_kernel::walk_entity_dag_with_ctx(
+        doc,
+        ents,
+        layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        (),
+        cad_kernel::DagWalkOpts {
+            max_entities: usize::MAX,
+            max_minsert_cells: 256,
+            ..Default::default()
+        },
+        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
+            if samples.len() >= 4000 {
+                return (cad_kernel::WalkControl::Stop, ());
             }
-            let dx = mat[0] * local_ang.cos() + mat[1] * local_ang.sin();
-            let dy = mat[2] * local_ang.cos() + mat[3] * local_ang.sin();
-            if dx.hypot(dy) <= 1e-12 {
-                return None;
-            }
-            Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
-        };
-        let out_xy = |lx: f64, ly: f64| -> (f64, f64) {
-            let wx = mat[0] * lx + mat[1] * ly + mat[4];
-            let wy = mat[2] * lx + mat[3] * ly + mat[5];
-            if do_rot {
-                rot_xy(wx, wy, ucs_cos, ucs_sin)
-            } else {
-                (wx, wy)
-            }
-        };
-        let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
-        match e {
-            EntityType::Text(t) => {
-                let w = char_weight(&decode_ctx.decode_text(&t.value, ""));
-                if w > 0 {
-                    if let Some(a) = dir_angle(t.rotation) {
-                        let (ox, oy) = out_xy(t.insertion_point.x, t.insertion_point.y);
-                        out.push((ox, oy, a, w));
-                    }
+            let mat = mat4.to_affine2d();
+            let dir_angle = |local_ang: f64| -> Option<f64> {
+                if !local_ang.is_finite() {
+                    return None;
                 }
-            }
-            EntityType::MText(m) => {
-                let w = char_weight(&decode_ctx.strip_mtext(&m.value, ""));
-                if w > 0 {
-                    if let Some(a) = dir_angle(m.rotation) {
-                        let (ox, oy) = out_xy(m.insertion_point.x, m.insertion_point.y);
-                        out.push((ox, oy, a, w));
-                    }
+                let dx = mat[0] * local_ang.cos() + mat[1] * local_ang.sin();
+                let dy = mat[2] * local_ang.cos() + mat[3] * local_ang.sin();
+                if dx.hypot(dy) <= 1e-12 {
+                    return None;
                 }
-            }
-            EntityType::MultiLeader(ml) => {
-                let w = char_weight(&decode_ctx.strip_mtext(&ml.context.text_string, ""));
-                if w > 0 {
-                    let td = ml.context.text_direction;
-                    let local_ang = if td.x.hypot(td.y) > 1e-9 {
-                        td.y.atan2(td.x)
-                    } else {
-                        0.0
-                    };
-                    if let Some(a) = dir_angle(local_ang) {
-                        let (ox, oy) = out_xy(ml.context.text_location.x, ml.context.text_location.y);
-                        out.push((ox, oy, a, w));
-                    }
+                Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
+            };
+            let out_xy = |lx: f64, ly: f64| -> (f64, f64) {
+                let wx = mat[0] * lx + mat[1] * ly + mat[4];
+                let wy = mat[2] * lx + mat[3] * ly + mat[5];
+                if do_rot {
+                    rot_xy(wx, wy, ucs_cos, ucs_sin)
+                } else {
+                    (wx, wy)
                 }
-            }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                for att in &ins.attributes {
-                    if att.flags.invisible || att.common.invisible {
-                        continue;
-                    }
-                    let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
+            };
+            let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
+            match e {
+                EntityType::Text(t) => {
+                    let w = char_weight(&decode_ctx.decode_text(&t.value, ""));
                     if w > 0 {
-                        if let Some(a) = dir_angle(att.rotation) {
-                            let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
-                            out.push((ox, oy, a, w));
+                        if let Some(a) = dir_angle(t.rotation) {
+                            let (ox, oy) = out_xy(t.insertion_point.x, t.insertion_point.y);
+                            samples.push((ox, oy, a, w));
                         }
                     }
                 }
-                if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
-                    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                            ins,
-                            cad_kernel::block_base_point(doc, &ins.block_name),
-                            None,
-                            cad_kernel::MAX_MINSERT_DIM,
-                        );
-                        stack.push(ins.block_name.clone());
-                        for cell in cells.into_iter().take(256) {
-                            let next_mat = compose_insert_mat_2d(mat, ins, doc);
-                            let next_mat = if cell.row == 0 && cell.col == 0 {
-                                next_mat
-                            } else {
-                                cad_kernel::compose_mat2d(mat, cell.mat2d())
-                            };
-                            for &bh in &br.entity_handles {
-                                if let Some(be) = doc.get_entity(bh) {
-                                    walk_angles(
-                                        doc,
-                                        decode_ctx,
-                                        be,
-                                        layer_states,
-                                        next_mat,
-                                        eff_ly,
-                                        do_rot,
-                                        ucs_offset,
-                                        ucs_cos,
-                                        ucs_sin,
-                                        depth + 1,
-                                        stack,
-                                        out,
-                                    );
-                                }
+                EntityType::MText(m) => {
+                    let w = char_weight(&decode_ctx.strip_mtext(&m.value, ""));
+                    if w > 0 {
+                        if let Some(a) = dir_angle(m.rotation) {
+                            let (ox, oy) = out_xy(m.insertion_point.x, m.insertion_point.y);
+                            samples.push((ox, oy, a, w));
+                        }
+                    }
+                }
+                EntityType::MultiLeader(ml) => {
+                    let w = char_weight(&decode_ctx.strip_mtext(&ml.context.text_string, ""));
+                    if w > 0 {
+                        let td = ml.context.text_direction;
+                        let local_ang = if td.x.hypot(td.y) > 1e-9 {
+                            td.y.atan2(td.x)
+                        } else {
+                            0.0
+                        };
+                        if let Some(a) = dir_angle(local_ang) {
+                            let (ox, oy) =
+                                out_xy(ml.context.text_location.x, ml.context.text_location.y);
+                            samples.push((ox, oy, a, w));
+                        }
+                    }
+                }
+                other if cad_kernel::is_insert(other) => {
+                    let ins = cad_kernel::as_insert(other).unwrap();
+                    for att in &ins.attributes {
+                        if att.flags.invisible || att.common.invisible {
+                            continue;
+                        }
+                        let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
+                        if w > 0 {
+                            if let Some(a) = dir_angle(att.rotation) {
+                                let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
+                                samples.push((ox, oy, a, w));
                             }
                         }
-                        stack.pop();
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-    }
-
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let mut stack = Vec::new();
-    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for &e in ents {
-        walk_angles(
-            doc,
-            &decode_ctx,
-            e,
-            layer_states,
-            ident,
-            "",
-            do_rot,
-            ucs_offset,
-            ucs_cos,
-            ucs_sin,
-            0,
-            &mut stack,
-            &mut samples,
-        );
-    }
+            (cad_kernel::WalkControl::Continue, ())
+        },
+    );
     let total_w: usize = samples.iter().map(|&(_, _, _, w)| w).sum();
     if total_w < 20 {
         return (0.0, samples);
@@ -3154,6 +3029,7 @@ pub(crate) fn has_axis_aligned_outer_border(
             max_depth: 4,
             max_entities: 20_000,
             max_minsert_dim: 4,
+            ..Default::default()
         },
         &mut |_d, e, mat, _eff_ly, _depth| match e {
             EntityType::Line(l) => feed_seg(

@@ -58,7 +58,7 @@ pub struct TitleBlockDomainHooks {
     pub is_seismic_grade_note: fn(&str) -> bool,
 }
 
-type TbLabelLookup = fn(&str) -> Option<(&'static str, bool)>;
+pub(crate) type TbLabelLookup = fn(&str) -> Option<(&'static str, bool)>;
 static TB_DOMAIN_HOOKS: std::sync::OnceLock<(TitleBlockDomainHooks, TbLabelLookup)> =
     std::sync::OnceLock::new();
 
@@ -1510,6 +1510,10 @@ pub fn extract_native_table_title_block(
         if nt.grid.is_empty() {
             continue;
         }
+        let structure = classify_grid_structure(&nt.grid, None, exact_grid_tb_label);
+        if structure.is_pure_columnar_record_table {
+            continue;
+        }
         let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
         let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
         let covers_sheet = (nt.bbox[2] - nt.bbox[0]) >= bb.width * 0.70
@@ -1556,11 +1560,15 @@ pub fn extract_native_table_title_block(
         }
     }
     let (nt, _) = best?;
+    let nt_structure = classify_grid_structure(&nt.grid, None, exact_grid_tb_label);
     let mut fields = BTreeMap::new();
     let mut raw_cells = Vec::new();
     let mut bnf_scale: Option<String> = None;
     let mut bnf_date: Option<String> = None;
     for r in 0..nt.grid.len() {
+        if nt_structure.row_in_columnar_band(r) {
+            continue;
+        }
         let row = &nt.grid[r];
         for c in 0..row.len() {
             let cell = row[c].trim();
@@ -1574,18 +1582,18 @@ pub fn extract_native_table_title_block(
                 bnf_date = Some(cell.to_string());
             }
             if let Some((kl, is_dt)) = exact_tb_label(cell) {
-                // Right-adjacent cell in same row (reject table-header-row pairs whose columns
-                // carry data rows directly beneath them, e.g. index/revision tables, #117).
+                // Right-adjacent cell in same row (reject known grid labels and single-row
+                // stacked header pairs whose right cell heads a typed value below it).
                 let mut matched = false;
                 for nc in (c + 1)..row.len() {
                     let v = row[nc].trim();
                     if v.is_empty() {
                         continue;
                     }
-                    if exact_tb_label(v).is_some() {
+                    if exact_grid_tb_label(v).is_some() {
                         break;
                     }
-                    if grid_is_header_row_pair(&nt.grid, r, c, nc, exact_tb_label) {
+                    if is_stacked_grid_header_pair(&nt.grid, r, c, nc, exact_grid_tb_label) {
                         break;
                     }
                     if !is_dt || is_valid_date_bnf(v) {
@@ -1595,15 +1603,18 @@ pub fn extract_native_table_title_block(
                     }
                     break;
                 }
-                // Bottom-adjacent cell `(r + 1, c)` — skip when this column holds >= 2 stacked
-                // data rows (multi-row schedule/directory list rather than a single-value title cell).
+                // Bottom-adjacent cell `(r + 1, c)` — skip if the row below belongs to a
+                // multi-row columnar record band.
                 if !matched
                     && r + 1 < nt.grid.len()
                     && c < nt.grid[r + 1].len()
-                    && !grid_col_has_multi_data_rows(&nt.grid, r, c, exact_tb_label)
+                    && !nt_structure.row_in_columnar_band(r + 1)
                 {
                     let v = nt.grid[r + 1][c].trim();
-                    if !v.is_empty() && exact_tb_label(v).is_none() && (!is_dt || is_valid_date_bnf(v)) {
+                    if !v.is_empty()
+                        && exact_grid_tb_label(v).is_none()
+                        && (!is_dt || is_valid_date_bnf(v))
+                    {
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
                         raw_cells.push((kl.to_string(), v.to_string()));
                     }
@@ -1713,116 +1724,325 @@ fn looks_like_topological_label_cell(
     }
 }
 
-/// Text-only shape check mirroring `looks_like_topological_label_cell`'s non-geometric
-/// constraints: short alphanumeric label-like cell (2..=12 non-space chars, not a pure
-/// number/scale/date, and containing no ASCII digits). Used to distinguish table-header rows
-/// from genuine label->value rows.
-fn looks_like_short_label_text(raw: &str) -> bool {
-    let clean = raw
-        .trim()
-        .trim_end_matches([':', '：', ';', '；', '.'])
-        .trim();
-    let char_cnt = clean.chars().filter(|c| !c.is_whitespace()).count();
-    if !(2..=12).contains(&char_cnt) {
-        return false;
+/// Coarse syntactic token class for 2D table-structure classification.
+/// Language-agnostic and free of character-length or CJK-vs-ASCII magic thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellValueKind {
+    Empty,
+    /// Trailing-delimiter prompt (`Client:`, `设计单位：`) or recognized canonical/grid label.
+    Label,
+    /// Typed data token: scale ratio, date, single-character mark (`A`, `1`),
+    /// or token carrying an ASCII digit (`水施-01`, `A2+1/2`, `120`, `DN50`).
+    StructuredData,
+    /// Plain non-numeric text (column header, description, company name, or custom unlisted label).
+    PlainText,
+}
+
+fn classify_cell_value_kind(raw: &str, lookup: TbLabelLookup) -> CellValueKind {
+    let t = raw.trim();
+    if t.is_empty() {
+        return CellValueKind::Empty;
     }
-    if parse_scale_bnf(clean).is_some()
+    if is_label_or_kv(t, lookup) {
+        return CellValueKind::Label;
+    }
+    let clean = t.trim_end_matches([':', '：', ';', '；', '.']).trim();
+    let non_ws_cnt = clean.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws_cnt <= 1
+        || parse_scale_bnf(clean).is_some()
         || is_valid_date_bnf(clean)
         || clean.chars().any(|c| c.is_ascii_digit())
     {
+        CellValueKind::StructuredData
+    } else {
+        CellValueKind::PlainText
+    }
+}
+
+/// Normalized cell descriptor for pure-structural 2D table layout classification.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StructuralRowCell<'a> {
+    pub text: &'a str,
+    pub x_span: Option<[f64; 2]>,
+    pub y_span: Option<[f64; 2]>,
+    pub merged: bool,
+}
+
+/// Pure-structural 2D layout classification of a table or PSLG face complex.
+/// Distinguishes homogeneous multi-row columnar record tables/bands (drawing index,
+/// equipment schedule, BOM, revision history) from heterogeneous key-value title-block forms.
+#[derive(Debug, Clone)]
+pub(crate) struct TableStructureProfile {
+    pub columnar_header_rows: Vec<bool>,
+    pub columnar_body_rows: Vec<bool>,
+    pub is_pure_columnar_record_table: bool,
+}
+
+impl TableStructureProfile {
+    #[inline]
+    pub(crate) fn row_in_columnar_band(&self, r: usize) -> bool {
+        self.columnar_header_rows.get(r).copied().unwrap_or(false)
+            || self.columnar_body_rows.get(r).copied().unwrap_or(false)
+    }
+}
+
+fn rows_share_column_partition(
+    header: &[StructuralRowCell<'_>],
+    candidate: &[StructuralRowCell<'_>],
+    prev_row: &[StructuralRowCell<'_>],
+    x_tol: f64,
+    y_tol: f64,
+) -> bool {
+    if header.len() != candidate.len() || header.len() < 2 {
         return false;
+    }
+    if candidate.iter().any(|c| c.merged) {
+        return false;
+    }
+    if let (Some(prev_y), Some(cur_y)) = (
+        prev_row.first().and_then(|c| c.y_span),
+        candidate.first().and_then(|c| c.y_span),
+    ) {
+        // Consecutive rows in a columnar band must touch vertically (prev_y0 ~= cur_y1).
+        if (prev_y[0] - cur_y[1]).abs() > y_tol {
+            return false;
+        }
+    }
+    for (hc, bc) in header.iter().zip(candidate.iter()) {
+        if let (Some(hx), Some(bx)) = (hc.x_span, bc.x_span) {
+            if (hx[0] - bx[0]).abs() > x_tol || (hx[1] - bx[1]).abs() > x_tol {
+                return false;
+            }
+        }
     }
     true
 }
 
-/// A cell is data-shaped when it carries content but is neither a canonical label nor a
-/// short label-shaped token (e.g. revision marks `A`/`1`, sheet sizes `A2+1/2`, drawing codes
-/// `WS-01`, long CJK/English descriptions).
-pub(crate) fn looks_like_data_cell_text(raw: &str, lookup: TbLabelLookup) -> bool {
-    let t = raw.trim();
-    if t.is_empty() || lookup(t).is_some() {
-        return false;
-    }
-    if t.ends_with(':') || t.ends_with('：') || t.ends_with(';') || t.ends_with('；') {
-        return false;
-    }
-    if !looks_like_short_label_text(t) {
-        return true;
-    }
-    // Unlisted descriptive body text in schedule/index columns (e.g. 5+ CJK-char drawing names
-    // or multi-word English descriptions >= 10 chars) is data, whereas 2..=4 CJK-char prompts
-    // (`施工单位`, `监理单位`) and short ASCII labels (`CLIENT`, `DRAWN BY`) remain label-shaped.
-    let non_ws: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_non_ascii = non_ws.iter().any(|c| !c.is_ascii());
-    if has_non_ascii {
-        non_ws.len() >= 5
-    } else {
-        non_ws.len() >= 10 && t.split_whitespace().count() >= 2
-    }
-}
-
-/// Count how many rows directly below `(r, c)` in a 2D table grid carry non-label data content
-/// (scanning up to `max_scan` rows below `r`, stopping only on another recognized label cell).
-pub(crate) fn grid_col_data_rows_below(
-    grid: &[Vec<String>],
-    r: usize,
-    c: usize,
+/// Classify every row of a 2D table / PSLG face complex into columnar record bands vs. form rows.
+///
+/// A row `r` is classified as a columnar record header over `k >= 2` consecutive aligned body rows
+/// directly beneath it when:
+/// 1. Row `r` has `>= 2` non-empty cells, no merged spans, and zero `StructuredData` cells.
+/// 2. At least `2` consecutive aligned rows directly below `r` each have `>= 2` non-empty cells
+///    and zero `Label` cells (so stacked KV forms never trigger).
+/// 3. At least one column `c` shows Header-to-Body typed data contrast: `(r, c)` is non-empty text
+///    while `>= 2` body rows in column `c` hold `StructuredData`.
+/// 4. Even-column `[Key | Value | Key | Value]` safeguard: when `cols` is even and EVERY
+///    contrasting column is an odd index (`1, 3, ...`), require that Row `r` contains an adjacent
+///    `(2j, 2j+1)` pair where both cells are `Label` cells (e.g. `图名 | 图号`), preventing
+///    unlisted or ablated 2-/4-column KV forms from being misclassified as record tables.
+pub(crate) fn classify_table_structure(
+    rows: &[Vec<StructuralRowCell<'_>>],
+    x_tol: f64,
+    y_tol: f64,
     lookup: TbLabelLookup,
-    max_scan: usize,
-) -> usize {
-    let mut count = 0usize;
-    let end = grid.len().min(r.saturating_add(1).saturating_add(max_scan));
-    for row in grid.iter().take(end).skip(r.saturating_add(1)) {
-        let Some(cell) = row.get(c) else {
-            continue;
+) -> TableStructureProfile {
+    let n_rows = rows.len();
+    let mut columnar_header_rows = vec![false; n_rows];
+    let mut columnar_body_rows = vec![false; n_rows];
+    if n_rows < 3 {
+        return TableStructureProfile {
+            columnar_header_rows,
+            columnar_body_rows,
+            is_pure_columnar_record_table: false,
         };
-        let t = cell.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if lookup(t).is_some() {
-            break;
-        }
-        if looks_like_data_cell_text(t, lookup) {
-            count += 1;
-        }
     }
-    count
+
+    let kinds: Vec<Vec<CellValueKind>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| classify_cell_value_kind(c.text, lookup))
+                .collect()
+        })
+        .collect();
+
+    let mut r = 0usize;
+    while r + 2 < n_rows {
+        let hrow = &rows[r];
+        let hkinds = &kinds[r];
+        let ncols = hrow.len();
+        let h_non_empty = hkinds.iter().filter(|&&k| k != CellValueKind::Empty).count();
+        let h_has_structured = hkinds.iter().any(|&k| k == CellValueKind::StructuredData);
+        let h_has_merge = hrow.iter().any(|c| c.merged);
+
+        if ncols >= 2 && h_non_empty >= 2 && !h_has_structured && !h_has_merge {
+            let mut body_end = r + 1;
+            let mut body_rows: Vec<usize> = Vec::new();
+            while body_end < n_rows {
+                let prev_idx = if body_end == r + 1 { r } else { body_end - 1 };
+                if !rows_share_column_partition(hrow, &rows[body_end], &rows[prev_idx], x_tol, y_tol)
+                {
+                    break;
+                }
+                let bkinds = &kinds[body_end];
+                let b_non_empty = bkinds.iter().filter(|&&k| k != CellValueKind::Empty).count();
+                if b_non_empty == 0 {
+                    // Empty trailing grid row inside the same band does not start a new form.
+                    body_end += 1;
+                    continue;
+                }
+                if b_non_empty < 2 || bkinds.iter().any(|&k| k == CellValueKind::Label) {
+                    break;
+                }
+                body_rows.push(body_end);
+                body_end += 1;
+            }
+
+            if body_rows.len() >= 2 {
+                let mut contrasting_cols: Vec<usize> = Vec::new();
+                for c in 0..ncols {
+                    if hkinds[c] == CellValueKind::Empty {
+                        continue;
+                    }
+                    let structured_cnt = body_rows
+                        .iter()
+                        .filter(|&&br| kinds[br][c] == CellValueKind::StructuredData)
+                        .count();
+                    if structured_cnt >= 2 {
+                        contrasting_cols.push(c);
+                    }
+                }
+
+                let is_columnar = if contrasting_cols.is_empty() {
+                    false
+                } else if ncols % 2 == 1 || contrasting_cols.iter().any(|&c| c % 2 == 0) {
+                    true
+                } else {
+                    // Even column count where only odd columns hold typed data: distinguish
+                    // `[Key | Value]` forms from `[Label | Label]` headers like `图名 | 图号`.
+                    (0..(ncols / 2)).any(|pair| {
+                        hkinds[pair * 2] == CellValueKind::Label
+                            && hkinds[pair * 2 + 1] == CellValueKind::Label
+                    })
+                };
+
+                if is_columnar {
+                    columnar_header_rows[r] = true;
+                    for &br in &body_rows {
+                        columnar_body_rows[br] = true;
+                    }
+                    r = body_end;
+                    continue;
+                }
+            }
+        }
+        r += 1;
+    }
+
+    let first_non_empty = kinds
+        .iter()
+        .position(|rk| rk.iter().any(|&k| k != CellValueKind::Empty));
+    let is_pure_columnar_record_table = first_non_empty.is_some_and(|first_r| {
+        columnar_header_rows[first_r]
+            && kinds.iter().enumerate().all(|(idx, rk)| {
+                let empty = rk.iter().all(|&k| k == CellValueKind::Empty);
+                empty || columnar_header_rows[idx] || columnar_body_rows[idx]
+            })
+    });
+
+    TableStructureProfile {
+        columnar_header_rows,
+        columnar_body_rows,
+        is_pure_columnar_record_table,
+    }
 }
 
-/// True when `(r, c)` is a column header over a multi-row data list (`>= 2` data rows beneath it
-/// in the same column), distinguishing drawing-index / schedule / revision tables from single-row
-/// stacked title-block cells (#117).
-pub(crate) fn grid_col_has_multi_data_rows(
+/// Grid/NativeTable adapter for `classify_table_structure`.
+/// When `cells` metadata is supplied, rows carrying merged cells (`rowspan > 1 || colspan > 1`)
+/// are explicitly marked so heterogeneous title blocks never look like uniform columnar lists.
+pub(crate) fn classify_grid_structure(
     grid: &[Vec<String>],
+    cells: Option<&[crate::GridCellItem]>,
+    lookup: TbLabelLookup,
+) -> TableStructureProfile {
+    let mut merged_rows: HashSet<usize> = HashSet::new();
+    if let Some(cell_items) = cells {
+        for cm in cell_items {
+            if cm.rowspan > 1 || cm.colspan > 1 {
+                for rr in cm.r0..(cm.r0 + cm.rowspan.max(1)) {
+                    merged_rows.insert(rr);
+                }
+            }
+        }
+    }
+    let rows: Vec<Vec<StructuralRowCell<'_>>> = grid
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            let row_merged = merged_rows.contains(&r);
+            row.iter()
+                .map(|cell| StructuralRowCell {
+                    text: cell.as_str(),
+                    x_span: None,
+                    y_span: None,
+                    merged: row_merged,
+                })
+                .collect()
+        })
+        .collect();
+    classify_table_structure(&rows, 0.0, 0.0, lookup)
+}
+
+/// Pure-structural single-row stacked-header check for a 2-row form (`DRAWING TITLE | SHEET SIZE`
+/// directly above `Ground Floor Plan | A2`): true when `(r, nc)` is plain text (not typed data)
+/// sitting directly above a typed `StructuredData` cell in the same aligned column while `(r+1, c)`
+/// holds a distinct non-label value and row `r+1` has no label cells.
+pub(crate) fn is_stacked_row_header_pair(
+    rows: &[Vec<StructuralRowCell<'_>>],
     r: usize,
     c: usize,
+    nc: usize,
+    x_tol: f64,
+    y_tol: f64,
     lookup: TbLabelLookup,
 ) -> bool {
-    grid_col_data_rows_below(grid, r, c, lookup, 4) >= 2
+    if r + 1 >= rows.len() || c >= rows[r].len() || nc >= rows[r].len() {
+        return false;
+    }
+    if !rows_share_column_partition(&rows[r], &rows[r + 1], &rows[r], x_tol, y_tol) {
+        return false;
+    }
+    let right_kind = classify_cell_value_kind(rows[r][nc].text, lookup);
+    if right_kind == CellValueKind::StructuredData || right_kind == CellValueKind::Empty {
+        return false;
+    }
+    // Row below must be a pure value row (no canonical labels) with distinct aligned cells,
+    // and the column under `nc` must hold a typed data value (e.g. `A2`, `1:100`, `2026-01-01`).
+    if rows[r + 1]
+        .iter()
+        .any(|cell| classify_cell_value_kind(cell.text, lookup) == CellValueKind::Label)
+    {
+        return false;
+    }
+    let below_c = classify_cell_value_kind(rows[r + 1][c].text, lookup);
+    let below_nc = classify_cell_value_kind(rows[r + 1][nc].text, lookup);
+    below_c != CellValueKind::Empty
+        && below_nc == CellValueKind::StructuredData
+        && rows[r + 1][c].text.trim() != rows[r + 1][nc].text.trim()
 }
 
-/// True when two horizontally adjacent cells `(r, c)` and `(r, nc)` form adjacent column headers
-/// of a data table (both columns hold data cells beneath row `r`, #55/#117).
-pub(crate) fn grid_is_header_row_pair(
+pub(crate) fn is_stacked_grid_header_pair(
     grid: &[Vec<String>],
     r: usize,
     c: usize,
     nc: usize,
     lookup: TbLabelLookup,
 ) -> bool {
-    let immediate_both = r + 1 < grid.len()
-        && grid[r + 1]
-            .get(c)
-            .is_some_and(|s| looks_like_data_cell_text(s, lookup))
-        && grid[r + 1]
-            .get(nc)
-            .is_some_and(|s| looks_like_data_cell_text(s, lookup));
-    if immediate_both {
-        return true;
-    }
-    grid_col_data_rows_below(grid, r, c, lookup, 4) >= 2
-        && grid_col_data_rows_below(grid, r, nc, lookup, 4) >= 1
+    let rows: Vec<Vec<StructuralRowCell<'_>>> = grid
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| StructuralRowCell {
+                    text: cell.as_str(),
+                    x_span: None,
+                    y_span: None,
+                    merged: false,
+                })
+                .collect()
+        })
+        .collect();
+    is_stacked_row_header_pair(&rows, r, c, nc, 0.0, 0.0, lookup)
 }
 
 fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
@@ -2019,6 +2239,7 @@ pub fn extract_pslg_title_block(
             max_depth: 6,
             max_entities: 40_000,
             max_minsert_dim: 8,
+            ..Default::default()
         },
         &mut |_d, e, mat, _ly, _depth| {
             match e {
@@ -2503,6 +2724,68 @@ pub fn extract_pslg_title_block(
         }
     }
 
+    // Pure-geometric helper: group all faces of a PSLG connected component (including empty
+    // faces so trailing blank columns stay aligned) into top-to-bottom horizontal bands and
+    // classify the 2D table structure into columnar record bands vs. form rows.
+    let analyze_pslg_component = |comp_faces: &[usize], comp_w: f64, comp_h: f64| -> (
+        Vec<Vec<usize>>,
+        Vec<Vec<String>>,
+        TableStructureProfile,
+        f64,
+        f64,
+    ) {
+        let x_tol = (comp_w * 0.015).max(snap_tol * 4.0);
+        let y_tol = (comp_h * 0.015).max(snap_tol * 4.0);
+        let mut bands: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+        for &fi in comp_faces {
+            let fb = faces[fi].bbox;
+            if let Some(b) = bands
+                .iter_mut()
+                .find(|(y0, y1, _)| (*y0 - fb[1]).abs() <= y_tol && (*y1 - fb[3]).abs() <= y_tol)
+            {
+                b.2.push(fi);
+            } else {
+                bands.push((fb[1], fb[3], vec![fi]));
+            }
+        }
+        bands.sort_by(|a, b| (0.5 * (b.0 + b.1)).total_cmp(&(0.5 * (a.0 + a.1))));
+        let row_faces: Vec<Vec<usize>> = bands
+            .into_iter()
+            .map(|(_, _, mut row)| {
+                row.sort_by(|&a, &b| faces[a].bbox[0].total_cmp(&faces[b].bbox[0]));
+                row
+            })
+            .collect();
+        let row_texts: Vec<Vec<String>> = row_faces
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&fi| faces[fi].lines.join(" ").trim().to_string())
+                    .collect()
+            })
+            .collect();
+        let struct_rows: Vec<Vec<StructuralRowCell<'_>>> = row_faces
+            .iter()
+            .zip(row_texts.iter())
+            .map(|(rf, rt)| {
+                rf.iter()
+                    .zip(rt.iter())
+                    .map(|(&fi, txt)| {
+                        let fb = faces[fi].bbox;
+                        StructuralRowCell {
+                            text: txt.as_str(),
+                            x_span: Some([fb[0], fb[2]]),
+                            y_span: Some([fb[1], fb[3]]),
+                            merged: false,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let profile = classify_table_structure(&struct_rows, x_tol, y_tol, exact_grid_tb_label);
+        (row_faces, row_texts, profile, x_tol, y_tol)
+    };
+
     let mut visited = vec![false; nf];
     let mut best_comp: Option<(Vec<usize>, usize)> = None;
     for i in 0..nf {
@@ -2566,6 +2849,13 @@ pub fn extract_pslg_title_block(
             }
             let comp_w = (bx1 - bx0).abs();
             let comp_h = (by1 - by0).abs();
+            // Reject standalone homogeneous columnar record tables (drawing index, BOM, schedule,
+            // revision history) purely from 2D table structure; composite components that attach
+            // a revision band to a title block remain eligible and filter out only the record band.
+            let (_, _, comp_structure, _, _) = analyze_pslg_component(&comp, comp_w, comp_h);
+            if comp_structure.is_pure_columnar_record_table {
+                continue;
+            }
             let edge_tol_x = (bb.width * 0.06).max(snap_tol * 4.0);
             let edge_tol_y = (bb.height * 0.06).max(snap_tol * 4.0);
             let touches_edges = usize::from((bx0 - bb.xmin).abs() <= edge_tol_x)
@@ -2678,40 +2968,62 @@ pub fn extract_pslg_title_block(
     });
 
     let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
-    let pslg_data_rows_below = |start: usize, max_steps: usize| -> usize {
-        let mut cur = start;
-        let mut count = 0usize;
-        for _ in 0..max_steps {
-            let Some(bj) = find_bottom_neighbor(cur) else {
-                break;
-            };
-            let txt = faces[bj].lines.join(" ");
-            let trimmed = txt.trim();
-            if !trimmed.is_empty() {
-                if exact_grid_tb_label(trimmed).is_some() {
-                    break;
-                }
-                if looks_like_data_cell_text(trimmed, exact_grid_tb_label) {
-                    count += 1;
-                }
+    let (comp_row_faces, comp_row_texts, comp_structure, comp_x_tol, comp_y_tol) =
+        analyze_pslg_component(&comp_idxs, (cx1 - cx0).abs(), (cy1 - cy0).abs());
+    let mut columnar_band_faces: HashSet<usize> = HashSet::new();
+    let mut face_row_col: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (r_idx, rf) in comp_row_faces.iter().enumerate() {
+        let in_band = comp_structure.row_in_columnar_band(r_idx);
+        for (c_idx, &fi) in rf.iter().enumerate() {
+            face_row_col.insert(fi, (r_idx, c_idx));
+            if in_band {
+                columnar_band_faces.insert(fi);
             }
-            cur = bj;
         }
-        count
-    };
-    let is_pslg_header_row_pair = |left_fi: usize, right_fi: usize| -> bool {
-        let below_key_is_data = find_bottom_neighbor(left_fi)
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        let below_val_is_data = find_bottom_neighbor(right_fi)
-            .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
-            .unwrap_or(false);
-        if below_key_is_data && below_val_is_data {
+    }
+    let comp_struct_rows: Vec<Vec<StructuralRowCell<'_>>> = comp_row_faces
+        .iter()
+        .zip(comp_row_texts.iter())
+        .map(|(rf, rt)| {
+            rf.iter()
+                .zip(rt.iter())
+                .map(|(&fi, txt)| {
+                    let fb = faces[fi].bbox;
+                    StructuralRowCell {
+                        text: txt.as_str(),
+                        x_span: Some([fb[0], fb[2]]),
+                        y_span: Some([fb[1], fb[3]]),
+                        merged: false,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let is_pslg_stacked_header_pair = |left_fi: usize, right_fi: usize| -> bool {
+        if columnar_band_faces.contains(&left_fi) || columnar_band_faces.contains(&right_fi) {
             return true;
         }
-        pslg_data_rows_below(left_fi, 4) >= 2 && pslg_data_rows_below(right_fi, 4) >= 1
+        let (Some(&(lr, lc)), Some(&(rr, rc))) =
+            (face_row_col.get(&left_fi), face_row_col.get(&right_fi))
+        else {
+            return false;
+        };
+        lr == rr
+            && rc > lc
+            && is_stacked_row_header_pair(
+                &comp_struct_rows,
+                lr,
+                lc,
+                rc,
+                comp_x_tol,
+                comp_y_tol,
+                exact_grid_tb_label,
+            )
     };
     for &fi in &ordered {
+        if columnar_band_faces.contains(&fi) {
+            continue;
+        }
         let f = &faces[fi];
         if f.lines.is_empty() {
             continue;
@@ -2725,7 +3037,7 @@ pub fn extract_pslg_title_block(
                 let mut rejected_as_header_pair = false;
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if is_pslg_header_row_pair(fi, rj) {
+                    if is_pslg_stacked_header_pair(fi, rj) {
                         rejected_as_header_pair = true;
                     } else if !v.is_empty()
                         && !is_grid_label_or_kv(&v)
@@ -2740,21 +3052,18 @@ pub fn extract_pslg_title_block(
                 if !matched_right
                     && exact_tb_label(line).is_some()
                     && (find_right_neighbor(fi).is_none() || rejected_as_header_pair)
-                    && pslg_data_rows_below(fi, 4) < 2
                 {
-                    // An added grid-only alias at the end of a row must not steal
-                    // an unrelated value from the following row, and a multi-row list
-                    // column header (>= 2 data rows beneath it) must not promote row 1
-                    // to a sheet-level title-block field (#117).
                     if let Some(bj) = find_bottom_neighbor(fi) {
-                        let v = faces[bj].lines.join(" ").trim().to_string();
-                        if !v.is_empty()
-                            && !is_grid_label_or_kv(&v)
-                            && (!is_dt || is_valid_date_bnf(&v))
-                        {
-                            fields.entry(kl.to_string()).or_insert_with(|| v.clone());
-                            raw_cells.push((kl.to_string(), v));
-                            used_as_kv_face.insert(bj);
+                        if !columnar_band_faces.contains(&bj) {
+                            let v = faces[bj].lines.join(" ").trim().to_string();
+                            if !v.is_empty()
+                                && !is_grid_label_or_kv(&v)
+                                && (!is_dt || is_valid_date_bnf(&v))
+                            {
+                                fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                                raw_cells.push((kl.to_string(), v));
+                                used_as_kv_face.insert(bj);
+                            }
                         }
                     }
                 }
@@ -2830,7 +3139,7 @@ pub fn extract_pslg_title_block(
                             // directly above data rows in their own columns. Require both
                             // bottom-neighbors to be data-shaped before rejecting, so stacked
                             // label columns (`SCALE` over `DATE`) never false-trigger.
-                            let header_row = is_pslg_header_row_pair(fi, rj);
+                            let header_row = is_pslg_stacked_header_pair(fi, rj);
                             if !v.is_empty() && !is_grid_label_or_kv(&v) && !header_row {
                                 fields.entry(key_str.clone()).or_insert_with(|| v.clone());
                                 raw_cells.push((key_str, v));
@@ -2991,7 +3300,9 @@ pub fn extract_pslg_title_block(
             let cs = x1i.saturating_sub(x0i).max(1);
             let rs = y1i.saturating_sub(y0i).max(1);
             let ar = faces[fi].area / complex_area;
-            pslg_cells.push((r_idx, c_idx, rs, cs, ar, faces[fi].max_h, txt.clone()));
+            if !columnar_band_faces.contains(&fi) {
+                pslg_cells.push((r_idx, c_idx, rs, cs, ar, faces[fi].max_h, txt.clone()));
+            }
             row.push(txt);
         }
         raw_rows.push(row.join("  |  "));

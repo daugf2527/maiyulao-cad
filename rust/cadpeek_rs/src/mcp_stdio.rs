@@ -1495,20 +1495,6 @@ fn inspect_single_layout_mcp_value(
     Ok(val)
 }
 
-fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
-    let p = Path::new(dir_str);
-    if p.join("catalog_search.jsonl").is_file() || p.join("catalog.json").is_file() {
-        return dir_str.to_string();
-    }
-    let nested = p.join(".cadpeek_catalog");
-    if nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file() {
-        return nested.to_string_lossy().into_owned();
-    }
-    dir_str.to_string()
-}
-
-
-
 fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1678,8 +1664,7 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
     let limit = opt_usize(args, "limit", DEFAULT_SEARCH_LIMIT).max(1);
 
     if Path::new(file).is_dir() {
-        let cat_dir = resolve_catalog_dir_for_query(file);
-        let out = search_dir_or_catalog_rs(&cat_dir, pattern, is_regex, layout, !no_rotate, limit)?;
+        let out = search_dir_or_catalog_rs(file, pattern, is_regex, layout, !no_rotate, limit)?;
         return serde_json::to_value(&out)
             .map_err(|e| format!("Failed serializing catalog search result: {e}"));
     }
@@ -1915,9 +1900,8 @@ fn tool_cad_query_inner(
                         .to_string(),
                 );
             }
-            let cat_dir = resolve_catalog_dir_for_query(file);
             let out = crate::batch_frames::search_dir_or_catalog_paged_rs(
-                &cat_dir,
+                file,
                 pattern,
                 is_regex,
                 layout,
@@ -2820,7 +2804,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
     crate::error_classify::validate_domain(raw_domain)?;
     let with_axes = opt_bool(args, "with_axes", false);
-    let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
+    let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
     let standards = opt_str(args, "standards");
     let layer_state = opt_str(args, "layer_state");

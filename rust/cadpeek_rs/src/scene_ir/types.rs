@@ -1049,6 +1049,14 @@ impl NormalizedScene {
         }
     }
 
+    pub(crate) fn xref_cycle_count(&self) -> usize {
+        self.xref_issues
+            .iter()
+            .filter(|i| i.reason == "cycle")
+            .map(|i| i.count)
+            .sum()
+    }
+
     pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
         self.query_enrich.as_ref()
     }

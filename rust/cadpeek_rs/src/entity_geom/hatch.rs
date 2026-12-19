@@ -115,11 +115,10 @@ pub(crate) fn extract_hatch_geometry(
         HatchPatternType::Predefined => "predefined",
         HatchPatternType::Custom => "custom",
     };
+    // The authored origin can differ from both the first pattern line and a seed.
     let raw_origin = h
-        .pattern
-        .lines
-        .first()
-        .map(|l| l.base_point)
+        .stored_pattern_origin()
+        .or_else(|| h.pattern.lines.first().map(|line| line.base_point))
         .or_else(|| h.seed_points.first().copied());
     let origin = raw_origin.and_then(|o| {
         let (wx, wy) = plane.apply_xy(o.x, o.y);

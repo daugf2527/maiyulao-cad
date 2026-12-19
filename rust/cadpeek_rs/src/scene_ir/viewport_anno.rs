@@ -61,9 +61,9 @@ pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
         && vp.width.is_finite()
         && vp.height.is_finite()
         && vp.view_height.is_finite()
-        && vp.width > 1e-6
-        && vp.height > 1e-6
-        && vp.view_height > 1e-6
+        && vp.width > 1e-12
+        && vp.height > 1e-12
+        && vp.view_height > 1e-12
 }
 
 /// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
@@ -157,7 +157,9 @@ impl ActiveClip {
         if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
             return None;
         }
-        if (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-12 {
+        if (p1.0 - p0.0).hypot(p1.1 - p0.1)
+            <= cad_kernel::ScaleContext::segment_zero_eps([p0.0, p0.1], [p1.0, p1.1])
+        {
             return clips.iter().all(|c| c.passes(p0.0, p0.1)).then_some((p0.0, p0.1, p0.0, p0.1));
         }
         let mut segs: Vec<Vec<[f64; 2]>> = vec![vec![[p0.0, p0.1], [p1.0, p1.1]]];
@@ -270,7 +272,8 @@ pub fn evaluate_entity_annotative_mat2d(
             (sx, sy)
         })
         .unwrap_or((1.0, 1.0));
-    let has_shift = (tx_target - bx).abs() > 1e-9 || (ty_target - by).abs() > 1e-9;
+    let has_shift = (tx_target - bx).abs() > cad_kernel::ScaleContext::coord_eq_eps(tx_target, bx)
+        || (ty_target - by).abs() > cad_kernel::ScaleContext::coord_eq_eps(ty_target, by);
     let has_rot = d_rot.abs() > 1e-9;
     let has_scale = (rsx - 1.0).abs() > 1e-9 || (rsy - 1.0).abs() > 1e-9;
     if !has_shift && !has_rot && !has_scale {

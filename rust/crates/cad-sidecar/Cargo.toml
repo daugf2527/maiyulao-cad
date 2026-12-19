@@ -1,6 +1,6 @@
 [package]
 name = "cad-sidecar"
-version = "11.4.1"
+version = "11.5.0"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"

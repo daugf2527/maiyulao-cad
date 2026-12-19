@@ -1,0 +1,103 @@
+"""Hermetic registry gate tests: run the metadata steps, not publication."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+
+REPO = "daugf2527/maiyulao-cad"
+VERSION = "11.4.1"
+TAG = f"v{VERSION}"
+ASSET = f"maiyulao-cad-{VERSION}.mcpb"
+URL = f"https://github.com/{REPO}/releases/download/{TAG}/{ASSET}"
+SHA256 = hashlib.sha256(b"test release bundle").hexdigest()
+OLD_URL = f"https://github.com/{REPO}/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb"
+pytestmark = pytest.mark.skipif(
+    not shutil.which("bash") or not shutil.which("jq"), reason="GitHub release steps require bash and jq"
+)
+
+
+@pytest.fixture(scope="module")
+def jobs():
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
+    return yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+
+
+def mcpb(**overrides):
+    return {"registryType": "mcpb", "identifier": URL, "fileSha256": SHA256, **overrides}
+
+
+def run_step(jobs, job, step_id, tmp_path, **env):
+    step = next(s for s in jobs[job]["steps"] if s.get("id") == step_id)
+    output = tmp_path / "github-output"
+    process = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "TAG": TAG,
+            "GH_REPO": REPO,
+            "GITHUB_OUTPUT": str(output),
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert process.returncode == 0, process.stderr or process.stdout
+    return output.read_text().splitlines() if output.exists() else []
+
+
+@pytest.mark.parametrize(
+    ("version", "packages", "release_hash", "proceed"),
+    [
+        pytest.param(VERSION, [mcpb()], SHA256, True, id="aligned"),
+        pytest.param("11.4.2", [mcpb()], SHA256, False, id="main_moved"),
+        pytest.param(VERSION, [mcpb(identifier=OLD_URL)], SHA256, False, id="stale_bundle_url"),
+        pytest.param(VERSION, [mcpb(fileSha256="a" * 64)], SHA256, False, id="stale_manifest_checksum"),
+        pytest.param(VERSION, [mcpb(fileSha256=None)], SHA256, False, id="missing_manifest_checksum"),
+        pytest.param(VERSION, [mcpb(identifier=URL.replace(REPO, "other/fork"))], SHA256, False, id="wrong_repo"),
+        pytest.param(VERSION, [{"registryType": "npm"}], SHA256, False, id="missing_bundle"),
+        pytest.param(VERSION, [mcpb()], "", False, id="missing_release_checksum"),
+        pytest.param(VERSION, [mcpb()], "unknown", False, id="malformed_release_checksum"),
+        pytest.param(VERSION, [{"registryType": "npm"}, mcpb(fileSha256=SHA256.upper())], SHA256, True,
+                     id="other_package_with_aligned_bundle"),
+        pytest.param(VERSION, [mcpb(), mcpb(identifier=OLD_URL)], SHA256, False, id="additional_stale_bundle"),
+    ],
+)
+def test_registry_gate_checks_published_bundle(jobs, tmp_path, version, packages, release_hash, proceed):
+    (tmp_path / "server.json").write_text(json.dumps({"version": version, "packages": packages}))
+    result = run_step(jobs, "publish-mcp-registry", "gate", tmp_path, BUNDLE_SHA256=release_hash)
+    assert result == [f"proceed={str(proceed).lower()}"]
+
+
+def test_registry_gate_skips_malformed_manifest(jobs, tmp_path):
+    (tmp_path / "server.json").write_text("{")
+    assert run_step(jobs, "publish-mcp-registry", "gate", tmp_path, BUNDLE_SHA256=SHA256) == ["proceed=false"]
+
+
+@pytest.mark.parametrize(
+    ("sums", "expected"),
+    [
+        pytest.param(f"{SHA256.upper()}  {ASSET}\n", [f"sha256={SHA256}"], id="normalized_bundle_checksum"),
+        pytest.param(f"{SHA256} *{ASSET}\n", [f"sha256={SHA256}"], id="binary_checksum_format"),
+        pytest.param(f"{SHA256}  different.mcpb\n", [], id="missing_bundle_row"),
+        pytest.param(f"not-a-checksum  {ASSET}\n", [], id="malformed_bundle_row"),
+        pytest.param(f"{SHA256}  {ASSET}\n{SHA256}  {ASSET}\n", [], id="duplicate_bundle_row"),
+    ],
+)
+def test_sync_back_exports_published_bundle_checksum(jobs, tmp_path, sums, expected):
+    (tmp_path / "SHA256SUMS.txt").write_text(sums)
+    assert run_step(jobs, "sync-back", "bundle", tmp_path) == expected
+    assert not (tmp_path / "SHA256SUMS.txt").exists()
+    assert jobs["sync-back"]["outputs"]["bundle_sha256"] == "${{ steps.bundle.outputs.sha256 }}"
+    gate = next(s for s in jobs["publish-mcp-registry"]["steps"] if s.get("id") == "gate")
+    assert gate["env"]["BUNDLE_SHA256"] == "${{ needs.sync-back.outputs.bundle_sha256 }}"

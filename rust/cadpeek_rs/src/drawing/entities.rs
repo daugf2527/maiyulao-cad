@@ -99,6 +99,10 @@ pub(super) fn add_item(
             let mut max_x = f64::NEG_INFINITY;
             let mut max_y = f64::NEG_INFINITY;
             let mut twice_area = 0.0_f64;
+            // A local origin keeps large drawing coordinates out of the
+            // products: e.g. georeferenced vertices can be far from (0, 0)
+            // even though the mask's extent is only a few drawing units.
+            let [origin_x, origin_y] = points[0];
             for i in 0..points.len() {
                 let a = points[i];
                 let b = points[(i + 1) % points.len()];
@@ -106,9 +110,18 @@ pub(super) fn add_item(
                 min_y = min_y.min(a[1]);
                 max_x = max_x.max(a[0]);
                 max_y = max_y.max(a[1]);
-                twice_area += a[0] * b[1] - b[0] * a[1];
+                twice_area += (a[0] - origin_x) * (b[1] - origin_y)
+                    - (b[0] - origin_x) * (a[1] - origin_y);
             }
-            if (max_x - min_x) <= 1e-9 || (max_y - min_y) <= 1e-9 || twice_area.abs() <= 1e-9 {
+            let width = max_x - min_x;
+            let height = max_y - min_y;
+            if !width.is_finite()
+                || !height.is_finite()
+                || !twice_area.is_finite()
+                || width <= 1e-9
+                || height <= 1e-9
+                || twice_area.abs() <= 1e-9
+            {
                 return Err("wipeout boundary must enclose non-zero area".into());
             }
             let mut ring: Vec<Vector2> = points
@@ -238,22 +251,28 @@ pub(super) fn add_item(
             let name = &resolve_block_record(doc, &block)
                 .ok_or("unknown block")?
                 .name;
+            const WRITER_SCALE_EPSILON: f64 = 1e-12;
+            let below_minimum = |v: f64| v.abs() < WRITER_SCALE_EPSILON;
             let (sx, sy) = if scale_x.is_some() || scale_y.is_some() {
                 let sx = scale_x.unwrap_or(1.);
                 let sy = scale_y.unwrap_or(1.);
-                if !sx.is_finite() || !sy.is_finite() || sx == 0. || sy == 0. {
-                    return Err("scale_x and scale_y must be finite and nonzero".into());
+                if !sx.is_finite() || !sy.is_finite() || below_minimum(sx) || below_minimum(sy) {
+                    return Err(
+                        "scale_x and scale_y must be finite and above the writer minimum".into(),
+                    );
                 }
                 (sx, sy)
             } else {
                 let s = positive(scale.unwrap_or(1.), "scale")?;
+                if below_minimum(s) {
+                    return Err("scale is below the CAD writer minimum".into());
+                }
                 (s, s)
             };
             let mut reference = acadrust::entities::Insert::new(name, point(at))
                 .with_scale(sx, sy, 1.)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
-            if (reference.x_scale() - sx).abs() > 1e-12 || (reference.y_scale() - sy).abs() > 1e-12
-            {
+            if reference.x_scale() != sx || reference.y_scale() != sy {
                 return Err("scale is below the CAD writer minimum".into());
             }
             super::attributes::attach(doc, &mut reference, attributes)?;

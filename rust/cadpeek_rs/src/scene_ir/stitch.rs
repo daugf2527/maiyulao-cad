@@ -138,7 +138,7 @@ fn partition_margin(scale: f64, text_height: f64, gap: Option<f64>) -> f64 {
         .map(|gt| gt * scale)
         .unwrap_or(0.0)
         .max(text_height * scale * 1e-2)
-        .max(1e-6)
+        .max(1e-12)
 }
 
 #[allow(clippy::too_many_arguments)]

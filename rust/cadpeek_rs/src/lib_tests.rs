@@ -2962,6 +2962,98 @@ fn test_issue117_index_table_header_not_promoted_to_drawing_title() {
 }
 
 #[test]
+fn test_2d_table_structure_classifier_general_invariants() {
+    let no_lexicon: cad_protocol::TbLabelLookup = |_| None;
+
+    // 1. Short 4-char CJK drawing names ("总平面图", "大样详图") & 1-word English titles ("PLAN", "ROOF")
+    //    must still be classified as pure columnar record tables WITHOUT character-length heuristics.
+    let short_cjk_index: Vec<Vec<String>> = vec![
+        vec!["序号".into(), "图号".into(), "图名".into(), "图纸规格".into()],
+        vec!["1".into(), "水施-01".into(), "总平面图".into(), "A2".into()],
+        vec!["2".into(), "水施-02".into(), "大样详图".into(), "A2".into()],
+    ];
+    let p_cjk = cad_protocol::classify_grid_structure(
+        &short_cjk_index,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(p_cjk.is_pure_columnar_record_table, "4-char CJK index must be columnar");
+    assert!(p_cjk.columnar_header_rows[0] && p_cjk.columnar_body_rows[1] && p_cjk.columnar_body_rows[2]);
+    // Same classification must hold even under lexicon ablation!
+    assert!(
+        cad_protocol::classify_grid_structure(&short_cjk_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-char CJK index must remain columnar even under zero-lexicon ablation"
+    );
+
+    let short_en_index: Vec<Vec<String>> = vec![
+        vec!["NO.".into(), "DWG NO".into(), "TITLE".into(), "SIZE".into(), "REMARKS".into()],
+        vec!["1".into(), "A-01".into(), "PLAN".into(), "A1".into(), "".into()],
+        vec!["2".into(), "A-02".into(), "ROOF".into(), "A1".into(), "".into()],
+    ];
+    assert!(
+        cad_protocol::classify_grid_structure(&short_en_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "short 1-word English index must be columnar"
+    );
+
+    // 2. Even-column alternating KV form (2-col and 4-col, even under zero-lexicon ablation)
+    //    must NOT be misclassified as a columnar record table.
+    let kv_2col_unlisted: Vec<Vec<String>> = vec![
+        vec!["施工图审查".into(), "中建一局".into()],
+        vec!["工程总承包单位".into(), "华东监理".into()],
+        vec!["合同编号".into(), "HT-2026-01".into()],
+        vec!["建筑面积".into(), "12500m2".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_2col_unlisted, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "2-col unlisted KV form must never be classified as columnar record table"
+    );
+
+    let kv_4col_ablated: Vec<Vec<String>> = vec![
+        vec!["PROJECT".into(), "Alpha".into(), "CLIENT".into(), "Beta".into()],
+        vec!["DWG NO".into(), "E-101".into(), "REV".into(), "A".into()],
+        vec!["SCALE".into(), "1:100".into(), "DATE".into(), "2026-01-01".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_4col_ablated, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col alternating KV form under ablation must remain a form, not a record table"
+    );
+
+    // 3. 4-col GB signature grid (all plain text, no typed-column contrast) must remain a form.
+    let sig_grid: Vec<Vec<String>> = vec![
+        vec!["给排水".into(), "张三".into(), "暖通".into(), "李四".into()],
+        vec!["电气".into(), "王五".into(), "结构".into(), "赵六".into()],
+        vec!["建筑".into(), "陈七".into(), "景观".into(), "刘八".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&sig_grid, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col signature grid must not be misclassified as columnar record table"
+    );
+
+    // 4. Composite table (revision band stacked directly above title-block form):
+    //    NOT pure columnar, ONLY the revision band rows are flagged as columnar.
+    let composite: Vec<Vec<String>> = vec![
+        vec!["No.".into(), "Description".into(), "Date".into()],
+        vec!["A".into(), "ISSUED FOR REVIEW".into(), "12-05-2024".into()],
+        vec!["B".into(), "ISSUED FOR CONSTRUCTION".into(), "20-06-2024".into()],
+        vec!["DWG NO".into(), "A-101".into(), "1:100".into()],
+    ];
+    let p_comp = cad_protocol::classify_grid_structure(
+        &composite,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(!p_comp.is_pure_columnar_record_table);
+    assert!(p_comp.columnar_header_rows[0]);
+    assert!(p_comp.columnar_body_rows[1] && p_comp.columnar_body_rows[2]);
+    assert!(!p_comp.row_in_columnar_band(3));
+}
+
+#[test]
 fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
     use acadrust::entities::{EntityType, Line, Text};
     use acadrust::types::Vector3;
@@ -3066,4 +3158,241 @@ fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
     assert!(out.frames[2].title_block.is_none());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_issue76_canonical_block_expand_parity_across_pipelines() {
+    use acadrust::entities::{EntityType, Insert, Line, Text};
+    use acadrust::tables::{BlockRecord, Layer};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_issue76_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dxf_path = dir.join("deep_cycle_frozen.dxf");
+
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_LY");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).unwrap();
+
+    // 1. 66-level nested chain B_0 -> B_1 -> ... -> B_65 (exceeds MAX_BLOCK_DEPTH = 64)
+    let depth_levels = MAX_BLOCK_DEPTH + 2;
+    let mut blk_handles = Vec::with_capacity(depth_levels);
+    for i in 0..depth_levels {
+        let mut br = BlockRecord::new(format!("CHAIN_{i}"));
+        br.handle = doc.allocate_handle();
+        let h = br.handle;
+        doc.block_records.add(br).unwrap();
+        blk_handles.push(h);
+    }
+    for i in 0..depth_levels {
+        let mut txt = Text::default();
+        txt.value = format!("LVL_{i}");
+        txt.insertion_point = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
+        txt.height = 3.0;
+        txt.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Text(txt)).unwrap();
+
+        let mut ln = Line::default();
+        ln.start = Vector3::new(i as f64 * 10.0, 5.0, 0.0);
+        ln.end = Vector3::new(i as f64 * 10.0 + 1.0, 5.0, 0.0);
+        ln.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+
+        if i + 1 < depth_levels {
+            let mut sub = Insert::new(format!("CHAIN_{}", i + 1), Vector3::ZERO);
+            sub.common.owner_handle = blk_handles[i];
+            doc.add_entity(EntityType::Insert(sub)).unwrap();
+        }
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("CHAIN_0", Vector3::ZERO)))
+        .unwrap();
+
+    // 2. Mutual 2-block cycle CYC_A <-> CYC_B
+    let mut cyc_a = BlockRecord::new("CYC_A");
+    cyc_a.handle = doc.allocate_handle();
+    let cyc_a_h = cyc_a.handle;
+    doc.block_records.add(cyc_a).unwrap();
+    let mut cyc_b = BlockRecord::new("CYC_B");
+    cyc_b.handle = doc.allocate_handle();
+    let cyc_b_h = cyc_b.handle;
+    doc.block_records.add(cyc_b).unwrap();
+
+    let mut ct = Text::default();
+    ct.value = "CYC_TEXT".to_string();
+    ct.insertion_point = Vector3::new(0.0, 100.0, 0.0);
+    ct.height = 3.0;
+    ct.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Text(ct)).unwrap();
+    let mut a_to_b = Insert::new("CYC_B", Vector3::ZERO);
+    a_to_b.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Insert(a_to_b)).unwrap();
+    let mut b_to_a = Insert::new("CYC_A", Vector3::ZERO);
+    b_to_a.common.owner_handle = cyc_b_h;
+    doc.add_entity(EntityType::Insert(b_to_a)).unwrap();
+    doc.add_entity(EntityType::Insert(Insert::new("CYC_A", Vector3::ZERO)))
+        .unwrap();
+
+    // 3. Frozen-layer INSERT must be excluded identically across pipelines
+    let mut fblk = BlockRecord::new("FROZEN_BLK");
+    fblk.handle = doc.allocate_handle();
+    let fblk_h = fblk.handle;
+    doc.block_records.add(fblk).unwrap();
+    let mut ft = Text::default();
+    ft.value = "HIDDEN_FROZEN_TEXT".to_string();
+    ft.insertion_point = Vector3::new(0.0, 200.0, 0.0);
+    ft.height = 3.0;
+    ft.common.owner_handle = fblk_h;
+    doc.add_entity(EntityType::Text(ft)).unwrap();
+    let mut fins = Insert::new("FROZEN_BLK", Vector3::ZERO);
+    fins.common.layer = "FROZEN_LY".to_string();
+    doc.add_entity(EntityType::Insert(fins)).unwrap();
+
+    DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+    let pstr = dxf_path.to_str().unwrap();
+
+    // inspect_impl vs scene_ir query MUST agree 100% on expanded levels, cycles, and frozen exclusions
+    let ins = inspect_impl(pstr, "Model", false).expect("inspect deep+cycle+frozen");
+    assert!(ins.depth_truncated_count >= 1, "expected depth truncation in inspect");
+    assert!(ins.cycle_refs_count >= 1, "expected cycle detection in inspect");
+    let ins_lvl: BTreeSet<String> = ins
+        .texts
+        .iter()
+        .filter(|t| t.text.starts_with("LVL_"))
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(
+        ins_lvl.len(),
+        MAX_BLOCK_DEPTH,
+        "inspect must expand exactly MAX_BLOCK_DEPTH ({MAX_BLOCK_DEPTH}) nested levels, got {}",
+        ins_lvl.len()
+    );
+    assert!(!ins.texts.iter().any(|t| t.text == "HIDDEN_FROZEN_TEXT"));
+    assert!(ins.texts.iter().any(|t| t.text == "CYC_TEXT"));
+
+    let q = scene_ir::query_scene_entities_rs(
+        pstr,
+        "Model",
+        None,
+        &[],
+        &["ANY_TEXT".to_string()],
+        None,
+        false,
+        500,
+    )
+    .expect("query ANY_TEXT deep+cycle+frozen");
+    let q_lvl: BTreeSet<String> = q
+        .entities
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .filter(|s| s.starts_with("LVL_"))
+        .collect();
+    assert_eq!(
+        ins_lvl, q_lvl,
+        "inspect and query diverged on MAX_BLOCK_DEPTH boundary (#76)"
+    );
+    assert!(!q
+        .entities
+        .iter()
+        .any(|e| e.text.as_deref() == Some("HIDDEN_FROZEN_TEXT")));
+
+    // doc_loader estimator must also remain bounded and deterministic
+    let (est, _, _) = doc_loader::estimate_expanded_entities_with_clamped(&doc);
+    assert!(est >= MAX_BLOCK_DEPTH as u64 && est < 10_000, "unexpected estimate {est}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
+    use acadrust::entities::{EntityType, LwPolyline, LwVertex, Wipeout};
+    use acadrust::types::Vector2;
+    use acadrust::CadDocument;
+
+    // Test across 10 orders of magnitude: micro (1e-4), meters (1.0), mm (1e3), GIS/macro (1e6)
+    for &s in &[1e-4_f64, 1.0, 1e3, 1e6] {
+        // 1. Scale-relative point_in_polygon: square [0, s] x [0, s]
+        let poly = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+        assert!(
+            scene_ir::point_in_polygon(0.5 * s, 0.5 * s, &poly),
+            "scale {s}: center must be inside"
+        );
+        assert!(
+            !scene_ir::point_in_polygon(1.01 * s, 0.5 * s, &poly),
+            "scale {s}: point 1% outside must NOT be inside"
+        );
+        // Point outside by 2e-3 * s (which at s=1e-4 is 2e-7 < old hardcoded 1e-6!) MUST be outside
+        assert!(
+            !scene_ir::point_in_polygon(1.002 * s, 0.5 * s, &poly),
+            "scale {s}: point 0.2% outside must NOT be swallowed by absolute 1e-6 tolerance"
+        );
+
+        // 2. Disjoint bbox partitioning at micro & macro scales: two squares separated by 0.05 * s
+        let boxes = vec![
+            [0.0, 0.0, s, s],
+            [1.05 * s, 0.0, 2.05 * s, s],
+        ];
+        let groups = scene_ir::partition_disjoint_bbox_components(&boxes, 1e-4);
+        assert_eq!(
+            groups.len(),
+            2,
+            "scale {s}: disjoint squares must stay in 2 separate components"
+        );
+
+        // 3. Full NormalizedScene + WIPEOUT occlusion + closed-loop area conservation across scales
+        let mut doc = CadDocument::new();
+        // Bottom square [0, 10s] x [0, 10s], area = 100 * s^2 (will be occluded by wipeout)
+        let mut hidden_sq = LwPolyline::new();
+        hidden_sq.is_closed = true;
+        for (x, y) in [
+            (0.0, 0.0),
+            (10.0 * s, 0.0),
+            (10.0 * s, 10.0 * s),
+            (0.0, 10.0 * s),
+        ] {
+            hidden_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(hidden_sq)).unwrap();
+
+        // Higher-draw-order WIPEOUT covering [-s, 11s] x [-s, 11s]
+        let ring = [
+            Vector2::new(-s, -s),
+            Vector2::new(11.0 * s, -s),
+            Vector2::new(11.0 * s, 11.0 * s),
+            Vector2::new(-s, 11.0 * s),
+            Vector2::new(-s, -s),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.0)))
+            .unwrap();
+
+        // Visible unoccluded square [30s, 40s] x [0, 10s], area = 100 * s^2
+        let mut vis_sq = LwPolyline::new();
+        vis_sq.is_closed = true;
+        for (x, y) in [
+            (30.0 * s, 0.0),
+            (40.0 * s, 0.0),
+            (40.0 * s, 10.0 * s),
+            (30.0 * s, 10.0 * s),
+        ] {
+            vis_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(vis_sq)).unwrap();
+
+        let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        assert_eq!(
+            scene.occluded_entities_count, 1,
+            "scale {s}: WIPEOUT must occlude exactly 1 entity across micro/macro scales"
+        );
+        let loops = scene.closed_loops_all();
+        let net = loops.total_net_area.expect("net area");
+        let norm_area = net / (s * s);
+        assert!(
+            (norm_area - 100.0).abs() < 1e-3,
+            "scale {s}: expected normalized net area 100.0, got {norm_area}"
+        );
+    }
 }

@@ -2191,8 +2191,7 @@ pub(crate) fn bounds_components(
     let expanded: Vec<[f64; 4]> = (0..n)
         .map(|i| {
             let b = bbox(i);
-            let diag = (b[2] - b[0]).hypot(b[3] - b[1]);
-            let pad = (diag * pad_rel).max(1e-9);
+            let pad = cad_kernel::ScaleContext::bbox_pad_rel(b, pad_rel);
             [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
         })
         .collect();

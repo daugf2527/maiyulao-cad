@@ -58,7 +58,7 @@ fn compute(
     py: Python<'_>,
     run: impl FnOnce() -> Result<String, String> + Send,
 ) -> Result<String, String> {
-    py.allow_threads(move || {
+    py.detach(move || {
         check_process()?;
         let pool = python_pool()?;
         let context = crate::mcp_stdio::RequestContext::capture();
@@ -192,7 +192,7 @@ fn stats_file(
 fn clear_cache(py: Python<'_>) -> PyResult<()> {
     check_process().map_err(map_err)?;
     // Release Python GIL before acquiring global cache mutexes and trimming allocator arenas.
-    py.allow_threads(|| {
+    py.detach(|| {
         clear_cad_doc_cache();
         render::clear_font_caches();
         scene_ir::clear_scene_cache();

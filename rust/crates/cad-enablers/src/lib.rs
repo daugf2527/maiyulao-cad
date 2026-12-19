@@ -20,9 +20,10 @@ pub mod native_engines;
 pub mod vertical_classes;
 
 pub use enablers_impl::{
-    decode_document_custom_entities, default_enabler_registry, is_tarch_class_name,
-    AcadArchEnabler, Civil3dEnabler, DecodedCustomEntitySample, DocumentEnablersReport,
-    Map3dEnabler, TarchEnabler, UnmatchedCustomEntitySample,
+    decode_document_custom_entities, decode_document_custom_entities_with_registry,
+    default_enabler_registry, is_tarch_class_name, AcadArchEnabler, Civil3dEnabler,
+    DecodedCustomEntitySample, DocumentEnablersReport, Map3dEnabler, TarchEnabler,
+    UnmatchedCustomEntitySample,
 };
 
 pub use annotative::{
@@ -48,8 +49,7 @@ pub use native_engines::{
     VbaProjectAuditSummary,
 };
 pub use vertical_classes::{
-    cut_tin_surface_profiles, cut_tin_triangles_exact, inspect_vertical_classes, ArchEntitySummary,
-    CivilEntitySummary, ContinuousWallChainSummary, MemberSizeSummary, MvBlockRefSummary,
-    OpeningSizeSummary, RegisteredVerticalClass, StairSizeSummary, TinSectionPointSummary,
-    TinSectionProfile, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
+    inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, ContinuousWallChainSummary,
+    MemberSizeSummary, MvBlockRefSummary, OpeningSizeSummary, RegisteredVerticalClass,
+    StairSizeSummary, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
 };

@@ -104,8 +104,10 @@ pub(crate) fn spatial_clip(
         (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
     };
     let boundary_points = if let [a, b] = points {
+        // Boundary coordinates precede placement; a small nonzero span can
+        // become an ordinary rectangle after applying the clip transforms.
         if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite())
-            || (a.x - b.x).abs() < 1e-12 || (a.y - b.y).abs() < 1e-12
+            || a.x == b.x || a.y == b.y
         {
             return None;
         }

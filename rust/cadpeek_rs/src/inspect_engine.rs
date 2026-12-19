@@ -72,16 +72,16 @@ pub(crate) fn count_block_limits_rec(
     steps: &mut usize,
 ) -> (usize, usize, Option<usize>) {
     const MAX_LIMIT_SCAN_STEPS: usize = 250_000;
-    if block_name.is_empty() {
-        return (0, 0, None);
-    }
-    if depth >= MAX_BLOCK_DEPTH {
-        return (1, 0, None);
+    match cad_kernel::check_block_expand(depth, block_name, stack) {
+        cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
+        cad_kernel::BlockExpandGuard::DepthExceeded => return (1, 0, None),
+        cad_kernel::BlockExpandGuard::CycleDetected => {
+            let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(block_name));
+            return (0, 1, cycle_idx);
+        }
+        cad_kernel::BlockExpandGuard::Allow => {}
     }
     let key = block_name.to_ascii_lowercase();
-    if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
-        return (0, 1, Some(cycle_idx));
-    }
     let rem = MAX_BLOCK_DEPTH - depth;
     if let Some(&(t, c)) = memo.get(&(key.clone(), rem)) {
         return (t, c, None);
@@ -674,11 +674,7 @@ fn inspect_with_rows(
         table_non_finite_bbox_count: &mut usize,
         visit_budget: &mut usize,
     ) {
-        if *visit_budget == 0
-            || depth > MAX_BLOCK_DEPTH
-            || bname.is_empty()
-            || stack.iter().any(|s| s.eq_ignore_ascii_case(bname))
-        {
+        if *visit_budget == 0 || bname.is_empty() {
             return;
         }
         *visit_budget -= 1;
@@ -1074,6 +1070,11 @@ fn inspect_with_rows(
                     if truncated {
                         *minsert_cells_truncated += 1;
                     }
+                    if cad_kernel::check_block_expand(depth, &sub.block_name, stack)
+                        != cad_kernel::BlockExpandGuard::Allow
+                    {
+                        continue;
+                    }
                     for cell in cells {
                         let next_mat = affine_mul(parent_mat, cell.mat2d());
                         if let Some(clip) = local_clip {
@@ -1117,7 +1118,7 @@ fn inspect_with_rows(
                     }
                 }
                 EntityType::Unknown(_) | EntityType::Extended(_) => {
-                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(be);
+                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(be, doc.header.dim_scale);
                     if let Some(dec) = decoded_tarch.as_ref() {
                         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                             if let (Some(center), Some(txt), Some(height)) =
@@ -1582,6 +1583,11 @@ fn inspect_with_rows(
                 if truncated {
                     minsert_cells_truncated += 1;
                 }
+                if cad_kernel::check_block_expand(0, &ins.block_name, &blk_stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
+                    continue;
+                }
                 for cell in cells {
                     let mat = cell.mat2d();
                     let top_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
@@ -1669,7 +1675,7 @@ fn inspect_with_rows(
                 *has_3d.entry(dt.to_string()).or_insert(0) += 1;
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(e);
+                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, doc.header.dim_scale);
                 if let Some(dec) = decoded_tarch.as_ref() {
                     if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                         if let (Some(center), Some(txt), Some(height)) =
@@ -1776,6 +1782,10 @@ fn inspect_with_rows(
     // both WIPEOUT occlusion and external-reference (XREF) texts without duplicating XREF loading.
     crate::cache_version::check_cancelled()?;
     let mut occluded_entities_count = 0usize;
+    // circular XREF chains are a nested-resolution failure invisible to the
+    // top-level status scan; they surface through the same scene build inspect
+    // already performs, at zero extra resolution cost
+    let mut xref_cycle_cnt = 0usize;
     let xref_names_lower: HashSet<String> = doc
         .block_records
         .iter()
@@ -1793,6 +1803,7 @@ fn inspect_with_rows(
             &mut deps,
         ) {
             occluded_entities_count = scene.occluded_entities_count;
+            xref_cycle_cnt = scene.xref_cycle_count();
             if !include_occluded && occluded_entities_count > 0 {
                 let occ_ents: Vec<&scene_ir::SceneEntity> = scene
                     .entities
@@ -2483,6 +2494,11 @@ fn inspect_with_rows(
                         if truncated {
                             minsert_cells_truncated += 1;
                         }
+                        if cad_kernel::check_block_expand(0, &ins.block_name, &ps_stack)
+                            != cad_kernel::BlockExpandGuard::Allow
+                        {
+                            continue;
+                        }
                         for cell in cells {
                             let mat = cell.mat2d();
                             let ps_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
@@ -2816,6 +2832,9 @@ fn inspect_with_rows(
     if missing_xrefs_cnt > 0 {
         warning_counts.insert("missing_xrefs".to_string(), missing_xrefs_cnt);
     }
+    if xref_cycle_cnt > 0 {
+        warning_counts.insert("xref_cycle_truncated".to_string(), xref_cycle_cnt);
+    }
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
@@ -2879,6 +2898,9 @@ fn inspect_with_rows(
     }
     if missing_xrefs_cnt > 0 {
         degraded_reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs_cnt));
+    }
+    if xref_cycle_cnt > 0 {
+        degraded_reasons.push(DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_cnt));
     }
     if depth_truncated_count > 0 {
         degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));
@@ -3129,10 +3151,20 @@ pub fn format_inspect_obj_value(
                 "entity_rows_omitted".into(),
                 serde_json::Value::Bool(entity_rows_omitted),
             );
-            obj.insert(
-                "hint".into(),
-                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval."),
-            );
+            let query_hint = "Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval.";
+            if texts_truncated {
+                let hint = format!(
+                    "Text summary capped at {max_texts} of {texts_total} texts. \
+                     Use --max-texts / max_texts or --full / full to lift the summary cap. \
+                     For paged text retrieval, query ANY_TEXT in the same layout from offset=0 \
+                     and follow next_offset. {query_hint}"
+                );
+                // Show the notice before the compact JSON's potentially large text array.
+                let texts_pos = obj.keys().position(|key| key == "texts").unwrap_or(obj.len());
+                obj.shift_insert(texts_pos, "hint".into(), serde_json::Value::String(hint));
+            } else {
+                obj.insert("hint".into(), serde_json::Value::String(query_hint.to_owned()));
+            }
         }
         if let Some(csv) = fields {
             let wanted: HashSet<&str> = csv
@@ -3209,6 +3241,20 @@ pub fn attach_frames_to_inspect_obj(
     }
 }
 
+// Recovery hints are copyable across shells. Only print conventional layout
+// names literally; uncommon names need the user's shell-specific quoting.
+fn inspect_recovery_layout_arg(layout: &str) -> String {
+    if !layout.starts_with('-')
+        && layout.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '(' | ')' | '\'')
+        })
+    {
+        format!(" --layout \"{layout}\"")
+    } else {
+        " --layout \"REPLACE WITH EXACT LAYOUT NAME\"".to_string()
+    }
+}
+
 /// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON object without altering
 /// default JSON field types when `--budget-tokens` is omitted. Prunes in reverse agent priority:
 /// duplicate frame payloads / dynamic_fields -> dims -> texts -> callouts/verticals -> tables ->
@@ -3222,6 +3268,16 @@ pub fn apply_inspect_token_budget(
     if budget_tokens == 0 {
         return;
     }
+    // Explicit-layout recovery must not switch to the default tab. Leave auto
+    // recovery alone: auto Model may also collect certain paper-layout fields.
+    let explicit_layout = obj.get("layout_selection_reason").and_then(serde_json::Value::as_str)
+        == Some("explicit_arg");
+    let layout_arg = obj
+        .get("active_layout")
+        .filter(|_| explicit_layout)
+        .and_then(serde_json::Value::as_str)
+        .filter(|layout| !layout.is_empty() && !layout.eq_ignore_ascii_case("all"))
+        .map_or_else(String::new, inspect_recovery_layout_arg);
     let max_bytes = budget_tokens.saturating_mul(4).max(1024);
     let cur_len = |m: &serde_json::Map<String, serde_json::Value>| -> usize {
         json_byte_len(m)
@@ -3425,7 +3481,7 @@ pub fn apply_inspect_token_budget(
                 if let Some(tpl) = hint_tpl {
                     hints.insert(
                         field.to_string(),
-                        format!("maiyulao-cad {}", tpl.replace("{file}", file_hint)),
+                        format!("maiyulao-cad {}{layout_arg}", tpl.replace("{file}", file_hint)),
                     );
                 }
             }
@@ -3649,7 +3705,7 @@ pub fn apply_inspect_token_budget(
                     compact_hints.insert(
                         "reload".to_string(),
                         format!(
-                            "inspect \"{short_file}\" --fields {} --full --json",
+                            "inspect \"{short_file}\" --fields {} --full --json{layout_arg}",
                             fields_csv.join(",")
                         ),
                     );

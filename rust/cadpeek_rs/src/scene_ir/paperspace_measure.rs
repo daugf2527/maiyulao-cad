@@ -926,7 +926,10 @@ pub(crate) fn paperspace_measure_with_visibility(
         let mut out = Vec::new();
         for shape in shapes {
             if let Some(outer) = shape.into_iter().next() {
-                if outer.len() >= 3 && contour_signed_area(&outer).abs() > 1e-12 {
+                if outer.len() >= 3
+                    && contour_signed_area(&outer).abs()
+                        > cad_kernel::ScaleContext::area_zero_eps(rect)
+                {
                     out.push(outer.into_iter().map(|[x, y]| [x + ox, y + oy]).collect());
                 }
             }

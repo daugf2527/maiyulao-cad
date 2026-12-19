@@ -838,9 +838,10 @@ impl<'a> BuildCtx<'a> {
                         attdef.insertion_point.z,
                     );
                     let (wx, wy) = mat.apply(ox, oy);
-                    let h = attdef.height.abs() * mat.scale_est().max(1e-6);
-                    let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), attdef.width_factor.abs().max(0.1));
-                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                    let h = attdef.height.abs() * mat.scale_est().max(1e-9);
+                    let h_eff = h.max(1e-12);
+                    let w = crate::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
+                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
                     let attdef_rot_deg =
                         effective_text_rotation_wcs_rad(&mat, attdef.normal, attdef.rotation)
                             .to_degrees();
@@ -871,12 +872,12 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Helix(hx) => {
                 let mut local = crate::curves::eval_spline_2d(&hx.spline);
-                if local.len() < 2 && hx.radius.abs() > 1e-6 {
+                if local.len() < 2 && hx.radius.abs() > 1e-12 {
                     let turns = hx.turns.abs().clamp(0.25, 64.0);
                     let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
                     let r0 = (hx.start_point.x - hx.axis_base_point.x)
                         .hypot(hx.start_point.y - hx.axis_base_point.y)
-                        .max(1e-6);
+                        .max(1e-12);
                     let r1 = hx.radius.abs();
                     let a0 = (hx.start_point.y - hx.axis_base_point.y)
                         .atan2(hx.start_point.x - hx.axis_base_point.x);
@@ -936,8 +937,8 @@ impl<'a> BuildCtx<'a> {
                     shp.insertion_point.z,
                 );
                 let (wx, wy) = mat.apply(ox, oy);
-                let sz = shp.size.abs() * mat.scale_est().max(1e-6);
-                let r = (sz * 0.5).max(1e-4);
+                let sz = shp.size.abs() * mat.scale_est().max(1e-9);
+                let r = (sz * 0.5).max(1e-12);
                 let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
                 let bbox = [wx - r, wy - r, wx + r, wy + r];
                 let lbl = shp.shape_name.trim();
@@ -1268,7 +1269,7 @@ impl<'a> BuildCtx<'a> {
                         let first = world_pts[0];
                         let last = world_pts[world_pts.len() - 1];
                         let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
-                        if d_close > 1e-9 {
+                        if d_close > cad_kernel::ScaleContext::ring_close_eps(&world_pts) {
                             seg_len += d_close;
                         }
                     }
@@ -1309,7 +1310,7 @@ impl<'a> BuildCtx<'a> {
                 if !wx.is_finite() || !wy.is_finite() {
                     return None;
                 }
-                let h = (crate::tolerance_text_height_world(self.doc) * mat.scale_est()).max(1e-5);
+                let h = (crate::tolerance_text_height_world(self.doc) * mat.scale_est()).max(1e-12);
                 let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
                 let rot_rad = effective_text_rotation_wcs_rad(
                     &mat,
@@ -1341,7 +1342,7 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) {
                     if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                         if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
                             if !txt.trim().is_empty() {
@@ -1349,9 +1350,45 @@ impl<'a> BuildCtx<'a> {
                                     dec.height.filter(|v| v.is_finite() && *v > 0.0)
                                 {
                                     let (wx, wy) = mat.apply(center[0], center[1]);
-                                    let h = base_h * mat.scale_est().max(1e-6);
-                                    let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), 0.85);
-                                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                                    let h = base_h * mat.scale_est().max(1e-9);
+                                    // Multi-line callouts (T20 multileader joins payload lines
+                                    // with '\n') stay a single scene row — splitting them would
+                                    // break inspect/query pagination parity and handle-based
+                                    // source lookups. The bbox therefore spans every line:
+                                    // width is the widest line, lines stack downward at 1.5h.
+                                    let lines: Vec<&str> = txt.split('\n').collect();
+                                    let line_step = h * 1.5;
+                                    let w = lines
+                                        .iter()
+                                        .map(|line| crate::estimate_cad_text_width(line, h.max(1e-12), 0.85))
+                                        .fold(0.0f64, f64::max);
+                                    // The render pass keeps empty-line spacing (lines stack by
+                                    // their original index), so the bbox bottom must use the
+                                    // last non-empty line's index, not the count of non-empty
+                                    // lines — otherwise trailing lines fall outside the box.
+                                    let last_line_idx = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| i)
+                                        .max()
+                                        .unwrap_or(0);
+                                    let bottom = wy - last_line_idx as f64 * line_step;
+                                    let bbox = [
+                                        wx,
+                                        bottom,
+                                        wx + w.max(h * 0.5),
+                                        wy + h.max(1e-12),
+                                    ];
+                                    // Visibility tested against every line anchor, not just the
+                                    // first: an XCLIP removing the first line while keeping a
+                                    // later one must not hide the still-visible annotation.
+                                    let anchors: Vec<[f64; 2]> = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| [wx, wy - i as f64 * line_step])
+                                        .collect();
                                     self.push_entity(
                                         SceneEntity {
                                             representation: Representation::TextAnchor,
@@ -1363,7 +1400,7 @@ impl<'a> BuildCtx<'a> {
                                             block_path: Arc::clone(block_path),
                                             bbox,
                                             text: Some(txt),
-                                            points: vec![[wx, wy]],
+                                            points: anchors,
                                             length: 0.0,
                                             area: 0.0,
                                             closed: false,
@@ -1478,9 +1515,10 @@ impl<'a> BuildCtx<'a> {
                                 continue;
                             }
                             let h = (th.abs() * mat.scale_est()).max(0.0);
-                            let est_w = crate::estimate_cad_text_width(&clean, h.max(1e-4), 0.85)
+                            let h_eff = h.max(1e-12);
+                            let est_w = crate::estimate_cad_text_width(&clean, h_eff, 0.85)
                                 .max(h * 0.25);
-                            let tb = [wx, wy, wx + est_w, wy + h.max(1e-4)];
+                            let tb = [wx, wy, wx + est_w, wy + h_eff];
                             merge_bb(&mut merged_bbox, tb);
                             self.push_entity(
                                 SceneEntity {
@@ -2691,14 +2729,15 @@ pub(crate) fn build_normalized_scene_tracked(
     policy: &crate::fidelity_ext::XrefSandboxPolicy,
     deps: &mut crate::fidelity_ext::XrefDependencies,
 ) -> Result<NormalizedScene, String> {
+    let mut failures = crate::fidelity_ext::XrefFailures::default();
     let xrefs = if host.as_os_str().is_empty() {
         Vec::new()
     } else {
         crate::fidelity_ext::resolve_xrefs_tracked(
-            doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), None,
+            doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), Some(&mut failures),
         )
     };
-    build_scene_with_references(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs)
+    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None)
 }
 
 fn build_scene_with_references(
@@ -2972,13 +3011,25 @@ fn build_scene_with_diagnostics(
                                 return true;
                             }
                             let before = extra.len();
-                            if ent.points.len() == 1 {
-                                let p = ent.points[0];
-                                let pt_ok = p[0] >= vp_box[0]
+                            let pt_in_vp = |p: [f64; 2]| {
+                                p[0] >= vp_box[0]
                                     && p[0] <= vp_box[2]
                                     && p[1] >= vp_box[1]
                                     && p[1] <= vp_box[3]
-                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]));
+                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
+                            };
+                            if ent.representation == Representation::TextAnchor {
+                                // Text rows carry anchor points, not a drawable path — one per
+                                // line for multiline annotations. They must never fall through
+                                // to the open-polyline clipping below, which would splice the
+                                // anchors into segments and rewrite the bbox. The row survives
+                                // when any line anchor is inside the viewport.
+                                let any_ok = ent.points.iter().copied().any(pt_in_vp);
+                                if any_ok { rescale_vp_entity(ent); }
+                                return any_ok;
+                            }
+                            if ent.points.len() == 1 {
+                                let pt_ok = pt_in_vp(ent.points[0]);
                                 if pt_ok { rescale_vp_entity(ent); }
                                 return pt_ok;
                             } else if let Some(paths) = ent.hatch_paths.as_deref() {

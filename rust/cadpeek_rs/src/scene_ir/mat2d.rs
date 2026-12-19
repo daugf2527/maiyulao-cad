@@ -212,7 +212,10 @@ pub(crate) fn build_poly_curve_segments(
         if b0 == 0. {
             let w0 = mat.apply(x0, y0);
             let w1 = mat.apply(x1, y1);
-            if !closed || (w1.0 - w0.0).hypot(w1.1 - w0.1) > 1e-12 {
+            if !closed
+                || (w1.0 - w0.0).hypot(w1.1 - w0.1)
+                    > cad_kernel::ScaleContext::segment_zero_eps([w0.0, w0.1], [w1.0, w1.1])
+            {
                 segs.push(PolyCurveSeg::Line([w0.0, w0.1], [w1.0, w1.1]));
             }
             continue;
@@ -561,7 +564,9 @@ pub(crate) fn tessellate_poly_world_with_curvatures(
     if closed && ocs_pts.len() > 2 {
         let first = ocs_pts[0];
         let last = ocs_pts[ocs_pts.len() - 1];
-        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+        if (first[0] - last[0]).hypot(first[1] - last[1])
+            < cad_kernel::ScaleContext::ring_close_eps(&ocs_pts)
+        {
             ocs_pts.pop();
         }
     }

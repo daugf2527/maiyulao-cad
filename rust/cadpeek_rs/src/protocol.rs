@@ -7,7 +7,7 @@
 use acadrust::entities::ExtendedEntityData;
 use acadrust::EntityType;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 // 1. Custom Proxy DXF Group-Code Geometry Decoder (TCH_* / TDb*)
 // ===========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TarchEntityKind {
     Axis,
@@ -32,13 +32,14 @@ pub enum TarchEntityKind {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TarchDecodedEntity {
     pub handle: String,
     pub dxf_class: String,
     pub kind: TarchEntityKind,
     pub layer: String,
     pub has_proxy_graphics: bool,
+    #[serde(skip_deserializing, default)]
     pub decoded_from: &'static str,
     pub experimental_heuristic: bool,
     pub start: Option<[f64; 2]>,
@@ -67,10 +68,23 @@ impl TarchDecodedEntity {
 
     /// Parameters and anchors decoded from DXF are already in drawing units.
     pub fn bbox_2d_scaled(&self, _unit_scale: f64) -> Option<(f64, f64, f64, f64)> {
-        let outline = self.outline()?;
-        let [x,y] = *outline.points.first()?;
-        Some(outline.points.iter().fold((x,y,x,y), |(x0,y0,x1,y1), &[px,py]|
-            (x0.min(px),y0.min(py),x1.max(px),y1.max(py))))
+        let mut acc: Option<(f64, f64, f64, f64)> = None;
+        let mut fold = |pts: &[[f64; 2]]| {
+            for &[px, py] in pts {
+                acc = Some(match acc {
+                    Some((x0, y0, x1, y1)) => (x0.min(px), y0.min(py), x1.max(px), y1.max(py)),
+                    None => (px, py, px, py),
+                });
+            }
+        };
+        if let Some(outline) = self.outline() {
+            fold(&outline.points);
+        }
+        // Decoded point sequences (pipe runs, multileader leader paths) contribute
+        // to the frame even when the entity has no proxy graphics or outline;
+        // otherwise auto-framing crops leader lines that reach past the text box.
+        fold(&self.points);
+        acc
     }
 
     /// Compute a conservative 2D world bounding box for this decoded custom entity.
@@ -90,174 +104,95 @@ pub(crate) fn register_custom_outline(f: OutlineFn) {
     let _ = CUSTOM_OUTLINE.set(f);
 }
 
-/// Optional domain-registered hook classifying proprietary custom entity class names into
-/// generic parametric geometry kinds without hardcoding vendor prefixes inside `protocol.rs`.
-pub type CustomClassClassifierFn = fn(&str) -> Option<TarchEntityKind>;
-
-static CUSTOM_CLASS_CLASSIFIER: std::sync::OnceLock<CustomClassClassifierFn> =
+/// The custom-object enabler registry through which every production decode
+/// dispatches. Kernel modules treat it as an opaque plugin-api facade; the
+/// concrete enabler set is registered once by the domain layer, so there is a
+/// single dispatch path and no parallel hook wiring.
+static ENABLER_REGISTRY: std::sync::OnceLock<cad_plugin_api::EnablerRegistry> =
     std::sync::OnceLock::new();
 
-pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
-    let _ = CUSTOM_CLASS_CLASSIFIER.set(f);
+pub fn register_enabler_registry(reg: cad_plugin_api::EnablerRegistry) {
+    let _ = ENABLER_REGISTRY.set(reg);
 }
 
-/// Optional domain-registered decoder for bit-packed binary custom-object payloads.
-/// Kept behind a hook so this kernel module does not import vertical-domain code.
-pub type CustomBinaryDecoderFn = fn(&EntityType) -> Option<TarchDecodedEntity>;
-
-static CUSTOM_BINARY_DECODER: std::sync::OnceLock<CustomBinaryDecoderFn> =
-    std::sync::OnceLock::new();
-
-pub fn register_custom_binary_decoder(f: CustomBinaryDecoderFn) {
-    let _ = CUSTOM_BINARY_DECODER.set(f);
-}
-
-fn decode_custom_binary_via_hook(ent: &EntityType) -> Option<TarchDecodedEntity> {
+fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
     if cad_kernel::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
-    CUSTOM_BINARY_DECODER.get().and_then(|f| f(ent))
+    ENABLER_REGISTRY.get()
 }
 
-#[inline]
-pub fn classify_custom_class_via_hook(name: &str) -> Option<TarchEntityKind> {
-    if cad_kernel::domain_lexicons_disabled() {
-        return None;
-    }
-    crate::ensure_domain_hooks_registered();
-    CUSTOM_CLASS_CLASSIFIER.get().and_then(|f| f(name))
+/// Hydrate the rich kernel decode record an enabler embeds in its output under
+/// the domain-agnostic [`cad_plugin_api::ENABLER_RICH_RECORD_KEY`] semantic key.
+fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<TarchDecodedEntity> {
+    let v = out.semantic_props.get(cad_plugin_api::ENABLER_RICH_RECORD_KEY)?;
+    serde_json::from_value(v.clone()).ok()
 }
 
-fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
-    codes
-        .iter()
-        .find(|(c, _)| *c == target)
-        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-}
-
-fn parse_str_code(codes: &[(i32, String)], targets: &[i32]) -> Option<String> {
-    for &t in targets {
-        if let Some((_, v)) = codes.iter().find(|(c, v)| *c == t && !v.trim().is_empty()) {
-            let trimmed = v.trim();
-            if t == 100 || trimmed.starts_with("AcDb") || trimmed.starts_with("TDb") {
-                continue;
-            }
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-pub fn decode_from_dxf_codes(
-    handle: String,
-    dxf_class: String,
-    kind: TarchEntityKind,
-    layer: String,
-    has_proxy_graphics: bool,
-    codes: &[(i32, String)],
-    _unit_scale: f64,
-) -> Option<TarchDecodedEntity> {
-    let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let p1 = match (parse_f64_code(codes, 11), parse_f64_code(codes, 21)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
-    let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
-    let thickness = parse_f64_code(codes, 43)
-        .or_else(|| parse_f64_code(codes, 40));
-    let rotation_deg = parse_f64_code(codes, 50);
-    let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
-
-    if p0.is_none() && p1.is_none() && label.is_none() {
-        return None;
-    }
-
-    let (start, end, center) = match kind {
-        TarchEntityKind::Axis | TarchEntityKind::Wall => (p0, p1, None),
-        TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
-            (None, None, p0)
-        }
-        TarchEntityKind::Text
-        | TarchEntityKind::Pipe
-        | TarchEntityKind::PipeFitting
-        | TarchEntityKind::Equipment
-        | TarchEntityKind::Dimension
-        | TarchEntityKind::Symbol
-        | TarchEntityKind::Other => (p0, p1, p0),
-    };
-
-    Some(TarchDecodedEntity {
-        handle,
-        dxf_class,
-        kind,
-        layer,
-        has_proxy_graphics,
-        decoded_from: "dxf_group_codes",
-        experimental_heuristic: false,
-        start,
-        end,
-        center,
-        width: w,
-        height: h,
-        thickness,
-        rotation_deg,
-        label,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-    })
-}
-
-/// Deterministically decode a single custom (`TCH_*` / `TDb*`) entity from DXF group codes
-/// (`Unknown.raw_dxf_codes` or `Extended(Proxy).dxf_data`) for kernel SceneIR/normalize use.
+/// Deterministically decode a single custom entity via the registered [`cad_plugin_api::EnablerRegistry`]
+/// for kernel SceneIR/normalize use.
 pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    decode_single_tarch_dxf_entity_scaled(ent, 1.0)
+}
+
+/// Scale-aware variant: `dim_scale` is the drawing's own $DIMSCALE. Raw-family
+/// multileader heights are stored as paper millimetres and must be scaled by it;
+/// every other decode path is scale-independent, so passing 1.0 only affects
+/// those raw-family multileaders.
+pub fn decode_single_tarch_dxf_entity_scaled(
+    ent: &EntityType,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    let reg = enabler_registry()?;
     let handle = format!("{:X}", ent.common().handle.value());
     let layer = ent.common().layer.clone();
-    match ent {
+    let (dxf_name, view) = match ent {
         EntityType::Unknown(u) => {
-            let kind = classify_custom_class_via_hook(&u.dxf_name)?;
-            if let Some(codes) = u.raw_dxf_codes.as_ref() {
-                if let Some(dec) = decode_from_dxf_codes(
-                    handle.clone(),
-                    u.dxf_name.clone(),
-                    kind,
-                    layer.clone(),
-                    false,
-                    codes,
-                    1.0,
-                ) {
-                    return Some(dec);
-                }
-            }
-            decode_custom_binary_via_hook(ent)
+            let view = cad_plugin_api::CustomEntityRawView {
+                handle: ent.common().handle.value(),
+                dxf_name: u.dxf_name.clone(),
+                cpp_class_name: String::new(),
+                layer,
+                raw_bytes: u.raw_dwg_data.clone().unwrap_or_default(),
+                dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
+                dim_scale: Some(dim_scale),
+                entity_mode: u.common.entity_mode,
+                ..Default::default()
+            };
+            (u.dxf_name.clone(), view)
         }
         EntityType::Extended(ext) => {
             let ExtendedEntityData::Proxy(p) = &ext.data else {
                 return None;
             };
-            let kind = classify_custom_class_via_hook(&p.dxf_subclass)?;
             let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
             if has_gfx || p.dxf_data.is_empty() {
                 return None;
             }
-            decode_from_dxf_codes(
-                handle,
-                p.dxf_subclass.clone(),
-                kind,
+            let view = cad_plugin_api::CustomEntityRawView {
+                handle: ent.common().handle.value(),
+                dxf_name: p.dxf_subclass.clone(),
+                cpp_class_name: String::new(),
                 layer,
-                false,
-                &p.dxf_data,
-                1.0,
-            )
+                dxf_codes: p.dxf_data.clone(),
+                dim_scale: Some(dim_scale),
+                entity_mode: ext.common.entity_mode,
+                ..Default::default()
+            };
+            (p.dxf_subclass.clone(), view)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let enabler = reg.lookup(&dxf_name, "")?;
+    let out = enabler.decode_entity(&view);
+    let mut dec = hydrate_rich_decode(&out)?;
+    dec.handle = handle;
+    dec.decoded_from = match out.semantic_props.get("decoded_from").and_then(|v| v.as_str()) {
+        Some("dxf_group_codes") => "dxf_group_codes",
+        _ => "dwg_binary_payload",
+    };
+    Some(dec)
 }
 
 // ===========================================================================

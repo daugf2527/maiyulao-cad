@@ -137,3 +137,58 @@ def test_enabler_provenance_unmatched_and_proxy_zero_net_area_cli(tmp_path: Path
         rc_x, jx, err_x = _run_cli(*cmd_args)
         assert rc_x == 0, err_x
         assert jx is not None and jx[area_key] == pytest.approx(5000.0, rel=1e-6), (cmd_args, jx)
+
+
+def test_unused_tarch_class_registration_does_not_require_fallback(tmp_path: Path) -> None:
+    def pairs(*groups):
+        return "".join(f"{code}\n{value}\n" for code, value in groups)
+
+    header = pairs((0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1024"), (0, "ENDSEC"))
+
+    def classes(*counts: str) -> str:
+        return pairs(
+            (0, "SECTION"), (2, "CLASSES"), (0, "CLASS"), (1, "TCH_WALL"),
+            (2, "TDbWall"), (3, "TArch"), (90, 0), *((91, n) for n in counts),
+            (280, 0), (281, 1), (0, "ENDSEC"),
+        )
+
+    def line(layer: str = "0") -> str:
+        return pairs((0, "LINE"), (5, "101"), (8, layer), (10, 0), (20, 0), (11, 100), (21, 0))
+
+    text = pairs((0, "TEXT"), (5, "102"), (8, "0"), (10, 20), (20, 25), (40, 4), (1, "TArch label"))
+    proxy = pairs(
+        (0, "ACAD_PROXY_ENTITY"), (5, "103"), (100, "AcDbEntity"), (8, "0"),
+        (100, "AcDbProxyEntity"), (90, 498), (91, 500), (95, 25), (70, 0),
+        (92, 8), (310, "0800000000000000"), (93, 0), (94, 0),
+    )
+    unknown = pairs((0, "TCH_WALL"), (5, "104"), (8, "0"), (10, 0), (20, 0),
+                    (11, 1000), (21, 0), (40, 200))
+    for label, section, entities, want_hint in (
+        ("plain", "", line(), False),
+        ("registration_only", classes("0"), line(), False),
+        ("nonzero", classes("1"), line(), True),
+        ("duplicate", classes("0", "1"), line(), True),
+        ("no_count", classes(), line(), True),
+        ("text", classes("0"), line() + text, True),
+        ("layer", classes("0"), line("TCH_WALL_OBJECT"), True),
+        ("opaque_proxy", classes("0"), line() + proxy, True),
+        ("native_unknown", classes("0"), line() + unknown, True),
+    ):
+        dxf = tmp_path / f"{label}.dxf"
+        dxf.write_text(
+            header + section + pairs((0, "SECTION"), (2, "ENTITIES"))
+            + entities + pairs((0, "ENDSEC"), (0, "EOF")),
+            encoding="ascii",
+        )
+        rc, payload, stderr = _run_cli("inspect", str(dxf), "--json", "--full")
+        assert rc == 0, (label, stderr)
+        assert payload is not None, label
+        ins = payload["inspect"]
+        probe = ins["probe"]
+        assert probe["tianzheng_suspected"] is want_hint, (label, probe)
+        if not want_hint:
+            assert probe["tianzheng_markers"] == []
+            assert probe["unknown_entities"] == probe["extended_entities"] == 0
+            assert ins["entity_types"] == {"LINE": 1}
+            assert ins["needs_oda_fallback"] is False
+            assert "custom_object_enablers" not in ins

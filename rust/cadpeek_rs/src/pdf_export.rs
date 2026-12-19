@@ -1457,6 +1457,8 @@ fn render_prepared_into_pdf_doc<'a>(
         &ir,
         font_scan.map(|(f, _)| f),
         font_scan.map(|(_, s)| s),
+        None,
+        None,
     );
 
     let mut page_settings = PageSettings::from_wh(vp.width_pt, vp.height_pt)
@@ -1835,6 +1837,9 @@ pub fn export_pdf_options(
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
     );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
+    }
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
@@ -1963,6 +1968,9 @@ pub fn export_pdf_frames(
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
     );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
+    }
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,

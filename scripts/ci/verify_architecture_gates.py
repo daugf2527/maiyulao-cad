@@ -435,6 +435,7 @@ def check_p2() -> list[str]:
     minsert_loop_re = re.compile(r"\b(?:ins|sub|sub_ins)\.(?:row_count|column_count)\b.*\.min\(")
     raw_blk_lookup_re = re.compile(r"block_records\.get\(&?(?:ins|sub|insert)\.block_name\)")
     handrolled_mat_re = re.compile(r"let\s+eff_rot\s*=\s*mir\s*\*\s*(?:ins|sub)\.rotation\s*;")
+    handrolled_depth_re = re.compile(r"\bdepth\s*[><=]+\s*(?:crate::)?MAX_BLOCK_DEPTH\b")
     canonical_callers: set[str] = set()
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -444,6 +445,7 @@ def check_p2() -> list[str]:
         rel = str(p.relative_to(REPO))
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
         is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
+        is_block_create_validator = rel == "rust/cadpeek_rs/src/drawing/document.rs"
         for ln, code in prod_lines:
             if not is_expander:
                 if minsert_loop_re.search(code):
@@ -452,6 +454,8 @@ def check_p2() -> list[str]:
                     errors.append(f"[P2-INSERT-BLOCK-LOOKUP] {rel}:{ln} bypasses cad_kernel::resolve_insert_block")
                 if handrolled_mat_re.search(code):
                     errors.append(f"[P2-HANDROLLED-INSERT-MAT] {rel}:{ln} hand-rolls 2D INSERT affine matrix outside cad-kernel")
+                if not is_block_create_validator and handrolled_depth_re.search(code):
+                    errors.append(f"[P2-BLOCK-DEPTH-GUARD] {rel}:{ln} hand-rolls block depth guard instead of cad_kernel::check_block_expand (#76)")
             if not rel.startswith("rust/crates/cad-kernel/") and "CanonicalScene" in code:
                 canonical_callers.add(rel)
 

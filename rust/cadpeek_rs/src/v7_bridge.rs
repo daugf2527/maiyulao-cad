@@ -14,7 +14,7 @@
 
 use acadrust::{CadDocument, EntityType};
 use cad_enablers::{
-    decode_document_custom_entities, default_enabler_registry, document_anno_all_visible,
+    decode_document_custom_entities_with_registry, document_anno_all_visible,
     document_annotation_scale, evaluate_document_fields, extract_all_dynamic_blocks,
     extract_document_upstream_metadata, extract_underlays_and_gis, group_dynamic_bom_variants,
     inspect_vertical_classes, list_document_scales, run_db_integrity_audit, run_smart_block_count,
@@ -1385,7 +1385,7 @@ fn scene_summary(
 
     let detected_frame_count = frames_brief.len();
 
-    let enabler_reg = default_enabler_registry();
+    let enabler_reg = crate::domains::default_enabler_registry();
     let custom_classes: Vec<String> = doc
         .classes
         .iter()
@@ -1768,22 +1768,13 @@ pub fn attach_inspect_native_enrichments_with_opts(
         }
     }
 
-    // 1. ObjectDBX CustomObjectEnabler registry decoding backed by real
-    //    `acadrust::classes::{arch, civil, map3d}`, `CadDocument::object_data`, and
-    //    `protocol::decode_single_tarch_dxf_entity` (TArch / AcadArch / Civil3D / Map3D).
+    // 1. ObjectDBX CustomObjectEnabler registry decoding backed by the single
+    //    production `domains::default_enabler_registry()` (TArch native binary/DXF
+    //    + AcadArch + Civil3D + Map3D) — no parallel registry or extra side-map.
     if wants("custom_object_enablers") {
-        let mut extra_tarch: std::collections::HashMap<u64, Value> =
-            std::collections::HashMap::new();
-        for ent in doc.entities() {
-            if matches!(ent, EntityType::Unknown(_) | EntityType::Extended(_)) {
-                if let Some(td) = crate::protocol::decode_single_tarch_dxf_entity(ent) {
-                    if let Ok(tv) = serde_json::to_value(&td) {
-                        extra_tarch.insert(ent.common().handle.value(), tv);
-                    }
-                }
-            }
-        }
-        let report = decode_document_custom_entities(doc, &extra_tarch, 2000, 16);
+        let reg = crate::domains::default_enabler_registry();
+        let empty_extra = std::collections::HashMap::new();
+        let report = decode_document_custom_entities_with_registry(doc, &reg, &empty_extra, 2000, 16);
         if report.matched_total > 0 || report.unmatched_total > 0 {
             if let Ok(v) = serde_json::to_value(&report) {
                 ins_obj.insert("custom_object_enablers".into(), v);
@@ -2074,10 +2065,10 @@ pub fn extract_referenced_block_definitions(
     referenced_names: &[String],
 ) -> Vec<Value> {
     let mut visited: HashSet<String> = HashSet::new();
-    let mut visiting: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::with_capacity(crate::MAX_BLOCK_DEPTH + 1);
     let mut out: Vec<Value> = Vec::new();
     for raw_name in referenced_names {
-        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut visiting, &mut out);
+        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
     }
     out
 }
@@ -2087,10 +2078,12 @@ fn collect_block_def_postorder(
     raw_name: &str,
     depth: usize,
     visited: &mut HashSet<String>,
-    visiting: &mut HashSet<String>,
+    stack: &mut Vec<String>,
     out: &mut Vec<Value>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH {
+    if cad_kernel::check_block_expand(depth, raw_name, stack)
+        != cad_kernel::BlockExpandGuard::Allow
+    {
         return;
     }
     let Some(br) = crate::expander::resolve_block_record(doc, raw_name) else {
@@ -2100,11 +2093,10 @@ fn collect_block_def_postorder(
     if upper == "*MODEL_SPACE"
         || upper.starts_with("*PAPER_SPACE")
         || visited.contains(&upper)
-        || visiting.contains(&upper)
     {
         return;
     }
-    visiting.insert(upper.clone());
+    stack.push(br.name.clone());
 
     // First recurse into nested INSERTs so child definitions precede parents in `blocks[]`.
     for &h in &br.entity_handles {
@@ -2115,7 +2107,7 @@ fn collect_block_def_postorder(
                     &ins.block_name,
                     depth + 1,
                     visited,
-                    visiting,
+                    stack,
                     out,
                 );
             }
@@ -2327,7 +2319,7 @@ fn collect_block_def_postorder(
         "skipped_entity_types": skipped_entity_types,
     }));
 
-    visiting.remove(&upper);
+    stack.pop();
     visited.insert(upper);
 }
 
