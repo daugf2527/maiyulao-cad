@@ -776,14 +776,80 @@ def check_p2() -> list[str]:
     if "project_circle" not in wcs_view_prod or "0.25).tan()" in wcs_view_prod:
         errors.append("[P2-SINGLE-CURVE-KERNEL] wcs_view.rs must use project_circle without tan(sweep/4) singularity")
 
-    # 4) Monotonic downward ratchet for v7_bridge.rs until Wave 2 deletes it completely:
+    # 4) Wave 2 permanent ratchets (#195, #196, #198):
+    # 4a) v7_bridge.rs is physically deleted and forbidden from returning:
     v7_path = SRC_ROOT / "v7_bridge.rs"
     if v7_path.exists():
-        v7_lines = len(v7_path.read_text(encoding="utf-8").splitlines())
-        if v7_lines > 2480:
+        errors.append("[P2-NO-V7-BRIDGE] rust/cadpeek_rs/src/v7_bridge.rs must not exist")
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name in unwrap_test_only:
+            continue
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if "v7_bridge" in code
+        ]
+        if hits:
             errors.append(
-                f"[P2-V7-BRIDGE-RATCHET] v7_bridge.rs grew to {v7_lines} lines > 2480 (monotonic ratchet)"
+                f"[P2-NO-V7-BRIDGE] {p.relative_to(SRC_ROOT)} references deleted v7_bridge at lines {hits[:5]}"
             )
+
+    # 4b) Domains must not import i_overlay directly (must route through scene_ir::overlay_ops):
+    ioverlay_re = re.compile(r"\buse\s+i_overlay\b|\bi_overlay::")
+    for p in sorted((SRC_ROOT / "domains").rglob("*.rs")):
+        hits = [
+            ln
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            if ioverlay_re.search(code)
+        ]
+        if hits:
+            errors.append(
+                f"[P2-NO-DOMAIN-IOVERLAY] {p.relative_to(SRC_ROOT)} accesses i_overlay directly at lines {hits[:5]}"
+            )
+
+    # 4c) Core topology.rs must remain 0 CJK literals in production code:
+    topo_path = SRC_ROOT / "topology.rs"
+    if topo_path.exists():
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        topo_cjk = [
+            ln
+            for ln, code in strip_tests_and_comments(topo_path.read_text(encoding="utf-8"))
+            if cjk_re.search(code)
+        ]
+        if topo_cjk:
+            errors.append(
+                f"[P2-ZERO-TOPOLOGY-CJK] topology.rs reintroduced CJK literals at lines {topo_cjk[:5]}"
+            )
+
+    # 4d) elicitation_eval & native_enablers_bridge must stay strongly typed (no &Value / &mut Map scraping):
+    scrape_re = re.compile(r"&\s*(?:mut\s+)?(?:serde_json::)?(?:Value|Map<)")
+    for rel in ("elicitation_eval.rs", "native_enablers_bridge.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            hits = [
+                ln
+                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                if re.search(r"\bfn\s+", code) and scrape_re.search(code)
+            ]
+            if hits:
+                errors.append(
+                    f"[P2-NO-JSON-SCRAPING-IN-EVAL] {rel} accepts raw JSON Value/Map in fn signature at lines {hits[:5]}"
+                )
+
+    # 4e) cad-kernel extracted core modules must remain live:
+    kernel_src = REPO / "rust/crates/cad-kernel/src"
+    for rel in (
+        "geom2d.rs",
+        "mat2d.rs",
+        "sort_order.rs",
+        "layer_table.rs",
+        "entity_geom/conic.rs",
+        "entity_geom/solid_mask.rs",
+        "entity_geom/polyline.rs",
+        "entity_geom/hatch.rs",
+    ):
+        if not (kernel_src / rel).exists():
+            errors.append(f"[P2-KERNEL-CORE-EXTRACTED] missing extracted cad-kernel module {rel}")
 
     return errors
 
