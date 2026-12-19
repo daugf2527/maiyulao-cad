@@ -189,7 +189,7 @@ pub(super) fn recover_lenses(
                 continue;
             }
             let Some(bounds) = span.with_controls_xyw(|net| {
-                AABB::from_points(net.iter().map(|p| p.first_chunk::<2>().unwrap()))
+                AABB::from_points(net.iter().filter_map(|p| p.first_chunk::<2>()))
             }) else {
                 continue;
             };

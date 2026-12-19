@@ -265,8 +265,11 @@ pub(super) fn apply(
                 return Err("trim needs an interior cut and a pick away from cuts".into());
             }
             let i = cuts.partition_point(|v| *v < t);
+            let (Some(&first_cut), Some(&last_cut)) = (cuts.first(), cuts.last()) else {
+                return Err("trim needs an interior cut and a pick away from cuts".into());
+            };
             let interval = if i == 0 || i == cuts.len() {
-                (*cuts.last().unwrap(), cuts[0] + n)
+                (last_cut, first_cut + n)
             } else {
                 (cuts[i - 1], cuts[i])
             };
@@ -312,13 +315,21 @@ pub(super) fn apply(
                         return Err("unsupported join width or PLINEGEN".into());
                     }
                 }
-                let mut pts = vec![path.spans[0].chord.p0];
+                let first_pt = path
+                    .spans
+                    .first()
+                    .ok_or("join requires non-empty path")?
+                    .chord
+                    .p0;
+                let mut pts = vec![first_pt];
                 let mut bs = vec![];
+                let mut last_pt = first_pt;
                 for span in path.spans {
-                    pts.push(span.chord.p1);
+                    last_pt = span.chord.p1;
+                    pts.push(last_pt);
                     bs.push(span.arc.map_or(0., |a| (a.sweep_angle / 4.).tan()));
                 }
-                let l = Line::new(pts[0], *pts.last().unwrap());
+                let l = Line::new(first_pt, last_pt);
                 if c.layer != common.layer
                     || c.line_weight != common.line_weight
                     || c.linetype != common.linetype
@@ -333,19 +344,17 @@ pub(super) fn apply(
                 {
                     return Err("join requires compatible independent line properties".into());
                 }
-                if id == ids[1]
-                    && points[0].distance(l.p0).min(points[0].distance(l.p1)) <= tolerance
-                    && points
-                        .last()
-                        .unwrap()
-                        .distance(l.p0)
-                        .min(points.last().unwrap().distance(l.p1))
-                        > tolerance
-                {
-                    points.reverse();
-                    bulges.reverse();
-                    for b in &mut bulges {
-                        *b = -*b;
+                if id == ids[1] {
+                    if let (Some(&first_pt), Some(&last_pt)) = (points.first(), points.last()) {
+                        if first_pt.distance(l.p0).min(first_pt.distance(l.p1)) <= tolerance
+                            && last_pt.distance(l.p0).min(last_pt.distance(l.p1)) > tolerance
+                        {
+                            points.reverse();
+                            bulges.reverse();
+                            for b in &mut bulges {
+                                *b = -*b;
+                            }
+                        }
                     }
                 }
                 if let Some(last) = points.last() {
@@ -377,7 +386,10 @@ pub(super) fn apply(
                 }
             }
             batch.reserve(1, points.len())?;
-            let closed = points[0].distance(*points.last().unwrap()) <= tolerance;
+            let closed = match (points.first(), points.last()) {
+                (Some(&first_pt), Some(&last_pt)) => first_pt.distance(last_pt) <= tolerance,
+                _ => false,
+            };
             if closed {
                 points.pop();
             }

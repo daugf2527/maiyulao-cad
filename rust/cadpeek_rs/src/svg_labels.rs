@@ -1124,8 +1124,9 @@ impl<'a> SvgEmitter<'a> {
 
     fn flush_open_stroke(&mut self) {
         if let Some((attrs, d)) = self.open_stroke.take() {
-            let buf = &mut self.layers.last_mut().unwrap().1;
-            let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+            if let Some((_, buf)) = self.layers.last_mut() {
+                let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+            }
         }
     }
 
@@ -1145,7 +1146,12 @@ impl<'a> SvgEmitter<'a> {
     fn layer_buf_mut(&mut self, layer: &str) -> &mut String {
         self.begin_layer(layer);
         self.flush_open_stroke();
-        &mut self.layers.last_mut().unwrap().1
+        if self.layers.is_empty() {
+            let key = if layer.is_empty() { "0" } else { layer };
+            self.layers.push((key.to_owned(), String::new()));
+        }
+        let last_idx = self.layers.len() - 1;
+        &mut self.layers[last_idx].1
     }
 
     fn fmt_dash_attr(dash: Option<&[f32]>) -> String {

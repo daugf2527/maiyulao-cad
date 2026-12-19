@@ -214,7 +214,7 @@ pub(crate) fn layout<'a>(
                     in_run = 0;
                     line_begin = runs.len();
                 }
-                if vertical || in_run == 0 || in_run == RUN_CHARS {
+                if vertical || in_run == 0 || in_run == RUN_CHARS || runs.is_empty() {
                     if runs.len() >= MAX_RUNS {
                         incomplete = true;
                         break 'paragraph;
@@ -229,7 +229,9 @@ pub(crate) fn layout<'a>(
                     });
                     in_run = 0;
                 }
-                runs.last_mut().unwrap().text.push(ch);
+                if let Some(run) = runs.last_mut() {
+                    run.text.push(ch);
+                }
                 in_run += 1;
                 tallest = tallest.max(height);
                 if vertical {

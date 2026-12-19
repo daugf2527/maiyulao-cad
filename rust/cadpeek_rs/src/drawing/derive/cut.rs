@@ -93,7 +93,9 @@ pub(super) fn split(
     let mut out = vec![h];
     if parts.len() == 2 {
         batch.reserve(1, path.spans.len())?;
-        out.push(insert(doc, parts.pop().unwrap())?);
+        if let Some(second) = parts.pop() {
+            out.push(insert(doc, second)?);
+        }
     }
     replace(doc, h, parts.pop().ok_or("cannot erase the whole path")?)?;
     batch.modified.insert(h);
@@ -210,7 +212,7 @@ pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityTy
                 }
             }
             if !p.is_closed {
-                let q = path.spans.last().unwrap().chord.p1;
+                let q = path.spans.last().ok_or("empty polyline path")?.chord.p1;
                 input.add(q.x, q.y, 0.)
             }
             let eps = EPS * scale;

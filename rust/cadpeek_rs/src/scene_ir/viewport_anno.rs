@@ -250,15 +250,13 @@ pub fn evaluate_entity_annotative_mat2d(
     let base_info: Option<((f64, f64), f64, (f64, f64))> = match e {
         EntityType::Text(t) => Some(((t.insertion_point.x, t.insertion_point.y), t.rotation, (1.0, 1.0))),
         EntityType::MText(m) => Some(((m.insertion_point.x, m.insertion_point.y), m.rotation, (1.0, 1.0))),
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            Some((
+        other => cad_kernel::as_insert(other).map(|ins| {
+            (
                 (ins.insert_point.x, ins.insert_point.y),
                 ins.rotation,
                 (ins.x_scale(), ins.y_scale()),
-            ))
-        }
-        _ => None,
+            )
+        }),
     };
     let Some(((bx, by), base_rot, (base_sx, base_sy))) = base_info else {
         return Some(SceneMat2D::identity());

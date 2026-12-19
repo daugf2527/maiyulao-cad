@@ -93,10 +93,11 @@ impl Span {
             (None, None) if !extend => hit(self.chord, other.chord)?.into_iter().collect(),
             (None, None) => self.chord.crossing_point(other.chord).into_iter().collect(),
             (Some(a), Some(b)) => circles(a.center, a.radii.x, b.center, b.radii.x)?,
-            _ => {
-                let (l, a) = match self.arc {
-                    Some(a) => (other.chord, a),
-                    None => (self.chord, other.arc.unwrap()),
+            (Some(a), None) | (None, Some(a)) => {
+                let l = if self.arc.is_some() {
+                    other.chord
+                } else {
+                    self.chord
                 };
                 use LineCircleIntr::*;
                 match line_circle_intr(

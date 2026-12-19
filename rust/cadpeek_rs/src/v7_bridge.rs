@@ -587,8 +587,9 @@ fn compute_doc_quick_bbox(doc: &CadDocument) -> Option<[f64; 4]> {
             EntityType::Text(t) => push_pt(t.insertion_point.x, t.insertion_point.y),
             EntityType::MText(m) => push_pt(m.insertion_point.x, m.insertion_point.y),
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                push_pt(ins.insert_point.x, ins.insert_point.y);
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    push_pt(ins.insert_point.x, ins.insert_point.y);
+                }
             }
             EntityType::Point(p) => push_pt(p.location.x, p.location.y),
             _ => {}
@@ -1107,7 +1108,9 @@ fn scene_summary(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    return;
+                };
                 for att in &ins.attributes {
                     if !att.flags.invisible && !att.value.trim().is_empty() {
                         *text_count += 1;
@@ -2266,9 +2269,7 @@ fn collect_block_def_postorder(
                     .into_iter()
                     .map(|v| [v.x, v.y])
                     .collect();
-                if pts.len() >= 2 {
-                    let first = pts[0];
-                    let last = *pts.last().unwrap();
+                if let &[first, .., last] = pts.as_slice() {
                     if (first[0] - last[0]).abs() <= 1e-9 && (first[1] - last[1]).abs() <= 1e-9 {
                         pts.pop();
                     }

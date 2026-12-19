@@ -732,7 +732,9 @@ pub(crate) fn audit_doc_filtered_with_source(
             let mat = mat4.to_affine2d();
             match e {
                 other if cad_kernel::is_insert(other) => {
-                    let ins = cad_kernel::as_insert(other).unwrap();
+                    let Some(ins) = cad_kernel::as_insert(other) else {
+                        return (cad_kernel::WalkControl::Continue, sc_avg);
+                    };
                     let nsc = sc_avg * (0.5 * (ins.x_scale().abs() + ins.y_scale().abs()));
                     return (cad_kernel::WalkControl::Continue, nsc);
                 }
@@ -2771,38 +2773,39 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &th.to_le_bytes());
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
-                doc,
-                decode_ctx,
-                &ins.block_name,
-                eff_layer,
-                layer_states,
-                cache,
-                stack,
-                q_step,
-            );
-            *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
-            *incomplete |= sub_inc;
-            let (_att_sum, att_h) =
-                hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
-            let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-            let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
-            hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
-            hash_bytes(&mut h, &sub_h.to_le_bytes());
-            hash_bytes(&mut h, &att_h.to_le_bytes());
-            hash_i64(&mut h, q(ox));
-            hash_i64(&mut h, q(oy));
-            hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
-            hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
-            hash_i64(
-                &mut h,
-                (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-            );
-            hash_i64(&mut h, ins.row_count.max(1) as i64);
-            hash_i64(&mut h, ins.column_count.max(1) as i64);
-            hash_i64(&mut h, (ins.row_spacing * 100.0).round() as i64);
-            hash_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
+            if let Some(ins) = cad_kernel::as_insert(other) {
+                let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
+                    doc,
+                    decode_ctx,
+                    &ins.block_name,
+                    eff_layer,
+                    layer_states,
+                    cache,
+                    stack,
+                    q_step,
+                );
+                *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
+                *incomplete |= sub_inc;
+                let (_att_sum, att_h) =
+                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
+                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
+                hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
+                hash_bytes(&mut h, &sub_h.to_le_bytes());
+                hash_bytes(&mut h, &att_h.to_le_bytes());
+                hash_i64(&mut h, q(ox));
+                hash_i64(&mut h, q(oy));
+                hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
+                hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
+                hash_i64(
+                    &mut h,
+                    (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                );
+                hash_i64(&mut h, ins.row_count.max(1) as i64);
+                hash_i64(&mut h, ins.column_count.max(1) as i64);
+                hash_i64(&mut h, (ins.row_spacing * 100.0).round() as i64);
+                hash_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
+            }
         }
         EntityType::MultiLeader(ml) => {
             hash_str(&mut h, &decode_ctx.strip_mtext(&ml.context.text_string, ""));
@@ -3119,14 +3122,17 @@ fn extract_diff_entities_aligned(
             EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
             EntityType::Dimension(d) => format_diff_dim_text(doc, d),
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let bname = decode_ctx.decode_text(&ins.block_name, "");
-                let (att_s, _) =
-                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
-                if att_s.is_empty() {
-                    bname
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    let bname = decode_ctx.decode_text(&ins.block_name, "");
+                    let (att_s, _) =
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
+                    if att_s.is_empty() {
+                        bname
+                    } else {
+                        format!("{bname} [{att_s}]")
+                    }
                 } else {
-                    format!("{bname} [{att_s}]")
+                    String::new()
                 }
             }
             EntityType::MultiLeader(ml) => decode_ctx.strip_mtext(&ml.context.text_string, ""),
@@ -3171,17 +3177,19 @@ fn extract_diff_entities_aligned(
                     cad_kernel::transform::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
                 apply_r(ox, oy)
             }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    ins.normal,
-                    ins.insert_point.x,
-                    ins.insert_point.y,
-                    ins.insert_point.z,
-                );
-                apply_r(ox, oy)
+            other => {
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+                        ins.normal,
+                        ins.insert_point.x,
+                        ins.insert_point.y,
+                        ins.insert_point.z,
+                    );
+                    apply_r(ox, oy)
+                } else {
+                    (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3))
+                }
             }
-            _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
         let mut cont_geom = DiffGeom::Other;
         let presentation = crate::presentation::digest(doc, e, align_scale, q_step);
@@ -3330,46 +3338,49 @@ fn extract_diff_entities_aligned(
                 format!("T:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), th)
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
-                let (rx, ry) = apply_r(ox, oy);
-                let blk_h = blk_hashes
-                    .hashes
-                    .get(&BlockDigests::key(&ins.block_name, &ly))
-                    .map(|c| c.digest)
-                    .unwrap_or(0);
-                let (_att_s, att_h) =
-                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
-                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-                let eff_name = decode_ctx.decode_text(&eff_block, "");
-                let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
-                cont_geom = DiffGeom::Block {
-                    eff_name: eff_name.clone(),
-                    rows: ins.row_count.max(1),
-                    cols: ins.column_count.max(1),
-                    row_sp: ins.row_spacing * align_scale,
-                    col_sp: ins.column_spacing * align_scale,
-                    sx: mir * ins.x_scale() * align_scale,
-                    sy: ins.y_scale() * align_scale,
-                    rot_deg,
-                    blk_hash: blk_h,
-                    att_hash: att_h,
-                };
-                format!(
-                    "I:{}:{}x{}@{},{}:{},{},{},{},{}:{:016x}:{:016x}",
-                    eff_name,
-                    ins.row_count.max(1),
-                    ins.column_count.max(1),
-                    (ins.row_spacing * align_scale * 100.0).round() as i64,
-                    (ins.column_spacing * align_scale * 100.0).round() as i64,
-                    q(rx),
-                    q(ry),
-                    (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
-                    (ins.y_scale() * align_scale * 100.0).round() as i64,
-                    (rot_deg * 10.0).round() as i64,
-                    blk_h,
-                    att_h
-                )
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
+                    let (rx, ry) = apply_r(ox, oy);
+                    let blk_h = blk_hashes
+                        .hashes
+                        .get(&BlockDigests::key(&ins.block_name, &ly))
+                        .map(|c| c.digest)
+                        .unwrap_or(0);
+                    let (_att_s, att_h) =
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
+                    let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                    let eff_name = decode_ctx.decode_text(&eff_block, "");
+                    let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
+                    cont_geom = DiffGeom::Block {
+                        eff_name: eff_name.clone(),
+                        rows: ins.row_count.max(1),
+                        cols: ins.column_count.max(1),
+                        row_sp: ins.row_spacing * align_scale,
+                        col_sp: ins.column_spacing * align_scale,
+                        sx: mir * ins.x_scale() * align_scale,
+                        sy: ins.y_scale() * align_scale,
+                        rot_deg,
+                        blk_hash: blk_h,
+                        att_hash: att_h,
+                    };
+                    format!(
+                        "I:{}:{}x{}@{},{}:{},{},{},{},{}:{:016x}:{:016x}",
+                        eff_name,
+                        ins.row_count.max(1),
+                        ins.column_count.max(1),
+                        (ins.row_spacing * align_scale * 100.0).round() as i64,
+                        (ins.column_spacing * align_scale * 100.0).round() as i64,
+                        q(rx),
+                        q(ry),
+                        (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
+                        (ins.y_scale() * align_scale * 100.0).round() as i64,
+                        (rot_deg * 10.0).round() as i64,
+                        blk_h,
+                        att_h
+                    )
+                } else {
+                    format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
+                }
             }
             EntityType::MultiLeader(ml) => {
                 let mut mh = xxhash_rust::xxh3::Xxh3::new();

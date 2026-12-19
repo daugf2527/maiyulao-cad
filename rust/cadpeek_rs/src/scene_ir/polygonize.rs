@@ -805,7 +805,7 @@ pub(super) fn faces<T>(
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, he)| **he)
-                    .unwrap()
+                    .ok_or("empty_face_walk")?
                     .0;
                 walk.rotate_left(first);
                 checks.get_mut(&root).ok_or("missing_component")?.remaining -= 1;

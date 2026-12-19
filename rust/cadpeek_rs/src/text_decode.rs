@@ -121,26 +121,26 @@ impl DrawingScaleContext {
                     {
                         text_hs.push(a.height.abs() * scale_est);
                     }
-                    other if cad_kernel::is_insert(other) => {
-                        let ins = cad_kernel::as_insert(other).unwrap();
-                        for att in &ins.attributes {
-                            let att_ly =
-                                cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                            let att_vis = !att.flags.invisible
-                                && !att.common.invisible
-                                && layer_states
-                                    .get(&att_ly.to_ascii_lowercase())
-                                    .map(|ls| ls.visible)
-                                    .unwrap_or(true);
-                            if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
-                                text_hs.push(att.height.abs() * scale_est);
+                    other => {
+                        if let Some(ins) = cad_kernel::as_insert(other) {
+                            for att in &ins.attributes {
+                                let att_ly =
+                                    cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                                let att_vis = !att.flags.invisible
+                                    && !att.common.invisible
+                                    && layer_states
+                                        .get(&att_ly.to_ascii_lowercase())
+                                        .map(|ls| ls.visible)
+                                        .unwrap_or(true);
+                                if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
+                                    text_hs.push(att.height.abs() * scale_est);
+                                }
                             }
+                            let child_s = scale_est
+                                * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
+                            return (cad_kernel::WalkControl::Continue, child_s);
                         }
-                        let child_s = scale_est
-                            * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
-                        return (cad_kernel::WalkControl::Continue, child_s);
                     }
-                    _ => {}
                 }
                 (cad_kernel::WalkControl::Continue, scale_est)
             },
@@ -944,13 +944,12 @@ pub(crate) fn entity_has_invalid_coords(e: &EntityType) -> bool {
         EntityType::AttributeDefinition(a) => {
             !vec3_is_valid(&a.insertion_point) || !coord_is_valid(a.height)
         }
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
+        other if cad_kernel::is_insert(other) => cad_kernel::as_insert(other).is_some_and(|ins| {
             !vec3_is_valid(&ins.insert_point)
                 || !coord_is_valid(ins.x_scale())
                 || !coord_is_valid(ins.y_scale())
                 || !coord_is_valid(ins.z_scale())
-        }
+        }),
         EntityType::Solid(s) => {
             !vec3_is_valid(&s.first_corner)
                 || !vec3_is_valid(&s.second_corner)

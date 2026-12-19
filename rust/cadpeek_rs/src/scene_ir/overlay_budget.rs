@@ -223,6 +223,10 @@ impl OverlayBudget {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
 #[test]
 fn concurrent_charges_share_one_allowance() {
     let budget = OverlayBudget {
@@ -253,4 +257,5 @@ fn cumulative_and_overflow() {
     assert!(!b.exhausted());
     assert!(!b.charge(1));
     assert!(b.exhausted() && !b.charge(0));
+}
 }

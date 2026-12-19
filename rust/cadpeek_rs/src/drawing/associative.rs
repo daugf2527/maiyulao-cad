@@ -355,7 +355,12 @@ pub(super) fn reconcile_and_propagate(
                 h_hatch.value()
             ));
         }
-        let first_bh = *boundaries.iter().next().unwrap();
+        let Some(&first_bh) = boundaries.iter().next() else {
+            return Err(format!(
+                "InvalidArgs: associative HATCH {:X} has no boundary entities",
+                h_hatch.value()
+            ));
+        };
         let Some(&sim) = batch
             .similarities
             .get(&first_bh)

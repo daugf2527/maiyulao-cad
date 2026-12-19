@@ -25,8 +25,10 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
         (Wipeout(x), Wipeout(y)) => {
             let norm = |w: &acadrust::entities::Wipeout| {
                 let mut vs = w.world_boundary_vertices();
-                if vs.len() >= 2 && pt(*vs.first().unwrap(), *vs.last().unwrap()) {
-                    vs.pop();
+                if let &[first, .., last] = vs.as_slice() {
+                    if pt(first, last) {
+                        vs.pop();
+                    }
                 }
                 vs
             };

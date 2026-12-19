@@ -78,7 +78,9 @@ fn by_plane(entities: &[&SceneEntity], rows: &[usize], bounds: &[Option<[f64; 2]
         groups.push(json!({"z":group[0].0,"rows":ids,"faces":faces}));
         #[cfg(feature = "polygonize-eval")]
         if let Some(engine) = data.get("polygonizer") {
-            groups.last_mut().unwrap()["polygonizer"] = engine["used"].clone();
+            if let Some(last) = groups.last_mut() {
+                last["polygonizer"] = engine["used"].clone();
+            }
         }
     }
     Ok(json!({"status":"replayed","planes":groups,"face_count":count}))

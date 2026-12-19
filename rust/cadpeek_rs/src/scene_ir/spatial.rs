@@ -190,7 +190,9 @@ impl PlanarAttributes {
             .map(|vertex| vertex.widths)
             .chain((overrides.len() < segments).then_some([0.0; 2]))
             .flatten();
-        let first = widths.next().unwrap();
+        let Some(first) = widths.next() else {
+            return summary(None, None, Some("no_polyline_segments"));
+        };
         let varying = widths.any(|w| w != first);
         summary((!varying).then_some(first), Some(varying), None)
     }

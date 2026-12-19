@@ -49,7 +49,9 @@ pub(super) fn solve_components(
     let mut count = 0;
     let mut solver = FloatOverlay::<[f64; 2], i64>::new_empty(Default::default(), Default::default(), 0);
     for group in partition_disjoint_bbox_components(&boxes, 1e-4) {
-        let bb = group.iter().map(|&i| boxes[i]).reduce(union_box).unwrap();
+        let Some(bb) = group.iter().map(|&i| boxes[i]).reduce(union_box) else {
+            continue;
+        };
         let mut local = Vec::with_capacity(group.len());
         for i in group {
             let mut pts = std::mem::take(&mut rings[i]);

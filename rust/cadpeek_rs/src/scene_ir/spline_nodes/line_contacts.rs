@@ -402,7 +402,7 @@ pub(in crate::scene_ir) fn line_contacts(
                     return None;
                 }
                 Some(AABB::from_points(
-                    net.iter().map(|p| p.first_chunk::<2>().unwrap()),
+                    net.iter().filter_map(|p| p.first_chunk::<2>()),
                 ))
             }) else {
                 continue;
@@ -572,6 +572,9 @@ pub(in crate::scene_ir) fn line_contacts(
                         segs,
                         line_id,
                     };
+                    let (Some(first_hit), Some(last_hit)) = (hits.first(), hits.last()) else {
+                        continue;
+                    };
                     let range = ContactRange {
                         divider: false,
                         span: i,
@@ -580,7 +583,7 @@ pub(in crate::scene_ir) fn line_contacts(
                         origin,
                         eps,
                         hits: &hits,
-                        interval: [hits[0].1, hits.last().unwrap().1],
+                        interval: [first_hit.1, last_hit.1],
                     };
                     if single && hits.len() == 1 {
                         match source.divider(&range, &mut plans, &mut chord_budget) {

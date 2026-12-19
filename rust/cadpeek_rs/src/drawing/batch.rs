@@ -284,14 +284,14 @@ impl Batch {
                     return Err("id shadows an existing handle".into());
                 }
                 if raw["op"] == "add" {
-                    raw.as_object_mut().unwrap().remove("op");
+                    raw.as_object_mut().ok_or("expected object")?.remove("op");
                     let id = raw.get("id").cloned();
                     let h = self.add(doc, raw, base + i)?;
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
                 let id = take_id(&mut raw)?;
                 let snaps = snap::points(doc, self, &mut raw)?;
-                if let Some(key) = raw.as_object_mut().unwrap().remove("ref") {
+                if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
                     if raw.get("handle_hex").is_some() {
                         return Err("use ref or handle_hex".into());
                     }

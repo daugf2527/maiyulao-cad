@@ -94,8 +94,9 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         || Ok(()),
     )?;
     result["snapshot_version"] = json!(version);
-    result["entities"] = batch.entities(&doc);
-    result["entities_created"] = json!(result["entities"].as_array().unwrap().len());
+    let entities = batch.entities(&doc);
+    result["entities_created"] = json!(entities.as_array().map_or(0, Vec::len));
+    result["entities"] = entities;
     result["changes"] = Value::Array(batch.changes);
     result["executed"] = json!(true);
     Ok(result)

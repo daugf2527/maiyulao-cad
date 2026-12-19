@@ -150,9 +150,11 @@ fn resolve(
                     .at(t)
             }
             "endpoint" if !path.closed => {
-                let p = endpoint(spans[0].chord.p0, spans.last().unwrap().chord.p1)?;
+                let first_p0 = spans.first().ok_or("empty path")?.chord.p0;
+                let last_p1 = spans.last().ok_or("empty path")?.chord.p1;
+                let p = endpoint(first_p0, last_p1)?;
                 param = Some(
-                    if s.end.as_deref() == Some("end") || p != spans[0].chord.p0 {
+                    if s.end.as_deref() == Some("end") || p != first_p0 {
                         spans.len() as f64
                     } else {
                         0.

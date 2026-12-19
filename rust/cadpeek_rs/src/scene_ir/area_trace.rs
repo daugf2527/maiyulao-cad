@@ -22,7 +22,9 @@ pub(super) struct Boundary {
 }
 
 pub(super) fn digest(value: &impl Serialize) -> String {
-    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&serde_json::to_vec(value).unwrap()))
+    let bytes = serde_json::to_vec(value)
+        .unwrap_or_else(|err| format!("serialize_err:{err}").into_bytes());
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes))
 }
 
 impl Boundary {
@@ -83,6 +85,10 @@ impl Component {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
 #[test]
 fn indexed_layer_preserves_holes_repeats_and_original_input_ids() {
     let square = |x: f64, w: f64| -> AreaContour {
@@ -97,7 +103,7 @@ fn indexed_layer_preserves_holes_repeats_and_original_input_ids() {
     let whole = partitioned_area(&inputs[..3], None);
     assert_eq!(whole.0, 105.);
     let mut trace = Space::default();
-    let layer = partitioned_area_indices(&inputs, [2, 0, 0, 3].into_iter(), None, &mut OverlayError::default(), &super::OverlayBudget::default(), Some(&mut trace));
+    let layer = partitioned_area_indices(&inputs, [2, 0, 0, 3].into_iter(), None, &mut OverlayError::default(), &super::super::OverlayBudget::default(), Some(&mut trace));
     assert_eq!(layer.0, 112.);
     assert!(!layer.3);
     let mut ids: Vec<_> = trace.components.iter().flat_map(|c| c.inputs.iter().copied()).collect();
@@ -182,7 +188,7 @@ fn corrected_pair_requires_disjoint_interiors_and_no_native_arc() {
     let check = |other: &ContourNode, expected: f64, tolerance: f64| {
         for pair in [[&left, other], [other, &left]] {
             let mut stats = OverlayError::default();
-            let (area, _, approx) = union_area_of_level(&pair, &mut stats, &super::OverlayBudget::default(), None, 0).unwrap();
+            let (area, _, approx) = union_area_of_level(&pair, &mut stats, &super::super::OverlayBudget::default(), None, 0).unwrap();
             assert_eq!(stats.union_calls, usize::from(expected != 2.25));
             assert!((area - expected).abs() <= tolerance, "{area} vs {expected}");
             assert!(approx);
@@ -247,4 +253,5 @@ fn area_decisions_survive_scale_reversal_and_order() {
             }
         }
     }
+}
 }

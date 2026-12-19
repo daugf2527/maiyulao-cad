@@ -393,7 +393,10 @@ fn spline_length(
     }
     // Match the scene's explicit closing chord. Discontinuous parts never close.
     let (closure_xy, closure) = if e.closed {
-        let d = point(&net[0]) - point(net.last().unwrap());
+        let (Some(first), Some(last)) = (net.first(), net.last()) else {
+            return Err("CurveError: empty spline control net".into());
+        };
+        let d = point(first) - point(last);
         (d.x.hypot(d.y), d.norm())
     } else {
         (0., 0.)
@@ -409,9 +412,12 @@ fn spline_length(
         "includes_roundoff":false, "xy":xy, "3d":xyz,
         "closing_chord_xy":closure_xy, "closing_chord_3d":closure,
     });
+    let (Some(first_span), Some(last_span)) = (map.spans.first(), map.spans.last()) else {
+        return Err("CurveError: empty spline span map".into());
+    };
     let mut detail = json!({
         "part_index":map.part_index, "basis":map.basis, "degree":degree,
-        "span_count":map.spans.len(), "domain":[map.spans[0].domain[0],map.spans.last().unwrap().domain[1]],
+        "span_count":map.spans.len(), "domain":[first_span.domain[0],last_span.domain[1]],
         "curve_length_3d":length, "closing_chord_3d":closure,
         "quadrature_delta":delta, "quadrature_splits":splits,
     });

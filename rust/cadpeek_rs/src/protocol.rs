@@ -400,7 +400,7 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
     static GDT_CODE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let gdt_re = GDT_CODE_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
 
-    let mut rows = Vec::new();
+    let mut rows: Vec<GdtRow> = Vec::new();
     let normalized = raw.replace("^J", "\n").replace("\\P", "\n");
     for line in normalized.lines() {
         let line = line.trim();
@@ -441,13 +441,10 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
         }
         // Composite Feature Control Frame: a continuation row starts with an empty characteristic
         // compartment (e.g. `%%v%%c0.05%%vA`) and inherits the geometric characteristic from row 1.
-        let (characteristic, symbol) = if let Some(hit) = char_hit {
-            (hit.0.to_string(), hit.1.to_string())
-        } else if first.is_empty() && !rows.is_empty() {
-            let prev: &GdtRow = rows.last().unwrap();
-            (prev.characteristic.clone(), prev.symbol.clone())
-        } else {
-            continue;
+        let (characteristic, symbol) = match (char_hit, first.is_empty(), rows.last()) {
+            (Some(hit), _, _) => (hit.0.to_string(), hit.1.to_string()),
+            (None, true, Some(prev)) => (prev.characteristic.clone(), prev.symbol.clone()),
+            _ => continue,
         };
 
         let tol_raw = parts.get(1).copied().unwrap_or("").trim();
