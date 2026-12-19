@@ -1233,6 +1233,22 @@ impl<'a, Base: Serialize, Extra: Serialize> TypedAgentEnvelope<'a, Base, Extra> 
         self.mark_context_verified = unit_from_context;
         self
     }
+
+    /// Serialize this envelope into a [`serde_json::Value`] via wire-JSON text so `f32`
+    /// fields preserve `ryu`'s exact 32-bit shortest decimal representation, matching CLI
+    /// `serde_json::to_writer` output byte-for-byte.
+    pub fn to_wire_value(&self) -> Result<Value, serde_json::Error> {
+        to_wire_value(self)
+    }
+}
+
+/// Serialize `value` into a [`serde_json::Value`] through wire-JSON text (`to_string` +
+/// `from_str`) so `f32` fields (e.g. PDF `width_pt` / `height_pt`) preserve `ryu`'s exact
+/// 32-bit shortest decimal representation instead of `serde_json::to_value`'s `f32 as f64`
+/// widening drift (`1190.55_f32 -> 1190.550048828125`), keeping CLI and MCP byte-identical.
+pub fn to_wire_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, serde_json::Error> {
+    let raw = serde_json::to_string(value)?;
+    serde_json::from_str(&raw)
 }
 
 impl<Base: Serialize, Extra: Serialize> Serialize for TypedAgentEnvelope<'_, Base, Extra> {
@@ -2677,6 +2693,28 @@ mod tests {
             before, after,
             "AuditLayoutBody must be a byte-identical attach_agent_fields fixed point"
         );
+    }
+
+    #[test]
+    fn to_wire_value_preserves_f32_shortest_decimal_parity_with_cli_writer() {
+        #[derive(Serialize)]
+        struct PdfPageSample {
+            ok: bool,
+            width_pt: f32,
+            height_pt: f32,
+        }
+        let sample = PdfPageSample {
+            ok: true,
+            width_pt: 1190.55_f32,
+            height_pt: 841.89_f32,
+        };
+        let env = TypedAgentEnvelope::with_doc_id(&sample, Some("pdf-doc"), EmptyExtra);
+        let cli_wire = serde_json::to_string(&env).expect("cli wire serialize");
+        let mcp_val = env.to_wire_value().expect("mcp wire value");
+        let mcp_wire = serde_json::to_string(&mcp_val).expect("mcp re-serialize");
+        assert_eq!(cli_wire, mcp_wire);
+        assert_eq!(mcp_val["width_pt"], json!(1190.55));
+        assert_eq!(mcp_val["height_pt"], json!(841.89));
     }
 
     #[test]

@@ -25,9 +25,9 @@ use crate::native_enablers_bridge::{AuditComplianceMetrics, AuditNativeOpts};
 use crate::project_audit;
 use crate::render::resolve_raster_out_path;
 use crate::response_envelope::{
-    AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope, BlockInstancesPageBody, Chain2,
-    Chain3, EmptyExtra, MeasureFacesExtra, MultiLayoutAuditBody, QueryPageBody, RenderLabelsExtra,
-    ResponseEnvelope, TypedAgentEnvelope,
+    to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
+    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra, MultiLayoutAuditBody,
+    QueryPageBody, RenderLabelsExtra, ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::rule_pack_ctx;
 use crate::scene_ir::{
@@ -2908,10 +2908,10 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
         plot: opt_bool(args, "plot", false),
         stb_layers: opt_str(args, "stb_layers"),
     })? {
-        PdfRenderOutput::SplitFrames(res) => serde_json::to_value(&res).map_err(|e| {
+        PdfRenderOutput::SplitFrames(res) => to_wire_value(&res).map_err(|e| {
             CadError::runtime(format!("Failed serializing split-frames PDF result: {e}"))
         }),
-        PdfRenderOutput::Document(res) => serde_json::to_value(&res)
+        PdfRenderOutput::Document(res) => to_wire_value(&res)
             .map_err(|e| CadError::runtime(format!("Failed serializing PDF result: {e}"))),
     }
 }
@@ -3108,12 +3108,9 @@ fn tool_cad_render(
             render_req.ctx.save_context,
         )?;
         let doc_id = crate::request_doc_id_or_derive(file);
-        let out_val = serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
-            &val,
-            doc_id.as_deref(),
-            &envelope,
-        ))
-        .map_err(|e| CadError::runtime(format!("Failed serializing render envelope: {e}")))?;
+        let out_val = TypedAgentEnvelope::with_doc_id(&val, doc_id.as_deref(), &envelope)
+            .to_wire_value()
+            .map_err(|e| CadError::runtime(format!("Failed serializing render envelope: {e}")))?;
         Ok((out_val, img_bytes))
     })
 }
