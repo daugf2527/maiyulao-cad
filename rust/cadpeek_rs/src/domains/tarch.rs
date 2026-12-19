@@ -814,14 +814,13 @@ pub fn decode_binary_tarch_fields(
             // coordinates land on the building grid, and the section dimensions
             // confirm against the column height property from the data map.
             if let Some(outline) = crate::domains::tarch_binary::scan_outline_polygon(raw) {
-                let mut verts: Vec<[f64; 2]> =
-                    outline.vertices.iter().map(|v| [v.x, v.y]).collect();
-                // Straight segments only for now: arc-bulge columns (round sections)
-                // fall back to their corner vertices rather than inventing arcs.
+                // Tessellate arc bulges: a bulge is tan(included_angle/4) of the
+                // arc from this vertex to the next, so round sections keep their
+                // curvature instead of collapsing into chords. The ring stays
+                // open here — `outline()` already emits it with `closed: true`,
+                // and duplicating the first vertex would corrupt the length.
+                let verts = crate::domains::tarch_binary::tessellate_outline(&outline, 16);
                 if verts.len() >= 2 {
-                    if let Some(first_v) = verts.first().copied() {
-                        verts.push(first_v); // close the section ring
-                    }
                     polyline = verts.clone();
                     (verts.first().copied(), verts.last().copied(), verts.first().copied())
                 } else {
@@ -1156,11 +1155,13 @@ pub fn synthesize_tarch_primitives(
 ) -> Vec<RichPrimitive> {
     let mut out = Vec::new();
     for ent in &report.entities {
-        // Entities carrying PROXYGRAPHICS are skipped when the proxy itself can
-        // render — except once native decoding recovered geometry the proxy
-        // never yields (DWG custom-object proxies are not extracted by the
-        // reader), so a natively decoded point set must win over the skip.
-        if ent.has_proxy_graphics && ent.points.is_empty() && ent.center.is_none() {
+        // Entities carrying PROXYGRAPHICS render through the proxy fallback in
+        // the production normalize path (`decode_single_tarch_dxf_entity_scaled`
+        // declines them before decode), so synthesizing here as well would draw
+        // every primitive twice. Binary-generation entities arrive as `Unknown`
+        // records without extractable proxy graphics at all, which is why the
+        // AC1018 corpus still renders: the guard never applies to them.
+        if ent.has_proxy_graphics {
             continue;
         }
         let aci = match ent.kind {

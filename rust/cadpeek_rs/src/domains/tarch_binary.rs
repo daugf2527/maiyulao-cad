@@ -1000,7 +1000,7 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
 /// One vertex of a Tianzheng object outline: position plus the bulge of the
 /// edge that starts at it (tangent of a quarter of the arc's included angle;
 /// zero is a straight segment).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TchOutlineVertex {
     pub x: f64,
     pub y: f64,
@@ -1093,6 +1093,59 @@ fn try_read_outline_at(data: &[u8], offset: i64, limit: i64) -> Option<TchOutlin
     })
 }
 
+
+
+/// Tessellates a ReadPoly2D outline into polyline vertices, expanding arc
+/// bulges. A bulge is tan(included_angle / 4) for the arc from one vertex to
+/// the next (positive = counterclockwise); zero-bulge edges pass through as
+/// straight segments. `arc_segments` is the maximum subdivision per full
+/// circle — a semicircle uses half of it, so small arcs stay cheap.
+pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64; 2]> {
+    let n = outline.vertices.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for i in 0..n {
+        let v = outline.vertices[i];
+        out.push([v.x, v.y]);
+        let bulge = v.bulge;
+        if bulge.abs() < 1e-12 {
+            continue;
+        }
+        let w = outline.vertices[(i + 1) % n];
+        let dx = w.x - v.x;
+        let dy = w.y - v.y;
+        let chord = dx.hypot(dy);
+        if chord < 1e-12 {
+            continue;
+        }
+        // included angle theta = 4*atan(bulge); sagitta-based centre geometry
+        let theta = 4.0 * bulge.atan();
+        let radius = chord / (2.0 * (theta / 2.0).sin().abs());
+        if !radius.is_finite() || radius <= 0.0 {
+            continue;
+        }
+        // centre: perpendicular to chord at distance h from midpoint,
+        // h = radius*cos(theta/2); side chosen by bulge sign
+        let mx = (v.x + w.x) / 2.0;
+        let my = (v.y + w.y) / 2.0;
+        let h = radius * (theta / 2.0).cos();
+        let (ux, uy) = (dx / chord, dy / chord);
+        // perpendicular (-uy, ux); positive bulge = CCW arc, centre on the left for theta<pi
+        let side = if bulge > 0.0 { -1.0 } else { 1.0 };
+        let cx = mx + side * h * (-uy);
+        let cy = my + side * h * (-ux);
+        let a0 = (v.y - cy).atan2(v.x - cx);
+        let sweep = theta;
+        let steps = ((sweep.abs() / std::f64::consts::TAU) * arc_segments as f64).ceil().max(2.0) as usize;
+        for k in 1..steps {
+            let a = a0 + sweep * (k as f64 / steps as f64);
+            out.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+        }
+    }
+    out
+}
 
 /// Extracts an AC1018 inline-generation pipe run from scanned compressed
 /// vertex triples. Two storage families exist in the corpus:
@@ -1196,14 +1249,22 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // — the class layout writes start copies then the end, with label anchors
     // and scan artifacts trailing behind; taking the last candidate instead
     // lets a late re-read window preempt the genuine end.
+    // Duplicated-start detection uses the same adjacency index as the chain
+    // pass: a copy pair is two triples where the second starts exactly at the
+    // first's end bit, so only `by_start_bit` occupants need checking.
     let mut start_xy: Option<[f64; 2]> = None;
     let mut start_end_bit: i64 = 0;
     'outer: for i in 0..seq.len() {
-        for j in (i + 1)..seq.len() {
-            if same_xy(seq[i].2, seq[j].2) && (seq[i].3 - seq[j].3).abs() > 1e-9 && seq[i].1 == seq[j].0 {
-                start_xy = Some(seq[i].2);
-                start_end_bit = seq[j].1;
-                break 'outer;
+        if let Some(cands) = by_start_bit.get(&seq[i].1) {
+            for &j in cands {
+                if j != i
+                    && same_xy(seq[i].2, seq[j].2)
+                    && (seq[i].3 - seq[j].3).abs() > 1e-9
+                {
+                    start_xy = Some(seq[i].2);
+                    start_end_bit = seq[j].1;
+                    break 'outer;
+                }
             }
         }
     }
@@ -1229,15 +1290,17 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     match (start_xy, end_xy) {
         (Some(s), Some(e)) => {
             let len = (e[0] - s[0]).hypot(e[1] - s[1]);
-            // Empirically load-bearing bound: removing the ceiling was tried
-            // and immediately admitted scan-artifact endpoints hundreds of
-            // thousands of units outside every sheet frame, so unlike the
+            // The degenerate guard is unit-agnostic: endpoints already differ
+            // beyond the coincidence epsilon, so any positive finite length is
+            // a real segment — short metric runs must survive. The ceiling is
+            // empirically load-bearing instead: removing it was tried and
+            // immediately admitted scan-artifact endpoints hundreds of
+            // thousands of units outside every sheet frame. Unlike the
             // vertex-chain family (whose contiguity self-validates over any
-            // length), the elevation-pair fallback keeps a span ceiling. The
-            // end-candidate bit-window selection is the noise source; the
-            // ceiling stands until the class layout is mapped exactly.
+            // length), the elevation-pair fallback keeps it until the class
+            // layout is mapped exactly.
             const MAX_ELEVATION_PAIR_SPAN: f64 = 100_000.0;
-            if len > 1.0 && len < MAX_ELEVATION_PAIR_SPAN {
+            if len > 0.0 && len.is_finite() && len < MAX_ELEVATION_PAIR_SPAN {
                 Some(vec![s, e])
             } else {
                 None
@@ -1643,6 +1706,48 @@ mod tests {
             scan_outline_polygon(&payload).is_none(),
             "random bytes must not fabricate an outline"
         );
+    }
+
+
+    #[test]
+    fn test_tessellate_outline_expands_round_section_arcs() {
+        // Round column: two vertices with opposite semicircle bulges close into
+        // a circle of radius 100 centred at (100, 0).
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 1.0 },
+                TchOutlineVertex { x: 200.0, y: 0.0, bulge: 1.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 32);
+        assert!(pts.len() > 8, "arcs must subdivide: {}", pts.len());
+        for p in &pts {
+            let r = ((p[0] - 100.0).powi(2) + p[1].powi(2)).sqrt();
+            assert!(
+                (r - 100.0).abs() < 1.0,
+                "point {:?} must lie on the circle radius 100 (r={})",
+                p,
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn test_tessellate_outline_straight_rectangle_passthrough() {
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 0.0 },
+                TchOutlineVertex { x: 100.0, y: 0.0, bulge: 0.0 },
+                TchOutlineVertex { x: 100.0, y: 100.0, bulge: 0.0 },
+                TchOutlineVertex { x: 0.0, y: 100.0, bulge: 0.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 16);
+        assert_eq!(pts.len(), 4, "straight edges add no vertices");
     }
 
 }
