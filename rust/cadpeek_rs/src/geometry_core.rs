@@ -2549,6 +2549,21 @@ pub(crate) enum ExactInsertBbox {
     Fallback,
 }
 
+// A local XY bbox cannot frame mesh vertices when a block matrix mixes Z into XY.
+fn tilted_mesh_bbox(e: &EntityType, world: &crate::transform::Mat4) -> Option<(f64, f64, f64, f64)> {
+    let project = |p: &acadrust::types::Vector3| world.apply_xyz_xy(p.x, p.y, p.z);
+    match e {
+        EntityType::Mesh(mesh) => point_bounds(mesh.vertices.iter().map(project)),
+        EntityType::PolyfaceMesh(mesh) => {
+            point_bounds(mesh.vertices.iter().map(|p| project(&p.location)))
+        }
+        EntityType::PolygonMesh(mesh) => {
+            point_bounds(mesh.vertices.iter().map(|p| project(&p.location)))
+        }
+        _ => None,
+    }
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_insert_bbox_mat4_with_clips(
@@ -2772,6 +2787,14 @@ pub(crate) fn exact_insert_bbox_mat4_with_clips(
                         pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
                     ) {
                         push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Mesh(_) | EntityType::PolyfaceMesh(_) | EntityType::PolygonMesh(_)
+                    if crate::fidelity_ext::mesh_projection_uses_z(&cell_m) =>
+                {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(bounds) = tilted_mesh_bbox(e, &cell_m) {
+                        push_clipped_box!(bounds, &cell_clips);
                     }
                 }
                 EntityType::Spline(sp) => {

@@ -5,6 +5,7 @@
 //! 4. Chunked unlimited-vertex polyline stroke helper (removes 8192-vertex cap).
 
 use crate::decode_ctx::DocDecodeCtx;
+use crate::transform::Mat4;
 use crate::{build_layer_states, build_text_style_map, load_cad_doc, LayerState};
 use acadrust::entities::proxy_graphics::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
@@ -924,15 +925,19 @@ fn resolve_xrefs_inner(
 // 2. 3D MESH / POLYFACE / POLYGONMESH / 3DFACE 2D Wireframe Projection
 // ============================================================================
 
-struct WireframeEdgeCollector {
+type WireframeSegment = ((f64, f64), (f64, f64));
+
+struct WireframeEdgeCollector<'a> {
+    world: Option<&'a Mat4>,
     seen: HashSet<((i64, i64), (i64, i64))>,
-    edges: Vec<((f64, f64), (f64, f64))>,
+    edges: Vec<WireframeSegment>,
     max_edges: usize,
 }
 
-impl WireframeEdgeCollector {
-    fn new(max_edges: usize) -> Self {
+impl<'a> WireframeEdgeCollector<'a> {
+    fn new(max_edges: usize, world: Option<&'a Mat4>) -> Self {
         Self {
+            world,
             seen: HashSet::new(),
             edges: Vec::new(),
             max_edges,
@@ -960,6 +965,13 @@ impl WireframeEdgeCollector {
         if self.is_full() {
             return;
         }
+        // A Z-only edge can have nonzero XY extent through a tilted INSERT.
+        // Project before comparing endpoints in that case, not after.
+        let (a, b) = if let Some(world) = self.world {
+            (world.transform_vector(a), world.transform_vector(b))
+        } else {
+            (a, b)
+        };
         let Some(ka) = Self::quantize(a.x, a.y) else {
             return;
         };
@@ -978,7 +990,7 @@ impl WireframeEdgeCollector {
 
 /// Project a 3D mesh/face entity (`Mesh`, `PolyfaceMesh`, `PolygonMesh`, `Face3D`)
 /// into deduplicated 2D `(x, y)` wireframe segments, capped at `MAX_MESH_WIREFRAME_EDGES` (200,000).
-pub fn collect_mesh_wireframe_edges(entity: &EntityType) -> Vec<((f64, f64), (f64, f64))> {
+pub fn collect_mesh_wireframe_edges(entity: &EntityType) -> Vec<WireframeSegment> {
     collect_mesh_wireframe_edges_capped(entity, MAX_MESH_WIREFRAME_EDGES)
 }
 
@@ -986,11 +998,50 @@ pub fn collect_mesh_wireframe_edges(entity: &EntityType) -> Vec<((f64, f64), (f6
 pub fn collect_mesh_wireframe_edges_capped(
     entity: &EntityType,
     max_edges: usize,
-) -> Vec<((f64, f64), (f64, f64))> {
+) -> Vec<WireframeSegment> {
+    collect_mesh_wireframe_edges_with_projection(entity, max_edges, None)
+}
+
+pub(crate) fn mesh_projection_uses_z(world: &Mat4) -> bool {
+    world.0[2] != 0.0 || world.0[6] != 0.0
+}
+
+/// Keep the historical local deduplication for planar transforms.
+pub(crate) fn project_mesh_wireframe_edges(
+    entity: &EntityType,
+    world: &Mat4,
+) -> Vec<WireframeSegment> {
+    if !mesh_projection_uses_z(world) {
+        let mut edges = collect_mesh_wireframe_edges(entity);
+        for (a, b) in &mut edges {
+            *a = world.apply_xy(a.0, a.1);
+            *b = world.apply_xy(b.0, b.1);
+        }
+        return edges;
+    }
+    // Translation does not affect which projected endpoints coincide.
+    let (tx, ty) = world.apply_xy(0.0, 0.0);
+    let mut edges = collect_mesh_wireframe_edges_with_projection(
+        entity, MAX_MESH_WIREFRAME_EDGES, Some(world),
+    );
+    for (a, b) in &mut edges {
+        a.0 += tx;
+        a.1 += ty;
+        b.0 += tx;
+        b.1 += ty;
+    }
+    edges
+}
+
+fn collect_mesh_wireframe_edges_with_projection(
+    entity: &EntityType,
+    max_edges: usize,
+    world: Option<&Mat4>,
+) -> Vec<WireframeSegment> {
     if max_edges == 0 {
         return Vec::new();
     }
-    let mut collector = WireframeEdgeCollector::new(max_edges);
+    let mut collector = WireframeEdgeCollector::new(max_edges, world);
     match entity {
         EntityType::Face3D(face) => {
             let corners = [

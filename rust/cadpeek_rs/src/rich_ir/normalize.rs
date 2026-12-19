@@ -2860,15 +2860,11 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Mesh(_)
             | EntityType::PolyfaceMesh(_)
             | EntityType::PolygonMesh(_) => {
-                let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
+                let edges = crate::fidelity_ext::project_mesh_wireframe_edges(e, &world);
                 if !edges.is_empty() {
                     let segments: Vec<([f64; 2], [f64; 2])> = edges
                         .into_iter()
-                        .map(|(a, b)| {
-                            let wa = mat.apply(a.0, a.1);
-                            let wb = mat.apply(b.0, b.1);
-                            ([wa.0, wa.1], [wb.0, wb.1])
-                        })
+                        .map(|(a, b)| ([a.0, a.1], [b.0, b.1]))
                         .collect();
                     self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
                         crate::rich_ir::StrokeSegmentsData {
