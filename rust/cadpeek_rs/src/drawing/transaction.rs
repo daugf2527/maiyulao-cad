@@ -130,16 +130,11 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         max.x = max.x.max(x1);
         max.y = max.y.max(y1);
     }
-    let model = original
-        .block_records
-        .get("*Model_Space")
-        .ok_or("missing Model")?
-        .handle;
-    let source_model: BTreeSet<Handle> = original
-        .entities()
-        .filter(|e| e.common().owner_handle == model)
-        .map(|e| e.common().handle)
-        .collect();
+    // Top-level Model handle sets are only needed for a declared closed-world check.
+    let source_model: BTreeSet<Handle> = match expected_changes {
+        Some(_) => super::closed_world::model_handles(original)?,
+        None => BTreeSet::new(),
+    };
     let mut staged_model = BTreeSet::new();
     let mut impact = Value::Null;
     let staged = writeback::stage_native(target, dwg, &working, |read| {
@@ -155,16 +150,9 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         }
         super::associative::verify_readback(original, read, &batch)?;
         impact = super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
-        let read_model = read
-            .block_records
-            .get("*Model_Space")
-            .ok_or("missing Model")?
-            .handle;
-        staged_model = read
-            .entities()
-            .filter(|e| e.common().owner_handle == read_model)
-            .map(|e| e.common().handle)
-            .collect();
+        if expected_changes.is_some() {
+            staged_model = super::closed_world::model_handles(read)?;
+        }
         Ok(())
     })?;
     let closed_world = match &expected_changes {

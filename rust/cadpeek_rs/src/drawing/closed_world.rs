@@ -70,6 +70,20 @@ impl Resolved {
     }
 }
 
+/// Handles of the top-level Model entities of `doc`.
+pub(super) fn model_handles(doc: &acadrust::CadDocument) -> Result<BTreeSet<Handle>, String> {
+    let model = doc
+        .block_records
+        .get("*Model_Space")
+        .ok_or("missing Model")?
+        .handle;
+    Ok(doc
+        .entities()
+        .filter(|e| e.common().owner_handle == model)
+        .map(|e| e.common().handle)
+        .collect())
+}
+
 fn listed(set: &BTreeSet<Handle>) -> Vec<String> {
     set.iter().copied().map(hex).collect()
 }
