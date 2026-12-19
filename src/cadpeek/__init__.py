@@ -35,23 +35,17 @@ def inspect_cad(
 
 
 def query_entities(
-    path: str | Path, *, layout: str = "auto", bbox: tuple[float, float, float, float] | None = None,
-    layers: list[str] | None = None, types: list[str] | None = None, block_name: str | None = None,
-    include_points: bool = False, offset: int = 0, limit: int = 200, auto_rotate: bool = True, include_occluded: bool = False,
-    source: str | None = None, count_only: bool = False, group_by: str | None = None, suggest_links: str | None = None, dependencies: str | None = None,
-    include_blocks: bool = False,
+    path: str | Path, *, layout: str = "auto", bbox: tuple[float, float, float, float] | None = None, layers: list[str] | None = None,
+    types: list[str] | None = None, block_name: str | None = None, include_points: bool = False, offset: int = 0, limit: int = 200,
+    auto_rotate: bool = True, include_occluded: bool = False, source: str | None = None, count_only: bool = False, group_by: str | None = None,
+    suggest_links: str | None = None, dependencies: str | None = None, include_blocks: bool = False,
 ) -> dict[str, Any]:
-    """Query rows, counts or the direct dependencies of a Model handle without filters.
-
-    With ``types=["INSERT"]``, ``include_blocks=True`` also returns the block
-    definitions referenced by that page, including nested definitions.
-    """
+    """Query rows, counts or dependencies; INSERT rows can include nested definitions via ``include_blocks=True``."""
     return _call_json(
-        _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=layers,
-        types=types, block_name=block_name, include_points=include_points, limit=limit,
-        auto_rotate=auto_rotate, offset=offset, include_occluded=include_occluded, source=source,
-        count_only=count_only, group_by=group_by, suggest_links=suggest_links, dependencies=dependencies,
-        include_blocks=include_blocks,
+        _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=layers, types=types,
+        block_name=block_name, include_points=include_points, limit=limit, auto_rotate=auto_rotate, offset=offset,
+        include_occluded=include_occluded, source=source, count_only=count_only, group_by=group_by,
+        suggest_links=suggest_links, dependencies=dependencies, include_blocks=include_blocks,
     )
 
 
