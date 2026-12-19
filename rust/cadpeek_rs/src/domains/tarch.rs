@@ -627,8 +627,11 @@ pub fn decode_binary_tarch_fields(
             // AC1018 inline-generation pipe geometry is intentionally not decoded in
             // this revision: the vertex-chain/elevation-pair extraction needs
             // synthetic bitstream tests and structural (non-hardcoded) gates before
-            // it meets the merge bar. It will return in a dedicated PR.
-            (None, None, first)
+            // it meets the merge bar. It will return in a dedicated PR. No center
+            // either: a pipe whose run is undecoded has no measurable geometry, and
+            // reporting the first scan candidate as its centre would misreport it as
+            // precisely measurable downstream.
+            (None, None, None)
         }
         TarchEntityKind::Pipe => {
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
