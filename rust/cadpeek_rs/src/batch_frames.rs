@@ -1516,7 +1516,12 @@ fn merge_collinear_axis_segments(
         grp.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut cur = grp[0].clone();
         for item in grp.into_iter().skip(1) {
-            if item.1 <= cur.2 + gap_tol {
+            // Scale collinear notch tolerance to the local segment pair (`min(L1, L2) * 0.08`)
+            // so broken borders on larger sheets stitch cleanly even when `collection_min_side`
+            // is lowered by a physical discovery floor or distant survey geometry, while never
+            // merging separate adjacent frames across wide alleys.
+            let local_gap_tol = gap_tol.max((cur.2 - cur.1).min(item.2 - item.1) * 0.08);
+            if item.1 <= cur.2 + local_gap_tol {
                 cur.2 = cur.2.max(item.2);
                 cur.0 = 0.5 * (cur.0 + item.0);
             } else {
