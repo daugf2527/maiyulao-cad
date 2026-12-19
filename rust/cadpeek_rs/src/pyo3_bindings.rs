@@ -124,10 +124,8 @@ fn inspect_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let out = compute(py, || {
-        let res = inspect_impl_with_opts(&path, &layout_owned, auto_rotate, include_occluded)?;
-        let vis = res.visible_entities;
-        let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
-        drop(res);
+        let (s, vis) =
+            command_dispatch::pyo3_inspect_json(&path, &layout_owned, auto_rotate, include_occluded)?;
         maybe_trim_heap(vis);
         Ok(s)
     });
@@ -155,33 +153,20 @@ fn stats_file(
         crate::error_classify::validate_region_bbox(bb).map_err(map_err)?;
     }
     let layout_owned = layout.to_string();
-    let unit_owned = unit.clone();
     let out = compute(py, || {
-        if let Some(selector) = source {
-            if layer_filter.is_some() || region_bbox.is_some() || unit.is_some() || scale.is_some()
-                || include_nonplot_layers || gap_tol.is_some() || include_occluded
-            {
-                return Err("InvalidArgs: source conflicts with measurement filters or overrides".into());
-            }
-            let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
-                scene_ir::source::Action::Measure)?;
-            return serde_json::to_string(&value).map_err(|e| e.to_string());
-        }
-        let res = stats_impl_with_all_opts(
-            &path,
-            &layout_owned,
+        let (s, vis) = command_dispatch::pyo3_stats_json(&command_dispatch::Pyo3StatsOpts {
+            path: &path,
+            layout: &layout_owned,
             auto_rotate,
-            layer_filter.as_deref(),
+            layer_filter: layer_filter.as_deref(),
             region_bbox,
-            unit_owned.as_deref(),
+            unit: unit.as_deref(),
             scale,
             include_nonplot_layers,
             gap_tol,
             include_occluded,
-        )?;
-        let vis = res.total_visible_entities;
-        let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
-        drop(res);
+            source: source.as_deref(),
+        })?;
         maybe_trim_heap(vis);
         Ok(s)
     });
@@ -343,14 +328,12 @@ fn audit_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let out = compute(py, || {
-        let res = panic::catch_unwind(AssertUnwindSafe(|| match gap_tol {
-            Some(gt) => topology::audit_impl_ex(&path, &layout_owned, auto_rotate, gt),
-            None => topology::audit_impl(&path, &layout_owned, auto_rotate),
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            command_dispatch::pyo3_audit_json(&path, &layout_owned, auto_rotate, gap_tol)
         }));
         match res {
             Err(_) => Err("Rust audit panicked safely inside catch_unwind".to_string()),
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+            Ok(result) => result.map_err(String::from),
         }
     });
     out.map_err(map_err)
@@ -957,75 +940,29 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
-                let filters = bb.is_some()
-                    || (dependencies.is_some() && suggest_links.is_some())
-                    || !layer_vec.is_empty()
-                    || !type_vec.is_empty()
-                    || block_name.is_some()
-                    || include_points
-                    || include_occluded
-                    || include_blocks
-                    || count_only
-                    || group_by.is_some()
-                    || source.is_some()
-                    || offset != 0
-                    || limit != 200;
-                let query = if dependencies.is_some() { drawing::dependencies } else { drawing::suggest_links };
-                return query(&path, key, &layout_owned, filters)
-                    .map(|v| v.to_string());
-            }
-            if let Some(selector) = source {
-                if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
-                    || block_name.is_some() || include_points || include_occluded || include_blocks || count_only || group_by.is_some()
-                {
-                    return Err("InvalidArgs: source conflicts with query filters".into());
-                }
-                let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
-                    scene_ir::source::Action::Query { offset, limit })?;
-                return serde_json::to_string(&value).map_err(|e| e.to_string());
-            }
-            let instances = scene_ir::instance_mode(&type_vec,false,group_by.as_deref())?;
-            if include_blocks && (!instances || count_only || group_by.is_some()) {
-                return Err("InvalidArgs: include_blocks requires INSERT instance mode".into());
-            }
-            if count_only || group_by.is_some() {
-                if offset != 0 { return Err("InvalidArgs: counts do not accept offset".into()); }
-                return scene_ir::QueryPage::counts(&path,&layout_owned,auto_rotate,bb,&layer_vec,&type_vec,
-                    block_name.as_deref(),instances,include_occluded,group_by.as_deref()).map(|v|v.to_string());
-            }
-            let query = scene_ir::QueryPage::load(&path, &layout_owned, auto_rotate, bb,
-                &layer_vec, if instances { &[] } else { &type_vec }, block_name.as_deref(), None, instances, offset, limit)?;
-            if instances {
-                let res = query.instances()?;
-                if include_blocks {
-                    let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
-                    let ref_names: Vec<String> = res
-                        .instances
-                        .iter()
-                        .map(|r| {
-                            if !r.raw_block_name.is_empty() {
-                                r.raw_block_name.clone()
-                            } else {
-                                r.block_name.clone()
-                            }
-                        })
-                        .collect();
-                    if let Ok(cached) = doc_loader::load_cad_doc_cached(&path) {
-                        if let Some(obj) = val.as_object_mut() {
-                            v7_bridge::attach_query_instances_blocks(obj, &cached.doc, &ref_names);
-                        }
-                    }
-                    return serde_json::to_string(&val).map_err(|e| e.to_string());
-                }
-                return serde_json::to_string(&res).map_err(|e|e.to_string());
-            }
-            let page = query.entities(include_points, include_occluded)?;
-            serde_json::to_string(&page).map_err(|e| e.to_string())
+            command_dispatch::pyo3_query_json(&command_dispatch::Pyo3QueryOpts {
+                path: &path,
+                layout: &layout_owned,
+                bbox: bb,
+                layers: &layer_vec,
+                types: &type_vec,
+                block_name: block_name.as_deref(),
+                include_points,
+                limit,
+                auto_rotate,
+                offset,
+                include_occluded,
+                source: source.as_deref(),
+                count_only,
+                group_by: group_by.as_deref(),
+                suggest_links: suggest_links.as_deref(),
+                dependencies: dependencies.as_deref(),
+                include_blocks,
+            })
         }));
         match res {
             Err(_) => Err("Rust query_file panicked safely inside catch_unwind".to_string()),
-            Ok(result) => result,
+            Ok(result) => result.map_err(String::from),
         }
     });
     out.map_err(map_err)
@@ -1056,23 +993,22 @@ fn block_instances_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::list_block_instances_rs_paged(
-                &path,
-                &layout_owned,
+            command_dispatch::pyo3_block_instances_json(&command_dispatch::Pyo3BlockInstancesOpts {
+                path: &path,
+                layout: &layout_owned,
                 auto_rotate,
-                block_filter.as_deref(),
-                bb,
-                layer_filter.as_deref(),
+                block_filter: block_filter.as_deref(),
+                bbox: bb,
+                layer_filter: layer_filter.as_deref(),
                 offset,
                 limit,
-            )
+            })
         }));
         match res {
             Err(_) => {
                 Err("Rust block_instances_file panicked safely inside catch_unwind".to_string())
             }
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+            Ok(result) => result.map_err(String::from),
         }
     });
     out.map_err(map_err)

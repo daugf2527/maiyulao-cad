@@ -638,6 +638,8 @@ pub(crate) fn block_instance_page<'a, Row>(
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
         instances,
+        blocks: None,
+        dynamic_blocks: None,
     }
 }
 

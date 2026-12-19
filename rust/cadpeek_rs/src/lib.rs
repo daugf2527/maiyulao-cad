@@ -49,8 +49,10 @@ pub mod svg_labels;
 pub mod symbol_match;
 pub mod tiles;
 pub mod topology;
+pub mod block_defs;
+pub mod elicitation_eval;
+pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
-pub mod v7_bridge;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;

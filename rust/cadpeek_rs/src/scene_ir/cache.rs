@@ -346,7 +346,7 @@ pub fn peek_cached_query_enrich(
     path_str: &str,
     layout: &str,
     auto_rotate: bool,
-) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let path = host.as_path();
     let key = SceneKey {
@@ -367,7 +367,7 @@ pub fn peek_cached_query_enrich(
 /// finalization and cache-laziness verification).
 pub fn peek_cached_query_enrich_for_file(
     path_str: &str,
-) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let target = host.to_string_lossy();
     let cache = SCENE_CACHE.get()?;
@@ -380,10 +380,10 @@ pub fn peek_cached_query_enrich_for_file(
 
 fn materialize_query_enrich(
     path_str: &str,
-    cell: &OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>,
+    cell: &OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>,
     active_layout: &str,
     source_doc: &std::sync::Weak<acadrust::CadDocument>,
-) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     if let Some(existing) = cell.get() {
         return Some(Arc::clone(existing));
     }
@@ -395,21 +395,21 @@ fn materialize_query_enrich(
                 .ok()
                 .map(|c| Arc::clone(&c.doc))
         })?;
-    let computed = Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc_for_layout(
+    let computed = Arc::new(crate::elicitation_eval::CachedQueryEnrich::from_doc_for_layout(
         &doc,
         Some(active_layout),
     ));
     Some(Arc::clone(cell.get_or_init(|| computed)))
 }
 
-/// Lazily compute and memoize [`crate::v7_bridge::CachedQueryEnrich`] on a matching
+/// Lazily compute and memoize [`crate::elicitation_eval::CachedQueryEnrich`] on a matching
 /// [`SCENE_CACHE`] slot so paginated `cad_query` requests pay at most once per scene and
 /// never block non-enriching scene builders (`query --count-only`, `measure`, `audit`, `loops`).
 pub fn get_or_init_cached_query_enrich(
     path_str: &str,
     layout: &str,
     auto_rotate: bool,
-) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let path = host.as_path();
     let key = SceneKey {
@@ -431,12 +431,12 @@ pub fn get_or_init_cached_query_enrich(
     materialize_query_enrich(path_str, &cell, &active_layout, &source_doc)
 }
 
-/// Lazily compute and memoize [`crate::v7_bridge::CachedQueryEnrich`] on any matching
+/// Lazily compute and memoize [`crate::elicitation_eval::CachedQueryEnrich`] on any matching
 /// [`SCENE_CACHE`] slot for `path_str` (used by CLI query finalization when layout/rotation
 /// was resolved upstream).
 pub fn get_or_init_cached_query_enrich_for_file(
     path_str: &str,
-) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let target = host.to_string_lossy();
     let (cell, active_layout, source_doc) = {

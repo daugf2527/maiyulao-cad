@@ -126,10 +126,8 @@ const AEC_EXTRA: [&str; 3] = ["cad_axes", "cad_cross_check", "cad_overlay_check"
 /// mcad profile 在 CORE 之后追加的领域工具
 const MCAD_EXTRA: [&str; 1] = ["cad_pmi"];
 
-/// MCP cad_audit 独有的 max_anomalies 截断元数据（默认上限 150，见 src/mcp_stdio.rs 的
-/// DEFAULT_AUDIT_MAX_ANOMALIES）；CLI 单布局 audit 不截断 dim_anomalies，也不输出这两个键。
-/// 对拍时先断言其取值（total == CLI dim_anomalies 长度、truncated == false），再从 MCP 一侧去掉
-const MCP_AUDIT_EXTRA: [&str; 2] = ["dim_anomalies_total", "dim_anomalies_truncated"];
+/// CLI 和 MCP 的 audit 现已统一输出 `dim_anomalies_total` 与 `dim_anomalies_truncated`
+/// （B4 漂移 6 治理后两侧字段集合与键序完全一致，不再需要从 MCP 侧剥离字段）。
 
 /// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
 /// 实测最慢 tools/call 0.504 s（map-of-uae cad_audit，debug 构建），120 s ≥ 100×
@@ -327,23 +325,22 @@ fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
 }
 
 /// 去掉指定键并保持其余键的顺序（不用 Map::remove：preserve_order 下它等价 swap_remove，会打乱键序）
-fn without_keys(v: Value, keys: &[&str]) -> Value {
-    match v {
-        Value::Object(m) => Value::Object(
-            m.into_iter()
-                .filter(|(k, _)| !keys.contains(&k.as_str()))
-                .collect(),
-        ),
-        other => panic!("expected a JSON object, got {other}"),
-    }
-}
-
-/// audit 对拍：先断言 MCP 独有的截断键与 CLI 相符（total == CLI dim_anomalies 长度、未截断），再去掉它们
+/// audit 对拍：断言 CLI 与 MCP 两侧均携带一致的 `dim_anomalies_total` / `dim_anomalies_truncated`
 fn without_audit_truncation_keys(tag: &str, cli: &Value, mcp: Value) -> Value {
     let cli_len = cli["dim_anomalies"]
         .as_array()
         .unwrap_or_else(|| panic!("{tag}: CLI dim_anomalies is not an array"))
         .len();
+    assert_eq!(
+        cli["dim_anomalies_total"].as_u64(),
+        Some(cli_len as u64),
+        "{tag}: CLI dim_anomalies_total vs CLI dim_anomalies length"
+    );
+    assert_eq!(
+        cli["dim_anomalies_truncated"].as_bool(),
+        Some(false),
+        "{tag}: CLI dim_anomalies_truncated"
+    );
     assert_eq!(
         mcp["dim_anomalies_total"].as_u64(),
         Some(cli_len as u64),
@@ -354,7 +351,7 @@ fn without_audit_truncation_keys(tag: &str, cli: &Value, mcp: Value) -> Value {
         Some(false),
         "{tag}: MCP dim_anomalies_truncated"
     );
-    without_keys(mcp, &MCP_AUDIT_EXTRA)
+    mcp
 }
 
 const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\

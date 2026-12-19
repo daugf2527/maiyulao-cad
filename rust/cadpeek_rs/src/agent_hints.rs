@@ -45,7 +45,7 @@ pub fn output_too_large_call(
     let is_dst = args
         .get("file")
         .and_then(Value::as_str)
-        .is_some_and(|f| crate::v7_bridge::is_dst_path(Path::new(f.trim())));
+        .is_some_and(|f| crate::project_audit::is_dst_path(Path::new(f.trim())));
     // A scaled count only narrows when it ends up below the current one.
     let narrower = |cur: u64| Some(scale(cur, limit_bytes, result_bytes)).filter(|&n| n < cur);
     // The rows in effect: `limit` 0 means unlimited and the result's `returned` count stands

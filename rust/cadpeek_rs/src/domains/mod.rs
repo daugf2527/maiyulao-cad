@@ -32,7 +32,7 @@ pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
 /// Build the single production [`cad_plugin_api::EnablerRegistry`] with all 4
 /// vertical custom-object enabler plugins (TArch native binary/DXF decoder +
 /// AutoCAD Architecture + Civil 3D + Map 3D). Both kernel `protocol.rs` and
-/// `v7_bridge.rs` dispatch through this single registry truth.
+/// `native_enablers_bridge.rs` dispatch through this single registry truth.
 pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
     let mut reg = cad_plugin_api::EnablerRegistry::new();
     reg.register(tarch::TarchEnabler);
@@ -367,6 +367,14 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
     )
 }
 
+/// Strongly-typed summary returned by [`enrich_audit_json_with_domain_pack_summary`]
+/// so downstream compliance metrics never reverse-scrape serialized audit JSON.
+#[derive(Default)]
+pub struct DomainAuditSummary {
+    pub axis_grid: Option<aec::AxisGrid>,
+    pub door_min_clear_width_mm: Option<f64>,
+}
+
 /// Explicit-RulePack variant of [`enrich_audit_json_with_domain_filtered_returning_grid`].
 pub fn enrich_audit_json_with_domain_pack(
     audit_obj: &mut serde_json::Map<String, Value>,
@@ -376,6 +384,20 @@ pub fn enrich_audit_json_with_domain_pack(
     domain: &str,
     filter: &DomainAuditFilter<'_>,
 ) -> Result<Option<aec::AxisGrid>, String> {
+    enrich_audit_json_with_domain_pack_summary(audit_obj, file, layout, auto_rotate, domain, filter)
+        .map(|s| s.axis_grid)
+}
+
+/// Explicit-RulePack audit domain enrichment returning both the optional [`aec::AxisGrid`]
+/// and strongly-typed AEC compliance signals (e.g. `door_min_clear_width_mm`).
+pub fn enrich_audit_json_with_domain_pack_summary(
+    audit_obj: &mut serde_json::Map<String, Value>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    domain: &str,
+    filter: &DomainAuditFilter<'_>,
+) -> Result<DomainAuditSummary, String> {
     let bbox_filter = filter.bbox_filter;
     let layers = filter.layers;
     let pack = filter.pack;
@@ -644,6 +666,11 @@ pub fn enrich_audit_json_with_domain_pack(
                     }
                 }
             }
+            let door_min_clear_width_mm = door_openings_vec
+                .iter()
+                .map(|d| d.clear_width_mm)
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .reduce(f64::min);
             audit_obj.insert(
                 "aec".into(),
                 json!({
@@ -668,7 +695,10 @@ pub fn enrich_audit_json_with_domain_pack(
                     "annotation_attributions": arrow_attrs,
                 }),
             );
-            return Ok(Some(unfiltered_grid));
+            return Ok(DomainAuditSummary {
+                axis_grid: Some(unfiltered_grid),
+                door_min_clear_width_mm,
+            });
         }
         "mcad" => {
             let mut pmi = mcad::extract_pmi_rs_with_pack(file, layout, auto_rotate, pack)?;
@@ -710,5 +740,5 @@ pub fn enrich_audit_json_with_domain_pack(
         }
         _ => {}
     }
-    Ok(None)
+    Ok(DomainAuditSummary::default())
 }

@@ -13,8 +13,8 @@ use cad_plugin_api::RulePack;
 use rayon::prelude::*;
 
 use _rust_core::{
-    cad_protocol, clear_cad_doc_cache, domains, inspect_doc_rs_with_aliases, rule_pack_ctx,
-    scene_ir, v7_bridge, ProbeInfo,
+    cad_protocol, clear_cad_doc_cache, domains, elicitation_eval, inspect_doc_rs_with_aliases,
+    rule_pack_ctx, scene_ir, ProbeInfo,
 };
 
 fn build_temp_dxf_with_model_and_layout() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -391,7 +391,7 @@ fn paperspace_query_enrich_avoids_scanning_inactive_model_space() {
             .expect("add paperspace line");
     }
 
-    let ps_enrich = v7_bridge::CachedQueryEnrich::from_doc_for_layout(&doc, Some("Layout1"));
+    let ps_enrich = elicitation_eval::CachedQueryEnrich::from_doc_for_layout(&doc, Some("Layout1"));
     assert_eq!(
         ps_enrich.query_summary.layer_distribution.get("PS_TITLE").copied(),
         Some(2),

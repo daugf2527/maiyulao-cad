@@ -634,6 +634,10 @@ pub struct BlockInstancesResult<Row = BlockInstanceRow> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
     pub instances: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<crate::block_defs::BlockDefinitionOut>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_blocks: Option<Vec<cad_enablers::DynamicBlockInstanceInfo>>,
 }
 
 /// Native PaperSpace geometry metrics (sheet border, title block, paper annotations — NEVER mixed with viewports).
@@ -1023,7 +1027,7 @@ pub struct NormalizedScene {
     pub(super) projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
-    pub(super) query_enrich: Option<Arc<OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>>>,
+    pub(super) query_enrich: Option<Arc<OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_layer_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_canonical: OnceLock<LeasedCanonical>,
@@ -1059,13 +1063,13 @@ impl NormalizedScene {
 
     /// Non-building read of the lazily materialized query enrichment payload.
     /// Returns `None` until a caller explicitly requests query enrichment.
-    pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::elicitation_eval::CachedQueryEnrich>> {
         self.query_enrich.as_ref().and_then(|cell| cell.get())
     }
 
     pub(crate) fn query_enrich_cell(
         &self,
-    ) -> Option<Arc<OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>>> {
+    ) -> Option<Arc<OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>>> {
         self.query_enrich.as_ref().map(Arc::clone)
     }
 

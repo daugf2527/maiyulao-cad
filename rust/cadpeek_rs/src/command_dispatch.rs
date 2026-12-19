@@ -16,21 +16,32 @@
 
 use std::path::Path;
 
+use cad_enablers::DynamicBlockInstanceInfo;
 use cad_plugin_api::{RulePack, VerbKind};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
     inspect_directory_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
-    BatchCatalogOutcome, SplitFramesOutcome,
+    BatchCatalogOutcome, FramesOutput, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::domains::aec::{self, AxisGrid, AxisLocation, CrossCheckReport, OverlayCheckReport};
-use crate::domains::attach_axis_locations_to_json_with_pack;
+use crate::domains::{
+    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_pack_summary, DomainAuditFilter,
+};
 use crate::domains::mcad::{self, PmiReport};
+use crate::elicitation_eval::{
+    self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
+};
 use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
     annotate_review_dxf_with_strict_opts, compute_health_rs, AnnotateReviewOutcome,
     DrawingHealthReport, ReviewAnnotation,
+};
+use crate::native_enablers_bridge::{
+    self, AuditComplianceMetrics, AuditNativeOpts, InspectNativeOpts, MeasureNativeEnrichments,
 };
 use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
@@ -40,12 +51,12 @@ use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
 use crate::svg_labels::{export_svg_with_font, LabelsExportOutcome, SvgExportOutcome};
 use crate::symbol_match::{match_symbol_file_paged_rs, SymbolMatchPage};
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, GcpPoint, TilePyramidOutcome};
-use crate::topology::{diff_impl_opts_with_theme, DiffOutcome};
+use crate::topology::{diff_impl_opts_with_theme, AuditOutcome, DiffOutcome};
 use crate::{
     attach_frames_to_inspect_obj, build_layer_states, format_inspect_obj_value,
     inspect_for_output_with_aliases, list_target_layouts_for_all, load_cad_doc_cached,
     project_audit, resolve_measure_layout_with_reason, rule_pack_ctx, stats_impl_with_all_opts,
-    v7_bridge, CachedCadDoc, InspectOutput, InspectOutputOpts,
+    CachedCadDoc, InspectOutput, InspectOutputOpts,
 };
 
 pub const DEFAULT_INSPECT_MAX_TEXTS: usize = 80;
@@ -64,11 +75,20 @@ pub struct ContextOpts<'a> {
     pub save_context: bool,
 }
 
+/// Serialize a strongly-typed enrichment or envelope struct into an existing JSON object map,
+/// preserving exact struct field order without ad-hoc `Map::insert` mutations.
+pub fn merge_typed_into_map(obj: &mut Map<String, Value>, payload: &impl Serialize) {
+    if let Ok(Value::Object(extra)) = serde_json::to_value(payload) {
+        obj.extend(extra);
+    }
+}
+
 /// Execute a command inside the canonical read-only rule-pack -> explicit `&RulePack` ->
-/// post-success context persistence transaction.
+/// post-success context persistence + typed [`ContextEnvelope`] transaction.
 ///
-/// Guarantees failed commands NEVER persist `.maiyulao-context.toml` and that both
-/// CLI and MCP attach identical `context_applied` / `saved_context_path` fields.
+/// Guarantees failed commands NEVER persist `.maiyulao-context.toml`, and when
+/// `save_context == true`, persists BEFORE building [`ContextEnvelope`] so
+/// `context_applied.source_file` carries the saved path upfront without post-hoc JSON patching.
 pub fn with_command_context<T>(
     target_file: &Path,
     ctx: ContextOpts<'_>,
@@ -79,40 +99,35 @@ pub fn with_command_context<T>(
         rule_pack_ctx::resolve_rule_pack_readonly(target_file, ctx.context)?;
     let (outcome, mut val) = build(&pack)?;
 
-    let mut attached_via_elicitation = false;
-    if let Some(verb) = attach_elicitation_verb {
-        if let (Some(target_str), Some(obj)) = (target_file.to_str(), val.as_object_mut()) {
+    let env_opts = EnvelopeFinalizeOpts {
+        target_path: target_file,
+        source_file: source_file.as_deref(),
+        pack: &pack,
+        save_context: ctx.save_context,
+        fields_filter: None,
+    };
+    let envelope = if let Some(verb) = attach_elicitation_verb {
+        if let Some(target_str) = target_file.to_str() {
             if let Ok(cached) = load_cad_doc_cached(target_str) {
-                let snap = Value::Object(obj.clone());
-                v7_bridge::attach_elicitation_and_context(
-                    obj,
-                    verb,
-                    &cached.doc,
-                    Some(&snap),
-                    None,
-                    source_file.as_deref(),
-                    &pack,
-                    None,
-                );
-                attached_via_elicitation = true;
+                let signals = SceneSummarySignals::from_file(target_file);
+                elicitation_eval::finalize_context_and_envelope(
+                    Some(verb),
+                    Some(&cached.doc),
+                    Some(&signals),
+                    &env_opts,
+                )?
+            } else {
+                elicitation_eval::finalize_context_only(&env_opts)?
             }
+        } else {
+            elicitation_eval::finalize_context_only(&env_opts)?
         }
+    } else {
+        elicitation_eval::finalize_context_only(&env_opts)?
+    };
+    if let Some(obj) = val.as_object_mut() {
+        merge_typed_into_map(obj, &envelope);
     }
-    if !attached_via_elicitation {
-        if let (Some(obj), Some(ctx_val)) = (
-            val.as_object_mut(),
-            rule_pack_ctx::build_context_applied_json(source_file.as_deref(), &pack),
-        ) {
-            obj.insert("context_applied".into(), ctx_val);
-        }
-    }
-
-    rule_pack_ctx::finalize_saved_context_in_json(
-        target_file,
-        &pack,
-        ctx.save_context,
-        Some(&mut val),
-    )?;
     Ok((outcome, val))
 }
 
@@ -404,7 +419,8 @@ pub fn inspect_single_layout_base_with_pack(
     Ok((val, texts_len))
 }
 
-/// Inspect a single layout and attach native enrichments, elicitation/context, and optional token budget.
+/// Inspect a single layout and attach strongly-typed native enrichments, persisted context &
+/// elicitation envelope (via [`SceneSummarySignals::from_inspect`]), and optional token budget.
 pub fn inspect_single_layout_enriched(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
@@ -413,34 +429,59 @@ pub fn inspect_single_layout_enriched(
     source_file: Option<&Path>,
     pack: &RulePack,
 ) -> Result<Value, CadError> {
-    let (mut val, texts_len) =
-        inspect_single_layout_base_with_pack(req, cached, layout, single_layout, Some(pack))?;
+    let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(pack);
+    let (res, frames) = inspect_for_output_with_aliases(
+        req.file,
+        cached,
+        InspectOutputOpts {
+            layout,
+            rotate: req.auto_rotate,
+            include_occluded: req.include_occluded,
+            fields: req.fields,
+            include_entities: req.include_entities,
+            single_layout,
+            tb_aliases,
+        },
+    )?;
     let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
-    {
-        let snap = v7_bridge::summary_inputs(&val);
-        if let Some(obj) = val.as_object_mut() {
-            v7_bridge::attach_inspect_native_enrichments_with_opts(
-                obj,
-                &cached.doc,
-                texts_len,
-                fields_set.as_ref(),
-                Some(Path::new(req.file)),
-                req.sheet_set.map(Path::new),
-            );
-            v7_bridge::attach_elicitation_and_context(
-                obj,
-                VerbKind::Inspect,
-                &cached.doc,
-                Some(&snap),
-                None,
-                source_file,
-                pack,
-                fields_set.as_ref(),
-            );
+    let file_path = Path::new(req.file);
+    let signals = SceneSummarySignals::from_inspect(Some(file_path), &res, frames.as_ref());
+    let native = native_enablers_bridge::build_inspect_native_enrichments(
+        &cached.doc,
+        &InspectNativeOpts {
+            texts_total: res.texts.len(),
+            fields_filter: fields_set.as_ref(),
+            dwg_path: Some(file_path),
+            sheet_set_path: req.sheet_set.map(Path::new),
+        },
+    );
+    let envelope = elicitation_eval::finalize_context_and_envelope(
+        Some(VerbKind::Inspect),
+        Some(&cached.doc),
+        Some(&signals),
+        &EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file,
+            pack,
+            save_context: req.ctx.save_context,
+            fields_filter: fields_set.as_ref(),
+        },
+    )?;
+
+    let mut val = format_inspect_obj_value(
+        &res,
+        req.fields,
+        req.full,
+        req.max_texts,
+        req.include_entities,
+    );
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(fr) = frames.as_ref() {
+            attach_frames_to_inspect_obj(obj, fr);
         }
-    }
-    if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        if let Some(obj) = val.as_object_mut() {
+        merge_typed_into_map(obj, &native);
+        merge_typed_into_map(obj, &envelope);
+        if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
             crate::apply_inspect_token_budget(obj, bt, req.file);
         }
     }
@@ -453,7 +494,8 @@ pub fn inspect_all_layouts_base(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
 ) -> Result<(InspectOutput, Value), CadError> {
-    inspect_all_layouts_base_with_pack(req, cached, None)
+    let (res0, _, top_obj) = inspect_all_layouts_with_frames_and_pack(req, cached, None)?;
+    Ok((res0, top_obj))
 }
 
 pub fn inspect_all_layouts_base_with_pack(
@@ -461,9 +503,21 @@ pub fn inspect_all_layouts_base_with_pack(
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
 ) -> Result<(InspectOutput, Value), CadError> {
+    let (res0, _, top_obj) = inspect_all_layouts_with_frames_and_pack(req, cached, pack)?;
+    Ok((res0, top_obj))
+}
+
+/// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
+/// CLI and MCP build identical strongly-typed [`SceneSummarySignals`] from the first layout.
+pub fn inspect_all_layouts_with_frames_and_pack(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    pack: Option<&RulePack>,
+) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
     let mut primary_res: Option<InspectOutput> = None;
+    let mut primary_frames: Option<FramesOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
         let (res, frames) = inspect_for_output_with_aliases(
@@ -491,6 +545,7 @@ pub fn inspect_all_layouts_base_with_pack(
         }
         if primary_res.is_none() {
             primary_res = Some(res);
+            primary_frames = frames;
         }
         layouts_inspected.push(obj_val);
     }
@@ -502,7 +557,63 @@ pub fn inspect_all_layouts_base_with_pack(
         "layout_count": layouts_inspected.len(),
         "layouts_inspected": layouts_inspected,
     });
-    Ok((res0, top_obj))
+    Ok((res0, primary_frames, top_obj))
+}
+
+/// Inspect all layouts and enrich the top-level multi-layout object with strongly-typed
+/// signals extracted from the first layout, native enablers, persisted context & elicitation,
+/// and optional token budget. Shared by CLI (`--layout all --json`) and MCP (`layout="all"`).
+pub fn inspect_all_layouts_enriched(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    include_json_enrichments: bool,
+) -> Result<(InspectOutput, Value), CadError> {
+    let (primary_res, primary_frames, mut top_val) =
+        inspect_all_layouts_with_frames_and_pack(req, cached, Some(pack))?;
+    let file_path = Path::new(req.file);
+    let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
+    if include_json_enrichments {
+        let signals = SceneSummarySignals::from_inspect(
+            Some(file_path),
+            &primary_res,
+            primary_frames.as_ref(),
+        );
+        let native = native_enablers_bridge::build_inspect_native_enrichments(
+            &cached.doc,
+            &InspectNativeOpts {
+                texts_total: primary_res.texts.len(),
+                fields_filter: fields_set.as_ref(),
+                dwg_path: Some(file_path),
+                sheet_set_path: req.sheet_set.map(Path::new),
+            },
+        );
+        let envelope = elicitation_eval::finalize_context_and_envelope(
+            Some(VerbKind::Inspect),
+            Some(&cached.doc),
+            Some(&signals),
+            &EnvelopeFinalizeOpts {
+                target_path: file_path,
+                source_file,
+                pack,
+                save_context: req.ctx.save_context,
+                fields_filter: fields_set.as_ref(),
+            },
+        )?;
+        if let Some(top_obj) = top_val.as_object_mut() {
+            merge_typed_into_map(top_obj, &native);
+            merge_typed_into_map(top_obj, &envelope);
+        }
+    } else if req.ctx.save_context {
+        rule_pack_ctx::persist_rule_pack_context(file_path, pack)?;
+    }
+    if let Some(bt) = req.budget_tokens {
+        if let Some(top_obj) = top_val.as_object_mut() {
+            crate::apply_multi_layout_inspect_token_budget(top_obj, bt, req.file);
+        }
+    }
+    Ok((primary_res, top_val))
 }
 
 /// Execute `.dst` Sheet Set inspection with shared context attachment and persistence.
@@ -513,17 +624,16 @@ pub fn execute_inspect_dst(
 ) -> Result<Value, CadError> {
     let path = Path::new(req.file);
     let mut val = project_audit::inspect_dst_path(path)?;
-    if let Some(ctx_v) = rule_pack_ctx::build_context_applied_json(source_file, pack) {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("context_applied".into(), ctx_v);
-        }
-    }
-    rule_pack_ctx::finalize_saved_context_in_json(
-        path,
+    let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+        target_path: path,
+        source_file,
         pack,
-        req.ctx.save_context,
-        Some(&mut val),
-    )?;
+        save_context: req.ctx.save_context,
+        fields_filter: None,
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        merge_typed_into_map(obj, &envelope);
+    }
     Ok(val)
 }
 
@@ -546,18 +656,809 @@ pub fn execute_inspect_directory(
     batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     let mut val = serde_json::to_value(&batch_res)
         .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
-    if let Some(ctx_v) = rule_pack_ctx::build_context_applied_json(source_file, pack) {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("context_applied".into(), ctx_v);
+    let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+        target_path: Path::new(req.file),
+        source_file,
+        pack,
+        save_context: req.ctx.save_context,
+        fields_filter: None,
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        merge_typed_into_map(obj, &envelope);
+    }
+    Ok((batch_res, val))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Query / Measure / Render / Audit Enrichment & Envelope Helpers
+// ---------------------------------------------------------------------------
+
+/// Parameters for [`finalize_query_context_and_enrich`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueryFinalizeOpts<'a> {
+    pub file: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub instances: bool,
+    pub source_file: Option<&'a Path>,
+    pub pack: &'a RulePack,
+    pub save_context: bool,
+}
+
+/// Unified query enrichment & context-envelope builder shared across CLI, MCP, and PyO3.
+///
+/// Always addresses [`SCENE_CACHE`] using the exact `(file, layout, auto_rotate)` key when
+/// querying a single layout so PaperSpace and ModelSpace enrichments never alias across layouts.
+pub fn finalize_query_context_and_enrich(
+    extra_missing_shx_fonts: &[String],
+    opts: &QueryFinalizeOpts<'_>,
+) -> Result<(Option<Vec<DynamicBlockInstanceInfo>>, ContextEnvelope), CadError> {
+    let env_opts = EnvelopeFinalizeOpts {
+        target_path: Path::new(opts.file),
+        source_file: opts.source_file,
+        pack: opts.pack,
+        save_context: opts.save_context,
+        fields_filter: None,
+    };
+    let cached_enrich = if !opts.layout.eq_ignore_ascii_case("all") {
+        crate::scene_ir::get_or_init_cached_query_enrich(opts.file, opts.layout, opts.auto_rotate)
+    } else {
+        None
+    };
+    if let Some(qe) = cached_enrich {
+        let dyn_blocks =
+            (opts.instances && !qe.dynamic_blocks.is_empty()).then(|| qe.dynamic_blocks.clone());
+        let envelope = elicitation_eval::finalize_query_envelope_from_cache(
+            &qe,
+            extra_missing_shx_fonts,
+            &env_opts,
+        )?;
+        return Ok((dyn_blocks, envelope));
+    }
+    if let Ok(cached) = load_cad_doc_cached(opts.file) {
+        let dyn_blocks = if opts.instances {
+            let db = cad_enablers::extract_all_dynamic_blocks(&cached.doc);
+            (!db.is_empty()).then_some(db)
+        } else {
+            None
+        };
+        let mut signals =
+            SceneSummarySignals::from_file_and_layout(Some(Path::new(opts.file)), Some(opts.layout));
+        signals.missing_shx_fonts = extra_missing_shx_fonts.to_vec();
+        let envelope = elicitation_eval::finalize_context_and_envelope(
+            Some(VerbKind::Query),
+            Some(&cached.doc),
+            Some(&signals),
+            &env_opts,
+        )?;
+        return Ok((dyn_blocks, envelope));
+    }
+    let envelope = elicitation_eval::finalize_context_only(&env_opts)?;
+    Ok((None, envelope))
+}
+
+/// Parameters for [`finalize_measure_enrichments`] and [`finalize_measure_value`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureFinalizeOpts<'a> {
+    pub file: &'a str,
+    pub active_layout: Option<&'a str>,
+    pub unit_name: Option<&'a str>,
+    pub region_bbox: Option<[f64; 4]>,
+    pub skip_block_enrichments: bool,
+    pub unit_from_context: bool,
+    pub source_file: Option<&'a Path>,
+    pub pack: &'a RulePack,
+    pub save_context: bool,
+}
+
+/// Mark a typed [`StatsOutput`] with `units_source = "context_verified"` (and confidence)
+/// before serialization when physical units came from `ProjectContext`.
+pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
+    if !unit_from_context {
+        return;
+    }
+    res.units_source = "context_verified".to_string();
+    if res.total_net_area_m2.is_some() {
+        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
+    }
+}
+
+/// Mark a typed [`ClosedLoopsResult`] with `units_source = "context_verified"` (and confidence)
+/// before serialization when physical units came from `ProjectContext`.
+pub fn apply_measure_context_verified_to_loops(
+    res: &mut ClosedLoopsResult,
+    unit_from_context: bool,
+) {
+    if !unit_from_context {
+        return;
+    }
+    res.units_source = "context_verified".to_string();
+    if res.total_net_area_m2.is_some() {
+        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
+    }
+}
+
+/// Build strongly-typed [`MeasureNativeEnrichments`] and [`ContextEnvelope`] for `measure`
+/// across CLI, MCP, and PyO3, persisting `save_context` before constructing `context_applied`.
+pub fn finalize_measure_enrichments(
+    opts: &MeasureFinalizeOpts<'_>,
+) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+    let cached = load_cad_doc_cached(opts.file)?;
+    let native = native_enablers_bridge::build_measure_native_enrichments(
+        &cached.doc,
+        opts.region_bbox,
+        opts.skip_block_enrichments,
+    );
+    let signals = SceneSummarySignals::from_measure_units(
+        Some(Path::new(opts.file)),
+        opts.active_layout,
+        opts.unit_name,
+    );
+    let envelope = elicitation_eval::finalize_context_and_envelope(
+        Some(VerbKind::Measure),
+        Some(&cached.doc),
+        Some(&signals),
+        &EnvelopeFinalizeOpts {
+            target_path: Path::new(opts.file),
+            source_file: opts.source_file,
+            pack: opts.pack,
+            save_context: opts.save_context,
+            fields_filter: None,
+        },
+    )?;
+    Ok((native, envelope))
+}
+
+/// Finalize a JSON-shaped `measure` response (`measure_only`, multi-layout `measure`, or
+/// MCP `run_stats_or_instances_tool`) with identical `units_source`, native enrichments,
+/// and persisted context/elicitation envelope.
+pub fn finalize_measure_value(
+    val: &mut Value,
+    opts: &MeasureFinalizeOpts<'_>,
+) -> Result<(), CadError> {
+    let (native, envelope) = finalize_measure_enrichments(opts)?;
+    let obj = val.as_object_mut().ok_or("missing measure summary")?;
+    rule_pack_ctx::mark_measure_context_verified(obj, opts.unit_from_context);
+    if opts.unit_from_context {
+        if let Some(layouts) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
+            for layout in layouts.iter_mut().filter_map(Value::as_object_mut) {
+                rule_pack_ctx::mark_measure_context_verified(layout, true);
+            }
         }
     }
-    rule_pack_ctx::finalize_saved_context_in_json(
-        Path::new(req.file),
+    merge_typed_into_map(obj, &native);
+    merge_typed_into_map(obj, &envelope);
+    Ok(())
+}
+
+/// Unified `render` context persistence & [`ContextEnvelope`] builder shared by CLI and MCP.
+/// Always persists `save_context` after rendering succeeds and BEFORE constructing `context_applied`.
+pub fn finalize_render_envelope(
+    file: &str,
+    layout: &str,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    save_context: bool,
+) -> Result<ContextEnvelope, CadError> {
+    let env_opts = EnvelopeFinalizeOpts {
+        target_path: Path::new(file),
+        source_file,
         pack,
-        req.ctx.save_context,
-        Some(&mut val),
+        save_context,
+        fields_filter: None,
+    };
+    if let Ok(cached) = load_cad_doc_cached(file) {
+        let signals = SceneSummarySignals::from_file_and_layout(Some(Path::new(file)), Some(layout));
+        Ok(elicitation_eval::finalize_context_and_envelope(
+            Some(VerbKind::Render),
+            Some(&cached.doc),
+            Some(&signals),
+            &env_opts,
+        )?)
+    } else {
+        Ok(elicitation_eval::finalize_context_only(&env_opts)?)
+    }
+}
+
+/// Options for [`build_audit_layout_value`].
+#[derive(Debug, Clone, Copy)]
+pub struct AuditLayoutBuildOpts<'a> {
+    pub file: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub domain: &'a str,
+    pub bbox_filter: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub max_anomalies: Option<usize>,
+    pub pack: &'a RulePack,
+}
+
+/// Strongly-typed outputs from [`build_audit_layout_value`] preserving compliance metrics,
+/// elicitation signals, and optional [`AxisGrid`] without reverse-scraping audit JSON.
+pub struct BuiltAuditLayout {
+    pub val: Value,
+    pub axis_grid: Option<AxisGrid>,
+    pub metrics: AuditComplianceMetrics,
+    pub signals: SceneSummarySignals,
+}
+
+/// Build one layout's audit JSON object with uniform `dim_anomalies_total`,
+/// `dim_anomalies_truncated`, `domain`, `health`, and vertical domain enrichments.
+pub fn build_audit_layout_value(
+    res: &AuditOutcome,
+    health: &DrawingHealthReport,
+    opts: &AuditLayoutBuildOpts<'_>,
+) -> Result<BuiltAuditLayout, CadError> {
+    let health_val = serde_json::to_value(health)
+        .map_err(|e| CadError::runtime(format!("Failed serializing health result: {e}")))?;
+    let mut val = serde_json::to_value(res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing audit result: {e}")))?;
+    let mut dom_summary = crate::domains::DomainAuditSummary::default();
+    if let Some(obj) = val.as_object_mut() {
+        let (dim_anomalies_total, dim_anomalies_truncated) = match opts.max_anomalies {
+            Some(cap) => crate::truncate_json_array(obj.get_mut("dim_anomalies"), cap),
+            None => (res.dim_anomalies.len(), false),
+        };
+        obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
+        obj.insert(
+            "dim_anomalies_truncated".into(),
+            json!(dim_anomalies_truncated),
+        );
+        if let Some(cap) = opts.max_anomalies {
+            let (_, anchor_trunc) =
+                crate::truncate_json_array(obj.get_mut("dim_anchor_anomalies"), cap);
+            obj.insert(
+                "dim_anchor_anomalies_truncated".into(),
+                json!(res.dim_anchor_anomalies_truncated || anchor_trunc),
+            );
+            let (_, chain_trunc) =
+                crate::truncate_json_array(obj.get_mut("dim_chain_anomalies"), cap);
+            obj.insert(
+                "dim_chain_anomalies_truncated".into(),
+                json!(res.dim_chain_anomalies_truncated || chain_trunc),
+            );
+        }
+        obj.insert("domain".into(), json!(opts.domain));
+        obj.insert("health".into(), health_val);
+        dom_summary = enrich_audit_json_with_domain_pack_summary(
+            obj,
+            opts.file,
+            opts.layout,
+            opts.auto_rotate,
+            opts.domain,
+            &DomainAuditFilter {
+                bbox_filter: opts.bbox_filter,
+                layers: opts.layers,
+                pack: Some(opts.pack),
+            },
+        )?;
+    }
+    let metrics = AuditComplianceMetrics {
+        total_net_area_cad: res.total_net_area_cad,
+        total_net_area_m2: None,
+        door_min_clear_width_mm: dom_summary.door_min_clear_width_mm,
+    };
+    let signals = SceneSummarySignals::from_audit(Some(Path::new(opts.file)), res);
+    Ok(BuiltAuditLayout {
+        val,
+        axis_grid: dom_summary.axis_grid,
+        metrics,
+        signals,
+    })
+}
+
+/// Attach axis locations to a built audit JSON value using its precomputed [`AxisGrid`]
+/// (when available) or extracting the grid with the active [`RulePack`].
+pub fn attach_audit_axes_if_requested(
+    val: &mut Value,
+    with_axes: bool,
+    axis_grid: Option<&AxisGrid>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    pack: &RulePack,
+) -> Result<(), CadError> {
+    if !with_axes {
+        return Ok(());
+    }
+    if let Some(grid) = axis_grid {
+        attach_axis_locations_with_grid(val, grid);
+    } else {
+        attach_axis_locations_to_json_with_pack(val, file, layout, auto_rotate, Some(pack))?;
+    }
+    Ok(())
+}
+
+/// Attach strongly-typed [`AuditNativeEnrichments`] and (when `include_envelope`)
+/// [`ContextEnvelope`] onto an audit JSON object, propagating `load_cad_doc_cached` errors
+/// identically across CLI, MCP, and PyO3.
+pub fn attach_audit_enablers_and_envelope(
+    obj: &mut Map<String, Value>,
+    file: &str,
+    signals: &SceneSummarySignals,
+    metrics: &AuditComplianceMetrics,
+    native_opts: &AuditNativeOpts<'_>,
+    env_opts: &EnvelopeFinalizeOpts<'_>,
+    include_envelope: bool,
+) -> Result<(), CadError> {
+    let cached = load_cad_doc_cached(file)?;
+    let native =
+        native_enablers_bridge::build_audit_native_enrichments(&cached.doc, metrics, native_opts)?;
+    merge_typed_into_map(obj, &native);
+    if include_envelope {
+        let envelope = elicitation_eval::finalize_context_and_envelope(
+            Some(VerbKind::Audit),
+            Some(&cached.doc),
+            Some(signals),
+            env_opts,
+        )?;
+        merge_typed_into_map(obj, &envelope);
+    } else if env_opts.save_context {
+        rule_pack_ctx::persist_rule_pack_context(env_opts.target_path, env_opts.pack)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unified PyO3 Core Builders (3-End Parity: CLI == MCP == PyO3)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct WithTypedEnvelope<'a, T: Serialize> {
+    #[serde(flatten)]
+    body: &'a T,
+    #[serde(flatten)]
+    envelope: &'a ContextEnvelope,
+}
+
+#[derive(Serialize)]
+struct WithTypedNativeAndEnvelope<'a, T: Serialize, N: Serialize> {
+    #[serde(flatten)]
+    body: &'a T,
+    #[serde(flatten)]
+    native: &'a N,
+    #[serde(flatten)]
+    envelope: &'a ContextEnvelope,
+}
+
+/// Core implementation of PyO3 `inspect_file`, wired into read-only `.maiyulao-context.toml`
+/// discovery, custom titleblock aliases, native enablers, and typed [`ContextEnvelope`].
+pub fn pyo3_inspect_json(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Result<(String, usize), CadError> {
+    let file_path = Path::new(path);
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+    let cached = load_cad_doc_cached(path)?;
+    let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
+    let res = crate::inspect_doc_rs_with_aliases(
+        path,
+        &cached.doc,
+        cached.probe.clone(),
+        layout,
+        auto_rotate,
+        include_occluded,
+        tb_aliases,
     )?;
-    Ok((batch_res, val))
+    let vis = res.visible_entities;
+    let signals = SceneSummarySignals::from_inspect(Some(file_path), &res, None);
+    let native = native_enablers_bridge::build_inspect_native_enrichments(
+        &cached.doc,
+        &InspectNativeOpts {
+            texts_total: res.texts.len(),
+            fields_filter: None,
+            dwg_path: Some(file_path),
+            sheet_set_path: None,
+        },
+    );
+    let envelope = elicitation_eval::finalize_context_and_envelope(
+        Some(VerbKind::Inspect),
+        Some(&cached.doc),
+        Some(&signals),
+        &EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+            fields_filter: None,
+        },
+    )?;
+    let out = serde_json::to_string(&WithTypedNativeAndEnvelope {
+        body: &res,
+        native: &native,
+        envelope: &envelope,
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((out, vis))
+}
+
+/// Options for [`pyo3_stats_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct Pyo3StatsOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub layer_filter: Option<&'a str>,
+    pub region_bbox: Option<(f64, f64, f64, f64)>,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+    pub source: Option<&'a str>,
+}
+
+/// Core implementation of PyO3 `stats_file`, wired into read-only `.maiyulao-context.toml`
+/// priors (`base_unit`/`scale`), native measure enrichments, and typed [`ContextEnvelope`].
+pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadError> {
+    let file_path = Path::new(opts.path);
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+    if let Some(selector) = opts.source {
+        if opts.layer_filter.is_some()
+            || opts.region_bbox.is_some()
+            || opts.unit.is_some()
+            || opts.scale.is_some()
+            || opts.include_nonplot_layers
+            || opts.gap_tol.is_some()
+            || opts.include_occluded
+        {
+            return Err(CadError::invalid_args(
+                "source conflicts with measurement filters or overrides",
+            ));
+        }
+        let mut value = crate::scene_ir::source::run(
+            opts.path,
+            opts.layout,
+            opts.auto_rotate,
+            selector,
+            crate::scene_ir::source::Action::Measure,
+        )?;
+        let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+            fields_filter: None,
+        })?;
+        if let Some(obj) = value.as_object_mut() {
+            merge_typed_into_map(obj, &envelope);
+        }
+        return serde_json::to_string(&value)
+            .map(|s| (s, 0))
+            .map_err(|e| CadError::runtime(e.to_string()));
+    }
+    let (eff_unit, eff_scale, unit_from_context) =
+        rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
+    let mut res = stats_impl_with_all_opts(
+        opts.path,
+        opts.layout,
+        opts.auto_rotate,
+        opts.layer_filter,
+        opts.region_bbox,
+        eff_unit,
+        eff_scale,
+        opts.include_nonplot_layers,
+        opts.gap_tol,
+        opts.include_occluded,
+    )?;
+    apply_measure_context_verified_to_stats(&mut res, unit_from_context);
+    let vis = res.total_visible_entities;
+    let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+        file: opts.path,
+        active_layout: Some(&res.active_layout),
+        unit_name: Some(&res.units.name),
+        region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+        skip_block_enrichments: false,
+        unit_from_context,
+        source_file: source_file.as_deref(),
+        pack: &pack,
+        save_context: false,
+    })?;
+    let out = serde_json::to_string(&WithTypedNativeAndEnvelope {
+        body: &res,
+        native: &native,
+        envelope: &envelope,
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((out, vis))
+}
+
+/// Options for [`pyo3_query_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct Pyo3QueryOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub types: &'a [String],
+    pub block_name: Option<&'a str>,
+    pub include_points: bool,
+    pub limit: usize,
+    pub auto_rotate: bool,
+    pub offset: usize,
+    pub include_occluded: bool,
+    pub source: Option<&'a str>,
+    pub count_only: bool,
+    pub group_by: Option<&'a str>,
+    pub suggest_links: Option<&'a str>,
+    pub dependencies: Option<&'a str>,
+    pub include_blocks: bool,
+}
+
+/// Core implementation of PyO3 `query_file`, wired into read-only `.maiyulao-context.toml`
+/// discovery, exact `(file, layout, auto_rotate)` query enrichment caching, typed `blocks`
+/// and `dynamic_blocks` on [`crate::scene_ir::BlockInstancesResult`], and non-slow-path
+/// `context_applied` on `count_only` / `group_by` / `source`.
+pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
+    if let Some(key) = opts.dependencies.or(opts.suggest_links) {
+        let filters = opts.bbox.is_some()
+            || (opts.dependencies.is_some() && opts.suggest_links.is_some())
+            || !opts.layers.is_empty()
+            || !opts.types.is_empty()
+            || opts.block_name.is_some()
+            || opts.include_points
+            || opts.include_occluded
+            || opts.include_blocks
+            || opts.count_only
+            || opts.group_by.is_some()
+            || opts.source.is_some()
+            || opts.offset != 0
+            || opts.limit != 200;
+        let query = if opts.dependencies.is_some() {
+            crate::drawing::dependencies
+        } else {
+            crate::drawing::suggest_links
+        };
+        return Ok(query(opts.path, key, opts.layout, filters)?.to_string());
+    }
+
+    let file_path = Path::new(opts.path);
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+
+    if let Some(selector) = opts.source {
+        if opts.bbox.is_some()
+            || !opts.layers.is_empty()
+            || !opts.types.is_empty()
+            || opts.block_name.is_some()
+            || opts.include_points
+            || opts.include_occluded
+            || opts.include_blocks
+            || opts.count_only
+            || opts.group_by.is_some()
+        {
+            return Err(CadError::invalid_args("source conflicts with query filters"));
+        }
+        let mut value = crate::scene_ir::source::run(
+            opts.path,
+            opts.layout,
+            opts.auto_rotate,
+            selector,
+            crate::scene_ir::source::Action::Query {
+                offset: opts.offset,
+                limit: opts.limit,
+            },
+        )?;
+        let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+            fields_filter: None,
+        })?;
+        if let Some(obj) = value.as_object_mut() {
+            merge_typed_into_map(obj, &envelope);
+        }
+        return serde_json::to_string(&value).map_err(|e| CadError::runtime(e.to_string()));
+    }
+
+    let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
+    if opts.include_blocks && (!instances || opts.count_only || opts.group_by.is_some()) {
+        return Err(CadError::invalid_args(
+            "include_blocks requires INSERT instance mode",
+        ));
+    }
+    if opts.count_only || opts.group_by.is_some() {
+        if opts.offset != 0 {
+            return Err(CadError::invalid_args("counts do not accept offset"));
+        }
+        let mut value = crate::scene_ir::QueryPage::counts(
+            opts.path,
+            opts.layout,
+            opts.auto_rotate,
+            opts.bbox,
+            opts.layers,
+            opts.types,
+            opts.block_name,
+            instances,
+            opts.include_occluded,
+            opts.group_by,
+        )?;
+        let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+            target_path: file_path,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+            fields_filter: None,
+        })?;
+        if let Some(obj) = value.as_object_mut() {
+            merge_typed_into_map(obj, &envelope);
+        }
+        return serde_json::to_string(&value).map_err(|e| CadError::runtime(e.to_string()));
+    }
+
+    let query = crate::scene_ir::QueryPage::load(
+        opts.path,
+        opts.layout,
+        opts.auto_rotate,
+        opts.bbox,
+        opts.layers,
+        if instances { &[] } else { opts.types },
+        opts.block_name,
+        None,
+        instances,
+        opts.offset,
+        opts.limit,
+    )?;
+    if instances {
+        let mut res = query.instances()?;
+        if opts.include_blocks {
+            let ref_names: Vec<String> = res
+                .instances
+                .iter()
+                .map(|r| {
+                    if !r.raw_block_name.is_empty() {
+                        r.raw_block_name.clone()
+                    } else {
+                        r.block_name.clone()
+                    }
+                })
+                .collect();
+            if let Ok(cached) = load_cad_doc_cached(opts.path) {
+                res.blocks = Some(crate::block_defs::extract_referenced_block_definitions(
+                    &cached.doc,
+                    &ref_names,
+                ));
+            }
+        }
+        let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+            &[],
+            &QueryFinalizeOpts {
+                file: opts.path,
+                layout: opts.layout,
+                auto_rotate: opts.auto_rotate,
+                instances: true,
+                source_file: source_file.as_deref(),
+                pack: &pack,
+                save_context: false,
+            },
+        )?;
+        res.dynamic_blocks = dyn_blocks;
+        return serde_json::to_string(&WithTypedEnvelope {
+            body: &res,
+            envelope: &envelope,
+        })
+        .map_err(|e| CadError::runtime(e.to_string()));
+    }
+
+    let page = query.entities(opts.include_points, opts.include_occluded)?;
+    let (_dyn_blocks, envelope) = finalize_query_context_and_enrich(
+        &page.missing_shx_fonts,
+        &QueryFinalizeOpts {
+            file: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            instances: false,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+        },
+    )?;
+    serde_json::to_string(&WithTypedEnvelope {
+        body: &page,
+        envelope: &envelope,
+    })
+    .map_err(|e| CadError::runtime(e.to_string()))
+}
+
+/// Options for [`pyo3_block_instances_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct Pyo3BlockInstancesOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub block_filter: Option<&'a str>,
+    pub bbox: Option<[f64; 4]>,
+    pub layer_filter: Option<&'a str>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// Core implementation of PyO3 `block_instances_file`, wired into read-only
+/// `.maiyulao-context.toml` discovery, typed `dynamic_blocks`, and [`ContextEnvelope`].
+pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<String, CadError> {
+    let file_path = Path::new(opts.path);
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+    let mut res = crate::scene_ir::list_block_instances_rs_paged(
+        opts.path,
+        opts.layout,
+        opts.auto_rotate,
+        opts.block_filter,
+        opts.bbox,
+        opts.layer_filter,
+        opts.offset,
+        opts.limit,
+    )?;
+    let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+        &[],
+        &QueryFinalizeOpts {
+            file: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            instances: true,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+        },
+    )?;
+    res.dynamic_blocks = dyn_blocks;
+    serde_json::to_string(&WithTypedEnvelope {
+        body: &res,
+        envelope: &envelope,
+    })
+    .map_err(|e| CadError::runtime(e.to_string()))
+}
+
+/// Core implementation of PyO3 `audit_file`, wired into read-only `.maiyulao-context.toml`
+/// discovery, domain auto-selection, `dim_anomalies_total`/`dim_anomalies_truncated`,
+/// `AuditNativeEnrichments`, and typed [`ContextEnvelope`].
+pub fn pyo3_audit_json(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    gap_tol: Option<f64>,
+) -> Result<String, CadError> {
+    let file_path = Path::new(path);
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+    let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
+    let (res, health) =
+        crate::health_annotate::audit_with_health(path, layout, auto_rotate, None, &[], gap_tol)?;
+    let mut built = build_audit_layout_value(
+        &res,
+        &health,
+        &AuditLayoutBuildOpts {
+            file: path,
+            layout: &res.active_layout,
+            auto_rotate,
+            domain: eff_domain,
+            bbox_filter: None,
+            layers: &[],
+            max_anomalies: None,
+            pack: &pack,
+        },
+    )?;
+    if let Some(obj) = built.val.as_object_mut() {
+        attach_audit_enablers_and_envelope(
+            obj,
+            path,
+            &built.signals,
+            &built.metrics,
+            &AuditNativeOpts {
+                dwg_path: Some(file_path),
+                ..AuditNativeOpts::default()
+            },
+            &EnvelopeFinalizeOpts {
+                target_path: file_path,
+                source_file: source_file.as_deref(),
+                pack: &pack,
+                save_context: false,
+                fields_filter: None,
+            },
+            true,
+        )?;
+    }
+    serde_json::to_string(&built.val).map_err(|e| CadError::runtime(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------

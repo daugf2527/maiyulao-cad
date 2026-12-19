@@ -4157,7 +4157,7 @@ fn catalog_impl(
     check_cancelled()?;
     let project_graph = with_graph.then(|| {
         let graph = crate::project_audit::join_project_graph(sheets, &dst_sheets);
-        crate::v7_bridge::directory_graph_summary(graph, &members, graph_failed + dst_failed)
+        crate::project_audit::directory_graph_summary(graph, &members, graph_failed + dst_failed)
     });
 
     // Stage all output before publication. Serialize competing writers in this

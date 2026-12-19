@@ -8,9 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, ProjectContext, RulePack};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::cad_protocol::TitleBlockAliasMap;
+
+/// Strongly-typed `"context_applied"` envelope payload emitted whenever `pack.context`
+/// is non-empty, explicitly separating runtime-consumed `effective_fields` from
+/// persisted-only `saved_only_fields`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextAppliedOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    pub context: ProjectContext,
+    pub effective_fields: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_only_fields: Vec<&'static str>,
+}
 
 /// Use confirmed project units first without copying the project's rule maps.
 pub fn model_unit_mm(pack: Option<&RulePack>, insunits: i16) -> Option<f64> {
@@ -161,36 +175,6 @@ pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<
     save_or_merge_context_toml(target_dir, &pack.context)
 }
 
-/// Persist `pack.context` only after a command has succeeded, and patch `source_file`
-/// inside any `context_applied` payload (both top-level and `inspect.context_applied`)
-/// so the returned JSON accurately reflects the written `.maiyulao-context.toml`.
-pub fn finalize_saved_context_in_json(
-    target_path: &Path,
-    pack: &RulePack,
-    save_context: bool,
-    val: Option<&mut Value>,
-) -> Result<Option<PathBuf>, String> {
-    if !save_context {
-        return Ok(None);
-    }
-    let saved = persist_rule_pack_context(target_path, pack)?;
-    let saved_str = saved.display().to_string();
-    if let Some(root) = val {
-        let patch_ctx = |obj: &mut Map<String, Value>| {
-            if let Some(ca) = obj.get_mut("context_applied").and_then(|v| v.as_object_mut()) {
-                ca.insert("source_file".into(), json!(saved_str));
-            }
-        };
-        if let Some(top_obj) = root.as_object_mut() {
-            patch_ctx(top_obj);
-            if let Some(ins_obj) = top_obj.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                patch_ctx(ins_obj);
-            }
-        }
-    }
-    Ok(Some(saved))
-}
-
 fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
     if overlay.meta.pack_name.is_some() {
         base.meta.pack_name = overlay.meta.pack_name.clone();
@@ -236,16 +220,15 @@ pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Build a compact `"context_applied"` JSON object whenever `pack.context` is non-empty,
+/// Build a strongly-typed [`ContextAppliedOut`] whenever `pack.context` is non-empty,
 /// explicitly distinguishing runtime-consumed `effective_fields` from persisted-only
 /// `saved_only_fields` so callers are never misled about which context keys affect computation.
-pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -> Option<Value> {
+pub fn build_context_applied(
+    source_file: Option<&Path>,
+    pack: &RulePack,
+) -> Option<ContextAppliedOut> {
     if pack.context.is_empty() {
         return None;
-    }
-    let mut obj = Map::new();
-    if let Some(p) = source_file {
-        obj.insert("source_file".into(), json!(p.display().to_string()));
     }
     let mut effective_fields: Vec<&'static str> = Vec::new();
     let mut saved_only_fields: Vec<&'static str> = Vec::new();
@@ -292,14 +275,17 @@ pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -
     if c.seismic_grade.is_some() {
         saved_only_fields.push("seismic_grade");
     }
-    if let Ok(ctx_val) = serde_json::to_value(&pack.context) {
-        obj.insert("context".into(), ctx_val);
-    }
-    obj.insert("effective_fields".into(), json!(effective_fields));
-    if !saved_only_fields.is_empty() {
-        obj.insert("saved_only_fields".into(), json!(saved_only_fields));
-    }
-    Some(Value::Object(obj))
+    Some(ContextAppliedOut {
+        source_file: source_file.map(|p| p.display().to_string()),
+        context: pack.context.clone(),
+        effective_fields,
+        saved_only_fields,
+    })
+}
+
+/// Serialize [`build_context_applied`] to a JSON value when `pack.context` is non-empty.
+pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -> Option<Value> {
+    build_context_applied(source_file, pack).and_then(|out| serde_json::to_value(out).ok())
 }
 
 /// Determine effective unit override and linear scale for `measure` by consulting
@@ -409,6 +395,15 @@ mod tests {
         .expect("parse custom rulepack");
 
         let aliases = compile_titleblock_aliases(&pack);
+        assert!(crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", None).is_none());
+        assert_eq!(
+            crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
+        assert_eq!(
+            crate::cad_protocol::exact_tb_label_with_aliases("Archive Code:", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
         assert_eq!(aliases.match_raw("卷册检索号"), Some(("DRAWING NO", false)));
         assert_eq!(aliases.match_raw("Archive Code:"), Some(("DRAWING NO", false)));
         assert_eq!(aliases.match_raw("UNKNOWN LABEL"), None);

@@ -136,7 +136,7 @@ pub(super) fn target_allowed(template: &Template, args: &Value) -> bool {
     // The tools trim the path argument, so check the path they will open.
     let file = args.get("file").and_then(Value::as_str).unwrap_or_default();
     let path = Path::new(file.trim());
-    let project = || path.is_dir() || crate::v7_bridge::is_dst_path(path);
+    let project = || path.is_dir() || crate::project_audit::is_dst_path(path);
     match template.name {
         "inspect" => !path.is_dir(),
         "audit" => !project(),
