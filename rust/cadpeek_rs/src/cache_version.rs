@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime};
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
 
+use crate::error_classify::CadError;
+
 /// Files up to 4 MiB are always content-hashed (<0.15 ms with XXH3), eliminating
 /// any reliance on filesystem timestamp granularity for typical drawings.
 const FAST_CONTENT_CHECK_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -197,11 +199,11 @@ impl FileVersion {
     /// Reuse a previously verified digest only when the complete stamp is settled outside the
     /// filesystem coarse-timestamp race window AND a head/middle/tail probe still matches.
     /// Files `<= 4 MiB` (and any racily-recent files) always stream-hash the entire content.
-    pub(crate) fn read(path: &Path, previous: Option<Self>) -> Result<Self, String> {
+    pub(crate) fn read(path: &Path, previous: Option<Self>) -> Result<Self, CadError> {
         for _ in 0..MAX_LOAD_ATTEMPTS {
             let stamp = FileStamp::read(path)
-                .map_err(|e| format!("FileNotFound: {} ({e})", path.display()))?;
-            let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+                .map_err(|e| CadError::file_not_found(format!("{} ({e})", path.display())))?;
+            let mut file = fs::File::open(path).map_err(|e| CadError::from(e.to_string()))?;
             if let Some(old) = previous {
                 if old.can_reuse_with_probe(stamp) {
                     if let Ok(probe) = compute_probe_digest(&mut file, stamp.size) {
@@ -209,7 +211,8 @@ impl FileVersion {
                             return Ok(old);
                         }
                     }
-                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|e| CadError::runtime(e.to_string()))?;
                 }
             }
             let timer = crate::cad_trace::identity_timer();
@@ -217,12 +220,12 @@ impl FileVersion {
             let mut buf = vec![0; 64 * 1024];
             let mut remaining = stamp.size;
             while remaining > 0 {
-                check_cancelled()?;
+                check_cancelled_typed()?;
                 let n = remaining.min(buf.len() as u64) as usize;
                 match file.read_exact(&mut buf[..n]) {
                     Ok(()) => hasher.update(&buf[..n]),
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(CadError::runtime(e.to_string())),
                 }
                 remaining -= n as u64;
             }
@@ -245,7 +248,9 @@ impl FileVersion {
                 });
             }
         }
-        Err("InputChanged: file changed while computing its version".to_owned())
+        Err(CadError::input_changed(
+            "file changed while computing its version",
+        ))
     }
 
     pub(crate) fn same_content(self, other: Self) -> bool {
@@ -287,6 +292,18 @@ fn record_full_hash(bytes: u64, timer: Option<std::time::Instant>) {
     crate::cad_trace::add_identity_elapsed(timer);
 }
 
+/// Typed variant of [`verify_file_snapshot_version`].
+pub fn verify_file_snapshot_version_typed(
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, CadError> {
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::scene_ir::drawing_snapshot_version(path).map_err(CadError::from);
+    };
+    let (actual, legacy) = crate::scene_ir::drawing_identity(path).map_err(CadError::from)?;
+    accept_expected(exp, actual, legacy.as_deref())
+}
+
 /// Compute (and optionally verify) the document identity (`doc_id`) for lossless cursor
 /// pagination. Rejects pagination across edits to the host drawing OR any recursively
 /// referenced XREF (including newly appearing/disappearing XREFs or sandbox policy changes).
@@ -296,11 +313,21 @@ pub fn verify_file_snapshot_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<String, String> {
-    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        return crate::scene_ir::drawing_snapshot_version(path);
+    verify_file_snapshot_version_typed(path, expected).map_err(String::from)
+}
+
+/// Typed variant of [`verify_request_snapshot_version`].
+pub fn verify_request_snapshot_version_typed(
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, CadError> {
+    let Some((actual, legacy)) = crate::doc_loader::request_identity(&path.to_string_lossy()) else {
+        return verify_file_snapshot_version_typed(path, expected);
     };
-    let (actual, legacy) = crate::scene_ir::drawing_identity(path)?;
-    accept_expected(exp, actual, legacy.as_deref())
+    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => accept_expected(exp, actual, legacy.as_deref()),
+        None => Ok(actual),
+    }
 }
 
 /// Same contract as [`verify_file_snapshot_version`], answered from the identity already
@@ -309,44 +336,42 @@ pub fn verify_request_snapshot_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<String, String> {
-    let Some((actual, legacy)) = crate::doc_loader::request_identity(&path.to_string_lossy()) else {
-        return verify_file_snapshot_version(path, expected);
-    };
-    match expected.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(exp) => accept_expected(exp, actual, legacy.as_deref()),
-        None => Ok(actual),
-    }
+    verify_request_snapshot_version_typed(path, expected).map_err(String::from)
 }
 
 /// The current request's `doc_id` for `path`, derived when none is recorded yet; `None`
 /// when no identity can be derived.
 pub fn request_doc_id_or_derive(path: &str) -> Option<String> {
-    verify_request_snapshot_version(Path::new(path), None).ok()
+    verify_request_snapshot_version_typed(Path::new(path), None).ok()
 }
 
-fn accept_expected(expected: &str, actual: String, legacy_v1: Option<&str>) -> Result<String, String> {
+fn accept_expected(expected: &str, actual: String, legacy_v1: Option<&str>) -> Result<String, CadError> {
     if crate::doc_identity::doc_id_accepts(expected, &actual, legacy_v1) {
         return Ok(actual);
     }
-    Err(format!(
-        "InputChanged: snapshot_version mismatch (expected {expected}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
-    ))
+    Err(CadError::input_changed(format!(
+        "snapshot_version mismatch (expected {expected}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
+    )))
 }
 
-pub(crate) fn check_cancelled() -> Result<(), String> {
+pub(crate) fn check_cancelled_typed() -> Result<(), CadError> {
     if crate::mcp_stdio::request_cancelled() {
-        Err("Cancelled: request cancelled".to_owned())
+        Err(CadError::cancelled("request cancelled"))
     } else {
         Ok(())
     }
 }
 
-pub(crate) fn wait_for_key(lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+pub(crate) fn check_cancelled() -> Result<(), String> {
+    check_cancelled_typed().map_err(String::from)
+}
+
+pub(crate) fn wait_for_key(lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, CadError> {
     if crate::mcp_stdio::current_request().is_none() {
         return Ok(lock.lock().unwrap_or_else(|e| e.into_inner()));
     }
     loop {
-        check_cancelled()?;
+        check_cancelled_typed()?;
         match lock.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),

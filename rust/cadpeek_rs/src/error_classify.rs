@@ -359,8 +359,68 @@ impl CadError {
         }
     }
 
+    pub fn expansion_budget_exceeded(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("ExpansionBudgetExceeded:") {
+            Self::ResourceLimit {
+                message: msg,
+                memory_budget: false,
+            }
+        } else {
+            Self::ResourceLimit {
+                message: format!("ExpansionBudgetExceeded: {msg}"),
+                memory_budget: false,
+            }
+        }
+    }
+
     pub fn parse_error(msg: impl Into<String>) -> Self {
         Self::ParseError(msg.into())
+    }
+
+    pub fn dwg_read_error(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("DwgReadError:") {
+            Self::ParseError(msg)
+        } else {
+            Self::ParseError(format!("DwgReadError: {msg}"))
+        }
+    }
+
+    pub fn dxf_read_error(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("DxfReadError:") {
+            Self::ParseError(msg)
+        } else {
+            Self::ParseError(format!("DxfReadError: {msg}"))
+        }
+    }
+
+    pub fn dwg_recovery_failed(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("DwgRecoveryFailed:") {
+            Self::ParseError(msg)
+        } else {
+            Self::ParseError(format!("DwgRecoveryFailed: {msg}"))
+        }
+    }
+
+    pub fn dxf_recovery_failed(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("DxfRecoveryFailed:") {
+            Self::ParseError(msg)
+        } else {
+            Self::ParseError(format!("DxfRecoveryFailed: {msg}"))
+        }
+    }
+
+    pub fn cancelled(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.trim_start().starts_with("Cancelled:") {
+            Self::RuntimeError(msg)
+        } else {
+            Self::RuntimeError(format!("Cancelled: {msg}"))
+        }
     }
 
     pub fn upstream_panic(msg: impl Into<String>) -> Self {
@@ -664,6 +724,12 @@ fn has_invalid_bbox_prefix(trimmed: &str) -> bool {
         || trimmed.starts_with("BBox coordinates must be finite")
 }
 
+fn is_layout_not_found(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("Layout '")
+        .is_some_and(|rest| rest.contains("' not found"))
+}
+
 fn has_invalid_args_prefix(trimmed: &str) -> bool {
     trimmed.starts_with("InvalidArgs:")
         || trimmed.starts_with("InvalidUnit:")
@@ -671,10 +737,8 @@ fn has_invalid_args_prefix(trimmed: &str) -> bool {
         || trimmed.starts_with("InvalidGapTol:")
         || trimmed.starts_with("InvalidPoint:")
         || trimmed.starts_with("InvalidGCP:")
-        || trimmed.starts_with("Invalid --note")
-        || trimmed.starts_with("Invalid notes JSON")
-        || trimmed.starts_with("Invalid JSON context")
         || trimmed.starts_with("InvalidFormat:")
+        || is_layout_not_found(trimmed)
 }
 
 fn has_unsupported_format_prefix(trimmed: &str) -> bool {
@@ -737,17 +801,6 @@ const HINT_RUNTIME: &str =
 /// paths or layout names containing words like `"unsupported"` or `"parse"` never hijack
 /// the error code.
 pub fn classify_error_message(msg: &str) -> ClassifiedError {
-    let trimmed = msg.trim_start();
-    if let Some((code, hint)) = crate::scene_ir::source::reference_error(trimmed) {
-        if CadErrorCode::from_code_str(code).is_none() {
-            let exit_code = if code.starts_with("INVALID_") { 2 } else { 1 };
-            return ClassifiedError {
-                code,
-                exit_code,
-                hint,
-            };
-        }
-    }
     CadError::from_message(msg).classify()
 }
 
@@ -1174,6 +1227,31 @@ mod tests {
                 .unwrap_err()
                 .code(),
             CadErrorCode::InvalidBBox
+        );
+
+        let layout_msg = "Layout 'NoSuchLayout' not found. Available: [\"Model\"]";
+        let layout_err = CadError::from_message(layout_msg);
+        assert_eq!(layout_err.code(), CadErrorCode::InvalidArgs);
+        assert_eq!(layout_err.exit_code(), 2);
+        assert_eq!(layout_err.to_string(), layout_msg);
+
+        let exp = CadError::expansion_budget_exceeded("too many entities");
+        assert_eq!(exp.code(), CadErrorCode::ResourceLimit);
+        assert_eq!(exp.to_string(), "ExpansionBudgetExceeded: too many entities");
+        assert_eq!(CadError::dxf_read_error("bad header").to_string(), "DxfReadError: bad header");
+        assert_eq!(CadError::dwg_read_error("bad header").to_string(), "DwgReadError: bad header");
+        assert_eq!(
+            CadError::dwg_recovery_failed("broken").to_string(),
+            "DwgRecoveryFailed: broken"
+        );
+        assert_eq!(
+            CadError::dxf_recovery_failed("broken").to_string(),
+            "DxfRecoveryFailed: broken"
+        );
+        assert_eq!(CadError::cancelled("request cancelled").code(), CadErrorCode::RuntimeError);
+        assert_eq!(
+            CadError::cancelled("request cancelled").to_string(),
+            "Cancelled: request cancelled"
         );
     }
 }

@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use crate::error_classify::CadError;
+
 const MIB: usize = 1 << 20;
 static TOTAL_RESERVED: AtomicUsize = AtomicUsize::new(0);
 static SHARED_LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -222,8 +224,8 @@ pub(crate) fn effective_limit() -> usize {
     limit
 }
 
-fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), String> {
-    crate::cache_version::check_cancelled()?;
+fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), CadError> {
+    crate::cache_version::check_cancelled_typed()?;
     if bytes == 0 {
         return Ok(());
     }
@@ -239,14 +241,14 @@ fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), String> {
         }
         let busy = TOTAL_RESERVED.load(Relaxed);
         let shared = SHARED_LIVE.load(Relaxed);
-        return Err(format!(
-            "ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved ({shared} shared live), {retry_limit} available budget"
-        ));
+        return Err(CadError::resource_memory_limit(format!(
+            "{stage} needs ~{bytes} bytes, {busy} reserved ({shared} shared live), {retry_limit} available budget"
+        )));
     }
     let busy = TOTAL_RESERVED.load(Relaxed);
-    Err(format!(
-        "ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved, {limit} available budget"
-    ))
+    Err(CadError::resource_memory_limit(format!(
+        "{stage} needs ~{bytes} bytes, {busy} reserved, {limit} available budget"
+    )))
 }
 
 /// Charge an optional scene view without evicting its own scene or other documents.
@@ -266,7 +268,7 @@ pub(crate) fn try_scratch(bytes: usize) -> Option<Reservation<'static>> {
     Some(Reservation { counter: &TOTAL_RESERVED, bytes })
 }
 
-pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
+pub(crate) fn reserve_typed(stage: &str, bytes: usize) -> Result<Reservation<'static>, CadError> {
     claim_with_eviction(stage, bytes)?;
     Ok(Reservation {
         counter: &TOTAL_RESERVED,
@@ -274,9 +276,13 @@ pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>,
     })
 }
 
+pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
+    reserve_typed(stage, bytes).map_err(String::from)
+}
+
 /// Reserve working-set bytes for a shared `Arc`-owned object. Stays billed until the final
 /// reference drops the returned [`Lease`].
-pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, String> {
+pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, CadError> {
     if bytes == 0 {
         return Ok(Lease::zero());
     }
@@ -289,7 +295,7 @@ pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, String>
     })
 }
 
-pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, String> {
+pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadError> {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
     // Reader-phase working-set bound before `CadDocument` materialization; once decoded,
     // `estimate_doc_bytes_for_doc` and scene reservations enforce exact structural budgets.
@@ -313,14 +319,14 @@ pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, Stri
                 .saturating_sub(32 * MIB);
             if virtual_bytes > left_as {
                 let busy = TOTAL_RESERVED.load(Relaxed);
-                return Err(format!(
-                    "ResourceLimitExceeded: DWG read needs ~{virtual_bytes} bytes, {busy} reserved, {left_as} available budget"
-                ));
+                return Err(CadError::resource_memory_limit(format!(
+                    "DWG read needs ~{virtual_bytes} bytes, {busy} reserved, {left_as} available budget"
+                )));
             }
         }
-        return reserve("DWG read", estimate);
+        return reserve_typed("DWG read", estimate);
     }
-    reserve("drawing read", estimate)
+    reserve_typed("drawing read", estimate)
 }
 
 #[cfg(test)]

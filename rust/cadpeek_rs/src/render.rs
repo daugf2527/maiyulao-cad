@@ -1400,22 +1400,78 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     None
 }
 
+/// Shared linetype scaling context across raster (`render.rs`), SVG (`svg_labels.rs`),
+/// and PDF (`pdf_export.rs`) vector backends.
+#[derive(Clone, Copy)]
+pub(crate) struct LinetypeScaleCtx<'a> {
+    pub(crate) linetypes: &'a HashMap<String, Vec<f64>>,
+    pub(crate) lt_lower: &'a str,
+    pub(crate) world_lt_scale: f64,
+    pub(crate) pt_per_world_unit: f64,
+    pub(crate) stroke_width_pt: f32,
+    pub(crate) path_len_pt: f64,
+    pub(crate) paper_space_linetype_scaling: bool,
+    pub(crate) measurement_metric: bool,
+    pub(crate) fallback_scale: f32,
+}
+
+/// Shared stroke appearance primitive across raster (`render.rs`) and SVG (`svg_labels.rs`) backends.
+#[derive(Clone, Copy)]
+pub(crate) struct StrokeStyle<'a> {
+    pub(crate) rgb: (u8, u8, u8),
+    pub(crate) alpha: u8,
+    pub(crate) width: f32,
+    pub(crate) dash: Option<&'a [f32]>,
+}
+
+/// Shared text placement primitive across raster (`render.rs`), SVG/labels (`svg_labels.rs`),
+/// and PDF (`pdf_export.rs`) backends.
+#[derive(Clone, Copy)]
+pub(crate) struct TextPlacement<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) anchor_world: [f64; 2],
+    pub(crate) height_world: f64,
+    pub(crate) rot_rad: f64,
+    pub(crate) width_factor: f64,
+    pub(crate) align_x: f32,
+    pub(crate) align_y: f32,
+    pub(crate) underlined: bool,
+    pub(crate) primary_font: &'a str,
+    pub(crate) big_font: &'a str,
+}
+
+impl<'a> TextPlacement<'a> {
+    #[inline]
+    pub(crate) fn from_rich(pt: &'a crate::rich_ir::PositionedTextData) -> Self {
+        Self {
+            text: pt.text.as_str(),
+            anchor_world: pt.anchor_world,
+            height_world: pt.height_world,
+            rot_rad: pt.rotation_rad,
+            width_factor: pt.width_factor,
+            align_x: pt.align_x,
+            align_y: pt.align_y,
+            underlined: pt.underlined,
+            primary_font: pt.primary_font.as_str(),
+            big_font: pt.big_font.as_str(),
+        }
+    }
+}
+
+/// Shared read-only resources passed when constructing raster scene emitters.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderResources<'a> {
+    pub(crate) ir: &'a RichSceneIR,
+    pub(crate) lut: &'a PaletteLut,
+    pub(crate) shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
+    pub(crate) font: Option<&'a Arc<Font>>,
+}
+
 /// Vector-medium linetype dash resolver (PDF / SVG / PNG / Tiles) obeying the AutoCAD 4-variable linetype
 /// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
 /// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_linetype_dash_vector(
-    linetypes: &HashMap<String, Vec<f64>>,
-    lt_lower: &str,
-    world_lt_scale: f64,
-    pt_per_world_unit: f64,
-    stroke_width_pt: f32,
-    path_len_pt: f64,
-    paper_space_linetype_scaling: bool,
-    measurement_metric: bool,
-    fallback_scale: f32,
-) -> Option<Vec<f32>> {
-    let trimmed = lt_lower.trim();
+pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option<Vec<f32>> {
+    let trimmed = ctx.lt_lower.trim();
     if trimmed.is_empty()
         || trimmed == "continuous"
         || trimmed == "continous"
@@ -1425,10 +1481,10 @@ pub(crate) fn resolve_linetype_dash_vector(
     {
         return None;
     }
-    let elems_opt = linetypes.get(trimmed).or_else(|| {
+    let elems_opt = ctx.linetypes.get(trimmed).or_else(|| {
         let base = strip_linetype_xref_prefix(trimmed);
         if base != trimmed {
-            linetypes.get(base)
+            ctx.linetypes.get(base)
         } else {
             None
         }
@@ -1436,19 +1492,19 @@ pub(crate) fn resolve_linetype_dash_vector(
     if let Some(elems) = elems_opt {
         return elems_to_vector_dash_vec(
             elems,
-            world_lt_scale,
-            pt_per_world_unit,
-            stroke_width_pt,
-            path_len_pt,
-            paper_space_linetype_scaling,
-            measurement_metric,
+            ctx.world_lt_scale,
+            ctx.pt_per_world_unit,
+            ctx.stroke_width_pt,
+            ctx.path_len_pt,
+            ctx.paper_space_linetype_scaling,
+            ctx.measurement_metric,
         );
     }
     name_fallback_dash_px(trimmed).map(|v| {
-        if (fallback_scale - 1.0).abs() <= 1e-6 {
+        if (ctx.fallback_scale - 1.0).abs() <= 1e-6 {
             v
         } else {
-            v.into_iter().map(|x| x * fallback_scale).collect()
+            v.into_iter().map(|x| x * ctx.fallback_scale).collect()
         }
     })
 }
@@ -1691,17 +1747,17 @@ pub(crate) fn resolve_ir_skia_dash(
     if force_solid {
         return None;
     }
-    resolve_linetype_dash_vector(
-        &ir.linetypes,
-        style.linetype_name.as_str(),
-        style.world_lt_scale(),
-        px_scale,
-        stroke_w,
-        0.0,
-        ir.paper_space_linetype_scaling,
-        ir.measurement_metric,
-        1.0,
-    )
+    resolve_linetype_dash_vector(&LinetypeScaleCtx {
+        linetypes: &ir.linetypes,
+        lt_lower: style.linetype_name.as_str(),
+        world_lt_scale: style.world_lt_scale(),
+        pt_per_world_unit: px_scale,
+        stroke_width_pt: stroke_w,
+        path_len_pt: 0.0,
+        paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
+        measurement_metric: ir.measurement_metric,
+        fallback_scale: 1.0,
+    })
     .and_then(|arr| StrokeDash::new(arr, 0.0))
 }
 
@@ -1731,6 +1787,31 @@ pub(crate) fn stroke_projected(
     pixmap: &mut Pixmap, proj: &impl PixelProjector, pts: &[[f64; 2]], closed: bool,
     rgb: (u8, u8, u8), alpha: u8, width: f32, dash: Option<StrokeDash>, clip_mask: Option<&Mask>,
 ) -> usize {
+    stroke_projected_styled(
+        pixmap,
+        proj,
+        pts,
+        closed,
+        &StrokeStyle {
+            rgb,
+            alpha,
+            width,
+            dash: None,
+        },
+        dash,
+        clip_mask,
+    )
+}
+
+pub(crate) fn stroke_projected_styled(
+    pixmap: &mut Pixmap,
+    proj: &impl PixelProjector,
+    pts: &[[f64; 2]],
+    closed: bool,
+    style: &StrokeStyle<'_>,
+    dash: Option<StrokeDash>,
+    clip_mask: Option<&Mask>,
+) -> usize {
     let mut drawn = 0;
     if pts.len() < 2 {
         return 0;
@@ -1754,10 +1835,15 @@ pub(crate) fn stroke_projected(
         });
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+            paint.set_color(SkColor::from_rgba8(
+                style.rgb.0,
+                style.rgb.1,
+                style.rgb.2,
+                style.alpha,
+            ));
             paint.anti_alias = true;
             let stroke = Stroke {
-                width,
+                width: style.width,
                 line_cap: if dash.is_some() {
                     LineCap::Butt
                 } else {
@@ -1792,34 +1878,38 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke_world_pts(
         &mut self,
         pts: &[[f64; 2]],
         closed: bool,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
+        style: &StrokeStyle<'_>,
         dash: Option<StrokeDash>,
         clip_mask: Option<&Mask>,
     ) {
-        self.drawn += stroke_projected(
-            &mut self.pixmap, self.proj, pts, closed, rgb, alpha,
-            (self.stroke_w * width_mul).max(self.min_stroke_w), dash, clip_mask,
+        let resolved = StrokeStyle {
+            width: (self.stroke_w * style.width).max(self.min_stroke_w),
+            ..*style
+        };
+        self.drawn += stroke_projected_styled(
+            &mut self.pixmap,
+            self.proj,
+            pts,
+            closed,
+            &resolved,
+            dash,
+            clip_mask,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke_segments(
         &mut self,
         segments: &[([f64; 2], [f64; 2])],
         hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
+        style: &StrokeStyle<'_>,
         dash: Option<StrokeDash>,
         outer_mask: Option<&Mask>,
     ) {
+        let (rgb, alpha, width_mul) = (style.rgb, style.alpha, style.width);
         if segments.is_empty() {
             return;
         }
@@ -2135,22 +2225,24 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.drawn += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_styled_u(
         &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
+        let TextPlacement {
+            text,
+            anchor_world: [wx, wy],
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            ..
+        } = *placement;
         let Some(font) = self.font else {
             return;
         };
@@ -2437,24 +2529,25 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_with_shx(
         &mut self,
-        primary_font: &str,
-        big_font: &str,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
+        let TextPlacement {
+            text,
+            anchor_world: [wx, wy],
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            primary_font,
+            big_font,
+        } = *placement;
         if text.is_empty() {
             return;
         }
@@ -2477,7 +2570,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 let dy = -h_abs * (align_y as f64);
                 let cr = rot_rad.cos();
                 let sr = rot_rad.sin();
-                let shx_mul = self.shx_stroke_mul;
+                let shx_style = StrokeStyle {
+                    rgb,
+                    alpha: 255,
+                    width: self.shx_stroke_mul,
+                    dash: None,
+                };
                 let mut any = false;
                 for poly in &polylines {
                     if poly.len() < 2 {
@@ -2491,7 +2589,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
                         })
                         .collect();
-                    self.stroke_world_pts(&wpts, false, rgb, 255, shx_mul, None, clip_mask);
+                    self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
                     any = true;
                 }
                 if underlined && total_w > 1e-6 {
@@ -2499,7 +2597,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
                     let ux1 = dx + total_w;
                     let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    self.stroke_world_pts(&[u0, u1], false, rgb, 255, shx_mul, None, clip_mask);
+                    self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
                     any = true;
                 }
                 if any {
@@ -2509,20 +2607,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 return;
             }
         }
-        self.draw_text_styled_u(
-            text,
-            wx,
-            wy,
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            rgb,
-            clip_mask,
-            clip_rect_opt,
-        );
+        self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
     }
 
     pub(crate) fn emit_primitive(
@@ -2559,7 +2644,18 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     base_lw * *width_mul
                 };
                 let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
-                self.stroke_world_pts(pts, *closed, rgb, stroke_alpha, eff_mul, dash, clip_mask);
+                self.stroke_world_pts(
+                    pts,
+                    *closed,
+                    &StrokeStyle {
+                        rgb,
+                        alpha: stroke_alpha,
+                        width: eff_mul,
+                        dash: None,
+                    },
+                    dash,
+                    clip_mask,
+                );
             }
             RichPrimitive::Circle {
                 center,
@@ -2612,9 +2708,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 self.stroke_world_pts(
                     &pts,
                     true,
-                    rgb,
-                    stroke_alpha,
-                    base_lw * *width_mul,
+                    &StrokeStyle {
+                        rgb,
+                        alpha: stroke_alpha,
+                        width: base_lw * *width_mul,
+                        dash: None,
+                    },
                     dash,
                     clip_mask,
                 );
@@ -2642,9 +2741,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 self.stroke_segments(
                     segments,
                     hatch_clip_loops.as_ref(),
-                    rgb,
-                    alpha,
-                    eff_mul,
+                    &StrokeStyle {
+                        rgb,
+                        alpha,
+                        width: eff_mul,
+                        dash: None,
+                    },
                     dash,
                     clip_mask,
                 );
@@ -2697,73 +2799,50 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             RichPrimitive::PointMarker { pos, .. } => {
                 let rgb = self.lut.resolve_resolved(style.color);
                 let d = 1.6 / self.proj.px_scale().max(1e-9);
+                let pt_style = StrokeStyle {
+                    rgb,
+                    alpha: stroke_alpha,
+                    width: 0.75,
+                    dash: None,
+                };
                 self.stroke_world_pts(
                     &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
                     false,
-                    rgb,
-                    stroke_alpha,
-                    0.75,
+                    &pt_style,
                     None,
                     clip_mask,
                 );
                 self.stroke_world_pts(
                     &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
                     false,
-                    rgb,
-                    stroke_alpha,
-                    0.75,
+                    &pt_style,
                     None,
                     clip_mask,
                 );
             }
             RichPrimitive::PositionedText(pt_data) => {
-                let crate::rich_ir::PositionedTextData {
-                    text,
-                    anchor_world,
-                    height_world,
-                    width_factor,
-                    rotation_rad,
-                    align_x,
-                    align_y,
-                    underlined,
-                    primary_font,
-                    big_font,
-                    ..
-                } = pt_data.as_ref();
                 let rgb = self.lut.resolve_resolved(style.color);
-                self.draw_text_with_shx(
-                    primary_font,
-                    big_font,
-                    text,
-                    anchor_world[0],
-                    anchor_world[1],
-                    *height_world,
-                    *rotation_rad,
-                    *width_factor,
-                    *align_x,
-                    *align_y,
-                    *underlined,
-                    rgb,
-                    clip_mask,
-                    clip_rect_opt,
-                );
+                let placement = TextPlacement::from_rich(pt_data.as_ref());
+                self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
     }
 }
 
 impl<'a, 'b> RasterEmitter<'a, 'b> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        ir: &'a RichSceneIR,
+        res: RenderResources<'a>,
         vp: &'a Viewport,
-        lut: &'a PaletteLut,
-        shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
         pixmap: Pixmap,
-        font: Option<&'a Arc<Font>>,
         glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
         dense_labels: bool,
     ) -> Self {
+        let RenderResources {
+            ir,
+            lut,
+            shx_registry,
+            font,
+        } = res;
         let label_occ = if dense_labels {
             let gw = ((vp.width as usize) + 3) / 4;
             let gh = ((vp.height as usize) + 3) / 4;
@@ -2995,30 +3074,38 @@ impl RasterEmitter<'_, '_> {
             let frac = (i as f64) / (divs as f64);
             let wx = bbox.0 + span_x * frac;
             let wy = bbox.3 - span_y * frac;
+            let tick_x = fmt_tick(wx, span_x);
             self.canvas.draw_text_styled_u(
-                &fmt_tick(wx, span_x),
-                wx + span_x * 0.008,
-                bbox.1 + span_y * 0.012,
-                badge_h_world,
-                0.0,
-                0.85,
-                0.0,
-                0.0,
-                false,
+                &TextPlacement {
+                    text: &tick_x,
+                    anchor_world: [wx + span_x * 0.008, bbox.1 + span_y * 0.012],
+                    height_world: badge_h_world,
+                    rot_rad: 0.0,
+                    width_factor: 0.85,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: "",
+                    big_font: "",
+                },
                 (25, 70, 140),
                 None,
                 None,
             );
+            let tick_y = fmt_tick(wy, span_y);
             self.canvas.draw_text_styled_u(
-                &fmt_tick(wy, span_y),
-                bbox.0 + span_x * 0.008,
-                wy - span_y * 0.015,
-                badge_h_world,
-                0.0,
-                0.85,
-                0.0,
-                1.0,
-                false,
+                &TextPlacement {
+                    text: &tick_y,
+                    anchor_world: [bbox.0 + span_x * 0.008, wy - span_y * 0.015],
+                    height_world: badge_h_world,
+                    rot_rad: 0.0,
+                    width_factor: 0.85,
+                    align_x: 0.0,
+                    align_y: 1.0,
+                    underlined: false,
+                    primary_font: "",
+                    big_font: "",
+                },
                 (25, 70, 140),
                 None,
                 None,
@@ -3031,15 +3118,18 @@ impl RasterEmitter<'_, '_> {
                 let cy = bbox.3 - span_y * ((row as f64) + 0.16) / (divs as f64);
                 let tag = format!("{col_ch}{}", row + 1);
                 self.canvas.draw_text_styled_u(
-                    &tag,
-                    cx,
-                    cy,
-                    badge_h_world,
-                    0.0,
-                    0.85,
-                    0.0,
-                    1.0,
-                    false,
+                    &TextPlacement {
+                        text: &tag,
+                        anchor_world: [cx, cy],
+                        height_world: badge_h_world,
+                        rot_rad: 0.0,
+                        width_factor: 0.85,
+                        align_x: 0.0,
+                        align_y: 1.0,
+                        underlined: false,
+                        primary_font: "",
+                        big_font: "",
+                    },
                     (25, 70, 140),
                     None,
                     None,
@@ -3246,6 +3336,27 @@ pub fn compute_robust_bbox_for_doc(
     })
 }
 
+/// Strongly-typed options for raster rendering ([`render_scene`]).
+#[derive(Clone, Copy)]
+pub struct RenderSceneOpts<'a> {
+    pub path: &'a str,
+    pub out_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    pub shx_dir: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub labels_path: Option<&'a str>,
+    pub allow_labels_overwrite: bool,
+}
+
 pub fn render_file_impl(
     path_str: &str,
     out_path_str: &str,
@@ -3257,19 +3368,25 @@ pub fn render_file_impl(
     max_kb: usize,
     font_path: Option<&str>,
 ) -> Result<RenderOutcome, String> {
-    render_file_ex(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
         max_px,
         max_kb,
         font_path,
-        None,
-        false,
-    )
+        ctb_path: None,
+        coord_grid: false,
+        revcloud_boxes: &[],
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3286,10 +3403,10 @@ pub fn render_file_ex(
     ctb_path: Option<&str>,
     coord_grid: bool,
 ) -> Result<RenderOutcome, String> {
-    render_file_with_revclouds(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3298,8 +3415,13 @@ pub fn render_file_ex(
         font_path,
         ctb_path,
         coord_grid,
-        &[],
-    )
+        revcloud_boxes: &[],
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3317,10 +3439,10 @@ pub fn render_file_with_revclouds(
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
 ) -> Result<RenderOutcome, String> {
-    render_file_with_options(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3330,8 +3452,12 @@ pub fn render_file_with_revclouds(
         ctb_path,
         coord_grid,
         revcloud_boxes,
-        None,
-    )
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3350,10 +3476,10 @@ pub fn render_file_with_options(
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     shx_dir: Option<&str>,
 ) -> Result<RenderOutcome, String> {
-    render_file_with_layers(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3364,31 +3490,11 @@ pub fn render_file_with_options(
         coord_grid,
         revcloud_boxes,
         shx_dir,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_file_with_layers(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
-) -> Result<RenderOutcome, String> {
-    render_file_with_labels(
-        path_str, out_path_str, layout_arg, auto_rotate, theme, bbox_override, max_px, max_kb,
-        font_path, ctb_path, coord_grid, revcloud_boxes, shx_dir, layers, None,
-    ).map(|(render, _)| render)
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 fn canonicalize_target_for_compare(p: &Path) -> Option<PathBuf> {
@@ -3416,47 +3522,7 @@ fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// A label sidecar must use this render's exact IR, projection and fonts.
-#[allow(clippy::too_many_arguments)]
-pub fn render_file_with_labels(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
-    labels_path: Option<&str>,
-) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
-    render_file_with_labels_opts(
-        path_str,
-        out_path_str,
-        layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        max_kb,
-        font_path,
-        ctb_path,
-        coord_grid,
-        revcloud_boxes,
-        shx_dir,
-        layers,
-        labels_path,
-        false,
-    )
-}
-
-/// Internal variant of [`render_file_with_labels`] accepting explicit `allow_labels_overwrite`
-/// for MCP `cad_render` / `cad_crop` (`overwrite: true`).
+/// Internal compatibility shim forwarding to [`render_scene`] for `command_dispatch`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_file_with_labels_opts(
     path_str: &str,
@@ -3476,6 +3542,48 @@ pub(crate) fn render_file_with_labels_opts(
     labels_path: Option<&str>,
     allow_labels_overwrite: bool,
 ) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        max_kb,
+        font_path,
+        ctb_path,
+        coord_grid,
+        revcloud_boxes,
+        shx_dir,
+        layers,
+        labels_path,
+        allow_labels_overwrite,
+    })
+}
+
+/// Unified raster scene renderer (with optional synchronized label sidecar export).
+pub fn render_scene(
+    render_opts: &RenderSceneOpts<'_>,
+) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    let RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        max_kb,
+        font_path,
+        ctb_path,
+        coord_grid,
+        revcloud_boxes,
+        shx_dir,
+        layers,
+        labels_path,
+        allow_labels_overwrite,
+    } = *render_opts;
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -3585,12 +3693,14 @@ pub(crate) fn render_file_with_labels_opts(
     );
     let mut glyph_cache = HashMap::with_capacity(256);
     let mut emitter = RasterEmitter::new(
-        &ir,
+        RenderResources {
+            ir: &ir,
+            lut: &lut,
+            shx_registry: &shx_reg,
+            font: font.as_ref(),
+        },
         &vp,
-        &lut,
-        &shx_reg,
         pixmap,
-        font.as_ref(),
         &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
@@ -3687,9 +3797,22 @@ pub(crate) fn render_file_with_labels_opts(
         degraded_reasons.push(missing_glyphs_degraded_reason(mg));
     }
     let degraded = !degraded_reasons.is_empty();
-    let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene_with_overwrite(
-        path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg, allow_labels_overwrite,
-    )).transpose()?;
+    let labels = labels_path
+        .map(|path| {
+            crate::svg_labels::export_labels_from_scene_opts(
+                crate::svg_labels::LabelSceneExportOpts {
+                    out_json_path: path,
+                    ir: &ir,
+                    vp,
+                    rendered_dims: (final_w, final_h),
+                    rendered_bbox: out_bb,
+                    font,
+                    shx_registry: shx_reg,
+                    allow_overwrite: allow_labels_overwrite,
+                },
+            )
+        })
+        .transpose()?;
     Ok((RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -3960,19 +4083,24 @@ mod tests {
         pdoc.add_entity(EntityType::Insert(ins)).unwrap();
         DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
 
-        let outcome = render_file_ex(
-            parent_dxf.to_str().unwrap(),
-            out_jpg.to_str().unwrap(),
-            "Model",
-            true,
-            "light",
-            None,
-            800,
-            120,
-            None,
-            None,
-            false,
-        )
+        let (outcome, _) = render_scene(&RenderSceneOpts {
+            path: parent_dxf.to_str().unwrap(),
+            out_path: out_jpg.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: true,
+            theme: "light",
+            bbox_override: None,
+            max_px: 800,
+            max_kb: 120,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            labels_path: None,
+            allow_labels_overwrite: false,
+        })
         .unwrap();
 
         assert!(

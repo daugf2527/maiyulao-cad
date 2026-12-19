@@ -14,7 +14,7 @@ use crate::lazy_font::LazyFont;
 use crate::render::{
     load_cached_doc, merge_missing_glyphs,
     resolve_linetype_dash_vector, scan_ir_missing_glyphs, scalloped_revcloud_pts,
-    MissingGlyphsReport, PaletteLut, ThemeMode,
+    LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -277,19 +277,63 @@ struct PdfEmitter<'a, 'b> {
     current_ocg: Option<usize>,
 }
 
+/// Strongly-typed options for vector PDF export ([`export_pdf`]).
+#[derive(Clone, Copy)]
+pub struct PdfExportOpts<'a> {
+    pub path: &'a str,
+    pub out_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_opt: Option<(f64, f64, f64, f64)>,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub layers: Option<&'a [String]>,
+    pub physical: bool,
+    pub stb_layers: Option<&'a str>,
+}
+
+struct PdfEmitterInit<'a> {
+    ir: &'a RichSceneIR,
+    lut: &'a PaletteLut,
+    vp: PdfViewport,
+    font: Option<KrillaFont>,
+    font_metrics: Option<&'a LazyFont>,
+    base_lw: f32,
+}
+
+struct PdfPageRenderCtx<'a, 'doc> {
+    doc: &'doc CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'doc>,
+    label: &'a str,
+    theme: ThemeMode,
+    ctb: Option<&'a CtbMap>,
+    bbox_opt: Option<(f64, f64, f64, f64)>,
+    font: Option<KrillaFont>,
+    font_scan: Option<(&'a LazyFont, &'a str)>,
+    coord_grid: bool,
+    revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    layer_filter: Option<&'a std::collections::HashSet<String>>,
+    plot: Option<&'a Plot>,
+}
+
 impl<'a, 'b> PdfEmitter<'a, 'b> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        ir: &'a RichSceneIR,
-        lut: &'a PaletteLut,
-        vp: PdfViewport,
+        init: PdfEmitterInit<'a>,
         surface: &'b mut Surface<'a>,
-        font: Option<KrillaFont>,
-        font_metrics: Option<&'a LazyFont>,
-        base_lw: f32,
         layers: &'b mut Layers,
         plot: Option<&Plot>,
     ) -> Self {
+        let PdfEmitterInit {
+            ir,
+            lut,
+            vp,
+            font,
+            font_metrics,
+            base_lw,
+        } = init;
         let pens=plot.map(|p|ir.styles.iter().map(|s|p.pen(s,vp.lineweights,lut.theme==ThemeMode::Bw)).collect::<Vec<_>>());
         let clip_paths = ir
             .clips
@@ -322,17 +366,17 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         });
                         let (cx_f64, cy_f64) = vp.world_to_pt_f64(center[0], center[1]);
                         let is_solid = *force_solid
-                            || resolve_linetype_dash_vector(
-                                &ir.linetypes,
-                                style.linetype_name.as_str(),
-                                style.world_lt_scale(),
-                                vp.scale,
-                                w,
-                                TAU * r_pt,
-                                ir.paper_space_linetype_scaling,
-                                ir.measurement_metric,
-                                0.68,
-                            )
+                            || resolve_linetype_dash_vector(&LinetypeScaleCtx {
+                                linetypes: &ir.linetypes,
+                                lt_lower: style.linetype_name.as_str(),
+                                world_lt_scale: style.world_lt_scale(),
+                                pt_per_world_unit: vp.scale,
+                                stroke_width_pt: w,
+                                path_len_pt: TAU * r_pt,
+                                paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
+                                measurement_metric: ir.measurement_metric,
+                                fallback_scale: 0.68,
+                            })
                             .is_none();
                         if is_solid
                             && cx_f64 - r_pt >= cr[0]
@@ -565,17 +609,17 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if force_solid {
             return None;
         }
-        let arr = resolve_linetype_dash_vector(
-            &self.ir.linetypes,
-            style.linetype_name.as_str(),
-            style.world_lt_scale(),
-            self.vp.scale,
+        let arr = resolve_linetype_dash_vector(&LinetypeScaleCtx {
+            linetypes: &self.ir.linetypes,
+            lt_lower: style.linetype_name.as_str(),
+            world_lt_scale: style.world_lt_scale(),
+            pt_per_world_unit: self.vp.scale,
             stroke_width_pt,
             path_len_pt,
-            self.ir.paper_space_linetype_scaling,
-            self.ir.measurement_metric,
-            0.68,
-        )?;
+            paper_space_linetype_scaling: self.ir.paper_space_linetype_scaling,
+            measurement_metric: self.ir.measurement_metric,
+            fallback_scale: 0.68,
+        })?;
         if arr.len() < 2 || arr.iter().any(|&v| !v.is_finite() || v <= 0.0) {
             return None;
         }
@@ -631,19 +675,22 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         (crate::rich_ir::text_layout::line_advance_em(self.font_metrics, s) * f64::from(font_pt)) as f32
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_text_line(
         &mut self,
-        text: &str,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        h_align: f32,
-        v_align: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb_col: (u8, u8, u8),
     ) {
+        let TextPlacement {
+            text,
+            anchor_world,
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x: h_align,
+            align_y: v_align,
+            underlined,
+            ..
+        } = *placement;
         let Some(ref font) = self.font else {
             return;
         };
@@ -1309,28 +1356,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     self.emit_cached_point_marker(cx, cy, rgb_col, alpha_f);
                 }
                 RichPrimitive::PositionedText(pt_data) => {
-                    let crate::rich_ir::PositionedTextData {
-                        text,
-                        anchor_world,
-                        height_world,
-                        width_factor,
-                        rotation_rad,
-                        align_x,
-                        align_y,
-                        underlined,
-                        ..
-                    } = pt_data.as_ref();
-                    self.draw_text_line(
-                        text,
-                        *anchor_world,
-                        *height_world,
-                        *rotation_rad,
-                        *width_factor,
-                        *align_x,
-                        *align_y,
-                        *underlined,
-                        rgb_col,
-                    );
+                    let placement = TextPlacement::from_rich(pt_data.as_ref());
+                    self.draw_text_line(&placement, rgb_col);
                 }
             }
 
@@ -1420,24 +1447,26 @@ fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_prepared_into_pdf_doc<'a>(
+fn render_prepared_into_pdf_doc(
     pdf_doc: &mut Document,
-    doc: &'a CadDocument,
-    parent_path: &'a Path,
-    prepared: &'a PreparedLayout<'a>,
-    label: &str,
-    theme: ThemeMode,
-    ctb: Option<&CtbMap>,
-    bbox_opt: Option<(f64, f64, f64, f64)>,
-    font: Option<KrillaFont>,
-    font_scan: Option<(&LazyFont, &str)>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    layer_filter: Option<&std::collections::HashSet<String>>,
+    ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
-    plot: Option<&Plot>,
 ) -> Result<PdfPageInfo, String> {
+    let PdfPageRenderCtx {
+        doc,
+        parent_path,
+        prepared,
+        label,
+        theme,
+        ctb,
+        bbox_opt,
+        font,
+        font_scan,
+        coord_grid,
+        revcloud_boxes,
+        layer_filter,
+        plot,
+    } = ctx;
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -1526,13 +1555,15 @@ fn render_prepared_into_pdf_doc<'a>(
 
     let (drawn, text_drawn) = {
         let mut emitter = PdfEmitter::new(
-            &ir,
-            &lut,
-            vp,
+            PdfEmitterInit {
+                ir: &ir,
+                lut: &lut,
+                vp,
+                font,
+                font_metrics: font_scan.map(|(f, _)| f),
+                base_lw,
+            },
             &mut surface,
-            font,
-            font_scan.map(|(f, _)| f),
-            base_lw,
             layers,
             plot,
         );
@@ -1625,47 +1656,20 @@ pub fn export_pdf_impl(
     ctb_path: Option<&str>,
     coord_grid: bool,
 ) -> Result<PdfExportOutcome, String> {
-    export_pdf_impl_with_layers(
-        path_str,
-        out_path_str,
-        layout_arg,
+    export_pdf(&PdfExportOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
-        theme_str,
+        theme: theme_str,
         bbox_opt,
         font_path,
         ctb_path,
         coord_grid,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn export_pdf_impl_with_layers(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme_str: &str,
-    bbox_opt: Option<(f64, f64, f64, f64)>,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    layers: Option<&[String]>,
-) -> Result<PdfExportOutcome, String> {
-    export_pdf_options(
-        path_str,
-        out_path_str,
-        layout_arg,
-        auto_rotate,
-        theme_str,
-        bbox_opt,
-        font_path,
-        ctb_path,
-        coord_grid,
-        layers,
-        false,
-        None,
-    )
+        layers: None,
+        physical: false,
+        stb_layers: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1683,6 +1687,38 @@ pub fn export_pdf_options(
     physical: bool,
     stb_layers: Option<&str>,
 ) -> Result<PdfExportOutcome, String> {
+    export_pdf(&PdfExportOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
+        auto_rotate,
+        theme: theme_str,
+        bbox_opt,
+        font_path,
+        ctb_path,
+        coord_grid,
+        layers,
+        physical,
+        stb_layers,
+    })
+}
+
+/// Unified vector PDF exporter backed by [`PdfExportOpts`].
+pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, String> {
+    let PdfExportOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
+        auto_rotate,
+        theme: theme_str,
+        bbox_opt,
+        font_path,
+        ctb_path,
+        coord_grid,
+        layers,
+        physical,
+        stb_layers,
+    } = *pdf_opts;
     crate::error_classify::validate_theme(theme_str)?;
     if physical
         && (bbox_opt.is_some()
@@ -1797,21 +1833,24 @@ pub fn export_pdf_options(
             )?;
             let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
-                &doc,
-                path,
-                &prepared,
-                &decoded,
-                theme,
-                ctb.as_ref(),
-                None,
-                font.clone(),
-                font_scan,
-                coord_grid,
-                &[],
-                layer_filter.as_ref(),
+                PdfPageRenderCtx {
+                    doc: &doc,
+                    parent_path: path,
+                    prepared: &prepared,
+                    label: &decoded,
+                    theme,
+                    ctb: ctb.as_ref(),
+                    bbox_opt: None,
+                    font: font.clone(),
+                    font_scan,
+                    coord_grid,
+                    revcloud_boxes: &[],
+                    layer_filter: layer_filter.as_ref(),
+                    plot: plot.as_ref(),
+                },
                 &mut pdf_layers,
-                plot.as_ref(),
-            ).map_err(|e| format!("PDF layout {decoded:?}: {e}"))?;
+            )
+            .map_err(|e| format!("PDF layout {decoded:?}: {e}"))?;
             pages.push(info);
         }
         if pages.is_empty() {
@@ -1826,20 +1865,22 @@ pub fn export_pdf_options(
         let label = prepared.decoded_layout.clone();
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
-            &doc,
-            path,
-            &prepared,
-            &label,
-            theme,
-            ctb.as_ref(),
-            bbox_opt,
-            font,
-            font_scan,
-            coord_grid,
-            &[],
-            layer_filter.as_ref(),
+            PdfPageRenderCtx {
+                doc: &doc,
+                parent_path: path,
+                prepared: &prepared,
+                label: &label,
+                theme,
+                ctb: ctb.as_ref(),
+                bbox_opt,
+                font,
+                font_scan,
+                coord_grid,
+                revcloud_boxes: &[],
+                layer_filter: layer_filter.as_ref(),
+                plot: plot.as_ref(),
+            },
             &mut pdf_layers,
-            plot.as_ref(),
         )?;
         pages.push(info);
     }
@@ -1967,20 +2008,22 @@ pub fn export_pdf_frames(
     for (label, bbox) in frames {
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
-            &doc,
-            path,
-            &prepared,
-            label,
-            theme,
-            ctb.as_ref(),
-            Some(*bbox),
-            font.clone(),
-            font_scan,
-            false,
-            &[],
-            None,
+            PdfPageRenderCtx {
+                doc: &doc,
+                parent_path: path,
+                prepared: &prepared,
+                label,
+                theme,
+                ctb: ctb.as_ref(),
+                bbox_opt: Some(*bbox),
+                font: font.clone(),
+                font_scan,
+                coord_grid: false,
+                revcloud_boxes: &[],
+                layer_filter: None,
+                plot: None,
+            },
             &mut pdf_layers,
-            None,
         )?;
         pages.push(info);
     }
@@ -2066,20 +2109,22 @@ pub fn export_diff_redline_pdf(
     let mut pdf_layers = Layers::new(false);
     let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,
-        &doc,
-        path,
-        &prepared,
-        "DIFF_REDLINE",
-        theme,
-        None,
-        None,
-        font,
-        font_scan,
-        false,
-        revcloud_boxes,
-        None,
+        PdfPageRenderCtx {
+            doc: &doc,
+            parent_path: path,
+            prepared: &prepared,
+            label: "DIFF_REDLINE",
+            theme,
+            ctb: None,
+            bbox_opt: None,
+            font,
+            font_scan,
+            coord_grid: false,
+            revcloud_boxes,
+            layer_filter: None,
+            plot: None,
+        },
         &mut pdf_layers,
-        None,
     )?;
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
@@ -2143,18 +2188,21 @@ mod tests {
         doc.add_entity(EntityType::Line(l2)).unwrap();
         DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
 
-        let res = export_pdf_impl_with_layers(
-            dxf_p.to_str().unwrap(),
-            pdf_p.to_str().unwrap(),
-            "Model",
-            false,
-            "color",
-            None,
-            None,
-            None,
-            false,
-            Some(&["A-WALL".into(), "A-AXIS".into()]),
-        )
+        let layers_list = vec!["A-WALL".into(), "A-AXIS".into()];
+        let res = export_pdf(&PdfExportOpts {
+            path: dxf_p.to_str().unwrap(),
+            out_path: pdf_p.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: Some(&layers_list),
+            physical: false,
+            stb_layers: None,
+        })
         .unwrap();
         assert!(res.ok && res.total_pages == 1);
 

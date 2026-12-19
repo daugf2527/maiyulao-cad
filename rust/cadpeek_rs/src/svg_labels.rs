@@ -1,13 +1,13 @@
 //! Pure-Rust Pixel-Space Label Box Exporter (`--labels-json`) and
-//! Layer-Grouped Vector SVG Exporter (`export_svg_rs`).
+//! Layer-Grouped Vector SVG Exporter (`export_svg`).
 //!
 //! Powered directly by the single unified `RichSceneIR` frontend (`rich_ir::normalize`) —
 //! zero duplicated CAD entity walkers, automatically inheriting `SORTENTSTABLE` draw order,
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
 use crate::render::{
-    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector, PaletteLut,
-    ThemeMode,
+    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector,
+    LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -41,7 +41,7 @@ pub struct PixelLabelItem {
     pub height_px: f64,
 }
 
-/// Outcome returned by [`export_labels_json_rs`].
+/// Outcome returned by [`export_labels_json`].
 #[derive(Serialize, Clone, Debug)]
 pub struct LabelsExportOutcome {
     pub ok: bool,
@@ -53,7 +53,7 @@ pub struct LabelsExportOutcome {
     pub labels: Vec<PixelLabelItem>,
 }
 
-/// Outcome returned by [`export_svg_rs`].
+/// Outcome returned by [`export_svg`].
 #[derive(Serialize, Clone, Debug)]
 pub struct SvgExportOutcome {
     pub ok: bool,
@@ -264,6 +264,67 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 // 1. Pixel-Space Label Box Exporter (consumes `RichSceneIR`)
 // ---------------------------------------------------------------------------
 
+/// Strongly-typed options for vector SVG export ([`export_svg`]).
+#[derive(Clone, Copy)]
+pub struct SvgExportOpts<'a> {
+    pub path: &'a str,
+    pub out_svg_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub ctb_path: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+}
+
+/// Strongly-typed options for pixel-space label JSON export ([`export_labels_json`]).
+#[derive(Clone, Copy)]
+pub struct SvgLabelOpts<'a> {
+    pub path: &'a str,
+    pub out_json_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub rendered_width: u32,
+    pub rendered_height: u32,
+    pub rendered_bbox: [f64; 4],
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+/// Internal options for exporting labels directly from an already-built `RichSceneIR`.
+pub(crate) struct LabelSceneExportOpts<'a> {
+    pub(crate) out_json_path: &'a str,
+    pub(crate) ir: &'a RichSceneIR,
+    pub(crate) vp: SvgViewport,
+    pub(crate) rendered_dims: (u32, u32),
+    pub(crate) rendered_bbox: [f64; 4],
+    pub(crate) font: Option<Arc<Font>>,
+    pub(crate) shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+    pub(crate) allow_overwrite: bool,
+}
+
+struct LabelCandidate<'a> {
+    text: String,
+    etype: &'a str,
+    layer: String,
+    handle: Option<String>,
+    anchor_world: [f64; 2],
+    screen_box: (f64, f64, f64, f64),
+    height_world: f64,
+    clip_id: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct SvgFillStyle {
+    rgb: (u8, u8, u8),
+    alpha_u8: u8,
+    fill_rule: RichFillRule,
+}
+
 struct LabelMeasurer<'a> {
     vp: &'a SvgViewport,
     shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
@@ -272,20 +333,22 @@ struct LabelMeasurer<'a> {
 }
 
 impl<'a> LabelMeasurer<'a> {
-    #[allow(clippy::too_many_arguments)]
     fn measure_line_screen_bbox(
         &mut self,
-        primary_font: &str,
-        big_font: &str,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
+        placement: &TextPlacement<'_>,
     ) -> Option<(f64, f64, f64, f64)> {
+        let TextPlacement {
+            text,
+            anchor_world: [wx, wy],
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            primary_font,
+            big_font,
+            ..
+        } = *placement;
         if text.is_empty() {
             return None;
         }
@@ -448,19 +511,21 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_item(
         &self,
-        text: String,
-        etype: &str,
-        layer: String,
-        handle: Option<String>,
-        anchor_world: [f64; 2],
-        screen_box: (f64, f64, f64, f64),
-        height_world: f64,
+        cand: LabelCandidate<'_>,
         clipper: &LabelClipper<'_>,
-        clip_id: Option<u32>,
     ) -> Option<PixelLabelItem> {
+        let LabelCandidate {
+            text,
+            etype,
+            layer,
+            handle,
+            anchor_world,
+            screen_box,
+            height_world,
+            clip_id,
+        } = cand;
         if text.is_empty() {
             return None;
         }
@@ -628,49 +693,22 @@ pub(crate) fn check_labels_out_writable(
     Ok(())
 }
 
-/// Export pixel-space bounding boxes for every visible text/annotation intersecting a rendered image.
-#[allow(clippy::too_many_arguments)]
-pub fn export_labels_json_rs(
-    path_str: &str,
-    out_json_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    rendered_width: u32,
-    rendered_height: u32,
-    rendered_bbox: [f64; 4],
-) -> Result<LabelsExportOutcome, String> {
-    export_labels_json_with_opts_rs(
-        path_str,
+/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
+/// layer filter, TTF font, and SHX directory as `render::render_scene`.
+pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportOutcome, String> {
+    let SvgLabelOpts {
+        path: path_str,
         out_json_path,
-        layout_arg,
+        layout: layout_arg,
         auto_rotate,
         bbox_override,
         rendered_width,
         rendered_height,
         rendered_bbox,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
-/// layer filter, TTF font, and SHX directory as `render_file_with_labels` (Issues #6.25, #6.26).
-#[allow(clippy::too_many_arguments)]
-pub fn export_labels_json_with_opts_rs(
-    path_str: &str,
-    out_json_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    rendered_width: u32,
-    rendered_height: u32,
-    rendered_bbox: [f64; 4],
-    layers: Option<&[String]>,
-    font_path: Option<&str>,
-    shx_dir: Option<&str>,
-) -> Result<LabelsExportOutcome, String> {
+        layers,
+        font_path,
+        shx_dir,
+    } = *label_opts;
     if rendered_width == 0 || rendered_height == 0 {
         return Err("InvalidDimensions: rendered_width and rendered_height must be > 0".to_string());
     }
@@ -725,49 +763,31 @@ pub fn export_labels_json_with_opts_rs(
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
-    export_labels_from_scene(
+    export_labels_from_scene_opts(LabelSceneExportOpts {
         out_json_path,
-        &ir,
+        ir: &ir,
         vp,
-        (vp.width, vp.height),
-        scene_bbox,
+        rendered_dims: (vp.width, vp.height),
+        rendered_bbox: scene_bbox,
         font,
-        cached_shx_registry(shx_dir.map(Path::new)),
-    )
+        shx_registry: cached_shx_registry(shx_dir.map(Path::new)),
+        allow_overwrite: false,
+    })
 }
 
-pub(crate) fn export_labels_from_scene(
-    out_json_path: &str,
-    ir: &RichSceneIR,
-    vp: SvgViewport,
-    rendered_dims: (u32, u32),
-    rendered_bbox: [f64; 4],
-    font: Option<Arc<Font>>,
-    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+pub(crate) fn export_labels_from_scene_opts(
+    opts: LabelSceneExportOpts<'_>,
 ) -> Result<LabelsExportOutcome, String> {
-    export_labels_from_scene_with_overwrite(
+    let LabelSceneExportOpts {
         out_json_path,
         ir,
         vp,
-        rendered_dims,
+        rendered_dims: (rendered_width, rendered_height),
         rendered_bbox,
         font,
         shx_registry,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn export_labels_from_scene_with_overwrite(
-    out_json_path: &str,
-    ir: &RichSceneIR,
-    vp: SvgViewport,
-    (rendered_width, rendered_height): (u32, u32),
-    rendered_bbox: [f64; 4],
-    font: Option<Arc<Font>>,
-    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
-    allow_overwrite: bool,
-) -> Result<LabelsExportOutcome, String> {
+        allow_overwrite,
+    } = opts;
     let mut measurer = LabelMeasurer {
         vp: &vp,
         shx_registry,
@@ -796,15 +816,17 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
         if let Some((_, g)) = pending {
             if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
                 if let Some(item) = measurer.build_item(
-                    g.text,
-                    g.etype,
-                    g.layer,
-                    g.handle,
-                    g.anchor_world,
-                    g.box_acc,
-                    g.height_world,
+                    LabelCandidate {
+                        text: g.text,
+                        etype: g.etype,
+                        layer: g.layer,
+                        handle: g.handle,
+                        anchor_world: g.anchor_world,
+                        screen_box: g.box_acc,
+                        height_world: g.height_world,
+                        clip_id: g.clip_id,
+                    },
                     &clipper,
-                    g.clip_id,
                 ) {
                     out.push(item);
                 }
@@ -820,12 +842,6 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
             text,
             anchor_world,
             height_world,
-            width_factor,
-            rotation_rad,
-            align_x,
-            align_y,
-            primary_font,
-            big_font,
             etype,
             handle,
             is_label,
@@ -844,18 +860,8 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
             flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
-        let Some(sb) = measurer.measure_line_screen_bbox(
-            primary_font,
-            big_font,
-            text,
-            anchor_world[0],
-            anchor_world[1],
-            *height_world,
-            *rotation_rad,
-            *width_factor,
-            *align_x,
-            *align_y,
-        ) else {
+        let placement = TextPlacement::from_rich(pt_data.as_ref());
+        let Some(sb) = measurer.measure_line_screen_bbox(&placement) else {
             continue;
         };
 
@@ -887,20 +893,20 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
                     },
                 ));
             }
-        } else {
-            if let Some(item) = measurer.build_item(
-                text.clone(),
+        } else if let Some(item) = measurer.build_item(
+            LabelCandidate {
+                text: text.clone(),
                 etype,
                 layer,
-                handle.clone(),
-                *anchor_world,
-                sb,
-                *height_world,
-                &clipper,
-                *clip_id,
-            ) {
-                raw_items.push(item);
-            }
+                handle: handle.clone(),
+                anchor_world: *anchor_world,
+                screen_box: sb,
+                height_world: *height_world,
+                clip_id: *clip_id,
+            },
+            &clipper,
+        ) {
+            raw_items.push(item);
         }
     }
     flush_group(active_group.take(), &measurer, &mut raw_items);
@@ -1178,17 +1184,17 @@ impl<'a> SvgEmitter<'a> {
         if force_solid {
             return None;
         }
-        resolve_linetype_dash_vector(
-            &self.ir.linetypes,
-            style.linetype_name.as_str(),
-            style.world_lt_scale(),
-            self.vp.scale,
-            1.0,
-            0.0,
-            self.ir.paper_space_linetype_scaling,
-            self.ir.measurement_metric,
-            1.0,
-        )
+        resolve_linetype_dash_vector(&LinetypeScaleCtx {
+            linetypes: &self.ir.linetypes,
+            lt_lower: style.linetype_name.as_str(),
+            world_lt_scale: style.world_lt_scale(),
+            pt_per_world_unit: self.vp.scale,
+            stroke_width_pt: 1.0,
+            path_len_pt: 0.0,
+            paper_space_linetype_scaling: self.ir.paper_space_linetype_scaling,
+            measurement_metric: self.ir.measurement_metric,
+            fallback_scale: 1.0,
+        })
     }
 
     fn clip_attr(&self, clip_id: Option<u32>, override_clip: Option<&str>) -> String {
@@ -1201,18 +1207,20 @@ impl<'a> SvgEmitter<'a> {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_polyline(
         &mut self,
         layer: &str,
         pts: &[[f64; 2]],
         closed: bool,
-        rgb: (u8, u8, u8),
-        lw_mul: f32,
-        dash: Option<&[f32]>,
-        alpha_u8: u8,
+        style: &StrokeStyle<'_>,
         clip_id: Option<u32>,
     ) {
+        let StrokeStyle {
+            rgb,
+            alpha: alpha_u8,
+            width: lw_mul,
+            dash,
+        } = *style;
         if pts.len() < 2 {
             return;
         }
@@ -1282,18 +1290,20 @@ impl<'a> SvgEmitter<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_segments(
         &mut self,
         layer: &str,
         segments: &[([f64; 2], [f64; 2])],
         hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        rgb: (u8, u8, u8),
-        lw_mul: f32,
-        dash: Option<&[f32]>,
-        alpha_u8: u8,
+        style: &StrokeStyle<'_>,
         clip_id: Option<u32>,
     ) {
+        let StrokeStyle {
+            rgb,
+            alpha: alpha_u8,
+            width: lw_mul,
+            dash,
+        } = *style;
         if segments.is_empty() {
             return;
         }
@@ -1374,16 +1384,18 @@ impl<'a> SvgEmitter<'a> {
         self.elements_written += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_filled_contours(
         &mut self,
         layer: &str,
         contours: &[Vec<[f64; 2]>],
-        rgb: (u8, u8, u8),
-        alpha_u8: u8,
-        fill_rule: RichFillRule,
+        fill: SvgFillStyle,
         clip_id: Option<u32>,
     ) {
+        let SvgFillStyle {
+            rgb,
+            alpha_u8,
+            fill_rule,
+        } = fill;
         let mut d = String::new();
         let mut any = false;
         let wf = self.vp.width as f64;
@@ -1451,22 +1463,25 @@ impl<'a> SvgEmitter<'a> {
         self.elements_written += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_text(
         &mut self,
         layer: &str,
         etype: &str,
-        text: &str,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        width_factor: f64,
-        rot_rad: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_id: Option<u32>,
     ) {
+        let TextPlacement {
+            text,
+            anchor_world,
+            height_world,
+            width_factor,
+            rot_rad,
+            align_x,
+            align_y,
+            underlined,
+            ..
+        } = *placement;
         if text.is_empty() {
             return;
         }
@@ -1587,10 +1602,12 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         pts,
                         *closed,
-                        rgb,
-                        eff_lw,
-                        dash.as_deref(),
-                        style.alpha,
+                        &StrokeStyle {
+                            rgb,
+                            alpha: style.alpha,
+                            width: eff_lw,
+                            dash: dash.as_deref(),
+                        },
                         *clip_id,
                     );
                 }
@@ -1680,10 +1697,12 @@ impl<'a> SvgEmitter<'a> {
                             layer,
                             &pts,
                             closed_ring,
-                            rgb,
-                            base_lw * *width_mul,
-                            dash.as_deref(),
-                            style.alpha,
+                            &StrokeStyle {
+                                rgb,
+                                alpha: style.alpha,
+                                width: base_lw * *width_mul,
+                                dash: dash.as_deref(),
+                            },
                             *clip_id,
                         );
                     }
@@ -1703,10 +1722,12 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         segments,
                         hatch_clip_loops.as_ref(),
-                        rgb,
-                        base_lw * *width_mul,
-                        dash.as_deref(),
-                        style.alpha,
+                        &StrokeStyle {
+                            rgb,
+                            alpha: style.alpha,
+                            width: base_lw * *width_mul,
+                            dash: dash.as_deref(),
+                        },
                         *clip_id,
                     );
                 }
@@ -1724,7 +1745,16 @@ impl<'a> SvgEmitter<'a> {
                         self.lut.resolve_resolved(style.color)
                     };
                     let alpha = alpha_override.unwrap_or(style.alpha);
-                    self.emit_filled_contours(layer, contours, rgb, alpha, *fill_rule, *clip_id);
+                    self.emit_filled_contours(
+                        layer,
+                        contours,
+                        SvgFillStyle {
+                            rgb,
+                            alpha_u8: alpha,
+                            fill_rule: *fill_rule,
+                        },
+                        *clip_id,
+                    );
                 }
                 RichPrimitive::WipeoutMask {
                     polygon, clip_id, ..
@@ -1732,64 +1762,42 @@ impl<'a> SvgEmitter<'a> {
                     self.emit_filled_contours(
                         layer,
                         std::slice::from_ref(polygon),
-                        bg_rgb,
-                        255,
-                        RichFillRule::EvenOdd,
+                        SvgFillStyle {
+                            rgb: bg_rgb,
+                            alpha_u8: 255,
+                            fill_rule: RichFillRule::EvenOdd,
+                        },
                         *clip_id,
                     );
                 }
                 RichPrimitive::PointMarker { pos, clip_id, .. } => {
                     let rgb = self.lut.resolve_resolved(style.color);
                     let d = 1.6 / self.vp.scale.max(1e-9);
+                    let pt_style = StrokeStyle {
+                        rgb,
+                        alpha: style.alpha,
+                        width: 0.75,
+                        dash: None,
+                    };
                     self.emit_polyline(
                         layer,
                         &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
                         false,
-                        rgb,
-                        0.75,
-                        None,
-                        style.alpha,
+                        &pt_style,
                         *clip_id,
                     );
                     self.emit_polyline(
                         layer,
                         &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
                         false,
-                        rgb,
-                        0.75,
-                        None,
-                        style.alpha,
+                        &pt_style,
                         *clip_id,
                     );
                 }
                 RichPrimitive::PositionedText(pt_data) => {
-                    let crate::rich_ir::PositionedTextData {
-                        text,
-                        anchor_world,
-                        height_world,
-                        rotation_rad,
-                        align_x,
-                        align_y,
-                        underlined,
-                        etype,
-                        clip_id,
-                        ..
-                    } = pt_data.as_ref();
                     let rgb = self.lut.resolve_resolved(style.color);
-                    self.emit_text(
-                        layer,
-                        etype,
-                        text,
-                        *anchor_world,
-                        *height_world,
-                        pt_data.width_factor,
-                        *rotation_rad,
-                        *align_x,
-                        *align_y,
-                        *underlined,
-                        rgb,
-                        *clip_id,
-                    );
+                    let placement = TextPlacement::from_rich(pt_data.as_ref());
+                    self.emit_text(layer, pt_data.etype, &placement, rgb, pt_data.clip_id);
                 }
                 RichPrimitive::RasterQuad(_) => {}
             }
@@ -1797,50 +1805,7 @@ impl<'a> SvgEmitter<'a> {
     }
 }
 
-/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_rs(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-) -> Result<SvgExportOutcome, String> {
-    export_svg_with_layers(
-        path_str,
-        out_svg_path,
-        layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        ctb_path,
-        None,
-    )
-}
-
-/// Export a CAD drawing (or cropped region) as a layer-grouped vector SVG with optional layer filter.
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_with_layers(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-    layers: Option<&[String]>,
-) -> Result<SvgExportOutcome, String> {
-    export_svg_with_font(
-        path_str, out_svg_path, layout_arg, auto_rotate, theme, bbox_override, max_px, ctb_path,
-        layers, None,
-    )
-}
-
+/// Compatibility shim forwarding to [`export_svg`] for `command_dispatch`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_svg_with_font(
     path_str: &str,
@@ -1854,6 +1819,34 @@ pub fn export_svg_with_font(
     layers: Option<&[String]>,
     font_path: Option<&str>,
 ) -> Result<SvgExportOutcome, String> {
+    export_svg(&SvgExportOpts {
+        path: path_str,
+        out_svg_path,
+        layout: layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        ctb_path,
+        layers,
+        font_path,
+    })
+}
+
+/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
+pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, String> {
+    let SvgExportOpts {
+        path: path_str,
+        out_svg_path,
+        layout: layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        ctb_path,
+        layers,
+        font_path,
+    } = *svg_opts;
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -2145,16 +2138,19 @@ mod tests {
         )
         .unwrap();
 
-        let labels_out = export_labels_json_rs(
-            dxf_path.to_str().unwrap(),
-            json_path.to_str().unwrap(),
-            "Model",
-            false,
-            Some(crop_box),
-            render_out.width,
-            render_out.height,
-            render_out.bbox,
-        )
+        let labels_out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some(crop_box),
+            rendered_width: render_out.width,
+            rendered_height: render_out.height,
+            rendered_bbox: render_out.bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
         .unwrap();
 
         assert!(labels_out.ok);
@@ -2233,16 +2229,18 @@ mod tests {
 
         DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
 
-        let outcome = export_svg_rs(
-            dxf_path.to_str().unwrap(),
-            svg_path.to_str().unwrap(),
-            "Model",
-            false,
-            "color",
-            None,
-            800,
-            None,
-        )
+        let outcome = export_svg(&SvgExportOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_svg_path: svg_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 800,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+        })
         .unwrap();
 
         assert!(outcome.ok);
@@ -2329,16 +2327,19 @@ mod tests {
         )
         .unwrap();
 
-        let labels_out = export_labels_json_rs(
-            dxf_path.to_str().unwrap(),
-            json_path.to_str().unwrap(),
-            "Model",
-            false,
-            Some(crop_box),
-            render_out.width,
-            render_out.height,
-            render_out.bbox,
-        )
+        let labels_out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some(crop_box),
+            rendered_width: render_out.width,
+            rendered_height: render_out.height,
+            rendered_bbox: render_out.bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
         .unwrap();
 
         let (font_bytes, font_idx) = crate::render::load_font_bytes(None).expect("system CJK font");

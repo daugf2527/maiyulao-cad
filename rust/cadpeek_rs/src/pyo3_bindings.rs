@@ -7,6 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::error_classify::{CadError, CadErrorCode};
 use crate::*;
 
 // Do not configure or implicitly initialize the embedding application's global
@@ -66,19 +67,32 @@ fn compute(
     })
 }
 
-fn map_err(e: String) -> PyErr {
-    let classified = crate::error_classify::classify_error_message(&e);
-    if classified.code == "FILE_NOT_FOUND" {
-        PyFileNotFoundError::new_err(e)
-    } else if classified.code.starts_with("INVALID_")
-        || classified.code == "EMPTY_DRAWING"
-        || classified.code == "UNSUPPORTED_FORMAT"
-        || e.starts_with("Layout '")
-    {
-        PyValueError::new_err(e)
-    } else {
-        PyRuntimeError::new_err(e)
+fn compute_typed(
+    py: Python<'_>,
+    run: impl FnOnce() -> Result<String, CadError> + Send,
+) -> Result<String, CadError> {
+    py.detach(move || {
+        check_process().map_err(CadError::runtime)?;
+        let pool = python_pool().map_err(CadError::runtime)?;
+        let context = crate::mcp_stdio::RequestContext::capture();
+        pool.install(move || context.run(run))
+    })
+}
+
+fn map_cad_err(err: CadError) -> PyErr {
+    let msg = err.to_string();
+    match err.code() {
+        CadErrorCode::FileNotFound => PyFileNotFoundError::new_err(msg),
+        CadErrorCode::InvalidBBox
+        | CadErrorCode::InvalidArgs
+        | CadErrorCode::EmptyDrawing
+        | CadErrorCode::UnsupportedFormat => PyValueError::new_err(msg),
+        _ => PyRuntimeError::new_err(msg),
     }
+}
+
+fn map_err(e: String) -> PyErr {
+    map_cad_err(CadError::from_message(&e))
 }
 
 // ---------------------------------------------------------------------------
@@ -106,11 +120,11 @@ fn build_git_head() -> &'static str {
 
 #[pyfunction]
 fn probe_file(py: Python<'_>, path: String) -> PyResult<String> {
-    let out = compute(py, || {
-        let (_doc, probe) = load_cad_doc(Path::new(&path))?;
-        serde_json::to_string(&probe).map_err(|e| e.to_string())
+    let out = compute_typed(py, || {
+        let (_doc, probe) = doc_loader::load_cad_doc_typed(Path::new(&path))?;
+        serde_json::to_string(&probe).map_err(|e| CadError::runtime(e.to_string()))
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]
@@ -123,13 +137,13 @@ fn inspect_file(
     include_occluded: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let (s, vis) =
             command_dispatch::pyo3_inspect_json(&path, &layout_owned, auto_rotate, include_occluded)?;
         maybe_trim_heap(vis);
         Ok(s)
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]
@@ -150,10 +164,10 @@ fn stats_file(
     source: Option<String>,
 ) -> PyResult<String> {
     if let Some(bb) = region_bbox {
-        crate::error_classify::validate_region_bbox(bb).map_err(map_err)?;
+        crate::error_classify::validate_region_bbox_typed(bb).map_err(map_cad_err)?;
     }
     let layout_owned = layout.to_string();
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let (s, vis) = command_dispatch::pyo3_stats_json(&command_dispatch::Pyo3StatsOpts {
             path: &path,
             layout: &layout_owned,
@@ -170,7 +184,7 @@ fn stats_file(
         maybe_trim_heap(vis);
         Ok(s)
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]
@@ -205,19 +219,25 @@ fn render_file(
     let theme_owned = theme.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            render::render_file_ex(
-                &path,
-                &out_path,
-                &layout_owned,
+            render::render_scene(&render::RenderSceneOpts {
+                path: &path,
+                out_path: &out_path,
+                layout: &layout_owned,
                 auto_rotate,
-                &theme_owned,
-                bbox,
+                theme: &theme_owned,
+                bbox_override: bbox,
                 max_px,
                 max_kb,
-                font_path.as_deref(),
-                ctb_path.as_deref(),
+                font_path: font_path.as_deref(),
+                ctb_path: ctb_path.as_deref(),
                 coord_grid,
-            )
+                revcloud_boxes: &[],
+                shx_dir: None,
+                layers: None,
+                labels_path: None,
+                allow_labels_overwrite: false,
+            })
+            .map(|(outcome, _)| outcome)
         }));
         match res {
             Err(_) => Err("Rust renderer panicked safely inside catch_unwind".to_string()),
@@ -253,20 +273,20 @@ fn export_pdf_file(
     let theme_owned = theme.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            pdf_export::export_pdf_options(
-                &path,
-                &out_path,
-                &layout_owned,
+            pdf_export::export_pdf(&pdf_export::PdfExportOpts {
+                path: &path,
+                out_path: &out_path,
+                layout: &layout_owned,
                 auto_rotate,
-                &theme_owned,
-                bbox,
-                font_path.as_deref(),
-                ctb_path.as_deref(),
+                theme: &theme_owned,
+                bbox_opt: bbox,
+                font_path: font_path.as_deref(),
+                ctb_path: ctb_path.as_deref(),
                 coord_grid,
-                None,
-                plot,
-                stb_layers.as_deref(),
-            )
+                layers: None,
+                physical: plot,
+                stb_layers: stb_layers.as_deref(),
+            })
         }));
         match res {
             Err(_) => Err("Rust PDF exporter panicked safely inside catch_unwind".to_string()),
@@ -327,16 +347,18 @@ fn audit_file(
     gap_tol: Option<f64>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_audit_json(&path, &layout_owned, auto_rotate, gap_tol)
         }));
         match res {
-            Err(_) => Err("Rust audit panicked safely inside catch_unwind".to_string()),
-            Ok(result) => result.map_err(String::from),
+            Err(_) => Err(CadError::runtime(
+                "Rust audit panicked safely inside catch_unwind",
+            )),
+            Ok(result) => result,
         }
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]
@@ -744,16 +766,18 @@ fn export_svg_json(
     let theme_owned = theme.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            svg_labels::export_svg_rs(
-                &path,
-                &out_path,
-                &layout_owned,
+            svg_labels::export_svg(&svg_labels::SvgExportOpts {
+                path: &path,
+                out_svg_path: &out_path,
+                layout: &layout_owned,
                 auto_rotate,
-                &theme_owned,
-                bbox,
+                theme: &theme_owned,
+                bbox_override: bbox,
                 max_px,
-                ctb_path.as_deref(),
-            )
+                ctb_path: ctb_path.as_deref(),
+                layers: None,
+                font_path: None,
+            })
         }));
         match res {
             Err(_) => Err("Rust export_svg panicked safely inside catch_unwind".to_string()),
@@ -782,14 +806,16 @@ fn export_labels_json(
     shx_dir: Option<String>,
 ) -> PyResult<String> {
     if rendered_width == 0 || rendered_height == 0 {
-        return Err(map_err(
-            "InvalidArgs: rendered_width and rendered_height must be > 0".to_string(),
-        ));
+        return Err(map_cad_err(CadError::invalid_args(
+            "rendered_width and rendered_height must be > 0",
+        )));
     }
-    let rb = crate::error_classify::validate_region_bbox(rendered_bbox).map_err(map_err)?;
+    let rb = crate::error_classify::validate_region_bbox_typed(rendered_bbox)
+        .map_err(map_cad_err)?;
     let validated_bb = match bbox {
         Some(b) => {
-            let arr = crate::error_classify::validate_region_bbox(b).map_err(map_err)?;
+            let arr = crate::error_classify::validate_region_bbox_typed(b)
+                .map_err(map_cad_err)?;
             Some((arr[0], arr[1], arr[2], arr[3]))
         }
         None => None,
@@ -797,19 +823,19 @@ fn export_labels_json(
     let layout_owned = layout.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            svg_labels::export_labels_json_with_opts_rs(
-                &path,
-                &out_json_path,
-                &layout_owned,
+            svg_labels::export_labels_json(&svg_labels::SvgLabelOpts {
+                path: &path,
+                out_json_path: &out_json_path,
+                layout: &layout_owned,
                 auto_rotate,
-                validated_bb,
+                bbox_override: validated_bb,
                 rendered_width,
                 rendered_height,
-                rb,
-                layers.as_deref(),
-                font_path.as_deref(),
-                shx_dir.as_deref(),
-            )
+                rendered_bbox: rb,
+                layers: layers.as_deref(),
+                font_path: font_path.as_deref(),
+                shx_dir: shx_dir.as_deref(),
+            })
         }));
         match res {
             Err(_) => Err("Rust export_labels panicked safely inside catch_unwind".to_string()),
@@ -938,7 +964,7 @@ fn query_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let layer_vec = layers.unwrap_or_default();
     let type_vec = types.unwrap_or_default();
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_query_json(&command_dispatch::Pyo3QueryOpts {
                 path: &path,
@@ -961,11 +987,13 @@ fn query_file(
             })
         }));
         match res {
-            Err(_) => Err("Rust query_file panicked safely inside catch_unwind".to_string()),
-            Ok(result) => result.map_err(String::from),
+            Err(_) => Err(CadError::runtime(
+                "Rust query_file panicked safely inside catch_unwind",
+            )),
+            Ok(result) => result,
         }
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]
@@ -991,7 +1019,7 @@ fn block_instances_file(
     }
     let layout_owned = layout.to_string();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_block_instances_json(&command_dispatch::Pyo3BlockInstancesOpts {
                 path: &path,
@@ -1005,13 +1033,13 @@ fn block_instances_file(
             })
         }));
         match res {
-            Err(_) => {
-                Err("Rust block_instances_file panicked safely inside catch_unwind".to_string())
-            }
-            Ok(result) => result.map_err(String::from),
+            Err(_) => Err(CadError::runtime(
+                "Rust block_instances_file panicked safely inside catch_unwind",
+            )),
+            Ok(result) => result,
         }
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]

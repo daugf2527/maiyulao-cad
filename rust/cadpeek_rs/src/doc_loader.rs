@@ -22,6 +22,7 @@ use crate::{
     ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
     LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
 };
+use crate::error_classify::CadError;
 use crate::text_decode::*;
 use crate::geometry_core::*;
 use crate::dimensions_scale::*;
@@ -436,18 +437,23 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
     estimate_expanded_entities_with_clamped(doc).0
 }
 
-/// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
-pub fn check_expansion_budget(doc: &CadDocument) -> Result<u64, String> {
+/// Typed variant of [`check_expansion_budget`].
+pub fn check_expansion_budget_typed(doc: &CadDocument) -> Result<u64, CadError> {
     let est = estimate_expanded_entities(doc);
     let budget = max_expanded_entities();
     if budget > 0 && est > budget {
-        return Err(format!(
-            "ExpansionBudgetExceeded: block (INSERT/MINSERT) expansion would produce ~{est} entities, \
+        return Err(CadError::expansion_budget_exceeded(format!(
+            "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
              above the safety budget of {budget}; the file may be a nested-block bomb. \
              Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
-        ));
+        )));
     }
     Ok(est)
+}
+
+/// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
+pub fn check_expansion_budget(doc: &CadDocument) -> Result<u64, String> {
+    check_expansion_budget_typed(doc).map_err(String::from)
 }
 
 pub(crate) fn max_ole_bytes() -> usize {
@@ -457,8 +463,8 @@ pub(crate) fn max_ole_bytes() -> usize {
         .unwrap_or(DEFAULT_MAX_OLE_BYTES)
 }
 
-/// Fail fast when an embedded OLE2FRAME payload exceeds the safety byte budget.
-pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
+/// Typed variant of [`check_ole_budget`].
+pub fn check_ole_budget_typed(doc: &CadDocument) -> Result<(), CadError> {
     let limit = max_ole_bytes();
     if limit == 0 {
         return Ok(());
@@ -467,14 +473,19 @@ pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
         if let EntityType::Ole2Frame(ole) = e {
             let n = ole.encoded_payload().len();
             if n > limit {
-                return Err(format!(
-                    "ResourceLimitExceeded: OLE2FRAME payload size ({n} bytes) exceeds safety budget ({limit} bytes). \
+                return Err(CadError::resource_limit(format!(
+                    "OLE2FRAME payload size ({n} bytes) exceeds safety budget ({limit} bytes). \
                      Set MAIYULAO_CAD_MAX_OLE_BYTES to raise or 0 to disable."
-                ));
+                )));
             }
         }
     }
     Ok(())
+}
+
+/// Fail fast when an embedded OLE2FRAME payload exceeds the safety byte budget.
+pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
+    check_ole_budget_typed(doc).map_err(String::from)
 }
 
 /// Fast pre-flight scan of ASCII DXF files to block known upstream `acadrust-0.6.9` crashers /
@@ -532,11 +543,11 @@ impl DxfClassHeaderSpans {
 }
 
 #[cfg(test)]
-pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
+pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, CadError> {
     scan_dxf_preflight(path).map(|info| info.saw_geodata)
 }
 
-pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String> {
+pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, CadError> {
     use std::io::{BufRead, BufReader};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -552,13 +563,13 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
 
     const MAX_LTYPE_ELEMS: i64 = 100_000;
     const MAX_DXF_FILE_BYTES: u64 = 512 * 1024 * 1024;
-    let f = File::open(path).map_err(|e| format!("DxfReadError: {e}"))?;
+    let f = File::open(path).map_err(|e| CadError::dxf_read_error(format!("{e}")))?;
     if let Ok(meta) = f.metadata() {
         if meta.len() > MAX_DXF_FILE_BYTES {
-            return Err(format!(
-                "ResourceLimitExceeded: DXF file size ({} bytes) exceeds safety limit ({MAX_DXF_FILE_BYTES})",
+            return Err(CadError::resource_limit(format!(
+                "DXF file size ({} bytes) exceeds safety limit ({MAX_DXF_FILE_BYTES})",
                 meta.len()
-            ));
+            )));
         }
     }
 
@@ -753,14 +764,14 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
                 if cur_kind == "LTYPE" && code == 73 {
                     if let Ok(cnt) = val.parse::<i64>() {
                         if cnt < 0 {
-                            return Err(format!(
-                                "DxfReadError: invalid negative LTYPE element count (group 73 = {cnt})"
-                            ));
+                            return Err(CadError::dxf_read_error(format!(
+                                "invalid negative LTYPE element count (group 73 = {cnt})"
+                            )));
                         }
                         if cnt > MAX_LTYPE_ELEMS {
-                            return Err(format!(
-                                "ResourceLimitExceeded: declared LTYPE element count ({cnt}) exceeds safety limit ({MAX_LTYPE_ELEMS})"
-                            ));
+                            return Err(CadError::resource_limit(format!(
+                                "declared LTYPE element count ({cnt}) exceeds safety limit ({MAX_LTYPE_ELEMS})"
+                            )));
                         }
                     }
                 } else if cur_kind == "OLE2FRAME" {
@@ -768,17 +779,17 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
                         if code == 90 {
                             if let Ok(declared) = val.parse::<i64>() {
                                 if declared < 0 || (declared as usize) > ole_limit {
-                                    return Err(format!(
-                                        "ResourceLimitExceeded: OLE2FRAME declared data length ({declared}) exceeds safety budget ({ole_limit} bytes)"
-                                    ));
+                                    return Err(CadError::resource_limit(format!(
+                                        "OLE2FRAME declared data length ({declared}) exceeds safety budget ({ole_limit} bytes)"
+                                    )));
                                 }
                             }
                         } else if code == 310 {
                             cur_ole_bytes = cur_ole_bytes.saturating_add(val.len() / 2);
                             if cur_ole_bytes > ole_limit {
-                                return Err(format!(
-                                    "ResourceLimitExceeded: OLE2FRAME hex payload exceeds safety budget ({ole_limit} bytes)"
-                                ));
+                                return Err(CadError::resource_limit(format!(
+                                    "OLE2FRAME hex payload exceeds safety budget ({ole_limit} bytes)"
+                                )));
                             }
                         }
                     }
@@ -795,9 +806,9 @@ pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String
                         let is_dep_order_sentinel =
                             cur_kind.ends_with("DEPENDENCY") && cnt == i32::MAX as i64;
                         if cnt > MAX_ASSOC_COUNT && !is_dep_order_sentinel {
-                            return Err(format!(
-                                "ResourceLimitExceeded: {cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
-                            ));
+                            return Err(CadError::resource_limit(format!(
+                                "{cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
+                            )));
                         }
                     }
                 }
@@ -1117,13 +1128,17 @@ fn reconcile_block_record_owners(
 }
 
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
+    load_cad_doc_typed(path).map_err(String::from)
+}
+
+pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadError> {
     if !path.exists() {
-        return Err(format!("FileNotFound: {}", path.display()));
+        return Err(CadError::file_not_found(path.display().to_string()));
     }
     let (ver, mut header, size, dwg_magic_ok) = scan_file_header(path);
     let header_markers = scan_header_markers_via_hook(&header);
     if size == 0 {
-        return Err(format!("EmptyFile: {}", path.display()));
+        return Err(CadError::empty_drawing(path.display().to_string()));
     }
     let ext = path
         .extension()
@@ -1132,10 +1147,9 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         .unwrap_or_default();
 
     if ext == "dwg" && !dwg_magic_ok {
-        return Err(
-            "DwgReadError: unrecognized or encrypted DWG header (expected AC10xx signature)"
-                .to_string(),
-        );
+        return Err(CadError::dwg_read_error(
+            "unrecognized or encrypted DWG header (expected AC10xx signature)",
+        ));
     }
 
     let dxf_preflight = if ext == "dxf" {
@@ -1149,19 +1163,21 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
 
     let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
     let mut preserved_auxiliary_records = None;
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), CadError> {
         if ext == "dwg" {
             let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
             let opts = acadrust::io::dwg::DwgReadOptions::failsafe()
                 .with_max_decompressed_bytes(max_dwg_bytes);
-            let mut r = DwgReader::from_file_with_options(path, opts).map_err(|e| format!("{e}"))?;
-            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            let mut r = DwgReader::from_file_with_options(path, opts)
+                .map_err(|e| CadError::from_message(&format!("{e}")))?;
+            let out = r
+                .read_with_stats()
+                .map_err(|e| CadError::from_message(&format!("{e}")))?;
             if out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0 {
                 // Route damaged DWGs through `acadrust::io::recover::RecoverOutcome` so native
                 // conservative database repair fixes broken handles, owners, and tables.
-                let rec = acadrust::RecoverOutcome::from_read_outcome(out).map_err(|e| {
-                    format!("DwgRecoveryFailed: {e}")
-                })?;
+                let rec = acadrust::RecoverOutcome::from_read_outcome(out)
+                    .map_err(|e| CadError::dwg_recovery_failed(format!("{e}")))?;
                 let stats = &rec.stats;
                 if stats.stream_completed
                     && stats.record_stream_read
@@ -1194,12 +1210,14 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
             }
         } else if ext == "dxf" {
             let r = DxfReader::from_file(path)
-                .map_err(|e| format!("{e}"))?
+                .map_err(|e| CadError::from_message(&format!("{e}")))?
                 .with_configuration(DxfReaderConfiguration {
                     failsafe: true,
                     ..Default::default()
                 });
-            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            let out = r
+                .read_with_stats()
+                .map_err(|e| CadError::from_message(&format!("{e}")))?;
             if out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0 {
                 if let Ok(rec) = acadrust::RecoverOutcome::from_read_outcome(out) {
                     return Ok((
@@ -1209,7 +1227,9 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                         rec.stats.diagnostics.len(),
                     ));
                 }
-                return Err("DxfRecoveryFailed: no usable drawing data after recovery".to_string());
+                return Err(CadError::dxf_recovery_failed(
+                    "no usable drawing data after recovery",
+                ));
             }
             Ok((
                 out.document,
@@ -1218,12 +1238,16 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 out.stats.diagnostics.len(),
             ))
         } else {
-            Err(format!("Unsupported extension: .{ext}"))
+            Err(CadError::unsupported_format(format!(
+                "Unsupported extension: .{ext}"
+            )))
         }
     }));
 
     match res {
-        Err(_) => Err("acadrust panicked while reading CAD file".to_string()),
+        Err(_) => Err(CadError::upstream_panic(
+            "acadrust panicked while reading CAD file",
+        )),
         Ok(Err(e)) => Err(e),
         Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
             let unresolved_block_records =
@@ -1300,7 +1324,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                         let columns = table.rows.iter().map(|r| r.cells.len()).max()
                             .unwrap_or(0).max(table.columns.len());
                         if table.rows.len().saturating_mul(columns) > hatch_table::MAX_TABLE_LAYOUT_CELLS {
-                            return Err("ResourceLimitExceeded: table exceeds cell budget".into());
+                            return Err(CadError::resource_limit("table exceeds cell budget"));
                         }
                     }
                     EntityType::Unknown(u) => {
@@ -1330,11 +1354,11 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 estimate_expanded_entities_with_clamped(&doc);
             let budget = max_expanded_entities();
             if budget > 0 && est > budget {
-                return Err(format!(
-                    "ExpansionBudgetExceeded: block (INSERT/MINSERT) expansion would produce ~{est} entities, \
+                return Err(CadError::expansion_budget_exceeded(format!(
+                    "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
                      above the safety budget of {budget}; the file may be a nested-block bomb. \
                      Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
-                ));
+                )));
             }
             let mut probe = ProbeInfo {
                 version_code: ver,
@@ -1357,7 +1381,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 degenerate_entity_samples,
                 unresolved_block_records,
             });
-            check_ole_budget(&doc)?;
+            check_ole_budget_typed(&doc)?;
             if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
                 crate::maybe_trim_heap(60_000);
             }
@@ -1554,7 +1578,9 @@ pub fn clear_cad_doc_cache() {
 }
 
 pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
-    load_versioned_doc(path_str, None).map(|(doc, hit, _)| (doc, hit))
+    load_versioned_doc(path_str, None)
+        .map(|(doc, hit, _)| (doc, hit))
+        .map_err(String::from)
 }
 
 struct RequestSnapshot {
@@ -1610,14 +1636,14 @@ pub(crate) fn record_request_identity(
     path_str: &str,
     doc_id: &str,
     legacy_v1: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
         let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) else {
             return Ok(());
         };
         match &snapshot.identity {
             Some(known) if &*known.doc_id != doc_id => {
-                Err("InputChanged: drawing changed during request".into())
+                Err(CadError::input_changed("drawing changed during request"))
             }
             Some(_) => Ok(()),
             None => {
@@ -1694,14 +1720,14 @@ pub(crate) fn request_identity_pending(path_str: &str) -> bool {
 pub(crate) fn load_versioned_doc(
     path_str: &str,
     known: Option<FileVersion>,
-) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
+) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let scoped = REQUEST_SNAPSHOT.with_borrow(|slot| {
         slot.as_ref().filter(|s| s.path == path_str).map(|s| s.loaded.clone())
     });
     if let Some(Some((doc, version))) = scoped {
-        crate::cache_version::check_cancelled()?;
+        crate::cache_version::check_cancelled_typed()?;
         if !version.unchanged(Path::new(path_str)) {
-            return Err("InputChanged: drawing changed during request".into());
+            return Err(CadError::input_changed("drawing changed during request"));
         }
         return Ok((doc, true, version));
     }
@@ -1719,7 +1745,7 @@ pub(crate) fn load_versioned_doc(
 fn load_versioned_doc_inner(
     path_str: &str,
     known: Option<FileVersion>,
-) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
+) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let path = Path::new(path_str);
     let budget = doc_cache_budget_bytes();
     let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
@@ -1727,7 +1753,7 @@ fn load_versioned_doc_inner(
 
     for _ in 0..MAX_LOAD_ATTEMPTS {
         let canonical = fs::canonicalize(path)
-            .map_err(|_| format!("FileNotFound: {}", path.display()))?;
+            .map_err(|_| CadError::file_not_found(path.display().to_string()))?;
         let canon_path = canonical.to_string_lossy().into_owned();
         let key_lock = DOC_INFLIGHT_LOCKS.acquire(&canon_path);
         let _guard = crate::cache_version::wait_for_key(&key_lock)?;
@@ -1745,8 +1771,8 @@ fn load_versioned_doc_inner(
             }
         }
 
-        let loaded = load_cad_doc(path);
-        crate::cache_version::check_cancelled()?;
+        let loaded = load_cad_doc_typed(path);
+        crate::cache_version::check_cancelled_typed()?;
         if !version.unchanged(path) || fs::canonicalize(path).ok().as_ref() != Some(&canonical) {
             continue;
         }
@@ -1763,7 +1789,8 @@ fn load_versioned_doc_inner(
             let ws_bytes = usize::try_from(non_pageable_model_expanded)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(768);
-            let _ws_guard = crate::memory_budget::reserve("expanded scene workspace", ws_bytes)?;
+            let _ws_guard =
+                crate::memory_budget::reserve_typed("expanded scene workspace", ws_bytes)?;
         }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
         let cached = Arc::new(CachedCadDoc {
@@ -1794,11 +1821,17 @@ fn load_versioned_doc_inner(
         }
         return Ok((cached, false, version));
     }
-    Err("InputChanged: file changed repeatedly during CAD loading".to_owned())
+    Err(CadError::input_changed(
+        "file changed repeatedly during CAD loading",
+    ))
+}
+
+pub fn load_cad_doc_cached_typed(path: &str) -> Result<Arc<CachedCadDoc>, CadError> {
+    load_versioned_doc(path, None).map(|(c, _, _)| c)
 }
 
 pub fn load_cad_doc_cached(path: &str) -> Result<Arc<CachedCadDoc>, String> {
-    load_cad_doc_cached_with_hit(path).map(|(c, _)| c)
+    load_cad_doc_cached_typed(path).map_err(String::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1888,7 +1921,8 @@ mod tests {
         });
         assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
         let conflict = conflict.unwrap_err();
-        assert!(conflict.starts_with("InputChanged"), "{conflict}");
+        assert_eq!(conflict.code(), crate::error_classify::CadErrorCode::InputChanged);
+        assert!(conflict.to_string().starts_with("InputChanged"), "{conflict}");
         assert_eq!(recorded, Some(("v2:first".to_owned(), Some("legacy".to_owned()))));
         // Outside a request nothing is recorded.
         assert_eq!(record_request_identity("drawing.dxf", "v2:second", None), Ok(()));
@@ -2117,9 +2151,11 @@ mod tests {
         let err = check_dxf_preflight_limits(&p)
             .err()
             .expect("oversized binary DXF must be rejected by preflight");
+        assert_eq!(err.code(), crate::error_classify::CadErrorCode::ResourceLimit);
+        let err_msg = err.to_string();
         assert!(
-            err.contains("ResourceLimitExceeded") && err.contains("DXF file size"),
-            "unexpected preflight error: {err}"
+            err_msg.contains("ResourceLimitExceeded") && err_msg.contains("DXF file size"),
+            "unexpected preflight error: {err_msg}"
         );
     }
 

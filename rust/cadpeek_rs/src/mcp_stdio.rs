@@ -18,7 +18,7 @@ use crate::command_dispatch::{
     TileRenderRequest,
 };
 use crate::elicitation_eval::{self, EnvelopeFinalizeOpts, SceneSummarySignals};
-use crate::error_classify::CadError;
+use crate::error_classify::{CadError, CadErrorCode};
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::native_enablers_bridge::{AuditComplianceMetrics, AuditNativeOpts};
 use crate::project_audit;
@@ -930,6 +930,7 @@ fn run_tool(
             };
             // The annotation may already be published, so it must not be blindly retried.
             Err(output::ToolFailure {
+                code: Some(CadErrorCode::RuntimeError),
                 message: format!("InternalPanic: {msg}"),
                 executed: (tool_name == "cad_annotate").then_some(true),
             })
@@ -939,11 +940,7 @@ fn run_tool(
 
 impl From<CadError> for output::ToolFailure {
     fn from(err: CadError) -> Self {
-        let _ = err.classify();
-        Self {
-            message: err.to_string(),
-            executed: None,
-        }
+        Self::from_cad_error(err, None)
     }
 }
 
@@ -1140,11 +1137,7 @@ fn dispatch_tool(
 ) -> Result<(Value, Option<Vec<u8>>), output::ToolFailure> {
     // Rejected before anything ran, so an annotate call reports that it did not execute.
     let rejected = |err: CadError| {
-        let _ = err.classify();
-        output::ToolFailure {
-            message: err.to_string(),
-            executed: (name == "cad_annotate").then_some(false),
-        }
+        output::ToolFailure::from_cad_error(err, (name == "cad_annotate").then_some(false))
     };
     validate_mcp_args_against_spec(name, args).map_err(rejected)?;
     let allow_ext =
@@ -1436,7 +1429,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
     }
 
     crate::with_request_snapshot(req.file, || -> Result<Value, CadError> {
-        let cached = load_cad_doc_cached(req.file)?;
+        let cached = crate::doc_loader::load_cad_doc_cached_typed(req.file)?;
         if req.layout.eq_ignore_ascii_case("all") {
             let (_primary_res, mut top_val) = command_dispatch::inspect_all_layouts_enriched(
                 &req,
@@ -1554,7 +1547,10 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         let key = req_str(args, link_field)?;
         // Edit-preparation results keep their own file-level snapshot_version and no doc_id,
         // so CLI, MCP and Python return the same JSON.
-        crate::verify_request_snapshot_version(Path::new(file), opt_str(args, "snapshot_version"))?;
+        crate::cache_version::verify_request_snapshot_version_typed(
+            Path::new(file),
+            opt_str(args, "snapshot_version"),
+        )?;
         let filters = args.as_object().is_none_or(|obj| {
             obj.iter().any(|(k, v)| {
                 !v.is_null()
@@ -1635,7 +1631,10 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     let doc_id: Option<String> = if Path::new(file).is_dir() {
         None
     } else {
-        Some(crate::verify_request_snapshot_version(Path::new(file), snapshot_version)?)
+        Some(crate::cache_version::verify_request_snapshot_version_typed(
+            Path::new(file),
+            snapshot_version,
+        )?)
     };
     if let Some(ref id) = doc_id {
         if let Some(obj) = val.as_object_mut() {
@@ -3150,13 +3149,8 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, CadErro
 
 fn tool_cad_annotate(args: &Value, config: &McpServerConfig) -> Result<Value, output::ToolFailure> {
     let published = std::cell::Cell::new(false);
-    annotate_inner(args, config, &published).map_err(|err| {
-        let _ = err.classify();
-        output::ToolFailure {
-            message: err.to_string(),
-            executed: Some(published.get()),
-        }
-    })
+    annotate_inner(args, config, &published)
+        .map_err(|err| output::ToolFailure::from_cad_error(err, Some(published.get())))
 }
 
 /// `published` turns true once the reviewed drawing is published, so that a later

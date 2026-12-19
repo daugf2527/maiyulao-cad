@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::cad_protocol::TitleBlockAliasMap;
+use crate::error_classify::CadError;
 
 /// Strongly-typed `"context_applied"` envelope payload emitted whenever `pack.context`
 /// is non-empty, explicitly separating runtime-consumed `effective_fields` from
@@ -134,7 +135,7 @@ pub fn compile_titleblock_aliases_arc(pack: &RulePack) -> Option<Arc<TitleBlockA
 pub fn resolve_rule_pack_readonly(
     target_path: &Path,
     context_arg: Option<&str>,
-) -> Result<(Option<PathBuf>, RulePack), String> {
+) -> Result<(Option<PathBuf>, RulePack), CadError> {
     let (mut source_file, mut pack) = match discover_context_for_drawing(target_path)? {
         Some((p, discovered)) => (Some(p), discovered),
         None => (None, RulePack::default()),
@@ -146,10 +147,10 @@ pub fn resolve_rule_pack_readonly(
         } else {
             let p = Path::new(raw);
             if !p.exists() {
-                return Err(format!(
-                    "InvalidArgs: context file '{}' does not exist (pass inline JSON '{{...}}' or an existing .toml/.json path)",
+                return Err(CadError::invalid_args(format!(
+                    "context file '{}' does not exist (pass inline JSON '{{...}}' or an existing .toml/.json path)",
                     p.display()
-                ));
+                )));
             }
             if source_file.is_none() {
                 source_file = Some(p.to_path_buf());
@@ -163,7 +164,7 @@ pub fn resolve_rule_pack_readonly(
 }
 
 /// Atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
-pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<PathBuf, String> {
+pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<PathBuf, CadError> {
     let target_dir = if target_path.is_dir() {
         target_path
     } else {
@@ -172,7 +173,7 @@ pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
     };
-    save_or_merge_context_toml(target_dir, &pack.context)
+    save_or_merge_context_toml(target_dir, &pack.context).map_err(CadError::from)
 }
 
 fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
@@ -202,7 +203,7 @@ fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
 
 /// Extract an optional `--context`-equivalent string from MCP tool arguments where
 /// `"context"` may be either a JSON object or a string (inline JSON or file path).
-pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
+pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, CadError> {
     match args.get("context") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
@@ -215,8 +216,10 @@ pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
         }
         Some(Value::Object(_)) => serde_json::to_string(&args["context"])
             .map(Some)
-            .map_err(|e| format!("InvalidArgs: failed serializing MCP context object: {e}")),
-        Some(_) => Err("InvalidArgs: 'context' must be a JSON object or path string".to_string()),
+            .map_err(|e| CadError::invalid_args(format!("failed serializing MCP context object: {e}"))),
+        Some(_) => Err(CadError::invalid_args(
+            "'context' must be a JSON object or path string",
+        )),
     }
 }
 

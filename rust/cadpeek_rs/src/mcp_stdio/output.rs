@@ -202,19 +202,39 @@ pub(super) struct Call<'a> {
     pub(super) args: Option<&'a Value>,
 }
 
-/// A failed tool call. `executed` says whether a tool with side effects already acted;
-/// read-only tools leave it `None` and their error bodies carry no `executed` key.
+/// A failed tool call. `code` preserves the strongly-typed [`CadErrorCode`] produced by
+/// the tool or validator so [`error_body`] never has to reverse-guess it from `message`.
+/// `executed` says whether a tool with side effects already acted; read-only tools leave
+/// it `None` and their error bodies carry no `executed` key.
 pub(super) struct ToolFailure {
+    pub(super) code: Option<CadErrorCode>,
     pub(super) message: String,
     pub(super) executed: Option<bool>,
 }
 
-impl From<String> for ToolFailure {
-    fn from(message: String) -> Self {
+impl ToolFailure {
+    pub(super) fn from_cad_error(err: CadError, executed: Option<bool>) -> Self {
         Self {
+            code: Some(err.code()),
+            message: err.to_string(),
+            executed,
+        }
+    }
+
+    pub(super) fn from_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let code = crate::error_classify::classify_error_message(&message).error_code();
+        Self {
+            code,
             message,
             executed: None,
         }
+    }
+}
+
+impl From<String> for ToolFailure {
+    fn from(message: String) -> Self {
+        Self::from_message(message)
     }
 }
 
@@ -392,7 +412,11 @@ fn receipt(
 
 fn error_body(failure: &ToolFailure) -> Value {
     let message = &failure.message;
-    let mut body = json!({"ok":false,"error_code":classify_mcp_error(message),"error":message,"message":message});
+    let error_code = failure
+        .code
+        .map(CadErrorCode::as_str)
+        .unwrap_or_else(|| classify_mcp_error(message));
+    let mut body = json!({"ok":false,"error_code":error_code,"error":message,"message":message});
     if let (Some(executed), Some(obj)) = (failure.executed, body.as_object_mut()) {
         obj.insert("executed".into(), Value::Bool(executed));
     }
@@ -1041,6 +1065,7 @@ mod tests {
         let roomy = Arc::new(Budget::new(1 << 20));
         let missing = "FileNotFound: missing.dwg".to_owned();
         let failure = ToolFailure {
+            code: Some(CadErrorCode::FileNotFound),
             message: missing.clone(),
             executed: Some(false),
         };
@@ -1052,6 +1077,7 @@ mod tests {
         // An oversized failure keeps the reported value instead of the default true.
         let tight = Arc::new(Budget::with_frame_cap(1 << 20, 1024));
         let huge = ToolFailure {
+            code: Some(CadErrorCode::FileNotFound),
             message: format!("FileNotFound: {}", "x".repeat(4096)),
             executed: Some(false),
         };
@@ -1059,6 +1085,33 @@ mod tests {
         assert_eq!(error.get("error_code"), Some(&json!("OUTPUT_TOO_LARGE")));
         assert_eq!(error.get("executed"), Some(&json!(false)));
         assert_eq!(error.get("side_effects"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn typed_cad_error_code_bypasses_message_reclassification() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let roomy = Arc::new(Budget::new(1 << 20));
+        // Construct a typed CadError whose raw payload mentions another prefix-like token
+        // to verify `error_body()` preserves the typed `CadErrorCode` directly without re-parsing.
+        let typed = CadError::RulePackError("FileNotFound: decoy payload".to_owned());
+        let failure = ToolFailure::from(typed);
+        assert_eq!(failure.code, Some(CadErrorCode::RulePackError));
+        let (body, _) = encode(&roomy, &json!(7), &call, Err(failure)).unwrap();
+        let parsed = text_of(&serde_json::from_str(&body).unwrap());
+        assert_eq!(parsed["error_code"], "RULE_PACK_ERROR");
+
+        // `ToolFailure::from_cad_error` with `executed` preserves both typed code and flag.
+        let annotate_failure = ToolFailure::from_cad_error(
+            CadError::LossyDwgWriteRefused("custom payload".to_owned()),
+            Some(false),
+        );
+        let (body2, _) = encode(&roomy, &json!(8), &call, Err(annotate_failure)).unwrap();
+        let parsed2 = text_of(&serde_json::from_str(&body2).unwrap());
+        assert_eq!(parsed2["error_code"], "LOSSY_DWG_WRITE_REFUSED");
+        assert_eq!(parsed2["executed"], false);
     }
 
     #[test]
