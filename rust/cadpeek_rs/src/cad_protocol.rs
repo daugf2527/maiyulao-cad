@@ -129,26 +129,100 @@ pub(crate) fn is_seismic_grade_note_via_hook(raw: &str) -> bool {
     tb_hooks().is_some_and(|h| (h.is_seismic_grade_note)(raw))
 }
 
+/// Pre-normalized custom title-block label aliases compiled from a `RulePack`
+/// (zero-external-dependency value type passed explicitly instead of TLS).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleBlockAliasMap {
+    /// `(alias_norm_upper, alias_compact_upper, (canonical_key, is_date_field))`
+    entries: Vec<(String, String, (&'static str, bool))>,
+}
+
+impl TitleBlockAliasMap {
+    pub fn from_entries(entries: Vec<(String, String, (&'static str, bool))>) -> Self {
+        Self { entries }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Match a raw title-block cell label against pre-normalized alias entries.
+    pub fn match_raw(&self, raw: &str) -> Option<(&'static str, bool)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let norm_upper: String = raw
+            .trim()
+            .trim_end_matches([':', '：', ';', '；', '.'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        if norm_upper.is_empty() {
+            return None;
+        }
+        let compact: String = norm_upper
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
+            .collect();
+        if compact.is_empty() {
+            return None;
+        }
+        for (alias_norm, alias_compact, canon) in &self.entries {
+            if (!alias_norm.is_empty() && norm_upper == *alias_norm)
+                || (!alias_compact.is_empty() && compact == *alias_compact)
+            {
+                return Some(*canon);
+            }
+        }
+        None
+    }
+}
+
 /// Count title-block label hits across cell texts via the registered domain hook
-/// (returns `0` automatically under lexicon ablation).
-pub(crate) fn count_tb_label_hits_via_hook<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
-    let Some(h) = tb_hooks() else {
+/// and optional explicit [`TitleBlockAliasMap`] (returns `0` for built-in lexicons under ablation).
+pub(crate) fn count_tb_label_hits_via_hook_with_aliases<'a>(
+    cells: impl IntoIterator<Item = &'a str>,
+    aliases: Option<&TitleBlockAliasMap>,
+) -> usize {
+    let hooks = tb_hooks();
+    if hooks.is_none() && aliases.is_none_or(TitleBlockAliasMap::is_empty) {
         return 0;
-    };
+    }
     let mut hits = 0usize;
     for raw in cells {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if (h.match_canonical_label)(trimmed).is_some()
-            || (h.is_label)(trimmed)
-            || (h.match_inline_prefix)(trimmed).is_some()
-        {
+        if aliases.and_then(|m| m.match_raw(trimmed)).is_some() {
+            crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
             hits += 1;
-        } else if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
-            if (h.match_canonical_label)(lhs).is_some() || (h.is_label)(lhs) {
+            continue;
+        }
+        if let Some(h) = hooks {
+            if (h.match_canonical_label)(trimmed).is_some()
+                || (h.is_label)(trimmed)
+                || (h.match_inline_prefix)(trimmed).is_some()
+            {
                 hits += 1;
+                continue;
+            }
+        }
+        if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
+            if aliases.and_then(|m| m.match_raw(lhs)).is_some() {
+                crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
+                hits += 1;
+            } else if let Some(h) = hooks {
+                if (h.match_canonical_label)(lhs).is_some() || (h.is_label)(lhs) {
+                    hits += 1;
+                }
             }
         }
     }
@@ -1545,14 +1619,26 @@ pub fn extract_native_table_title_block(
     texts: &[TextItem],
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
+    extract_native_table_title_block_with_aliases(native_tables, texts, sheet_bbox, None)
+}
+
+/// Variant of [`extract_native_table_title_block`] consulting an explicit [`TitleBlockAliasMap`].
+pub fn extract_native_table_title_block_with_aliases(
+    native_tables: &[NativeTableItem],
+    texts: &[TextItem],
+    sheet_bbox: Option<&BBoxDict>,
+    aliases: Option<&TitleBlockAliasMap>,
+) -> Option<TitleBlockInfo> {
     let bb = sheet_bbox?;
     let ablated = tb_ablated();
+    let label_lookup = |s: &str| exact_tb_label_with_aliases(s, aliases);
+    let grid_label_lookup = |s: &str| exact_grid_tb_label_with_aliases(s, aliases);
     let mut best: Option<(&NativeTableItem, usize)> = None;
     for nt in native_tables {
         if nt.grid.is_empty() {
             continue;
         }
-        let structure = classify_grid_structure(&nt.grid, None, exact_grid_tb_label);
+        let structure = classify_grid_structure(&nt.grid, None, grid_label_lookup);
         if structure.is_pure_columnar_record_table {
             continue;
         }
@@ -1576,7 +1662,7 @@ pub fn extract_native_table_title_block(
                 let ct = cell.trim();
                 if !ct.is_empty() {
                     non_empty_cells += 1;
-                    if exact_tb_label(ct).is_some() {
+                    if label_lookup(ct).is_some() {
                         kw_hits += 1;
                     }
                     if is_strict_ratio_scale_bnf(ct) || is_valid_date_bnf(ct) {
@@ -1602,7 +1688,7 @@ pub fn extract_native_table_title_block(
         }
     }
     let (nt, _) = best?;
-    let nt_structure = classify_grid_structure(&nt.grid, None, exact_grid_tb_label);
+    let nt_structure = classify_grid_structure(&nt.grid, None, grid_label_lookup);
     let mut fields = BTreeMap::new();
     let mut raw_cells = Vec::new();
     let mut bnf_scale: Option<String> = None;
@@ -1623,7 +1709,7 @@ pub fn extract_native_table_title_block(
             if bnf_date.is_none() && is_valid_date_bnf(cell) {
                 bnf_date = Some(cell.to_string());
             }
-            if let Some((kl, is_dt)) = exact_tb_label(cell) {
+            if let Some((kl, is_dt)) = label_lookup(cell) {
                 // Right-adjacent cell in same row (reject known grid labels and single-row
                 // stacked header pairs whose right cell heads a typed value below it).
                 let mut matched = false;
@@ -1632,10 +1718,10 @@ pub fn extract_native_table_title_block(
                     if v.is_empty() {
                         continue;
                     }
-                    if exact_grid_tb_label(v).is_some() {
+                    if grid_label_lookup(v).is_some() {
                         break;
                     }
-                    if is_stacked_grid_header_pair(&nt.grid, r, c, nc, exact_grid_tb_label) {
+                    if is_stacked_grid_header_pair(&nt.grid, r, c, nc, grid_label_lookup) {
                         break;
                     }
                     if !is_dt || is_valid_date_bnf(v) {
@@ -1654,7 +1740,7 @@ pub fn extract_native_table_title_block(
                 {
                     let v = nt.grid[r + 1][c].trim();
                     if !v.is_empty()
-                        && exact_grid_tb_label(v).is_none()
+                        && grid_label_lookup(v).is_none()
                         && (!is_dt || is_valid_date_bnf(v))
                     {
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
@@ -1664,7 +1750,7 @@ pub fn extract_native_table_title_block(
             } else if let Some((k_part, v_part)) = cell.split_once([':', '：', ';', '；']) {
                 let vp = v_part.trim();
                 if !vp.is_empty() {
-                    if let Some((kl, is_dt)) = exact_tb_label(k_part) {
+                    if let Some((kl, is_dt)) = label_lookup(k_part) {
                         if !is_dt || is_valid_date_bnf(vp) {
                             fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                             raw_cells.push((kl.to_string(), vp.to_string()));
@@ -1722,16 +1808,42 @@ pub fn extract_native_table_title_block(
 // 5. Level 3: PSLG Planar Arrangement 2-Cell Face Topology + Directed Adjacency
 // ===========================================================================
 
+/// Delegate canonical title-block label classification via an explicit [`TitleBlockAliasMap`]
+/// first, then the registered domain hook, keeping the core kernel strictly zero-lexicon.
+pub fn exact_tb_label_with_aliases(
+    raw: &str,
+    aliases: Option<&TitleBlockAliasMap>,
+) -> Option<(&'static str, bool)> {
+    if let Some(hit) = aliases.and_then(|m| m.match_raw(raw)) {
+        crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
+        return Some(hit);
+    }
+    tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
+}
+
 /// Delegate canonical title-block label classification via the registered domain hook,
 /// keeping the core kernel strictly zero-lexicon.
 pub(crate) fn exact_tb_label(raw: &str) -> Option<(&'static str, bool)> {
-    tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
+    exact_tb_label_with_aliases(raw, None)
+}
+
+/// Used only after a linework title block wins selection. Native tables and
+/// candidate scoring must not treat revision-history headings as extra hits.
+pub(crate) fn exact_grid_tb_label_with_aliases(
+    raw: &str,
+    aliases: Option<&TitleBlockAliasMap>,
+) -> Option<(&'static str, bool)> {
+    if let Some(hit) = aliases.and_then(|m| m.match_raw(raw)) {
+        crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
+        return Some(hit);
+    }
+    registered_tb_hooks().and_then(|(_, lookup)| lookup(raw))
 }
 
 /// Used only after a linework title block wins selection. Native tables and
 /// candidate scoring must not treat revision-history headings as extra hits.
 pub(crate) fn exact_grid_tb_label(raw: &str) -> Option<(&'static str, bool)> {
-    registered_tb_hooks().and_then(|(_, lookup)| lookup(raw))
+    exact_grid_tb_label_with_aliases(raw, None)
 }
 
 /// Purely geometric/structural predicate for an unlisted short label cell (enables
@@ -1780,7 +1892,10 @@ enum CellValueKind {
     PlainText,
 }
 
-fn classify_cell_value_kind(raw: &str, lookup: TbLabelLookup) -> CellValueKind {
+fn classify_cell_value_kind<F>(raw: &str, lookup: F) -> CellValueKind
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     let t = raw.trim();
     if t.is_empty() {
         return CellValueKind::Empty;
@@ -1873,12 +1988,15 @@ fn rows_share_column_partition(
 ///    contrasting column is an odd index (`1, 3, ...`), require that Row `r` contains an adjacent
 ///    `(2j, 2j+1)` pair where both cells are `Label` cells (e.g. `图名 | 图号`), preventing
 ///    unlisted or ablated 2-/4-column KV forms from being misclassified as record tables.
-pub(crate) fn classify_table_structure(
+pub(crate) fn classify_table_structure<F>(
     rows: &[Vec<StructuralRowCell<'_>>],
     x_tol: f64,
     y_tol: f64,
-    lookup: TbLabelLookup,
-) -> TableStructureProfile {
+    lookup: F,
+) -> TableStructureProfile
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     let n_rows = rows.len();
     let mut columnar_header_rows = vec![false; n_rows];
     let mut columnar_body_rows = vec![false; n_rows];
@@ -1993,11 +2111,14 @@ pub(crate) fn classify_table_structure(
 /// Grid/NativeTable adapter for `classify_table_structure`.
 /// When `cells` metadata is supplied, rows carrying merged cells (`rowspan > 1 || colspan > 1`)
 /// are explicitly marked so heterogeneous title blocks never look like uniform columnar lists.
-pub(crate) fn classify_grid_structure(
+pub(crate) fn classify_grid_structure<F>(
     grid: &[Vec<String>],
     cells: Option<&[crate::GridCellItem]>,
-    lookup: TbLabelLookup,
-) -> TableStructureProfile {
+    lookup: F,
+) -> TableStructureProfile
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     let mut merged_rows: HashSet<usize> = HashSet::new();
     if let Some(cell_items) = cells {
         for cm in cell_items {
@@ -2030,15 +2151,18 @@ pub(crate) fn classify_grid_structure(
 /// directly above `Ground Floor Plan | A2`): true when `(r, nc)` is plain text (not typed data)
 /// sitting directly above a typed `StructuredData` cell in the same aligned column while `(r+1, c)`
 /// holds a distinct non-label value and row `r+1` has no label cells.
-pub(crate) fn is_stacked_row_header_pair(
+pub(crate) fn is_stacked_row_header_pair<F>(
     rows: &[Vec<StructuralRowCell<'_>>],
     r: usize,
     c: usize,
     nc: usize,
     x_tol: f64,
     y_tol: f64,
-    lookup: TbLabelLookup,
-) -> bool {
+    lookup: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     if r + 1 >= rows.len() || c >= rows[r].len() || nc >= rows[r].len() {
         return false;
     }
@@ -2064,13 +2188,16 @@ pub(crate) fn is_stacked_row_header_pair(
         && rows[r + 1][c].text.trim() != rows[r + 1][nc].text.trim()
 }
 
-pub(crate) fn is_stacked_grid_header_pair(
+pub(crate) fn is_stacked_grid_header_pair<F>(
     grid: &[Vec<String>],
     r: usize,
     c: usize,
     nc: usize,
-    lookup: TbLabelLookup,
-) -> bool {
+    lookup: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     let rows: Vec<Vec<StructuralRowCell<'_>>> = grid
         .iter()
         .map(|row| {
@@ -2087,7 +2214,10 @@ pub(crate) fn is_stacked_grid_header_pair(
     is_stacked_row_header_pair(&rows, r, c, nc, 0.0, 0.0, lookup)
 }
 
-fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
+fn is_label_or_kv<F>(raw: &str, lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<(&'static str, bool)> + Copy,
+{
     let trimmed = raw.trim();
     // Structural form-prompt marker (language-agnostic): a cell ending in a trailing colon
     // (e.g. "Client:", "Company (Logo):", "Drawing Title:", "施工单位：") is an empty field
@@ -2109,6 +2239,18 @@ fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
 // Single-source-of-truth point-in-polygon lives in `crate::scene_ir::point_in_polygon`.
 use crate::scene_ir::point_in_polygon;
 
+/// Bundled inputs for [`extract_pslg_title_block_with_aliases`].
+pub(crate) struct PslgTitleBlockInput<'a> {
+    pub doc: &'a CadDocument,
+    pub ents: &'a [&'a EntityType],
+    pub layer_states: &'a HashMap<String, LayerState>,
+    pub texts: &'a [TextItem],
+    pub do_rot: bool,
+    pub cos_a: f64,
+    pub sin_a: f64,
+    pub sheet_bbox: Option<&'a BBoxDict>,
+}
+
 /// Level 3 fallback: construct exact PSLG planar arrangement 2-cells from raw linework in the
 /// title-block zone, assign texts by Point-in-Polygon, and extract label-value pairs over
 /// directed right/bottom adjacent faces and stacked top-label -> bottom-value cells.
@@ -2124,6 +2266,39 @@ pub fn extract_pslg_title_block(
     sheet_bbox: Option<&BBoxDict>,
     pslg_budget_capped: &mut bool,
 ) -> Option<TitleBlockInfo> {
+    extract_pslg_title_block_with_aliases(
+        &PslgTitleBlockInput {
+            doc,
+            ents,
+            layer_states,
+            texts,
+            do_rot,
+            cos_a,
+            sin_a,
+            sheet_bbox,
+        },
+        None,
+        pslg_budget_capped,
+    )
+}
+
+pub(crate) fn extract_pslg_title_block_with_aliases(
+    input: &PslgTitleBlockInput<'_>,
+    aliases: Option<&TitleBlockAliasMap>,
+    pslg_budget_capped: &mut bool,
+) -> Option<TitleBlockInfo> {
+    let PslgTitleBlockInput {
+        doc,
+        ents,
+        layer_states,
+        texts,
+        do_rot,
+        cos_a,
+        sin_a,
+        sheet_bbox,
+    } = *input;
+    let label_lookup = |s: &str| exact_tb_label_with_aliases(s, aliases);
+    let grid_label_lookup = |s: &str| exact_grid_tb_label_with_aliases(s, aliases);
     let bb = sheet_bbox?;
     if bb.width <= 1e-6 || bb.height <= 1e-6 || texts.len() < 3 {
         return None;
@@ -2824,7 +2999,7 @@ pub fn extract_pslg_title_block(
                     .collect()
             })
             .collect();
-        let profile = classify_table_structure(&struct_rows, x_tol, y_tol, exact_grid_tb_label);
+        let profile = classify_table_structure(&struct_rows, x_tol, y_tol, grid_label_lookup);
         (row_faces, row_texts, profile, x_tol, y_tol)
     };
 
@@ -2850,7 +3025,7 @@ pub fn extract_pslg_title_block(
             .iter()
             .filter(|&&idx| {
                 let f = &faces[idx];
-                if f.lines.iter().any(|l| is_label_or_kv(l, exact_tb_label)) {
+                if f.lines.iter().any(|l| is_label_or_kv(l, label_lookup)) {
                     return true;
                 }
                 // Vertical single-character column cells (h/w >= 2.2) joined top-to-bottom
@@ -2858,7 +3033,7 @@ pub fn extract_pslg_title_block(
                 let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
                 if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
                     let joined: String = f.lines.iter().map(|s| s.trim()).collect();
-                    return is_label_or_kv(&joined, exact_tb_label);
+                    return is_label_or_kv(&joined, label_lookup);
                 }
                 false
             })
@@ -3009,7 +3184,7 @@ pub fn extract_pslg_title_block(
         by.total_cmp(&ay).then_with(|| ax.total_cmp(&bx))
     });
 
-    let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
+    let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, grid_label_lookup);
     let (comp_row_faces, comp_row_texts, comp_structure, comp_x_tol, comp_y_tol) =
         analyze_pslg_component(&comp_idxs, (cx1 - cx0).abs(), (cy1 - cy0).abs());
     let mut columnar_band_faces: HashSet<usize> = HashSet::new();
@@ -3059,7 +3234,7 @@ pub fn extract_pslg_title_block(
                 rc,
                 comp_x_tol,
                 comp_y_tol,
-                exact_grid_tb_label,
+                grid_label_lookup,
             )
     };
     for &fi in &ordered {
@@ -3073,7 +3248,7 @@ pub fn extract_pslg_title_block(
         // Case A: Single-line label face -> match right-adjacent or bottom-adjacent face
         if f.lines.len() == 1 {
             let line = f.lines[0].trim();
-            if let Some((kl, is_dt)) = exact_grid_tb_label(line) {
+            if let Some((kl, is_dt)) = grid_label_lookup(line) {
                 used_as_kv_face.insert(fi);
                 let mut matched_right = false;
                 let mut rejected_as_header_pair = false;
@@ -3092,7 +3267,7 @@ pub fn extract_pslg_title_block(
                     }
                 }
                 if !matched_right
-                    && exact_tb_label(line).is_some()
+                    && label_lookup(line).is_some()
                     && (find_right_neighbor(fi).is_none() || rejected_as_header_pair)
                 {
                     if let Some(bj) = find_bottom_neighbor(fi) {
@@ -3119,7 +3294,7 @@ pub fn extract_pslg_title_block(
                 let kp_t = kp.trim();
                 let vp_t = vp.trim();
                 if !vp_t.is_empty() {
-                    if let Some((kl, is_dt)) = exact_grid_tb_label(kp_t) {
+                    if let Some((kl, is_dt)) = grid_label_lookup(kp_t) {
                         if !is_dt || is_valid_date_bnf(vp_t) {
                             fields.entry(kl.to_string()).or_insert_with(|| vp_t.to_string());
                             raw_cells.push((kl.to_string(), vp_t.to_string()));
@@ -3204,7 +3379,7 @@ pub fn extract_pslg_title_block(
                 } else {
                     None
                 };
-            if let Some((kl, is_dt)) = vert_joined.as_deref().and_then(exact_tb_label) {
+            if let Some((kl, is_dt)) = vert_joined.as_deref().and_then(label_lookup) {
                 used_as_kv_face.insert(fi);
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
@@ -3226,7 +3401,7 @@ pub fn extract_pslg_title_block(
                         }
                     }
                 }
-            } else if let Some((kl, is_dt)) = exact_tb_label(&f.lines[0]) {
+            } else if let Some((kl, is_dt)) = label_lookup(&f.lines[0]) {
                 // Case C: Multi-line cell whose top line is an exact label (e.g. "drawing no." above "A-05")
                 let v = f.lines[1..].join(" ").trim().to_string();
                 if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
@@ -3240,7 +3415,7 @@ pub fn extract_pslg_title_block(
                     if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
                         let vp = vp.trim();
                         if !vp.is_empty() {
-                            if let Some((kl, is_dt)) = exact_grid_tb_label(kp) {
+                            if let Some((kl, is_dt)) = grid_label_lookup(kp) {
                                 if !is_dt || is_valid_date_bnf(vp) {
                                     fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                                     raw_cells.push((kl.to_string(), vp.to_string()));
@@ -3367,7 +3542,7 @@ pub fn extract_pslg_title_block(
     let mut captured_non_title: HashSet<String> = HashSet::new();
     for (k, v) in &fields {
         let is_canon_non_title = !tb_is_title_key(k)
-            && (exact_tb_label(k).is_some()
+            && (label_lookup(k).is_some()
                 || matches!(k.as_str(), "SCALE" | "DATE"));
         if is_canon_non_title {
             let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();

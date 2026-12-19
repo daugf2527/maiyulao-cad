@@ -14,7 +14,7 @@ use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
     expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform, v7_bridge,
+    transform,
 };
 
 use crate::{

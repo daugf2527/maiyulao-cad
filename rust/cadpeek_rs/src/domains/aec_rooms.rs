@@ -513,6 +513,14 @@ fn format_room_axis_location(
         .map(|l| l.description)
 }
 
+/// Optional context for [`extract_rooms_on_layers_with_context`].
+pub(super) struct RoomExtractContext<'a> {
+    pub axis_grid: Option<&'a AxisGrid>,
+    pub selected: &'a std::collections::HashSet<String>,
+    pub predecoded_tarch: Option<&'a crate::domains::tarch::TarchDecodeReport>,
+    pub pack: Option<&'a cad_plugin_api::RulePack>,
+}
+
 /// Extract virtual enclosed rooms from parallel double-line walls with open doorways
 /// directly from an already-loaded `CadDocument`.
 pub fn extract_virtual_rooms_from_doc(
@@ -522,29 +530,46 @@ pub fn extract_virtual_rooms_from_doc(
     auto_rotate: bool,
     axis_grid: Option<&AxisGrid>,
 ) -> Result<VirtualRoomsReport, String> {
-    extract_rooms_on_layers(doc, file_str, layout_arg, auto_rotate, axis_grid, &std::collections::HashSet::new())
+    extract_virtual_rooms_from_doc_with_pack(doc, file_str, layout_arg, auto_rotate, axis_grid, None)
 }
 
-pub(super) fn extract_rooms_on_layers(
+/// Explicit-RulePack variant of [`extract_virtual_rooms_from_doc`] (zero TLS dependency).
+pub fn extract_virtual_rooms_from_doc_with_pack(
     doc: &CadDocument,
     file_str: &str,
     layout_arg: &str,
     auto_rotate: bool,
     axis_grid: Option<&AxisGrid>,
-    selected: &std::collections::HashSet<String>,
+    pack: Option<&cad_plugin_api::RulePack>,
 ) -> Result<VirtualRoomsReport, String> {
-    extract_rooms_on_layers_with_tarch(doc, file_str, layout_arg, auto_rotate, axis_grid, selected, None)
+    let empty = std::collections::HashSet::new();
+    extract_rooms_on_layers_with_context(
+        doc,
+        file_str,
+        layout_arg,
+        auto_rotate,
+        &RoomExtractContext {
+            axis_grid,
+            selected: &empty,
+            predecoded_tarch: None,
+            pack,
+        },
+    )
 }
 
-pub(super) fn extract_rooms_on_layers_with_tarch(
+pub(super) fn extract_rooms_on_layers_with_context(
     doc: &CadDocument,
     file_str: &str,
     layout_arg: &str,
     auto_rotate: bool,
-    axis_grid: Option<&AxisGrid>,
-    selected: &std::collections::HashSet<String>,
-    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+    ctx: &RoomExtractContext<'_>,
 ) -> Result<VirtualRoomsReport, String> {
+    let RoomExtractContext {
+        axis_grid,
+        selected,
+        predecoded_tarch,
+        pack,
+    } = *ctx;
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
@@ -579,17 +604,8 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
     }
     let note_unit_to_mm = crate::detect_declared_unit_from_texts(pre_texts.iter().map(|s| s.as_str()))
         .map(|(_, _, len_to_m, _, _)| len_to_m * 1000.0);
-    let ctx_unit_to_mm = crate::v7_bridge::active_project_context()
-        .and_then(|c| c.base_unit)
-        .and_then(|u| match u.trim().to_ascii_lowercase().as_str() {
-            "mm" | "millimeter" | "millimeters" => Some(1.0),
-            "cm" | "centimeter" | "centimeters" => Some(10.0),
-            "dm" | "decimeter" | "decimeters" => Some(100.0),
-            "m" | "meter" | "meters" => Some(1000.0),
-            "in" | "inch" | "inches" => Some(25.4),
-            "ft" | "foot" | "feet" => Some(304.8),
-            _ => None,
-        });
+    let ctx_unit_to_mm =
+        pack.and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context));
     let (unit_to_mm, unit_inferred) = if let Some(u_mm) = ctx_unit_to_mm {
         (u_mm, false)
     } else {
@@ -621,6 +637,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         e: &EntityType,
         layer_states: &HashMap<String, crate::LayerState>,
         selected: &std::collections::HashSet<String>,
+        pack: Option<&cad_plugin_api::RulePack>,
         vis_ly: &str,
         in_opening_block: bool,
         mat: [f64; 6],
@@ -662,21 +679,21 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         };
         let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
         let common = e.common();
-        let sem_layer = crate::v7_bridge::resolve_active_semantic_layer(
-            &layer,
-            Some(common.color.approximate_index()),
-            common.line_weight.millimeters(),
-            if common.linetype.is_empty() {
-                None
-            } else {
-                Some(common.linetype.as_str())
-            },
-            None,
-        );
-        let sem_is_wall = sem_layer
-            .as_deref()
-            .map(|s| s.eq_ignore_ascii_case("wall"))
-            .unwrap_or(false);
+        let sem_layer = pack.and_then(|p| {
+            crate::rule_pack_ctx::resolve_semantic_layer(
+                p,
+                &layer,
+                Some(common.color.approximate_index()),
+                common.line_weight.millimeters(),
+                if common.linetype.is_empty() {
+                    None
+                } else {
+                    Some(common.linetype.as_str())
+                },
+                None,
+            )
+        });
+        let sem_is_wall = sem_layer.is_some_and(|s| s.eq_ignore_ascii_case("wall"));
         if sem_is_wall {
             crate::rule_telemetry::record_hit("aec_rooms.semantic_layer_wall_override");
         }
@@ -894,6 +911,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                 e,
                 &layer_states,
                 selected,
+                pack,
                 eff_ly,
                 in_opening_block,
                 mat4.to_affine2d(),

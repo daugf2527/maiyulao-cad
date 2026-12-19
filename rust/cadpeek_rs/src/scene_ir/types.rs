@@ -1023,7 +1023,7 @@ pub struct NormalizedScene {
     pub(super) projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
-    pub(super) query_enrich: Option<Arc<crate::v7_bridge::CachedQueryEnrich>>,
+    pub(super) query_enrich: Option<Arc<OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_layer_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_canonical: OnceLock<LeasedCanonical>,
@@ -1057,8 +1057,16 @@ impl NormalizedScene {
             .sum()
     }
 
+    /// Non-building read of the lazily materialized query enrichment payload.
+    /// Returns `None` until a caller explicitly requests query enrichment.
     pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
-        self.query_enrich.as_ref()
+        self.query_enrich.as_ref().and_then(|cell| cell.get())
+    }
+
+    pub(crate) fn query_enrich_cell(
+        &self,
+    ) -> Option<Arc<OnceLock<Arc<crate::v7_bridge::CachedQueryEnrich>>>> {
+        self.query_enrich.as_ref().map(Arc::clone)
     }
 
     /// Document identity of the snapshot this scene was built from.

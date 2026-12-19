@@ -118,6 +118,7 @@ pub(crate) struct DocViewContext<'a> {
     pub sort_index: crate::rich_ir::SortOrderIndex<'a>,
     pub anno_active_scale_name: String,
     pub proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    pub tb_aliases: Option<Arc<crate::cad_protocol::TitleBlockAliasMap>>,
     pub rotation: Rotation2D,
 }
 
@@ -143,8 +144,16 @@ impl<'a> DocViewContext<'a> {
             sort_index,
             anno_active_scale_name,
             proxy_banners,
+            tb_aliases: None,
             rotation: Rotation2D::identity(),
         }
+    }
+
+    pub(crate) fn set_tb_aliases(
+        &mut self,
+        tb_aliases: Option<Arc<crate::cad_protocol::TitleBlockAliasMap>>,
+    ) {
+        self.tb_aliases = tb_aliases;
     }
 
     pub(crate) fn set_rotation(&mut self, rotation: Rotation2D) {

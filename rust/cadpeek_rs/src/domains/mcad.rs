@@ -1327,6 +1327,17 @@ pub fn extract_pmi_from_doc(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<PmiReport, String> {
+    extract_pmi_from_doc_with_pack(doc, file_str, layout_arg, auto_rotate, None)
+}
+
+/// Explicit-RulePack variant of [`extract_pmi_from_doc`] (zero TLS dependency).
+pub fn extract_pmi_from_doc_with_pack(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<PmiReport, String> {
     crate::rule_telemetry::record_hit("mcad.extract_pmi");
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
@@ -1353,7 +1364,7 @@ pub fn extract_pmi_from_doc(
 
     let mut proxy_entities_decoded: usize = 0;
 
-    let insunits_to_mm = crate::v7_bridge::model_unit_mm(doc.header.insertion_units);
+    let insunits_to_mm = crate::rule_pack_ctx::model_unit_mm(pack, doc.header.insertion_units);
 
     #[allow(clippy::too_many_arguments)]
     fn visit_mcad_entity(
@@ -2148,10 +2159,8 @@ pub fn extract_pmi_from_doc(
     // Apply GB/T 1804 / ISO 2768 general tolerance table to every untoleranced dimension
     // Fall back to user-confirmed `--context general_standard` when sheet text lacks a general tolerance note.
     if general_tolerance_spec.is_none() {
-        if let Some(ctx_std) =
-            crate::v7_bridge::active_project_context().and_then(|c| c.general_standard)
-        {
-            if let Some(spec) = parse_general_tolerance_spec(&ctx_std) {
+        if let Some(ctx_std) = pack.and_then(|p| p.context.general_standard.as_deref()) {
+            if let Some(spec) = parse_general_tolerance_spec(ctx_std) {
                 general_tolerance_spec = Some(spec);
             }
         }
@@ -2486,8 +2495,17 @@ pub fn extract_pmi_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<PmiReport, String> {
+    extract_pmi_rs_with_pack(path_str, layout_arg, auto_rotate, None)
+}
+
+pub fn extract_pmi_rs_with_pack(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<PmiReport, String> {
     let (doc, _, _) = load_cached_doc(Path::new(path_str))?;
-    extract_pmi_from_doc(&doc, path_str, layout_arg, auto_rotate)
+    extract_pmi_from_doc_with_pack(&doc, path_str, layout_arg, auto_rotate, pack)
 }
 
 /// Read-only `DomainAnalyzer` plugin for Mechanical / Manufacturing PMI semantics.

@@ -21,7 +21,8 @@ use crate::geometry_core::{
 use crate::rot_xy;
 use crate::scene_ir;
 use crate::titleblock_tables::{
-    extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_rs,
+    extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_with_aliases_rs,
+    TitleBlockLayeredInput,
 };
 
 /// Result of shared WIPEOUT occlusion filtering & XREF text projection.
@@ -283,20 +284,23 @@ fn detect_guarded_layout_rotation(
                 ctx.rotation.cos_a,
                 ctx.rotation.sin_a,
             );
-            let z_tb = extract_title_block_layered_rs(
-                ctx.doc,
-                &ctx.decode_ctx,
-                input.ents,
-                &ctx.layer_states,
-                &ctx.text_style_fonts,
-                &ctx.blk_bboxes,
-                input.dedup_texts,
-                &z_gt,
-                input.native_tables,
-                input.bbox,
-                ctx.rotation.do_rot,
-                ctx.rotation.cos_a,
-                ctx.rotation.sin_a,
+            let z_tb = extract_title_block_layered_with_aliases_rs(
+                &TitleBlockLayeredInput {
+                    doc: ctx.doc,
+                    decode_ctx: &ctx.decode_ctx,
+                    ents: input.ents,
+                    layer_states: &ctx.layer_states,
+                    text_style_fonts: &ctx.text_style_fonts,
+                    blk_bboxes: &ctx.blk_bboxes,
+                    texts: input.dedup_texts,
+                    grid_tables: &z_gt,
+                    native_tables: input.native_tables,
+                    bbox: input.bbox,
+                    do_rot: ctx.rotation.do_rot,
+                    cos_a: ctx.rotation.cos_a,
+                    sin_a: ctx.rotation.sin_a,
+                },
+                ctx.tb_aliases.as_deref(),
                 pslg_budget_capped,
             );
             let mut has_upright_tb = false;
@@ -440,20 +444,23 @@ pub(crate) fn analyze_layout_semantics(
                 comb_rot.cos_a,
                 comb_rot.sin_a,
             );
-        let mut title_block = extract_title_block_layered_rs(
-            ctx.doc,
-            &ctx.decode_ctx,
-            input.ents,
-            &ctx.layer_states,
-            &ctx.text_style_fonts,
-            &ctx.blk_bboxes,
-            &canon_texts,
-            &grid_tables,
-            &canon_native_tables,
-            canon_bbox.as_ref(),
-            true,
-            comb_rot.cos_a,
-            comb_rot.sin_a,
+        let mut title_block = extract_title_block_layered_with_aliases_rs(
+            &TitleBlockLayeredInput {
+                doc: ctx.doc,
+                decode_ctx: &ctx.decode_ctx,
+                ents: input.ents,
+                layer_states: &ctx.layer_states,
+                text_style_fonts: &ctx.text_style_fonts,
+                blk_bboxes: &ctx.blk_bboxes,
+                texts: &canon_texts,
+                grid_tables: &grid_tables,
+                native_tables: &canon_native_tables,
+                bbox: canon_bbox.as_ref(),
+                do_rot: true,
+                cos_a: comb_rot.cos_a,
+                sin_a: comb_rot.sin_a,
+            },
+            ctx.tb_aliases.as_deref(),
             &mut pslg_budget_capped,
         );
         let mut design_notes = extract_design_notes_rs(
@@ -552,20 +559,23 @@ pub(crate) fn analyze_layout_semantics(
                 ctx.rotation.cos_a,
                 ctx.rotation.sin_a,
             );
-            let tb = extract_title_block_layered_rs(
-                ctx.doc,
-                &ctx.decode_ctx,
-                input.ents,
-                &ctx.layer_states,
-                &ctx.text_style_fonts,
-                &ctx.blk_bboxes,
-                input.dedup_texts,
-                &gt,
-                input.native_tables,
-                input.bbox,
-                ctx.rotation.do_rot,
-                ctx.rotation.cos_a,
-                ctx.rotation.sin_a,
+            let tb = extract_title_block_layered_with_aliases_rs(
+                &TitleBlockLayeredInput {
+                    doc: ctx.doc,
+                    decode_ctx: &ctx.decode_ctx,
+                    ents: input.ents,
+                    layer_states: &ctx.layer_states,
+                    text_style_fonts: &ctx.text_style_fonts,
+                    blk_bboxes: &ctx.blk_bboxes,
+                    texts: input.dedup_texts,
+                    grid_tables: &gt,
+                    native_tables: input.native_tables,
+                    bbox: input.bbox,
+                    do_rot: ctx.rotation.do_rot,
+                    cos_a: ctx.rotation.cos_a,
+                    sin_a: ctx.rotation.sin_a,
+                },
+                ctx.tb_aliases.as_deref(),
                 &mut pslg_budget_capped,
             );
             (gt, gt_tot, gt_trunc, gt_skip, tb)

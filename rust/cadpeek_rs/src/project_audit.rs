@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use acadrust::CadDocument;
 use cad_sidecar::project_graph::FailedSheetFile;
 use cad_sidecar::{DrawingNoSource, ProjectGraph, SheetMeta, SheetRecord, SheetSummary};
+use cad_standards::read_dst_file;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -395,13 +396,61 @@ pub(crate) fn join_project_graph(summaries: Vec<SheetSummary>, dst_sheets: &[Dst
     ProjectGraph::from_summaries_with_dst(summaries, &dst_entries)
 }
 
+/// Check whether a path has the `.dst` extension (case-insensitive).
+pub fn is_dst_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dst"))
+}
+
+/// Inspect an AutoCAD `.dst` Sheet Set directly, returning its sheet tree & `ProjectGraph`.
+pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
+    let tree =
+        read_dst_file(path).map_err(|e| format!("Failed reading .dst sheet set: {e}"))?;
+    let result = dst_project_graph(path)?;
+    Ok(json!({
+        "ok": true,
+        "format": "dst",
+        "sheet_set": tree,
+        "project_graph": project_graph_value(&result),
+    }))
+}
+
+/// Summarize the selected documents only. Missing targets may be outside this selection.
+/// `sheets` lists every member with its own `doc_id` first.
+pub(crate) fn directory_graph_summary(
+    graph: ProjectGraph,
+    members: &[ProjectMember],
+    failed: usize,
+) -> Value {
+    json!({
+        "scope": "selected_files",
+        "failed_files": failed,
+        "sheets_count": graph.sheets.len(),
+        "contradictions_count": graph.cross_sheet_contradictions.len(),
+        "dangling_callouts_count": graph.dangling_callout_refs.len(),
+        "detail_links_count": graph.detail_callout_links.len(),
+        "cross_sheet_contradictions": graph.cross_sheet_contradictions,
+        "dangling_callout_refs": graph.dangling_callout_refs,
+        "sheets": project_graph_sheets_value(&graph, members),
+    })
+}
+
+/// Run multi-sheet `ProjectGraph` audit on a directory or `.dst` Sheet Set file.
+pub fn audit_project_graph_path(
+    path: &Path,
+    opts: &ProjectAuditOptions,
+) -> Result<Value, String> {
+    audit_project_value(path, opts)
+}
+
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
 pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Result<Value, String> {
     crate::ensure_domain_hooks_registered();
     let collect_facts = !cad_kernel::project_consistency_disabled();
     let result = if path.is_dir() {
         build_directory_project(path, opts, collect_facts)?
-    } else if crate::v7_bridge::is_dst_path(path) {
+    } else if is_dst_path(path) {
         build_sheet_set_project(path, opts, collect_facts)?
     } else {
         return Err(format!(
@@ -483,7 +532,7 @@ fn build_directory_project(
     listed.extend(found.dst_files);
     let files_limited = cap_project_files(&mut listed, MAX_PROJECT_FILES);
     let (dst_files, mut members): (Vec<_>, Vec<_>) =
-        listed.into_iter().partition(|(_, path)| crate::v7_bridge::is_dst_path(path));
+        listed.into_iter().partition(|(_, path)| is_dst_path(path));
 
     let mut dst_sheets = Vec::new();
     let mut seen: HashSet<PathBuf> = members.iter().filter_map(|(_, p)| p.canonicalize().ok()).collect();

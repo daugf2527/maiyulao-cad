@@ -14,10 +14,11 @@ mod measure_cache;
 
 use _rust_core::cli_schema as schema;
 use _rust_core::doc_identity::attach_agent_fields;
-use _rust_core::project_audit::ProjectAuditOptions;
+use _rust_core::project_audit::{self, ProjectAuditOptions};
+use _rust_core::rule_pack_ctx;
 use _rust_core::domains::{
-    attach_axis_locations_to_json, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_filtered_returning_grid,
+    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_pack, DomainAuditFilter,
 };
 
 use _rust_core::batch_frames::{
@@ -43,10 +44,10 @@ use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::v7_bridge::{self, finalize_measure_json};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
-    inspect_for_output, list_target_layouts_for_all_file,
+    inspect_for_output_with_aliases, list_target_layouts_for_all_file,
     load_cad_doc_cached, load_cad_doc_cached_with_hit, maybe_trim_heap,
     resolve_measure_layout_with_reason, search_file_rs_filtered_paged, stats_impl_with_all_opts,
-    InspectOutput, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
+    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
 use clap::{Args, Parser, Subcommand};
@@ -1563,8 +1564,9 @@ fn inspect_all_layouts_payload(
     req: &InspectRequest<'_>,
     cached: &_rust_core::CachedCadDoc,
     preview_out: Option<&RenderOutcome>,
+    pack: &cad_plugin_api::RulePack,
 ) -> Result<(InspectOutput, Value), CadError> {
-    let (res0, top_obj) = command_dispatch::inspect_all_layouts_base(req, cached)?;
+    let (res0, top_obj) = command_dispatch::inspect_all_layouts_base_with_pack(req, cached, Some(pack))?;
     Ok((
         res0,
         json!({
@@ -1710,7 +1712,7 @@ fn finalize_query_json(
     if let Some(obj) = val.as_object_mut() {
         obj.insert("snapshot_version".into(), json!(doc_id));
     }
-    if let Some(qe) = _rust_core::scene_ir::peek_cached_query_enrich_for_file(file) {
+    if let Some(qe) = _rust_core::scene_ir::get_or_init_cached_query_enrich_for_file(file) {
         v7_bridge::enrich_query_response_from_cache(val, &qe, instances, source_file, pack);
     } else if let Ok(cached) = load_cad_doc_cached(file) {
         v7_bridge::enrich_response(val, VerbKind::Query, &cached.doc, instances, source_file, pack);
@@ -1776,7 +1778,7 @@ fn print_query_page<T: serde::Serialize>(
         if opts.pattern.is_some() {
             val["hits"] = val[opts.field].clone();
         }
-        attach_axis_locations_to_json(&mut val, opts.file, layout, rotate)?;
+        attach_axis_locations_to_json_with_pack(&mut val, opts.file, layout, rotate, Some(opts.pack))?;
     }
     let doc_id = finalize_query_json(
         &mut val,
@@ -1808,7 +1810,7 @@ fn finalize_render_json(
         return Ok(());
     };
     let saved_path = if save_context {
-        Some(v7_bridge::persist_rule_pack_context(Path::new(file), pack)?)
+        Some(rule_pack_ctx::persist_rule_pack_context(Path::new(file), pack)?)
     } else {
         None
     };
@@ -2558,8 +2560,7 @@ fn run() -> Result<(), CadError> {
             };
             inspect_req.validate()?;
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             match inspect_req.target_kind() {
                 InspectTarget::SheetSetDst => {
                     let mut val = command_dispatch::execute_inspect_dst(
@@ -2600,7 +2601,7 @@ fn run() -> Result<(), CadError> {
                             max_files,
                             false,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(
+                        rule_pack_ctx::finalize_saved_context_in_json(
                             Path::new(&file),
                             &pack,
                             save_context,
@@ -2628,8 +2629,8 @@ fn run() -> Result<(), CadError> {
                     };
                     let cached = load_cad_doc_cached(&file)?;
                     let (res, mut val) =
-                        inspect_all_layouts_payload(&inspect_req, &cached, preview_out.as_ref())?;
-                    let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
+                        inspect_all_layouts_payload(&inspect_req, &cached, preview_out.as_ref(), &pack)?;
+                    let fields_set = _rust_core::parse_fields_set(fields.as_deref());
                     if json {
                         let snap = v7_bridge::summary_inputs(&val);
                         if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
@@ -2658,7 +2659,7 @@ fn run() -> Result<(), CadError> {
                             _rust_core::apply_multi_layout_inspect_token_budget(ins_obj, bt, &file);
                         }
                     }
-                    v7_bridge::finalize_saved_context_in_json(
+                    rule_pack_ctx::finalize_saved_context_in_json(
                         Path::new(&file),
                         &pack,
                         save_context,
@@ -2687,9 +2688,19 @@ fn run() -> Result<(), CadError> {
                 }
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
-                let (mut res, frames_out) = inspect_for_output(
-                    &file, &cached, &layout, !no_rotate, include_occluded,
-                    fields.as_deref(), include_entities,
+                let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
+                let (mut res, frames_out) = inspect_for_output_with_aliases(
+                    &file,
+                    &cached,
+                    InspectOutputOpts {
+                        layout: &layout,
+                        rotate: !no_rotate,
+                        include_occluded,
+                        fields: fields.as_deref(),
+                        include_entities,
+                        single_layout: true,
+                        tb_aliases,
+                    },
                 )?;
                 let preview_out = if let Some(ref p) = preview {
                     Some(render_file_ex(
@@ -2709,12 +2720,12 @@ fn run() -> Result<(), CadError> {
                     None
                 };
                 let saved_source = if save_context {
-                    Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                    Some(rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?)
                 } else {
                     None
                 };
                 let eff_source_file = saved_source.as_deref().or(source_file.as_deref());
-                let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
+                let fields_set = _rust_core::parse_fields_set(fields.as_deref());
                 let mut v7_extra = serde_json::Map::new();
                 if json {
                     let frames_brief = frames_out.as_ref().map(|fr| {
@@ -3050,8 +3061,7 @@ fn run() -> Result<(), CadError> {
                 _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             if let Some(ref sample_bb) = like_bbox {
                 let layers = parse_csv_list(&layer);
                 if json {
@@ -3071,10 +3081,10 @@ fn run() -> Result<(), CadError> {
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing symbol match: {e}"))?;
                     if with_axes {
-                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        attach_axis_locations_to_json_with_pack(&mut val, &file, &layout, !no_rotate, Some(&pack))?;
                     }
                     let doc_id = finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
@@ -3094,7 +3104,7 @@ fn run() -> Result<(), CadError> {
                         },
                         false,
                     )?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 }
             } else if let Some(ref pattern) = text {
                 let layers = parse_csv_list(&layer);
@@ -3110,7 +3120,7 @@ fn run() -> Result<(), CadError> {
                         offset,
                         eff_limit,
                     )?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     if json {
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing catalog search result: {e}"))?;
@@ -3151,20 +3161,21 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if with_axes {
-                        _rust_core::domains::attach_axis_locations_for_layout_or_all(
+                        _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(
                             &mut val,
                             &file,
                             "all",
                             !no_rotate,
+                            Some(&pack),
                         );
                     }
                     if json {
                         let doc_id = finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, doc_id.as_deref());
                         print_json_pretty(&val)?;
                     } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), val["total"]);
                     }
                 } else {
@@ -3181,7 +3192,7 @@ fn run() -> Result<(), CadError> {
                         block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
                     let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
-                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                        Some(rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
                         None
                     };
@@ -3229,11 +3240,12 @@ fn run() -> Result<(), CadError> {
                     },
                 )?;
                 if with_axes {
-                    _rust_core::domains::attach_axis_locations_for_layout_or_all(
+                    _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(
                         &mut val,
                         &file,
                         "all",
                         !no_rotate,
+                        Some(&pack),
                     );
                 }
                 if json {
@@ -3264,11 +3276,11 @@ fn run() -> Result<(), CadError> {
                         }
                     }
                     let doc_id = finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), val["total"]);
                 }
             } else {
@@ -3288,7 +3300,7 @@ fn run() -> Result<(), CadError> {
                             block.as_deref(), None, true, offset, limit)?;
                         let mut res = page.instances()?;
                         let saved = if save_context {
-                            Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                            Some(rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?)
                         } else {
                             None
                         };
@@ -3340,7 +3352,7 @@ fn run() -> Result<(), CadError> {
                             limit,
                             false,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
@@ -3348,7 +3360,7 @@ fn run() -> Result<(), CadError> {
                         block.as_deref(), None, false, offset, limit)?;
                     let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
-                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                        Some(rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
                         None
                     };
@@ -3478,10 +3490,9 @@ fn run() -> Result<(), CadError> {
                 return Ok(());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let (eff_unit, eff_scale, unit_from_context) =
-                v7_bridge::resolve_measure_priors(unit.as_deref(), scale, &pack);
+                rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             if layout.eq_ignore_ascii_case("all") {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
@@ -3507,11 +3518,11 @@ fn run() -> Result<(), CadError> {
                             source_file.as_deref(),
                             &pack,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&val)?;
                     } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
                             layout_names.len(), val["total"], val["offset"], val["returned"]
@@ -3580,7 +3591,7 @@ fn run() -> Result<(), CadError> {
                             source_file.as_deref(),
                             &pack,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         if loops {
                             let summary = val.as_object().ok_or("missing measure summary")?;
@@ -3598,7 +3609,7 @@ fn run() -> Result<(), CadError> {
                             print_json_pretty(&val)?;
                         }
                     } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
                             layout_names.len(),
@@ -3652,7 +3663,7 @@ fn run() -> Result<(), CadError> {
                     if json {
                         finalize_measure_json(&mut val, &file, unit_from_context, source_file.as_deref(), &pack)?;
                     }
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                     print_json_pretty(&val)?;
                     return Ok(());
@@ -3702,7 +3713,7 @@ fn run() -> Result<(), CadError> {
                             &pack,
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         let summary = val.as_object().filter(|v| v.contains_key("loops"))
                             .ok_or("missing loop summary")?;
@@ -3726,7 +3737,7 @@ fn run() -> Result<(), CadError> {
                             },
                             false,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else if instances {
                     if json {
@@ -3745,7 +3756,7 @@ fn run() -> Result<(), CadError> {
                             source_file.as_deref(),
                             &pack,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&val)?;
                     } else {
@@ -3760,7 +3771,7 @@ fn run() -> Result<(), CadError> {
                             limit,
                             false,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else {
                     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -3790,7 +3801,7 @@ fn run() -> Result<(), CadError> {
                             &pack,
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         measure_cache::output(cache, &val, &val)?;
                     } else {
@@ -3810,7 +3821,7 @@ fn run() -> Result<(), CadError> {
                             },
                             false,
                         )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 }
             }
@@ -3903,8 +3914,7 @@ fn run() -> Result<(), CadError> {
                 return Ok(());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
             match route {
                 RenderRoute::Source => unreachable!(),
@@ -4107,7 +4117,7 @@ fn run() -> Result<(), CadError> {
                 }
             }
             if !json && save_context {
-                v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?;
+                rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
             }
             Ok(())
         })?,
@@ -4382,19 +4392,18 @@ fn run() -> Result<(), CadError> {
         } => _rust_core::with_request_snapshot(&file, || -> Result<(), CadError> {
             command_dispatch::validate_audit_line_faces(&file, &layout, line_faces)?;
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if Path::new(&file).is_dir() || v7_bridge::is_dst_path(Path::new(&file)) {
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
-                let mut val = v7_bridge::audit_project_graph_path(Path::new(&file), &opts)?;
+                let mut val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
                 if let Some(ctx_v) =
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
+                    rule_pack_ctx::build_context_applied_json(source_file.as_deref(), &pack)
                 {
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("context_applied".into(), ctx_v);
                     }
                 }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 if json {
                     attach_agent_fields(&mut val, None);
                     print_json_pretty(&val)?;
@@ -4408,7 +4417,7 @@ fn run() -> Result<(), CadError> {
                     );
                 }
             } else {
-                let eff_domain = v7_bridge::resolve_audit_domain(&domain, &pack).to_string();
+                let eff_domain = rule_pack_ctx::resolve_audit_domain(&domain, &pack).to_string();
                 let layers = parse_csv_list(&layer);
                 if layout.eq_ignore_ascii_case("all") {
                     let layout_names = list_target_layouts_for_all_file(&file)?;
@@ -4442,15 +4451,24 @@ fn run() -> Result<(), CadError> {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("domain".into(), json!(eff_domain));
                             obj.insert("health".into(), health_val);
-                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-                                obj, &file, lay, !no_rotate, &eff_domain, bbox_arr, &layers,
+                            aec_grid = enrich_audit_json_with_domain_pack(
+                                obj,
+                                &file,
+                                lay,
+                                !no_rotate,
+                                &eff_domain,
+                                &DomainAuditFilter {
+                                    bbox_filter: bbox_arr,
+                                    layers: &layers,
+                                    pack: Some(&pack),
+                                },
                             )?;
                         }
                         if with_axes {
                             if let Some(ref grid) = aec_grid {
                                 attach_axis_locations_with_grid(&mut val, grid);
                             } else {
-                                attach_axis_locations_to_json(&mut val, &file, lay, !no_rotate)?;
+                                attach_axis_locations_to_json_with_pack(&mut val, &file, lay, !no_rotate, Some(&pack))?;
                             }
                         }
                         layouts_data.push(val);
@@ -4492,7 +4510,7 @@ fn run() -> Result<(), CadError> {
                             );
                         }
                     }
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut out_val))?;
+                    rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut out_val))?;
                     if json {
                         attach_agent_fields(&mut out_val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&out_val)?;
@@ -4551,14 +4569,17 @@ fn run() -> Result<(), CadError> {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("domain".into(), json!(eff_domain));
                             obj.insert("health".into(), health_val);
-                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
+                            aec_grid = enrich_audit_json_with_domain_pack(
                                 obj,
                                 &file,
                                 &eff_audit_layout,
                                 !no_rotate,
                                 &eff_domain,
-                                bbox_arr,
-                                &layers,
+                                &DomainAuditFilter {
+                                    bbox_filter: bbox_arr,
+                                    layers: &layers,
+                                    pack: Some(&pack),
+                                },
                             )?;
                             let cached = load_cad_doc_cached(&file)?;
                             v7_bridge::attach_audit_native_enrichments_with_plugin(
@@ -4589,11 +4610,12 @@ fn run() -> Result<(), CadError> {
                                 if let Some(ref grid) = aec_grid {
                                     attach_axis_locations_with_grid(&mut val, grid);
                                 } else {
-                                    attach_axis_locations_to_json(
+                                    attach_axis_locations_to_json_with_pack(
                                         &mut val,
                                         &file,
                                         &eff_audit_layout,
                                         !no_rotate,
+                                        Some(&pack),
                                     )?;
                                 }
                             }
@@ -4602,11 +4624,11 @@ fn run() -> Result<(), CadError> {
                                 let scene = load_or_build_scene_with_rotate(&file, &eff_audit_layout, !no_rotate)?;
                                 val["line_faces"] = line_faces::report(&scene, &layers, bbox_arr, &Default::default())?;
                             }
-                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                            rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                             attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                             print_json_pretty(&val)?;
                         } else {
-                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                            rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                             println!(
                                 "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                                 res.active_layout,
@@ -4640,7 +4662,7 @@ fn run() -> Result<(), CadError> {
                             }
                         }
                     } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        rule_pack_ctx::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                             res.active_layout,

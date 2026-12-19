@@ -16,12 +16,14 @@ use crate::command_dispatch::{
     SvgRenderRequest, TileRenderRequest,
 };
 use crate::domains::{
-    attach_axis_locations_to_json, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_filtered_returning_grid,
+    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_pack, DomainAuditFilter,
 };
 use crate::error_classify::CadError;
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
+use crate::project_audit;
 use crate::render::resolve_raster_out_path;
+use crate::rule_pack_ctx;
 use crate::scene_ir::{
     query_layouts_paged, QueryPage,
 };
@@ -536,7 +538,6 @@ pub(crate) fn with_request<T>(flag: Option<CancelFlag>, run: impl FnOnce() -> T)
 #[derive(Clone)]
 pub(crate) struct RequestContext {
     cancellation: Option<CancelFlag>,
-    rules: Option<cad_plugin_api::RulePack>,
     allow_external_xrefs: bool,
     identity: Option<Arc<crate::cad_trace::IdentityStats>>,
 }
@@ -545,7 +546,6 @@ impl RequestContext {
     pub(crate) fn capture() -> Self {
         Self {
             cancellation: current_request(),
-            rules: v7_bridge::snapshot_active_rule_pack(),
             allow_external_xrefs: crate::fidelity_ext::allow_external_xrefs_enabled(),
             identity: crate::cad_trace::identity_stats_scope(),
         }
@@ -553,7 +553,6 @@ impl RequestContext {
 
     pub(crate) fn run<T>(&self, run: impl FnOnce() -> T) -> T {
         let _identity = crate::cad_trace::enter_identity_stats(self.identity.clone());
-        let _rules = v7_bridge::enter_rule_pack_snapshot(self.rules.as_ref());
         let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
         with_request(self.cancellation.clone(), run)
     }
@@ -1380,7 +1379,7 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 
 fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let req = InspectRequest {
         file,
         layout: opt_str(args, "layout").unwrap_or("auto"),
@@ -1410,8 +1409,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
     };
     req.validate()?;
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(req.file), req.ctx.context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+        rule_pack_ctx::resolve_rule_pack_readonly(Path::new(req.file), req.ctx.context)?;
 
     match req.target_kind() {
         command_dispatch::InspectTarget::SheetSetDst => {
@@ -1444,8 +1442,8 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
         let cached = load_cad_doc_cached(req.file)?;
         if req.layout.eq_ignore_ascii_case("all") {
             let (primary_res, mut top_val) =
-                command_dispatch::inspect_all_layouts_base(&req, &cached)?;
-            let fields_set = v7_bridge::parse_fields_set(req.fields);
+                command_dispatch::inspect_all_layouts_base_with_pack(&req, &cached, Some(&pack))?;
+            let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
             {
                 let snap = top_val
                     .get("layouts_inspected")
@@ -1479,7 +1477,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
                     crate::apply_multi_layout_inspect_token_budget(top_obj, bt, req.file);
                 }
             }
-            v7_bridge::finalize_saved_context_in_json(
+            rule_pack_ctx::finalize_saved_context_in_json(
                 Path::new(req.file),
                 &pack,
                 req.ctx.save_context,
@@ -1500,7 +1498,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
             source_file.as_deref(),
             &pack,
         )?;
-        v7_bridge::finalize_saved_context_in_json(
+        rule_pack_ctx::finalize_saved_context_in_json(
             Path::new(req.file),
             &pack,
             req.ctx.save_context,
@@ -1622,11 +1620,10 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     let with_axes = opt_bool(args, "with_axes", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+        rule_pack_ctx::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
@@ -1690,7 +1687,13 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     }
     if !Path::new(file).is_dir() {
         if with_axes {
-            crate::domains::attach_axis_locations_for_layout_or_all(&mut val, file, layout, !no_rotate);
+            crate::domains::attach_axis_locations_for_layout_or_all_with_pack(
+                &mut val,
+                file,
+                layout,
+                !no_rotate,
+                Some(&pack),
+            );
         }
         if has_instances && include_blocks {
             let ref_names: Vec<String> = val
@@ -1714,22 +1717,31 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
                 }
             }
         }
-        let cached_enrich = if !layout.eq_ignore_ascii_case("all") {
-            crate::scene_ir::peek_cached_query_enrich(file, layout, !no_rotate)
+        if aggregate {
+            if let (Some(obj), Some(ctx_val)) = (
+                val.as_object_mut(),
+                rule_pack_ctx::build_context_applied_json(source_file.as_deref(), &pack),
+            ) {
+                obj.insert("context_applied".into(), ctx_val);
+            }
         } else {
-            None
-        };
-        if let Some(ref qe) = cached_enrich {
-            v7_bridge::enrich_query_response_from_cache(
-                &mut val, qe, has_instances, source_file.as_deref(), &pack,
-            );
-        } else if let Ok(cached) = load_cad_doc_cached(file) {
-            v7_bridge::enrich_response(
-                &mut val, VerbKind::Query, &cached.doc, has_instances, source_file.as_deref(), &pack,
-            );
+            let cached_enrich = if !layout.eq_ignore_ascii_case("all") {
+                crate::scene_ir::get_or_init_cached_query_enrich(file, layout, !no_rotate)
+            } else {
+                None
+            };
+            if let Some(ref qe) = cached_enrich {
+                v7_bridge::enrich_query_response_from_cache(
+                    &mut val, qe, has_instances, source_file.as_deref(), &pack,
+                );
+            } else if let Ok(cached) = load_cad_doc_cached(file) {
+                v7_bridge::enrich_response(
+                    &mut val, VerbKind::Query, &cached.doc, has_instances, source_file.as_deref(), &pack,
+                );
+            }
         }
     }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    rule_pack_ctx::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     crate::doc_identity::attach_agent_fields(&mut val, doc_id.as_deref());
     Ok(val)
 }
@@ -2064,15 +2076,14 @@ fn measure_with_context(
         crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
         return Ok(val);
     }
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+        rule_pack_ctx::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let explicit_unit = opt_str(args, "unit");
     let explicit_scale = args.get("scale").and_then(|v| v.as_f64());
     let (eff_unit, eff_scale, unit_from_context) =
-        v7_bridge::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+        rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
 
     let mut eff_args = args.clone();
     if let Some(m) = eff_args.as_object_mut() {
@@ -2132,7 +2143,7 @@ fn measure_with_context(
             val["mixed_faces"] = mixed_faces::report(&scene, &layers, bbox, &opts)?;
         }
     }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    rule_pack_ctx::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
     Ok(val)
 }
@@ -2425,7 +2436,7 @@ fn tool_cad_render(
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let render_req = RenderRequest {
         file,
         out: eff_out,
@@ -2486,8 +2497,7 @@ fn tool_cad_render(
             return Ok((result,None));
         }
         let (source_file, pack) =
-            v7_bridge::resolve_rule_pack_readonly(Path::new(file), render_req.ctx.context)?;
-        let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+            rule_pack_ctx::resolve_rule_pack_readonly(Path::new(file), render_req.ctx.context)?;
 
         let (mut val, img_bytes) = match route {
             RenderRoute::Source => unreachable!(),
@@ -2597,7 +2607,7 @@ fn tool_cad_render(
                 &pack,
             );
         }
-        v7_bridge::finalize_saved_context_in_json(
+        rule_pack_ctx::finalize_saved_context_in_json(
             Path::new(file),
             &pack,
             render_req.ctx.save_context,
@@ -2703,30 +2713,29 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
     let layer_state = opt_str(args, "layer_state");
     let lisp_expr = opt_str(args, "lisp");
     let accore_plugin = opt_str(args, "accore_plugin");
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+        rule_pack_ctx::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
 
-    if Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file)) {
+    if Path::new(file).is_dir() || project_audit::is_dst_path(Path::new(file)) {
         let opts = crate::project_audit::ProjectAuditOptions {
             recursive: opt_bool(args, "recursive", true),
             max_files: args.get("max_files").and_then(|v| v.as_u64()).map(|n| n as usize),
         };
-        let mut val = v7_bridge::audit_project_graph_path(Path::new(file), &opts)?;
-        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
+        let mut val = project_audit::audit_project_graph_path(Path::new(file), &opts)?;
+        if let Some(ctx_v) = rule_pack_ctx::build_context_applied_json(source_file.as_deref(), &pack) {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("context_applied".into(), ctx_v);
             }
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        rule_pack_ctx::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
         crate::doc_identity::attach_agent_fields(&mut val, None);
         return Ok(val);
     }
 
     crate::with_request_snapshot(file, || -> Result<Value, CadError> {
-        let domain = v7_bridge::resolve_audit_domain(raw_domain, &pack);
+        let domain = rule_pack_ctx::resolve_audit_domain(raw_domain, &pack);
         let mut layers = opt_string_list(args, "layers");
         if layers.is_empty() {
             layers = opt_string_list(args, "layer");
@@ -2775,15 +2784,30 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
                     );
                     obj.insert("domain".into(), json!(domain));
                     obj.insert("health".into(), health_val);
-                    aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-                        obj, file, lay, !no_rotate, domain, bbox_filter, &layers,
+                    aec_grid = enrich_audit_json_with_domain_pack(
+                        obj,
+                        file,
+                        lay,
+                        !no_rotate,
+                        domain,
+                        &DomainAuditFilter {
+                            bbox_filter,
+                            layers: &layers,
+                            pack: Some(&pack),
+                        },
                     )?;
                 }
                 if with_axes {
                     if let Some(ref grid) = aec_grid {
                         attach_axis_locations_with_grid(&mut val, grid);
                     } else {
-                        attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                        attach_axis_locations_to_json_with_pack(
+                            &mut val,
+                            file,
+                            lay,
+                            !no_rotate,
+                            Some(&pack),
+                        )?;
                     }
                 }
                 layouts_data.push(val);
@@ -2824,7 +2848,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
                     );
                 }
             }
-            v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut out_val))?;
+            rule_pack_ctx::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut out_val))?;
             crate::doc_identity::attach_agent_fields(&mut out_val, crate::request_doc_id_or_derive(file).as_deref());
             return Ok(out_val);
         }
@@ -2864,14 +2888,17 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
             );
             obj.insert("domain".into(), json!(domain));
             obj.insert("health".into(), health_val);
-            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
+            aec_grid = enrich_audit_json_with_domain_pack(
                 obj,
                 file,
                 eff_audit_layout,
                 !no_rotate,
                 domain,
-                bbox_filter,
-                &layers,
+                &DomainAuditFilter {
+                    bbox_filter,
+                    layers: &layers,
+                    pack: Some(&pack),
+                },
             )?;
             let cached = load_cad_doc_cached(file)?;
             v7_bridge::attach_audit_native_enrichments_with_plugin(
@@ -2899,7 +2926,13 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
             if let Some(ref grid) = aec_grid {
                 attach_axis_locations_with_grid(&mut val, grid);
             } else {
-                attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+                attach_axis_locations_to_json_with_pack(
+                    &mut val,
+                    file,
+                    eff_audit_layout,
+                    !no_rotate,
+                    Some(&pack),
+                )?;
             }
         }
         if opt_bool(args, "line_faces", false) {
@@ -2908,7 +2941,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
                 &scene, &layers, bbox_filter, &Default::default(),
             )?;
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        rule_pack_ctx::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
         crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
         Ok(val)
     })
@@ -2916,7 +2949,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
 
 fn tool_cad_axes(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2953,7 +2986,7 @@ fn tool_cad_axes(args: &Value) -> Result<Value, CadError> {
 
 fn tool_cad_cross_check(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2973,7 +3006,7 @@ fn tool_cad_cross_check(args: &Value) -> Result<Value, CadError> {
 
 fn tool_cad_overlay_check(args: &Value) -> Result<Value, CadError> {
     let files = opt_path_list(args, "files")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -3001,7 +3034,7 @@ fn tool_cad_overlay_check(args: &Value) -> Result<Value, CadError> {
 
 fn tool_cad_pmi(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -3020,7 +3053,7 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, CadError> {
 fn tool_cad_diff(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file_a = req_str(args, "file_a")?;
     let file_b = req_str(args, "file_b")?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -3196,7 +3229,7 @@ fn annotate_inner(
         return crate::drawing::edit(file, spec, out).map_err(CadError::from);
     }
     policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);

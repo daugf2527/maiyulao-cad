@@ -1,0 +1,433 @@
+//! Explicit RulePack & ProjectContext resolution, persistence, and stateless helpers.
+//!
+//! Replaces legacy thread-local rule-pack state so every caller passes
+//! `&RulePack` / `Option<&RulePack>` or compiled `TitleBlockAliasMap` explicitly across
+//! thread boundaries without TLS mutation or per-entity heap allocation.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, ProjectContext, RulePack};
+use serde_json::{json, Map, Value};
+
+use crate::cad_protocol::TitleBlockAliasMap;
+
+/// Use confirmed project units first without copying the project's rule maps.
+pub fn model_unit_mm(pack: Option<&RulePack>, insunits: i16) -> Option<f64> {
+    pack.and_then(|p| p.context.unit_conversion())
+        .map(|u| u.len_to_m * 1000.0)
+        .or_else(|| crate::DrawingScaleContext::insunits_scale_to_mm(insunits))
+}
+
+/// Resolve an explicit unit override from a [`ProjectContext`] into millimeters per CAD unit.
+pub fn context_unit_to_mm(ctx: &ProjectContext) -> Option<f64> {
+    ctx.base_unit
+        .as_deref()
+        .and_then(|u| match u.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" => Some(1.0),
+            "cm" | "centimeter" | "centimeters" => Some(10.0),
+            "dm" | "decimeter" | "decimeters" => Some(100.0),
+            "m" | "meter" | "meters" => Some(1000.0),
+            "in" | "inch" | "inches" => Some(25.4),
+            "ft" | "foot" | "feet" => Some(304.8),
+            _ => None,
+        })
+}
+
+/// Evaluate `[semantic_layers]` rules against an entity's raw layer + visual style
+/// without TLS access or heap allocation on the hot path.
+#[inline]
+pub fn resolve_semantic_layer<'a>(
+    pack: &'a RulePack,
+    raw_layer: &str,
+    aci_color: Option<i16>,
+    lineweight_mm: Option<f64>,
+    linetype: Option<&str>,
+    block_name: Option<&str>,
+) -> Option<&'a str> {
+    if pack.semantic_layers.is_empty() {
+        return None;
+    }
+    pack.resolve_virtual_semantic_layer_with_block(
+        raw_layer,
+        aci_color,
+        lineweight_mm,
+        linetype,
+        block_name,
+    )
+}
+
+fn canonical_tb_key_from_slot(slot_name: &str) -> Option<(&'static str, bool)> {
+    match slot_name.trim().to_ascii_lowercase().as_str() {
+        "drawing_title" | "title" => Some(("DRAWING TITLE", false)),
+        "drawing_no" | "dwg_no" | "doc_no" => Some(("DRAWING NO", false)),
+        "scale" => Some(("SCALE", false)),
+        "date" | "issue_date" => Some(("DATE", true)),
+        "project" | "project_name" => Some(("PROJECT", false)),
+        "company" | "firm" | "design_institute" => Some(("COMPANY", false)),
+        "author" | "drawn" | "designed" => Some(("DRAWN", false)),
+        "revision" | "rev" => Some(("REVISION", false)),
+        "sheet" | "sheet_no" => Some(("SHEET", false)),
+        _ => None,
+    }
+}
+
+/// Pre-compile `[titleblock_aliases]` from a [`RulePack`] into a zero-external-dependency
+/// kernel [`TitleBlockAliasMap`], normalizing every alias once up front.
+pub fn compile_titleblock_aliases(pack: &RulePack) -> TitleBlockAliasMap {
+    if pack.titleblock_aliases.is_empty() {
+        return TitleBlockAliasMap::default();
+    }
+    let mut entries = Vec::new();
+    for (slot_key, aliases) in &pack.titleblock_aliases {
+        let Some(canon) = canonical_tb_key_from_slot(slot_key) else {
+            continue;
+        };
+        for alias in aliases {
+            let alias_norm: String = alias
+                .trim()
+                .trim_end_matches([':', '：', ';', '；', '.'])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_uppercase();
+            let alias_compact: String = alias_norm
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
+                .collect();
+            if !alias_norm.is_empty() || !alias_compact.is_empty() {
+                entries.push((alias_norm, alias_compact, canon));
+            }
+        }
+    }
+    TitleBlockAliasMap::from_entries(entries)
+}
+
+/// Compile `[titleblock_aliases]` into an `Option<Arc<TitleBlockAliasMap>>`, returning `None`
+/// when the pack defines no valid custom aliases.
+pub fn compile_titleblock_aliases_arc(pack: &RulePack) -> Option<Arc<TitleBlockAliasMap>> {
+    let map = compile_titleblock_aliases(pack);
+    if map.is_empty() {
+        None
+    } else {
+        Some(Arc::new(map))
+    }
+}
+
+/// Read-only resolution of effective [`RulePack`] (discovers `.maiyulao-context.toml` and
+/// merges optional `--context` without writing anything to disk). Call [`persist_rule_pack_context`]
+/// only after argument validation and command execution succeed.
+pub fn resolve_rule_pack_readonly(
+    target_path: &Path,
+    context_arg: Option<&str>,
+) -> Result<(Option<PathBuf>, RulePack), String> {
+    let (mut source_file, mut pack) = match discover_context_for_drawing(target_path)? {
+        Some((p, discovered)) => (Some(p), discovered),
+        None => (None, RulePack::default()),
+    };
+
+    if let Some(raw) = context_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let overlay = if raw.starts_with('{') {
+            RulePack::from_json_str(raw)?
+        } else {
+            let p = Path::new(raw);
+            if !p.exists() {
+                return Err(format!(
+                    "InvalidArgs: context file '{}' does not exist (pass inline JSON '{{...}}' or an existing .toml/.json path)",
+                    p.display()
+                ));
+            }
+            if source_file.is_none() {
+                source_file = Some(p.to_path_buf());
+            }
+            RulePack::from_file(p)?
+        };
+        merge_rule_pack(&mut pack, &overlay);
+    }
+
+    Ok((source_file, pack))
+}
+
+/// Atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
+pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<PathBuf, String> {
+    let target_dir = if target_path.is_dir() {
+        target_path
+    } else {
+        target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    save_or_merge_context_toml(target_dir, &pack.context)
+}
+
+/// Persist `pack.context` only after a command has succeeded, and patch `source_file`
+/// inside any `context_applied` payload (both top-level and `inspect.context_applied`)
+/// so the returned JSON accurately reflects the written `.maiyulao-context.toml`.
+pub fn finalize_saved_context_in_json(
+    target_path: &Path,
+    pack: &RulePack,
+    save_context: bool,
+    val: Option<&mut Value>,
+) -> Result<Option<PathBuf>, String> {
+    if !save_context {
+        return Ok(None);
+    }
+    let saved = persist_rule_pack_context(target_path, pack)?;
+    let saved_str = saved.display().to_string();
+    if let Some(root) = val {
+        let patch_ctx = |obj: &mut Map<String, Value>| {
+            if let Some(ca) = obj.get_mut("context_applied").and_then(|v| v.as_object_mut()) {
+                ca.insert("source_file".into(), json!(saved_str));
+            }
+        };
+        if let Some(top_obj) = root.as_object_mut() {
+            patch_ctx(top_obj);
+            if let Some(ins_obj) = top_obj.get_mut("inspect").and_then(|v| v.as_object_mut()) {
+                patch_ctx(ins_obj);
+            }
+        }
+    }
+    Ok(Some(saved))
+}
+
+fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
+    if overlay.meta.pack_name.is_some() {
+        base.meta.pack_name = overlay.meta.pack_name.clone();
+    }
+    if overlay.meta.version.is_some() {
+        base.meta.version = overlay.meta.version.clone();
+    }
+    if overlay.meta.inherits_dws.is_some() {
+        base.meta.inherits_dws = overlay.meta.inherits_dws.clone();
+    }
+    if overlay.meta.description.is_some() {
+        base.meta.description = overlay.meta.description.clone();
+    }
+    base.context.merge_from(&overlay.context);
+    for (k, v) in &overlay.semantic_layers {
+        base.semantic_layers.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &overlay.titleblock_aliases {
+        base.titleblock_aliases.insert(k.clone(), v.clone());
+    }
+    if !overlay.compliance_rules.is_empty() {
+        base.compliance_rules = overlay.compliance_rules.clone();
+    }
+}
+
+/// Extract an optional `--context`-equivalent string from MCP tool arguments where
+/// `"context"` may be either a JSON object or a string (inline JSON or file path).
+pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("context") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Object(_)) => serde_json::to_string(&args["context"])
+            .map(Some)
+            .map_err(|e| format!("InvalidArgs: failed serializing MCP context object: {e}")),
+        Some(_) => Err("InvalidArgs: 'context' must be a JSON object or path string".to_string()),
+    }
+}
+
+/// Build a compact `"context_applied"` JSON object whenever `pack.context` is non-empty,
+/// explicitly distinguishing runtime-consumed `effective_fields` from persisted-only
+/// `saved_only_fields` so callers are never misled about which context keys affect computation.
+pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -> Option<Value> {
+    if pack.context.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    if let Some(p) = source_file {
+        obj.insert("source_file".into(), json!(p.display().to_string()));
+    }
+    let mut effective_fields: Vec<&'static str> = Vec::new();
+    let mut saved_only_fields: Vec<&'static str> = Vec::new();
+    let c = &pack.context;
+    if c.domain.is_some() {
+        effective_fields.push("domain");
+    }
+    if c.base_unit.is_some() {
+        effective_fields.push("base_unit");
+    }
+    if c.scale.is_some() {
+        effective_fields.push("scale");
+    }
+    if c.general_standard.is_some() {
+        effective_fields.push("general_standard");
+    }
+    if c.projection.is_some() {
+        effective_fields.push("projection");
+    }
+    if c.closure_policy.is_some() {
+        saved_only_fields.push("closure_policy");
+    }
+    if c.target_frame.is_some() {
+        saved_only_fields.push("target_frame");
+    }
+    if !c.layer_style_mapping.is_empty() {
+        saved_only_fields.push("layer_style_mapping");
+    }
+    if !c.titleblock_slot_map.is_empty() {
+        saved_only_fields.push("titleblock_slot_map");
+    }
+    if !c.anonymous_block_map.is_empty() {
+        saved_only_fields.push("anonymous_block_map");
+    }
+    if !c.shx_dirs.is_empty() {
+        saved_only_fields.push("shx_dirs");
+    }
+    if !c.xref_map.is_empty() {
+        saved_only_fields.push("xref_map");
+    }
+    if c.encoding.is_some() {
+        saved_only_fields.push("encoding");
+    }
+    if c.seismic_grade.is_some() {
+        saved_only_fields.push("seismic_grade");
+    }
+    if let Ok(ctx_val) = serde_json::to_value(&pack.context) {
+        obj.insert("context".into(), ctx_val);
+    }
+    obj.insert("effective_fields".into(), json!(effective_fields));
+    if !saved_only_fields.is_empty() {
+        obj.insert("saved_only_fields".into(), json!(saved_only_fields));
+    }
+    Some(Value::Object(obj))
+}
+
+/// Determine effective unit override and linear scale for `measure` by consulting
+/// explicit CLI/MCP args first and falling back to `pack.context` priors.
+///
+/// Returns `(effective_unit, effective_scale, unit_from_context)`.
+pub fn resolve_measure_priors<'a>(
+    explicit_unit: Option<&'a str>,
+    explicit_scale: Option<f64>,
+    pack: &'a RulePack,
+) -> (Option<&'a str>, Option<f64>, bool) {
+    let unit_is_explicit = explicit_unit
+        .map(|u| {
+            let t = u.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
+        })
+        .unwrap_or(false);
+
+    let (eff_unit, unit_from_context) = if unit_is_explicit {
+        (explicit_unit, false)
+    } else if let Some(ref ctx_unit) = pack.context.base_unit {
+        (Some(ctx_unit.as_str()), true)
+    } else {
+        (explicit_unit, false)
+    };
+
+    let eff_scale = explicit_scale.or(pack.context.scale);
+    (eff_unit, eff_scale, unit_from_context)
+}
+
+/// Mark `measure` output with `"units_source": "context_verified"` (and confidence tag)
+/// when the active physical unit came from `ProjectContext`.
+pub fn mark_measure_context_verified(obj: &mut Map<String, Value>, unit_from_context: bool) {
+    if !unit_from_context {
+        return;
+    }
+    obj.insert("units_source".into(), json!("context_verified"));
+    if obj
+        .get("total_net_area_m2")
+        .is_some_and(|v| v.is_number())
+    {
+        obj.insert(
+            "area_m2_confidence".into(),
+            json!(cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED),
+        );
+    }
+}
+
+/// Determine effective audit domain (`"core"`, `"aec"`, or `"mcad"`), allowing
+/// `pack.context.domain` to auto-select `"aec"` or `"mcad"` when the caller left
+/// `--domain` at default `"core"` (or `"auto"`).
+pub fn resolve_audit_domain<'a>(explicit_domain: &'a str, pack: &RulePack) -> &'a str {
+    let norm = explicit_domain.trim();
+    if norm.eq_ignore_ascii_case("core") || norm.eq_ignore_ascii_case("auto") {
+        if let Some(ref ctx_dom) = pack.context.domain {
+            let low = ctx_dom.trim().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "aec" | "aec_arch" | "aec_struct" | "structural" | "mep" | "civil"
+            ) {
+                return "aec";
+            }
+            if matches!(low.as_str(), "mcad" | "mcad_part" | "mechanical") {
+                return "mcad";
+            }
+        }
+        return "core";
+    }
+    explicit_domain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_measure_priors_and_audit_domain() {
+        let pack =
+            RulePack::from_json_str(r#"{"base_unit":"mm","scale":50.0,"domain":"aec_arch"}"#)
+                .expect("parse pack");
+        let (u, s, from_ctx) = resolve_measure_priors(None, None, &pack);
+        assert_eq!(u, Some("mm"));
+        assert_eq!(s, Some(50.0));
+        assert!(from_ctx);
+
+        let (u2, s2, from_ctx2) = resolve_measure_priors(Some("m"), Some(10.0), &pack);
+        assert_eq!(u2, Some("m"));
+        assert_eq!(s2, Some(10.0));
+        assert!(!from_ctx2);
+
+        assert_eq!(resolve_audit_domain("core", &pack), "aec");
+        assert_eq!(resolve_audit_domain("mcad", &pack), "mcad");
+    }
+
+    #[test]
+    fn test_compile_titleblock_aliases_and_resolve_semantic_layer_stateless() {
+        let pack = RulePack::from_json_str(
+            r#"{
+                "titleblock_aliases": {
+                    "drawing_no": ["卷册检索号", "ARCHIVE CODE"]
+                },
+                "semantic_layers": {
+                    "wall": [{"layer": "0", "aci_color": 7, "min_lineweight_mm": 0.30}]
+                }
+            }"#,
+        )
+        .expect("parse custom rulepack");
+
+        let aliases = compile_titleblock_aliases(&pack);
+        assert_eq!(aliases.match_raw("卷册检索号"), Some(("DRAWING NO", false)));
+        assert_eq!(aliases.match_raw("Archive Code:"), Some(("DRAWING NO", false)));
+        assert_eq!(aliases.match_raw("UNKNOWN LABEL"), None);
+
+        assert_eq!(
+            resolve_semantic_layer(&pack, "0", Some(7), Some(0.35), Some("CONTINUOUS"), None),
+            Some("wall")
+        );
+        assert!(
+            resolve_semantic_layer(&pack, "0", Some(7), Some(0.13), Some("CONTINUOUS"), None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_model_unit_mm_prefers_explicit_pack_context() {
+        let pack = RulePack::from_json_str(r#"{"base_unit":"m"}"#).expect("parse pack");
+        assert_eq!(model_unit_mm(Some(&pack), 0), Some(1000.0));
+        assert_eq!(model_unit_mm(None, 0), None);
+        assert_eq!(model_unit_mm(None, 4), Some(1.0));
+    }
+}

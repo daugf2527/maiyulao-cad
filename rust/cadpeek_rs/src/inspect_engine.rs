@@ -14,7 +14,7 @@ use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
     expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform, v7_bridge,
+    transform,
 };
 
 use crate::{
@@ -192,6 +192,21 @@ pub fn inspect_doc_rs(
     inspect_doc_rs_with_opts(path_str, doc, probe, layout_arg, auto_rotate, false)
 }
 
+/// Parse an optional comma-separated `--fields` list into a lookup set.
+pub fn parse_fields_set(fields: Option<&str>) -> Option<HashSet<String>> {
+    let raw = fields?;
+    let set: HashSet<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
 pub fn inspect_doc_rs_with_opts(
     path_str: &str,
     doc: &CadDocument,
@@ -199,6 +214,26 @@ pub fn inspect_doc_rs_with_opts(
     layout_arg: &str,
     auto_rotate: bool,
     include_occluded: bool,
+) -> Result<InspectOutput, String> {
+    inspect_doc_rs_with_aliases(
+        path_str,
+        doc,
+        probe,
+        layout_arg,
+        auto_rotate,
+        include_occluded,
+        None,
+    )
+}
+
+pub fn inspect_doc_rs_with_aliases(
+    path_str: &str,
+    doc: &CadDocument,
+    probe: ProbeInfo,
+    layout_arg: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+    tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
 ) -> Result<InspectOutput, String> {
     inspect_with_rows(
         path_str,
@@ -210,8 +245,20 @@ pub fn inspect_doc_rs_with_opts(
             include_occluded,
             retain_rows: true,
             discover_paper: true,
+            tb_aliases,
         },
     )
+}
+
+/// Options for [`inspect_for_output_with_aliases`].
+pub struct InspectOutputOpts<'a> {
+    pub layout: &'a str,
+    pub rotate: bool,
+    pub include_occluded: bool,
+    pub fields: Option<&'a str>,
+    pub include_entities: bool,
+    pub single_layout: bool,
+    pub tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
 }
 
 /// CLI and MCP share a document snapshot and only retain rows needed for frame detection or output.
@@ -224,7 +271,19 @@ pub fn inspect_for_output(
     fields: Option<&str>,
     include_entities: bool,
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
-    inspect_for_output_scoped(file, cached, layout, rotate, include_occluded, fields, include_entities, true)
+    inspect_for_output_with_aliases(
+        file,
+        cached,
+        InspectOutputOpts {
+            layout,
+            rotate,
+            include_occluded,
+            fields,
+            include_entities,
+            single_layout: true,
+            tb_aliases: None,
+        },
+    )
 }
 
 /// Skip paper discovery when the caller already visits each tab separately.
@@ -238,27 +297,58 @@ pub fn inspect_for_output_scoped(
     include_entities: bool,
     single_layout: bool,
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
-    let selected = v7_bridge::parse_fields_set(fields);
+    inspect_for_output_with_aliases(
+        file,
+        cached,
+        InspectOutputOpts {
+            layout,
+            rotate,
+            include_occluded,
+            fields,
+            include_entities,
+            single_layout,
+            tb_aliases: None,
+        },
+    )
+}
+
+/// Inspect a layout with explicit optional compiled [`TitleBlockAliasMap`] (zero TLS dependency).
+pub fn inspect_for_output_with_aliases(
+    file: &str,
+    cached: &CachedCadDoc,
+    opts: InspectOutputOpts<'_>,
+) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
+    let selected = parse_fields_set(opts.fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
     let frames = wants("frames");
-    let rows = include_entities && wants("entity_rows");
-    let discover_paper = single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
+    let rows = opts.include_entities && wants("entity_rows");
+    let discover_paper =
+        opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
     let mut res = inspect_with_rows(
         file,
         &cached.doc,
         cached.probe.clone(),
         InspectRunOptions {
-            layout_arg: layout,
-            auto_rotate: rotate,
-            include_occluded,
+            layout_arg: opts.layout,
+            auto_rotate: opts.rotate,
+            include_occluded: opts.include_occluded,
             retain_rows: rows || frames,
             discover_paper,
+            tb_aliases: opts.tb_aliases,
         },
     )?;
     let detected = if frames && res.visible_entities > 0 {
         crate::cache_version::check_cancelled()?;
-        Some(batch_frames::detect_frames_from_loaded(file, &cached.doc, &res, layout, rotate)?)
-    } else { None };
+        Some(batch_frames::detect_frames_from_loaded(
+            file,
+            &cached.doc,
+            &res,
+            opts.layout,
+            opts.rotate,
+        )?)
+    } else {
+        None
+    };
     if !rows {
         res.entity_rows = Vec::new();
     }
@@ -271,6 +361,7 @@ struct InspectRunOptions<'a> {
     include_occluded: bool,
     retain_rows: bool,
     discover_paper: bool,
+    tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
 }
 
 /// Thin delegation to [`SceneMat2D::apply`] (zero hand-rolled affine math).
@@ -936,20 +1027,23 @@ fn collect_paper_layouts_summary(
             gt.space = Some(ls_sum.name.clone());
         }
         let mut ps_pslg_capped = false;
-        let ps_tb = extract_title_block_layered_rs(
-            ctx.doc,
-            &ctx.decode_ctx,
-            &ps_ents,
-            &ctx.layer_states,
-            &ctx.text_style_fonts,
-            &ctx.blk_bboxes,
-            &ps_texts,
-            &ps_grid_tables,
-            &ps_native_tables,
-            ps_bbox.as_ref(),
-            false,
-            1.0,
-            0.0,
+        let ps_tb = extract_title_block_layered_with_aliases_rs(
+            &TitleBlockLayeredInput {
+                doc: ctx.doc,
+                decode_ctx: &ctx.decode_ctx,
+                ents: &ps_ents,
+                layer_states: &ctx.layer_states,
+                text_style_fonts: &ctx.text_style_fonts,
+                blk_bboxes: &ctx.blk_bboxes,
+                texts: &ps_texts,
+                grid_tables: &ps_grid_tables,
+                native_tables: &ps_native_tables,
+                bbox: ps_bbox.as_ref(),
+                do_rot: false,
+                cos_a: 1.0,
+                sin_a: 0.0,
+            },
+            ctx.tb_aliases.as_deref(),
             &mut ps_pslg_capped,
         );
         if hybrid && ps_pslg_capped {
@@ -1019,6 +1113,7 @@ fn inspect_with_rows(
     let mut deps = fidelity_ext::XrefDependencies::default();
 
     let mut ctx = DocViewContext::new(doc, Some(path));
+    ctx.set_tb_aliases(opts.tb_aliases);
     let (raw_layout, br_h, ents, layouts, layout_selection_reason) =
         resolve_active_layout_with_reason(doc, opts.layout_arg, &ctx.layer_states)?;
     let ucs_deg = if opts.auto_rotate {
@@ -1274,7 +1369,7 @@ pub fn format_inspect_obj_value(
 ) -> serde_json::Value {
     // Build common small projections directly, preserving mandatory counts and truncation flags.
     // Unknown or richer fields use the normal serializer to retain the exact public schema.
-    if let Some(wanted) = v7_bridge::parse_fields_set(fields) {
+    if let Some(wanted) = parse_fields_set(fields) {
         if wanted.iter().all(|key| matches!(key.as_str(),
             "bbox" | "sheet_bbox" | "extents_bbox" | "active_layout" | "visible_entities"
             | "texts" | "dims" | "frames" | "entity_rows" | "title_block" | "grid_tables"

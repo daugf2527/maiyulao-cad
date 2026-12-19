@@ -380,6 +380,7 @@ fn detect_bubbles_and_segments(
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
+    pack: Option<&cad_plugin_api::RulePack>,
 ) -> (
     Vec<AxisBubble>,
     Vec<([f64; 2], [f64; 2], String, bool)>,
@@ -428,16 +429,20 @@ fn detect_bubbles_and_segments(
                     _ => None,
                 });
                 let lw_mm = st.and_then(|s| s.lineweight_mm_x100.map(|v| (v as f64) / 100.0));
-                let sem_axis = crate::v7_bridge::resolve_active_semantic_layer(
-                    &layer,
-                    aci,
-                    lw_mm,
-                    if lt.is_empty() { None } else { Some(lt) },
-                    None,
-                )
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid"))
-                .unwrap_or(false);
+                let sem_axis = pack
+                    .and_then(|p| {
+                        crate::rule_pack_ctx::resolve_semantic_layer(
+                            p,
+                            &layer,
+                            aci,
+                            lw_mm,
+                            if lt.is_empty() { None } else { Some(lt) },
+                            None,
+                        )
+                    })
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid")
+                    });
                 if sem_axis {
                     crate::rule_telemetry::record_hit("aec.semantic_layer_axis_override");
                 }
@@ -506,16 +511,20 @@ fn detect_bubbles_and_segments(
                     _ => None,
                 });
                 let lw_mm = st.and_then(|s| s.lineweight_mm_x100.map(|v| (v as f64) / 100.0));
-                let sem_axis = crate::v7_bridge::resolve_active_semantic_layer(
-                    &layer,
-                    aci,
-                    lw_mm,
-                    if lt.is_empty() { None } else { Some(lt) },
-                    None,
-                )
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid"))
-                .unwrap_or(false);
+                let sem_axis = pack
+                    .and_then(|p| {
+                        crate::rule_pack_ctx::resolve_semantic_layer(
+                            p,
+                            &layer,
+                            aci,
+                            lw_mm,
+                            if lt.is_empty() { None } else { Some(lt) },
+                            None,
+                        )
+                    })
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid")
+                    });
                 if sem_axis {
                     crate::rule_telemetry::record_hit("aec.semantic_layer_axis_override");
                 }
@@ -651,7 +660,20 @@ pub fn extract_axis_grid_from_ir(
     sin_a: f64,
     tarch_axes: &[([f64; 2], [f64; 2], Option<String>, String)],
 ) -> AxisGrid {
-    let (bubbles, mut segs, arc_cands) = detect_bubbles_and_segments(ir, do_rot, cos_a, sin_a);
+    extract_axis_grid_from_ir_with_pack(ir, do_rot, cos_a, sin_a, tarch_axes, None)
+}
+
+/// Explicit-RulePack variant of [`extract_axis_grid_from_ir`] (zero TLS dependency).
+pub fn extract_axis_grid_from_ir_with_pack(
+    ir: &RichSceneIR,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    tarch_axes: &[([f64; 2], [f64; 2], Option<String>, String)],
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> AxisGrid {
+    let (bubbles, mut segs, arc_cands) =
+        detect_bubbles_and_segments(ir, do_rot, cos_a, sin_a, pack);
     for (a, b, _lbl, ly) in tarch_axes {
         let xa = if do_rot {
             let (rx, ry) = rot_xy(a[0], a[1], cos_a, sin_a);
@@ -1196,9 +1218,18 @@ pub fn extract_axis_grid_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AxisGrid, String> {
+    extract_axis_grid_rs_with_pack(path_str, layout_arg, auto_rotate, None)
+}
+
+pub fn extract_axis_grid_rs_with_pack(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<AxisGrid, String> {
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
-    extract_axis_grid_with_doc(&doc, path, layout_arg, auto_rotate, None)
+    extract_axis_grid_with_doc(&doc, path, layout_arg, auto_rotate, None, pack)
 }
 
 pub(crate) fn extract_axis_grid_with_doc(
@@ -1207,6 +1238,7 @@ pub(crate) fn extract_axis_grid_with_doc(
     layout_arg: &str,
     auto_rotate: bool,
     predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+    pack: Option<&cad_plugin_api::RulePack>,
 ) -> Result<AxisGrid, String> {
     crate::rule_telemetry::record_hit("aec.extract_axis_grid");
     let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
@@ -1244,12 +1276,13 @@ pub(crate) fn extract_axis_grid_with_doc(
         .filter(|e| e.kind == TarchEntityKind::Axis)
         .filter_map(|e| Some((e.start?, e.end?, e.label.clone(), e.layer.clone())))
         .collect();
-    Ok(extract_axis_grid_from_ir(
+    Ok(extract_axis_grid_from_ir_with_pack(
         &ir,
         do_rot,
         rad.cos(),
         rad.sin(),
         &tarch_axes,
+        pack,
     ))
 }
 
@@ -1511,7 +1544,16 @@ pub fn cross_check_schedule_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<CrossCheckReport, String> {
-    cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None)
+    cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None, None)
+}
+
+pub fn cross_check_schedule_rs_with_pack(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<CrossCheckReport, String> {
+    cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None, pack)
 }
 
 pub(crate) fn cross_check_schedule_with_context(
@@ -1520,6 +1562,7 @@ pub(crate) fn cross_check_schedule_with_context(
     auto_rotate: bool,
     precomputed_axis_grid: Option<&AxisGrid>,
     predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+    pack: Option<&cad_plugin_api::RulePack>,
 ) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
@@ -1527,7 +1570,7 @@ pub(crate) fn cross_check_schedule_with_context(
     let axis_grid: Option<&AxisGrid> = match precomputed_axis_grid {
         Some(g) => Some(g),
         None => {
-            owned_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+            owned_grid = extract_axis_grid_rs_with_pack(path_str, layout_arg, auto_rotate, pack).ok();
             owned_grid.as_ref()
         }
     };
@@ -1861,6 +1904,18 @@ fn collect_geometry_boxes(
     out
 }
 
+/// Bundled options for [`overlay_check_rs_with_pack`].
+pub struct OverlayCheckOpts<'a> {
+    pub files: &'a [String],
+    pub layout_arg: &'a str,
+    pub auto_rotate: bool,
+    pub base_layers: &'a [String],
+    pub other_layers: &'a [String],
+    pub clash_tol: f64,
+    pub limit: usize,
+    pub pack: Option<&'a cad_plugin_api::RulePack>,
+}
+
 /// Align 2..N discipline drawings by shared structural grid intersections and detect
 /// cross-discipline spatial overlaps in the base drawing's coordinate frame.
 pub fn overlay_check_rs(
@@ -1872,6 +1927,31 @@ pub fn overlay_check_rs(
     clash_tol: f64,
     limit: usize,
 ) -> Result<OverlayCheckReport, String> {
+    overlay_check_rs_with_pack(&OverlayCheckOpts {
+        files,
+        layout_arg,
+        auto_rotate,
+        base_layers,
+        other_layers,
+        clash_tol,
+        limit,
+        pack: None,
+    })
+}
+
+pub fn overlay_check_rs_with_pack(
+    opts: &OverlayCheckOpts<'_>,
+) -> Result<OverlayCheckReport, String> {
+    let OverlayCheckOpts {
+        files,
+        layout_arg,
+        auto_rotate,
+        base_layers,
+        other_layers,
+        clash_tol,
+        limit,
+        pack,
+    } = *opts;
     if files.len() < 2 {
         return Err("InvalidArgs: overlay-check requires at least 2 CAD files".to_string());
     }
@@ -1900,7 +1980,7 @@ pub fn overlay_check_rs(
         let ir = build_rich_scene_ir_prepared(&doc, p, &prepared, &opts);
         let do_rot = prepared.ucs_deg.abs() > 1.0;
         let rad = -prepared.ucs_deg.to_radians();
-        let grid = extract_axis_grid_from_ir(&ir, do_rot, rad.cos(), rad.sin(), &[]);
+        let grid = extract_axis_grid_from_ir_with_pack(&ir, do_rot, rad.cos(), rad.sin(), &[], pack);
         Ok((ir, grid))
     };
 

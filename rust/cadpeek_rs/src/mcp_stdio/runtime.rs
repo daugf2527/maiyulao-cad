@@ -582,9 +582,8 @@ mod tests {
     use WireFraming::{ContentLength, Newline};
 
     #[test]
-    fn rayon_context_masks_outer_rules_and_restores_on_panic() {
+    fn rayon_context_masks_outer_scope_and_restores_on_panic() {
         let empty = RequestContext::capture();
-        let _rules = v7_bridge::enter_active_rule_pack(&cad_plugin_api::RulePack::default());
         let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(true);
         let flag = Arc::new(AtomicBool::new(false));
         let active = with_request(Some(flag.clone()), RequestContext::capture);
@@ -596,12 +595,10 @@ mod tests {
         pool.install(|| {
             active.run(|| {
                 assert!(request_cancelled());
-                assert!(v7_bridge::snapshot_active_rule_pack().is_some());
                 assert!(crate::fidelity_ext::allow_external_xrefs_enabled());
                 let panic = catch_unwind(AssertUnwindSafe(|| {
                     empty.run(|| {
                         assert!(!request_cancelled());
-                        assert!(v7_bridge::snapshot_active_rule_pack().is_none());
                         assert!(!crate::fidelity_ext::allow_external_xrefs_enabled());
                         panic!("unwind nested task");
                     })
@@ -609,11 +606,9 @@ mod tests {
                 .unwrap_err();
                 assert_eq!(panic.downcast_ref::<&str>(), Some(&"unwind nested task"));
                 assert!(request_cancelled());
-                assert!(v7_bridge::snapshot_active_rule_pack().is_some());
                 assert!(crate::fidelity_ext::allow_external_xrefs_enabled());
             });
             assert!(current_request().is_none());
-            assert!(v7_bridge::snapshot_active_rule_pack().is_none());
             assert!(!crate::fidelity_ext::allow_external_xrefs_enabled());
         });
     }

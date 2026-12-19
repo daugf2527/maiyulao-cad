@@ -96,7 +96,17 @@ pub fn attach_axis_locations_to_json(
     layout: &str,
     auto_rotate: bool,
 ) -> Result<(), String> {
-    let grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+    attach_axis_locations_to_json_with_pack(val, file, layout, auto_rotate, None)
+}
+
+pub fn attach_axis_locations_to_json_with_pack(
+    val: &mut Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<(), String> {
+    let grid = aec::extract_axis_grid_rs_with_pack(file, layout, auto_rotate, pack)?;
     attach_axis_locations_with_grid(val, &grid);
     Ok(())
 }
@@ -152,8 +162,20 @@ pub fn attach_axis_locations_for_layout_or_all(
     layout: &str,
     auto_rotate: bool,
 ) {
+    attach_axis_locations_for_layout_or_all_with_pack(val, file, layout, auto_rotate, None);
+}
+
+pub fn attach_axis_locations_for_layout_or_all_with_pack(
+    val: &mut Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) {
     if !layout.eq_ignore_ascii_case("all") {
-        if let Err(err) = attach_axis_locations_to_json(val, file, layout, auto_rotate) {
+        if let Err(err) =
+            attach_axis_locations_to_json_with_pack(val, file, layout, auto_rotate, pack)
+        {
             push_optional_enrichment_degraded(val, &format!("with_axes_unavailable({err})"));
         }
         return;
@@ -205,7 +227,7 @@ pub fn attach_axis_locations_for_layout_or_all(
     let mut total_intersections = 0usize;
     let mut per_layout_summary = serde_json::Map::new();
     for lay in &layout_names {
-        match aec::extract_axis_grid_rs(file, lay, auto_rotate) {
+        match aec::extract_axis_grid_rs_with_pack(file, lay, auto_rotate, pack) {
             Ok(grid) => {
                 total_x += grid.x_axes.len();
                 total_y += grid.y_axes.len();
@@ -312,6 +334,13 @@ pub fn enrich_audit_json_with_domain_filtered(
     Ok(())
 }
 
+/// Optional filter & explicit rule-pack bundle for domain-enriched audits.
+pub struct DomainAuditFilter<'a> {
+    pub bbox_filter: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub pack: Option<&'a cad_plugin_api::RulePack>,
+}
+
 /// Same as [`enrich_audit_json_with_domain_filtered`], additionally returning the unfiltered
 /// [`aec::AxisGrid`] when `domain == "aec"` so callers with `--with-axes` reuse it instead of
 /// rebuilding `RichSceneIR` and re-decoding TArch entities.
@@ -324,6 +353,32 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<Option<aec::AxisGrid>, String> {
+    enrich_audit_json_with_domain_pack(
+        audit_obj,
+        file,
+        layout,
+        auto_rotate,
+        domain,
+        &DomainAuditFilter {
+            bbox_filter,
+            layers,
+            pack: None,
+        },
+    )
+}
+
+/// Explicit-RulePack variant of [`enrich_audit_json_with_domain_filtered_returning_grid`].
+pub fn enrich_audit_json_with_domain_pack(
+    audit_obj: &mut serde_json::Map<String, Value>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    domain: &str,
+    filter: &DomainAuditFilter<'_>,
+) -> Result<Option<aec::AxisGrid>, String> {
+    let bbox_filter = filter.bbox_filter;
+    let layers = filter.layers;
+    let pack = filter.pack;
     let norm_bbox =
         bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     let layer_set: std::collections::HashSet<String> = layers
@@ -368,6 +423,7 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 layout,
                 auto_rotate,
                 Some(&decoded_tarch),
+                pack,
             )?;
             let mut grid = unfiltered_grid.clone();
             if !layer_set.is_empty() || norm_bbox.is_some() {
@@ -442,6 +498,7 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 auto_rotate,
                 Some(&unfiltered_grid),
                 Some(&decoded_tarch),
+                pack,
             )
             .ok();
             if let Some(ref mut rep) = cc {
@@ -510,14 +567,17 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                     tr.elevations = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Elevation).count();
                 }
             }
-            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_tarch(
+            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_context(
                 &doc,
                 file,
                 layout,
                 auto_rotate,
-                Some(&grid),
-                &layer_set,
-                Some(&decoded_tarch),
+                &aec_rooms::RoomExtractContext {
+                    axis_grid: Some(&grid),
+                    selected: &layer_set,
+                    predecoded_tarch: Some(&decoded_tarch),
+                    pack,
+                },
             )
             .ok();
             if let Some(ref mut vr) = vrooms_rep {
@@ -611,7 +671,7 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
             return Ok(Some(unfiltered_grid));
         }
         "mcad" => {
-            let mut pmi = mcad::extract_pmi_rs(file, layout, auto_rotate)?;
+            let mut pmi = mcad::extract_pmi_rs_with_pack(file, layout, auto_rotate, pack)?;
             if !layer_set.is_empty() || norm_bbox.is_some() {
                 pmi.gdt_frames.retain(|g| keep_pt_layer(g.xy, &g.layer));
                 pmi.iso286_fits.retain(|f| {

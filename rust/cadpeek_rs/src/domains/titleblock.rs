@@ -130,11 +130,6 @@ fn norm_unicode_upper(s: &str) -> String {
 /// Returns `Some((canonical_key, is_date_field))` on exact whole-label match (never matches
 /// `"设计"` inside `"设计单位"`). Respects `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` for ablation testing.
 pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
-    let norm_top = norm_unicode_upper(raw);
-    if let Some(custom_hit) = crate::v7_bridge::match_active_titleblock_alias(&norm_top) {
-        crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
-        return Some(custom_hit);
-    }
     const CANON_ZH: &[&str] = &[
         "工程名称", "项目名称", "设计单位", "建设单位", "施工单位", "监理单位", "业主单位",
         "合同编号", "招标编号", "核定", "审定", "审定人", "审查", "校核", "设计", "制图",

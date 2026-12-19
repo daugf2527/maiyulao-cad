@@ -4,7 +4,7 @@
 //! execution layer shared by `bin/cadpeek_rs.rs` (Clap adapter) and `mcp_stdio.rs` (JSON-RPC
 //! adapter):
 //! - Single context/rule-pack transaction wrapper (`resolve_rule_pack_readonly` ->
-//!   `enter_active_rule_pack` -> execute -> attach `context_applied` -> persist ONLY on `Ok`)
+//!   explicit `&RulePack` -> execute -> attach `context_applied` -> persist ONLY on `Ok`)
 //! - Strongly-typed Request structs with `validate()` (`InspectRequest`, `RenderRequest`,
 //!   `RasterRenderRequest`, `PdfRenderRequest`, `SvgRenderRequest`, `TileRenderRequest`,
 //!   `QueryFlagSpec`, `MeasureFlagSpec`, `StatsRequest`, `LoopsRequest`, `MatchSymbolRequest`,
@@ -25,7 +25,7 @@ use crate::batch_frames::{
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::domains::aec::{self, AxisGrid, AxisLocation, CrossCheckReport, OverlayCheckReport};
-use crate::domains::attach_axis_locations_to_json;
+use crate::domains::attach_axis_locations_to_json_with_pack;
 use crate::domains::mcad::{self, PmiReport};
 use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
@@ -43,9 +43,9 @@ use crate::tiles::{generate_tiles_with_opts_and_layers_rs, GcpPoint, TilePyramid
 use crate::topology::{diff_impl_opts_with_theme, DiffOutcome};
 use crate::{
     attach_frames_to_inspect_obj, build_layer_states, format_inspect_obj_value,
-    inspect_for_output_scoped, list_target_layouts_for_all, load_cad_doc_cached,
-    resolve_measure_layout_with_reason, stats_impl_with_all_opts, v7_bridge, CachedCadDoc,
-    InspectOutput,
+    inspect_for_output_with_aliases, list_target_layouts_for_all, load_cad_doc_cached,
+    project_audit, resolve_measure_layout_with_reason, rule_pack_ctx, stats_impl_with_all_opts,
+    v7_bridge, CachedCadDoc, InspectOutput, InspectOutputOpts,
 };
 
 pub const DEFAULT_INSPECT_MAX_TEXTS: usize = 80;
@@ -64,7 +64,7 @@ pub struct ContextOpts<'a> {
     pub save_context: bool,
 }
 
-/// Execute a command inside the canonical read-only rule-pack -> active guard ->
+/// Execute a command inside the canonical read-only rule-pack -> explicit `&RulePack` ->
 /// post-success context persistence transaction.
 ///
 /// Guarantees failed commands NEVER persist `.maiyulao-context.toml` and that both
@@ -76,8 +76,7 @@ pub fn with_command_context<T>(
     build: impl FnOnce(&RulePack) -> Result<(T, Value), CadError>,
 ) -> Result<(T, Value), CadError> {
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(target_file, ctx.context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+        rule_pack_ctx::resolve_rule_pack_readonly(target_file, ctx.context)?;
     let (outcome, mut val) = build(&pack)?;
 
     let mut attached_via_elicitation = false;
@@ -102,13 +101,13 @@ pub fn with_command_context<T>(
     if !attached_via_elicitation {
         if let (Some(obj), Some(ctx_val)) = (
             val.as_object_mut(),
-            v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+            rule_pack_ctx::build_context_applied_json(source_file.as_deref(), &pack),
         ) {
             obj.insert("context_applied".into(), ctx_val);
         }
     }
 
-    v7_bridge::finalize_saved_context_in_json(
+    rule_pack_ctx::finalize_saved_context_in_json(
         target_file,
         &pack,
         ctx.save_context,
@@ -238,7 +237,7 @@ pub fn validate_audit_line_faces(
     if line_faces
         && (layout.eq_ignore_ascii_case("all")
             || Path::new(file).is_dir()
-            || v7_bridge::is_dst_path(Path::new(file)))
+            || project_audit::is_dst_path(Path::new(file)))
     {
         return Err(CadError::invalid_args(
             "line_faces requires one drawing and a single layout",
@@ -348,7 +347,7 @@ impl<'a> InspectRequest<'a> {
     /// Classify the target mode (`.dst` sheet set, directory catalog, all-layouts, or single layout).
     pub fn target_kind(&self) -> InspectTarget {
         let p = Path::new(self.file);
-        if v7_bridge::is_dst_path(p) {
+        if project_audit::is_dst_path(p) {
             InspectTarget::SheetSetDst
         } else if p.is_dir() {
             InspectTarget::Directory
@@ -367,15 +366,29 @@ pub fn inspect_single_layout_base(
     layout: &str,
     single_layout: bool,
 ) -> Result<(Value, usize), CadError> {
-    let (res, frames) = inspect_for_output_scoped(
+    inspect_single_layout_base_with_pack(req, cached, layout, single_layout, None)
+}
+
+pub fn inspect_single_layout_base_with_pack(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    layout: &str,
+    single_layout: bool,
+    pack: Option<&RulePack>,
+) -> Result<(Value, usize), CadError> {
+    let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
+    let (res, frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
-        layout,
-        req.auto_rotate,
-        req.include_occluded,
-        req.fields,
-        req.include_entities,
-        single_layout,
+        InspectOutputOpts {
+            layout,
+            rotate: req.auto_rotate,
+            include_occluded: req.include_occluded,
+            fields: req.fields,
+            include_entities: req.include_entities,
+            single_layout,
+            tb_aliases,
+        },
     )?;
     let texts_len = res.texts.len();
     let mut val = format_inspect_obj_value(
@@ -400,8 +413,9 @@ pub fn inspect_single_layout_enriched(
     source_file: Option<&Path>,
     pack: &RulePack,
 ) -> Result<Value, CadError> {
-    let (mut val, texts_len) = inspect_single_layout_base(req, cached, layout, single_layout)?;
-    let fields_set = v7_bridge::parse_fields_set(req.fields);
+    let (mut val, texts_len) =
+        inspect_single_layout_base_with_pack(req, cached, layout, single_layout, Some(pack))?;
+    let fields_set = crate::inspect_engine::parse_fields_set(req.fields);
     {
         let snap = v7_bridge::summary_inputs(&val);
         if let Some(obj) = val.as_object_mut() {
@@ -439,19 +453,31 @@ pub fn inspect_all_layouts_base(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
 ) -> Result<(InspectOutput, Value), CadError> {
+    inspect_all_layouts_base_with_pack(req, cached, None)
+}
+
+pub fn inspect_all_layouts_base_with_pack(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    pack: Option<&RulePack>,
+) -> Result<(InspectOutput, Value), CadError> {
+    let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
-        let (res, frames) = inspect_for_output_scoped(
+        let (res, frames) = inspect_for_output_with_aliases(
             req.file,
             cached,
-            lay,
-            req.auto_rotate,
-            req.include_occluded,
-            req.fields,
-            req.include_entities,
-            false,
+            InspectOutputOpts {
+                layout: lay,
+                rotate: req.auto_rotate,
+                include_occluded: req.include_occluded,
+                fields: req.fields,
+                include_entities: req.include_entities,
+                single_layout: false,
+                tb_aliases: tb_aliases.clone(),
+            },
         )?;
         let mut obj_val = format_inspect_obj_value(
             &res,
@@ -486,13 +512,18 @@ pub fn execute_inspect_dst(
     pack: &RulePack,
 ) -> Result<Value, CadError> {
     let path = Path::new(req.file);
-    let mut val = v7_bridge::inspect_dst_path(path)?;
-    if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file, pack) {
+    let mut val = project_audit::inspect_dst_path(path)?;
+    if let Some(ctx_v) = rule_pack_ctx::build_context_applied_json(source_file, pack) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("context_applied".into(), ctx_v);
         }
     }
-    v7_bridge::finalize_saved_context_in_json(path, pack, req.ctx.save_context, Some(&mut val))?;
+    rule_pack_ctx::finalize_saved_context_in_json(
+        path,
+        pack,
+        req.ctx.save_context,
+        Some(&mut val),
+    )?;
     Ok(val)
 }
 
@@ -515,12 +546,12 @@ pub fn execute_inspect_directory(
     batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     let mut val = serde_json::to_value(&batch_res)
         .map_err(|e| CadError::runtime(format!("Failed serializing batch catalog result: {e}")))?;
-    if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file, pack) {
+    if let Some(ctx_v) = rule_pack_ctx::build_context_applied_json(source_file, pack) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("context_applied".into(), ctx_v);
         }
     }
-    v7_bridge::finalize_saved_context_in_json(
+    rule_pack_ctx::finalize_saved_context_in_json(
         Path::new(req.file),
         pack,
         req.ctx.save_context,
@@ -1341,8 +1372,9 @@ pub struct AxesRequest<'a> {
 
 pub fn execute_axes(req: AxesRequest<'_>) -> Result<(AxisGrid, Option<AxisLocation>, Value), CadError> {
     let ((grid, located), val) =
-        with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
-            let grid = aec::extract_axis_grid_rs(req.file, req.layout, req.auto_rotate)?;
+        with_command_context(Path::new(req.file), req.ctx, None, |pack| {
+            let grid =
+                aec::extract_axis_grid_rs_with_pack(req.file, req.layout, req.auto_rotate, Some(pack))?;
             let located = req.locate.and_then(|(x, y)| grid.locate_point(x, y));
             let mut val = serde_json::to_value(&grid)
                 .map_err(|e| CadError::runtime(format!("Failed serializing axis grid: {e}")))?;
@@ -1370,8 +1402,13 @@ pub struct CrossCheckRequest<'a> {
 pub fn execute_cross_check(
     req: CrossCheckRequest<'_>,
 ) -> Result<(CrossCheckReport, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
-        let rep = aec::cross_check_schedule_rs(req.file, req.layout, req.auto_rotate)?;
+    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
+        let rep = aec::cross_check_schedule_rs_with_pack(
+            req.file,
+            req.layout,
+            req.auto_rotate,
+            Some(pack),
+        )?;
         let val = serde_json::to_value(&rep).map_err(|e| {
             CadError::runtime(format!("Failed serializing cross_check result: {e}"))
         })?;
@@ -1400,16 +1437,17 @@ pub fn execute_overlay_check(
         ));
     }
     error_classify::validate_finite_nonneg_typed("--clash-tol", Some(req.clash_tol))?;
-    with_command_context(Path::new(&req.files[0]), req.ctx, None, |_pack| {
-        let rep = aec::overlay_check_rs(
-            req.files,
-            req.layout,
-            req.auto_rotate,
-            req.base_layers,
-            req.other_layers,
-            req.clash_tol,
-            req.limit,
-        )?;
+    with_command_context(Path::new(&req.files[0]), req.ctx, None, |pack| {
+        let rep = aec::overlay_check_rs_with_pack(&aec::OverlayCheckOpts {
+            files: req.files,
+            layout_arg: req.layout,
+            auto_rotate: req.auto_rotate,
+            base_layers: req.base_layers,
+            other_layers: req.other_layers,
+            clash_tol: req.clash_tol,
+            limit: req.limit,
+            pack: Some(pack),
+        })?;
         let val = serde_json::to_value(&rep).map_err(|e| {
             CadError::runtime(format!("Failed serializing overlay_check result: {e}"))
         })?;
@@ -1426,8 +1464,9 @@ pub struct PmiRequest<'a> {
 }
 
 pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(PmiReport, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |_pack| {
-        let rep = mcad::extract_pmi_rs(req.file, req.layout, req.auto_rotate)?;
+    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
+        let rep =
+            mcad::extract_pmi_rs_with_pack(req.file, req.layout, req.auto_rotate, Some(pack))?;
         let val = serde_json::to_value(&rep)
             .map_err(|e| CadError::runtime(format!("Failed serializing pmi result: {e}")))?;
         Ok((rep, val))
@@ -1458,7 +1497,7 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadErr
             Path::new(req.file_b),
             req.ctx,
             Some(VerbKind::Diff),
-            |_pack| {
+            |pack| {
                 let out_is_pdf = req
                     .out
                     .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
@@ -1481,7 +1520,13 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadErr
                     CadError::runtime(format!("Failed serializing diff result: {e}"))
                 })?;
                 if req.with_axes {
-                    attach_axis_locations_to_json(&mut val, req.file_b, req.layout, req.auto_rotate)?;
+                    attach_axis_locations_to_json_with_pack(
+                        &mut val,
+                        req.file_b,
+                        req.layout,
+                        req.auto_rotate,
+                        Some(pack),
+                    )?;
                 }
                 Ok((res, val))
             },

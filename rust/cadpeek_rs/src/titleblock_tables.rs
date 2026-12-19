@@ -14,7 +14,7 @@ use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
     expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform, v7_bridge,
+    transform,
 };
 
 use crate::{
@@ -1354,6 +1354,23 @@ pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
     out_lines.join(" ")
 }
 
+/// Bundled inputs for [`extract_title_block_layered_with_aliases_rs`].
+pub(crate) struct TitleBlockLayeredInput<'a> {
+    pub doc: &'a CadDocument,
+    pub decode_ctx: &'a crate::decode_ctx::DocDecodeCtx,
+    pub ents: &'a [&'a EntityType],
+    pub layer_states: &'a HashMap<String, LayerState>,
+    pub text_style_fonts: &'a HashMap<String, (String, String)>,
+    pub blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    pub texts: &'a [TextItem],
+    pub grid_tables: &'a [GridTableItem],
+    pub native_tables: &'a [NativeTableItem],
+    pub bbox: Option<&'a BBoxDict>,
+    pub do_rot: bool,
+    pub cos_a: f64,
+    pub sin_a: f64,
+}
+
 /// 4-Level CAD Protocol Title Block Extraction Priority:
 /// 1. Native `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt)` + `Field` + `SummaryInfo`
 /// 2. Native `AcDbTable` (`EntityType::Table`) in the title-block region
@@ -1376,39 +1393,72 @@ pub(crate) fn extract_title_block_layered_rs(
     sin_a: f64,
     pslg_budget_capped: &mut bool,
 ) -> Option<TitleBlockInfo> {
+    extract_title_block_layered_with_aliases_rs(
+        &TitleBlockLayeredInput {
+            doc,
+            decode_ctx,
+            ents,
+            layer_states,
+            text_style_fonts,
+            blk_bboxes,
+            texts,
+            grid_tables,
+            native_tables,
+            bbox,
+            do_rot,
+            cos_a,
+            sin_a,
+        },
+        None,
+        pslg_budget_capped,
+    )
+}
+
+/// Explicit-alias variant of [`extract_title_block_layered_rs`] (zero TLS dependency).
+pub(crate) fn extract_title_block_layered_with_aliases_rs(
+    input: &TitleBlockLayeredInput<'_>,
+    aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
+    pslg_budget_capped: &mut bool,
+) -> Option<TitleBlockInfo> {
     if let Some(tb) = crate::cad_protocol::extract_protocol_title_block(
-        doc,
-        decode_ctx,
-        ents,
-        layer_states,
-        text_style_fonts,
-        blk_bboxes,
-        do_rot,
-        cos_a,
-        sin_a,
-        bbox,
+        input.doc,
+        input.decode_ctx,
+        input.ents,
+        input.layer_states,
+        input.text_style_fonts,
+        input.blk_bboxes,
+        input.do_rot,
+        input.cos_a,
+        input.sin_a,
+        input.bbox,
     ) {
         return Some(tb);
     }
-    if let Some(tb) =
-        crate::cad_protocol::extract_native_table_title_block(native_tables, texts, bbox)
-    {
+    if let Some(tb) = crate::cad_protocol::extract_native_table_title_block_with_aliases(
+        input.native_tables,
+        input.texts,
+        input.bbox,
+        aliases,
+    ) {
         return Some(tb);
     }
-    if let Some(tb) = crate::cad_protocol::extract_pslg_title_block(
-        doc,
-        ents,
-        layer_states,
-        texts,
-        do_rot,
-        cos_a,
-        sin_a,
-        bbox,
+    if let Some(tb) = crate::cad_protocol::extract_pslg_title_block_with_aliases(
+        &crate::cad_protocol::PslgTitleBlockInput {
+            doc: input.doc,
+            ents: input.ents,
+            layer_states: input.layer_states,
+            texts: input.texts,
+            do_rot: input.do_rot,
+            cos_a: input.cos_a,
+            sin_a: input.sin_a,
+            sheet_bbox: input.bbox,
+        },
+        aliases,
         pslg_budget_capped,
     ) {
         return Some(tb);
     }
-    extract_title_block_rs(texts, grid_tables, bbox)
+    extract_title_block_rs_with_aliases(input.texts, input.grid_tables, input.bbox, aliases)
 }
 
 /// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
@@ -1813,13 +1863,27 @@ pub(crate) fn score_title_block_candidate_unified(
 /// Extract structured `title_block` from a corner/perimeter grid table or text cluster.
 /// All natural-language label lexicons live strictly in `domains::titleblock` under
 /// `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (`P1-11`, `BOMB-9`).
+#[cfg(test)]
 pub(crate) fn extract_title_block_rs(
     texts: &[TextItem],
     grid_tables: &[GridTableItem],
     bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
+    extract_title_block_rs_with_aliases(texts, grid_tables, bbox, None)
+}
+
+pub(crate) fn extract_title_block_rs_with_aliases(
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    bbox: Option<&BBoxDict>,
+    aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
+) -> Option<TitleBlockInfo> {
     let bb = bbox?;
     let ablated = crate::cad_protocol::tb_ablated();
+    let grid_label_lookup =
+        |s: &str| crate::cad_protocol::exact_grid_tb_label_with_aliases(s, aliases);
+    let canon_label_lookup =
+        |s: &str| crate::cad_protocol::exact_tb_label_with_aliases(s, aliases);
     // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
     //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
@@ -1840,14 +1904,15 @@ pub(crate) fn extract_title_block_rs(
         let gt_struct = crate::cad_protocol::classify_grid_structure(
             &gt.grid,
             Some(gt.cells.as_slice()),
-            crate::cad_protocol::exact_grid_tb_label,
+            grid_label_lookup,
         );
         if gt_struct.is_pure_columnar_record_table {
             continue;
         }
         let sc = if !ablated {
-            let kw = crate::cad_protocol::count_tb_label_hits_via_hook(
+            let kw = crate::cad_protocol::count_tb_label_hits_via_hook_with_aliases(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
+                aliases,
             );
             if kw >= 2 { kw } else { 0 }
         } else {
@@ -1881,10 +1946,13 @@ pub(crate) fn extract_title_block_rs(
         }
     }
 
-    let exact_key_label = if best_gt.is_some() {
-        cad_protocol::exact_grid_tb_label
-    } else {
-        cad_protocol::exact_tb_label
+    let use_grid_lookup = best_gt.is_some();
+    let exact_key_label = |raw: &str| {
+        if use_grid_lookup {
+            grid_label_lookup(raw)
+        } else {
+            canon_label_lookup(raw)
+        }
     };
     let is_any_key_label = |raw: &str| -> bool {
         if exact_key_label(raw).is_some() {
@@ -2009,7 +2077,7 @@ pub(crate) fn extract_title_block_rs(
                     if !filled_left
                         && r_idx + 1 < gt.grid.len()
                         && c < gt.grid[r_idx + 1].len()
-                        && cad_protocol::exact_tb_label(cell_txt).is_some()
+                        && canon_label_lookup(cell_txt).is_some()
                         && !gt_structure.row_in_columnar_band(r_idx + 1)
                         && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
                     {
@@ -2054,8 +2122,9 @@ pub(crate) fn extract_title_block_rs(
         if ablated || br_texts.len() < 4 {
             return None;
         }
-        let kw_hits = crate::cad_protocol::count_tb_label_hits_via_hook(
+        let kw_hits = crate::cad_protocol::count_tb_label_hits_via_hook_with_aliases(
             br_texts.iter().map(|t| t.text.as_str()),
+            aliases,
         );
         if kw_hits < 3 {
             return None;

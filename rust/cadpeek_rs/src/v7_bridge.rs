@@ -21,436 +21,28 @@ use cad_enablers::{
     run_smart_block_count_in_area,
 };
 use cad_plugin_api::{
-    diagnose_scene_ambiguities_with_pack, discover_context_for_drawing,
-    save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats,
+    diagnose_scene_ambiguities_with_pack, AnonymousBlockStat, CalibratedDimStats,
     ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
     VerbKind, ZeroLayerStyleCluster,
 };
 use cad_sidecar::{
-    build_accore_invocation, detect_exploded_stroke_text, eval_autolisp,
-    execute_accore_invocation, validate_plugin_path, AccoreBridgeConfig, ProjectGraph,
-    StrokeOcrConfig, StrokeOcrSidecarClient,
+    detect_exploded_stroke_text, eval_autolisp, StrokeOcrConfig, StrokeOcrSidecarClient,
 };
 use cad_standards::{
     check_document_against_standards_with_metrics, extract_document_layer_states,
-    import_las_into_document, load_standards_from_file, load_standards_from_toml_file,
-    read_dst_database, read_dst_file, read_las_file, validate_document_against_layer_state,
+    load_standards_from_file, load_standards_from_toml_file, read_dst_database, read_las_file,
+    validate_document_against_layer_state,
 };
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-thread_local! {
-    static ACTIVE_RULE_PACK: RefCell<Option<RulePack>> = const { RefCell::new(None) };
-}
-
-pub struct ActiveRulePackGuard {
-    prev: Option<RulePack>,
-}
-
-impl Drop for ActiveRulePackGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        let _ = ACTIVE_RULE_PACK.try_with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Enter an RAII thread-local [`RulePack`] scope. Restores previous pack on drop.
-#[must_use]
-pub fn enter_active_rule_pack(pack: &RulePack) -> ActiveRulePackGuard {
-    enter_rule_pack_snapshot(Some(pack))
-}
-
-/// A stolen Rayon job may run inside a different request. An absent pack must
-/// temporarily clear that request's pack, too.
-#[must_use]
-pub(crate) fn enter_rule_pack_snapshot(pack: Option<&RulePack>) -> ActiveRulePackGuard {
-    let prev = ACTIVE_RULE_PACK.replace(pack.cloned());
-    ActiveRulePackGuard { prev }
-}
-
-/// Snapshot the current thread-local [`RulePack`] so Rayon workers can inherit parent context.
-pub fn snapshot_active_rule_pack() -> Option<RulePack> {
-    ACTIVE_RULE_PACK.with(|slot| slot.borrow().clone())
-}
-
-/// Enter an optional thread-local [`RulePack`] scope (used by worker threads inheriting parent TLS).
-#[must_use]
-pub fn enter_active_rule_pack_opt(pack: Option<&RulePack>) -> Option<ActiveRulePackGuard> {
-    pack.map(enter_active_rule_pack)
-}
-
-/// Scope an active [`RulePack`] on the current thread so downstream domain modules
-/// (`domains/titleblock.rs`, `domains/aec_rooms.rs`, `domains/aec.rs`) consume
-/// `[titleblock_aliases]` and `[semantic_layers]` without mutating kernel signatures.
-pub fn with_active_rule_pack<R, F: FnOnce() -> R>(pack: &RulePack, f: F) -> R {
-    let _guard = enter_active_rule_pack(pack);
-    f()
-}
-
-/// Snapshot the currently active thread-local [`cad_plugin_api::ProjectContext`] if any
-/// `--context` or `.maiyulao-context.toml` rule pack is in scope.
-pub fn active_project_context() -> Option<cad_plugin_api::ProjectContext> {
-    ACTIVE_RULE_PACK.with(|slot| slot.borrow().as_ref().map(|p| p.context.clone()))
-}
-
-/// Use confirmed project units first without copying the project's rule maps.
-pub(crate) fn model_unit_mm(insunits: i16) -> Option<f64> {
-    ACTIVE_RULE_PACK.with(|slot| {
-        slot.borrow().as_ref()
-            .and_then(|p| p.context.unit_conversion())
-            .map(|u| u.len_to_m * 1000.)
-            .or_else(|| crate::DrawingScaleContext::insunits_scale_to_mm(insunits))
-    })
-}
-
-/// Evaluate active `[semantic_layers]` rules against an entity's raw layer + visual style.
-pub fn resolve_active_semantic_layer(
-    raw_layer: &str,
-    aci_color: Option<i16>,
-    lineweight_mm: Option<f64>,
-    linetype: Option<&str>,
-    block_name: Option<&str>,
-) -> Option<String> {
-    ACTIVE_RULE_PACK.with(|slot| {
-        let borrow = slot.borrow();
-        let pack = borrow.as_ref()?;
-        if pack.semantic_layers.is_empty() {
-            return None;
-        }
-        pack.resolve_virtual_semantic_layer_with_block(
-            raw_layer,
-            aci_color,
-            lineweight_mm,
-            linetype,
-            block_name,
-        )
-        .map(str::to_string)
-    })
-}
-
-fn canonical_tb_key_from_slot(slot_name: &str) -> Option<(&'static str, bool)> {
-    match slot_name.trim().to_ascii_lowercase().as_str() {
-        "drawing_title" | "title" => Some(("DRAWING TITLE", false)),
-        "drawing_no" | "dwg_no" | "doc_no" => Some(("DRAWING NO", false)),
-        "scale" => Some(("SCALE", false)),
-        "date" | "issue_date" => Some(("DATE", true)),
-        "project" | "project_name" => Some(("PROJECT", false)),
-        "company" | "firm" | "design_institute" => Some(("COMPANY", false)),
-        "author" | "drawn" | "designed" => Some(("DRAWN", false)),
-        "revision" | "rev" => Some(("REVISION", false)),
-        "sheet" | "sheet_no" => Some(("SHEET", false)),
-        _ => None,
-    }
-}
-
-/// Match a normalized uppercase title-block label against active `[titleblock_aliases]`
-/// from `.maiyulao-context.toml` / `--context`.
-pub fn match_active_titleblock_alias(norm_upper: &str) -> Option<(&'static str, bool)> {
-    let compact: String = norm_upper
-        .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
-        .collect();
-    if compact.is_empty() {
-        return None;
-    }
-    ACTIVE_RULE_PACK.with(|slot| {
-        let borrow = slot.borrow();
-        let pack = borrow.as_ref()?;
-        if pack.titleblock_aliases.is_empty() {
-            return None;
-        }
-        for (slot_key, aliases) in &pack.titleblock_aliases {
-            let Some(canon) = canonical_tb_key_from_slot(slot_key) else {
-                continue;
-            };
-            for alias in aliases {
-                let alias_norm: String = alias
-                    .trim()
-                    .trim_end_matches([':', '：', ';', '；', '.'])
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_uppercase();
-                let alias_compact: String = alias_norm
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if (!alias_norm.is_empty() && norm_upper == alias_norm)
-                    || (!alias_compact.is_empty() && compact == alias_compact)
-                {
-                    return Some(canon);
-                }
-            }
-        }
-        None
-    })
-}
-
-/// Read-only resolution of effective [`RulePack`] (discovers `.maiyulao-context.toml` and
-/// merges optional `--context` without writing anything to disk). Call [`persist_rule_pack_context`]
-/// only after argument validation and command execution succeed.
-pub fn resolve_rule_pack_readonly(
-    target_path: &Path,
-    context_arg: Option<&str>,
-) -> Result<(Option<PathBuf>, RulePack), String> {
-    let (mut source_file, mut pack) = match discover_context_for_drawing(target_path)? {
-        Some((p, discovered)) => (Some(p), discovered),
-        None => (None, RulePack::default()),
-    };
-
-    if let Some(raw) = context_arg.map(str::trim).filter(|s| !s.is_empty()) {
-        let overlay = if raw.starts_with('{') {
-            RulePack::from_json_str(raw)?
-        } else {
-            let p = Path::new(raw);
-            if !p.exists() {
-                return Err(format!(
-                    "InvalidArgs: context file '{}' does not exist (pass inline JSON '{{...}}' or an existing .toml/.json path)",
-                    p.display()
-                ));
-            }
-            if source_file.is_none() {
-                source_file = Some(p.to_path_buf());
-            }
-            RulePack::from_file(p)?
-        };
-        merge_rule_pack(&mut pack, &overlay);
-    }
-
-    Ok((source_file, pack))
-}
-
-/// Atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
-pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<PathBuf, String> {
-    let target_dir = if target_path.is_dir() {
-        target_path
-    } else {
-        target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    };
-    save_or_merge_context_toml(target_dir, &pack.context)
-}
-
-/// Persist `pack.context` only after a command has succeeded, and patch `source_file`
-/// inside any `context_applied` payload (both top-level and `inspect.context_applied`)
-/// so the returned JSON accurately reflects the written `.maiyulao-context.toml`.
-pub fn finalize_saved_context_in_json(
-    target_path: &Path,
-    pack: &RulePack,
-    save_context: bool,
-    val: Option<&mut Value>,
-) -> Result<Option<PathBuf>, String> {
-    if !save_context {
-        return Ok(None);
-    }
-    let saved = persist_rule_pack_context(target_path, pack)?;
-    let saved_str = saved.display().to_string();
-    if let Some(root) = val {
-        let patch_ctx = |obj: &mut Map<String, Value>| {
-            if let Some(ca) = obj.get_mut("context_applied").and_then(|v| v.as_object_mut()) {
-                ca.insert("source_file".into(), json!(saved_str));
-            }
-        };
-        if let Some(top_obj) = root.as_object_mut() {
-            patch_ctx(top_obj);
-            if let Some(ins_obj) = top_obj.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                patch_ctx(ins_obj);
-            }
-        }
-    }
-    Ok(Some(saved))
-}
-
-/// Resolve effective [`RulePack`] for a target drawing or directory:
-/// 1. Auto-discover `<dir>/.maiyulao-context.toml` walking upward via `discover_context_for_drawing`.
-/// 2. If `context_arg` is provided, parse inline JSON (`{...}`) or `.toml`/`.json` file path and merge.
-/// 3. If `save_context == true`, atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
-pub fn resolve_rule_pack(
-    target_path: &Path,
-    context_arg: Option<&str>,
-    save_context: bool,
-) -> Result<(Option<PathBuf>, RulePack), String> {
-    let (mut source_file, pack) = resolve_rule_pack_readonly(target_path, context_arg)?;
-    if save_context {
-        source_file = Some(persist_rule_pack_context(target_path, &pack)?);
-    }
-    Ok((source_file, pack))
-}
-
-fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
-    if overlay.meta.pack_name.is_some() {
-        base.meta.pack_name = overlay.meta.pack_name.clone();
-    }
-    if overlay.meta.version.is_some() {
-        base.meta.version = overlay.meta.version.clone();
-    }
-    if overlay.meta.inherits_dws.is_some() {
-        base.meta.inherits_dws = overlay.meta.inherits_dws.clone();
-    }
-    if overlay.meta.description.is_some() {
-        base.meta.description = overlay.meta.description.clone();
-    }
-    base.context.merge_from(&overlay.context);
-    for (k, v) in &overlay.semantic_layers {
-        base.semantic_layers.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &overlay.titleblock_aliases {
-        base.titleblock_aliases.insert(k.clone(), v.clone());
-    }
-    if !overlay.compliance_rules.is_empty() {
-        base.compliance_rules = overlay.compliance_rules.clone();
-    }
-}
-
-/// Extract an optional `--context`-equivalent string from MCP tool arguments where
-/// `"context"` may be either a JSON object or a string (inline JSON or file path).
-pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
-    match args.get("context") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        }
-        Some(Value::Object(_)) => serde_json::to_string(&args["context"])
-            .map(Some)
-            .map_err(|e| format!("InvalidArgs: failed serializing MCP context object: {e}")),
-        Some(_) => Err("InvalidArgs: 'context' must be a JSON object or path string".to_string()),
-    }
-}
-
-/// Build a compact `"context_applied"` JSON object whenever `pack.context` is non-empty,
-/// explicitly distinguishing runtime-consumed `effective_fields` from persisted-only
-/// `saved_only_fields` so callers are never misled about which context keys affect computation.
-pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -> Option<Value> {
-    if pack.context.is_empty() {
-        return None;
-    }
-    let mut obj = Map::new();
-    if let Some(p) = source_file {
-        obj.insert("source_file".into(), json!(p.display().to_string()));
-    }
-    let mut effective_fields: Vec<&'static str> = Vec::new();
-    let mut saved_only_fields: Vec<&'static str> = Vec::new();
-    let c = &pack.context;
-    if c.domain.is_some() { effective_fields.push("domain"); }
-    if c.base_unit.is_some() { effective_fields.push("base_unit"); }
-    if c.scale.is_some() { effective_fields.push("scale"); }
-    if c.general_standard.is_some() { effective_fields.push("general_standard"); }
-    if c.projection.is_some() { effective_fields.push("projection"); }
-    if c.closure_policy.is_some() { saved_only_fields.push("closure_policy"); }
-    if c.target_frame.is_some() { saved_only_fields.push("target_frame"); }
-    if !c.layer_style_mapping.is_empty() { saved_only_fields.push("layer_style_mapping"); }
-    if !c.titleblock_slot_map.is_empty() { saved_only_fields.push("titleblock_slot_map"); }
-    if !c.anonymous_block_map.is_empty() { saved_only_fields.push("anonymous_block_map"); }
-    if !c.shx_dirs.is_empty() { saved_only_fields.push("shx_dirs"); }
-    if !c.xref_map.is_empty() { saved_only_fields.push("xref_map"); }
-    if c.encoding.is_some() { saved_only_fields.push("encoding"); }
-    if c.seismic_grade.is_some() { saved_only_fields.push("seismic_grade"); }
-    if let Ok(ctx_val) = serde_json::to_value(&pack.context) {
-        obj.insert("context".into(), ctx_val);
-    }
-    obj.insert("effective_fields".into(), json!(effective_fields));
-    if !saved_only_fields.is_empty() {
-        obj.insert("saved_only_fields".into(), json!(saved_only_fields));
-    }
-    Some(Value::Object(obj))
-}
-
-/// Parse an optional comma-separated `--fields` list into a lookup set.
-pub fn parse_fields_set(fields: Option<&str>) -> Option<HashSet<String>> {
-    let raw = fields?;
-    let set: HashSet<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if set.is_empty() {
-        None
-    } else {
-        Some(set)
-    }
-}
-
-/// Determine effective unit override and linear scale for `measure` by consulting
-/// explicit CLI/MCP args first and falling back to `pack.context` priors.
-///
-/// Returns `(effective_unit, effective_scale, unit_from_context)`.
-pub fn resolve_measure_priors<'a>(
-    explicit_unit: Option<&'a str>,
-    explicit_scale: Option<f64>,
-    pack: &'a RulePack,
-) -> (Option<&'a str>, Option<f64>, bool) {
-    let unit_is_explicit = explicit_unit
-        .map(|u| {
-            let t = u.trim();
-            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
-        })
-        .unwrap_or(false);
-
-    let (eff_unit, unit_from_context) = if unit_is_explicit {
-        (explicit_unit, false)
-    } else if let Some(ref ctx_unit) = pack.context.base_unit {
-        (Some(ctx_unit.as_str()), true)
-    } else {
-        (explicit_unit, false)
-    };
-
-    let eff_scale = explicit_scale.or(pack.context.scale);
-    (eff_unit, eff_scale, unit_from_context)
-}
-
-/// Mark `measure` output with `"units_source": "context_verified"` (and confidence tag)
-/// when the active physical unit came from `ProjectContext`.
-pub fn mark_measure_context_verified(obj: &mut Map<String, Value>, unit_from_context: bool) {
-    if !unit_from_context {
-        return;
-    }
-    obj.insert("units_source".into(), json!("context_verified"));
-    if obj
-        .get("total_net_area_m2")
-        .is_some_and(|v| v.is_number())
-    {
-        obj.insert(
-            "area_m2_confidence".into(),
-            json!(cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED),
-        );
-    }
-}
-
-/// Determine effective audit domain (`"core"`, `"aec"`, or `"mcad"`), allowing
-/// `pack.context.domain` to auto-select `"aec"` or `"mcad"` when the caller left
-/// `--domain` at default `"core"` (or `"auto"`).
-pub fn resolve_audit_domain<'a>(explicit_domain: &'a str, pack: &RulePack) -> &'a str {
-    let norm = explicit_domain.trim();
-    if norm.eq_ignore_ascii_case("core") || norm.eq_ignore_ascii_case("auto") {
-        if let Some(ref ctx_dom) = pack.context.domain {
-            let low = ctx_dom.trim().to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "aec" | "aec_arch" | "aec_struct" | "structural" | "mep" | "civil"
-            ) {
-                return "aec";
-            }
-            if matches!(low.as_str(), "mcad" | "mcad_part" | "mechanical") {
-                return "mcad";
-            }
-        }
-        return "core";
-    }
-    explicit_domain
-}
+// Thin compatibility re-exports for unowned sibling modules (`batch_frames.rs`,
+// `agent_hints.rs`, `mcp_stdio/resources.rs`); canonical definitions live in `project_audit.rs`.
+pub(crate) use crate::project_audit::directory_graph_summary;
+pub use crate::project_audit::is_dst_path;
 
 /// CLI and MCP use the same evidence for units and rule-pack context.
 pub fn finalize_measure_json(
@@ -463,11 +55,11 @@ pub fn finalize_measure_json(
     let cached = crate::load_cad_doc_cached(file)?;
     let snap = summary_inputs(val);
     let obj = val.as_object_mut().ok_or("missing measure summary")?;
-    mark_measure_context_verified(obj, unit_from_context);
+    crate::rule_pack_ctx::mark_measure_context_verified(obj, unit_from_context);
     if unit_from_context {
         if let Some(layouts) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
             for layout in layouts.iter_mut().filter_map(Value::as_object_mut) {
-                mark_measure_context_verified(layout, true);
+                crate::rule_pack_ctx::mark_measure_context_verified(layout, true);
             }
         }
     }
@@ -480,10 +72,10 @@ pub fn finalize_measure_json(
     Ok(())
 }
 
-/// Copy only signals consumed by build_scene_summary_view, never entity, text or layout arrays.
+/// Copy only signals consumed by scene_summary, never entity, text or layout arrays.
 pub fn summary_inputs(value: &Value) -> Value {
     let mut signals = Map::new();
-    for name in ["file", "bbox", "sheet_bbox", "missing_shx_fonts", "xref_status",
+    for name in ["file", "active_layout", "bbox", "sheet_bbox", "missing_shx_fonts", "xref_status",
         "dim_anomalies", "calibrated_scale", "frames", "title_block"] {
         if let Some(v) = value.get(name) {
             signals.insert(name.to_owned(), v.clone());
@@ -536,7 +128,39 @@ fn extract_bbox_from_value(val: &Value) -> Option<[f64; 4]> {
     None
 }
 
-fn compute_doc_quick_bbox(doc: &CadDocument) -> Option<[f64; 4]> {
+fn extract_active_layout_hint<'a>(
+    layout_hint: Option<&'a str>,
+    primary_json: Option<&'a Value>,
+) -> Option<&'a str> {
+    layout_hint
+        .or_else(|| {
+            primary_json.and_then(|v| {
+                v.get("active_layout")
+                    .or_else(|| v.get("inspect").and_then(|i| i.get("active_layout")))
+                    .and_then(Value::as_str)
+            })
+        })
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("Model")
+                && !s.eq_ignore_ascii_case("auto")
+                && !s.eq_ignore_ascii_case("all")
+        })
+}
+
+fn resolve_summary_paperspace_entities<'a>(
+    doc: &'a CadDocument,
+    layout_hint: Option<&str>,
+) -> Option<Vec<&'a EntityType>> {
+    let lay = layout_hint?;
+    let (_, br_h) = crate::collect_layouts(doc)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(lay))?;
+    Some(crate::layout_entities(doc, br_h))
+}
+
+fn compute_doc_quick_bbox<'a>(ents: impl IntoIterator<Item = &'a EntityType>) -> Option<[f64; 4]> {
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -558,7 +182,7 @@ fn compute_doc_quick_bbox(doc: &CadDocument) -> Option<[f64; 4]> {
         }
     };
 
-    for ent in doc.model_space_entities() {
+    for ent in ents {
         match ent {
             EntityType::Line(l) => {
                 push_pt(l.start.x, l.start.y);
@@ -869,28 +493,27 @@ fn dim_text_has_tolerance(raw: &str) -> bool {
     false
 }
 
-/// Build a read-only [`SceneSummaryView`] from a loaded [`CadDocument`] plus optional
-/// primary verb JSON output and frame summaries for epistemic ambiguity evaluation.
-pub fn build_scene_summary_view(
-    doc: &CadDocument,
-    primary_json: Option<&Value>,
-    frames_brief_opt: Option<Vec<FrameSummaryBrief>>,
-) -> SceneSummaryView {
-    scene_summary(doc, primary_json, frames_brief_opt, None)
-}
-
 fn scene_summary(
     doc: &CadDocument,
     primary_json: Option<&Value>,
     frames_brief_opt: Option<Vec<FrameSummaryBrief>>,
     questions: Option<VerbKind>,
+    pack: Option<&RulePack>,
+    layout_hint: Option<&str>,
 ) -> SceneSummaryView {
     // Only measurement and audit need domain scores and gap distributions.
     // None requests the full plugin view, including stroke recognition.
     let need_domain = matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit));
+    // Avoid scanning an inactive giant Model space when the caller is targeting a specific
+    // PaperSpace layout (e.g. "Layout1").
+    let eff_ps_layout = extract_active_layout_hint(layout_hint, primary_json);
+    let ps_ents = resolve_summary_paperspace_entities(doc, eff_ps_layout);
     let sheet_bbox = primary_json
         .and_then(extract_bbox_from_value)
-        .or_else(|| compute_doc_quick_bbox(doc));
+        .or_else(|| match ps_ents.as_deref() {
+            Some(ents) => compute_doc_quick_bbox(ents.iter().copied()),
+            None => compute_doc_quick_bbox(doc.model_space_entities()),
+        });
 
     let insunits = doc.header.insertion_units;
     let mut layer_distribution: BTreeMap<String, usize> = BTreeMap::new();
@@ -907,7 +530,7 @@ fn scene_summary(
         segments: Option<Vec<([f64; 2], [f64; 2])>>,
     }
     let mut styles = Styles::new();
-    let gap_unit = model_unit_mm(insunits);
+    let gap_unit = crate::rule_pack_ctx::model_unit_mm(pack, insunits);
     let mut open = OpenSamples {
         count: 0, segments: (need_domain && gap_unit.is_some()).then(Vec::new),
     };
@@ -1170,25 +793,48 @@ fn scene_summary(
     }
 
     let mut visited_blocks = HashSet::new();
-    for ent in doc.model_space_entities() {
-        visit_entity_rec(
-            doc,
-            ent,
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            "0",
-            0,
-            &mut visited_blocks,
-            &mut layer_distribution,
-            &mut text_heights,
-            &mut styles,
-            &mut open,
-            &mut anonymous_block_frequency,
-            &mut text_count,
-            &mut dim_count,
-            &mut dim_ratios,
-            &mut has_untoleranced_dims,
-            &mut check_note_text,
-        );
+    if let Some(ref ents) = ps_ents {
+        for &ent in ents {
+            visit_entity_rec(
+                doc,
+                ent,
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                "0",
+                0,
+                &mut visited_blocks,
+                &mut layer_distribution,
+                &mut text_heights,
+                &mut styles,
+                &mut open,
+                &mut anonymous_block_frequency,
+                &mut text_count,
+                &mut dim_count,
+                &mut dim_ratios,
+                &mut has_untoleranced_dims,
+                &mut check_note_text,
+            );
+        }
+    } else {
+        for ent in doc.model_space_entities() {
+            visit_entity_rec(
+                doc,
+                ent,
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                "0",
+                0,
+                &mut visited_blocks,
+                &mut layer_distribution,
+                &mut text_heights,
+                &mut styles,
+                &mut open,
+                &mut anonymous_block_frequency,
+                &mut text_count,
+                &mut dim_count,
+                &mut dim_ratios,
+                &mut has_untoleranced_dims,
+                &mut check_note_text,
+            );
+        }
     }
 
     let median_text_height = if !text_heights.is_empty() {
@@ -1227,12 +873,29 @@ fn scene_summary(
         .filter(|&h| h.is_finite() && h > 1e-12)
         .unwrap_or_else(|| (sheet_diag * 0.005).max(1e-9));
 
-    let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = styles
+    // Sort and truncate layer-0 clusters BEFORE building R*-Trees, and skip R*-Tree ratio
+    // calculation when verb elicitation cannot trigger dirty-layer-0 clustering (<70% on layer 0).
+    let total_layered_ents: usize = layer_distribution.values().sum();
+    let zero_layer_ents = layer_distribution.get("0").copied().unwrap_or(0);
+    let zero_layer_ratio = if total_layered_ents == 0 {
+        0.0
+    } else {
+        (zero_layer_ents as f64) / (total_layered_ents as f64)
+    };
+    let mut ranked_styles: Vec<((i16, i32, String), StyleSamples)> = styles.into_iter().collect();
+    ranked_styles.sort_by(|a, b| b.1.count.cmp(&a.1.count));
+    ranked_styles.truncate(16);
+    let need_cluster_ratios = questions.is_none()
+        || (zero_layer_ratio >= 0.70 && ranked_styles.len() >= 2);
+    let zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = ranked_styles
         .into_iter()
         .map(|((aci_color, lw_100, linetype), samples)| {
             let entity_count = samples.count;
-            let (parallel_pair_ratio, long_line_ratio) =
-                compute_cluster_segment_ratios(&samples.segments, sheet_diag, eff_med_h);
+            let (parallel_pair_ratio, long_line_ratio) = if need_cluster_ratios {
+                compute_cluster_segment_ratios(&samples.segments, sheet_diag, eff_med_h)
+            } else {
+                (0.0, 0.0)
+            };
             ZeroLayerStyleCluster {
                 aci_color,
                 lineweight_bucket_mm: (lw_100 as f64) / 100.0,
@@ -1243,8 +906,6 @@ fn scene_summary(
             }
         })
         .collect();
-    zero_layer_style_histogram.sort_by(|a, b| b.entity_count.cmp(&a.entity_count));
-    zero_layer_style_histogram.truncate(16);
 
     // Extract optional signals from primary_json (e.g. inspect / audit / measure output).
     let inner_root = primary_json
@@ -1470,7 +1131,7 @@ fn scene_summary(
         );
     let r14_high_byte_suspicion = if is_legacy_cp {
         let mut latin1_hi_hits = 0usize;
-        for ent in doc.model_space_entities().take(2000) {
+        let check_ent = |ent: &EntityType, hits: &mut usize| -> bool {
             let txt_opt: Option<&str> = match ent {
                 EntityType::Text(t) => Some(t.value.as_str()),
                 EntityType::MText(m) => Some(m.value.as_str()),
@@ -1480,10 +1141,24 @@ fn scene_summary(
                 if s.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c))
                     && !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
                 {
-                    latin1_hi_hits += 1;
-                    if latin1_hi_hits >= 2 {
-                        break;
+                    *hits += 1;
+                    if *hits >= 2 {
+                        return true;
                     }
+                }
+            }
+            false
+        };
+        if let Some(ref ents) = ps_ents {
+            for &ent in ents.iter().take(2000) {
+                if check_ent(ent, &mut latin1_hi_hits) {
+                    break;
+                }
+            }
+        } else {
+            for ent in doc.model_space_entities().take(2000) {
+                if check_ent(ent, &mut latin1_hi_hits) {
+                    break;
                 }
             }
         }
@@ -1586,7 +1261,7 @@ pub fn evaluate_elicitation(
     frames_brief: Option<Vec<FrameSummaryBrief>>,
     pack: &RulePack,
 ) -> Option<ElicitationEnvelope> {
-    let summary = scene_summary(doc, primary_json, frames_brief, Some(verb));
+    let summary = scene_summary(doc, primary_json, frames_brief, Some(verb), Some(pack), None);
     diagnose_scene_ambiguities_with_pack(verb, &summary, pack)
         .filter(|env| !env.questions.is_empty())
 }
@@ -1607,7 +1282,7 @@ pub fn attach_elicitation_and_context(
     let wants = |k: &str| fields_filter.map_or(true, |set| set.contains(k));
 
     if wants("context_applied") {
-        if let Some(ctx_val) = build_context_applied_json(source_file, pack) {
+        if let Some(ctx_val) = crate::rule_pack_ctx::build_context_applied_json(source_file, pack) {
             target_obj.insert("context_applied".into(), ctx_val);
         }
     }
@@ -1653,17 +1328,7 @@ fn resolve_sheet_set_db(
 }
 
 /// Attach compact native AutoCAD enabler & stroke-OCR enrichments onto an `inspect`
-/// JSON object, respecting optional `--fields` projection.
-pub fn attach_inspect_native_enrichments(
-    ins_obj: &mut Map<String, Value>,
-    doc: &CadDocument,
-    texts_total: usize,
-    fields_filter: Option<&HashSet<String>>,
-) {
-    attach_inspect_native_enrichments_with_opts(ins_obj, doc, texts_total, fields_filter, None, None);
-}
-
-/// Extended variant of [`attach_inspect_native_enrichments`] supporting explicit/auto-discovered
+/// JSON object, respecting optional `--fields` projection, supporting explicit/auto-discovered
 /// `.dst` Sheet Set databases for live `AcSm` dynamic field evaluation and optional external
 /// `CADPEEK_OCR_SIDECAR` execution on exploded stroke-text ROIs.
 pub fn attach_inspect_native_enrichments_with_opts(
@@ -1821,137 +1486,10 @@ pub fn attach_inspect_native_enrichments_with_opts(
     }
 }
 
-/// Apply an external AutoCAD `.las` layer-state file into a mutable `CadDocument` (restoring
-/// visibility/color/linetype/lineweight overrides onto matching layers).
-pub fn apply_las_layer_state_to_doc(
-    doc: &mut CadDocument,
-    las_path: &Path,
-) -> Result<(acadrust::Handle, usize), String> {
-    let state = read_las_file(las_path)
-        .map_err(|e| format!("Failed reading .las layer state '{}': {e}", las_path.display()))?;
-    let (h, restored) = import_las_into_document(doc, state, true);
-    Ok((h, restored.unwrap_or(0)))
-}
-
-/// Validate and stage (or execute when `MAIYULAO_ACCORE_BIN` is configured and `execute == true`)
-/// an AutoCAD/ZWCAD headless plugin bridge invocation (`.arx`/`.dbx`/`.dll`/`.vlx`/`.fas`/`.lsp`).
-pub fn stage_or_run_accore_plugin(
-    dwg_path: &Path,
-    plugin_paths: &[PathBuf],
-    commands: &[String],
-    execute_if_available: bool,
-) -> Result<Value, String> {
-    let mut kinds = Vec::with_capacity(plugin_paths.len());
-    for p in plugin_paths {
-        let k = validate_plugin_path(p)
-            .map_err(|e| format!("Invalid plugin '{}': {e}", p.display()))?;
-        kinds.push(format!("{k:?}"));
-    }
-    let host_bin = std::env::var("MAIYULAO_ACCORE_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let mut cfg = AccoreBridgeConfig::default();
-    if let Some(ref bin) = host_bin {
-        cfg.host_binary = bin.clone();
-    }
-    let safe_stem: String = dwg_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("dwg")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(32)
-        .collect();
-    let sandbox_temp = tempfile::Builder::new()
-        .prefix(&format!("maiyulao_accore_{safe_stem}_"))
-        .tempdir()
-        .map_err(|e| format!("Failed creating exclusive accore sandbox dir: {e}"))?;
-    let sandbox_dir = sandbox_temp.path().to_path_buf();
-    let inv = build_accore_invocation(&cfg, dwg_path, plugin_paths, commands, &sandbox_dir)
-        .map_err(|e| format!("Failed staging accore invocation: {e}"))?;
-    if execute_if_available && cfg.host_binary.is_file() {
-        let exec = execute_accore_invocation(
-            &inv,
-            std::time::Duration::from_secs(cfg.timeout_secs),
-        )
-        .map_err(|e| format!("accore execution failed: {e}"))?;
-        let out = json!({
-            "mode": "executed",
-            "plugin_kinds": kinds,
-            "commands": commands,
-            "exit_code": exec.exit_code,
-            "timed_out": exec.timed_out,
-            "stdout": exec.stdout,
-            "stderr": exec.stderr,
-            "dump_json": exec.dump_json,
-        });
-        drop(sandbox_temp);
-        return Ok(out);
-    }
-    let keep_sandbox = std::env::var("MAIYULAO_KEEP_ACCORE_SANDBOX")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false);
-    let sandbox_dir_str = if keep_sandbox {
-        sandbox_temp.keep().display().to_string()
-    } else {
-        let p = sandbox_temp.path().display().to_string();
-        drop(sandbox_temp);
-        p
-    };
-    let staged = json!({
-        "mode": "staged_dry_run",
-        "plugin_kinds": kinds,
-        "commands": commands,
-        "sandbox_dir": sandbox_dir_str,
-        "sandbox_retained": keep_sandbox,
-        "script_path": inv.script_path.display().to_string(),
-        "sandbox_dwg": inv.sandbox_dwg.display().to_string(),
-        "script_preview": inv.script_contents,
-        "host_binary_configured": host_bin.is_some(),
-        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe (and optional MAIYULAO_ACCORE_COMMANDS) to execute Windows .arx/.dll plugins headlessly; set MAIYULAO_KEEP_ACCORE_SANDBOX=1 to retain dry-run sandbox files on disk",
-    });
-    Ok(staged)
-}
-
-/// Inspect an AutoCAD `.dst` Sheet Set directly, returning its sheet tree & `ProjectGraph`.
-pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
-    let tree =
-        read_dst_file(path).map_err(|e| format!("Failed reading .dst sheet set: {e}"))?;
-    let result = crate::project_audit::dst_project_graph(path)?;
-    Ok(json!({
-        "ok": true,
-        "format": "dst",
-        "sheet_set": tree,
-        "project_graph": crate::project_audit::project_graph_value(&result),
-    }))
-}
-
-/// Summarize the selected documents only. Missing targets may be outside this selection.
-/// `sheets` lists every member with its own `doc_id` first.
-pub(crate) fn directory_graph_summary(
-    graph: ProjectGraph,
-    members: &[crate::project_audit::ProjectMember],
-    failed: usize,
-) -> Value {
-    json!({
-        "scope": "selected_files",
-        "failed_files": failed,
-        "sheets_count": graph.sheets.len(),
-        "contradictions_count": graph.cross_sheet_contradictions.len(),
-        "dangling_callouts_count": graph.dangling_callout_refs.len(),
-        "detail_links_count": graph.detail_callout_links.len(),
-        "cross_sheet_contradictions": graph.cross_sheet_contradictions,
-        "dangling_callout_refs": graph.dangling_callout_refs,
-        "sheets": crate::project_audit::project_graph_sheets_value(&graph, members),
-    })
-}
-
-/// Read the unmodified response, then append only the extra fields. Query pages
-/// can contain every entity in the drawing, so never clone them for diagnostics.
-/// Precomputed document-level query enrichment payload cached on [`crate::scene_ir::NormalizedScene`]
-/// so paginated `cad_query` requests never re-parse large drawings after a scene-cache hit.
+/// Lazily materialized document-level query enrichment payload cached on
+/// [`crate::scene_ir::NormalizedScene`] so paginated `cad_query` requests never re-parse large
+/// drawings after a scene-cache hit, while non-enriching commands (`query --count-only`,
+/// `measure`, `audit`, `loops`) pay zero upfront cost during scene construction.
 #[derive(Clone)]
 pub struct CachedQueryEnrich {
     pub query_summary: SceneSummaryView,
@@ -1960,7 +1498,12 @@ pub struct CachedQueryEnrich {
 
 impl CachedQueryEnrich {
     pub fn from_doc(doc: &CadDocument) -> Self {
-        let query_summary = scene_summary(doc, None, None, Some(VerbKind::Query));
+        Self::from_doc_for_layout(doc, None)
+    }
+
+    pub fn from_doc_for_layout(doc: &CadDocument, active_layout: Option<&str>) -> Self {
+        let query_summary =
+            scene_summary(doc, None, None, Some(VerbKind::Query), None, active_layout);
         let dyn_blocks = extract_all_dynamic_blocks(doc);
         let dynamic_blocks_json = if dyn_blocks.is_empty() {
             None
@@ -1992,7 +1535,7 @@ pub fn enrich_query_response_from_cache(
             extra.insert("dynamic_blocks".into(), dyn_val.clone());
         }
     }
-    if let Some(ctx_val) = build_context_applied_json(source_file, pack) {
+    if let Some(ctx_val) = crate::rule_pack_ctx::build_context_applied_json(source_file, pack) {
         extra.insert("context_applied".into(), ctx_val);
     }
     let mut summary = cached.query_summary.clone();
@@ -2359,21 +1902,6 @@ pub fn attach_measure_native_enrichments(obj: &mut Map<String, Value>, doc: &Cad
     );
 }
 
-/// Check whether a path has the `.dst` extension (case-insensitive).
-pub fn is_dst_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dst"))
-}
-
-/// Run multi-sheet `ProjectGraph` audit on a directory or `.dst` Sheet Set file.
-pub fn audit_project_graph_path(
-    path: &Path,
-    opts: &crate::project_audit::ProjectAuditOptions,
-) -> Result<Value, String> {
-    crate::project_audit::audit_project_value(path, opts)
-}
-
 /// Extract available AEC/area metrics from an `audit` JSON object for declarative
 /// `[[compliance_rules]]` evaluation in `cad_standards`.
 fn extract_audit_compliance_metrics(obj: &Map<String, Value>) -> BTreeMap<String, f64> {
@@ -2416,24 +1944,6 @@ fn extract_audit_compliance_metrics(obj: &Map<String, Value>) -> BTreeMap<String
 
 /// Attach `standards_audit`, `layer_state_audit`, `lisp_probe`, `accore_plugin`,
 /// `db_integrity`, and `overlapping_block_duplicates` onto an `audit` JSON object.
-pub fn attach_audit_native_enrichments(
-    obj: &mut Map<String, Value>,
-    doc: &CadDocument,
-    standards_path: Option<&str>,
-    layer_state_path: Option<&str>,
-    lisp_expr: Option<&str>,
-) -> Result<(), String> {
-    attach_audit_native_enrichments_with_plugin(
-        obj,
-        doc,
-        None,
-        standards_path,
-        layer_state_path,
-        lisp_expr,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn attach_audit_native_enrichments_with_plugin(
     obj: &mut Map<String, Value>,
@@ -2516,7 +2026,7 @@ pub fn attach_audit_native_enrichments_with_plugin(
                     }
                 }
             }
-            let plugin_res = stage_or_run_accore_plugin(
+            let plugin_res = crate::sidecar_accore::stage_or_run_accore_plugin(
                 dp,
                 &[plugin_pb],
                 &commands,
@@ -2562,24 +2072,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_resolve_measure_priors_and_audit_domain() {
-        let pack = RulePack::from_json_str(r#"{"base_unit":"mm","scale":50.0,"domain":"aec_arch"}"#)
-            .expect("parse pack");
-        let (u, s, from_ctx) = resolve_measure_priors(None, None, &pack);
-        assert_eq!(u, Some("mm"));
-        assert_eq!(s, Some(50.0));
-        assert!(from_ctx);
-
-        let (u2, s2, from_ctx2) = resolve_measure_priors(Some("m"), Some(10.0), &pack);
-        assert_eq!(u2, Some("m"));
-        assert_eq!(s2, Some(10.0));
-        assert!(!from_ctx2);
-
-        assert_eq!(resolve_audit_domain("core", &pack), "aec");
-        assert_eq!(resolve_audit_domain("mcad", &pack), "mcad");
-    }
-
-    #[test]
     fn test_cli_mcp_flag_parity_from_bridge() {
         cad_plugin_api::verify_cli_mcp_flag_parity().expect("CLI/MCP CommandSpec parity");
     }
@@ -2605,13 +2097,13 @@ mod tests {
         let primary = json!({"missing_shx_fonts":["unavailable.shx"],
             "frames":[{"bbox":[0,0,10,10]}, {"bbox":[12,0,22,10]}]});
         let pack = RulePack::default();
-        let full = build_scene_summary_view(&doc, Some(&primary), None);
+        let full = scene_summary(&doc, Some(&primary), None, None, Some(&pack), None);
         assert_eq!(full.stroke_cluster_count, 1);
         assert_eq!(full.zero_layer_style_histogram.len(), 2);
         assert!(!full.domain_scores.is_empty());
         for verb in [VerbKind::Inspect, VerbKind::Query, VerbKind::Measure, VerbKind::Render,
                      VerbKind::Audit, VerbKind::Diff, VerbKind::Annotate] {
-            let view = scene_summary(&doc, Some(&primary), None, Some(verb));
+            let view = scene_summary(&doc, Some(&primary), None, Some(verb), Some(&pack), None);
             assert_eq!(view.stroke_cluster_count, 0);
             if matches!(verb, VerbKind::Measure | VerbKind::Audit) {
                 assert_eq!(view.gap_histogram, full.gap_histogram);
@@ -2639,7 +2131,7 @@ mod tests {
                 doc.add_entity(EntityType::Line(line)).unwrap();
             }
             let primary = serde_json::json!({"calibrated_scale":{"inferred_unit":"mm"}});
-            let view = build_scene_summary_view(&doc, Some(&primary), None);
+            let view = scene_summary(&doc, Some(&primary), None, None, None, None);
             let gaps: Vec<_> = view.gap_histogram.iter().map(|b| (b.gap_min, b.count)).collect();
             if factor.is_some() {
                 assert_eq!(gaps, [(0.05, 1), (600., 1)], "unit {code}");
@@ -2712,7 +2204,7 @@ mod tests {
         da.base.text = "1000".into();
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(da)))).unwrap();
 
-        let view = build_scene_summary_view(&doc, None, None);
+        let view = scene_summary(&doc, None, None, None, None, None);
 
         // Verify real parallel_pair_ratio on white thick cluster (no longer hardcoded 0.0!)
         let white_cluster = view
@@ -2779,31 +2271,41 @@ mod tests {
         )
         .expect("parse custom rulepack");
 
-        // Outside scope: unrecognized custom label returns None
-        assert!(crate::domains::titleblock::match_canonical_tb_label("卷册检索号").is_none());
-        assert!(resolve_active_semantic_layer("0", Some(7), Some(0.35), Some("CONTINUOUS"), None).is_none());
+        // Without explicit aliases: unrecognized custom label returns None
+        assert!(crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", None).is_none());
 
-        // Inside active RulePack scope: BOTH titleblock_aliases and semantic_layers resolve live!
-        with_active_rule_pack(&pack, || {
-            assert_eq!(
-                crate::domains::titleblock::match_canonical_tb_label("卷册检索号"),
-                Some(("DRAWING NO", false))
-            );
-            assert_eq!(
-                crate::domains::titleblock::match_canonical_tb_label("Archive Code:"),
-                Some(("DRAWING NO", false))
-            );
-            assert_eq!(
-                resolve_active_semantic_layer("0", Some(7), Some(0.35), Some("CONTINUOUS"), None).as_deref(),
-                Some("wall")
-            );
-            assert!(
-                resolve_active_semantic_layer("0", Some(7), Some(0.13), Some("CONTINUOUS"), None).is_none()
-            );
-        });
-
-        // After scope drops: cleanly restored to None
-        assert!(crate::domains::titleblock::match_canonical_tb_label("卷册检索号").is_none());
+        // With explicit compiled TitleBlockAliasMap & RulePack: BOTH resolve statelessly!
+        let aliases = crate::rule_pack_ctx::compile_titleblock_aliases(&pack);
+        assert_eq!(
+            crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
+        assert_eq!(
+            crate::cad_protocol::exact_tb_label_with_aliases("Archive Code:", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
+        assert_eq!(
+            crate::rule_pack_ctx::resolve_semantic_layer(
+                &pack,
+                "0",
+                Some(7),
+                Some(0.35),
+                Some("CONTINUOUS"),
+                None,
+            ),
+            Some("wall")
+        );
+        assert!(
+            crate::rule_pack_ctx::resolve_semantic_layer(
+                &pack,
+                "0",
+                Some(7),
+                Some(0.13),
+                Some("CONTINUOUS"),
+                None,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2887,19 +2389,20 @@ mod tests {
         pdf_u.common.layer = "PDF-BG".into();
         doc.add_entity(EntityType::Underlay(pdf_u)).unwrap();
 
-        // 3. Embedded .las LayerState via apply_las_layer_state_to_doc
+        // 3. Embedded .las LayerState via cad_standards
         let las_path = std::env::temp_dir().join(format!(
             "maiyulao_p2_plugin_test_{}.las",
             std::process::id()
         ));
         let las_content = "AcDbLayerState\n1\nMY_STATE\n301\nTest\n91\n1\n90\n1\n8\n0\n90\n0\n62\n7\n6\nContinuous\n370\n-3\n";
         std::fs::write(&las_path, las_content).unwrap();
-        let (_lh, _restored) = apply_las_layer_state_to_doc(&mut doc, &las_path).unwrap();
+        let las_state = cad_standards::read_las_file(&las_path).unwrap();
+        let (_lh, _restored) = cad_standards::import_las_into_document(&mut doc, las_state, true);
         let _ = std::fs::remove_file(&las_path);
 
-        // Verify attach_inspect_native_enrichments wires enablers + underlays_and_gis + layer_states
+        // Verify attach_inspect_native_enrichments_with_opts wires enablers + underlays_and_gis + layer_states
         let mut obj = Map::new();
-        attach_inspect_native_enrichments(&mut obj, &doc, 10, None);
+        attach_inspect_native_enrichments_with_opts(&mut obj, &doc, 10, None, None, None);
         assert_eq!(
             obj["custom_object_enablers"]["matched_total"].as_u64(),
             Some(2),
@@ -2948,7 +2451,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&dwg_tmp, "0\nEOF\n").unwrap();
-        let staged = stage_or_run_accore_plugin(
+        let staged = crate::sidecar_accore::stage_or_run_accore_plugin(
             &dwg_tmp,
             &[PathBuf::from("MyAudit.arx")],
             &["MYAUDIT".to_string()],
