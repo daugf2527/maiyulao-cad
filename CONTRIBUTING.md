@@ -10,22 +10,21 @@ Thank you for contributing to `maiyulao-cad`!
    - Keep Python (`src/cadpeek/__init__.py`) as a thin PyO3 JSON forwarding layer.
    - Only use permissive/MIT-compatible public CAD fixtures in `tests/fixtures/public_dwgs/` (never commit GPL or proprietary drawings).
 
-## Local Verification (Fast Inner Loop)
+## Verification & Async CI/CD (GitHub Actions First)
+
+Long-running build, test, and packaging tasks (Rust Release/Debug builds, full `cargo test`, PyO3 `maturin develop`, `pytest` matrices, and cross-platform CLI builds) **must run asynchronously on GitHub Actions** via `.github/workflows/ci.yml` rather than blocking your local machine.
+
+Locally, run only the fast (`< 1s`) static consistency gates before pushing:
 
 ```bash
-# 1. Rust unit, MCP, and schema tests
-cd rust/cadpeek_rs && cargo test --no-default-features --features cli
-
-# 2. Architecture & version consistency gates
+# Architecture & version consistency gates (< 1s)
 python3 scripts/ci/verify_architecture_gates.py --phase p2
 python3 scripts/ci/sync_versions.py --check
-
-# 3. Optional Python/PyO3 tests
-maturin develop
-pytest -q -rs tests/
 ```
+
+Then push your branch and open a Pull Request so GitHub Actions asynchronously runs the full Linux / Windows / macOS / Python + PyO3 / npm CI matrix.
 
 ## Pull Requests
 
 - Target `main` with a clear description and link any related issue.
-- Ensure all CI checks pass before requesting review.
+- Rely on GitHub Actions CI for full verification and ensure all required CI checks pass before merge.
