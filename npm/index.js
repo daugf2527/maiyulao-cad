@@ -202,10 +202,20 @@ async function runAsync(args, opts = {}) {
   try {
     const out = stdout ? null : capture("stdout", limit);
     const err = capture("stderr", limit);
-    const child = spawn(getBinaryPath(env || process.env), args, {
-      cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-      signal, killSignal: "SIGKILL",
-    });
+    let child;
+    try {
+      child = spawn(getBinaryPath(env || process.env), args, {
+        cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        signal, killSignal: "SIGKILL",
+      });
+    } catch (error) {
+      if (stdout) {
+        // No child pipe exists yet, but the admitted job owns this destination.
+        async function* failedStartup() { throw error; }
+        await pipeline(failedStartup(), stdout).catch(() => {});
+      }
+      throw error;
+    }
     const streams = new AbortController();
     let failure;
     function fail(error) {

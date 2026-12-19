@@ -116,6 +116,21 @@ test("spawn error releases the slot", async () => {
   await Promise.all([cad.runAsync([]), cad.runAsync([])]);
 });
 
+test("an admitted job closes its output stream when native startup throws", async () => {
+  const failures = [
+    [{ env: { MAIYULAO_CAD_BINARY_PATH: path.join(dir, "missing-native") } }, "ENOENT"],
+    [{ cwd: 42 }, "ERR_INVALID_ARG_TYPE"],
+  ];
+  for (const [opts, code] of failures) {
+    const stdout = fs.createWriteStream(path.join(dir, `startup-${code}.txt`));
+    const closed = new Promise(resolve => stdout.once("close", resolve));
+    await assert.rejects(cad.runAsync(["ok"], { ...opts, stdout }), { code });
+    assert.equal(stdout.destroyed, true);
+    await closed;
+  }
+  await Promise.all([cad.runAsync([]), cad.runAsync([])]);
+});
+
 test("abort also cancels an output stream stalled after child exit", { timeout: 3000 }, async () => {
   const controller = new AbortController();
   const stdout = new Writable({
