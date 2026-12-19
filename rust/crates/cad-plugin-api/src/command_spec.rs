@@ -1095,8 +1095,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         output_kind: "json+optional-jpeg-or-catalog",
         args: INSPECT_ARGS,
         json_output_keys: &[
-            "ok", "doc_id", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
-            "native_tables", "grid_tables", "frames", "texts", "dims", "geodata",
+            "ok", "doc_id", "active_layout", "bbox", "sheet_bbox", "visible_entities",
+            "title_block", "design_notes", "native_tables", "grid_tables", "frames", "texts", "dims",
+            "geodata",
             "xref_status", "needs_oda_fallback", "elicitation", "degraded_hints",
         ],
         examples: &[
@@ -1975,6 +1976,13 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
     match tool {
         "cad_inspect" => {
             put(json!({ "type": "string" }), &["active_layout"]);
+            put(
+                json!({
+                    "type": "integer",
+                    "description": "Count of direct entities in the selected Model or PaperSpace layout after visibility and annotation-scale checks. Does not add block contents or Model entities projected through viewports. With layout=all, each layouts_inspected entry has its own count; there is no drawing-wide total.",
+                }),
+                &["visible_entities"],
+            );
             put(json!({ "type": ["object", "null"] }), &["title_block"]);
             put(
                 json!({ "type": "array" }),
@@ -2402,6 +2410,37 @@ pub fn verify_cli_mcp_flag_parity() -> Result<(), String> {
 #[cfg(test)]
 mod annotations_tests {
     use super::*;
+
+    #[test]
+    fn inspect_schema_describes_the_optional_per_layout_entity_count() {
+        let cli = generate_command_cli_schema_json("inspect").unwrap();
+        assert!(cli["json_output_keys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("visible_entities")));
+
+        let tools = generate_mcp_tools_list_with_output_schema(McpProfile::Core);
+        let inspect = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "cad_inspect")
+            .unwrap();
+        let schema = &inspect["outputSchema"];
+        assert_eq!(schema["required"], json!(["ok"]));
+        let count = &schema["properties"]["visible_entities"];
+        assert_eq!(count["type"], "integer");
+        let description = count["description"].as_str().unwrap();
+        for concept in [
+            "direct entities",
+            "annotation-scale",
+            "block contents",
+            "viewports",
+            "layouts_inspected",
+        ] {
+            assert!(description.contains(concept), "missing {concept:?}: {description}");
+        }
+    }
 
     #[test]
     fn drawing_schema_advertises_native_wipeout_and_linear_dimension_options() {
