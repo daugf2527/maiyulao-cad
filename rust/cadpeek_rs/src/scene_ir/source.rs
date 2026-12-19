@@ -969,6 +969,12 @@ pub fn run(
         use super::spatial::Representation::*;
         if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
             result["proxy_definition"] = with_definition(file, version, e, |_, entity| proxy_definition(entity))?;
+        } else if e.etype == "ATTRIB" {
+            // Inline attributes already carry their decoded display text in
+            // the selected scene row; no separate definition lookup is needed.
+            if let Some(text) = &e.text {
+                result["display_text"] = json!(text);
+            }
         } else {
             presentation_detail(file, version, e, &mut result)?;
         }

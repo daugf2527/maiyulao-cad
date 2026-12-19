@@ -1409,6 +1409,52 @@ def test_viewport_fragments_rejoin_model_source(source_call, server, tmp_path):
     assert "StaleSource" in call("measure", rows[0]["source_ref"], error=True)
 
 
+def test_exact_source_reports_visible_attrib_display_text(source_call, server, tmp_path):
+    import ezdxf
+
+    doc = ezdxf.new("R2018")
+    block = doc.blocks.new("DOOR")
+    block.add_line((0, 0), (3, 0))
+    block.add_attdef("NUMBER", insert=(0.2, 0.3), text="DEFAULT", height=0.3)
+    block.add_attdef(
+        "HIDDEN", insert=(0.2, 0.6), text="HIDDEN", height=0.3, dxfattribs={"flags": 1}
+    )
+
+    model = doc.modelspace()
+    first = model.add_blockref("DOOR", (2, 1)).add_auto_attribs({"NUMBER": "D-01%%d"})
+    second = model.add_blockref("DOOR", (8, 1)).add_auto_attribs({"NUMBER": "D-02%%p"})
+    label = model.add_text("CONTROL%%d", dxfattribs={"insert": (4, 4), "height": 0.3})
+    path = tmp_path / "door-attributes.dxf"
+    doc.saveas(path)
+
+    expected = {
+        first.get_attrib("NUMBER").dxf.handle: ("ATTRIB", "D-01°"),
+        second.get_attrib("NUMBER").dxf.handle: ("ATTRIB", "D-02±"),
+        label.dxf.handle: ("TEXT", "CONTROL°"),
+    }
+    ordinary = source_call("query", None, drawing=path, type="ANY_TEXT")
+    assert {
+        row["handle_hex"]: (row["etype"], row["text"]) for row in ordinary["entities"]
+    } == expected
+    for handle, (etype, display) in expected.items():
+        page = source_call("query", handle, drawing=path)
+        row, = page["entities"]
+        assert "display_text" not in page
+        ref = row["source_ref"]
+        exact = source_call("query", ref, drawing=path)
+        assert exact["entity"] == row
+        assert exact["entity"]["etype"] == etype
+        cli = subprocess.check_output(
+            [server.args[0], "query", str(path), "--layout", "Model", "--no-rotate",
+             "--source", ref, "--json"],
+            env=_server_env({}), timeout=20,
+        )
+        assert json.loads(cli) == exact
+        assert exact["display_text"] == display
+        if etype == "ATTRIB":
+            assert "definition" not in exact
+
+
 def test_rtext_definition_preserves_placement_inputs(source_call, server, tmp_path):
     path = tmp_path / "rtext.dxf"
     path.write_text(
