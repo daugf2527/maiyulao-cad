@@ -1185,6 +1185,28 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     seq.sort_by_key(|t| t.0);
     let same_xy = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
 
+    // Collision evidence uses only z values seen in at least two triples:
+    // genuine elevations repeat across duplicated copies or consistent chains,
+    // while overlap noise lands in the z slot once. A one-off noise z must not
+    // exclude genuine vertices whose ordinate happens to share its value.
+    let repeated_z: Vec<f64> = {
+        let mut zs: Vec<f64> = seq.iter().map(|t| t.3).collect();
+        zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut out: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < zs.len() {
+            let mut j = i + 1;
+            while j < zs.len() && (zs[j] - zs[i]).abs() < 1e-9 {
+                j += 1;
+            }
+            if j - i >= 2 && !out.iter().any(|v| (*v - zs[i]).abs() < 1e-9) {
+                out.push(zs[i]);
+            }
+            i = j;
+        }
+        out
+    };
+
     // Adjacency index: triples keyed by start bit, so chaining costs O(N)
     // lookups instead of a pairwise scan.
     let mut by_start_bit: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
@@ -1246,14 +1268,10 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
             // is the signature of such a re-windowed artifact, because sheet
             // coordinates never numerically equal pipe elevations in this
             // object class.
-            let zset: Vec<f64> = {
-                let mut z: Vec<f64> = zs.clone();
-                z.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                z.dedup();
-                z
-            };
             let rotated = verts.iter().any(|v| {
-                zset.iter().any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
+                repeated_z
+                    .iter()
+                    .any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
             });
             if z_consistent && !rotated && verts.len() > best.len() {
                 best = verts;
@@ -1298,12 +1316,6 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // not carry a predictable Z. The residual theoretical risk — a diagonal
     // run's end skipped in favour of an axis-sharing artifact — stays documented
     // until the class layout is mapped exactly.
-    let z_values: Vec<f64> = {
-        let mut z: Vec<f64> = seq.iter().map(|t| t.3).collect();
-        z.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        z.dedup();
-        z
-    };
     let end_xy = start_xy.and_then(|s| {
         seq.iter()
             .filter(|t| t.0 > start_end_bit)
@@ -1311,7 +1323,7 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
                 !same_xy(t.2, s) && ((t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6)
             })
             .filter(|t| {
-                !z_values
+                !repeated_z
                     .iter()
                     .any(|z| (t.2[0] - z).abs() < 1e-6 || (t.2[1] - z).abs() < 1e-6)
             })
