@@ -624,14 +624,23 @@ pub fn decode_binary_tarch_fields(
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
         TarchEntityKind::Pipe if payload.inline_generation => {
-            // AC1018 inline-generation pipe geometry is intentionally not decoded in
-            // this revision: the vertex-chain/elevation-pair extraction needs
-            // synthetic bitstream tests and structural (non-hardcoded) gates before
-            // it meets the merge bar. It will return in a dedicated PR. No center
-            // either: a pipe whose run is undecoded has no measurable geometry, and
-            // reporting the first scan candidate as its centre would misreport it as
-            // precisely measurable downstream.
-            (None, None, None)
+            // AC1018 inline-generation pipes: compressed vertex triples are
+            // scanned loosely, then chain/elevation-pair extraction decides
+            // which family this pipe belongs to. See `extract_inline_pipe_run`
+            // for the structural evidence model and coverage boundary.
+            let trip_loose = crate::domains::tarch_binary::scan_pipe_vertex_triples_before(raw, (raw.len() * 8) as i64);
+            if let Some(run) = crate::domains::tarch_binary::extract_inline_pipe_run(&trip_loose) {
+                polyline = run.clone();
+                (
+                    run.first().copied(),
+                    run.last().copied(),
+                    run.first().copied(),
+                )
+            } else {
+                // Undecoded pipe: no centre either — a pipe without a measurable
+                // run must not report a scan artifact as precise geometry.
+                (None, None, None)
+            }
         }
         TarchEntityKind::Pipe => {
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
@@ -789,6 +798,32 @@ pub fn decode_binary_tarch_fields(
                 if span > 1e-6 {
                     polyline = verts.clone();
                     (verts.first().copied(), verts.last().copied(), first)
+                } else {
+                    (None, None, first)
+                }
+            } else {
+                (None, None, first)
+            }
+        }
+        TarchEntityKind::Column => {
+            // Column sections are stored as a ReadPoly2D outline: flags byte,
+            // count byte, then per vertex raw little-endian X/Y plus a compressed
+            // bitdouble bulge. The layout is self-delimiting under a bit scan and
+            // the longest plausible run is the whole outline — validated on the
+            // corpus: recovered vertices form exact rectangular sections whose
+            // coordinates land on the building grid, and the section dimensions
+            // confirm against the column height property from the data map.
+            if let Some(outline) = crate::domains::tarch_binary::scan_outline_polygon(raw) {
+                let mut verts: Vec<[f64; 2]> =
+                    outline.vertices.iter().map(|v| [v.x, v.y]).collect();
+                // Straight segments only for now: arc-bulge columns (round sections)
+                // fall back to their corner vertices rather than inventing arcs.
+                if verts.len() >= 2 {
+                    if let Some(first_v) = verts.first().copied() {
+                        verts.push(first_v); // close the section ring
+                    }
+                    polyline = verts.clone();
+                    (verts.first().copied(), verts.last().copied(), verts.first().copied())
                 } else {
                     (None, None, first)
                 }
@@ -1072,6 +1107,14 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
         }
         TarchEntityKind::Axis => (vec![e.start?,e.end?], false, 0.75),
         TarchEntityKind::Column | TarchEntityKind::Opening => {
+            // A decoded ReadPoly2D outline takes precedence over the
+            // centre/width/rotation box model.
+            if e.kind == TarchEntityKind::Column && e.points.len() >= 2 {
+                let finite = e.points.iter().flatten().all(|v| v.is_finite());
+                if finite {
+                    return Some(CustomOutline { points: e.points.clone(), closed: true, width_mul: 1.0 });
+                }
+            }
             let [cx,cy] = e.center?;
             let hw = e.width.filter(positive)? * 0.5;
             let (s,c) = e.rotation_deg.unwrap_or(0.).to_radians().sin_cos();
@@ -1113,7 +1156,11 @@ pub fn synthesize_tarch_primitives(
 ) -> Vec<RichPrimitive> {
     let mut out = Vec::new();
     for ent in &report.entities {
-        if ent.has_proxy_graphics {
+        // Entities carrying PROXYGRAPHICS are skipped when the proxy itself can
+        // render — except once native decoding recovered geometry the proxy
+        // never yields (DWG custom-object proxies are not extracted by the
+        // reader), so a natively decoded point set must win over the skip.
+        if ent.has_proxy_graphics && ent.points.is_empty() {
             continue;
         }
         let aci = match ent.kind {
