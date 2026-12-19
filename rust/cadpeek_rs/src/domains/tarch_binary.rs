@@ -1315,9 +1315,146 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     }
 }
 
+/// A TCH_DIMENSION2 measurement run decoded from the inline-generation layout.
+///
+/// Layout validated against the pre-2007 object generation found across every
+/// corpus drawing (container-independent: the same layout appears in AC1018 and
+/// AC1021 files, distinguished from the trailing-stream generation by an empty
+/// string stream — these objects write their numbers inline as bit doubles):
+///
+/// - bit 300: anchor X as a `BitDouble` (uncompressed in practice)
+/// - bit 366: anchor Y as a `BitDouble`
+/// - bit 434: run direction in radians as a `BitDouble` (compressed forms occur
+///   for exact 0.0/1.0, so it must be read as a bit double, never raw)
+/// - bit 153: dimension-line offset as a `BitDouble`
+/// - bit 576: consecutive uncompressed bit doubles, one per measured segment,
+///   ending at the first compressed (two-bit) value
+///
+/// The anchor assignment is validated by mirrored object pairs in the corpus:
+/// two objects whose measurement sequences are exact reverses carry opposite
+/// directions (pi/2 vs 3pi/2) and anchor-Y values differing by exactly the
+/// measurement total, so bit 366 is the along-run coordinate for vertical runs
+/// and bit 302 the perpendicular one — an absolute (x, y) anchor.
+pub struct TchDimension2Run {
+    pub anchor: [f64; 2],
+    pub direction: f64,
+    pub dimline_offset: f64,
+    pub segments: Vec<f64>,
+}
+
+/// Most segments a single dimension object may carry: a guard against
+/// misaligned reads, mirroring the reference implementation's cap.
+const DIMENSION2_MAX_SEGMENTS: usize = 64;
+
+pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
+    let mut xr = TchBitReader::new(data, 300);
+    let x = xr.read_bit_double()?;
+    let mut yr = TchBitReader::new(data, 366);
+    let y = yr.read_bit_double()?;
+    let mut dr = TchBitReader::new(data, 434);
+    let direction = dr.read_bit_double()?;
+    let mut offr = TchBitReader::new(data, 153);
+    let dimline_offset = offr.read_bit_double()?;
+
+    // Corpus evidence: anchors are drawing coordinates up to millions of
+    // millimetres; anything smaller than a metre is a misaligned read.
+    if !(x.is_finite() && y.is_finite() && direction.is_finite() && dimline_offset.is_finite()) {
+        return None;
+    }
+    if x.abs() < 1.0e3 || x.abs() > 1.0e8 || y.abs() < 1.0e3 || y.abs() > 1.0e8 {
+        return None;
+    }
+    if direction.abs() > 4.0 * std::f64::consts::TAU {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    let mut reader = TchBitReader::new(data, 576);
+    while segments.len() < DIMENSION2_MAX_SEGMENTS {
+        let start = reader.position;
+        let value = reader.read_bit_double()?;
+        // The run ends at the first compressed bit double: measurements are
+        // written uncompressed, and the fields following the run compress.
+        if reader.position - start != 66 {
+            break;
+        }
+        if !(value.is_finite() && value.abs() > 0.1 && value.abs() < 100_000.0) {
+            break;
+        }
+        segments.push(value);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(TchDimension2Run {
+        anchor: [x, y],
+        direction,
+        dimline_offset,
+        segments,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_dimension2_payload(x: f64, y: f64, direction: f64, segments: &[f64]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(x);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(y);
+        pad_to(&mut w, 434);
+        w.bit_double_raw(direction);
+        pad_to(&mut w, 576);
+        for &seg in segments {
+            w.bit_double_raw(seg);
+        }
+        // Compressed terminator: the fields after the run compress, so the run
+        // ends at the first two-bit value.
+        w.bit_double_zero();
+        w.bit_double_zero();
+        w.bytes.clone()
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_validated_layout() {
+        // Mirrors corpus object 2905: reversed-measurement pair arithmetic
+        // validated the anchor/direction assignment end to end.
+        let payload =
+            write_dimension2_payload(3429112.10, 175455.24, std::f64::consts::FRAC_PI_2, &[1350.0, 2900.0, 1189.74]);
+        let run = extract_dimension2_run_inline(&payload).expect("dimension run must decode");
+        assert_eq!(run.anchor, [3429112.10, 175455.24]);
+        assert!((run.direction - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(run.dimline_offset, -2081.5);
+        assert_eq!(run.segments, vec![1350.0, 2900.0, 1189.74]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_single_segment() {
+        let payload = write_dimension2_payload(3297509.99, 204515.24, 0.0, &[300.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("single-measurement run must decode");
+        assert_eq!(run.segments, vec![300.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_rejects_empty_and_truncated() {
+        assert!(extract_dimension2_run_inline(&[]).is_none());
+        assert!(extract_dimension2_run_inline(&[0u8; 40]).is_none());
+        // Anchor present but no measurements: not a run.
+        let payload = write_dimension2_payload(3429112.10, 175455.24, 0.0, &[]);
+        assert!(extract_dimension2_run_inline(&payload).is_none());
+        // Random bytes must not decode into a run.
+        let noise: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        assert!(extract_dimension2_run_inline(&noise).is_none());
+    }
 
     #[test]
     fn test_bitreader_msb_order_and_bitshort() {

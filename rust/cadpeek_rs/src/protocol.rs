@@ -58,6 +58,17 @@ pub struct TarchDecodedEntity {
     /// class layout and point ordering have been validated against network connectivity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f64; 2]>,
+    /// Dimension-run direction in radians (TCH_DIMENSION2). Together with the
+    /// anchor in `start` and `measurements`, this fully describes the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_rad: Option<f64>,
+    /// Signed distance from the measured line to the dimension line; positive is
+    /// to the left of the direction the run advances (the format's own convention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimline_offset: Option<f64>,
+    /// Ordered measured segment lengths of a dimension run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<f64>,
 }
 
 impl TarchDecodedEntity {

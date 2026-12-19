@@ -105,6 +105,9 @@ pub fn decode_from_dxf_codes(
         properties: std::collections::BTreeMap::new(),
         text_items: Vec::new(),
         points: Vec::new(),
+        direction_rad: None,
+        dimline_offset: None,
+        measurements: Vec::new(),
     })
 }
 
@@ -512,6 +515,46 @@ pub fn decode_binary_tarch_fields(
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
+    // TCH_DIMENSION2 inline-generation runs are fully self-contained binary:
+    // anchor, direction, offset and measurements all sit at fixed bit offsets
+    // and the object carries no readable text at all, so the decode happens
+    // before the string-content guard below. The trailing-stream generation
+    // instead cipher-encodes its measurements as digit strings in the stream,
+    // which is the structural discriminator between the two layouts — a stream
+    // carrying pure numbers means the fixed-offset layout does not apply.
+    if kind == TarchEntityKind::Dimension && dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
+        let stream_carrying_measurements = payload
+            .text_items
+            .iter()
+            .any(|t| !t.trim().is_empty() && t.trim().parse::<f64>().is_ok());
+        if !stream_carrying_measurements {
+            if let Some(run) = crate::domains::tarch_binary::extract_dimension2_run_inline(raw) {
+                return Some(TarchDecodedEntity {
+                    handle: String::new(),
+                    dxf_class: dxf_name.to_string(),
+                    kind,
+                    layer: String::new(),
+                    has_proxy_graphics: false,
+                    decoded_from: "tch_binary_inline_dimension2",
+                    experimental_heuristic: false,
+                    start: Some(run.anchor),
+                    end: None,
+                    center: Some(run.anchor),
+                    width: None,
+                    height: None,
+                    thickness: None,
+                    rotation_deg: None,
+                    label: None,
+                    properties: payload.properties.clone(),
+                    text_items: Vec::new(),
+                    points: Vec::new(),
+                    direction_rad: Some(run.direction),
+                    dimline_offset: Some(run.dimline_offset),
+                    measurements: run.segments,
+                });
+            }
+        }
+    }
     // Trailing-stream layout (2007+) uses the stream start as the geometry
     // boundary. The inline single-byte generation interleaves strings with
     // geometry fields, so there is no boundary — positions and their trailing
@@ -934,6 +977,9 @@ pub fn decode_binary_tarch_fields(
         properties,
         text_items: payload.text_items,
         points: polyline,
+        direction_rad: None,
+        dimline_offset: None,
+        measurements: Vec::new(),
     })
 }
 
@@ -1065,6 +1111,9 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         properties: Default::default(),
                         text_items: Vec::new(),
                         points: Vec::new(),
+                        direction_rad: None,
+                        dimline_offset: None,
+                        measurements: Vec::new(),
                     });
                 }
                 let _ = &p.payload;
@@ -1367,6 +1416,77 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             } else {
                 Some(raw.layer.clone())
             };
+            // Dimension runs convert per the format's own semantics (the same
+            // conversion the reference implementation documents): measured
+            // points advance from the anchor along the direction by each
+            // segment, and the dimension line parallels the measured line at
+            // the signed offset, positive to the left of the run direction.
+            // Text height follows the CAD standard paper height scaled by the
+            // drawing's dimension scale — the same rule native dimensions use.
+            if decoded.kind == TarchEntityKind::Dimension
+                && !decoded.measurements.is_empty()
+                && decoded.direction_rad.is_some()
+                && decoded.dimline_offset.is_some()
+            {
+                if let Some(anchor) = decoded.start {
+                    let dir = decoded.direction_rad.unwrap_or(0.0);
+                    let offset = decoded.dimline_offset.unwrap_or(0.0);
+                    let (cos, sin) = (dir.cos(), dir.sin());
+                    let mut measured: Vec<[f64; 2]> = vec![anchor];
+                    let mut cur = anchor;
+                    for seg in &decoded.measurements {
+                        cur = [cur[0] + seg * cos, cur[1] + seg * sin];
+                        measured.push(cur);
+                    }
+                    let dimline: Vec<[f64; 2]> = measured
+                        .iter()
+                        .map(|m| [m[0] - offset * sin, m[1] + offset * cos])
+                        .collect();
+                    if dimline.len() >= 2 {
+                        out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                            points: vec![*dimline.first().unwrap(), *dimline.last().unwrap()],
+                            bulges: Vec::new(),
+                            closed: false,
+                            layer: layer.clone(),
+                            aci_color: None,
+                            lineweight_mm: None,
+                            linetype: None,
+                        });
+                        // Extension lines tie every measured point to the dimension line.
+                        for (m, d) in measured.iter().zip(dimline.iter()) {
+                            out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                                points: vec![*m, *d],
+                                bulges: Vec::new(),
+                                closed: false,
+                                layer: layer.clone(),
+                                aci_color: None,
+                                lineweight_mm: None,
+                                linetype: None,
+                            });
+                        }
+                        let text_height = 3.0 * dim_scale.max(1.0);
+                        for (i, seg) in decoded.measurements.iter().enumerate() {
+                            let mid = [
+                                (dimline[i][0] + dimline[i + 1][0]) / 2.0,
+                                (dimline[i][1] + dimline[i + 1][1]) / 2.0,
+                            ];
+                            let content = if (seg - seg.round()).abs() < 1e-6 {
+                                format!("{}", seg.round() as i64)
+                            } else {
+                                format!("{seg:.0}")
+                            };
+                            out.primitives.push(CanonicalPrimitiveDto::Text {
+                                position: mid,
+                                content,
+                                height: text_height,
+                                rotation_rad: dir,
+                                layer: layer.clone(),
+                                aci_color: None,
+                            });
+                        }
+                    }
+                }
+            }
             if decoded.points.len() >= 2 {
                 out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
                     points: decoded.points.clone(),
