@@ -877,8 +877,14 @@ pub(crate) fn paperspace_measure_with_visibility(
         model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
         false,
     );
+    let model_scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
+        &model_scene.entities,
+        None,
+        include_occluded,
+        false,
+    );
     let (model_to_m, _cal_scale, model_scale_source, model_m2_reason, _emit_warn) =
-        crate::resolve_m_per_cad_with_vote(
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,
             scale_arg,
             model_units.insunits_code,
@@ -887,6 +893,7 @@ pub(crate) fn paperspace_measure_with_visibility(
             &model_unit_vote,
             &model_scene.dim_samples,
             None,
+            &model_scene_evidence,
         );
 
     // Clip each viewport's paper clip polygon against `bbox_filter` (Issue #6.22) so

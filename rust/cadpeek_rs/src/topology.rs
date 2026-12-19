@@ -1063,8 +1063,14 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
+    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
+        &scene.entities,
+        bbox_filter,
+        false,
+        false,
+    );
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
-        crate::resolve_m_per_cad_with_vote(
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
             None,
             insunits,
@@ -1073,6 +1079,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             &declared_unit_vote,
             &local_dim_samples,
             None,
+            &scene_evidence,
         );
     let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);
     // A single explicit global declaration can check an annotation without

@@ -337,16 +337,24 @@ fn resolve_length_units(
                 && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
         });
     let header = scene.units.to_meters;
-    let (to_m, _, source, mut reason, mut conflict) = resolve_m_per_cad_with_vote(
-        None,
-        None,
-        scene.units.insunits_code,
-        header,
-        None,
-        &vote,
-        if unscoped_samples { &[] } else { samples.as_ref() },
-        None,
+    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
+        &scene.entities,
+        bounds,
+        include_occluded,
+        true,
     );
+    let (to_m, _, source, mut reason, mut conflict) =
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            scene.units.insunits_code,
+            header,
+            None,
+            &vote,
+            if unscoped_samples { &[] } else { samples.as_ref() },
+            None,
+            &scene_evidence,
+        );
     if reason.as_deref() == Some("no_calibrating_dimensions") {
         // A note without dimensions does not calibrate physical lengths, but it can
         // still flag that the header conversion is unsafe to use automatically.
@@ -552,8 +560,14 @@ pub fn stats_impl_with_all_opts(
         scene.entities.iter().filter_map(|e| e.text.as_deref()),
         norm_region.is_some(),
     );
+    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
+        &scene.entities,
+        norm_region,
+        include_occluded,
+        false,
+    );
     let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        resolve_m_per_cad_with_vote(
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,
             scale_arg,
             scene.units.insunits_code,
@@ -562,6 +576,7 @@ pub fn stats_impl_with_all_opts(
             &declared_unit_vote,
             &local_dim_samples,
             None,
+            &scene_evidence,
         );
     let total_net_area_m2 = match (total_net_area_raw, resolved_to_m) {
         (Some(net), Some(m)) => Some(round_sig12(net * m * m)),
