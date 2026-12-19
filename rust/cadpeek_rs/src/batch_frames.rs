@@ -4884,17 +4884,20 @@ pub fn search_dir_or_catalog_paged_rs(
     if q_trimmed.is_empty() {
         return Err("Search query cannot be empty".to_string());
     }
-    if is_regex {
+    let matcher = if is_regex {
         if q_trimmed.len() > 2048 {
             return Err("Invalid regex pattern: exceeds maximum length of 2048 bytes".to_string());
         }
-        RegexBuilder::new(q_trimmed)
+        let re = RegexBuilder::new(q_trimmed)
             .case_insensitive(true)
             .size_limit(2 * 1024 * 1024)
             .dfa_size_limit(2 * 1024 * 1024)
             .build()
             .map_err(|e| format!("Invalid regex pattern: {e}"))?;
-    }
+        QueryMatcher::Regex(re)
+    } else {
+        QueryMatcher::Substring(q_trimmed.to_lowercase())
+    };
     if layout_arg.eq_ignore_ascii_case("all") {
         return Err(
             "InvalidArgs: directory text search requires one layout; use a layout name or auto (layout 'all' is supported for individual drawings)"
@@ -5061,12 +5064,27 @@ pub fn search_dir_or_catalog_paged_rs(
                 "design_note" => 50,
                 _ => 30,
             };
-            let snip = h.text.chars().take(200).collect::<String>();
-            if seen_snippets.insert(format!("{}:{snip}", h.source)) {
+            const MAX_SNIPPET_CHARS: usize = 200;
+            let prefix_end = h.text.char_indices().nth(MAX_SNIPPET_CHARS)
+                .map_or(h.text.len(), |(byte, _)| byte);
+            let prefix = &h.text[..prefix_end];
+            // Keep the existing de-duplication, but do not display a prefix
+            // that cuts off the term found in a long text entity.
+            if seen_snippets.insert(format!("{}:{prefix}", h.source)) {
+                let snippet = if prefix_end < h.text.len() {
+                    matcher.find_range(&h.text)
+                        .filter(|&(_, end)| end > prefix_end)
+                        .map_or_else(|| prefix.to_string(), |(start, end)| {
+                            // Reserve space for the optional leading/trailing ellipses.
+                            make_snippet(&h.text, start, end, MAX_SNIPPET_CHARS - 2)
+                        })
+                } else {
+                    prefix.to_string()
+                };
                 matches.push(CatalogFieldMatch {
                     source: h.source.to_string(),
                     field: h.handle.clone(),
-                    snippet: snip,
+                    snippet,
                     score,
                 });
             }
