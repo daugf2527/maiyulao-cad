@@ -1,0 +1,113 @@
+{
+  "tools": [
+    {
+      "name": "cad_inspect",
+      "description": "Summarize a drawing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "cad_query",
+      "description": "Query entities, texts and blocks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "cad_measure",
+      "description": "Measure lengths and areas.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "cad_render",
+      "description": "Render a drawing to an image or PDF.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "cad_audit",
+      "description": "Audit a drawing or a drawing set.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "cad_diff",
+      "description": "Compare two drawings.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file_a": {
+            "type": "string"
+          },
+          "file_b": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_a",
+          "file_b"
+        ]
+      }
+    },
+    {
+      "name": "cad_annotate",
+      "description": "Create, edit or annotate a drawing copy.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    }
+  ]
+}

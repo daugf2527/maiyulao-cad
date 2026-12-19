@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""L4 agent-in-the-loop runner over the dev task bank (eval-only, never shipped).
+
+Each task in ``tests/fixtures/eval_agent_tasks.jsonl`` is run ``--repeats`` times by an
+agent that may only use the ``maiyulao-cad mcp`` core tools. Per run the runner records
+the tool calls (first tool, calls outside ``acceptable_tools``), tool results flagged
+``is_error``, input/output tokens and whether the graded answer is correct; the summary
+reports mean and median per-task accuracy with a per-task bootstrap 95% interval.
+
+Backends:
+  replay      feeds recorded stream-json events from ``--replay-dir`` (offline self-check)
+  claude-cli  runs ``claude -p`` with only the maiyulao-cad MCP server enabled (live, manual)
+
+This runner is not part of CI and never gates a release. It talks to a model only through
+the claude CLI in the live backend. Artifacts go to ``.oracle_eval/agent_tasks/<run_id>/``;
+``scripts/eval/history.jsonl`` is appended only for a live run with ``--append-history``.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+import ezdxf
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import common  # noqa: E402
+
+DEFAULT_TASKS = ROOT / "tests" / "fixtures" / "eval_agent_tasks.jsonl"
+HISTORY = HERE / "history.jsonl"
+LAYER = "L4 agent-in-the-loop"
+ARM = "mcp_core"
+SERVER = "maiyulao-cad"
+TOOL_PREFIX = f"mcp__{SERVER}__"
+CLAUDE = "claude"
+DEFAULT_SEED = 20261219
+SUBPROCESS_TIMEOUT = 120
+ANSWER_INSTRUCTION = "完成后最后一行只输出 ANSWER: 后接 JSON 值。"
+SYSTEM_PROMPT = (
+    "你在评测中借助 CAD 图纸工具完成任务。只使用已提供的 MCP 工具读取、测量或修改图纸，不要猜测；"
+    "工具报错时根据错误信息修正参数后重试。需要另存图纸时，把输出文件写在任务给出的工作目录中。"
+    "完成后最后一行只输出 ANSWER: 后接一个 JSON 值（数字、字符串或字符串数组），不要附加其他文字。"
+)
+SUMMARY_META = (
+    "model", "system_prompt_sha256", "tool_list_sha256", "binary_sha256", "backend",
+    "seed", "max_tokens_per_run", "claude_version",
+)
+
+
+def _clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith(("CADPEEK_", "MAIYULAO_"))}
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tools_sha256(tools: list) -> str:
+    """sha256 of the canonical JSON of a tools/list ``result.tools`` array."""
+    return _sha256_text(json.dumps(tools, sort_keys=True, separators=(",", ":")))
+
+
+def load_tasks(path: Path, split: str, ids: list[str] | None) -> list[dict]:
+    if split == "holdout":
+        raise ValueError("holdout split is deferred")
+    if split != "dev":
+        raise ValueError(f"unknown split: {split!r}")
+    rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [r for r in rows if r["split"] == split]
+    if ids:
+        missing = sorted(set(ids) - {r["id"] for r in rows})
+        if missing:
+            raise ValueError(f"unknown task ids: {', '.join(missing)}")
+        rows = [r for r in rows if r["id"] in set(ids)]
+    return rows
+
+
+def materialize(task: dict, workspace: Path, cli: str) -> list[Path]:
+    """Place the task's drawings in ``workspace`` (with a .git boundary) and return their paths."""
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / ".git").mkdir(exist_ok=True)
+    files: list[Path] = []
+    for ref in task["files"]:
+        if ref.startswith("create:"):
+            spec, _, fmt = ref.removeprefix("create:").partition("#")
+            dst = workspace / f"{Path(spec).stem}.{fmt}"
+            cp = subprocess.run(
+                [cli, "annotate", "--create", str(ROOT / spec), "-o", str(dst), "--json"],
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT, env=_clean_env(), cwd=workspace,
+            )
+            if cp.returncode != 0 or not dst.is_file():
+                raise RuntimeError(f"{task['id']}: create {spec} failed rc={cp.returncode}: {cp.stderr[-400:]}")
+            files.append(dst)
+        elif ref.startswith("project:"):
+            if str(ROOT / "scripts") not in sys.path:
+                sys.path.insert(0, str(ROOT / "scripts"))
+            from make_synthetic_project_set import build_project_set
+
+            project = workspace / "project"
+            build_project_set(project, ref.removeprefix("project:"))
+            files.extend(sorted(project.glob("*.dxf")))
+        else:
+            dst = workspace / Path(ref).name
+            shutil.copyfile(ROOT / ref, dst)
+            files.append(dst)
+    return files
+
+
+def render_prompt(task: dict, files: list[Path], workspace: Path) -> str:
+    listed = "、".join(str(Path(p).resolve()) for p in files)
+    return f"工作目录：{Path(workspace).resolve()}；文件：{listed}\n{ANSWER_INSTRUCTION}\n\n{task['prompt']}"
+
+
+def parse_stream(lines: Iterable[str]) -> dict:
+    """Parse claude ``stream-json`` lines; malformed lines or a missing result event raise."""
+    tool_calls: list[str] = []
+    is_error_calls = 0
+    result = None
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"stream line {number} is not JSON: {exc}") from exc
+        if not isinstance(event, dict):
+            raise ValueError(f"stream line {number} is not an event object")
+        kind = event.get("type")
+        content = (event.get("message") or {}).get("content")
+        items = content if isinstance(content, list) else []
+        if kind == "assistant":
+            tool_calls += [i["name"].removeprefix(TOOL_PREFIX) for i in items if i.get("type") == "tool_use"]
+        elif kind == "user":
+            is_error_calls += sum(1 for i in items if i.get("type") == "tool_result" and i.get("is_error"))
+        elif kind == "result":
+            result = event
+    if result is None:
+        raise ValueError("stream has no result event")
+    usage = result.get("usage") or {}
+    input_tokens = sum(int(usage.get(k) or 0) for k in (
+        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    text = result.get("result")
+    return {
+        "tool_calls": tool_calls,
+        "is_error_calls": is_error_calls,
+        "input_tokens": input_tokens,
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "final_text": text if isinstance(text, str) else None,
+        "result_is_error": bool(result.get("is_error")) or result.get("subtype", "success") != "success",
+    }
+
+
+def extract_answer(final_text: str | None) -> object | None:
+    """JSON value of the last non-empty line ``ANSWER: <json>``; None when absent or not JSON."""
+    lines = [line.strip() for line in (final_text or "").splitlines() if line.strip()]
+    if not lines or not lines[-1].startswith("ANSWER:"):
+        return None
+    try:
+        return json.loads(lines[-1].removeprefix("ANSWER:"))
+    except json.JSONDecodeError:
+        return None
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+def _edit_values(path: Path, select: str) -> list[str]:
+    msp = ezdxf.readfile(path).modelspace()
+    if select == "TEXT":
+        return [e.dxf.text for e in msp.query("TEXT")]
+    if select == "DIMENSION.text":
+        return [e.dxf.get("text", "") for e in msp.query("DIMENSION")]
+    if select.startswith("ATTRIB:"):
+        tag = select.removeprefix("ATTRIB:")
+        return [a.dxf.text for e in msp.query("INSERT") for a in e.attribs if a.dxf.tag == tag]
+    raise ValueError(f"unknown grade select: {select!r}")
+
+
+def grade(task: dict, answer: object, workspace: Path) -> bool:
+    expected = task["answer"]
+    if "grade" in task:
+        output = Path(workspace) / task["grade"]["output"]
+        if not output.is_file():
+            return False
+        try:
+            values = _edit_values(output, task["grade"]["select"])
+        except (OSError, ezdxf.DXFError):
+            return False  # an unreadable output drawing is a failed edit
+        return sorted(set(values)) == expected["value"]
+    kind, value = expected["kind"], expected["value"]
+    if kind == "exact":
+        if isinstance(value, str):
+            return isinstance(answer, str) and answer.strip() == value.strip()
+        number = _number(answer)
+        return number is not None and number == float(value)
+    if kind == "approx":
+        number = _number(answer)
+        return number is not None and abs(number - value) <= expected["tol"]
+    if kind == "set":
+        return isinstance(answer, list) and sorted(set(map(str, answer))) == value
+    raise ValueError(f"{task['id']}: unknown answer kind {kind!r}")
+
+
+def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep: int = 0,
+              model: str | None = None) -> dict:
+    calls = parsed["tool_calls"]
+    acceptable = set(task["acceptable_tools"])
+    measured = parsed["input_tokens"] is not None and parsed["output_tokens"] is not None
+    completed = (not parsed["result_is_error"] and measured
+                 and parsed["input_tokens"] + parsed["output_tokens"] <= max_tokens
+                 and bool(parsed["final_text"]))
+    return {
+        "task_id": task["id"],
+        "rep": rep,
+        "arm": ARM,
+        "model": model,
+        "first_tool": calls[0] if calls else None,
+        "tool_calls": list(calls),
+        "wrong_tool_calls": sum(1 for name in calls if name not in acceptable),
+        "is_error_calls": parsed["is_error_calls"],
+        "input_tokens": parsed["input_tokens"],
+        "output_tokens": parsed["output_tokens"],
+        "completed": completed,
+        "correct": completed and bool(answer_ok),
+    }
+
+
+def bootstrap_ci(per_task: dict[str, float], seed: int, n: int = 2000) -> list[float]:
+    """2.5/97.5 percentiles of the mean over tasks resampled with replacement."""
+    if not per_task:
+        raise ValueError("bootstrap needs at least one task")
+    values = [per_task[key] for key in sorted(per_task)]
+    k = len(values)
+    rng = random.Random(seed)
+    means = sorted(sum(values[rng.randrange(k)] for _ in range(k)) / k for _ in range(n))
+    return [means[int(0.025 * n)], means[min(n - 1, int(0.975 * n))]]
+
+
+def summarize(runs: list[dict], meta: dict) -> dict:
+    per_task: dict[str, list[float]] = {}
+    for run in runs:
+        per_task.setdefault(run["task_id"], []).append(1.0 if run["correct"] else 0.0)
+    rates = {task: statistics.fmean(values) for task, values in per_task.items()}
+    measured = [r for r in runs if r["input_tokens"] is not None and r["output_tokens"] is not None]
+    total_calls = sum(len(r["tool_calls"]) for r in runs)
+    wrong_calls = sum(r["wrong_tool_calls"] for r in runs)
+    summary = {
+        "layer": LAYER,
+        "split": meta.get("split"),
+        "tasks": len(per_task),
+        "repeats": meta.get("repeats"),
+        "runs": len(runs),
+        "accuracy_mean": round(statistics.fmean(rates.values()), 4) if rates else None,
+        "accuracy_median": round(statistics.median(rates.values()), 4) if rates else None,
+        "bootstrap95": ([round(x, 4) for x in bootstrap_ci(rates, meta.get("seed", DEFAULT_SEED))]
+                        if rates else None),
+        "tool_calls_mean": (round(statistics.fmean(len(r["tool_calls"]) for r in measured), 4)
+                            if measured else None),
+        "tokens_mean": (round(statistics.fmean(r["input_tokens"] + r["output_tokens"] for r in measured), 1)
+                        if measured else None),
+        "wrong_tool_rate": round(wrong_calls / total_calls, 4) if total_calls else 0.0,
+        "is_error_calls": sum(r["is_error_calls"] for r in runs),
+        "incomplete_runs": sum(1 for r in runs if not r["completed"]),
+    }
+    summary.update({key: meta.get(key) for key in SUMMARY_META})
+    return summary
+
+
+def live_tool_list(cli: str) -> list:
+    """``result.tools`` from one ``maiyulao-cad mcp`` session (initialize + tools/list)."""
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "agent-task-eval", "version": "1"}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    cp = subprocess.run([cli, "mcp"], input="".join(json.dumps(r) + "\n" for r in requests),
+                        capture_output=True, text=True, timeout=60, env=_clean_env())
+    if cp.returncode != 0:
+        raise RuntimeError(f"mcp tools/list failed rc={cp.returncode}: {cp.stderr[-400:]}")
+    for line in cp.stdout.splitlines():
+        message = json.loads(line) if line.strip() else {}
+        if message.get("id") == 2 and "result" in message:
+            return message["result"]["tools"]
+    raise RuntimeError("mcp session returned no tools/list result")
+
+
+def claude_version() -> str:
+    cp = subprocess.run([CLAUDE, "--version"], capture_output=True, text=True, timeout=30, env=_clean_env())
+    if cp.returncode != 0:
+        raise RuntimeError(f"claude --version failed rc={cp.returncode}: {cp.stderr[-400:]}")
+    return cp.stdout.strip()
+
+
+def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
+               max_budget_usd: float | None) -> tuple[dict, str | None]:
+    """One live run; returns (parsed stream, error). A timeout yields an incomplete run."""
+    config = Path(workspace) / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {SERVER: {
+        "command": str(Path(cli).resolve()), "args": ["mcp", "--workspace", str(workspace)], "env": {},
+    }}}, indent=2), encoding="utf-8")
+    argv = [
+        CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model,
+        "--mcp-config", str(config), "--strict-mcp-config", "--tools", "",
+        "--allowedTools", f"mcp__{SERVER}", "--append-system-prompt", SYSTEM_PROMPT,
+    ]
+    if max_budget_usd is not None:
+        argv += ["--max-budget-usd", str(max_budget_usd)]
+    try:
+        cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=workspace, env=_clean_env())
+    except subprocess.TimeoutExpired:
+        incomplete = {"tool_calls": [], "is_error_calls": 0, "input_tokens": None, "output_tokens": None,
+                      "final_text": None, "result_is_error": True}
+        return incomplete, f"timeout after {timeout}s"
+    try:
+        return parse_stream(cp.stdout.splitlines()), None
+    except ValueError as exc:
+        raise ValueError(f"claude exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
+
+
+def _load_replay(replay_dir: Path) -> dict[tuple[str, int], list[dict]]:
+    records = {}
+    for line in (replay_dir / "transcripts.jsonl").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            record = json.loads(line)
+            records[(record["task_id"], int(record["rep"]))] = record["events"]
+    return records
+
+
+def _git_head() -> str:
+    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                          text=True, timeout=30, check=True).stdout.strip()
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="L4 agent-in-the-loop runner (manual; not part of CI)")
+    ap.add_argument("--tasks", type=Path, default=DEFAULT_TASKS, help="task bank JSONL")
+    ap.add_argument("--split", default="dev", help="task split; only dev is available")
+    ap.add_argument("--task-ids", default=None, help="comma-separated task ids (default: all)")
+    ap.add_argument("--repeats", type=int, default=5, help="runs per task (>= 1)")
+    ap.add_argument("--backend", choices=("replay", "claude-cli"), required=True)
+    ap.add_argument("--replay-dir", type=Path, default=None, help="replay fixtures (replay backend)")
+    ap.add_argument("--model", default=None, help="model id passed to claude (claude-cli backend)")
+    ap.add_argument("--max-tokens-per-run", type=int, default=200000,
+                    help="input+output tokens above which a run counts as incomplete")
+    ap.add_argument("--max-budget-usd", type=float, default=None, help="passed to claude (claude-cli backend)")
+    ap.add_argument("--timeout", type=float, default=900.0, help="seconds per live run")
+    ap.add_argument("--cli", default=None, help="maiyulao-cad binary (default: common.cad_bin())")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="output dir (default: .oracle_eval/agent_tasks/<UTC timestamp>)")
+    ap.add_argument("--append-history", action="store_true",
+                    help="append the summary to scripts/eval/history.jsonl (live backend only)")
+    ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="bootstrap seed")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _parser()
+    args = ap.parse_args(argv)
+    live = args.backend == "claude-cli"
+    if args.append_history and not live:
+        ap.error("--append-history requires a live backend")
+    if args.repeats < 1:
+        ap.error("--repeats must be >= 1")
+    if not live and args.replay_dir is None:
+        ap.error("--replay-dir is required for the replay backend")
+    if live and not args.model:
+        ap.error("--model is required for the claude-cli backend")
+    ids = [i.strip() for i in (args.task_ids or "").split(",") if i.strip()] or None
+    try:
+        tasks = load_tasks(args.tasks, args.split, ids)
+    except ValueError as exc:
+        ap.error(str(exc))
+    cli = args.cli or common.cad_bin()
+    if live and not Path(cli).is_file():
+        ap.error(f"maiyulao-cad binary not found: {cli}")
+    out = args.out or common.OUT / "agent_tasks" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    plan = [(task, rep) for task in tasks for rep in range(args.repeats)]
+    if live:
+        tools, version, model, replay = live_tool_list(cli), claude_version(), args.model, {}
+    else:
+        replay = _load_replay(args.replay_dir)
+        missing = [f"{t['id']}#{rep}" for t, rep in plan if (t["id"], rep) not in replay]
+        if missing:
+            print(f"error: no replay record for {', '.join(missing)}", file=sys.stderr)
+            return 1
+        tools = json.loads((args.replay_dir / "tools_list.json").read_text(encoding="utf-8"))["tools"]
+        version, model = None, args.model or "replay"
+    meta = {
+        "split": args.split, "repeats": args.repeats, "backend": args.backend, "model": model,
+        "system_prompt_sha256": _sha256_text(SYSTEM_PROMPT), "tool_list_sha256": tools_sha256(tools),
+        "binary_sha256": _sha256_file(Path(cli)) if Path(cli).is_file() else None,
+        "seed": args.seed, "max_tokens_per_run": args.max_tokens_per_run, "claude_version": version,
+    }
+
+    out.mkdir(parents=True, exist_ok=True)
+    runs = []
+    try:
+        with (out / "runs.jsonl").open("w", encoding="utf-8") as sink:
+            for task, rep in plan:
+                with tempfile.TemporaryDirectory(prefix="l4-agent-") as tmp:
+                    workspace = Path(tmp).resolve()
+                    files = materialize(task, workspace, cli)
+                    if live:
+                        parsed, error = run_claude(render_prompt(task, files, workspace), workspace, cli,
+                                                   model, args.timeout, args.max_budget_usd)
+                    else:
+                        parsed = parse_stream(json.dumps(e, ensure_ascii=False) for e in replay[(task["id"], rep)])
+                        error = None
+                    ok = grade(task, extract_answer(parsed["final_text"]), workspace)
+                run = score_run(task, parsed, ok, args.max_tokens_per_run, rep=rep, model=model)
+                run["error"] = error
+                runs.append(run)
+                sink.write(json.dumps(run, ensure_ascii=False) + "\n")
+                sink.flush()
+    except (ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    summary = summarize(runs, meta)
+    (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if args.append_history:
+        row = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "commit": _git_head(),
+               "binary_sha16": common.sha16(cli), "l4_agent_tasks": summary}
+        with HISTORY.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
