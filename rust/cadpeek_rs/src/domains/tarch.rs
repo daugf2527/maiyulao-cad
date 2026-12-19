@@ -417,6 +417,10 @@ fn binary_points(
     points
 }
 
+/// Landing tolerance measured in text heights: the leader's landing endpoint
+/// meets its callout text, so it lies within one character height of the anchor.
+const LEADER_LANDING_TEXT_HEIGHTS: f64 = 1.0;
+
 /// Leader reach measured in text heights: about 300 mm of paper at the common
 /// 3 mm annotation height. A vertex farther from its own callout text than that
 /// is not part of the leader but a misread neighbour field.
@@ -444,7 +448,7 @@ fn multileader_leader_is_anchored(
         return false;
     };
     let dist = |p: &[f64; 2]| (p[0] - anchor[0]).hypot(p[1] - anchor[1]);
-    let landed = dist(head).min(dist(tail)) <= h;
+    let landed = dist(head).min(dist(tail)) <= h * LEADER_LANDING_TEXT_HEIGHTS;
     landed && verts.iter().all(|p| dist(p) <= h * LEADER_REACH_TEXT_HEIGHTS)
 }
 
@@ -872,6 +876,10 @@ pub fn decode_binary_tarch_fields(
                 // The pair shape alone is not evidence of a leader: transposed
                 // reads and equidistant format runs pass it too. A leader is only
                 // emitted when it is structurally tied to the decoded anchor.
+                // Payloads without a decoded text height (the compressed-triple
+                // family today) therefore emit no leader at all; a non-positive
+                // `$DIMSCALE` falling back to 1.0 shrinks the tolerance and fails
+                // closed the same way.
                 if span > 1e-6 && multileader_leader_is_anchored(&verts, first, height) {
                     polyline = verts.clone();
                     (verts.first().copied(), verts.last().copied(), first)
@@ -1918,18 +1926,23 @@ mod tests {
 
     #[test]
     fn test_multileader_rejects_anchored_run_with_outlier_vertex() {
-        // A real landing does not vouch for the whole run: a misread neighbour
-        // field appended at million scale still rejects the leader.
-        let run = [[51400.0, 30700.0], [52050.0, 31000.0], [5_200_000.0, 31000.0]];
+        // A real landing does not vouch for the whole run: the tail lands 50
+        // units from the anchor (within one text height), but a misread
+        // neighbour field at million scale heads the run and must still reject it.
+        let run = [[5_200_000.0, 31000.0], [51400.0, 30700.0], [52050.0, 31000.0]];
         let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 3.0));
+        assert_eq!(dec.center, Some(ML_ANCHOR));
+        assert_eq!(dec.height, Some(300.0));
         assert!(dec.points.is_empty(), "outlier vertex must reject the whole run");
         assert_eq!(dec.start, None);
     }
 
     #[test]
     fn test_multileader_without_text_height_emits_no_leader() {
-        // A zero paper height fails the anchor height gate, leaving no decoded
-        // text height to measure adjacency against: no leader is emitted.
+        // A zero paper height fails the raw anchor's height gate, so the raw
+        // anchor is not taken and whatever fallback position remains carries no
+        // decoded text height for this class: with no scale to measure adjacency
+        // against, the otherwise well-landed run emits no leader.
         let run = [[51400.0, 30700.0], [52000.0, 31000.0]];
         let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 0.0));
         assert_eq!(dec.height, None);
@@ -1942,12 +1955,16 @@ mod tests {
         let anchor = [520.0, 310.0];
         let landed = [[505.0, 298.0], [514.0, 307.0], [521.0, 310.0]];
         let detached = [[505.0, 298.0], [514.0, 307.0], [516.0, 309.0]];
+        // Lands on the anchor but a middle vertex strays 400 units (> 100 text
+        // heights of 3) away: the reach clause alone must reject it.
+        let overreach = [[505.0, 298.0], [920.0, 310.0], [521.0, 310.0]];
         for k in [1e-3, 1.0, 1e3] {
             let scale = |pts: &[[f64; 2]]| pts.iter().map(|p| [p[0] * k, p[1] * k]).collect::<Vec<_>>();
             let a = Some([anchor[0] * k, anchor[1] * k]);
             let h = Some(3.0 * k);
             assert!(multileader_leader_is_anchored(&scale(&landed), a, h), "k={k}");
             assert!(!multileader_leader_is_anchored(&scale(&detached), a, h), "k={k}");
+            assert!(!multileader_leader_is_anchored(&scale(&overreach), a, h), "k={k}");
             assert!(!multileader_leader_is_anchored(&scale(&landed), a, None), "k={k}");
             assert!(!multileader_leader_is_anchored(&scale(&landed), None, h), "k={k}");
         }
