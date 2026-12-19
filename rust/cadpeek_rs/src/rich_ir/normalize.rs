@@ -5902,6 +5902,24 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             .skipped(insert.common.handle.value(), "INSERT", "array_limit");
     }
 
+    fn on_insert_attrib_skip(
+        &mut self,
+        attrib: &'a acadrust::entities::AttributeEntity,
+        _depth: usize,
+        _space: &str,
+        reason: cad_kernel::expander::WalkSkipReason,
+    ) {
+        use cad_kernel::expander::WalkSkipReason;
+        let tag = match reason {
+            WalkSkipReason::AttributeHidden => "attribute_hidden",
+            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::LayerHidden => "layer_hidden",
+            _ => "attribute_hidden",
+        };
+        self.ctx
+            .skipped(attrib.common.handle.value(), "ATTRIB", tag);
+    }
+
     fn on_skip(
         &mut self,
         entity: &'a EntityType,
@@ -5913,6 +5931,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         let tag = match reason {
             WalkSkipReason::Cancelled => "cancelled",
             WalkSkipReason::EntityHidden => "entity_hidden",
+            WalkSkipReason::AttributeHidden => "attribute_hidden",
             WalkSkipReason::LayerHidden => "layer_hidden",
             WalkSkipReason::ViewportFrozen => "viewport_frozen",
             WalkSkipReason::SpatialCulled => "outside_window",

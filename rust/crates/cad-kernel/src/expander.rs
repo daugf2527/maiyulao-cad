@@ -812,6 +812,7 @@ pub struct WalkXClip {
 pub enum WalkSkipReason {
     Cancelled,
     EntityHidden,
+    AttributeHidden,
     LayerHidden,
     ViewportFrozen,
     SpatialCulled,
@@ -1118,6 +1119,17 @@ pub trait SceneSink<'a> {
     /// Invoked for each visible `ATTRIB` attached to an `INSERT`, in the parent coordinate frame
     /// and outside the `INSERT`'s own `XCLIP`.
     fn on_insert_attrib(&mut self, _visit: &AttribVisit<'a, '_>) {}
+
+    /// Invoked when an attached `ATTRIB` on an `INSERT` is skipped (hidden flag, off/frozen layer,
+    /// or `VPFROZEN`), preserving trace parity for both `scene.skip` and `render.skip`.
+    fn on_insert_attrib_skip(
+        &mut self,
+        _attrib: &'a acadrust::entities::AttributeEntity,
+        _depth: usize,
+        _space: &str,
+        _reason: WalkSkipReason,
+    ) {
+    }
 
     /// Invoked after `INSERT` expansion finishes (balanced with `on_insert_enter`).
     fn on_insert_leave(&mut self, _insert: &'a Insert, _depth: usize) {}
@@ -1989,6 +2001,7 @@ impl<'a> SceneWalker<'a> {
         let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
         for att in &ins.attributes {
             if att.flags.invisible || att.common.invisible {
+                sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::AttributeHidden);
                 continue;
             }
             let att_layer =
@@ -2000,11 +2013,13 @@ impl<'a> SceneWalker<'a> {
                     .vp_frozen
                     .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
                 {
+                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::ViewportFrozen);
                     continue;
                 }
                 if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
                     .is_some_and(|ls| !ls.visible)
                 {
+                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::LayerHidden);
                     continue;
                 }
             }
