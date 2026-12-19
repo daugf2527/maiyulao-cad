@@ -306,7 +306,7 @@ fn detect_diagonal_headers_with_layers(
             if segs.len() >= 16_384 {
                 return (cad_kernel::WalkControl::Stop, ());
             }
-            let mat = cad_kernel::KernelMat2D::projected(mat4);
+            let mat = cad_kernel::KernelMat2D::projected(*mat4);
             let xf = |lx: f64, ly: f64| -> (f64, f64) {
                 let (wx, wy) = mat.apply(lx, ly);
                 if do_rot {

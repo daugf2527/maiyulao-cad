@@ -2788,7 +2788,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
             if samples.len() >= 4000 {
                 return (cad_kernel::WalkControl::Stop, ());
             }
-            let mat = cad_kernel::KernelMat2D::projected(mat4);
+            let mat = cad_kernel::KernelMat2D::projected(*mat4);
             let dir_angle = |local_ang: f64| -> Option<f64> {
                 if !local_ang.is_finite() {
                     return None;

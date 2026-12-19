@@ -5294,7 +5294,7 @@ mod tests {
             let dedup = dedup_closed_polygon(&poly);
             assert_eq!(dedup.len(), 4, "closed ring dedup failed at k={k}");
 
-            let resampled = resample_polyline_uniform(
+            let resampled = resample_curve_arclen(
                 &[(0.0, 0.0), (10.0 * k, 0.0), (10.0 * k, 10.0 * k)],
                 5,
             );
