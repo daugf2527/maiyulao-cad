@@ -24,7 +24,7 @@ use super::{
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
 use crate::hatch_table::{
     build_var_width_quads, fit_table_cell_lines,
-    generate_hatch_pattern_segments, MergedTableLayout,
+    generate_hatch_pattern_segments, vertex_width_stroke_pad, MergedTableLayout,
 };
 use crate::render::{
     build_linetype_tables, build_text_style_font_map, cached_shx_registry,
@@ -48,6 +48,7 @@ use acadrust::entities::attribute_definition::{
 };
 use crate::transform::Mat4;
 use acadrust::entities::hatch::HatchStyleType;
+use acadrust::entities::LwPolyline;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
@@ -431,6 +432,25 @@ fn expand_sparse_inserts_into_boxes(
         box_is_text.resize(box_is_text.len() + expanded.len(), false);
         boxes.extend(expanded);
     }
+}
+
+/// Maximum absolute vertex width if this lightweight polyline takes the filled
+/// vertex-width path. Bulged or DXF constant-width polylines use a different
+/// rendering path and must not acquire this fill-specific culling padding.
+fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
+    if lp.constant_width > 1e-6 || lp.constant_width.is_nan() {
+        return None;
+    }
+    let mut positive = false;
+    let mut max_width: f64 = 0.0;
+    for v in &lp.vertices {
+        if v.bulge.abs() > 1e-6 {
+            return None;
+        }
+        positive |= v.start_width > 1e-6 || v.end_width > 1e-6;
+        max_width = max_width.max(v.start_width.abs()).max(v.end_width.abs());
+    }
+    positive.then_some(max_width)
 }
 
 /// Sample OCS bulge polyline vertices `(x, y, bulge)` into transformed 2D world coordinates.
@@ -2446,12 +2466,7 @@ impl<'a> RichBuildCtx<'a> {
                 if lp.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let has_var_w = lp
-                    .vertices
-                    .iter()
-                    .any(|v| v.start_width > 1e-6 || v.end_width > 1e-6);
-                let has_bulge = lp.vertices.iter().any(|v| v.bulge.abs() > 1e-6);
-                if has_var_w && !has_bulge && lp.constant_width <= 1e-6 {
+                if lwpolyline_filled_vertex_width(lp).is_some() {
                     let wverts: Vec<(f64, f64, f64, f64)> = lp
                         .vertices
                         .iter()
@@ -4777,6 +4792,18 @@ fn normalize_layout<'a>(
                 sin_a,
                 do_rot,
             ) {
+                // This is a geometric centerline bbox. A top-level LWPOLYLINE
+                // with vertex widths is rendered as a fill that can extend
+                // outside it, especially at miter joins. Pad only the render
+                // cull bounds, not the public geometry or layout bounds.
+                let eb = match e {
+                    EntityType::LwPolyline(lp) => lwpolyline_filled_vertex_width(lp)
+                        .map(vertex_width_stroke_pad)
+                        .filter(|pad| pad.is_finite())
+                        .map(|pad| (eb.0 - pad, eb.1 - pad, eb.2 + pad, eb.3 + pad))
+                        .unwrap_or(eb),
+                    _ => eb,
+                };
                 if let Some(cb) = opts.cull_bbox {
                     if eb.2 < cb[0] || eb.0 > cb[2] || eb.3 < cb[1] || eb.1 > cb[3] {
                         ctx.skip_entity(e, "outside_window");

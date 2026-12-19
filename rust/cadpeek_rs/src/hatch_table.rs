@@ -683,6 +683,15 @@ pub(crate) fn generate_hatch_pattern_segments(
 // 3. Variable-width LwPolyline stroke/offset engine powered by `i_overlay 9.3`
 // ============================================================================
 
+const VERTEX_WIDTH_MITER_ANGLE: f64 = 0.2;
+
+/// Conservative radial bound for the filled vertex-width stroke, including
+/// the longest join allowed by the same miter setting as the stroke builder.
+pub(crate) fn vertex_width_stroke_pad(max_width: f64) -> f64 {
+    // Keep the outline engine's safety headroom for its integer join grid.
+    max_width * 0.55 / (VERTEX_WIDTH_MITER_ANGLE * 0.5).sin()
+}
+
 /// Given world-space polyline vertices `(x, y, start_width, end_width)` where at least one
 /// segment has non-zero width (in world units), generate clean, self-intersection-free filled
 /// stroke contours using `i_overlay 9.3`'s native `i64` stroke / variable-stroke / simplify engine.
@@ -796,7 +805,7 @@ pub(crate) fn build_var_width_quads(
             if w > poly_eps {
                 let path: Vec<[f64; 2]> = verts.iter().map(|v| [v.0 - ox, v.1 - oy]).collect();
                 let style = StrokeStyle::new(w)
-                    .line_join(LineJoin::Miter(0.2))
+                    .line_join(LineJoin::Miter(VERTEX_WIDTH_MITER_ANGLE))
                     .start_cap(LineCap::Butt)
                     .end_cap(LineCap::Butt);
                 let shapes = path.stroke_as::<i64>(style, closed);
