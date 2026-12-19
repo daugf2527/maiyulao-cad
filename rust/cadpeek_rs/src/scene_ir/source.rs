@@ -140,7 +140,7 @@ pub(super) fn evidence(scene: &NormalizedScene, e: &SceneEntity, id: &str) -> Va
                 "area_xy":e.area, "method":m.method, "error_bound":null,
                 "sampled_area_xy":m.sampled, "area_correction_xy":e.area - m.sampled,
                 "source_path_indices":m.indices, "ocs_to_xy_rows":[
-                    [m.xy[0],m.xy[1],m.xy[4]], [m.xy[2],m.xy[3],m.xy[5]]],
+                    [m.xy.a,m.xy.b,m.xy.tx], [m.xy.c,m.xy.d,m.xy.ty]],
                 "fallback_reason":m.fallback,
             });
         }

@@ -1373,7 +1373,7 @@ pub fn extract_pmi_from_doc_with_pack(
         e: &EntityType,
         layer_states: &std::collections::HashMap<String, crate::LayerState>,
         eff_ly: &str,
-        mat: [f64; 6], // [a, b, c, d, tx, ty]
+        mat: cad_kernel::KernelMat2D,
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
@@ -1392,8 +1392,7 @@ pub fn extract_pmi_from_doc_with_pack(
         let layer = eff_ly.to_string();
         let h_hex = format!("{:X}", e.common().handle.value());
         let xform_raw = |x: f64, y: f64| -> [f64; 2] {
-            let wx = mat[0] * x + mat[1] * y + mat[4];
-            let wy = mat[2] * x + mat[3] * y + mat[5];
+            let (wx, wy) = mat.apply(x, y);
             if do_rot {
                 let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
                 [rx, ry]
@@ -1405,7 +1404,7 @@ pub fn extract_pmi_from_doc_with_pack(
             let [rx, ry] = xform_raw(x, y);
             [rx, ry]
         };
-        let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
+        let scale_mag = mat.scale_est().max(1e-9);
 
         match e {
             EntityType::Tolerance(tol) => {
@@ -1648,8 +1647,8 @@ pub fn extract_pmi_from_doc_with_pack(
             EntityType::Circle(c) => {
                 let ([wx, wy], raw_r) = crate::wcs_view::circle_wcs(c);
                 let p = xform(wx, wy);
-                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
-                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let sx = mat.a.hypot(mat.c).max(1e-9);
+                let sy = mat.b.hypot(mat.d).max(1e-9);
                 let r = raw_r * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("CIRCLE", layer, p));
@@ -1725,8 +1724,8 @@ pub fn extract_pmi_from_doc_with_pack(
             EntityType::Arc(a) => {
                 let w_arc = crate::wcs_view::arc_wcs(a);
                 let p = xform(w_arc.center[0], w_arc.center[1]);
-                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
-                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let sx = mat.a.hypot(mat.c).max(1e-9);
+                let sy = mat.b.hypot(mat.d).max(1e-9);
                 let r = w_arc.radius * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("ARC", layer, p));
@@ -1763,7 +1762,7 @@ pub fn extract_pmi_from_doc_with_pack(
                 e,
                 &layer_states,
                 eff_ly,
-                mat4.to_affine2d(),
+                cad_kernel::KernelMat2D::projected(*mat4),
                 do_rot,
                 cos_a,
                 sin_a,
@@ -1826,7 +1825,7 @@ pub fn extract_pmi_from_doc_with_pack(
                         pe,
                         &layer_states,
                         eff_ly,
-                        mat4.to_affine2d(),
+                        cad_kernel::KernelMat2D::projected(*mat4),
                         false,
                         1.0,
                         0.0,

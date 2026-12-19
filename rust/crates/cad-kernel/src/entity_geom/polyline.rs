@@ -4,7 +4,7 @@
 //! Shared by `scene_ir` (`SceneEntity` bbox / points / length / area) and
 //! `rich_ir::normalize` (stroke polylines, variable-width quads, and leader strokes).
 
-use crate::curves::{visit_placed_bulge_poly_policy, ArcStepPolicy};
+use crate::curves::{bulge_poly_bbox_xy, visit_placed_bulge_poly_policy, ArcStepPolicy};
 use crate::geom2d::{bbox_from_points, contour_signed_area, polyline_perimeter};
 use crate::transform::Mat4;
 use acadrust::entities::{Leader, Line, LwPolyline, Polyline2D, Polyline3D};
@@ -82,6 +82,34 @@ pub fn extract_line(ln: &Line, world: &Mat4) -> Option<ExtractedLine> {
         length,
         rotation_deg,
     })
+}
+
+/// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for an `LWPOLYLINE`
+/// (including exact circular bulge arc extrema) under `world`.
+pub fn lwpolyline_bbox_xy(lp: &LwPolyline, world: &Mat4) -> Option<[f64; 4]> {
+    if lp.vertices.is_empty() {
+        return None;
+    }
+    let plane = ocs_plane_matrix(world, lp.normal, lp.elevation)?;
+    bulge_poly_bbox_xy(
+        lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+        lp.is_closed,
+        &plane,
+    )
+}
+
+/// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for a `POLYLINE2D`
+/// (including exact circular bulge arc extrema) under `world`.
+pub fn polyline2d_bbox_xy(p2: &Polyline2D, world: &Mat4) -> Option<[f64; 4]> {
+    if p2.vertices.is_empty() {
+        return None;
+    }
+    let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
+    bulge_poly_bbox_xy(
+        p2.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+        p2.flags.is_closed(),
+        &plane,
+    )
 }
 
 /// Extract canonical planar OCS specification for an `LWPOLYLINE`.
@@ -263,9 +291,16 @@ mod tests {
         let last = pts.last().copied().unwrap_or([f64::NAN, f64::NAN]);
         assert!((last[0] - (-10.0)).abs() < 1e-9);
 
+        let bb = lwpolyline_bbox_xy(&lp, &Mat4::IDENTITY).expect("valid lwpoly bbox");
+        assert!((bb[0] - (-10.0)).abs() < 1e-9);
+        assert!((bb[1] - (-5.0)).abs() < 1e-9);
+        assert!((bb[2] - 0.0).abs() < 1e-9);
+        assert!((bb[3] - 0.0).abs() < 1e-9);
+
         // Non-finite elevation should be rejected.
         lp.elevation = f64::NAN;
         assert!(extract_lwpolyline_plane(&lp, &Mat4::IDENTITY).is_none());
+        assert!(lwpolyline_bbox_xy(&lp, &Mat4::IDENTITY).is_none());
     }
 
     #[test]

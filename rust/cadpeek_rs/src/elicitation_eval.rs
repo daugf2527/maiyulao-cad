@@ -862,7 +862,7 @@ fn emit_polyline_segments(
 fn visit_entity_rec(
     doc: &CadDocument,
     ent: &EntityType,
-    mat: [f64; 6],
+    mat: cad_kernel::KernelMat2D,
     parent_layer: &str,
     depth: usize,
     visited_blocks: &mut HashSet<String>,
@@ -884,12 +884,10 @@ fn visit_entity_rec(
     };
 
     let xform = |x: f64, y: f64| -> [f64; 2] {
-        [
-            mat[0] * x + mat[1] * y + mat[4],
-            mat[2] * x + mat[3] * y + mat[5],
-        ]
+        let (wx, wy) = mat.apply(x, y);
+        [wx, wy]
     };
-    let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
+    let scale_mag = mat.scale_est().max(1e-9);
 
     let zero_key = if layer_name == "0" {
         let aci = common.color.approximate_index();
@@ -1080,7 +1078,7 @@ pub fn build_scene_summary(
             visit_entity_rec(
                 doc,
                 ent,
-                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                cad_kernel::KernelMat2D::identity(),
                 "0",
                 0,
                 &mut visited_blocks,
@@ -1092,7 +1090,7 @@ pub fn build_scene_summary(
             visit_entity_rec(
                 doc,
                 ent,
-                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                cad_kernel::KernelMat2D::identity(),
                 "0",
                 0,
                 &mut visited_blocks,

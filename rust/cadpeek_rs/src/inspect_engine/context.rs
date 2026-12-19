@@ -70,10 +70,10 @@ impl Rotation2D {
 }
 
 /// Convert `SceneMat2D` to `[f64; 6]` only when crossing legacy helper boundaries
-/// (`build_dim_item_rs`, `push_geom_anchors_for_entity`, `visual_corners_aabb_xf`).
+/// (`build_dim_item_rs`, `push_geom_anchors_for_entity`).
 #[inline]
 pub(crate) fn mat2d_to_array(m: SceneMat2D) -> [f64; 6] {
-    [m.a, m.b, m.c, m.d, m.tx, m.ty]
+    m.to_array()
 }
 
 /// Resolve the primary decoding font name for a CAD text style (`font_file` first, falling back

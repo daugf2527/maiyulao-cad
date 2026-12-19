@@ -262,7 +262,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                 visit.effective_layer,
                 visit.color.0,
                 &h_hex_str,
-                SceneMat2D::from(visit.anno_mat),
+                visit.anno_mat,
             );
         }
         WalkControl::Continue
@@ -277,7 +277,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             handle: ins_handle,
         };
         let placement = EntityPlacement {
-            mat: SceneMat2D::from(visit.mat2d),
+            mat: visit.mat2d,
             rotation: self.ctx.rotation,
             clips: &self.clips,
             depth: visit.depth,
@@ -293,19 +293,13 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     fn on_entity(&mut self, visit: &EntityVisit<'doc, '_>) -> WalkControl {
         let e = visit.entity;
         let is_top_level = visit.depth == 0 && !self.in_viewport();
-        let mat = SceneMat2D::from(visit.mat2d);
+        let mat = visit.mat2d;
         let ly = visit.effective_layer.to_string();
         let (aci, rgb) = visit.color;
         let h_hex_str = format!("{:X}", e.common().handle.value());
 
         if is_top_level {
-            self.record_top_level_stats(
-                e,
-                &ly,
-                aci,
-                &h_hex_str,
-                SceneMat2D::from(visit.anno_mat),
-            );
+            self.record_top_level_stats(e, &ly, aci, &h_hex_str, visit.anno_mat);
         }
 
         let meta = EntityStyleMeta {
@@ -540,7 +534,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
         if visit.depth == 0 {
-            self.record_top_box(visit.entity, SceneMat2D::from(visit.anno_mat));
+            self.record_top_box(visit.entity, visit.anno_mat);
         }
         WalkControl::Continue
     }
@@ -554,7 +548,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             handle: ins_handle,
         };
         let placement = EntityPlacement {
-            mat: SceneMat2D::from(visit.mat2d),
+            mat: visit.mat2d,
             rotation: Rotation2D::identity(),
             clips: &self.clips,
             depth: visit.depth,
@@ -570,13 +564,13 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
     fn on_entity(&mut self, visit: &EntityVisit<'doc, '_>) -> WalkControl {
         let e = visit.entity;
         let is_top = visit.depth == 0;
-        let mat = SceneMat2D::from(visit.mat2d);
+        let mat = visit.mat2d;
         let ly = visit.effective_layer.to_string();
         let (aci, rgb) = visit.color;
         let h_hex = Some(format!("{:X}", e.common().handle.value()));
 
         if is_top {
-            self.record_top_box(e, SceneMat2D::from(visit.anno_mat));
+            self.record_top_box(e, visit.anno_mat);
         }
 
         let meta = EntityStyleMeta {

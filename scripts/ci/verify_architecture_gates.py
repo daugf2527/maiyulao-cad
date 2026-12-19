@@ -475,8 +475,8 @@ def check_p2() -> list[str]:
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
-    if scene_ir_lines > 2150:
-        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 2150 (monotonic split ratchet)")
+    if scene_ir_lines > 2000:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 2000 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
@@ -670,8 +670,9 @@ def check_p2() -> list[str]:
                         end_idx += 1
                     break
 
-    # Single 2D affine matrix struct across the entire crate (Nail 2):
-    mat_struct_re = re.compile(r"\bstruct\s+(?:Scene)?Mat2D\b")
+    # Single 2D affine matrix struct across the entire workspace (Wave 4 Track 4):
+    # `cad-kernel/src/mat2d.rs::KernelMat2D` is the sole struct; `scene_ir/mat2d.rs` only re-exports it.
+    mat_struct_re = re.compile(r"\bstruct\s+(?:Scene|Kernel)?Mat2D\b")
     mat_defs = []
     for p in sorted(SRC_ROOT.rglob("*.rs")):
         if p.name in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"):
@@ -679,10 +680,59 @@ def check_p2() -> list[str]:
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if mat_struct_re.search(code):
                 mat_defs.append(f"{p.relative_to(SRC_ROOT)}:{ln}")
-    if len(mat_defs) != 1 or not mat_defs[0].startswith("scene_ir/mat2d.rs:"):
+    if mat_defs:
         errors.append(
-            f"[P2-SINGLE-MAT2D] expected exactly one 2D affine struct in scene_ir/mat2d.rs, found {mat_defs}"
+            f"[P2-SINGLE-MAT2D] rust/cadpeek_rs/src must not define struct SceneMat2D/Mat2D (must re-export cad_kernel::KernelMat2D), found {mat_defs}"
         )
+    kernel_mat2d_path = KERNEL_CRATE_ROOT / "src/mat2d.rs"
+    if not kernel_mat2d_path.exists() or not any(
+        re.search(r"\bpub\s+struct\s+KernelMat2D\b", code)
+        for _, code in strip_tests_and_comments(kernel_mat2d_path.read_text(encoding="utf-8"))
+    ):
+        errors.append("[P2-SINGLE-MAT2D] rust/crates/cad-kernel/src/mat2d.rs must define `pub struct KernelMat2D`")
+
+    # Wave 3 + Wave 4 Track 4 permanent ratchets:
+    # 1) All 3 scene/inspect/render pipelines must consume `cad_kernel::expander::SceneWalker`.
+    for pipe_name, rels in (
+        ("scene_ir", ("scene_ir.rs", "scene_ir/model_vp_cache.rs")),
+        ("rich_ir", ("rich_ir/normalize.rs",)),
+        ("inspect_engine", ("inspect_engine.rs", "inspect_engine/walk_bridge.rs")),
+    ):
+        prod_blob = "\n".join(
+            code
+            for rel in rels
+            if (SRC_ROOT / rel).exists()
+            for _, code in strip_tests_and_comments((SRC_ROOT / rel).read_text(encoding="utf-8"))
+        )
+        if "cad_kernel::expander" not in prod_blob or "SceneWalker::new(" not in prod_blob:
+            errors.append(
+                f"[P2-SCENE-WALKER-UNIFIED] {pipe_name} ({', '.join(rels)}) must consume cad_kernel::expander::SceneWalker"
+            )
+
+    # 2) `topology.rs` must consume normalized scene data rather than `walk_entity_dag_with_ctx`.
+    topo_dag_path = SRC_ROOT / "topology.rs"
+    if topo_dag_path.exists():
+        topo_dag_hits = [
+            ln
+            for ln, code in strip_tests_and_comments(topo_dag_path.read_text(encoding="utf-8"))
+            if "walk_entity_dag_with_ctx" in code
+        ]
+        if topo_dag_hits:
+            errors.append(
+                f"[P2-TOPOLOGY-NO-WALK-DAG] topology.rs must not call walk_entity_dag_with_ctx at lines {topo_dag_hits[:5]}"
+            )
+
+    # 3) `geometry_core.rs` production `EntityType::` dispatch cap (single leaf_entity_bbox_mat4):
+    gc_path = SRC_ROOT / "geometry_core.rs"
+    if gc_path.exists():
+        gc_entity_count = sum(
+            code.count("EntityType::")
+            for _, code in strip_tests_and_comments(gc_path.read_text(encoding="utf-8"))
+        )
+        if gc_entity_count > 78:
+            errors.append(
+                f"[P2-GEOMETRY-CORE-ENTITY-CAP] geometry_core.rs has {gc_entity_count} production EntityType:: matches > 78"
+            )
 
     # Typed CadError enforcement in command_dispatch (Nail 1):
     cd_path = SRC_ROOT / "command_dispatch.rs"

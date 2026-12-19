@@ -50,13 +50,12 @@ pub use mtext::{
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use sort_order::SortOrderIndex;
 pub use expander::{
-    as_insert, block_base_point, build_layer_states, check_block_expand, compose_mat2d,
-    effective_child_layer, expand_insert_cells, expand_insert_cells_checked,
-    expand_insert_cells_se3, expand_insert_cells_se3_capped,
-    expand_insert_corner_cells_se3, is_insert, minsert_grid_dims, minsert_raw_cell_count,
-    resolve_block_record, resolve_insert_block, walk_entity_dag_with_ctx, walk_entity_dag_with_mat4,
-    walk_insert_entities, walk_insert_entities_rec, BlockExpandGuard, DagWalkOpts, InsertCellSe3,
-    InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
+    as_insert, block_base_point, build_layer_states, check_block_expand, effective_child_layer,
+    expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
+    expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert, minsert_grid_dims,
+    minsert_raw_cell_count, resolve_block_record, resolve_insert_block, walk_entity_dag_with_ctx,
+    walk_entity_dag_with_mat4, walk_insert_entities_rec, BlockExpandGuard, DagWalkOpts,
+    InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
     detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, DeclaredUnitVote,
@@ -64,3 +63,53 @@ pub use format_units::{
 pub use transform::{
     is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d,
 };
+
+/// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).
+pub fn dxftype_name(e: &acadrust::EntityType) -> &'static str {
+    use acadrust::EntityType;
+    match e {
+        EntityType::Point(_) => "POINT",
+        EntityType::Line(_) => "LINE",
+        EntityType::Circle(_) => "CIRCLE",
+        EntityType::Arc(_) => "ARC",
+        EntityType::Ellipse(_) => "ELLIPSE",
+        EntityType::Polyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => {
+            "POLYLINE"
+        }
+        EntityType::LwPolyline(_) => "LWPOLYLINE",
+        EntityType::Text(_) => "TEXT",
+        EntityType::MText(_) => "MTEXT",
+        EntityType::Spline(_) => "SPLINE",
+        EntityType::Helix(_) => "HELIX",
+        EntityType::Dimension(_) => "DIMENSION",
+        EntityType::Hatch(_) => "HATCH",
+        EntityType::Solid(_) => "SOLID",
+        EntityType::Face3D(_) => "3DFACE",
+        other if expander::is_insert(other) => "INSERT",
+        EntityType::Ray(_) => "RAY",
+        EntityType::XLine(_) => "XLINE",
+        EntityType::Viewport(_) => "VIEWPORT",
+        EntityType::AttributeDefinition(_) => "ATTDEF",
+        EntityType::AttributeEntity(_) => "ATTRIB",
+        EntityType::Leader(_) => "LEADER",
+        EntityType::MultiLeader(_) => "MULTILEADER",
+        EntityType::MLine(_) => "MLINE",
+        EntityType::Mesh(_) => "MESH",
+        EntityType::RasterImage(_) => "IMAGE",
+        EntityType::Solid3D(_) => "3DSOLID",
+        EntityType::Region(_) => "REGION",
+        EntityType::Body(_) => "BODY",
+        EntityType::Surface(_) => "SURFACE",
+        EntityType::Table(_) => "ACAD_TABLE",
+        EntityType::Tolerance(_) => "TOLERANCE",
+        EntityType::PolyfaceMesh(_) => "POLYFACE",
+        EntityType::Wipeout(_) => "WIPEOUT",
+        EntityType::Shape(_) => "SHAPE",
+        EntityType::Underlay(_) => "UNDERLAY",
+        EntityType::Ole2Frame(_) => "OLE2FRAME",
+        EntityType::PolygonMesh(_) => "POLYGONMESH",
+        EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
+        EntityType::Unknown(_) => "UNKNOWN",
+        _ => "OTHER",
+    }
+}

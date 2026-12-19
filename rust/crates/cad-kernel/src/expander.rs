@@ -10,6 +10,7 @@
 //! [`as_insert`], [`is_insert`], [`expand_insert_cells_se3`], [`resolve_insert_block`],
 //! [`effective_child_layer`], and [`walk_entity_dag_with_mat4`] from this single source of truth.
 
+use crate::mat2d::KernelMat2D;
 use crate::transform::Mat4;
 use acadrust::entities::{EntityType, Insert};
 use acadrust::tables::BlockRecord;
@@ -258,10 +259,10 @@ impl InsertCellSe3 {
         instance_key(ins, self.row, self.col)
     }
 
-    /// Extract the projected 2D affine `[a, b, c, d, tx, ty]` from `mat4`.
+    /// Extract the projected 2D affine [`KernelMat2D`] from `mat4`.
     #[inline]
-    pub fn mat2d(&self) -> [f64; 6] {
-        self.mat4.to_affine2d()
+    pub fn mat2d(&self) -> KernelMat2D {
+        KernelMat2D::projected(self.mat4)
     }
 }
 
@@ -401,8 +402,8 @@ pub fn placed_window_cells(
 pub struct InsertCellTransform {
     pub row: usize,
     pub col: usize,
-    /// 2D affine matrix `[a, b, c, d, tx, ty]` mapping block-local `(x, y)` to parent space.
-    pub mat2d: [f64; 6],
+    /// 2D affine matrix mapping block-local `(x, y)` to parent space.
+    pub mat2d: KernelMat2D,
     /// Cell insertion origin in parent space (including MINSERT row/col spacing).
     pub cell_origin: [f64; 2],
 }
@@ -464,19 +465,6 @@ pub fn expand_insert_cells(
     max_cells: usize,
 ) -> Vec<InsertCellTransform> {
     expand_insert_cells_checked(doc, ins, max_cells).0
-}
-
-/// Compose two 2D affine matrices `[a, b, c, d, tx, ty]`: `parent * child`.
-#[inline]
-pub fn compose_mat2d(parent: [f64; 6], child: [f64; 6]) -> [f64; 6] {
-    [
-        parent[0] * child[0] + parent[1] * child[2],
-        parent[0] * child[1] + parent[1] * child[3],
-        parent[2] * child[0] + parent[3] * child[2],
-        parent[2] * child[1] + parent[3] * child[3],
-        parent[0] * child[4] + parent[1] * child[5] + parent[4],
-        parent[2] * child[4] + parent[3] * child[5] + parent[5],
-    ]
 }
 
 /// Options controlling the single canonical DAG block traversal.
@@ -714,51 +702,14 @@ where
 }
 
 /// Deterministically walk direct child entities of one `Insert` (expanding MINSERT grids via
-/// [`expand_insert_cells_se3`], applying `base_point`, enforcing `max_depth` and cycle detection).
-#[allow(clippy::too_many_arguments)]
-pub fn walk_insert_entities<'a, F>(
-    doc: &'a CadDocument,
-    ins: &'a Insert,
-    parent_mat: [f64; 6],
-    parent_layer: &str,
-    depth: usize,
-    max_depth: usize,
-    max_cells: usize,
-    visited_blocks: &mut HashSet<String>,
-    visitor: &mut F,
-) where
-    F: FnMut(&'a EntityType, [f64; 6], &str, usize),
-{
-    if depth >= max_depth || ins.block_name.is_empty() {
-        return;
-    }
-    let key_up = ins.block_name.to_ascii_uppercase();
-    if !visited_blocks.insert(key_up.clone()) {
-        return;
-    }
-    if let Some(blk) = resolve_insert_block(doc, ins) {
-        let cells = expand_insert_cells(doc, ins, max_cells);
-        let eff_parent_layer = effective_child_layer(ins.common.layer.as_str(), parent_layer, depth + 1);
-        for cell in cells {
-            let child_mat = compose_mat2d(parent_mat, cell.mat2d);
-            for &eh in &blk.entity_handles {
-                if let Some(sub) = doc.get_entity(eh) {
-                    visitor(sub, child_mat, eff_parent_layer, depth + 1);
-                }
-            }
-        }
-    }
-    visited_blocks.remove(&key_up);
-}
-
-/// Same as [`walk_insert_entities`], but passes the active `visited_blocks` cycle-detection set
-/// through to the visitor callback so recursive callers never have to allocate a fresh empty
-/// `HashSet` (which would disable cycle protection across nested blocks).
+/// [`expand_insert_cells_se3`], applying `base_point`, enforcing `max_depth` and cycle detection),
+/// passing the active `visited_blocks` cycle-detection set through to the visitor callback so
+/// recursive callers never allocate a fresh empty `HashSet`.
 #[allow(clippy::too_many_arguments)]
 pub fn walk_insert_entities_rec<'a, F>(
     doc: &'a CadDocument,
     ins: &'a Insert,
-    parent_mat: [f64; 6],
+    parent_mat: KernelMat2D,
     parent_layer: &str,
     depth: usize,
     max_depth: usize,
@@ -766,7 +717,7 @@ pub fn walk_insert_entities_rec<'a, F>(
     visited_blocks: &mut HashSet<String>,
     visitor: &mut F,
 ) where
-    F: FnMut(&'a EntityType, [f64; 6], &str, usize, &mut HashSet<String>),
+    F: FnMut(&'a EntityType, KernelMat2D, &str, usize, &mut HashSet<String>),
 {
     if depth >= max_depth || ins.block_name.is_empty() {
         return;
@@ -779,7 +730,7 @@ pub fn walk_insert_entities_rec<'a, F>(
         let cells = expand_insert_cells(doc, ins, max_cells);
         let eff_parent_layer = effective_child_layer(ins.common.layer.as_str(), parent_layer, depth + 1);
         for cell in cells {
-            let child_mat = compose_mat2d(parent_mat, cell.mat2d);
+            let child_mat = parent_mat.mul(&cell.mat2d);
             for &eh in &blk.entity_handles {
                 if let Some(sub) = doc.get_entity(eh) {
                     visitor(sub, child_mat, eff_parent_layer, depth + 1, visited_blocks);

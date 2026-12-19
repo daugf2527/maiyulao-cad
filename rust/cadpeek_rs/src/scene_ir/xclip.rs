@@ -197,24 +197,6 @@ impl XClipIndex {
         Some((clip.placed(|x, y| mat.apply(x, y)), clip.inverted))
     }
 
-    /// Transform the insert's exact clip polygon (and `inverted` flag) into WCS using a raw 2D affine `[a, b, c, d, tx, ty]`.
-    pub fn world_polygon_for_insert(
-        &self,
-        ins: &Insert,
-        base_pt: (f64, f64),
-        parent_mat: [f64; 6],
-    ) -> Option<(Vec<[f64; 2]>, bool)> {
-        let pm = SceneMat2D {
-            a: parent_mat[0],
-            b: parent_mat[1],
-            c: parent_mat[2],
-            d: parent_mat[3],
-            tx: parent_mat[4],
-            ty: parent_mat[5],
-        };
-        self.clip_poly_wcs_with_mat(ins, base_pt, &pm)
-    }
-
     /// Single canonical point-in-clip predicate honoring both polygonal boundaries and inverted `ACAD_XREC_ROUNDTRIP`.
     #[inline]
     pub fn point_passes_poly(poly: &[[f64; 2]], inverted: bool, x: f64, y: f64) -> bool {

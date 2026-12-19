@@ -2,7 +2,7 @@ use acadrust::objects::ObjectType;
 use acadrust::EntityType;
 use std::collections::HashSet;
 
-use super::context::{mat2d_to_array, DocViewContext, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, ExtractionAccum, Rotation2D};
 use super::norm_coord;
 use crate::dimensions_scale::{
     estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
@@ -37,8 +37,8 @@ impl EntityPlacement<'_> {
     }
 
     #[inline]
-    pub(crate) fn mat_opt_array(&self) -> Option<[f64; 6]> {
-        (!self.mat.is_identity()).then(|| mat2d_to_array(self.mat))
+    pub(crate) fn mat_opt(&self) -> Option<SceneMat2D> {
+        (!self.mat.is_identity()).then_some(self.mat)
     }
 }
 
@@ -81,7 +81,7 @@ pub(crate) fn extract_text_entity(
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
         text_visual_corners_2d(t, &ctx.decode_ctx),
-        placement.mat_opt_array(),
+        placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
         placement.rotation.sin_a,
@@ -131,7 +131,7 @@ pub(crate) fn extract_mtext_entity(
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
         mtext_visual_corners_2d(m, &ctx.decode_ctx),
-        placement.mat_opt_array(),
+        placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
         placement.rotation.sin_a,
@@ -182,7 +182,7 @@ pub(crate) fn extract_attrib_entity(
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
         attrib_visual_corners_2d(att, &ctx.decode_ctx),
-        placement.mat_opt_array(),
+        placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
         placement.rotation.sin_a,

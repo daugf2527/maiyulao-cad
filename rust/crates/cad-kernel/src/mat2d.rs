@@ -119,6 +119,28 @@ impl KernelMat2D {
         )
     }
 
+    /// Transform a free 2D vector `(vx, vy)` by the linear 2x2 part (without translation).
+    #[inline]
+    pub fn apply_vec(&self, vx: f64, vy: f64) -> (f64, f64) {
+        (self.a * vx + self.b * vy, self.c * vx + self.d * vy)
+    }
+
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.a.is_finite()
+            && self.b.is_finite()
+            && self.c.is_finite()
+            && self.d.is_finite()
+            && self.tx.is_finite()
+            && self.ty.is_finite()
+    }
+
+    /// Identity compatibility accessor for transitional `SceneMat2D::as_kernel` callers.
+    #[inline]
+    pub fn as_kernel(self) -> Self {
+        self
+    }
+
     #[inline]
     pub fn mul(&self, other: &Self) -> Self {
         Self {
@@ -279,6 +301,18 @@ mod tests {
         let m = KernelMat2D::from_insert(&ins, (4.0, -2.0), 2, 1);
         let roundtrip = KernelMat2D::projected(m.embedded());
         assert_eq!(m.to_array(), roundtrip.to_array());
+        assert_eq!(m.as_kernel(), m);
+        assert!(m.is_finite());
+        let (p0x, p0y) = m.apply(0.0, 0.0);
+        let (p1x, p1y) = m.apply(3.0, -5.0);
+        let (vx, vy) = m.apply_vec(3.0, -5.0);
+        assert_close(vx, p1x - p0x, 1e-12, "apply_vec.x");
+        assert_close(vy, p1y - p0y, 1e-12, "apply_vec.y");
+        let bad = KernelMat2D {
+            tx: f64::NAN,
+            ..m
+        };
+        assert!(!bad.is_finite());
         assert!(m.is_mirrored());
     }
 }

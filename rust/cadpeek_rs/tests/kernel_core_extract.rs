@@ -72,9 +72,18 @@ fn kernel_mat2d_and_scene_mat2d_are_numerically_identical() {
     ins.column_spacing = 18.0;
 
     let km = KernelMat2D::from_insert(&ins, (3.0, -4.0), 2, 1);
-    let sm = SceneMat2D::from_insert(&ins, (3.0, -4.0), 2, 1);
+    let sm: SceneMat2D = SceneMat2D::from_insert(&ins, (3.0, -4.0), 2, 1);
 
+    // Type-level identity between `cad_kernel::KernelMat2D` and `scene_ir::SceneMat2D`.
+    let sm_as_kernel: KernelMat2D = sm;
+    assert_eq!(km, sm_as_kernel);
     assert_eq!(km, sm.as_kernel());
+    assert!(sm.is_finite());
+    let (v0x, v0y) = sm.apply(0.0, 0.0);
+    let (v1x, v1y) = sm.apply(4.0, -3.0);
+    let (dvx, dvy) = sm.apply_vec(4.0, -3.0);
+    assert!((dvx - (v1x - v0x)).abs() < 1e-12);
+    assert!((dvy - (v1y - v0y)).abs() < 1e-12);
     assert_eq!(km.is_mirrored(), sm.is_mirrored());
     assert_eq!(km.is_conformal(), sm.is_conformal());
     assert!((km.det() - sm.det()).abs() < 1e-12);

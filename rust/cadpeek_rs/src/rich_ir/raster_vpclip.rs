@@ -17,6 +17,7 @@
 use acadrust::entities::{ClipMode, ClipType, ImageDisplayFlags, RasterImage, Viewport};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType};
+use cad_kernel::KernelMat2D;
 use image::{ImageFormat, ImageReader, Limits};
 use std::f64::consts::{PI, TAU};
 use std::fs::{self, File};
@@ -61,16 +62,6 @@ pub struct RasterQuadSpec {
 }
 
 #[inline]
-fn apply_mat2d(mat: [f64; 6], x: f64, y: f64) -> [f64; 2] {
-    [mat[0] * x + mat[1] * y + mat[4], mat[2] * x + mat[3] * y + mat[5]]
-}
-
-#[inline]
-fn apply_mat2d_vec(mat: [f64; 6], vx: f64, vy: f64) -> [f64; 2] {
-    [mat[0] * vx + mat[1] * vy, mat[2] * vx + mat[3] * vy]
-}
-
-#[inline]
 fn all_finite(vals: &[f64]) -> bool {
     vals.iter().all(|v| v.is_finite())
 }
@@ -105,15 +96,15 @@ pub fn resolve_raster_image_path(
 }
 
 /// Extract world-space `RasterQuadSpec` (including optional `clip_boundary` polygon in world coords).
-/// Applies 2D affine matrix `mat = [a, b, c, d, tx, ty]` (`x' = a*x + b*y + tx`, `y' = c*x + d*y + ty`).
+/// Applies 2D affine transform `mat` (`x' = a*x + b*y + tx`, `y' = c*x + d*y + ty`).
 pub fn build_raster_quad_spec(
     doc: &CadDocument,
     img: &RasterImage,
     parent_path: &Path,
-    mat: [f64; 6],
+    mat: KernelMat2D,
     entity_alpha: u8,
 ) -> Option<RasterQuadSpec> {
-    if !all_finite(&mat)
+    if !mat.is_finite()
         || !all_finite(&[
             img.insertion_point.x,
             img.insertion_point.y,
@@ -153,9 +144,12 @@ pub fn build_raster_quad_spec(
         return None;
     }
 
-    let origin = apply_mat2d(mat, img.insertion_point.x, img.insertion_point.y);
-    let u_vec = apply_mat2d_vec(mat, img.u_vector.x, img.u_vector.y);
-    let v_vec = apply_mat2d_vec(mat, img.v_vector.x, img.v_vector.y);
+    let (ox, oy) = mat.apply(img.insertion_point.x, img.insertion_point.y);
+    let origin = [ox, oy];
+    let (ux, uy) = mat.apply_vec(img.u_vector.x, img.u_vector.y);
+    let u_vec = [ux, uy];
+    let (vx, vy) = mat.apply_vec(img.v_vector.x, img.v_vector.y);
+    let v_vec = [vx, vy];
     if u_vec[0].hypot(u_vec[1]) < 1e-15 || v_vec[0].hypot(v_vec[1]) < 1e-15 {
         return None;
     }
@@ -749,7 +743,7 @@ mod tests {
             &doc,
             &img,
             &parent_dwg,
-            [2.0, 0.0, 0.0, 2.0, 10.0, 20.0],
+            KernelMat2D::from_array([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]),
             200,
         )
         .expect("quad spec");

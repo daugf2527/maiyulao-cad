@@ -49,18 +49,10 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - x).hypot(p[1] - y)
 }
 
-/// Transitional Z-only OCS wrapper routed through canonical `cad_kernel::transform::ocs_to_wcs_2d`.
+/// Transitional Z-only OCS wrapper re-exported from canonical `cad_kernel::mat2d::ocs_xy`.
 /// Prefer `cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, elevation)` wherever the full 3D
 /// extrusion `Vector3` is available.
-#[inline]
-pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    cad_kernel::transform::ocs_to_wcs_2d(
-        acadrust::types::Vector3::new(0.0, 0.0, normal_z),
-        x,
-        y,
-        0.0,
-    )
-}
+pub use cad_kernel::mat2d::ocs_xy;
 
 /// Full AutoCAD Arbitrary Axis Algorithm: map an OCS point `(x, y, elevation)` with
 /// extrusion `normal` to 2D world `(wx, wy)`, delegated to `cad_kernel::transform::ocs_to_wcs_2d`.
@@ -134,158 +126,33 @@ pub fn ocs_arc_wcs_angles_xy(
     }
 }
 
-/// Include both source endpoints and the extrema of each projected arc.
-/// Transforming the sampled OCS box would overestimate rotated inserts.
-fn bulge_poly_bounds(
-    vertices: impl Iterator<Item = ([f64; 2], f64)>,
-    closed: bool, normal: acadrust::types::Vector3, elevation: f64,
-    parent: &crate::transform::Mat4,
-) -> Option<(f64, f64, f64, f64)> {
-    let plane = parent
-        .mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(normal))
-        .mul(&crate::transform::Mat4::translation(0.0, 0.0, elevation));
-    let [x0, y0, x1, y1] = cad_kernel::curves::bulge_poly_bbox_xy(vertices, closed, &plane)?;
-    let b = (x0, y0, x1, y1);
-    is_finite_box(b).then_some(b)
-}
-
 #[cfg(test)]
 #[test]
 fn projected_bulge_bounds_include_extrema_between_samples() {
     use crate::transform::Mat4;
-    use acadrust::types::Vector3;
+    use acadrust::entities::{LwPolyline, LwVertex};
+    use acadrust::types::{Vector2, Vector3};
     // Rotated diameter of a radius-five circle. Neither extremum is on the ten-degree grid.
-    let pts = [([-3., -4.], 1.), ([3., 4.], 0.)];
     for (mirror, expected) in [(1., (-3., -5., 5., 4.)), (-1., (-5., -5., 3., 4.))] {
-        let normal = Vector3::new(0., 0., mirror);
-        let b = bulge_poly_bounds(pts.into_iter(), false, normal, 0., &Mat4::IDENTITY).unwrap();
-        for (v, want) in [(b.0, expected.0), (b.1, expected.1), (b.2, expected.2), (b.3, expected.3)] {
+        let mut lp = LwPolyline::new();
+        lp.normal = Vector3::new(0., 0., mirror);
+        lp.vertices = vec![
+            LwVertex::with_bulge(Vector2::new(-3., -4.), 1.),
+            LwVertex::with_bulge(Vector2::new(3., 4.), 0.),
+        ];
+        let b = cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(&lp, &Mat4::IDENTITY).unwrap();
+        for (v, want) in [(b[0], expected.0), (b[1], expected.1), (b[2], expected.2), (b[3], expected.3)] {
             assert!((v - want).abs() < 1e-12, "{b:?}");
         }
     }
 }
 
-/// Project only after applying the full block placement. Boundary coordinates
-/// and pattern origins share the same object plane.
-pub(crate) fn hatch_plane(h: &acadrust::entities::Hatch, world: &crate::transform::Mat4) -> crate::transform::Mat4 {
-    let axes = crate::transform::Mat4::from_ocs_arbitrary_axis(h.normal);
-    let placed = if h.is_mpolygon {
-        let offset = h.mpolygon_x_direction;
-        world.mul(&crate::transform::Mat4::translation(offset.x, offset.y, 0.))
-    } else {
-        *world
-    };
-    placed.mul(&axes).mul(&crate::transform::Mat4::translation(0., 0., h.elevation))
-}
-
-/// The reader has already converted ellipse angles to parameters in radians.
-pub(crate) fn hatch_arc(edge: &acadrust::entities::BoundaryEdge) -> Option<kurbo::Arc> {
-    use acadrust::entities::BoundaryEdge;
-    let (center, rx, ry, rotation, start, end, ccw) = match edge {
-        BoundaryEdge::CircularArc(e) => (e.center, e.radius.abs(), e.radius.abs(),
-            0., e.start_angle, e.end_angle, e.counter_clockwise),
-        BoundaryEdge::EllipticArc(e) => {
-            let axis = e.major_axis_endpoint;
-            let r = axis.x.hypot(axis.y);
-            (e.center, r, r * e.minor_axis_ratio.abs(), axis.y.atan2(axis.x),
-                e.start_angle, e.end_angle, e.counter_clockwise)
-        }
-        _ => return None,
-    };
-    if !rx.is_finite() || rx <= 1e-12 || !ry.is_finite() || !start.is_finite() || !end.is_finite() {
-        return None;
-    }
-    let sweep = cad_kernel::transform::positive_sweep(start, end)?;
-    let sign = if ccw { 1. } else { -1. };
-    Some(kurbo::Arc::new((center.x, center.y), (rx, ry), sign * start, sign * sweep, rotation))
-}
-
-pub(crate) fn hatch_boundary_loops(
-    paths: &[acadrust::entities::BoundaryPath],
-    plane: &crate::transform::Mat4,
-    limit: usize,
-) -> Vec<Vec<[f64; 2]>> {
-    project_hatch_loops(paths, plane, limit, |_, n| n, |_| {})
-}
-
-pub(crate) fn project_hatch_loops(
-    paths: &[acadrust::entities::BoundaryPath],
-    plane: &crate::transform::Mat4,
-    limit: usize,
-    steps: impl Fn(f64, usize) -> usize,
-    mut accepted: impl FnMut(usize),
-) -> Vec<Vec<[f64; 2]>> {
-    use acadrust::entities::BoundaryEdge;
-    use kurbo::ParamCurve;
-
-    let mut loops = Vec::with_capacity(paths.len().min(limit));
-    for (index, path) in paths.iter().enumerate() {
-        if loops.len() >= limit {
-            break;
-        }
-        let mut path_pts: Vec<[f64; 2]> = Vec::new();
-        let mut push_ocs = |x: f64, y: f64| {
-            if x.is_finite() && y.is_finite() {
-                let (wx, wy) = plane.apply_xy(x, y);
-                if wx.is_finite() && wy.is_finite() {
-                    path_pts.push([wx, wy]);
-                }
-            }
-        };
-        for edge in &path.edges {
-            match edge {
-                BoundaryEdge::Polyline(hp) => {
-                    curves::visit_placed_bulge_poly(
-                        hp.vertices.iter().map(|v| ([v.x, v.y], v.z)), hp.is_closed, plane,
-                        |angle, r| steps(angle, curves::display_arc_steps(angle, r)),
-                        |[x, y]| push_ocs(x, y),
-                    );
-                }
-                BoundaryEdge::Line(l) => {
-                    push_ocs(l.start.x, l.start.y);
-                    push_ocs(l.end.x, l.end.y);
-                }
-                BoundaryEdge::CircularArc(_) | BoundaryEdge::EllipticArc(_) => {
-                    let Some(arc) = hatch_arc(edge) else { continue };
-                    let angle = arc.sweep_angle.abs();
-                    let n = steps(angle, ((angle * 8.).ceil() as usize).clamp(4, 32));
-                    for i in 0..=n {
-                        let p = arc.eval(i as f64 / n as f64);
-                        push_ocs(p.x, p.y);
-                    }
-                }
-                BoundaryEdge::Spline(sp) => {
-                    for (sx, sy) in crate::curves::eval_hatch_spline_edge_2d(sp) {
-                        push_ocs(sx, sy);
-                    }
-                }
-            }
-        }
-        if path_pts.is_empty() {
-            continue;
-        }
-        // Skip degenerate zero-extent boundary loops anywhere in coordinate space
-        // (translation- and rotation-invariant; avoids ODA DXF zero-extent island artifacts).
-        let mut px0 = f64::INFINITY;
-        let mut py0 = f64::INFINITY;
-        let mut px1 = f64::NEG_INFINITY;
-        let mut py1 = f64::NEG_INFINITY;
-        for &[x, y] in &path_pts {
-            px0 = px0.min(x);
-            py0 = py0.min(y);
-            px1 = px1.max(x);
-            py1 = py1.max(y);
-        }
-        if (px1 - px0).abs() <= 1e-15 && (py1 - py0).abs() <= 1e-15 {
-            continue;
-        }
-        accepted(index);
-        loops.push(path_pts);
-    }
-    loops
-}
+pub(crate) use cad_kernel::entity_geom::hatch::{
+    hatch_arc, hatch_boundary_loops, hatch_plane, project_hatch_loops,
+};
 
 /// Sample boundary points for standalone WCS bounds.
+#[cfg(test)]
 pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> impl Iterator<Item = (f64, f64)> {
     let plane = hatch_plane(h, &crate::transform::Mat4::IDENTITY);
     hatch_boundary_loops(&h.paths, &plane, usize::MAX).into_iter().flatten().map(Into::into)
@@ -314,51 +181,7 @@ pub(crate) fn extrusion_thickness(e: &EntityType) -> f64 {
     }
 }
 
-pub fn dxftype_name(e: &EntityType) -> &'static str {
-    match e {
-        EntityType::Point(_) => "POINT",
-        EntityType::Line(_) => "LINE",
-        EntityType::Circle(_) => "CIRCLE",
-        EntityType::Arc(_) => "ARC",
-        EntityType::Ellipse(_) => "ELLIPSE",
-        EntityType::Polyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => "POLYLINE",
-        EntityType::LwPolyline(_) => "LWPOLYLINE",
-        EntityType::Text(_) => "TEXT",
-        EntityType::MText(_) => "MTEXT",
-        EntityType::Spline(_) => "SPLINE",
-        EntityType::Helix(_) => "HELIX",
-        EntityType::Dimension(_) => "DIMENSION",
-        EntityType::Hatch(_) => "HATCH",
-        EntityType::Solid(_) => "SOLID",
-        EntityType::Face3D(_) => "3DFACE",
-        other if cad_kernel::is_insert(other) => "INSERT",
-        EntityType::Ray(_) => "RAY",
-        EntityType::XLine(_) => "XLINE",
-        EntityType::Viewport(_) => "VIEWPORT",
-        EntityType::AttributeDefinition(_) => "ATTDEF",
-        EntityType::AttributeEntity(_) => "ATTRIB",
-        EntityType::Leader(_) => "LEADER",
-        EntityType::MultiLeader(_) => "MULTILEADER",
-        EntityType::MLine(_) => "MLINE",
-        EntityType::Mesh(_) => "MESH",
-        EntityType::RasterImage(_) => "IMAGE",
-        EntityType::Solid3D(_) => "3DSOLID",
-        EntityType::Region(_) => "REGION",
-        EntityType::Body(_) => "BODY",
-        EntityType::Surface(_) => "SURFACE",
-        EntityType::Table(_) => "ACAD_TABLE",
-        EntityType::Tolerance(_) => "TOLERANCE",
-        EntityType::PolyfaceMesh(_) => "POLYFACE",
-        EntityType::Wipeout(_) => "WIPEOUT",
-        EntityType::Shape(_) => "SHAPE",
-        EntityType::Underlay(_) => "UNDERLAY",
-        EntityType::Ole2Frame(_) => "OLE2FRAME",
-        EntityType::PolygonMesh(_) => "POLYGONMESH",
-        EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
-        EntityType::Unknown(_) => "UNKNOWN",
-        _ => "OTHER",
-    }
-}
+pub use cad_kernel::dxftype_name;
 
 pub fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
     let mut layouts: Vec<(i16, String, Handle)> = Vec::new();
@@ -1016,56 +839,163 @@ pub(crate) fn attrib_visual_corners_2d(
 }
 
 
-#[cfg(test)]
-pub(crate) fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
-    entity_raw_bbox_2d_with_ctx(e, &crate::decode_ctx::DocDecodeCtx::default_western())
+/// Exact SE(3) `Mat4` bounding-box evaluator for insert-safe geometric leaf entities
+/// (excluding `Line`/`Point` which carry dedicated segment/point clippers inside
+/// [`exact_insert_bbox_mat4_with_clips`], and excluding `TEXT`/`TABLE`/`DIMENSION`/`3DSOLID`/etc.
+/// that must fall back to cached `blk_bboxes`).
+///
+/// Returns `Some(bbox_opt)` when `e` is handled analytically, or `None` when `e` is outside
+/// the exact-insert geometric subset.
+fn exact_insert_leaf_bbox_mat4(
+    e: &EntityType,
+    world: &crate::transform::Mat4,
+) -> Option<Option<(f64, f64, f64, f64)>> {
+    match e {
+        EntityType::Circle(c) => Some(world.transform_circle_bbox_xy(c.center, c.radius, c.normal)),
+        EntityType::Arc(a) => Some(world.transform_arc_bbox_xy(
+            a.center,
+            a.radius,
+            a.start_angle,
+            a.end_angle,
+            a.normal,
+        )),
+        EntityType::Ellipse(el) => Some(world.project_ellipse(el).and_then(|arc| arc.bbox())),
+        EntityType::LwPolyline(lp) => Some(
+            cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(lp, world)
+                .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
+                .filter(|&b| is_finite_box(b)),
+        ),
+        EntityType::Polyline2D(pl) => Some(
+            cad_kernel::entity_geom::polyline::polyline2d_bbox_xy(pl, world)
+                .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
+                .filter(|&b| is_finite_box(b)),
+        ),
+        EntityType::Hatch(h) if !h.is_mpolygon => {
+            let plane = hatch_plane(h, world);
+            Some(point_bounds(
+                hatch_boundary_loops(&h.paths, &plane, usize::MAX)
+                    .into_iter()
+                    .flatten()
+                    .map(|[x, y]| (x, y)),
+            ))
+        }
+        EntityType::Spline(sp) => Some(spline_bbox(sp, *world)),
+        EntityType::Solid(s) => {
+            let mut sx0 = f64::INFINITY;
+            let mut sy0 = f64::INFINITY;
+            let mut sx1 = f64::NEG_INFINITY;
+            let mut sy1 = f64::NEG_INFINITY;
+            for c in [s.first_corner, s.second_corner, s.third_corner, s.fourth_corner] {
+                let (wx, wy) = world.apply_ocs_xy(s.normal, c.x, c.y, c.z);
+                if wx.is_finite() && wy.is_finite() {
+                    sx0 = sx0.min(wx);
+                    sy0 = sy0.min(wy);
+                    sx1 = sx1.max(wx);
+                    sy1 = sy1.max(wy);
+                }
+            }
+            let b = (sx0, sy0, sx1, sy1);
+            Some(is_finite_box(b).then_some(b))
+        }
+        EntityType::Mesh(mesh) if crate::fidelity_ext::mesh_projection_uses_z(world) => {
+            Some(point_bounds(
+                mesh.vertices
+                    .iter()
+                    .map(|p| world.apply_xyz_xy(p.x, p.y, p.z)),
+            ))
+        }
+        EntityType::PolyfaceMesh(mesh) if crate::fidelity_ext::mesh_projection_uses_z(world) => {
+            Some(point_bounds(
+                mesh.vertices
+                    .iter()
+                    .map(|p| world.apply_xyz_xy(p.location.x, p.location.y, p.location.z)),
+            ))
+        }
+        EntityType::PolygonMesh(mesh) if crate::fidelity_ext::mesh_projection_uses_z(world) => {
+            Some(point_bounds(
+                mesh.vertices
+                    .iter()
+                    .map(|p| world.apply_xyz_xy(p.location.x, p.location.y, p.location.z)),
+            ))
+        }
+        _ => None,
+    }
 }
 
-pub(crate) fn entity_raw_bbox_2d_with_ctx(
+/// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
+/// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
+///
+/// When `is_identity_world == true`, preserves degenerate `[0, 0, 0, 0]` origin filtering for
+/// `LINE` and fallback `e.bounding_box()` entities (including `3DFACE`) so origin placeholders
+/// never pull large-coordinate sheets back to `(0, 0)`.
+pub(crate) fn leaf_entity_bbox_mat4(
     e: &EntityType,
+    world: &crate::transform::Mat4,
+    is_identity_world: bool,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<(f64, f64, f64, f64)> {
+    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
+        return bb;
+    }
+    let box_of_4 = |pts: [(f64, f64); 4]| -> Option<(f64, f64, f64, f64)> {
+        if is_identity_world {
+            aabb_of_4(&pts)
+        } else {
+            let xformed = pts.map(|(x, y)| world.apply_xy(x, y));
+            aabb_of_4(&xformed)
+        }
+    };
+    let transform_raw_box = |b: (f64, f64, f64, f64)| -> Option<(f64, f64, f64, f64)> {
+        if !is_finite_box(b) {
+            return None;
+        }
+        if is_identity_world {
+            Some(b)
+        } else {
+            box_of_4([(b.0, b.1), (b.2, b.1), (b.2, b.3), (b.0, b.3)])
+        }
+    };
     match e {
         EntityType::Ray(_)
         | EntityType::XLine(_)
         | EntityType::Viewport(_)
-        | EntityType::AttributeDefinition(_) => return None,
+        | EntityType::AttributeDefinition(_) => None,
         EntityType::Point(p) => {
-            let b = (p.location.x, p.location.y, p.location.x, p.location.y);
-            return if is_finite_box(b) { Some(b) } else { None };
+            let (wx, wy) = world.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
+            let b = (wx, wy, wx, wy);
+            is_finite_box(b).then_some(b)
         }
-        EntityType::Text(t) => return text_visual_corners_2d(t, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
-        EntityType::MText(m) => return mtext_visual_corners_2d(m, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
-        EntityType::Circle(c) => {
-            return crate::transform::Mat4::IDENTITY.transform_circle_bbox_xy(c.center, c.radius, c.normal);
+        EntityType::Line(l) => {
+            let (x0, y0) = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
+            let (x1, y1) = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+            let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+            if is_identity_world
+                && b.0.abs() < 1e-12
+                && b.1.abs() < 1e-12
+                && b.2.abs() < 1e-12
+                && b.3.abs() < 1e-12
+            {
+                return None;
+            }
+            is_finite_box(b).then_some(b)
         }
-        EntityType::Arc(a) => {
-            return crate::transform::Mat4::IDENTITY.transform_arc_bbox_xy(
-                a.center, a.radius, a.start_angle, a.end_angle, a.normal,
-            );
+        EntityType::Text(t) => text_visual_corners_2d(t, decode_ctx).and_then(|pts| box_of_4(pts)),
+        EntityType::MText(m) => {
+            mtext_visual_corners_2d(m, decode_ctx).and_then(|pts| box_of_4(pts))
         }
-        EntityType::Ellipse(el) => {
-            return crate::transform::Mat4::IDENTITY.project_ellipse(el)?.bbox();
+        EntityType::AttributeEntity(att) => {
+            attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other)?;
-            let (x, y) = cad_kernel::transform::ocs_to_wcs_2d(
+            let (x, y) = world.apply_ocs_xy(
                 ins.normal,
                 ins.insert_point.x,
                 ins.insert_point.y,
                 ins.insert_point.z,
             );
             let b = (x, y, x, y);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
-        EntityType::Solid(s) => {
-            let pts = [
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
-            ];
-            return aabb_of_4(&pts);
+            is_finite_box(b).then_some(b)
         }
         EntityType::Shape(shp) => {
             let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
@@ -1075,8 +1005,7 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
                 shp.insertion_point.z,
             );
             let r = (shp.size.abs() * 0.5).max(1e-4);
-            let b = (wx - r, wy - r, wx + r, wy + r);
-            return if is_finite_box(b) { Some(b) } else { None };
+            transform_raw_box((wx - r, wy - r, wx + r, wy + r))
         }
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
@@ -1091,33 +1020,37 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
                     xmax = xmax.max(v.x);
                     ymax = ymax.max(v.y);
                 }
-                let b = (xmin, ymin, xmax, ymax);
-                return if is_finite_box(b) { Some(b) } else { None };
+                transform_raw_box((xmin, ymin, xmax, ymax))
+            } else {
+                None
             }
-            return None;
         }
-        EntityType::Tolerance(tol) => {
-            let b = (
-                tol.insertion_point.x,
-                tol.insertion_point.y,
-                tol.insertion_point.x,
-                tol.insertion_point.y,
-            );
-            return if is_finite_box(b) { Some(b) } else { None };
+        EntityType::Tolerance(tol) => transform_raw_box((
+            tol.insertion_point.x,
+            tol.insertion_point.y,
+            tol.insertion_point.x,
+            tol.insertion_point.y,
+        )),
+        EntityType::Hatch(h) => {
+            // MPolygon hatch variant (standard Hatch is already handled by `exact_insert_leaf_bbox_mat4`).
+            let plane = hatch_plane(h, world);
+            point_bounds(
+                hatch_boundary_loops(&h.paths, &plane, usize::MAX)
+                    .into_iter()
+                    .flatten()
+                    .map(|[x, y]| (x, y)),
+            )
         }
-        EntityType::AttributeEntity(att) => {
-            return attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| aabb_of_4(&pts));
-        }
-        EntityType::LwPolyline(lp) => return bulge_poly_bounds(
-            lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-            lp.is_closed, lp.normal, lp.elevation, &crate::transform::Mat4::IDENTITY,
+        EntityType::Polyline3D(p) if !is_identity_world => point_bounds(
+            p.vertices
+                .iter()
+                .map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
         ),
-        EntityType::Polyline2D(pl) => return bulge_poly_bounds(
-            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-            pl.flags.is_closed(), pl.normal, pl.elevation, &crate::transform::Mat4::IDENTITY,
+        EntityType::Polyline(p) if !is_identity_world => point_bounds(
+            p.vertices
+                .iter()
+                .map(|v| world.apply_xy(v.location.x, v.location.y)),
         ),
-        EntityType::Hatch(h) => return point_bounds(hatch_boundary_points_2d(h)),
-        EntityType::Spline(sp) => return spline_bbox(sp, crate::transform::Mat4::IDENTITY),
         EntityType::Solid3D(_)
         | EntityType::Region(_)
         | EntityType::Surface(_)
@@ -1146,49 +1079,62 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
                     }
                 }
             }
-            let b = (xmin, ymin, xmax, ymax);
-            return if any && is_finite_box(b) { Some(b) } else { None };
+            if any {
+                transform_raw_box((xmin, ymin, xmax, ymax))
+            } else {
+                None
+            }
         }
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
                 if let Some(b) = dec.bbox_2d() {
-                    if is_finite_box(b) {
-                        return Some(b);
+                    if let Some(xb) = transform_raw_box(b) {
+                        return Some(xb);
                     }
                 }
             }
             if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx) {
                 if !pf.is_placeholder {
                     if let Some(((x0, y0), (x1, y1))) = pf.bounds {
-                        let b = (x0, y0, x1, y1);
                         let is_zero = x0.abs() < 1e-12
                             && y0.abs() < 1e-12
                             && x1.abs() < 1e-12
                             && y1.abs() < 1e-12;
-                        if !is_zero && is_finite_box(b) {
-                            return Some(b);
+                        if !is_zero {
+                            if let Some(xb) = transform_raw_box((x0, y0, x1, y1)) {
+                                return Some(xb);
+                            }
                         }
                     }
                 }
             }
-            return None;
+            None
         }
-        _ => {}
+        _ => {
+            // Preserves existing `e.bounding_box()` + `is_zero` semantics (including `3DFACE`).
+            let bb = e.bounding_box();
+            let is_zero = bb.min.x.abs() < 1e-12
+                && bb.min.y.abs() < 1e-12
+                && bb.max.x.abs() < 1e-12
+                && bb.max.y.abs() < 1e-12;
+            if is_zero {
+                return None;
+            }
+            transform_raw_box((bb.min.x, bb.min.y, bb.max.x, bb.max.y))
+        }
     }
-    let bb = e.bounding_box();
-    let is_zero = bb.min.x.abs() < 1e-12
-        && bb.min.y.abs() < 1e-12
-        && bb.max.x.abs() < 1e-12
-        && bb.max.y.abs() < 1e-12;
-    if is_zero {
-        return None;
-    }
-    let b = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
-    if is_finite_box(b) {
-        Some(b)
-    } else {
-        None
-    }
+}
+
+#[cfg(test)]
+pub(crate) fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
+    entity_raw_bbox_2d_with_ctx(e, &crate::decode_ctx::DocDecodeCtx::default_western())
+}
+
+pub(crate) fn entity_raw_bbox_2d_with_ctx(
+    e: &EntityType,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<(f64, f64, f64, f64)> {
+    leaf_entity_bbox_mat4(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx)
 }
 
 pub(crate) fn dimension_bbox_points_2d(
@@ -1726,7 +1672,7 @@ pub(crate) fn expand_insert_boxes_rec(
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     parent_layer: &str,
-    parent_mat: [f64; 6], // [a, b, c, d, tx, ty]
+    parent_mat: cad_kernel::KernelMat2D,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -1748,13 +1694,11 @@ pub(crate) fn expand_insert_boxes_rec(
         None,
         cad_kernel::MAX_MINSERT_DIM,
     );
-    let [pa, pb, pc, pd, ptx, pty] = parent_mat;
     stack.push(ins.block_name.clone());
     for cell in corner_cells {
-        let cur = cad_kernel::compose_mat2d(parent_mat, cell.mat4.to_affine2d());
+        let cur = parent_mat.mul(&cell.mat2d());
         let xform = |lx: f64, ly: f64| -> (f64, f64) {
-            let wx = cur[0] * lx + cur[1] * ly + cur[4];
-            let wy = cur[2] * lx + cur[3] * ly + cur[5];
+            let (wx, wy) = cur.apply(lx, ly);
             if do_rot {
                 rot_xy(wx, wy, cos_a, sin_a)
             } else {
@@ -1863,8 +1807,7 @@ pub(crate) fn expand_insert_boxes_rec(
             let mut xmax = f64::NEG_INFINITY;
             let mut ymax = f64::NEG_INFINITY;
             for (cx, cy) in corners {
-                let wx = pa * cx + pb * cy + ptx;
-                let wy = pc * cx + pd * cy + pty;
+                let (wx, wy) = parent_mat.apply(cx, cy);
                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 xmin = xmin.min(rx);
                 ymin = ymin.min(ry);
@@ -1897,7 +1840,7 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
         ins,
         layer_states,
         "",
-        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        cad_kernel::KernelMat2D::identity(),
         cos_a,
         sin_a,
         do_rot,
@@ -1905,16 +1848,6 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
         &mut stack,
         out,
     );
-}
-
-// The native multi-leader bounds only include control points. Include the
-// displayed text as visual extents, never as additional leader vertices.
-#[allow(dead_code)]
-pub(crate) fn leader_text_box(
-    ml: &acadrust::entities::MultiLeader,
-    text: &str,
-) -> Option<[(f64, f64); 4]> {
-    cad_kernel::entity_geom::leader::leader_text_box(ml, text)
 }
 
 pub(crate) fn entity_bbox_rotated(
@@ -1954,8 +1887,7 @@ pub(crate) fn annotated_entity_bbox(
             Some([(l, b), (r, b), (r, t), (l, t)])
         }
     };
-    let mat = [anno.a, anno.b, anno.c, anno.d, anno.tx, anno.ty];
-    visual_corners_aabb_xf(corners, Some(mat), do_rot, cos_a, sin_a)
+    visual_corners_aabb_xf(corners, Some(*anno), do_rot, cos_a, sin_a)
         .map(|[l, b, r, t]| (l, b, r, t))
 }
 
@@ -2003,37 +1935,31 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
     };
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let rot_mat = if do_rot {
+        crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0])
+    } else {
+        crate::transform::Mat4::IDENTITY
+    };
     match e {
-        EntityType::Text(t) => {
-            return text_visual_corners_2d(t, &decode_ctx).and_then(|pts| box_of_pts(&pts));
-        }
-        EntityType::MText(m) => {
-            return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
-        }
         EntityType::MultiLeader(ml) => {
-            return crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
-                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]));
+            crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
+                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
         }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);
-            return box_of_pts(&pts);
+            box_of_pts(&pts)
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other)?;
             // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
             // eliminates cascaded rotated-AABB 41.4% bloat on sheared/rotated circles & geometry (`V6-08`),
             // falling back to cached block AABBs only for giant blocks.
-            let base_rot = if do_rot {
-                crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a))
-            } else {
-                crate::transform::Mat4::IDENTITY
-            };
             let mut visited_leaf_budget = 2048usize;
             let mut exact_stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
             match exact_insert_bbox_mat4_with_clips(
                 doc,
                 ins,
-                &base_rot,
+                &rot_mat,
                 layer_states,
                 xclip_index,
                 &[],
@@ -2052,7 +1978,7 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
                         .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
                 })
                 .copied();
-            return transform_insert_local_box_rotated_with_layers(
+            transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
                 blk_box_opt,
@@ -2061,65 +1987,10 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
                 cos_a,
                 sin_a,
                 do_rot,
-            );
+            )
         }
-        EntityType::Line(l) if do_rot => {
-            return box_of_pts(&[(l.start.x, l.start.y), (l.end.x, l.end.y)]);
-        }
-        EntityType::LwPolyline(lp) if do_rot => {
-            return bulge_poly_bounds(
-                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                lp.is_closed, lp.normal, lp.elevation,
-                &crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)),
-            );
-        }
-        EntityType::Polyline2D(p) if do_rot => {
-            return bulge_poly_bounds(
-                p.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                p.flags.is_closed(), p.normal, p.elevation,
-                &crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)),
-            );
-        }
-        EntityType::Polyline3D(p) if do_rot => {
-            let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
-            return box_of_pts(&pts);
-        }
-        EntityType::Polyline(p) if do_rot => {
-            let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.location.x, v.location.y)).collect();
-            return box_of_pts(&pts);
-        }
-        EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) if do_rot => {
-            let m = crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0]);
-            return match e {
-                EntityType::Circle(c) => m.transform_circle_bbox_xy(c.center, c.radius, c.normal),
-                EntityType::Arc(a) => m.transform_arc_bbox_xy(a.center, a.radius, a.start_angle, a.end_angle, a.normal),
-                EntityType::Ellipse(el) => m.project_ellipse(el)?.bbox(),
-                _ => unreachable!(),
-            };
-        }
-        EntityType::Hatch(h) if do_rot => {
-            return point_bounds(hatch_boundary_points_2d(h).map(|(x, y)| apply_r(x, y)));
-        }
-        EntityType::Spline(sp) if do_rot => {
-            return spline_bbox(sp, crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)));
-        }
-        EntityType::Solid(s) if do_rot => {
-            let pts = [
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
-                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
-            ];
-            return box_of_pts(&pts);
-        }
-        _ => {}
+        _ => leaf_entity_bbox_mat4(e, &rot_mat, !do_rot, &decode_ctx),
     }
-
-    let raw = entity_raw_bbox_2d_with_ctx(e, &decode_ctx)?;
-    if !do_rot {
-        return Some(raw);
-    }
-    box_of_pts(&[(raw.0, raw.1), (raw.2, raw.1), (raw.2, raw.3), (raw.0, raw.3)])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2522,21 +2393,6 @@ pub(crate) enum ExactInsertBbox {
     Fallback,
 }
 
-// A local XY bbox cannot frame mesh vertices when a block matrix mixes Z into XY.
-fn tilted_mesh_bbox(e: &EntityType, world: &crate::transform::Mat4) -> Option<(f64, f64, f64, f64)> {
-    let project = |p: &acadrust::types::Vector3| world.apply_xyz_xy(p.x, p.y, p.z);
-    match e {
-        EntityType::Mesh(mesh) => point_bounds(mesh.vertices.iter().map(project)),
-        EntityType::PolyfaceMesh(mesh) => {
-            point_bounds(mesh.vertices.iter().map(|p| project(&p.location)))
-        }
-        EntityType::PolygonMesh(mesh) => {
-            point_bounds(mesh.vertices.iter().map(|p| project(&p.location)))
-        }
-        _ => None,
-    }
-}
-
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_insert_bbox_mat4_with_clips(
@@ -2684,54 +2540,6 @@ pub(crate) fn exact_insert_bbox_mat4_with_clips(
                         }
                     }
                 }
-                EntityType::Circle(ci) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
-                        push_clipped_box!(b, &cell_clips);
-                    }
-                }
-                EntityType::Arc(ar) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(b) = cell_m.transform_arc_bbox_xy(
-                        ar.center,
-                        ar.radius,
-                        ar.start_angle,
-                        ar.end_angle,
-                        ar.normal,
-                    ) {
-                        push_clipped_box!(b, &cell_clips);
-                    }
-                }
-                EntityType::Ellipse(el) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(b) = cell_m.transform_ellipse_bbox_xy(
-                        el.center,
-                        el.major_axis,
-                        el.minor_axis_ratio,
-                        el.normal,
-                        el.start_parameter,
-                        el.end_parameter,
-                    ) {
-                        push_clipped_box!(b, &cell_clips);
-                    }
-                }
-                EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    let plane = hatch_plane(hatch, &cell_m);
-                    let mut hx0 = f64::INFINITY;
-                    let mut hy0 = f64::INFINITY;
-                    let mut hx1 = f64::NEG_INFINITY;
-                    let mut hy1 = f64::NEG_INFINITY;
-                    for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
-                        if x.is_finite() && y.is_finite() {
-                            hx0 = hx0.min(x);
-                            hy0 = hy0.min(y);
-                            hx1 = hx1.max(x);
-                            hy1 = hy1.max(y);
-                        }
-                    }
-                    push_clipped_box!((hx0, hy0, hx1, hy1), &cell_clips);
-                }
                 EntityType::Line(l) => {
                     *leaf_budget = leaf_budget.saturating_sub(1);
                     let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
@@ -2744,65 +2552,23 @@ pub(crate) fn exact_insert_bbox_mat4_with_clips(
                         push_raw_box!(sb);
                     }
                 }
-                EntityType::LwPolyline(pl) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(b) = bulge_poly_bounds(
-                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                        pl.is_closed, pl.normal, pl.elevation, &cell_m,
-                    ) {
-                        push_clipped_box!(b, &cell_clips);
-                    }
-                }
-                EntityType::Polyline2D(pl) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(b) = bulge_poly_bounds(
-                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                        pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
-                    ) {
-                        push_clipped_box!(b, &cell_clips);
-                    }
-                }
-                EntityType::Mesh(_) | EntityType::PolyfaceMesh(_) | EntityType::PolygonMesh(_)
-                    if crate::fidelity_ext::mesh_projection_uses_z(&cell_m) =>
-                {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(bounds) = tilted_mesh_bbox(e, &cell_m) {
-                        push_clipped_box!(bounds, &cell_clips);
-                    }
-                }
-                EntityType::Spline(sp) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(bounds) = spline_bbox(sp, cell_m) {
-                        push_clipped_box!(bounds, &cell_clips);
-                    }
-                }
                 EntityType::Point(p) => {
                     *leaf_budget = leaf_budget.saturating_sub(1);
                     let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
                     push_clipped_xy!(wx, wy, &cell_clips);
                 }
-                EntityType::Solid(s) => {
-                    *leaf_budget = leaf_budget.saturating_sub(1);
-                    let mut sx0 = f64::INFINITY;
-                    let mut sy0 = f64::INFINITY;
-                    let mut sx1 = f64::NEG_INFINITY;
-                    let mut sy1 = f64::NEG_INFINITY;
-                    for c in [s.first_corner, s.second_corner, s.third_corner, s.fourth_corner] {
-                        let (wx, wy) = cell_m.apply_ocs_xy(s.normal, c.x, c.y, c.z);
-                        if wx.is_finite() && wy.is_finite() {
-                            sx0 = sx0.min(wx);
-                            sy0 = sy0.min(wy);
-                            sx1 = sx1.max(wx);
-                            sy1 = sy1.max(wy);
-                        }
-                    }
-                    push_clipped_box!((sx0, sy0, sx1, sy1), &cell_clips);
-                }
                 _ => {
-                    // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
-                    // so block_bboxes path handles full visual corners & layer visibility.
-                    stack.pop();
-                    return ExactInsertBbox::Fallback;
+                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m) {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        if let Some(b) = bb_opt {
+                            push_clipped_box!(b, &cell_clips);
+                        }
+                    } else {
+                        // Fall back cleanly on complex entities (TEXT, TABLE, DIMENSION, 3DSOLID, etc.)
+                        // so block_bboxes path handles full visual corners & layer visibility.
+                        stack.pop();
+                        return ExactInsertBbox::Fallback;
+                    }
                 }
             }
         }
@@ -2918,7 +2684,7 @@ pub struct TextItem {
 
 pub(crate) fn visual_corners_aabb_xf(
     corners: Option<[(f64, f64); 4]>,
-    mat: Option<[f64; 6]>,
+    mat: Option<cad_kernel::KernelMat2D>,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
@@ -2930,7 +2696,7 @@ pub(crate) fn visual_corners_aabb_xf(
     let mut y1 = f64::NEG_INFINITY;
     for (px, py) in pts {
         let (wx, wy) = if let Some(m) = mat {
-            (m[0] * px + m[1] * py + m[4], m[2] * px + m[3] * py + m[5])
+            m.apply(px, py)
         } else {
             (px, py)
         };
@@ -2946,5 +2712,117 @@ pub(crate) fn visual_corners_aabb_xf(
         Some([x0, y0, x1, y1])
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod leaf_bbox_tests {
+    use super::*;
+    use acadrust::entities::{Face3D, InvisibleEdgeFlags, Line};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+
+    #[test]
+    fn degenerate_origin_line_filtered_in_large_coord_block() {
+        let degen = EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        assert!(
+            entity_raw_bbox_2d(&degen).is_none(),
+            "degenerate (0,0)-(0,0) LINE must be filtered under identity world"
+        );
+
+        let non_origin_pt_line =
+            EntityType::Line(Line::from_coords(500_000.0, 200_000.0, 0.0, 500_000.0, 200_000.0, 0.0));
+        assert_eq!(
+            entity_raw_bbox_2d(&non_origin_pt_line),
+            Some((500_000.0, 200_000.0, 500_000.0, 200_000.0))
+        );
+
+        // Inside a large-coordinate block definition, a stray (0,0)-(0,0) LINE must NOT pull
+        // the computed block bbox back to the origin.
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("LARGE_COORD_BLK");
+        let h_degen = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+            .expect("add degen line");
+        let h_real = doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                500_000.0, 200_000.0, 0.0, 500_120.0, 200_080.0, 0.0,
+            )))
+            .expect("add real line");
+        br.entity_handles.push(h_degen);
+        br.entity_handles.push(h_real);
+        doc.block_records.add(br).expect("add block record");
+
+        let layer_states = build_layer_states(&doc);
+        let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+        let bb = blk_bboxes
+            .get("LARGE_COORD_BLK")
+            .copied()
+            .expect("block bbox computed");
+        assert!((bb.0 - 500_000.0).abs() < 1e-9, "xmin pulled toward origin: {bb:?}");
+        assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
+        assert!((bb.2 - 500_120.0).abs() < 1e-9);
+        assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn face3d_invisible_edges_preserves_bounding_box_semantics() {
+        let mut face = Face3D::new(
+            Vector3::new(10.0, 20.0, 0.0),
+            Vector3::new(40.0, 20.0, 0.0),
+            Vector3::new(40.0, 50.0, 0.0),
+            Vector3::new(10.0, 50.0, 0.0),
+        );
+        face.invisible_edges = InvisibleEdgeFlags::from_bits(0x0F);
+        let ent = EntityType::Face3D(face);
+        let bb = entity_raw_bbox_2d(&ent).expect("3DFACE bbox preserved");
+        assert_eq!(bb, (10.0, 20.0, 40.0, 50.0));
+
+        let zero_face = Face3D::new(Vector3::ZERO, Vector3::ZERO, Vector3::ZERO, Vector3::ZERO);
+        assert!(entity_raw_bbox_2d(&EntityType::Face3D(zero_face)).is_none());
+    }
+
+    #[test]
+    fn kernel_mat2d_affine_matches_visual_corners_aabb_xf() {
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (0.0, 4.0)];
+        let theta = 30.0_f64.to_radians();
+        let (s, c) = theta.sin_cos();
+        let mat = cad_kernel::KernelMat2D {
+            a: 2.0 * c,
+            b: -2.0 * s,
+            c: 2.0 * s,
+            d: 2.0 * c,
+            tx: 100.0,
+            ty: -50.0,
+        };
+        let got = visual_corners_aabb_xf(Some(corners), Some(mat), false, 1.0, 0.0)
+            .expect("transformed aabb");
+        let mut ex0 = f64::INFINITY;
+        let mut ey0 = f64::INFINITY;
+        let mut ex1 = f64::NEG_INFINITY;
+        let mut ey1 = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            let (wx, wy) = mat.apply(x, y);
+            ex0 = ex0.min(wx);
+            ey0 = ey0.min(wy);
+            ex1 = ex1.max(wx);
+            ey1 = ey1.max(wy);
+        }
+        assert!((got[0] - ex0).abs() < 1e-12);
+        assert!((got[1] - ey0).abs() < 1e-12);
+        assert!((got[2] - ex1).abs() < 1e-12);
+        assert!((got[3] - ey1).abs() < 1e-12);
+
+        // Cross-check leaf_entity_bbox_mat4 on a rotated LINE against analytic Mat4 projection.
+        let ln = EntityType::Line(Line::from_coords(10.0, 20.0, 0.0, 30.0, 50.0, 0.0));
+        let m4 = mat.embedded();
+        let ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let bb = leaf_entity_bbox_mat4(&ln, &m4, false, &ctx).expect("line bbox");
+        let (p0x, p0y) = mat.apply(10.0, 20.0);
+        let (p1x, p1y) = mat.apply(30.0, 50.0);
+        assert!((bb.0 - p0x.min(p1x)).abs() < 1e-12);
+        assert!((bb.1 - p0y.min(p1y)).abs() < 1e-12);
+        assert!((bb.2 - p0x.max(p1x)).abs() < 1e-12);
+        assert!((bb.3 - p0y.max(p1y)).abs() < 1e-12);
     }
 }

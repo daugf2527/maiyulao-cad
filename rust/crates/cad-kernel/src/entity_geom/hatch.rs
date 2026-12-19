@@ -6,11 +6,159 @@
 //! so downstream consumers can reliably reconstruct hatches without confusing disjoint
 //! regions with holes.
 
+use crate::curves::{display_arc_steps, eval_hatch_spline_edge_2d, visit_placed_bulge_poly};
 use crate::geom2d::{contour_signed_area, point_in_polygon};
 use crate::mat2d::effective_bulge;
-use crate::transform::Mat4;
-use acadrust::entities::{BoundaryEdge, Hatch, HatchPatternType, HatchStyleType};
+use crate::transform::{positive_sweep, Mat4};
+use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchPatternType, HatchStyleType};
 use serde::Serialize;
+
+/// Project only after applying the full block placement. Boundary coordinates
+/// and pattern origins share the same object plane.
+pub fn hatch_plane(h: &Hatch, world: &Mat4) -> Mat4 {
+    let axes = Mat4::from_ocs_arbitrary_axis(h.normal);
+    let placed = if h.is_mpolygon {
+        let offset = h.mpolygon_x_direction;
+        world.mul(&Mat4::translation(offset.x, offset.y, 0.0))
+    } else {
+        *world
+    };
+    placed.mul(&axes).mul(&Mat4::translation(0.0, 0.0, h.elevation))
+}
+
+/// Build an OCS `kurbo::Arc` from a circular or elliptic `HATCH` boundary edge.
+///
+/// The reader has already converted ellipse angles to parameters in radians.
+pub fn hatch_arc(edge: &BoundaryEdge) -> Option<kurbo::Arc> {
+    let (center, rx, ry, rotation, start, end, ccw) = match edge {
+        BoundaryEdge::CircularArc(e) => (
+            e.center,
+            e.radius.abs(),
+            e.radius.abs(),
+            0.0,
+            e.start_angle,
+            e.end_angle,
+            e.counter_clockwise,
+        ),
+        BoundaryEdge::EllipticArc(e) => {
+            let axis = e.major_axis_endpoint;
+            let r = axis.x.hypot(axis.y);
+            (
+                e.center,
+                r,
+                r * e.minor_axis_ratio.abs(),
+                axis.y.atan2(axis.x),
+                e.start_angle,
+                e.end_angle,
+                e.counter_clockwise,
+            )
+        }
+        _ => return None,
+    };
+    if !rx.is_finite() || rx <= 1e-12 || !ry.is_finite() || !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    let sweep = positive_sweep(start, end)?;
+    let sign = if ccw { 1.0 } else { -1.0 };
+    Some(kurbo::Arc::new(
+        (center.x, center.y),
+        (rx, ry),
+        sign * start,
+        sign * sweep,
+        rotation,
+    ))
+}
+
+/// Project up to `limit` non-degenerate `HATCH` boundary paths into 2D scene loops.
+pub fn hatch_boundary_loops(
+    paths: &[BoundaryPath],
+    plane: &Mat4,
+    limit: usize,
+) -> Vec<Vec<[f64; 2]>> {
+    project_hatch_loops(paths, plane, limit, |_, n| n, |_| {})
+}
+
+/// Project `HATCH` boundary paths into 2D scene loops with customizable arc refinement
+/// and accepted-path index callback.
+pub fn project_hatch_loops(
+    paths: &[BoundaryPath],
+    plane: &Mat4,
+    limit: usize,
+    steps: impl Fn(f64, usize) -> usize,
+    mut accepted: impl FnMut(usize),
+) -> Vec<Vec<[f64; 2]>> {
+    use kurbo::ParamCurve;
+
+    let mut loops = Vec::with_capacity(paths.len().min(limit));
+    for (index, path) in paths.iter().enumerate() {
+        if loops.len() >= limit {
+            break;
+        }
+        let mut path_pts: Vec<[f64; 2]> = Vec::new();
+        let mut push_ocs = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                let (wx, wy) = plane.apply_xy(x, y);
+                if wx.is_finite() && wy.is_finite() {
+                    path_pts.push([wx, wy]);
+                }
+            }
+        };
+        for edge in &path.edges {
+            match edge {
+                BoundaryEdge::Polyline(hp) => {
+                    visit_placed_bulge_poly(
+                        hp.vertices.iter().map(|v| ([v.x, v.y], v.z)),
+                        hp.is_closed,
+                        plane,
+                        |angle, r| steps(angle, display_arc_steps(angle, r)),
+                        |[x, y]| push_ocs(x, y),
+                    );
+                }
+                BoundaryEdge::Line(l) => {
+                    push_ocs(l.start.x, l.start.y);
+                    push_ocs(l.end.x, l.end.y);
+                }
+                BoundaryEdge::CircularArc(_) | BoundaryEdge::EllipticArc(_) => {
+                    let Some(arc) = hatch_arc(edge) else {
+                        continue;
+                    };
+                    let angle = arc.sweep_angle.abs();
+                    let n = steps(angle, ((angle * 8.0).ceil() as usize).clamp(4, 32));
+                    for i in 0..=n {
+                        let p = arc.eval(i as f64 / n as f64);
+                        push_ocs(p.x, p.y);
+                    }
+                }
+                BoundaryEdge::Spline(sp) => {
+                    for (sx, sy) in eval_hatch_spline_edge_2d(sp) {
+                        push_ocs(sx, sy);
+                    }
+                }
+            }
+        }
+        if path_pts.is_empty() {
+            continue;
+        }
+        // Skip degenerate zero-extent boundary loops anywhere in coordinate space
+        // (translation- and rotation-invariant; avoids ODA DXF zero-extent island artifacts).
+        let mut px0 = f64::INFINITY;
+        let mut py0 = f64::INFINITY;
+        let mut px1 = f64::NEG_INFINITY;
+        let mut py1 = f64::NEG_INFINITY;
+        for &[x, y] in &path_pts {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+        if (px1 - px0).abs() <= 1e-15 && (py1 - py0).abs() <= 1e-15 {
+            continue;
+        }
+        accepted(index);
+        loops.push(path_pts);
+    }
+    loops
+}
 
 /// Pattern fill metadata for a `HATCH` entity.
 #[derive(Debug, Clone, Serialize)]

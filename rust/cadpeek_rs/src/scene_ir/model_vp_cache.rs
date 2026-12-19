@@ -1060,13 +1060,13 @@ pub(crate) fn transform_scene_entity_similarity(
             if let Some(ref mut metric) = hp.metric {
                 if is_scale {
                     metric.sampled *= s2;
-                    metric.xy[0] *= s;
-                    metric.xy[1] *= s;
-                    metric.xy[2] *= s;
-                    metric.xy[3] *= s;
+                    metric.xy.a *= s;
+                    metric.xy.b *= s;
+                    metric.xy.c *= s;
+                    metric.xy.d *= s;
                 }
-                metric.xy[4] = metric.xy[4] * s + tx;
-                metric.xy[5] = metric.xy[5] * s + ty;
+                metric.xy.tx = metric.xy.tx * s + tx;
+                metric.xy.ty = metric.xy.ty * s + ty;
             }
         }
         if let Some(ref mut hg) = ent.hatch {

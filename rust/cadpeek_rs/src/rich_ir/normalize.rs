@@ -633,10 +633,9 @@ fn xref_insert_attrib_only_bbox(
         0.0,
         false,
     )?;
-    let mat = [anno.a, anno.b, anno.c, anno.d, anno.tx, anno.ty];
     crate::geometry_core::visual_corners_aabb_xf(
         Some([(l, b), (r, b), (r, t), (l, t)]),
-        Some(mat),
+        Some(*anno),
         do_rot,
         cos_a,
         sin_a,
@@ -1406,9 +1405,8 @@ impl<'a> RichBuildCtx<'a> {
     ) {
         if self.decode_rasters {
             const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
-            let m6 = [mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty];
             if let Some(spec) =
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, m6, alpha_u8)
+                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
             {
                 let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
                     cached.clone()
@@ -2543,7 +2541,7 @@ impl<'a> RichBuildCtx<'a> {
             return;
         }
         let world = visit.world_mat;
-        let mat = SceneMat2D::from(visit.mat2d);
+        let mat = visit.mat2d;
         let eff_layer_states: &HashMap<String, LayerState> = if self.vp_layer_overrides.is_empty() {
             &self.layer_states
         } else {
@@ -2635,7 +2633,7 @@ impl<'a> RichBuildCtx<'a> {
             self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
             return;
         }
-        let mat = SceneMat2D::from(visit.mat2d);
+        let mat = visit.mat2d;
         let mat_scale = mat.scale_est().max(1e-9);
         let (wf, eff_h) = resolve_style_wf_h(
             &self.text_styles,
@@ -5552,7 +5550,6 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
         _space: &str,
     ) -> Option<cad_kernel::mat2d::KernelMat2D> {
         crate::scene_ir::evaluate_entity_annotative_mat2d(doc, entity, self.current_anno_scale())
-            .map(|m| m.as_kernel())
     }
 
     fn resolve_xclip(

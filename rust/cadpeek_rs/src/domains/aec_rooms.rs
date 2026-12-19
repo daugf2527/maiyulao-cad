@@ -734,7 +734,7 @@ fn extract_rooms_on_layers_with_budget(
         pack: Option<&cad_plugin_api::RulePack>,
         vis_ly: &str,
         in_opening_block: bool,
-        mat: [f64; 6],
+        mat: cad_kernel::KernelMat2D,
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
@@ -762,8 +762,7 @@ fn extract_rooms_on_layers_with_budget(
             return in_opening_block;
         }
         let xform = |x: f64, y: f64| -> [f64; 2] {
-            let wx = mat[0] * x + mat[1] * y + mat[4];
-            let wy = mat[2] * x + mat[3] * y + mat[5];
+            let (wx, wy) = mat.apply(x, y);
             if do_rot {
                 let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
                 [rx, ry]
@@ -771,7 +770,7 @@ fn extract_rooms_on_layers_with_budget(
                 [wx, wy]
             }
         };
-        let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
+        let scale_mag = mat.scale_est().max(1e-9);
         let common = e.common();
         let sem_layer = pack.and_then(|p| {
             crate::rule_pack_ctx::resolve_semantic_layer(
@@ -1015,7 +1014,7 @@ fn extract_rooms_on_layers_with_budget(
                 pack,
                 eff_ly,
                 in_opening_block,
-                mat4.to_affine2d(),
+                cad_kernel::KernelMat2D::projected(*mat4),
                 do_rot,
                 cos_a,
                 sin_a,

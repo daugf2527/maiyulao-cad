@@ -353,10 +353,9 @@ pub fn extract_arrow_attributions_from_doc(
                 if depth == 0 {
                     return;
                 }
-                let cur = mat4.to_affine2d();
+                let cur = cad_kernel::KernelMat2D::projected(*mat4);
                 let xf_pt = |x: f64, y: f64| -> [f64; 2] {
-                    let wx = cur[0] * x + cur[1] * y + cur[4];
-                    let wy = cur[2] * x + cur[3] * y + cur[5];
+                    let (wx, wy) = cur.apply(x, y);
                     if do_rot {
                         let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
                         [rx, ry]
@@ -364,14 +363,14 @@ pub fn extract_arrow_attributions_from_doc(
                         [wx, wy]
                     }
                 };
-                let col_x = cur[0].hypot(cur[2]);
-                let col_y = cur[1].hypot(cur[3]);
-                let det = cur[0] * cur[3] - cur[1] * cur[2];
+                let col_x = cur.a.hypot(cur.c);
+                let col_y = cur.b.hypot(cur.d);
+                let det = cur.det();
                 let uniform_pos = col_x > 1e-9
                     && col_y > 1e-9
                     && (col_x - col_y).abs() <= 1e-3 * col_x.max(col_y)
                     && det > 0.0;
-                let mat_rot = cur[2].atan2(cur[0]);
+                let mat_rot = cur.rotation_rad();
                 match be {
                     EntityType::Line(ln) => {
                         let a = xf_pt(ln.start.x, ln.start.y);

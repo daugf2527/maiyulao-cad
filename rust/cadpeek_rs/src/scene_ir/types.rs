@@ -18,7 +18,7 @@ pub(super) struct HatchMetric {
     pub(super) sampled: f64,
     pub(super) method: &'static str,
     pub(super) fallback: Option<&'static str>,
-    pub(super) xy: [f64; 6],
+    pub(super) xy: SceneMat2D,
 }
 
 pub(super) fn measure_hatch(
@@ -42,8 +42,7 @@ pub(super) fn measure_hatch(
         h, plane, &rings, &indices,
     ));
     let (points, mut paths) = pack_hatch(rings, h.style);
-    let xy = plane.to_affine2d();
-    let [a, b, c, d, _, _] = xy;
+    let xy = SceneMat2D::projected(*plane);
     // Kurbo's Arc::area covers a full ellipse, irrespective of sweep.
     let whole = match h.paths.as_slice() {
         [path] if path.edges.len() == 1 && indices.len() == 1 =>
@@ -51,7 +50,7 @@ pub(super) fn measure_hatch(
         _ => None,
     };
     let (area, method, fallback) = if let Some(arc) = whole {
-        (arc.area() * (a * d - b * c).abs(), "kurbo_full_conic", None)
+        (arc.area() * xy.det().abs(), "kurbo_full_conic", None)
     } else if extra.get() == 0 {
         (sampled, "i_overlay_i64", None)
     } else if points.len().saturating_add(extra.get()) > MAX_OVERLAY_CONIC_POINTS {
