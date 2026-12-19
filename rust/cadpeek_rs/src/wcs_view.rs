@@ -17,7 +17,8 @@ use acadrust::Vector3;
 use crate::geometry_core::{
     attrib_anchor_wcs, dimension_text_middle_wcs, ocs_arc_point_wcs, ocs_arc_wcs_angles_xy,
 };
-use cad_kernel::transform::ocs_to_wcs_2d;
+use cad_kernel::curves::ArcStepPolicy;
+use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
 
 /// WCS-normalized circular arc view.
 #[derive(Debug, Clone, Copy)]
@@ -132,47 +133,37 @@ pub fn arc_wcs(a: &Arc) -> WcsArc {
     }
 }
 
-/// Sample an `ARC` directly in WCS via exact OCS→WCS evaluation (handles 3D tilted normals).
+/// Sample an `ARC` directly in WCS via single-matrix `Mat4::IDENTITY.project_circle`
+/// (handles 3D tilted normals and full-circle sweeps with O(1) OCS matrix construction).
 pub fn sample_arc_wcs(a: &Arc, min_steps: usize, max_steps: usize) -> Vec<[f64; 2]> {
-    let r = a.radius.abs();
-    let mut sweep = (a.end_angle - a.start_angle).rem_euclid(TAU);
-    if sweep <= 1e-9 {
-        sweep = TAU;
-    }
-    let n = ((sweep.to_degrees() / 15.0).ceil() as usize).clamp(min_steps.max(1), max_steps.max(1));
-    let mut pts = Vec::with_capacity(n + 1);
-    for k in 0..=n {
-        let ang = a.start_angle + sweep * (k as f64) / (n as f64);
-        let (px, py) = ocs_arc_point_wcs(a.normal, a.center, r, ang);
-        pts.push([px, py]);
-    }
-    pts
+    let (start, end) = if (a.end_angle - a.start_angle).rem_euclid(TAU) <= 1e-9 {
+        (a.start_angle, a.start_angle + TAU)
+    } else {
+        (a.start_angle, a.end_angle)
+    };
+    let Some(arc) = Mat4::IDENTITY.project_circle(a.center, a.radius, a.normal, start, end) else {
+        return Vec::new();
+    };
+    let lo = min_steps.max(1);
+    let hi = max_steps.max(lo);
+    let policy = ArcStepPolicy::MaxAngle {
+        rad: std::f64::consts::PI / 12.0,
+        min: lo,
+        max: hi,
+    };
+    arc.sample(policy, true)
 }
 
-/// Project an `ARC` into a WCS polyline via `curves::project_bulge_poly`.
+/// Project an `ARC` into a WCS polyline via `Mat4::IDENTITY.project_circle`
+/// (immune to `tan(sweep / 4)` singularities as `sweep -> TAU` and full-circle arcs).
 pub fn project_arc_poly_wcs(a: &Arc, steps: impl Fn(f64, f64) -> usize) -> Vec<[f64; 2]> {
-    let sweep = (a.end_angle - a.start_angle).rem_euclid(TAU);
-    if sweep <= 0.0 {
+    let Some(arc) =
+        Mat4::IDENTITY.project_circle(a.center, a.radius, a.normal, a.start_angle, a.end_angle)
+    else {
         return Vec::new();
-    }
-    let end = |angle: f64| {
-        [
-            a.center.x + a.radius * angle.cos(),
-            a.center.y + a.radius * angle.sin(),
-        ]
     };
-    let vertices = [
-        (end(a.start_angle), (sweep * 0.25).tan()),
-        (end(a.end_angle), 0.0),
-    ];
-    crate::curves::project_bulge_poly(
-        vertices.into_iter(),
-        false,
-        a.center.z,
-        a.normal,
-        steps,
-        |p| Some([p.x, p.y]),
-    )
+    let n = steps(arc.sweep.abs(), a.radius.abs()).max(1);
+    arc.sample_with_steps(n, true)
 }
 
 /// Convert `LWPOLYLINE` vertices from OCS to WCS 2D points.
@@ -210,4 +201,71 @@ pub fn solid_corners_wcs(so: &Solid) -> [[f64; 2]; 4] {
 /// Extract `LEADER` vertices (WCS per DXF spec).
 pub fn leader_vertices_wcs(ld: &Leader) -> Vec<[f64; 2]> {
     ld.vertices.iter().map(|v| [v.x, v.y]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b1_project_arc_poly_wcs_survives_near_full_and_full_circle_without_tan_singularity() {
+        for &(label, start_deg, end_deg) in &[
+            ("near_full_359_99", 0.0_f64, 359.99_f64),
+            ("near_full_359_9999", 10.0, 369.9999),
+            ("exact_full_360", 0.0, 360.0),
+            ("shifted_full_20_380", 20.0, 380.0),
+        ] {
+            let mut arc = Arc::new();
+            arc.center = Vector3::new(100.0, -50.0, 0.0);
+            arc.radius = 25.0;
+            arc.start_angle = start_deg.to_radians();
+            arc.end_angle = end_deg.to_radians();
+
+            let pts = project_arc_poly_wcs(&arc, |sweep, _| ((sweep / 0.1).ceil() as usize).clamp(4, 128));
+            assert!(
+                pts.len() >= 60,
+                "{label}: expected full tessellation, got {} points",
+                pts.len()
+            );
+            for p in &pts {
+                assert!(p[0].is_finite() && p[1].is_finite(), "{label}: non-finite {p:?}");
+                let r = (p[0] - 100.0).hypot(p[1] + 50.0);
+                assert!(
+                    (r - 25.0).abs() < 1e-9,
+                    "{label}: point {p:?} drifted off circle (r={r})"
+                );
+            }
+            // Span must cover all four quadrants around center (100, -50)
+            let xmin = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let xmax = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let ymin = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let ymax = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            assert!(xmin < 76.0 && xmax > 124.0 && ymin < -74.0 && ymax > -26.0, "{label}: dropped arc bbox=({xmin},{ymin},{xmax},{ymax})");
+        }
+    }
+
+    #[test]
+    fn b1_sample_arc_wcs_handles_flipped_and_tilted_normals_and_degenerate_full_circle() {
+        let mut flipped = Arc::new();
+        flipped.normal = Vector3::new(0.0, 0.0, -1.0);
+        flipped.center = Vector3::new(10.0, 20.0, 5.0);
+        flipped.radius = 8.0;
+        flipped.start_angle = 0.0;
+        flipped.end_angle = std::f64::consts::FRAC_PI_2;
+
+        let pts = sample_arc_wcs(&flipped, 4, 24);
+        assert_eq!(pts.len(), 7); // 90 / 15 = 6 steps -> 7 points
+        // Under -Z normal, OCS (10+8, 20) -> WCS (-18, 20) and OCS (10, 20+8) -> WCS (-10, 28)
+        assert!((pts[0][0] - (-18.0)).abs() < 1e-9 && (pts[0][1] - 20.0).abs() < 1e-9);
+        assert!((pts[6][0] - (-10.0)).abs() < 1e-9 && (pts[6][1] - 28.0).abs() < 1e-9);
+
+        // Degenerate start == end treated as full circle in sample_arc_wcs
+        let mut full = Arc::new();
+        full.center = Vector3::new(0.0, 0.0, 0.0);
+        full.radius = 10.0;
+        full.start_angle = 0.0;
+        full.end_angle = 0.0;
+        let full_pts = sample_arc_wcs(&full, 4, 24);
+        assert_eq!(full_pts.len(), 25);
+    }
 }

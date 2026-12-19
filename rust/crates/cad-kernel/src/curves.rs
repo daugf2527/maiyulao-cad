@@ -19,6 +19,18 @@
 use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
+pub mod bulge;
+pub mod policy;
+pub mod shallow;
+
+pub use bulge::{
+    append_bulge_arc_pts, bulge_arc, bulge_poly_bbox_xy, display_arc_steps, drawable_bulge_arc,
+    emit_bulge_arc_interior, placed_bulge_arc, project_bulge_poly, tessellate_ocs_bulge_poly,
+    viewport_bulge_poly, visit_bulge_poly, visit_bulge_segment, visit_placed_bulge_poly,
+    visit_placed_bulge_poly_policy,
+};
+pub use policy::ArcStepPolicy;
+
 mod crossings;
 mod branches;
 pub use branches::CommonProjection;
@@ -1229,137 +1241,6 @@ fn solve_periodic_second_derivs_3d(h: &[f64], pts: &[Vector3]) -> Vec<Vector3> {
     }
     rhs[m] = rhs[0];
     rhs
-}
-
-/// Convert the signed DXF bulge to a circular arc in object coordinates.
-pub fn bulge_arc(p0: [f64; 2], p1: [f64; 2], bulge: f64) -> Option<kurbo::Arc> {
-    if bulge == 0.0 || !bulge.is_finite() {
-        return None;
-    }
-    let (a, b) = (Point::new(p0[0], p0[1]), Point::new(p1[0], p1[1]));
-    let delta = b - a;
-    let offset = 0.25 * (bulge.recip() - bulge);
-    let center = a.midpoint(b) + kurbo::Vec2::new(-delta.y, delta.x) * offset;
-    let radius = delta.hypot() * 0.25 * (bulge.abs() + bulge.abs().recip());
-    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
-        return None;
-    }
-    Some(kurbo::Arc::new(center, (radius, radius), (a - center).atan2(), 4.0 * bulge.atan(), 0.0))
-}
-
-/// Shared chord cutoff for scene subdivision and drawing. Preserve native
-/// geometry separately when the display chord is too short to tessellate.
-pub fn drawable_bulge_arc(a: [f64; 2], b: [f64; 2], bulge: f64) -> Option<kurbo::Arc> {
-    placed_bulge_arc(a, b, bulge, [1., 0., 0., 1.])
-}
-
-/// Return local geometry. A block can enlarge a sub-threshold chord.
-pub fn placed_bulge_arc(
-    a: [f64; 2], b: [f64; 2], bulge: f64, [xx, xy, yx, yy]: [f64; 4],
-) -> Option<kurbo::Arc> {
-    let d = kurbo::Vec2::new(b[0] - a[0], b[1] - a[1]);
-    if d.hypot2() < 1e-18 {
-        let placed = kurbo::Vec2::new(xx * d.x + xy * d.y, yx * d.x + yy * d.y);
-        if placed.hypot2() < 1e-18 {
-            return None;
-        }
-    }
-    bulge_arc(a, b, bulge)
-}
-
-/// Emit only interior samples and the exact source endpoint.
-pub fn visit_bulge_segment(
-    a: [f64; 2], b: [f64; 2], bulge: f64,
-    steps: impl FnOnce(f64, f64) -> usize, emit: impl FnMut([f64; 2]),
-) {
-    visit_placed_segment(a, b, bulge, [1., 0., 0., 1.], steps, emit);
-}
-
-fn visit_placed_segment(
-    a: [f64; 2], b: [f64; 2], bulge: f64, axes: [f64; 4],
-    steps: impl FnOnce(f64, f64) -> usize, mut emit: impl FnMut([f64; 2]),
-) {
-    if bulge.abs() >= 1e-6 {
-        if let Some(arc) = placed_bulge_arc(a, b, bulge, axes) {
-            let n = steps(arc.sweep_angle.abs(), arc.radii.x);
-            for i in 1..n {
-                let p = arc.eval(i as f64 / n as f64);
-                emit([p.x, p.y]);
-            }
-        }
-    }
-    emit(b);
-}
-
-pub fn display_arc_steps(angle: f64, _: f64) -> usize {
-    ((angle / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 32)
-}
-
-fn viewport_steps(angle: f64, _: f64) -> usize {
-    ((angle / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 36)
-}
-
-pub fn append_bulge_arc_pts(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2], bulge: f64) {
-    visit_bulge_segment(p0, p1, bulge, viewport_steps, |p| pts.push(p));
-}
-
-/// Stream borrowed vertices, including the closing segment when requested.
-pub fn visit_bulge_poly(
-    vertices: impl Iterator<Item = ([f64; 2], f64)>, closed: bool,
-    steps: impl Fn(f64, f64) -> usize, emit: impl FnMut([f64; 2]),
-) {
-    visit_placed_bulge_poly(vertices, closed, &crate::transform::Mat4::IDENTITY, steps, emit);
-}
-
-pub fn visit_placed_bulge_poly(
-    mut vertices: impl Iterator<Item = ([f64; 2], f64)>, closed: bool,
-    plane: &crate::transform::Mat4,
-    steps: impl Fn(f64, f64) -> usize, mut emit: impl FnMut([f64; 2]),
-) {
-    let [a, b, c, d, _, _] = plane.to_affine2d();
-    let Some(first) = vertices.next() else { return };
-    emit(first.0);
-    let mut prev = first;
-    for next in vertices.chain(closed.then_some(first)) {
-        visit_placed_segment(prev.0, next.0, prev.1, [a, b, c, d], &steps, &mut emit);
-        prev = next;
-    }
-}
-
-/// Apply the object transform once per polyline, projecting directly to the output.
-pub fn project_bulge_poly(
-    vertices: impl ExactSizeIterator<Item = ([f64; 2], f64)>, closed: bool,
-    elevation: f64, normal: Vector3, steps: impl Fn(f64, f64) -> usize,
-    mut project: impl FnMut(Vector3) -> Option<[f64; 2]>,
-) -> Vec<[f64; 2]> {
-    if vertices.len() < 2 {
-        return Vec::new();
-    }
-    let mut pts = Vec::with_capacity(vertices.len() + 8);
-    let to_wcs = crate::transform::Mat4::from_ocs_arbitrary_axis(normal);
-    visit_bulge_poly(vertices, closed, steps, |[x, y]| {
-        if let Some(p) = project(to_wcs.transform_point(Vector3::new(x, y, elevation))) {
-            pts.push(p);
-        }
-    });
-    if closed && pts.len() > 2 && pts.first() == pts.last() {
-        pts.pop();
-    }
-    pts
-}
-
-pub fn viewport_bulge_poly(
-    vertices: impl ExactSizeIterator<Item = ([f64; 2], f64)>, closed: bool,
-    elevation: f64, normal: Vector3,
-) -> Vec<[f64; 2]> {
-    project_bulge_poly(vertices, closed, elevation, normal, viewport_steps, |p|
-        (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y]))
-}
-
-pub fn tessellate_ocs_bulge_poly(
-    verts: &[([f64; 2], f64)], closed: bool, elevation: f64, normal: Vector3,
-) -> Vec<[f64; 2]> {
-    viewport_bulge_poly(verts.iter().copied(), closed, elevation, normal)
 }
 
 #[cfg(test)]

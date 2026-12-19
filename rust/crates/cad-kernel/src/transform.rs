@@ -367,8 +367,48 @@ pub struct PlacedConic {
 }
 
 impl PlacedConic {
+    #[inline]
+    pub fn full(&self) -> bool {
+        self.sweep.abs() >= std::f64::consts::TAU
+    }
+
+    #[inline]
+    pub fn radius_est(&self) -> f64 {
+        self.u.length().max(self.v.length())
+    }
+
+    #[inline]
+    pub fn steps(&self, policy: crate::curves::ArcStepPolicy) -> usize {
+        policy.steps(self.sweep.abs(), self.radius_est())
+    }
+
+    #[inline]
     pub fn point(&self, t: f64) -> Vector3 {
         self.center + self.u * t.cos() + self.v * t.sin()
+    }
+
+    /// Iterate 3D points along this conic over `steps.max(1)` angular subdivisions.
+    pub fn samples(&self, steps: usize, include_end: bool) -> impl Iterator<Item = Vector3> + '_ {
+        let n = steps.max(1);
+        (0..n + usize::from(include_end))
+            .map(move |i| self.point(self.start + self.sweep * (i as f64) / (n as f64)))
+    }
+
+    /// Sample this 3D conic using `policy` and project each 3D point via `project`.
+    pub fn sample_projected<T>(
+        &self,
+        policy: crate::curves::ArcStepPolicy,
+        include_end: bool,
+        mut project: impl FnMut(Vector3) -> Option<T>,
+    ) -> Vec<T> {
+        let steps = self.steps(policy);
+        let mut out = Vec::with_capacity(steps + usize::from(include_end));
+        for p in self.samples(steps, include_end) {
+            if let Some(projected) = project(p) {
+                out.push(projected);
+            }
+        }
+        out
     }
 
     pub fn xy(self) -> Option<ProjectedArc> {
@@ -444,10 +484,33 @@ impl ProjectedArc {
          self.center.1 + self.u.1 * c + self.v.1 * s)
     }
 
+    #[inline]
+    pub fn radius_est(&self) -> f64 {
+        self.u.0.hypot(self.u.1).max(self.v.0.hypot(self.v.1))
+    }
+
+    #[inline]
+    pub fn steps(&self, policy: crate::curves::ArcStepPolicy) -> usize {
+        policy.steps(self.sweep.abs(), self.radius_est())
+    }
+
     pub fn samples(&self, steps: usize, include_end: bool) -> impl Iterator<Item = (f64, f64)> + '_ {
         let n = steps.max(1);
         (0..n + usize::from(include_end))
             .map(move |i| self.point(self.start + self.sweep * i as f64 / n as f64))
+    }
+
+    /// Sample this 2D projected conic using `steps.max(1)` angular subdivisions, keeping finite points.
+    pub fn sample_with_steps(&self, steps: usize, include_end: bool) -> Vec<[f64; 2]> {
+        self.samples(steps, include_end)
+            .filter_map(|(x, y)| (x.is_finite() && y.is_finite()).then_some([x, y]))
+            .collect()
+    }
+
+    /// Sample this 2D projected conic according to `policy`, keeping finite points.
+    pub fn sample(&self, policy: crate::curves::ArcStepPolicy, include_end: bool) -> Vec<[f64; 2]> {
+        let steps = self.steps(policy);
+        self.sample_with_steps(steps, include_end)
     }
 
     pub fn bbox(&self) -> Option<(f64, f64, f64, f64)> {

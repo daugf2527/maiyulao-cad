@@ -19,6 +19,7 @@ pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
     CanonicalVisualStyle,
 };
+pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use expander::{

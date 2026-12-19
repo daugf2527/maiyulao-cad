@@ -1105,48 +1105,32 @@ pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64
     if n < 2 {
         return Vec::new();
     }
-    let mut out: Vec<[f64; 2]> = Vec::new();
+    let policy = cad_kernel::curves::ArcStepPolicy::FullCircleDivisions {
+        per_turn: arc_segments,
+        min: 2,
+    };
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(n);
     for i in 0..n {
         let v = outline.vertices[i];
-        out.push([v.x, v.y]);
-        let bulge = v.bulge;
-        if bulge.abs() < 1e-12 {
+        let p0 = [v.x, v.y];
+        out.push(p0);
+        if v.bulge.abs() < 1e-12 {
             continue;
         }
         let w = outline.vertices[(i + 1) % n];
-        let dx = w.x - v.x;
-        let dy = w.y - v.y;
-        let chord = dx.hypot(dy);
-        if chord < 1e-12 {
+        let p1 = [w.x, w.y];
+        if (p1[0] - p0[0]).hypot(p1[1] - p0[1]) < 1e-12 {
             continue;
         }
-        // included angle theta = 4*atan(bulge); sagitta-based centre geometry
-        let theta = 4.0 * bulge.atan();
-        let radius = chord / (2.0 * (theta / 2.0).sin().abs());
-        if !radius.is_finite() || radius <= 0.0 {
-            continue;
-        }
-        // centre: perpendicular to chord at distance h from midpoint,
-        // h = radius*cos(theta/2); side chosen by bulge sign
-        let mx = (v.x + w.x) / 2.0;
-        let my = (v.y + w.y) / 2.0;
-        let h = radius * (theta / 2.0).cos();
-        let (ux, uy) = (dx / chord, dy / chord);
-        // Positive bulge is a counterclockwise arc, so the centre lies on the
-        // LEFT of the chord direction — the perpendicular (-uy, ux) — and the
-        // arc itself passes on the opposite side for a minor sweep. The sign
-        // was verified against the semicircle degenerate case only once; a
-        // non-semicircle arc with unequal endpoint heights exposes a flipped
-        // lateral offset directly, so the regression test below uses one.
-        let side = if bulge > 0.0 { 1.0 } else { -1.0 };
-        let cx = mx + side * h * (-uy);
-        let cy = my + side * h * ux;
-        let a0 = (v.y - cy).atan2(v.x - cx);
-        let sweep = theta;
-        let steps = ((sweep.abs() / std::f64::consts::TAU) * arc_segments as f64).ceil().max(2.0) as usize;
-        for k in 1..steps {
-            let a = a0 + sweep * (k as f64 / steps as f64);
-            out.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+        if let Some(arc) = cad_kernel::curves::bulge_arc(p0, p1, v.bulge) {
+            cad_kernel::curves::emit_bulge_arc_interior(
+                p0,
+                p1,
+                arc,
+                policy,
+                true,
+                |pt| out.push(pt),
+            );
         }
     }
     out
@@ -2212,6 +2196,40 @@ mod tests {
             min_y.abs(),
             sagitta
         );
+    }
+
+    #[test]
+    fn test_tessellate_outline_ultra_shallow_bulge_1e_8_precision() {
+        // Adversarial B3 regression: at bulge = 1e-8 and large world offset, naive
+        // `cy + radius * sin(a)` suffers catastrophic cancellation (`radius ~= 5e9`).
+        // Chord-frame stabilization keeps sagitta accurate to sub-nanometer precision.
+        let ox = 1_000_000.0;
+        let oy = 2_000_000.0;
+        let chord = 200.0;
+        for bulge in [1e-8_f64, -1e-8_f64] {
+            let outline = TchOutline {
+                flags: 0,
+                bit_offset: 0,
+                vertices: vec![
+                    TchOutlineVertex { x: ox, y: oy, bulge },
+                    TchOutlineVertex { x: ox + chord, y: oy, bulge: 0.0 },
+                ],
+            };
+            let pts = tessellate_outline(&outline, 64);
+            assert_eq!(pts.len(), 3, "min=2 divisions emits start, midpoint, end");
+            let mid = pts[1];
+            let expected_dy = -bulge * chord * 0.5;
+            assert!(
+                (mid[0] - (ox + chord * 0.5)).abs() < 1e-9,
+                "midpoint x drift for bulge={bulge}: got {}",
+                mid[0]
+            );
+            assert!(
+                ((mid[1] - oy) - expected_dy).abs() < 1e-10,
+                "midpoint sagitta cancellation for bulge={bulge}: got {}, want {expected_dy}",
+                mid[1] - oy
+            );
+        }
     }
 
 }

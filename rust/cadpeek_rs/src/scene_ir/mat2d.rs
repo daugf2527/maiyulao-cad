@@ -172,18 +172,8 @@ pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_ro
 
 /// Angular sampling for the scene, including the bulge interval iterator.
 #[inline]
-pub(crate) fn adaptive_arc_steps(sweep_abs: f64, _radius: f64) -> usize {
-    const DTHETA: f64 = std::f64::consts::PI / 32.0;
-    if !sweep_abs.is_finite() || sweep_abs <= 0.0 {
-        return 4;
-    }
-    // Angle conversion and subtracting two endpoints near a full turn can put
-    // identical arcs on opposite sides of ceil(). Stabilize only the count.
-    let steps = sweep_abs / DTHETA;
-    let nearest = steps.round();
-    let roundoff = 8.0 * f64::EPSILON * (2.0 * PI / DTHETA);
-    let count = if (steps - nearest).abs() <= roundoff { nearest } else { steps.ceil() };
-    (count as usize).clamp(4, 128)
+pub(crate) fn adaptive_arc_steps(sweep_abs: f64, radius: f64) -> usize {
+    cad_kernel::curves::ArcStepPolicy::SceneDeterministic.steps(sweep_abs, radius)
 }
 
 /// Exact geometric segment of a closed bulge polyline in scene coordinates so polygonal Boolean
@@ -259,28 +249,15 @@ pub(crate) fn append_bulge_arc_world(
         pts.push([p1.0, p1.1]);
         return;
     };
-    let steps = adaptive_arc_steps(theta.abs(), r);
-    if shallow::use_chord(theta) {
-        let local = crate::transform::ProjectedArc {
-            center: (cx, cy), u: (r, 0.), v: (0., r), start, sweep: theta,
-        };
-        let chord = shallow::ChordArc::new(local, [p0.into(), p1.into()]);
-        pts.extend((1..steps).map(|i| chord.sample(i as f64 / steps as f64)));
-        pts.push(p1.into());
-        return;
-    }
-    // Exact 2D rotation recurrence `(rx, ry) -> (rx*cd - ry*sd, rx*sd + ry*cd)`:
-    // replaces `steps` calls to `sin`/`cos` with 1 `sin_cos` + 4 muls per vertex!
-    let (sd, cd) = (theta / (steps as f64)).sin_cos();
-    let mut rx = p0.0 - cx;
-    let mut ry = p0.1 - cy;
-    for _ in 1..steps {
-        let nx = rx * cd - ry * sd;
-        let ny = rx * sd + ry * cd;
-        rx = nx;
-        ry = ny;
-        pts.push([cx + rx, cy + ry]);
-    }
+    let karc = kurbo::Arc::new((cx, cy), (r, r), start, theta, 0.0);
+    cad_kernel::curves::emit_bulge_arc_interior(
+        [p0.0, p0.1],
+        [p1.0, p1.1],
+        karc,
+        cad_kernel::curves::ArcStepPolicy::SceneDeterministic,
+        true,
+        |pt| pts.push(pt),
+    );
     pts.push([p1.0, p1.1]);
 }
 
@@ -345,59 +322,12 @@ pub(crate) fn exact_bulge_poly_bbox_world(
     normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> Option<[f64; 4]> {
-    let n = raw_pts.len();
-    if n == 0 {
-        return None;
-    }
-    let ocs_mir = Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d();
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    let mut include_pt = |x: f64, y: f64| {
-        if x.is_finite() && y.is_finite() {
-            xmin = xmin.min(x);
-            xmax = xmax.max(x);
-            ymin = ymin.min(y);
-            ymax = ymax.max(y);
-        }
-    };
-    for &((x, y), _) in raw_pts {
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, 0.0);
-        let (wx, wy) = mat.apply(ox, oy);
-        include_pt(wx, wy);
-    }
-    let segs = if closed && n >= 2 { n } else { n.saturating_sub(1) };
-    for i in 0..segs {
-        let ((x0, y0), b0) = raw_pts[i];
-        let eff_b = effective_bulge(b0, ocs_mir);
-        if eff_b == 0. {
-            continue;
-        }
-        let ((x1, y1), _) = raw_pts[(i + 1) % n];
-        let p0 = cad_kernel::transform::ocs_to_wcs_2d(normal, x0, y0, 0.0);
-        let p1 = cad_kernel::transform::ocs_to_wcs_2d(normal, x1, y1, 0.0);
-        let Some(arc) = crate::curves::bulge_arc(p0.into(), p1.into(), eff_b) else {
-            continue;
-        };
-        let r = arc.radii.x;
-        let cw = mat.apply(arc.center.x, arc.center.y);
-        let u = (mat.a * r, mat.c * r);
-        let v = (mat.b * r, mat.d * r);
-        let projected = crate::transform::ProjectedArc {
-            center: cw, u, v, start: arc.start_angle, sweep: arc.sweep_angle,
-        };
-        let ends = [mat.apply(p0.0, p0.1).into(), mat.apply(p1.0, p1.1).into()];
-        if let Some(ab) = shallow::bounds(projected, ends) {
-            include_pt(ab[0], ab[1]);
-            include_pt(ab[2], ab[3]);
-        }
-    }
-    if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
-        Some([xmin, ymin, xmax, ymax])
-    } else {
-        None
-    }
+    let plane = mat.embedded().mul(&Mat4::from_ocs_arbitrary_axis(normal));
+    cad_kernel::curves::bulge_poly_bbox_xy(
+        raw_pts.iter().map(|&((x, y), b)| ([x, y], b)),
+        closed,
+        &plane,
+    )
 }
 
 /// Use each connected group's own coordinate origin before evaluating fill.
@@ -457,7 +387,9 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
         for seg in segs.iter() {
             match seg {
                 PolyCurveSeg::Shallow(arc, ends) => {
-                    total += shallow::ChordArc::new(*arc, *ends).length_in_rect(nb);
+                    let metric = ArcMetric::xy(arc.u, arc.v);
+                    total += shallow::ChordArc::new(*arc, *ends)
+                        .length_in_rect_with(nb, |start, sweep| metric.length(start, sweep));
                 }
                 PolyCurveSeg::Arc(arc) => {
                     for (start, sweep) in arc.intervals_in_rect(nb) {
@@ -825,6 +757,35 @@ mod tests {
             let (cx, cy) = a.mul(&b).apply(x, y);
             assert_close(cx, abx, 1e-11, "mul.apply.x");
             assert_close(cy, aby, 1e-11, "mul.apply.y");
+        }
+    }
+
+    #[test]
+    fn tessellate_poly_world_curvatures_align_1_to_1_including_shallow_and_mirrored() {
+        let raw = [
+            ((0.0, 0.0), 1.0),
+            ((10.0, 0.0), 1e-7),
+            ((30.0, 0.0), 0.0),
+            ((30.0, 15.0), -0.5),
+            ((15.0, 15.0), 0.0),
+        ];
+        for (normal, mat) in [
+            (Vector3::UNIT_Z, SceneMat2D::identity()),
+            (Vector3::new(0.0, 0.0, -1.0), SceneMat2D { a: -2.0, b: 0.5, c: 0.0, d: 1.5, tx: 10.0, ty: -5.0 }),
+        ] {
+            let (pts, len, area, curv) = tessellate_poly_world_with_curvatures(&raw, false, normal, &mat);
+            assert!(pts.len() >= 10);
+            assert_eq!(curv.len(), pts.len() - 1, "seg_curvatures must match pts edge count 1:1");
+            assert!(len.is_finite() && len > 0.0);
+            assert_eq!(area, 0.0);
+            let bb = exact_bulge_poly_bbox_world(&raw, false, normal, &mat).expect("exact bbox");
+            for p in &pts {
+                assert!(
+                    p[0] >= bb[0] - 1e-9 && p[0] <= bb[2] + 1e-9
+                        && p[1] >= bb[1] - 1e-9 && p[1] <= bb[3] + 1e-9,
+                    "sampled point {p:?} outside exact bbox {bb:?}"
+                );
+            }
         }
     }
 }

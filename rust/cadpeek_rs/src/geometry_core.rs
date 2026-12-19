@@ -149,35 +149,15 @@ pub fn ocs_arc_wcs_angles_xy(
 /// Include both source endpoints and the extrema of each projected arc.
 /// Transforming the sampled OCS box would overestimate rotated inserts.
 fn bulge_poly_bounds(
-    mut vertices: impl Iterator<Item = ([f64; 2], f64)>,
+    vertices: impl Iterator<Item = ([f64; 2], f64)>,
     closed: bool, normal: acadrust::types::Vector3, elevation: f64,
     parent: &crate::transform::Mat4,
 ) -> Option<(f64, f64, f64, f64)> {
-    let first = vertices.next()?;
-    let m = parent.mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(normal));
-    let point = |[x, y]: [f64; 2]| kurbo::Point::from(m.apply_xyz_xy(x, y, elevation));
-    let p = point(first.0);
-    let mut bounds = kurbo::Rect::from_points(p, p);
-    let mut prev = first;
-    for next in vertices.chain(closed.then_some(first)) {
-        bounds = bounds.union_pt(point(next.0));
-        if let Some(arc) = curves::bulge_arc(prev.0, next.0, prev.1) {
-            let r = arc.radii.x;
-            let projected = crate::transform::ProjectedArc {
-                center: m.apply_xyz_xy(arc.center.x, arc.center.y, elevation),
-                u: (m.0[0] * r, m.0[4] * r),
-                v: (m.0[1] * r, m.0[5] * r),
-                start: arc.start_angle,
-                sweep: arc.sweep_angle,
-            };
-            let ends = [point(prev.0), point(next.0)].map(|p| [p.x, p.y]);
-            if let Some([x0, y0, x1, y1]) = scene_ir::shallow::bounds(projected, ends) {
-                bounds = bounds.union(kurbo::Rect::new(x0, y0, x1, y1));
-            }
-        }
-        prev = next;
-    }
-    let b = (bounds.x0, bounds.y0, bounds.x1, bounds.y1);
+    let plane = parent
+        .mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(normal))
+        .mul(&crate::transform::Mat4::translation(0.0, 0.0, elevation));
+    let [x0, y0, x1, y1] = cad_kernel::curves::bulge_poly_bbox_xy(vertices, closed, &plane)?;
+    let b = (x0, y0, x1, y1);
     is_finite_box(b).then_some(b)
 }
 

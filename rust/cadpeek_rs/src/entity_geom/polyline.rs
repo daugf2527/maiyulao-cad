@@ -134,13 +134,20 @@ pub(crate) fn sample_planar_bulge_world(
 ) -> Vec<[f64; 2]> {
     let mut points = Vec::with_capacity(spec.raw_vertices.len() + 8);
     let plane = &spec.plane;
-    crate::curves::visit_placed_bulge_poly(
+    let policy = cad_kernel::curves::ArcStepPolicy::PixelAdaptive {
+        px_scale,
+        px_per_seg: 3.0,
+        min: 4,
+        max: 48,
+    };
+    cad_kernel::curves::visit_placed_bulge_poly_policy(
         spec.raw_vertices
             .iter()
             .map(|&((x, y), bulge)| ([x, y], bulge)),
         spec.closed,
         plane,
-        |theta, r| ((r * theta * px_scale / 3.0).ceil() as usize).clamp(4, 48),
+        policy,
+        true,
         |[x, y]| {
             let (wx, wy) = plane.apply_xy(x, y);
             points.push([wx, wy]);

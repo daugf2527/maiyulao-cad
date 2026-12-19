@@ -667,24 +667,22 @@ pub fn project_exploded_entity_2d(
             if !ar.radius.is_finite() || ar.radius <= 1e-12 {
                 return Vec::new();
             }
-            let Some(sweep) = cad_kernel::transform::positive_sweep(ar.start_angle, ar.end_angle) else {
+            let Some(conic) = cad_kernel::transform::Mat4::IDENTITY.place_circle(
+                ar.center,
+                ar.radius,
+                ar.normal,
+                ar.start_angle,
+                ar.end_angle,
+            ) else {
                 return Vec::new();
             };
-            let closed = sweep >= std::f64::consts::TAU;
-            let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(ar.normal);
-            let steps = ((sweep / (PI / 24.0)).ceil() as usize).clamp(if closed { 12 } else { 8 }, 72);
-            let end_step = if closed { steps } else { steps + 1 };
-            let pts: Vec<[f64; 2]> = (0..end_step)
-                .filter_map(|i| {
-                    let ang = ar.start_angle + sweep * (i as f64) / (steps as f64);
-                    let local = acadrust::types::Vector3::new(
-                        ar.center.x + ar.radius * ang.cos(),
-                        ar.center.y + ar.radius * ang.sin(),
-                        ar.center.z,
-                    );
-                    project_vec3(cam, ocs_m.transform_point(local))
-                })
-                .collect();
+            let closed = conic.full();
+            let policy = cad_kernel::curves::ArcStepPolicy::MaxAngle {
+                rad: PI / 24.0,
+                min: if closed { 12 } else { 8 },
+                max: 72,
+            };
+            let pts = conic.sample_projected(policy, !closed, |p| project_vec3(cam, p));
             if pts.len() >= if closed { 3 } else { 2 } {
                 vec![(pts, closed)]
             } else {
@@ -695,19 +693,20 @@ pub fn project_exploded_entity_2d(
             if !ci.radius.is_finite() || ci.radius <= 1e-12 {
                 return Vec::new();
             }
-            let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(ci.normal);
-            let steps = 48usize;
-            let pts: Vec<[f64; 2]> = (0..steps)
-                .filter_map(|i| {
-                    let ang = TAU * (i as f64) / (steps as f64);
-                    let local = acadrust::types::Vector3::new(
-                        ci.center.x + ci.radius * ang.cos(),
-                        ci.center.y + ci.radius * ang.sin(),
-                        ci.center.z,
-                    );
-                    project_vec3(cam, ocs_m.transform_point(local))
-                })
-                .collect();
+            let Some(conic) = cad_kernel::transform::Mat4::IDENTITY.place_circle(
+                ci.center,
+                ci.radius,
+                ci.normal,
+                0.0,
+                TAU,
+            ) else {
+                return Vec::new();
+            };
+            let pts = conic.sample_projected(
+                cad_kernel::curves::ArcStepPolicy::Fixed(48),
+                false,
+                |p| project_vec3(cam, p),
+            );
             if pts.len() >= 3 {
                 vec![(pts, true)]
             } else {
@@ -720,38 +719,32 @@ pub fn project_exploded_entity_2d(
             if !a.is_finite() || !b.is_finite() || a <= 1e-12 {
                 return Vec::new();
             }
-            let major_dir = el.major_axis.normalize();
-            let normal = if el.normal.length_squared() > 1e-20 {
-                el.normal.normalize()
+            let end_param = if el.is_full() {
+                el.start_parameter + TAU
             } else {
-                Vector3::UNIT_Z
+                el.end_parameter
             };
-            let minor_dir = normal.cross(&major_dir).normalize();
-            let is_full = el.is_full();
-            let mut sweep = if is_full {
-                TAU
-            } else {
-                el.end_parameter - el.start_parameter
-            };
-            if !is_full && sweep <= 1e-9 {
-                sweep += TAU;
-            }
-            if !sweep.is_finite() {
+            let Some(conic) = cad_kernel::transform::Mat4::IDENTITY.place_ellipse_axes(
+                el.center,
+                el.major_axis,
+                el.minor_axis_ratio,
+                el.normal,
+                el.start_parameter,
+                end_param,
+            ) else {
                 return Vec::new();
-            }
-            let steps = if is_full {
-                48usize
-            } else {
-                ((sweep.abs() / (PI / 24.0)).ceil() as usize).clamp(12, 64)
             };
-            let limit = if is_full { steps } else { steps + 1 };
-            let pts: Vec<[f64; 2]> = (0..limit)
-                .filter_map(|i| {
-                    let t = el.start_parameter + sweep * (i as f64) / (steps as f64);
-                    let pt3 = el.center + major_dir * (a * t.cos()) + minor_dir * (b * t.sin());
-                    project_vec3(cam, pt3)
-                })
-                .collect();
+            let is_full = conic.full();
+            let policy = if is_full {
+                cad_kernel::curves::ArcStepPolicy::Fixed(48)
+            } else {
+                cad_kernel::curves::ArcStepPolicy::MaxAngle {
+                    rad: PI / 24.0,
+                    min: 12,
+                    max: 64,
+                }
+            };
+            let pts = conic.sample_projected(policy, !is_full, |p| project_vec3(cam, p));
             if pts.len() >= 2 {
                 vec![(pts, is_full)]
             } else {
