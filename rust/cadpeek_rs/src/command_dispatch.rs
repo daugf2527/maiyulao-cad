@@ -539,13 +539,15 @@ fn inspect_all_layouts_parts(
         )?;
         let obj_val = format_inspect_typed_value(
             &res,
-            frames.as_ref(),
             res.doc_id.clone(),
-            req.fields,
-            req.full,
-            req.max_texts,
-            req.include_entities,
-            None,
+            &InspectFormatOpts {
+                frames_out: frames.as_ref(),
+                fields: req.fields,
+                full: req.full,
+                max_texts: req.max_texts,
+                include_entities: req.include_entities,
+                native: None,
+            },
             ContextEnvelope::default(),
         );
         if primary_res.is_none() {
