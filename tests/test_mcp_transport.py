@@ -714,6 +714,48 @@ def test_polyline_native_projection_and_highlight(source_call, tmp_path):
         assert source_call("measure", row["source_ref"], drawing=path) == result
 
 
+def test_polyline_source_measure_ignores_zero_chord_bulges(source_call, server, tmp_path):
+    import math
+    import ezdxf
+
+    doc = ezdxf.new("R2018")
+    model = doc.modelspace()
+    duplicate = [(0, 0, 1), (0, 0, 0), (3, 4, 0)]
+    cases = [
+        (model.add_lwpolyline(duplicate, format="xyb"), 5, 2, 0, 0, 1),
+        (model.add_polyline2d(duplicate, format="xyb"), 5, 2, 0, 0, 1),
+        (model.add_lwpolyline([(20, 0, -0.5), (20, 0, 1), (22, 0, 0)],
+                              format="xyb"), math.pi, 2, 1, 0, -0.5),
+        (model.add_lwpolyline([(40, 0, 0), (43, 4, 0), (40, 0, 1)],
+                              format="xyb", close=True), 10, 3, 0, 2, 1),
+        (model.add_lwpolyline([(50, 0, 1), (50, 0, 0)], format="xyb"),
+         0, 1, 0, 0, 1),
+    ]
+    drawing = tmp_path / "zero-chord-bulges.dxf"
+    doc.saveas(drawing)
+    for entity, expected, segments, arcs, duplicate_index, stored_bulge in cases:
+        row, = source_call("query", entity.dxf.handle, drawing=drawing)["entities"]
+        vertices = row["native"]["geometry"]["xy_bulge"]
+        assert vertices[duplicate_index][-1] == stored_bulge
+        assert vertices[duplicate_index][:2] == vertices[(duplicate_index + 1) % len(vertices)][:2]
+
+        selector = row["source_ref"]
+        mcp = source_call("measure", selector, drawing=drawing)
+        cli = json.loads(subprocess.check_output(
+            [server.args[0], "measure", str(drawing), "--source", selector,
+             "--layout", "Model", "--no-rotate", "--json"], env=_server_env({})
+        ))
+        for result in (mcp, cli):
+            assert result["length_xy"] == pytest.approx(expected)
+            assert result["length_3d"] == pytest.approx(expected)
+            assert result["polyline"]["native_length_xy"] == pytest.approx(expected)
+            assert result["polyline"]["segment_count"] == segments
+            assert result["polyline"]["bulge_count"] == arcs
+            for axis in ("xy", "3d"):
+                lo, hi = result["length_bounds"][axis]
+                assert lo - 1e-12 <= expected <= hi + 1e-12
+
+
 def test_short_native_arc_after_scaling(source_call, tmp_path):
     import ezdxf
     import math

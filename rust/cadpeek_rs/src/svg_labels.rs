@@ -16,6 +16,7 @@ use crate::rich_ir::{
 use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -97,35 +98,51 @@ impl SvgViewport {
         let (px, py) = self.to_px_f64(wx, wy);
         (px.clamp(-100_000.0, 100_000.0), py.clamp(-100_000.0, 100_000.0))
     }
+}
 
-    fn clip_rect_for(&self, clips: &[ClipRegion], clip_id: Option<u32>) -> Option<(f64, f64, f64, f64)> {
-        let mut acc: Option<(f64, f64, f64, f64)> = None;
-        for id in crate::rich_ir::clip_chain(clips, clip_id) {
-            let reg = &clips[id as usize];
-            if !reg.inverted && reg.polygon_world.len() >= 3 {
-                let (mut x0, mut y0, mut x1, mut y1) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for p in &reg.polygon_world {
-                    let (px, py) = self.to_svg_px(p[0], p[1]);
-                    if px.is_finite() && py.is_finite() {
-                        x0 = x0.min(px);
-                        y0 = y0.min(py);
-                        x1 = x1.max(px);
-                        y1 = y1.max(py);
-                    }
-                }
-                if x0 <= x1 && y0 <= y1 {
-                    let w = self.width as f64;
-                    let h = self.height as f64;
-                    let r = (x0.clamp(0.0, w), y0.clamp(0.0, h), x1.clamp(0.0, w), y1.clamp(0.0, h));
-                    acc = Some(match acc {
-                        Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
-                        None => r,
-                    });
-                }
+struct LabelClipper<'a> {
+    vp: &'a SvgViewport,
+    regions: &'a [ClipRegion],
+    projected: Vec<OnceCell<Vec<(f64, f64)>>>,
+}
+
+impl<'a> LabelClipper<'a> {
+    fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
+        Self {
+            vp,
+            regions,
+            projected: (0..regions.len()).map(|_| OnceCell::new()).collect(),
+        }
+    }
+
+    /// Intersect the estimated text box with each positive clip polygon, not with
+    /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
+    /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
+    fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
+            let reg = &self.regions[id as usize];
+            if reg.inverted || reg.polygon_world.len() < 3 {
+                continue;
+            }
+            let polygon = self.projected[id as usize].get_or_init(|| {
+                reg.polygon_world
+                    .iter()
+                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                    .collect()
+            });
+            let intersection = crate::render::intersect_polygon_rect_f64(polygon, bbox);
+            if intersection.len() < 3 {
+                return None;
+            }
+            bbox = intersection.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            );
+            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
+                return None;
             }
         }
-        acc
+        Some(bbox)
     }
 }
 
@@ -441,7 +458,8 @@ impl<'a> LabelMeasurer<'a> {
         anchor_world: [f64; 2],
         screen_box: (f64, f64, f64, f64),
         height_world: f64,
-        clip_rect_px: Option<(f64, f64, f64, f64)>,
+        clipper: &LabelClipper<'_>,
+        clip_id: Option<u32>,
     ) -> Option<PixelLabelItem> {
         if text.is_empty() {
             return None;
@@ -455,20 +473,15 @@ impl<'a> LabelMeasurer<'a> {
         if raw_x1 < 0.0 || raw_x0 > wf || raw_y1 < 0.0 || raw_y0 > hf {
             return None;
         }
-        let (mut px0, mut py0, mut px1, mut py1) = (raw_x0, raw_y0, raw_x1, raw_y1);
-        if let Some((cx0, cy0, cx1, cy1)) = clip_rect_px {
-            if px1 < cx0 || px0 > cx1 || py1 < cy0 || py0 > cy1 {
-                return None;
-            }
-            px0 = px0.max(cx0);
-            py0 = py0.max(cy0);
-            px1 = px1.min(cx1);
-            py1 = py1.min(cy1);
-        }
-        px0 = px0.clamp(0.0, wf);
-        py0 = py0.clamp(0.0, hf);
-        px1 = px1.clamp(0.0, wf);
-        py1 = py1.clamp(0.0, hf);
+        let [px0, py0, px1, py1] = clipper.clipped_bounds(
+            [
+                raw_x0.clamp(0.0, wf),
+                raw_y0.clamp(0.0, hf),
+                raw_x1.clamp(0.0, wf),
+                raw_y1.clamp(0.0, hf),
+            ],
+            clip_id,
+        )?;
         if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
             return None;
         }
@@ -773,16 +786,15 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
         box_acc: (f64, f64, f64, f64),
     }
 
+    let clipper = LabelClipper::new(&vp, &ir.clips);
     let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.visible_texts);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
     let flush_group = |pending: Option<(u32, PendingGroup)>,
                        measurer: &LabelMeasurer<'_>,
-                       clips: &[ClipRegion],
                        out: &mut Vec<PixelLabelItem>| {
         if let Some((_, g)) = pending {
             if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
-                let clip_rect = measurer.vp.clip_rect_for(clips, g.clip_id);
                 if let Some(item) = measurer.build_item(
                     g.text,
                     g.etype,
@@ -791,7 +803,8 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
                     g.anchor_world,
                     g.box_acc,
                     g.height_world,
-                    clip_rect,
+                    &clipper,
+                    g.clip_id,
                 ) {
                     out.push(item);
                 }
@@ -828,7 +841,7 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
         }
 
         if active_group.as_ref().map(|(gid, _)| *gid) != *label_group {
-            flush_group(active_group.take(), &measurer, &ir.clips, &mut raw_items);
+            flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
         let Some(sb) = measurer.measure_line_screen_bbox(
@@ -875,7 +888,6 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
                 ));
             }
         } else {
-            let clip_rect = vp.clip_rect_for(&ir.clips, *clip_id);
             if let Some(item) = measurer.build_item(
                 text.clone(),
                 etype,
@@ -884,13 +896,14 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
                 *anchor_world,
                 sb,
                 *height_world,
-                clip_rect,
+                &clipper,
+                *clip_id,
             ) {
                 raw_items.push(item);
             }
         }
     }
-    flush_group(active_group.take(), &measurer, &ir.clips, &mut raw_items);
+    flush_group(active_group.take(), &measurer, &mut raw_items);
 
     // Deduplicate identical overlapping labels (within 0.5 px)
     let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());

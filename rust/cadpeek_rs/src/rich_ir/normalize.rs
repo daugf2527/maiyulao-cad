@@ -1934,6 +1934,64 @@ impl<'a> RichBuildCtx<'a> {
             }
             return emitted;
         }
+        if let Some(chain) = dec.dimension_chain() {
+            // Geometry and labels come fully converted from the shared builder
+            // on the decoded entity; this path only maps them into rich
+            // primitives, transforming coordinates into world space.
+            let n = chain.dimline.len();
+            if n >= 2 {
+                let to_world = |p: [f64; 2]| {
+                    let (wx, wy) = mat.apply(p[0], p[1]);
+                    [wx, wy]
+                };
+                let mut push_line = |a: [f64; 2], b: [f64; 2]| {
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![to_world(a), to_world(b)],
+                        closed: false,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                };
+                push_line(chain.dimline[0], chain.dimline[n - 1]);
+                for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                    push_line(*m, *d);
+                }
+                // Paper-standard dimension text height scaled by the drawing's
+                // dimension scale, the same rule native dimensions follow.
+                let height_world = 3.0 * self.doc.header.dim_scale.max(1.0) * mat.scale_est();
+                let dir = dec.direction_rad.unwrap_or(0.0);
+                for (mid, content) in &chain.labels {
+                    let (wx, wy) = mat.apply(mid[0], mid[1]);
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                        crate::rich_ir::PositionedTextData {
+                            text: content.clone(),
+                            anchor_world: [wx, wy],
+                            height_world,
+                            width_factor: 0.85,
+                            rotation_rad: dir,
+                            align_x: 0.5,
+                            align_y: -0.2,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "TEXT",
+                            handle: Some(dec.handle.clone()),
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: style_id,
+                            clip_id,
+                        },
+                    )));
+                }
+                return true;
+            }
+        }
         let Some(shape) = dec.outline() else {
             self.skip_entity(e, "missing_custom_geometry");
             return false;

@@ -57,9 +57,9 @@ def _hermetic_env() -> dict[str, str]:
     }
 
 
-def _audit_raw(set_dir: Path) -> str:
+def _audit_raw(set_dir: Path, *args: str) -> str:
     proc = subprocess.run(
-        [_cad_bin(), "audit", str(set_dir), "--json"],
+        [_cad_bin(), "audit", str(set_dir), "--json", *args],
         capture_output=True,
         text=True,
         env=_hermetic_env(),
@@ -69,8 +69,8 @@ def _audit_raw(set_dir: Path) -> str:
     return proc.stdout
 
 
-def _audit(set_dir: Path) -> dict:
-    return json.loads(_audit_raw(set_dir))
+def _audit(set_dir: Path, *args: str) -> dict:
+    return json.loads(_audit_raw(set_dir, *args))
 
 
 def _build(out_dir: Path, variant: str) -> dict:
@@ -134,6 +134,35 @@ def test_clean_set_has_no_findings(tmp_path: Path) -> None:
     assert pc["dangling_refs"] == []
     assert pc["coverage"]["index_found"] is True
 
+
+
+@pytest.mark.parametrize("cap", [3, 4])
+@pytest.mark.parametrize("variant", ["clean", "positive"])
+def test_member_cap_makes_project_absence_unknown(tmp_path: Path, cap: int, variant: str) -> None:
+    set_dir = tmp_path / variant
+    _build(set_dir, variant)
+    full = _audit(set_dir)["project_consistency"]
+    assert _audit(set_dir, "--max-files", "5")["project_consistency"] == full
+    result = _audit(set_dir, "--max-files", str(cap))
+    assert result["members_total"] == 5
+    assert result["members_checked"] == cap
+    assert f"max_files_truncated(limit={cap},total=5)" in result["degraded_reasons"]
+
+    pc = result["project_consistency"]
+    assert pc["coverage"]["index_found"] is True
+    assert pc["coverage"]["sheets_total"] == cap
+    assert pc["coverage"]["references_total"] == full["coverage"]["references_total"]
+    assert pc["dangling_refs"] == []
+    assert {(item["check"], item["reason"]) for item in pc["not_evaluated"]} == {
+        ("catalog_membership", "member_scan_truncated"),
+        ("dangling_references", "member_scan_truncated"),
+    }
+    expected = set()
+    if variant == "positive":
+        expected.add(("index_title_mismatch", "A-102"))
+        if cap == 4:
+            expected.add(("titleblock_field_values_differ", "project"))
+    assert {(f["code"], _finding_subject(f)) for f in pc["findings"]} == expected
 
 def _digests(set_dir: Path) -> dict[str, str]:
     return {

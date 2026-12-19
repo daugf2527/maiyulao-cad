@@ -58,12 +58,104 @@ pub struct TarchDecodedEntity {
     /// class layout and point ordering have been validated against network connectivity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f64; 2]>,
+    /// Dimension-run direction in radians (TCH_DIMENSION2). Together with the
+    /// anchor in `start` and `measurements`, this fully describes the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_rad: Option<f64>,
+    /// Signed distance from the measured line to the dimension line; positive is
+    /// to the left of the direction the run advances (the format's own convention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimline_offset: Option<f64>,
+    /// Ordered measured segment lengths of a dimension run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<f64>,
+}
+
+/// Fully converted geometry of a decoded dimension run: the measured chain,
+/// the dimension line parallel to it at the signed offset, and one formatted
+/// label per segment positioned at its dimension-line midpoint. Single source
+/// of truth shared by every consumer (enabler primitive synthesis, rich-IR
+/// normalization, bounding boxes) so the conversion semantics live exactly
+/// once, next to the fields they interpret.
+#[derive(Debug, Clone)]
+pub struct DimensionChainGeometry {
+    /// Measured points, advancing from the anchor along the run direction.
+    pub measured: Vec<[f64; 2]>,
+    /// Dimension-line points, one per measured point, offset across the
+    /// direction (positive offset to the left of the run direction).
+    pub dimline: Vec<[f64; 2]>,
+    /// (midpoint on the dimension line, label text) per segment, in order.
+    pub labels: Vec<([f64; 2], String)>,
+}
+
+/// Format a measured segment length the way dimension text reads: integral
+/// values without decimals, fractional values with their significant digits
+/// (trailing zeros trimmed) so no precision is silently rounded away.
+pub fn format_dimension_label(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-6 && value.abs() < 9.0e15 {
+        return format!("{}", value.round() as i64);
+    }
+    let mut s = format!("{value:.2}");
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
 }
 
 impl TarchDecodedEntity {
     pub(crate) fn outline(&self) -> Option<CustomOutline> {
         crate::ensure_domain_hooks_registered();
         CUSTOM_OUTLINE.get()?(self)
+    }
+
+    /// Convert a decoded dimension run into its display geometry, following the
+    /// format's documented semantics: measured points advance from the anchor
+    /// along the direction by each segment, and the dimension line parallels
+    /// the measured line at the signed offset (positive left of the run).
+    pub fn dimension_chain(&self) -> Option<DimensionChainGeometry> {
+        if self.measurements.is_empty() {
+            return None;
+        }
+        let anchor = self.start?;
+        let dir = self.direction_rad?;
+        let offset = self.dimline_offset?;
+        if !(dir.is_finite() && offset.is_finite()) {
+            return None;
+        }
+        let (cos, sin) = (dir.cos(), dir.sin());
+        let mut measured: Vec<[f64; 2]> = vec![anchor];
+        let mut cur = anchor;
+        for seg in &self.measurements {
+            if !seg.is_finite() {
+                return None;
+            }
+            cur = [cur[0] + seg * cos, cur[1] + seg * sin];
+            measured.push(cur);
+        }
+        let dimline: Vec<[f64; 2]> = measured
+            .iter()
+            .map(|m| [m[0] - offset * sin, m[1] + offset * cos])
+            .collect();
+        let labels = self
+            .measurements
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                let mid = [
+                    (dimline[i][0] + dimline[i + 1][0]) / 2.0,
+                    (dimline[i][1] + dimline[i + 1][1]) / 2.0,
+                ];
+                (mid, format_dimension_label(*seg))
+            })
+            .collect();
+        Some(DimensionChainGeometry {
+            measured,
+            dimline,
+            labels,
+        })
     }
 
     /// Parameters and anchors decoded from DXF are already in drawing units.
@@ -84,6 +176,13 @@ impl TarchDecodedEntity {
         // to the frame even when the entity has no proxy graphics or outline;
         // otherwise auto-framing crops leader lines that reach past the text box.
         fold(&self.points);
+        // Dimension runs draw their dimension line parallel to the measured
+        // chain at the signed offset — both extents feed the frame, otherwise
+        // auto-framing crops any dimension line reaching past other content.
+        if let Some(chain) = self.dimension_chain() {
+            fold(&chain.measured);
+            fold(&chain.dimline);
+        }
         acc
     }
 
@@ -456,4 +555,67 @@ pub(crate) fn tolerance_display(ctx: &crate::decode_ctx::DocDecodeCtx, raw: &str
         )
     };
     txt.trim().to_string()
+}
+
+#[cfg(test)]
+mod dimension_chain_tests {
+    use super::*;
+
+    fn dimension_entity() -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: "1".to_string(),
+            dxf_class: "TCH_DIMENSION2".to_string(),
+            kind: TarchEntityKind::Dimension,
+            layer: "DIM".to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: Some([1000.0, 2000.0]),
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            properties: Default::default(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: Some(0.0),
+            dimline_offset: Some(-500.0),
+            measurements: vec![1350.0, 1189.74],
+        }
+    }
+
+    #[test]
+    fn test_dimension_chain_geometry_conversion() {
+        let chain = dimension_entity().dimension_chain().expect("chain converts");
+        // Direction zero advances along +x; negative offset places the
+        // dimension line at y - 500 (right of the run).
+        assert_eq!(chain.measured.len(), 3);
+        assert_eq!(chain.measured[2], [1000.0 + 1350.0 + 1189.74, 2000.0]);
+        assert!((chain.dimline[0][1] - (2000.0 - 500.0)).abs() < 1e-9);
+        assert_eq!(chain.labels.len(), 2);
+        assert_eq!(chain.labels[0].1, "1350");
+        assert_eq!(chain.labels[1].1, "1189.74");
+        // Label midpoint sits on the dimension line midway through segment two.
+        let expect_x = (chain.dimline[1][0] + chain.dimline[2][0]) / 2.0;
+        assert!((chain.labels[1].0[0] - expect_x).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_dimension_chain_feeds_bbox() {
+        let ent = dimension_entity();
+        let (x0, y0, x1, y1) = ent.bbox_2d().expect("bbox exists");
+        assert!(x0 <= 1000.0 && y0 <= 1500.0);
+        assert!(x1 >= 1000.0 + 1350.0 + 1189.74 && y1 >= 2000.0);
+    }
+
+    #[test]
+    fn test_format_dimension_label_precision() {
+        assert_eq!(format_dimension_label(1350.0), "1350");
+        assert_eq!(format_dimension_label(1189.74), "1189.74");
+        assert_eq!(format_dimension_label(0.45), "0.45");
+        assert_eq!(format_dimension_label(2500.50), "2500.5");
+    }
 }

@@ -421,6 +421,10 @@ pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, Strin
 fn audit_root_value(result: &ProjectAuditResult) -> Value {
     let graph = &result.graph;
     let (consistency, unavailable_reason) = match &result.facts {
+        Some(facts) if result.members_checked < result.members_total => (
+            json!(crate::domains::project_consistency::check_truncated_members(facts)),
+            Value::Null,
+        ),
         Some(facts) => (json!(crate::domains::project_consistency::check(facts)), Value::Null),
         None => (Value::Null, json!("disabled")),
     };

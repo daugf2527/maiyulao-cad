@@ -1170,9 +1170,13 @@ pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64
 ///
 /// Overlap artifacts reuse chain values at shifted bit windows, so they never
 /// participate in exact end==start adjacency — chain contiguity is the noise
-/// gate for both families. Coverage boundary: only axis-aligned runs decode
-/// today; diagonal (45°) runs are dropped rather than risked, because junk
-/// diagonals are the dominant artifact shape.
+/// gate for both families. Diagonal runs are accepted when the chain carries
+/// one consistent elevation and no vertex ordinate collides with the pipe's
+/// elevation values: re-windowed overlap artifacts rotate stored ordinates
+/// through triple slots, so an elevation value appearing as a horizontal
+/// ordinate is the structural signature of a rotated artifact. Family B keeps
+/// the axis-sharing requirement on its end candidate because its artifact
+/// density proved higher in corpus validation.
 pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2]>> {
     let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
         .iter()
@@ -1180,6 +1184,35 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
         .collect();
     seq.sort_by_key(|t| t.0);
     let same_xy = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+
+    // Collision evidence uses only z values seen in at least two triples:
+    // genuine elevations repeat across duplicated copies or consistent chains,
+    // while overlap noise lands in the z slot once. A one-off noise z must not
+    // exclude genuine vertices whose ordinate happens to share its value.
+    // Zero is excluded: it is the compressed-zero elevation most pipes carry,
+    // and a pipe legitimately touching the x=0 or y=0 axis must not collide
+    // with it. Non-finite scan noise is excluded as well.
+    let repeated_z: Vec<f64> = {
+        let mut zs: Vec<f64> = seq
+            .iter()
+            .map(|t| t.3)
+            .filter(|z| z.is_finite() && z.abs() > 1e-9)
+            .collect();
+        zs.sort_by(f64::total_cmp);
+        let mut out: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < zs.len() {
+            let mut j = i + 1;
+            while j < zs.len() && (zs[j] - zs[i]).abs() < 1e-9 {
+                j += 1;
+            }
+            if j - i >= 2 && !out.iter().any(|v| (*v - zs[i]).abs() < 1e-9) {
+                out.push(zs[i]);
+            }
+            i = j;
+        }
+        out
+    };
 
     // Adjacency index: triples keyed by start bit, so chaining costs O(N)
     // lookups instead of a pairwise scan.
@@ -1236,11 +1269,26 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
             }
         }
         if verts.len() >= 2 {
-            let axis_ok = verts
+            let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
+            // The collision gate applies only to chains with a diagonal
+            // segment. A fully rectilinear chain decodes on axis sharing and
+            // elevation consistency alone — as it did before diagonal runs
+            // were accepted — so it cannot regress where a gridline ordinate
+            // numerically equals a pipe elevation (both are exact multiples
+            // of a few hundred millimetres near the origin). Diagonal chains
+            // are where the re-windowed overlap artifacts live: an elevation
+            // value reappearing as a horizontal ordinate is the signature of
+            // such a rotation, so those chains keep the gate.
+            let rectilinear = verts
                 .windows(2)
                 .all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6);
-            let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
-            if axis_ok && z_consistent && verts.len() > best.len() {
+            let rotated = !rectilinear
+                && verts.iter().any(|v| {
+                    repeated_z
+                        .iter()
+                        .any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
+                });
+            if z_consistent && !rotated && verts.len() > best.len() {
                 best = verts;
             }
         }
@@ -1284,12 +1332,29 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     // run's end skipped in favour of an axis-sharing artifact — stays documented
     // until the class layout is mapped exactly.
     let end_xy = start_xy.and_then(|s| {
-        seq.iter()
+        // Axis-aligned candidates in bit order. A non-colliding candidate is
+        // preferred, but when every candidate collides the first is kept
+        // anyway: the segment is axis-aligned by construction, and an end on
+        // a gridline ordinate that numerically equals the pipe elevation is
+        // legitimate — collision evidence must not regress segments this
+        // fallback decoded before the diagonal-run gate existed.
+        let mut candidates = seq
+            .iter()
             .filter(|t| t.0 > start_end_bit)
             .filter(|t| {
                 !same_xy(t.2, s) && ((t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6)
             })
-            .min_by_key(|t| t.0)
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|t| t.0);
+        let collides = |xy: [f64; 2]| {
+            repeated_z
+                .iter()
+                .any(|z| (xy[0] - z).abs() < 1e-6 || (xy[1] - z).abs() < 1e-6)
+        };
+        candidates
+            .iter()
+            .find(|t| !collides(t.2))
+            .or_else(|| candidates.first())
             .map(|t| t.2)
     });
     match (start_xy, end_xy) {
@@ -1315,9 +1380,274 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
     }
 }
 
+/// A TCH_DIMENSION2 measurement run decoded from the inline-generation layout.
+///
+/// Layout validated against the pre-2007 object generation found across every
+/// corpus drawing (container-independent: the same layout appears in AC1018 and
+/// AC1021 files, distinguished from the trailing-stream generation by an empty
+/// string stream — these objects write their numbers inline as bit doubles):
+///
+/// - bit 300: anchor X as a `BitDouble` (uncompressed in practice)
+/// - bit 366: anchor Y as a `BitDouble`
+/// - bit 434: run direction in radians as a `BitDouble` (compressed forms occur
+///   for exact 0.0/1.0, so it must be read as a bit double, never raw)
+/// - bit 153: dimension-line offset as a `BitDouble`
+/// - bit 576: consecutive uncompressed bit doubles, one per measured segment,
+///   ending at the first compressed (two-bit) value
+///
+/// The anchor assignment is validated by mirrored object pairs in the corpus:
+/// two objects whose measurement sequences are exact reverses carry opposite
+/// directions (pi/2 vs 3pi/2) and anchor-Y values differing by exactly the
+/// measurement total, so bit 366 is the along-run coordinate for vertical runs
+/// and bit 300 the perpendicular one — an absolute (x, y) anchor.
+pub struct TchDimension2Run {
+    pub anchor: [f64; 2],
+    pub direction: f64,
+    pub dimline_offset: f64,
+    pub segments: Vec<f64>,
+}
+
+/// Most segments a single dimension object may carry: a guard against
+/// misaligned reads, mirroring the reference implementation's cap.
+const DIMENSION2_MAX_SEGMENTS: usize = 64;
+
+pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
+    let mut xr = TchBitReader::new(data, 300);
+    let x = xr.read_bit_double()?;
+    let mut yr = TchBitReader::new(data, 366);
+    let y = yr.read_bit_double()?;
+    let mut dr = TchBitReader::new(data, 434);
+    let direction = dr.read_bit_double()?;
+    let mut offr = TchBitReader::new(data, 153);
+    let dimline_offset = offr.read_bit_double()?;
+
+    if !(x.is_finite() && y.is_finite() && direction.is_finite() && dimline_offset.is_finite()) {
+        return None;
+    }
+    // The shared horizontal-plausibility guard is the whole coordinate gate:
+    // drawings anchored within a metre of the origin are legitimate, and the
+    // fixed bit offsets already carry the layout evidence — a lower magnitude
+    // bound beyond noise rejection would silently drop valid near-origin runs.
+    if !plausible_horizontal(x) || !plausible_horizontal(y) {
+        return None;
+    }
+    if direction.abs() > 4.0 * std::f64::consts::TAU {
+        return None;
+    }
+
+    // The measurement run is a sequence of consecutive uncompressed bit
+    // doubles ending at the first compressed (two-bit) value. Its start is
+    // bit 576 in the plain layout, but preceding fields compress to variable
+    // widths in some subtypes, shifting the run by a few bits in either
+    // direction — corpus evidence: direction written compressed moves later
+    // fields, and extra compressed parameters appear in some objects. The run
+    // start is therefore located structurally: scan the narrow neighborhood
+    // for the longest consecutive-run signature. This is validated, not
+    // heuristic — payload length grows exactly 66 bits per segment across the
+    // whole corpus (184B/1 segment through 294B/12 segments in perfect
+    // monotonic correlation), so the longest-run reading is the true one.
+    let read_run = |start_bit: i64| -> Vec<f64> {
+        let mut segments = Vec::new();
+        let mut reader = TchBitReader::new(data, start_bit);
+        while segments.len() < DIMENSION2_MAX_SEGMENTS {
+            let start = reader.position;
+            let Some(value) = reader.read_bit_double() else {
+                break;
+            };
+            // The run ends at the first compressed bit double: measurements are
+            // written uncompressed, and the fields following the run compress.
+            if reader.position - start != 66 {
+                break;
+            }
+            // Segment lengths are positive by the format's construction: the run
+            // advances along the direction, so a negative length would fold the
+            // chain backwards onto itself.
+            if !(value.is_finite() && value > 0.1 && value < 100_000.0) {
+                break;
+            }
+            segments.push(value);
+        }
+        segments
+    };
+    // Two structural constraints keep misaligned windows from winning: field
+    // boundaries are always even bit offsets (every field is a bit double of
+    // either 2 or 66 bits, both even, so compression shifts preserve parity),
+    // and equal-length candidates resolve toward the canonical start — the
+    // uncompressed layout dominates the corpus and compression shifts are
+    // small. Corpus distribution after these rules: 314 objects at bit 576,
+    // 47 at 578, two documented outliers.
+    let mut segments: Vec<f64> = Vec::new();
+    let mut segments_start = 576i64;
+    for start_bit in (560..=644).step_by(2) {
+        let candidate = read_run(start_bit);
+        let better = candidate.len() > segments.len()
+            || (candidate.len() == segments.len()
+                && !candidate.is_empty()
+                && (start_bit - 576).abs() < (segments_start - 576).abs());
+        if better {
+            segments = candidate;
+            segments_start = start_bit;
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(TchDimension2Run {
+        anchor: [x, y],
+        direction,
+        dimline_offset,
+        segments,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_dimension2_payload(x: f64, y: f64, direction: f64, segments: &[f64]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(x);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(y);
+        pad_to(&mut w, 434);
+        w.bit_double_raw(direction);
+        pad_to(&mut w, 576);
+        for &seg in segments {
+            w.bit_double_raw(seg);
+        }
+        // Compressed terminator: the fields after the run compress, so the run
+        // ends at the first two-bit value.
+        w.bit_double_zero();
+        w.bit_double_zero();
+        w.bytes.clone()
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_validated_layout() {
+        // Reversed-measurement mirror-pair arithmetic validated this
+        // anchor/direction assignment end to end on real payloads.
+        let payload =
+            write_dimension2_payload(3429112.10, 175455.24, std::f64::consts::FRAC_PI_2, &[1350.0, 2900.0, 1189.74]);
+        let run = extract_dimension2_run_inline(&payload).expect("dimension run must decode");
+        assert_eq!(run.anchor, [3429112.10, 175455.24]);
+        assert!((run.direction - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(run.dimline_offset, -2081.5);
+        assert_eq!(run.segments, vec![1350.0, 2900.0, 1189.74]);
+    }
+
+    fn write_dimension2_payload_compressed_direction(
+        x: f64,
+        y: f64,
+        segments: &[f64],
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(x);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(y);
+        pad_to(&mut w, 434);
+        // Direction exactly zero compresses to the two-bit form in practice.
+        w.bit_double_zero();
+        pad_to(&mut w, 576);
+        for &seg in segments {
+            w.bit_double_raw(seg);
+        }
+        w.bit_double_zero();
+        w.bytes.clone()
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_compressed_zero_direction() {
+        let payload =
+            write_dimension2_payload_compressed_direction(3429112.10, 175455.24, &[1250.0, 2500.0]);
+        let run = extract_dimension2_run_inline(&payload)
+            .expect("compressed zero direction must decode");
+        assert_eq!(run.direction, 0.0);
+        assert_eq!(run.segments, vec![1250.0, 2500.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_near_origin_anchor_accepted() {
+        // Drawings anchored within a metre of the origin are legitimate; the
+        // coordinate gate rejects noise, not small coordinates.
+        let payload = write_dimension2_payload(200.0, 300.0, 0.0, &[1500.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("near-origin run must decode");
+        assert_eq!(run.anchor, [200.0, 300.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_rejects_negative_segments() {
+        // A negative length would fold the chain backwards; the run ends there
+        // rather than emitting reversed geometry.
+        let payload = write_dimension2_payload(3429112.10, 175455.24, 0.0, &[1500.0, -300.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("positive prefix still decodes");
+        assert_eq!(run.segments, vec![1500.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_shifted_run_start() {
+        // Some subtypes carry extra compressed fields ahead of the run, shifting
+        // it a few bits later (corpus evidence: starts at 578/580 occur). The
+        // structural run scan must still find the full sequence.
+        let mut w = BitWriter::new();
+        let pad_to = |w: &mut BitWriter, bit: usize| {
+            while w.bit < bit {
+                w.bit(false);
+            }
+        };
+        pad_to(&mut w, 153);
+        w.bit_double_raw(-2081.5);
+        pad_to(&mut w, 300);
+        w.bit_double_raw(3429112.10);
+        pad_to(&mut w, 366);
+        w.bit_double_raw(175455.24);
+        pad_to(&mut w, 434);
+        w.bit_double_raw(0.0);
+        pad_to(&mut w, 574);
+        // One extra compressed zero shifts the run start to 578.
+        w.bit_double_zero();
+        pad_to(&mut w, 578);
+        w.bit_double_raw(1350.0);
+        w.bit_double_raw(2900.0);
+        w.bit_double_zero();
+        let payload = w.bytes.clone();
+        let run = extract_dimension2_run_inline(&payload).expect("shifted run must decode");
+        assert_eq!(run.segments, vec![1350.0, 2900.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_single_segment() {
+        let payload = write_dimension2_payload(3297509.99, 204515.24, 0.0, &[300.0]);
+        let run = extract_dimension2_run_inline(&payload).expect("single-measurement run must decode");
+        assert_eq!(run.segments, vec![300.0]);
+    }
+
+    #[test]
+    fn test_extract_dimension2_run_inline_rejects_empty_and_truncated() {
+        assert!(extract_dimension2_run_inline(&[]).is_none());
+        assert!(extract_dimension2_run_inline(&[0u8; 40]).is_none());
+        // Anchor present but no measurements: not a run.
+        let payload = write_dimension2_payload(3429112.10, 175455.24, 0.0, &[]);
+        assert!(extract_dimension2_run_inline(&payload).is_none());
+        // Random bytes must not decode into a run.
+        let noise: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        assert!(extract_dimension2_run_inline(&noise).is_none());
+    }
 
     #[test]
     fn test_bitreader_msb_order_and_bitshort() {
@@ -1663,6 +1993,43 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_pipe_run_accepts_diagonal_chain() {
+        // Genuine 45-degree runs: both ordinates change per link, elevation
+        // consistent, no ordinate colliding with elevation values.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 30000.0, 40000.0, 0.0);
+        write_pipe_triple(&mut w, 30100.0, 40100.0, 0.0);
+        write_pipe_triple(&mut w, 30500.0, 40100.0, 0.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        let run = extract_inline_pipe_run(&triples).expect("diagonal chain must decode");
+        assert_eq!(
+            run,
+            vec![[30000.0, 40000.0], [30100.0, 40100.0], [30500.0, 40100.0]],
+            "diagonal then horizontal chain vertices in order"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipe_run_rejects_rotated_elevation_window() {
+        // Adversarial: a re-windowed artifact chain rotates the elevation into a
+        // horizontal slot — vertex ordinate 3000.0 colliding with z=3000.0 is the
+        // structural signature; the chain must be rejected even though its Z is
+        // consistent and the bit-adjacency is contiguous.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 3000.0, 40000.0, 3000.0);
+        write_pipe_triple(&mut w, 40000.0, 3000.0, 3000.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        assert!(
+            extract_inline_pipe_run(&triples).is_none(),
+            "rotated elevation windows must not decode as pipe vertices"
+        );
+    }
+
+    #[test]
     fn test_extract_pipe_run_rejects_inconsistent_elevation_chain() {
         // Adversarial family-A forgery: contiguous triples whose Z re-windows a
         // genuine ordinate — inconsistent Z must disqualify the chain.
@@ -1676,6 +2043,54 @@ mod tests {
             extract_inline_pipe_run(&triples).is_none(),
             "inconsistent-elevation chain must not decode as a pipe"
         );
+    }
+
+    fn triple(start_bit: i64, end_bit: i64, x: f64, y: f64, z: f64) -> TchPointTriple {
+        TchPointTriple {
+            start_bit,
+            end_bit,
+            values: [x, y, z],
+            height_after: None,
+        }
+    }
+
+    #[test]
+    fn test_extract_pipe_run_nan_elevation_does_not_panic() {
+        // Scan noise can carry non-finite bit-doubles; extraction must reject
+        // quietly instead of panicking in the elevation sort.
+        let triples = vec![
+            triple(0, 100, 30000.0, 40000.0, f64::NAN),
+            triple(100, 200, 30100.0, 40000.0, f64::NAN),
+        ];
+        assert!(extract_inline_pipe_run(&triples).is_none());
+    }
+
+    #[test]
+    fn test_extract_pipe_run_accepts_pipe_on_zero_axis() {
+        // A rectilinear pipe lying on the x=0 axis with the compressed-zero
+        // elevation: zero is the commonest genuine elevation, so it must never
+        // count as collision evidence.
+        let triples = vec![
+            triple(0, 100, 0.0, 40000.0, 0.0),
+            triple(100, 200, 0.0, 40100.0, 0.0),
+        ];
+        let run = extract_inline_pipe_run(&triples).expect("x=0 pipe must decode");
+        assert_eq!(run, vec![[0.0, 40000.0], [0.0, 40100.0]]);
+    }
+
+    #[test]
+    fn test_extract_pipe_run_accepts_gridline_ordinate_equal_to_elevation() {
+        // Near the origin a gridline ordinate numerically equals a pipe
+        // elevation (both exact multiples of a few hundred millimetres): a
+        // rectilinear chain at x=3000 with z=3000 repeated across vertices is
+        // genuine, and the diagonal-artifact gate must not reject it.
+        let triples = vec![
+            triple(0, 100, 3000.0, 40000.0, 3000.0),
+            triple(100, 200, 3000.0, 40100.0, 3000.0),
+        ];
+        let run = extract_inline_pipe_run(&triples)
+            .expect("rectilinear pipe colliding with its own elevation must decode");
+        assert_eq!(run, vec![[3000.0, 40000.0], [3000.0, 40100.0]]);
     }
 
     #[test]

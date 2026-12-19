@@ -494,6 +494,12 @@ fn length_3d(e: &SceneEntity, result: &mut Value) -> Result<(f64, &'static str),
         let [x, y, z] = vertices[i];
         let [a, b, c] = vertices[(i + 1) % vertices.len()];
         if plane.is_some() && z != 0. {
+            // A repeated finite vertex has no chord and adds no length,
+            // even if its stored bulge is nonzero. Keep the native segment
+            // count, but do not count it as an actual arc.
+            if x == a && y == b && x.is_finite() && y.is_finite() && z.is_finite() {
+                continue;
+            }
             let arc = crate::curves::bulge_arc([x, y], [a, b], z)
                 .ok_or("CurveError: degenerate bulge chord")?;
             let (r, start, sweep) = (arc.radii.x, arc.start_angle, arc.sweep_angle);

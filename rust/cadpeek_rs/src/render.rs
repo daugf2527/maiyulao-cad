@@ -1267,17 +1267,33 @@ pub(crate) fn for_each_clipped_run(
     }
 }
 
-/// Sutherland-Hodgman 2D polygon clip in `f64` against axis-aligned `rect`.
+/// Keep paths near the viewport intact; clip only oversized coordinates before rasterization.
 pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> std::borrow::Cow<'_, [(f64, f64)]> {
+    clip_polygon_with_margin_f64(ring, rect, 4096.0)
+}
+
+/// Sutherland–Hodgman intersection with a rectangle, without the render safety margin.
+pub(crate) fn intersect_polygon_rect_f64(
+    ring: &[(f64, f64)],
+    rect: [f64; 4],
+) -> std::borrow::Cow<'_, [(f64, f64)]> {
+    clip_polygon_with_margin_f64(ring, rect, 0.0)
+}
+
+fn clip_polygon_with_margin_f64(
+    ring: &[(f64, f64)],
+    rect: [f64; 4],
+    margin: f64,
+) -> std::borrow::Cow<'_, [(f64, f64)]> {
     use std::borrow::Cow;
     if ring.len() < 3 {
         return Cow::Borrowed(&[]);
     }
     let safe = [
-        rect[0] - 4096.0,
-        rect[1] - 4096.0,
-        rect[2] + 4096.0,
-        rect[3] + 4096.0,
+        rect[0] - margin,
+        rect[1] - margin,
+        rect[2] + margin,
+        rect[3] + margin,
     ];
     let all_safe = ring.iter().all(|&(x, y)| {
         x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
@@ -3802,6 +3818,31 @@ mod tests {
         for corner in [(0., 4.), (16., 4.), (16., 12.), (0., 12.)] {
             assert!(clipped.contains(&corner));
         }
+    }
+
+    #[test]
+    fn exact_polygon_rect_intersection_respects_concave_cutout() {
+        let clip = [(0., 0.), (20., 0.), (20., 10.), (10., 10.), (10., 20.), (0., 20.)];
+        let outside = [12., 12., 18., 18.];
+        assert!(!clip_polygon_f64(&clip, outside).is_empty()); // Render margin retains the path.
+        assert!(intersect_polygon_rect_f64(&clip, outside).is_empty());
+
+        let inside = [2., 12., 8., 18.];
+        let straddling = [8., 12., 18., 18.];
+        for (box_, expected_right) in [(inside, 8.), (straddling, 10.)] {
+            let polygon = intersect_polygon_rect_f64(&clip, box_);
+            for corner in [
+                (box_[0], 12.), (expected_right, 12.),
+                (expected_right, 18.), (box_[0], 18.),
+            ] {
+                assert!(polygon.contains(&corner));
+            }
+            assert_eq!(polygon.len(), 4);
+        }
+
+        // A box that only touches the cut edge contributes no positive-width coverage.
+        let touching = intersect_polygon_rect_f64(&clip, [10., 12., 18., 18.]);
+        assert!(touching.iter().all(|&(x, _)| x == 10.));
     }
 
     #[test]
