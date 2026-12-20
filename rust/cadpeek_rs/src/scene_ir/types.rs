@@ -1146,6 +1146,56 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
+    /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
+    /// probe reasons), deduplicated in deterministic order.
+    pub fn degraded_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut push_unique = |reason: String| {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        };
+        for r in &self.spline_errors {
+            push_unique(r.clone());
+        }
+        for r in &self.projection_errors {
+            push_unique(r.clone());
+        }
+        if self.missing_xrefs_count > 0 {
+            push_unique(
+                crate::DegradedReasonKind::MissingXrefs.format_with_count(self.missing_xrefs_count),
+            );
+        }
+        let xref_cycle_count = self.xref_cycle_count();
+        if xref_cycle_count > 0 {
+            push_unique(
+                crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
+            );
+        }
+        if self.depth_truncated_count > 0 {
+            push_unique(
+                crate::DegradedReasonKind::SceneTruncated
+                    .format_with_count(self.depth_truncated_count),
+            );
+        }
+        if self.cycle_refs_count > 0 {
+            push_unique(format!("block_cycle_refs({})", self.cycle_refs_count));
+        }
+        if self.truncated && self.cycle_refs_count == 0 && self.depth_truncated_count == 0 {
+            push_unique("scene_entity_limit_truncated".to_string());
+        }
+        if let Some(ref r) = self.units.units_unavailable_reason {
+            if r.starts_with("invalid_plot_paper_units") {
+                push_unique(r.clone());
+            }
+        }
+        for r in &self.doc_reasons {
+            push_unique(r.clone());
+        }
+        reasons
+    }
+
     pub(crate) fn quantity_degradations(&self) -> Vec<String> {
         let mut reasons = collect_scene_input_degradations(self);
         reasons.extend_from_slice(&self.projection_errors);

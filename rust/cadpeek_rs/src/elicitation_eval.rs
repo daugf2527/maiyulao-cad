@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use acadrust::{CadDocument, EntityType};
+use acadrust::CadDocument;
 use cad_enablers::{extract_all_dynamic_blocks, DynamicBlockInstanceInfo};
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, AnonymousBlockStat, CalibratedDimStats,
@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use crate::batch_frames::FramesOutput;
 use crate::rule_pack_ctx::{self, ContextAppliedOut};
-use crate::scene_ir::ClosedLoopsResult;
+use crate::scene_ir::{ClosedLoopsResult, NormalizedScene};
 use crate::topology::AuditOutcome;
 use crate::{InspectOutput, StatsOutput, TitleBlockInfo};
 
@@ -351,6 +351,26 @@ impl CachedQueryEnrich {
         }
     }
 
+    /// Build query enrichment directly from an already-constructed [`NormalizedScene`],
+    /// avoiding redundant scene construction when invoked from `SCENE_CACHE`.
+    pub fn from_scene(
+        doc: &CadDocument,
+        scene: &NormalizedScene,
+        file_path: Option<&Path>,
+    ) -> Self {
+        let signals = SceneSummarySignals::from_file_and_layout(
+            file_path,
+            Some(scene.active_layout.as_str()),
+        );
+        let query_summary =
+            build_scene_summary_from_scene(Some(doc), scene, &signals, Some(VerbKind::Query), None);
+        let dynamic_blocks = extract_all_dynamic_blocks(doc);
+        Self {
+            query_summary,
+            dynamic_blocks,
+        }
+    }
+
     /// Evaluate query-verb elicitation from the cached summary plus any page-reported
     /// missing SHX fonts without reloading `CadDocument`.
     pub fn evaluate_query_elicitation(
@@ -416,90 +436,48 @@ pub fn evaluate_elicitation(
         .filter(|env| !env.questions.is_empty())
 }
 
-fn active_paperspace_layout_hint(signals: &SceneSummarySignals) -> Option<&str> {
+fn resolve_summary_layout_arg(signals: &SceneSummarySignals) -> &str {
     signals
         .active_layout
         .as_deref()
         .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s.eq_ignore_ascii_case("Model")
-                && !s.eq_ignore_ascii_case("auto")
-                && !s.eq_ignore_ascii_case("all")
-        })
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .unwrap_or("auto")
 }
 
-fn resolve_summary_paperspace_entities<'a>(
-    doc: &'a CadDocument,
-    layout_hint: Option<&str>,
-) -> Option<Vec<&'a EntityType>> {
-    let lay = layout_hint?;
-    let (_, br_h) = crate::collect_layouts(doc)
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(lay))?;
-    Some(crate::layout_entities(doc, br_h))
-}
-
-fn compute_doc_quick_bbox<'a>(ents: impl IntoIterator<Item = &'a EntityType>) -> Option<[f64; 4]> {
+fn compute_scene_quick_bbox(scene: &NormalizedScene) -> Option<[f64; 4]> {
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
     let mut ymax = f64::NEG_INFINITY;
-    let mut push_pt = |x: f64, y: f64| {
-        if x.is_finite() && y.is_finite() && x.abs() < 1e12 && y.abs() < 1e12 {
-            if x < xmin {
-                xmin = x;
-            }
-            if y < ymin {
-                ymin = y;
-            }
-            if x > xmax {
-                xmax = x;
-            }
-            if y > ymax {
-                ymax = y;
-            }
+    for ent in &scene.entities {
+        if ent.occluded_by_wipeout {
+            continue;
         }
-    };
-
-    for ent in ents {
-        match ent {
-            EntityType::Line(l) => {
-                push_pt(l.start.x, l.start.y);
-                push_pt(l.end.x, l.end.y);
+        let [x0, y0, x1, y1] = ent.bbox;
+        if x0.is_finite()
+            && y0.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
+            && x0.abs() < 1e12
+            && y0.abs() < 1e12
+            && x1.abs() < 1e12
+            && y1.abs() < 1e12
+        {
+            if x0 < xmin {
+                xmin = x0;
             }
-            EntityType::LwPolyline(pl) => {
-                for v in &pl.vertices {
-                    push_pt(v.location.x, v.location.y);
-                }
+            if y0 < ymin {
+                ymin = y0;
             }
-            EntityType::Polyline2D(pl) => {
-                for v in &pl.vertices {
-                    push_pt(v.location.x, v.location.y);
-                }
+            if x1 > xmax {
+                xmax = x1;
             }
-            EntityType::Circle(c) => {
-                let r = c.radius.abs();
-                push_pt(c.center.x - r, c.center.y - r);
-                push_pt(c.center.x + r, c.center.y + r);
+            if y1 > ymax {
+                ymax = y1;
             }
-            EntityType::Arc(a) => {
-                let r = a.radius.abs();
-                push_pt(a.center.x - r, a.center.y - r);
-                push_pt(a.center.x + r, a.center.y + r);
-            }
-            EntityType::Text(t) => push_pt(t.insertion_point.x, t.insertion_point.y),
-            EntityType::MText(m) => push_pt(m.insertion_point.x, m.insertion_point.y),
-            other if cad_kernel::is_insert(other) => {
-                if let Some(ins) = cad_kernel::as_insert(other) {
-                    push_pt(ins.insert_point.x, ins.insert_point.y);
-                }
-            }
-            EntityType::Point(p) => push_pt(p.location.x, p.location.y),
-            _ => {}
         }
     }
-
     if xmin.is_finite() && xmax > xmin && ymax > ymin {
         Some([xmin, ymin, xmax, ymax])
     } else {
@@ -843,266 +821,204 @@ impl SummaryWalkState {
 }
 
 const MAX_COLLECT_SEGS: usize = 24_000;
-const MAX_REC_DEPTH: usize = 8;
 
-fn emit_polyline_segments(
-    mut points: impl ExactSizeIterator<Item = [f64; 2]>,
+fn emit_scene_polyline_segments(
+    points: &[[f64; 2]],
     closed: bool,
     mut emit: impl FnMut([f64; 2], [f64; 2], bool),
 ) {
-    let close_edge = closed && points.len() >= 3;
-    let Some(first) = points.next() else {
+    if points.len() < 2 {
         return;
-    };
-    let mut prev = first;
-    for point in points {
-        emit(prev, point, !closed);
-        prev = point;
     }
-    if close_edge {
-        emit(prev, first, false);
+    for pair in points.windows(2) {
+        emit(pair[0], pair[1], !closed);
+    }
+    if closed && points.len() >= 3 {
+        if let (Some(&last), Some(&first)) = (points.last(), points.first()) {
+            emit(last, first, false);
+        }
     }
 }
 
-fn visit_entity_rec(
-    doc: &CadDocument,
-    ent: &EntityType,
-    mat: cad_kernel::KernelMat2D,
-    parent_layer: &str,
-    depth: usize,
-    visited_blocks: &mut HashSet<String>,
-    state: &mut SummaryWalkState,
-) {
-    let common = ent.common();
-    if common.invisible {
-        return;
-    }
-    let raw_ly = if common.layer.is_empty() {
-        "0"
-    } else {
-        common.layer.as_str()
-    };
-    let layer_name = if raw_ly == "0" && depth > 0 && !parent_layer.is_empty() {
-        parent_layer.to_string()
-    } else {
-        raw_ly.to_string()
-    };
+fn collect_scene_summary_state(
+    scene: &NormalizedScene,
+    collect_open_segments: bool,
+) -> SummaryWalkState {
+    let mut state = SummaryWalkState::new(collect_open_segments);
 
-    let xform = |x: f64, y: f64| -> [f64; 2] {
-        let (wx, wy) = mat.apply(x, y);
-        [wx, wy]
-    };
-    let scale_mag = mat.scale_est().max(1e-9);
-
-    let zero_key = if layer_name == "0" {
-        let aci = common.color.approximate_index();
-        let lw_mm = common.line_weight.millimeters().unwrap_or(0.25);
-        let lw_bucket_100 = (lw_mm * 100.0).round() as i32;
-        let lt = if common.linetype.is_empty() {
-            "BYLAYER".to_string()
+    for ent in &scene.entities {
+        if ent.occluded_by_wipeout {
+            continue;
+        }
+        let layer_name = if ent.layer.is_empty() {
+            "0"
         } else {
-            common.linetype.to_ascii_uppercase()
+            ent.layer.as_str()
         };
-        Some((aci, lw_bucket_100, lt))
-    } else {
-        None
-    };
+        if ent.block_path.is_empty() && ent.sub_id.is_none() {
+            *state
+                .layer_distribution
+                .entry(layer_name.to_string())
+                .or_insert(0) += 1;
+        }
 
-    if depth == 0 {
-        *state.layer_distribution.entry(layer_name.clone()).or_insert(0) += 1;
-    }
-    let mut style = zero_key
-        .filter(|_| depth == 0 || !cad_kernel::is_insert(ent))
-        .map(|key| {
-            let samples = state.styles.entry(key).or_default();
-            samples.count += 1;
-            samples
-        });
+        let zero_key = if layer_name == "0" && ent.sub_id.is_none() {
+            let aci = if ent.aci == 0 { 7i16 } else { ent.aci as i16 };
+            let lw_mm = ent.lineweight_mm.unwrap_or(0.25);
+            let lw_bucket_100 = (lw_mm * 100.0).round() as i32;
+            let lt = ent
+                .linetype
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| "CONTINUOUS".to_string());
+            Some((aci, lw_bucket_100, lt))
+        } else {
+            None
+        };
 
-    let open = &mut state.open;
-    let mut push_seg = |a: [f64; 2], b: [f64; 2], is_open: bool| {
-        if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
-            return;
-        }
-        if a == b {
-            return;
-        }
-        if is_open && open.count < MAX_COLLECT_SEGS {
-            open.count += 1;
-            if let Some(segments) = &mut open.segments {
-                segments.push((a, b));
-            }
-        }
-        if let Some(samples) = &mut style {
-            if samples.segments.len() < 4000 {
-                samples.segments.push((a, b));
-            }
-        }
-    };
-
-    match ent {
-        EntityType::Line(l) => {
-            push_seg(xform(l.start.x, l.start.y), xform(l.end.x, l.end.y), true);
-        }
-        EntityType::LwPolyline(pl) => emit_polyline_segments(
-            pl.vertices.iter().map(|v| xform(v.location.x, v.location.y)),
-            pl.is_closed,
-            push_seg,
-        ),
-        EntityType::Polyline2D(pl) => emit_polyline_segments(
-            pl.vertices.iter().map(|v| xform(v.location.x, v.location.y)),
-            pl.is_closed(),
-            push_seg,
-        ),
-        EntityType::Text(t) => {
-            if !t.value.trim().is_empty() {
-                state.text_count += 1;
-                state.check_note_text(&t.value);
-            }
-            let h = t.height * scale_mag;
-            if h.is_finite() && h > 1e-6 && h < 1e7 {
-                state.text_heights.push(h);
-            }
-        }
-        EntityType::MText(m) => {
-            if !m.value.trim().is_empty() {
-                state.text_count += 1;
-                state.check_note_text(&m.value);
-            }
-            let h = m.height * scale_mag;
-            if h.is_finite() && h > 1e-6 && h < 1e7 {
-                state.text_heights.push(h);
-            }
-        }
-        EntityType::AttributeEntity(a) => {
-            if !a.value.trim().is_empty() {
-                state.text_count += 1;
-                state.check_note_text(&a.value);
-            }
-            let h = a.height * scale_mag;
-            if h.is_finite() && h > 1e-6 && h < 1e7 {
-                state.text_heights.push(h);
-            }
-        }
-        EntityType::Dimension(d) => {
-            state.dim_count += 1;
-            let eff = crate::effective_dim(doc, d, scale_mag);
-            if !eff.angular {
-                if eff.measured_cad > 1e-6
-                    && eff.shown_numeric.is_finite()
-                    && eff.shown_numeric > 1e-6
+        {
+            let mut style = zero_key.map(|key| {
+                let samples = state.styles.entry(key).or_default();
+                samples.count += 1;
+                samples
+            });
+            let open = &mut state.open;
+            let mut push_seg = |a: [f64; 2], b: [f64; 2], is_open: bool| {
+                if !(a[0].is_finite()
+                    && a[1].is_finite()
+                    && b[0].is_finite()
+                    && b[1].is_finite())
                 {
-                    let ratio = eff.shown_numeric / eff.measured_cad;
-                    if ratio.is_finite() && ratio > 1e-4 && ratio < 1e5 {
-                        state.dim_ratios.push(ratio);
+                    return;
+                }
+                if a == b {
+                    return;
+                }
+                if is_open && open.count < MAX_COLLECT_SEGS {
+                    open.count += 1;
+                    if let Some(segments) = &mut open.segments {
+                        segments.push((a, b));
                     }
                 }
-                if !dim_text_has_tolerance(&eff.shown_text)
-                    && !dim_text_has_tolerance(&eff.override_raw)
+                if let Some(samples) = &mut style {
+                    if samples.segments.len() < 4000 {
+                        samples.segments.push((a, b));
+                    }
+                }
+            };
+
+            match ent.etype.as_str() {
+                "LINE" => {
+                    if ent.points.len() >= 2 {
+                        push_seg(ent.points[0], ent.points[1], true);
+                    }
+                }
+                "LWPOLYLINE" | "POLYLINE2D" | "POLYLINE" | "POLYLINE3D" => {
+                    emit_scene_polyline_segments(&ent.points, ent.closed, push_seg);
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(ent.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB") || ent.custom_decoded_text {
+            if let Some(txt) = ent.text.as_deref() {
+                if !txt.trim().is_empty() {
+                    state.text_count += 1;
+                    state.check_note_text(txt);
+                }
+            }
+            if let Some(raw) = ent.raw_text.as_deref() {
+                if !raw.trim().is_empty() {
+                    state.check_note_text(raw);
+                }
+            }
+            let h = ent.height;
+            if h.is_finite() && h > 1e-6 && h < 1e7 {
+                state.text_heights.push(h);
+            }
+        } else if matches!(ent.etype.as_str(), "MULTILEADER" | "ACAD_TABLE_CELL") {
+            if let Some(txt) = ent.text.as_deref() {
+                if !txt.trim().is_empty() {
+                    state.check_note_text(txt);
+                }
+            }
+        } else if ent.etype == "DIMENSION" {
+            state.dim_count += 1;
+            let dim_geom = ent.dimension.as_deref();
+            let is_angular =
+                dim_geom.is_some_and(|dg| dg.dimension_type.starts_with("angular"));
+            if !is_angular {
+                let measured = dim_geom
+                    .and_then(|dg| dg.measured_cad)
+                    .unwrap_or(ent.length);
+                let ratio = dim_geom.and_then(|dg| dg.dimlfac).unwrap_or(1.0);
+                if measured > 1e-6 && ratio.is_finite() && ratio > 1e-4 && ratio < 1e5 {
+                    state.dim_ratios.push(ratio);
+                }
+                let shown_text = ent.text.as_deref().unwrap_or("");
+                let override_raw = dim_geom
+                    .and_then(|dg| dg.override_text.as_deref())
+                    .unwrap_or("");
+                if !dim_text_has_tolerance(shown_text)
+                    && !dim_text_has_tolerance(override_raw)
                 {
                     state.has_untoleranced_dims = true;
                 }
             }
         }
-        other if cad_kernel::is_insert(other) => {
-            let Some(ins) = cad_kernel::as_insert(other) else {
-                return;
+    }
+
+    let mut seen_top_inserts: HashSet<(usize, u64)> = HashSet::new();
+    for blk in &scene.block_instances {
+        if blk.insert_handle_path.len() <= 1 {
+            if seen_top_inserts.insert((blk.source_document_id, blk.handle)) {
+                let ly = if blk.layer.is_empty() {
+                    "0"
+                } else {
+                    blk.layer.as_str()
+                };
+                *state.layer_distribution.entry(ly.to_string()).or_insert(0) += 1;
+            }
+            let bn = if blk.block_name.is_empty() {
+                blk.raw_block_name.as_str()
+            } else {
+                blk.block_name.as_str()
             };
-            for att in &ins.attributes {
-                if !att.flags.invisible && !att.value.trim().is_empty() {
-                    state.text_count += 1;
-                    state.check_note_text(&att.value);
-                    let h = att.height * scale_mag;
-                    if h.is_finite() && h > 1e-6 && h < 1e7 {
-                        state.text_heights.push(h);
-                    }
-                }
-            }
-            if depth == 0 {
-                let bn_up = ins.block_name.to_ascii_uppercase();
-                if bn_up.starts_with("A$C") || bn_up.starts_with("*U") {
-                    let entry = state
-                        .anonymous_block_frequency
-                        .entry(ins.block_name.clone())
-                        .or_default();
-                    entry.count += 1;
-                }
-            }
-            if depth < MAX_REC_DEPTH && state.open.count < MAX_COLLECT_SEGS {
-                cad_kernel::walk_insert_entities_rec(
-                    doc,
-                    ins,
-                    mat,
-                    &layer_name,
-                    depth,
-                    MAX_REC_DEPTH,
-                    64,
-                    visited_blocks,
-                    &mut |sub, child_mat, eff_parent, next_depth, active_visited| {
-                        if state.open.count < MAX_COLLECT_SEGS {
-                            visit_entity_rec(
-                                doc,
-                                sub,
-                                child_mat,
-                                eff_parent,
-                                next_depth,
-                                active_visited,
-                                state,
-                            );
-                        }
-                    },
-                );
+            let bn_up = bn.to_ascii_uppercase();
+            if bn_up.starts_with("A$C") || bn_up.starts_with("*U") {
+                let entry = state
+                    .anonymous_block_frequency
+                    .entry(bn.to_string())
+                    .or_default();
+                entry.count += 1;
             }
         }
-        _ => {}
     }
+
+    state
 }
 
-/// Build a [`SceneSummaryView`] directly from `doc` and strongly-typed [`SceneSummarySignals`].
-pub fn build_scene_summary(
-    doc: &CadDocument,
+/// Build a [`SceneSummaryView`] directly from an already-constructed [`NormalizedScene`]
+/// and strongly-typed [`SceneSummarySignals`], consuming canonical scene geometry,
+/// `doc_meta`, and `degraded_reasons` with zero legacy DAG walking.
+pub fn build_scene_summary_from_scene(
+    doc: Option<&CadDocument>,
+    scene: &NormalizedScene,
     signals: &SceneSummarySignals,
     questions: Option<VerbKind>,
     pack: Option<&RulePack>,
 ) -> SceneSummaryView {
     let need_domain = matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit));
-    let eff_ps_layout = active_paperspace_layout_hint(signals);
-    let ps_ents = resolve_summary_paperspace_entities(doc, eff_ps_layout);
-    let sheet_bbox = signals.sheet_bbox.or_else(|| match ps_ents.as_deref() {
-        Some(ents) => compute_doc_quick_bbox(ents.iter().copied()),
-        None => compute_doc_quick_bbox(doc.model_space_entities()),
-    });
+    let sheet_bbox = signals
+        .sheet_bbox
+        .or_else(|| compute_scene_quick_bbox(scene));
 
-    let insunits = doc.header.insertion_units;
+    let insunits = doc
+        .map(|d| d.header.insertion_units)
+        .unwrap_or(scene.units.insunits_code);
     let gap_unit = rule_pack_ctx::model_unit_mm(pack, insunits);
-    let mut state = SummaryWalkState::new(need_domain && gap_unit.is_some());
-    let mut visited_blocks = HashSet::new();
-
-    if let Some(ref ents) = ps_ents {
-        for &ent in ents {
-            visit_entity_rec(
-                doc,
-                ent,
-                cad_kernel::KernelMat2D::identity(),
-                "0",
-                0,
-                &mut visited_blocks,
-                &mut state,
-            );
-        }
-    } else {
-        for ent in doc.model_space_entities() {
-            visit_entity_rec(
-                doc,
-                ent,
-                cad_kernel::KernelMat2D::identity(),
-                "0",
-                0,
-                &mut visited_blocks,
-                &mut state,
-            );
-        }
-    }
+    let mut state = collect_scene_summary_state(scene, need_domain && gap_unit.is_some());
 
     let median_text_height = if !state.text_heights.is_empty() {
         state.text_heights.sort_by(|a, b| a.total_cmp(b));
@@ -1194,115 +1110,67 @@ pub fn build_scene_summary(
     let detected_frame_count = frames_brief.len();
 
     let enabler_reg = crate::domains::default_enabler_registry();
-    let custom_classes: Vec<String> = doc
-        .classes
-        .iter()
-        .filter(|c| {
-            enabler_reg.lookup(&c.dxf_name, &c.cpp_class_name).is_some()
-                || c.dxf_name.to_ascii_uppercase().contains("PROXY")
-        })
-        .map(|c| c.dxf_name.clone())
-        .take(32)
-        .collect();
-
-    let dwg_codepage = {
-        let cp = doc.header.code_page.trim();
-        if cp.is_empty() {
-            None
-        } else {
-            Some(cp.to_string())
-        }
+    let custom_classes: Vec<String> = if let Some(d) = doc {
+        d.classes
+            .iter()
+            .filter(|c| {
+                enabler_reg.lookup(&c.dxf_name, &c.cpp_class_name).is_some()
+                    || c.dxf_name.to_ascii_uppercase().contains("PROXY")
+            })
+            .map(|c| c.dxf_name.clone())
+            .take(32)
+            .collect()
+    } else {
+        scene
+            .doc_meta
+            .custom_classes
+            .iter()
+            .filter(|name| {
+                enabler_reg.lookup(name, name).is_some()
+                    || name.to_ascii_uppercase().contains("PROXY")
+            })
+            .cloned()
+            .take(32)
+            .collect()
     };
 
-    // Missing underlays (PDF/DWF/DGN) referenced by UnderlayDefinition objects
+    let dwg_codepage = scene.doc_meta.code_page.clone();
+
+    // Missing underlays (PDF/DWF/DGN) resolved from scene.doc_meta.underlay_paths
+    // relative to the host drawing directory.
     let mut missing_underlays: Vec<String> = Vec::new();
     let host_dir = signals
         .file_path
         .as_deref()
         .and_then(|p| p.parent())
         .map(Path::to_path_buf);
-    for ent in doc.entities() {
-        if let EntityType::Underlay(ul) = ent {
-            if let Some(acadrust::objects::ObjectType::UnderlayDefinition(def)) =
-                doc.objects.get(&ul.definition_handle)
-            {
-                let raw = def.file_path.trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                let p = Path::new(raw);
-                let exists = p.is_file()
-                    || host_dir.as_ref().is_some_and(|dir| {
-                        dir.join(raw).is_file()
-                            || raw
-                                .replace('\\', "/")
-                                .rsplit('/')
-                                .find(|seg| !seg.is_empty())
-                                .is_some_and(|bn| {
-                                    dir.join(bn).is_file()
-                                        || ["underlays", "pdf", "assets", "xrefs"]
-                                            .iter()
-                                            .any(|sub| dir.join(sub).join(bn).is_file())
-                                })
-                    });
-                if !exists && !missing_underlays.iter().any(|x| x == raw) {
-                    missing_underlays.push(raw.to_string());
-                }
-            }
+    for raw in &scene.doc_meta.underlay_paths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let p = Path::new(raw);
+        let exists = p.is_file()
+            || host_dir.as_ref().is_some_and(|dir| {
+                dir.join(raw).is_file()
+                    || raw
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .find(|seg| !seg.is_empty())
+                        .is_some_and(|bn| {
+                            dir.join(bn).is_file()
+                                || ["underlays", "pdf", "assets", "xrefs"]
+                                    .iter()
+                                    .any(|sub| dir.join(sub).join(bn).is_file())
+                        })
+            });
+        if !exists && !missing_underlays.iter().any(|x| x == raw) {
+            missing_underlays.push(raw.to_string());
         }
     }
 
-    // R14 / ANSI_1252 high-byte mojibake suspicion
-    let is_legacy_cp = dwg_codepage
-        .as_deref()
-        .map(|cp| {
-            let up = cp.to_ascii_uppercase();
-            up.contains("1252") || up.contains("8859")
-        })
-        .unwrap_or(false)
-        || matches!(
-            doc.version,
-            acadrust::DxfVersion::AC1009
-                | acadrust::DxfVersion::AC1012
-                | acadrust::DxfVersion::AC1014
-        );
-    let r14_high_byte_suspicion = if is_legacy_cp {
-        let mut latin1_hi_hits = 0usize;
-        let check_ent = |ent: &EntityType, hits: &mut usize| -> bool {
-            let txt_opt: Option<&str> = match ent {
-                EntityType::Text(t) => Some(t.value.as_str()),
-                EntityType::MText(m) => Some(m.value.as_str()),
-                _ => None,
-            };
-            if let Some(s) = txt_opt {
-                if s.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c))
-                    && !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-                {
-                    *hits += 1;
-                    if *hits >= 2 {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        if let Some(ref ents) = ps_ents {
-            for &ent in ents.iter().take(2000) {
-                if check_ent(ent, &mut latin1_hi_hits) {
-                    break;
-                }
-            }
-        } else {
-            for ent in doc.model_space_entities().take(2000) {
-                if check_ent(ent, &mut latin1_hi_hits) {
-                    break;
-                }
-            }
-        }
-        latin1_hi_hits >= 2
-    } else {
-        false
-    };
+    let r14_high_byte_suspicion = scene.doc_meta.r14_high_byte_suspicion;
+    let degraded_reasons = scene.degraded_reasons();
 
     let mut view = SceneSummaryView {
         sheet_bbox,
@@ -1331,17 +1199,87 @@ pub fn build_scene_summary(
         frames_brief,
         headerless_titleblock_cells: signals.headerless_titleblock_cells.clone(),
         text_count: state.text_count,
-        stroke_cluster_count: if questions.is_none() && state.text_count <= 3 {
-            detect_exploded_stroke_text(doc, &StrokeOcrConfig::default())
+        stroke_cluster_count: match (doc, questions.is_none() && state.text_count <= 3) {
+            (Some(d), true) => detect_exploded_stroke_text(d, &StrokeOcrConfig::default())
                 .candidate_text_rois
-                .len()
-        } else {
-            0
+                .len(),
+            _ => 0,
         },
         domain_scores: BTreeMap::new(),
         custom_classes,
+        degraded_reasons,
     };
     if need_domain {
+        view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
+    }
+    view
+}
+
+/// Build a [`SceneSummaryView`] from `doc` and strongly-typed [`SceneSummarySignals`],
+/// reusing any request-scoped [`NormalizedScene`] or constructing one for the active layout.
+pub fn build_scene_summary(
+    doc: &CadDocument,
+    signals: &SceneSummarySignals,
+    questions: Option<VerbKind>,
+    pack: Option<&RulePack>,
+) -> SceneSummaryView {
+    let layout_arg = resolve_summary_layout_arg(signals);
+    if let Some(scene) = signals
+        .file_path
+        .as_deref()
+        .and_then(Path::to_str)
+        .and_then(|path_str| {
+            crate::doc_loader::request_cached_scene(path_str, layout_arg, true)
+                .or_else(|| crate::doc_loader::request_cached_scene(path_str, layout_arg, false))
+        })
+    {
+        return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
+    }
+
+    // Never pass `signals.file_path` as XREF `parent_path` here: fallback summary construction
+    // must stay purely in-memory so callers that do not build a full scene (e.g. `diff`) never
+    // trigger duplicate disk XREF child parses (`ChildParses` budget). Host-relative underlay
+    // resolution still uses `signals.file_path` inside `build_scene_summary_from_scene`.
+    let built_scene =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, layout_arg, false, &[])
+            .or_else(|_| {
+                if layout_arg.eq_ignore_ascii_case("auto") {
+                    Err(String::new())
+                } else {
+                    crate::scene_ir::build_normalized_scene_with_opts(
+                        doc, None, "auto", false, &[],
+                    )
+                }
+            });
+
+    if let Ok(scene) = built_scene {
+        return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
+    }
+
+    let dwg_codepage = {
+        let cp = doc.header.code_page.trim();
+        (!cp.is_empty()).then(|| cp.to_string())
+    };
+    let frames_brief = signals.frames_brief.clone();
+    let detected_frame_count = frames_brief.len();
+    let mut view = SceneSummaryView {
+        sheet_bbox: signals.sheet_bbox,
+        insunits: doc.header.insertion_units,
+        calibrating_dim_stats: CalibratedDimStats {
+            overridden_dims: signals.overridden_dims,
+            median_dim_ratio: signals.median_dim_ratio,
+            calibrated_unit_hint: signals.calibrated_unit_hint.clone(),
+            ..CalibratedDimStats::default()
+        },
+        missing_shx_fonts: signals.missing_shx_fonts.clone(),
+        blocked_xrefs: signals.blocked_xrefs.clone(),
+        dwg_codepage,
+        detected_frame_count,
+        frames_brief,
+        headerless_titleblock_cells: signals.headerless_titleblock_cells.clone(),
+        ..SceneSummaryView::default()
+    };
+    if matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit)) {
         view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
     }
     view
@@ -1350,6 +1288,7 @@ pub fn build_scene_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acadrust::EntityType;
 
     #[test]
     fn test_cli_mcp_flag_parity_from_bridge() {
@@ -1645,5 +1584,165 @@ mod tests {
             Some(expected_path.to_string_lossy().as_ref())
         );
         assert!(env.elicitation.is_none());
+    }
+
+    #[test]
+    fn minsert_400_cells_expands_without_64_cap_and_oversized_propagates_degraded_reasons() {
+        use acadrust::entities::{Insert, Line, Text};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+
+        // 1. 20x20 = 400 MINSERT cells: must expand all 400 cells (no legacy 64-cell truncation)
+        //    and keep `degraded_reasons` empty (omitted from JSON).
+        let mut doc_400 = CadDocument::new();
+        doc_400.header.insertion_units = 4;
+        let mut br = BlockRecord::new("GRID_CELL");
+        let br_h = doc_400.allocate_handle();
+        br.handle = br_h;
+        doc_400.block_records.add(br).unwrap();
+
+        let mut ln = Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0);
+        ln.common.owner_handle = br_h;
+        doc_400.add_entity(EntityType::Line(ln)).unwrap();
+
+        let mut txt = Text::default();
+        txt.value = "COL".into();
+        txt.height = 2.5;
+        txt.insertion_point = Vector3::new(1.0, 1.0, 0.0);
+        txt.common.owner_handle = br_h;
+        doc_400.add_entity(EntityType::Text(txt)).unwrap();
+
+        let mut ins = Insert::new("GRID_CELL", Vector3::new(0.0, 0.0, 0.0));
+        ins.row_count = 20;
+        ins.column_count = 20;
+        ins.row_spacing = 10.0;
+        ins.column_spacing = 10.0;
+        doc_400.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let view_400 = build_scene_summary(&doc_400, &SceneSummarySignals::default(), None, None);
+        assert_eq!(
+            view_400.text_count, 400,
+            "20x20 MINSERT must expand all 400 text cells without legacy 64-cell silent cap"
+        );
+        assert!(
+            view_400.degraded_reasons.is_empty(),
+            "in-bounds 20x20 MINSERT must not report degradation: {:?}",
+            view_400.degraded_reasons
+        );
+        let wire_400 = serde_json::to_value(&view_400).expect("serialize clean summary");
+        assert!(
+            wire_400.get("degraded_reasons").is_none(),
+            "empty degraded_reasons must be omitted via skip_serializing_if"
+        );
+
+        // 2. 205x2 = 410 MINSERT cells (> MAX_MINSERT_DIM = 200): clamps rows to 200 (400 cells)
+        //    and MUST propagate `scene_entity_limit_truncated` into `SceneSummaryView.degraded_reasons`.
+        let mut doc_over = CadDocument::new();
+        doc_over.header.insertion_units = 4;
+        let mut br_over = BlockRecord::new("OVER_CELL");
+        let br_over_h = doc_over.allocate_handle();
+        br_over.handle = br_over_h;
+        doc_over.block_records.add(br_over).unwrap();
+
+        let mut txt_over = Text::default();
+        txt_over.value = "TAG".into();
+        txt_over.height = 2.0;
+        txt_over.insertion_point = Vector3::new(0.5, 0.5, 0.0);
+        txt_over.common.owner_handle = br_over_h;
+        doc_over.add_entity(EntityType::Text(txt_over)).unwrap();
+
+        let mut ins_over = Insert::new("OVER_CELL", Vector3::new(0.0, 0.0, 0.0));
+        ins_over.row_count = 205;
+        ins_over.column_count = 2;
+        ins_over.row_spacing = 10.0;
+        ins_over.column_spacing = 10.0;
+        doc_over.add_entity(EntityType::Insert(ins_over)).unwrap();
+
+        let view_over = build_scene_summary(&doc_over, &SceneSummarySignals::default(), None, None);
+        assert_eq!(
+            view_over.text_count, 400,
+            "205x2 MINSERT should expand up to MAX_MINSERT_DIM*2=400 cells (not 64)"
+        );
+        assert!(
+            view_over
+                .degraded_reasons
+                .iter()
+                .any(|r| r == "scene_entity_limit_truncated"),
+            "oversized MINSERT must propagate truncation reason: {:?}",
+            view_over.degraded_reasons
+        );
+        let wire_over = serde_json::to_value(&view_over).expect("serialize degraded summary");
+        assert!(
+            wire_over["degraded_reasons"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "scene_entity_limit_truncated")),
+            "degraded_reasons must serialize into SceneSummaryView JSON: {wire_over}"
+        );
+
+        // 3. Self-referential block cycle MUST propagate `block_cycle_refs(1)`.
+        let mut cyc_doc = CadDocument::new();
+        let mut cyc_br = BlockRecord::new("SELF_LOOP");
+        let cyc_h = cyc_doc.allocate_handle();
+        cyc_br.handle = cyc_h;
+        cyc_doc.block_records.add(cyc_br).unwrap();
+        let mut self_ins = Insert::new("SELF_LOOP", Vector3::new(0.0, 0.0, 0.0));
+        self_ins.common.owner_handle = cyc_h;
+        cyc_doc.add_entity(EntityType::Insert(self_ins)).unwrap();
+        cyc_doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "SELF_LOOP",
+                Vector3::new(0.0, 0.0, 0.0),
+            )))
+            .unwrap();
+        let view_cyc = build_scene_summary(&cyc_doc, &SceneSummarySignals::default(), None, None);
+        assert!(
+            view_cyc
+                .degraded_reasons
+                .iter()
+                .any(|r| r.starts_with("block_cycle_refs(")),
+            "cyclic block must propagate block_cycle_refs reason: {:?}",
+            view_cyc.degraded_reasons
+        );
+    }
+
+    #[test]
+    fn wipeout_occluded_text_excluded_from_scene_summary() {
+        use acadrust::entities::{Text, Wipeout};
+        use acadrust::types::{Vector2, Vector3};
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+
+        let mut hidden_txt = Text::default();
+        hidden_txt.value = "C30 OLD".into();
+        hidden_txt.height = 2.0;
+        hidden_txt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
+        doc.add_entity(EntityType::Text(hidden_txt)).unwrap();
+
+        let mask = [
+            Vector2::new(0.0, 0.0),
+            Vector2::new(40.0, 0.0),
+            Vector2::new(40.0, 40.0),
+            Vector2::new(0.0, 40.0),
+            Vector2::new(0.0, 0.0),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&mask, 0.0)))
+            .unwrap();
+
+        let mut live_txt = Text::default();
+        live_txt.value = "LIVE NOTE".into();
+        live_txt.height = 2.0;
+        live_txt.insertion_point = Vector3::new(100.0, 10.0, 0.0);
+        doc.add_entity(EntityType::Text(live_txt)).unwrap();
+
+        let view = build_scene_summary(&doc, &SceneSummarySignals::default(), None, None);
+        assert_eq!(
+            view.text_count, 1,
+            "WIPEOUT-occluded text must be excluded from SceneSummaryView.text_count"
+        );
+        assert!(
+            !view.calibrating_dim_stats.has_concrete_grade_note,
+            "occluded C30 note must not pollute concrete grade detection"
+        );
     }
 }

@@ -649,6 +649,7 @@ fn inspect_with_rows(
     let mut sem = analyze_layout_semantics(
         &ctx,
         &LayoutAnalysisInput {
+            path: path_str,
             raw_layout: &raw_layout,
             ents: &ents,
             visible_entities: accum.visible_entities,
