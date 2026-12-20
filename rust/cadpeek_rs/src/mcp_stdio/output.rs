@@ -259,7 +259,7 @@ impl Write for CountingWriter {
 }
 
 /// Arguments that name an output file or directory of the tool.
-const WRITE_ARGS: [&str; 8] = [
+const WRITE_ARGS: [&str; 9] = [
     "out",
     "out_dir",
     "export_dir",
@@ -268,6 +268,7 @@ const WRITE_ARGS: [&str; 8] = [
     "csv_dir",
     "pdf",
     "jpg",
+    "labels_json",
 ];
 
 /// Raw degradation reason and registry code of a result over the frame cap.
