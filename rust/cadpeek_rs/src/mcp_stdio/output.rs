@@ -569,9 +569,25 @@ struct ResourceText<'a> {
     text: &'a Value,
 }
 
+/// Longest piece of request text echoed back in an error, in characters.
+pub(super) const MAX_ECHO_CHARS: usize = 256;
+
+/// `text` as echoed in an error: its first [`MAX_ECHO_CHARS`] characters, followed by `…`
+/// when it was cut.
+pub(super) fn clip_echo(text: &str) -> String {
+    match text.char_indices().nth(MAX_ECHO_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// JSON-RPC -32002 of a `resources/read` whose URI names no readable resource or a missing
-/// file; `data.uri` echoes the requested URI.
+/// file; `data.uri` echoes the requested URI, clipped by [`clip_echo`].
 pub(super) fn resource_not_found(id: &Value, uri: &Value) -> Value {
+    let uri = match uri.as_str() {
+        Some(text) => Value::String(clip_echo(text)),
+        None => uri.clone(),
+    };
     json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32002, "message": "Resource not found", "data": {"uri": uri}
     }})
@@ -681,6 +697,19 @@ pub(super) fn encode_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_not_found_clips_the_echoed_uri() {
+        // data.uri used to echo the request URI in full, so one multi-megabyte URI made a
+        // reply larger than the reader's control queue accepts.
+        let uri = "x".repeat(1 << 20);
+        let frame = resource_not_found(&json!(1), &json!(uri));
+        let echoed = frame["error"]["data"]["uri"].as_str().unwrap();
+        assert_eq!(echoed.chars().count(), MAX_ECHO_CHARS + 1);
+        assert!(echoed.ends_with('…'));
+        let short = resource_not_found(&json!(1), &json!("cad://x"));
+        assert_eq!(short["error"]["data"]["uri"], "cad://x");
+    }
 
     #[test]
     fn encode_escapes_text_and_streams_image_and_releases_capacity() {

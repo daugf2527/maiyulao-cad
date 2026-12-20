@@ -7,6 +7,10 @@
 //! check, not an MCP tool, so it only appears as a shell command.
 use serde_json::{json, Map, Value};
 
+/// Longest prompt argument value accepted, in bytes. A value is rendered into several example
+/// calls and escaped twice, so this keeps every rendered prompt far below the reply limit.
+const MAX_ARG_BYTES: usize = 4096;
+
 /// A prompt argument. MCP passes every prompt argument as a string.
 struct Arg {
     name: &'static str,
@@ -235,7 +239,7 @@ pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, String> {
     let prompt = PROMPTS
         .iter()
         .find(|prompt| prompt.name == name)
-        .ok_or_else(|| format!("Unknown prompt: {name}"))?;
+        .ok_or_else(|| format!("Unknown prompt: {}", super::output::clip_echo(name)))?;
     let given = match params.and_then(|p| p.get("arguments")) {
         None => None,
         Some(Value::Object(given)) if given.values().all(Value::is_string) => Some(given),
@@ -247,6 +251,12 @@ pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, String> {
             .and_then(|given| given.get(arg.name))
             .and_then(Value::as_str)
         {
+            Some(value) if value.len() > MAX_ARG_BYTES => {
+                return Err(format!(
+                    "InvalidArgs: prompt argument '{}' exceeds {MAX_ARG_BYTES} bytes",
+                    arg.name
+                ));
+            }
             Some(value) => values.push((arg.name, value)),
             None if arg.required => return Err(format!("Missing required argument: {}", arg.name)),
             None => {}
@@ -488,6 +498,25 @@ mod tests {
                 "{params:?}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_name_and_arguments_are_bounded() {
+        // An unknown prompt name was echoed in full and an argument was rendered in full
+        // (three example calls, escaped twice), so one huge request produced a reply larger
+        // than the reader's control queue accepts.
+        let name = "n".repeat(1 << 20);
+        let error = prompts_get(Some(&json!({"name": name}))).unwrap_err();
+        assert!(error.starts_with("Unknown prompt: nnn"), "{error:.40}");
+        assert!(error.len() < 1024, "{} bytes", error.len());
+        let get = |file: String| {
+            prompts_get(Some(&json!({"name": "read-drawing", "arguments": {"file": file}})))
+        };
+        assert_eq!(
+            get("\u{1}".repeat(MAX_ARG_BYTES + 1)),
+            Err(format!("InvalidArgs: prompt argument 'file' exceeds {MAX_ARG_BYTES} bytes"))
+        );
+        assert!(get("a".repeat(MAX_ARG_BYTES)).is_ok());
     }
 
     #[test]

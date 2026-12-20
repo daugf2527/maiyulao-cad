@@ -210,7 +210,21 @@ impl State {
         None
     }
 
-    fn control(&mut self, frame: Reply) {
+    /// Queues a reader-side reply. A single frame over [`MAX_CONTROL_BYTES`] could never be
+    /// queued, so it is replaced by a small -32603 error for the same id; only a queue that
+    /// is full stops the session.
+    fn control(&mut self, mut frame: Reply) {
+        if frame.body.len() > MAX_CONTROL_BYTES {
+            let id = match &frame.ticket {
+                Some(ticket) => ticket.id.clone(),
+                None => reply_id(&frame.body),
+            };
+            frame.body = jsonrpc_error(
+                id,
+                -32603,
+                "Internal error: response exceeds the 4 MiB reply limit",
+            );
+        }
         if self
             .control
             .push(frame, MAX_CONTROL, MAX_CONTROL_BYTES)
@@ -251,6 +265,16 @@ impl State {
             ticket: Some(ticket),
         });
     }
+}
+
+/// The `id` of a serialized JSON-RPC response, null when it has none.
+fn reply_id(body: &str) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        #[serde(default)]
+        id: Value,
+    }
+    serde_json::from_str::<Id>(body).map_or(Value::Null, |reply| reply.id)
 }
 
 // Execution may have changed files. Only queue admission errors are safe to retry.
@@ -885,6 +909,29 @@ mod tests {
         assert_eq!(invalid["error"]["code"], -32600);
         assert_eq!(service.state().jobs.len(), 1);
         assert_eq!(service.state().active.len(), 1);
+    }
+
+    #[test]
+    fn oversized_control_frame_is_answered_without_stopping() {
+        // One reader-side reply over the 4 MiB limit used to stop the session: every
+        // in-flight request was cancelled and later requests got no answer.
+        let service = Server::default();
+        let mut state = service.state();
+        state.try_send(json!(1), Value::Null, Newline, 1);
+        let flag = state.active[&json!(1)].clone();
+        let text = "x".repeat(MAX_CONTROL_BYTES);
+        let body = json!({"jsonrpc": "2.0", "id": 7, "result": {"text": text}}).to_string();
+        state.control(Reply {
+            body,
+            _permit: None,
+            framing: Newline,
+            ticket: None,
+        });
+        assert!(state.error.is_none());
+        assert!(!flag.load(Ordering::Acquire));
+        let reply: Value = serde_json::from_str(&state.control.frames[0].body).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(reply["error"]["code"], json!(-32603));
     }
 
     #[test]
