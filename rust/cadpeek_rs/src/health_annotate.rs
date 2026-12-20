@@ -67,7 +67,19 @@ pub struct DrawingHealthReport {
     pub missing_shx_fonts: Vec<String>,
     #[serde(default)]
     pub advisories: Vec<String>,
+    /// On a `--bbox` / `--layers` filtered report: the fields and finding codes still counted
+    /// over the whole active layout instead of the filtered scope. Omitted when unfiltered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfiltered_scope: Vec<&'static str>,
 }
+
+/// Report fields / finding codes a filtered health report still counts over the whole layout.
+const FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE: [&str; 4] = [
+    "table_count",
+    "MISSING_XREFS",
+    "MISSING_EXTERNAL_IMAGES",
+    "UNEXPLODED_PROXY_WITHOUT_GRAPHICS",
+];
 
 struct HealthInputs<'a> {
     file: &'a str,
@@ -315,6 +327,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         paper_title_block_layouts: inputs.paper_title_block_layouts.iter().map(|s| s.to_string()).collect(),
         missing_shx_fonts: inputs.missing_shx_fonts.clone(),
         advisories,
+        unfiltered_scope: Vec::new(),
     }
 }
 
@@ -933,6 +946,7 @@ pub(crate) fn health_for_scope_with_precomputed(
         unexploded_proxy_count: hygiene.unexploded_proxy_count,
     };
     let mut report = evaluate_health_inputs(&inputs);
+    report.unfiltered_scope = FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE.to_vec();
     if let Some(a) = audit {
         if a.drawing_regime == "schematic_or_diagram" {
             report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
@@ -1760,6 +1774,29 @@ mod tests {
             assert_eq!(serde_json::to_value(embedded).unwrap(),
                        serde_json::to_value(standalone).unwrap());
         }
+    }
+
+    #[test]
+    fn filtered_health_marks_whole_layout_fields() {
+        // counts that a filter does not narrow are labeled, not silently mixed.
+        let path = temp_dxf_path("health_unfiltered_scope");
+        let _guard = TempGuard(vec![path.clone()]);
+        let file = path.to_str().unwrap();
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            0., 0., 0., 10., 0., 0.,
+        ))).unwrap();
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let unfiltered = compute_health_filtered_rs(file, "auto", true, None, &[]).unwrap();
+        assert!(unfiltered.unfiltered_scope.is_empty());
+        assert!(serde_json::to_value(&unfiltered).unwrap().get("unfiltered_scope").is_none());
+        let filtered =
+            compute_health_filtered_rs(file, "auto", true, Some([20., 20., 30., 30.]), &[]).unwrap();
+        assert_eq!(filtered.unfiltered_scope, FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE);
+        assert_eq!(
+            serde_json::to_value(&filtered).unwrap()["unfiltered_scope"][0],
+            "table_count"
+        );
     }
 
     #[test]
