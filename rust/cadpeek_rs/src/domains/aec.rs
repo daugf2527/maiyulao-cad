@@ -1320,6 +1320,10 @@ pub struct CrossCheckReport {
     pub plan_missing: usize,
     pub plan_extra: usize,
     pub items: Vec<CrossCheckItem>,
+    /// Requested filters the plan occurrences could not honour: `"layer"` when a layer filter
+    /// was given, since an occurrence carries no layer. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filter_not_applied: Vec<&'static str>,
 }
 
 fn is_schedule_header_or_title(text: &str) -> bool {
@@ -1767,6 +1771,7 @@ pub(crate) fn cross_check_schedule_with_context(
         plan_missing,
         plan_extra,
         items,
+        filter_not_applied: Vec::new(),
     })
 }
 

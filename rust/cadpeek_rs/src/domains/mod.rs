@@ -671,6 +671,9 @@ pub fn compute_audit_domain_payload(
             )
             .ok();
             if let Some(ref mut rep) = cc {
+                if !layer_set.is_empty() {
+                    rep.filter_not_applied.push("layer");
+                }
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     let (mut matched, mut plan_missing, mut plan_extra) = (0usize, 0usize, 0usize);
                     for item in &mut rep.items {

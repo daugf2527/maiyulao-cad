@@ -311,6 +311,46 @@ fn cli_audit_domain_aec_emits_virtual_rooms_and_meta() {
 }
 
 #[test]
+fn cli_audit_domain_aec_marks_layer_filter_not_applied_to_cross_check() {
+    // Schedule cross-check plan occurrences carry no layer, so --layer was silently ignored
+    // for them; the report now says that the layer filter was not applied.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("git boundary");
+    let dxf_path = tmp.path().join("synthetic_room_layer.dxf");
+    let doc = build_multi_room_doc(1, 1, 0.0, 0.0);
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(&dxf_path)
+        .expect("write dxf");
+    let file = Path::new(&dxf_path).to_str().expect("utf8 path");
+    let audit = |extra: &[&str]| -> Value {
+        let mut cmd = Command::new(BIN);
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if ks.starts_with("CADPEEK_") || ks.starts_with("MAIYULAO_") {
+                cmd.env_remove(&k);
+            }
+        }
+        let out = cmd
+            .args(["audit", file, "--domain", "aec", "--json"])
+            .args(extra)
+            .output()
+            .expect("run maiyulao-cad audit --domain aec");
+        assert!(
+            out.status.success(),
+            "audit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid json")
+    };
+    let filtered = audit(&["--layer", "WALL"]);
+    let cross_check = &filtered["aec"]["cross_check"];
+    assert!(cross_check.is_object(), "aec={}", filtered["aec"]);
+    assert_eq!(cross_check["filter_not_applied"], serde_json::json!(["layer"]));
+    let plain = audit(&[]);
+    assert!(plain["aec"]["cross_check"].get("filter_not_applied").is_none());
+}
+
+#[test]
 fn cli_measure_rooms_survives_domain_lexicon_ablation() {
     // Governance invariant (`docs/heuristic_governance.md`):
     // With `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (0 domain keywords), pure-geometry wall
