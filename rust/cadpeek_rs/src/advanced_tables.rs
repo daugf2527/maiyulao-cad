@@ -6,7 +6,7 @@
 use crate::rich_ir::raster_vpclip::{decode_raster_image_from_bytes, DecodedRasterImage};
 use crate::{rot_xy, GridTableItem, LayerState, NativeTableItem, TextItem};
 use acadrust::entities::{OleObjectType, OlePresentation};
-use acadrust::{CadDocument, Entity, EntityType, Handle};
+use acadrust::{CadDocument, EntityType, Handle};
 use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, XlsOptions, Xlsb, Xlsx};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
