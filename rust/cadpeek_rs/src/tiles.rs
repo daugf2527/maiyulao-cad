@@ -2395,9 +2395,9 @@ const TILE_META = {meta_json};
 
 fn collect_text_label_points_from_ir(
     ir: &RichSceneIR,
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
+    _do_rot: bool,
+    _cos_a: f64,
+    _sin_a: f64,
 ) -> Vec<(f64, f64, String)> {
     let mut out = Vec::new();
     let mut seen_groups: HashSet<u32> = HashSet::new();
@@ -2515,20 +2515,21 @@ struct GeoJsonExportStats {
 fn export_ir_to_geojson(
     ir: &RichSceneIR,
     mapper: Option<&CadGeoMapper>,
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
+    _do_rot: bool,
+    _cos_a: f64,
+    _sin_a: f64,
     out_path: &Path,
 ) -> Result<GeoJsonExportStats, String> {
     const MAX_GEOJSON_FEATURES: usize = 100_000;
     let r7 = |v: f64| (v * 10_000_000.0).round() / 10_000_000.0;
     let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    // RichSceneIR primitives are already in world coordinates.  In particular,
+    // PreparedLayout/SceneWalker have applied the UCS auto-rotation before this
+    // exporter is called.  Rotating here again double-rotates non-georeferenced
+    // GeoJSON exports, while the tile bounds still describe the once-rotated
+    // prepared layout.
     let to_xy = |x: f64, y: f64| -> Option<[f64; 2]> {
-        let (rx, ry) = if do_rot {
-            rot_xy(x, y, cos_a, sin_a)
-        } else {
-            (x, y)
-        };
+        let (rx, ry) = (x, y);
         let (ox, oy) = if let Some(m) = mapper {
             let (lon, lat) = m.cad_to_wgs84(rx, ry);
             (r7(lon), r7(lat))
