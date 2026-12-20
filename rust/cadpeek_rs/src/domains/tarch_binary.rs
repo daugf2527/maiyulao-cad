@@ -1631,6 +1631,21 @@ fn dimension2_stream_segment((value, selector): (f64, u8)) -> Option<f64> {
     }
 }
 
+/// Direction gate: the compressed 0.0 or 1.0, or a raw finite angle with
+/// `DIMENSION2_RAW_MIN_ABS <= |d| <= 4 tau`. A canonical writer compresses
+/// exact 0.0 and 1.0, so a raw zero or subnormal is a misaligned read.
+fn dimension2_stream_direction((value, selector): (f64, u8)) -> Option<f64> {
+    match selector {
+        0 if value.is_finite()
+            && (DIMENSION2_RAW_MIN_ABS..=4.0 * std::f64::consts::TAU).contains(&value.abs()) =>
+        {
+            Some(value)
+        }
+        1 | 2 => Some(value),
+        _ => None,
+    }
+}
+
 /// Evaluate the structural predicate at `anchor_bit`. Segments are pushed into
 /// `segments` only when a sink is supplied, so the per-position scan does not
 /// allocate.
@@ -1642,16 +1657,13 @@ fn read_dimension2_stream_fields(
     let mut reader = TchBitReader::new(data, anchor_bit);
     let x = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
     let y = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
-    let (z, _) = reader.read_bit_double_strict()?;
-    if z != 0.0 {
+    let (_, z_selector) = reader.read_bit_double_strict()?;
+    if z_selector != 2 {
         return None;
     }
-    let (direction, _) = reader.read_bit_double_strict()?;
-    if !direction.is_finite() || direction.abs() > 4.0 * std::f64::consts::TAU {
-        return None;
-    }
+    let direction = dimension2_stream_direction(reader.read_bit_double_strict()?)?;
     let (dimline_offset_paper, _) = reader.read_bit_double_strict()?;
-    if !dimline_offset_paper.is_finite() {
+    if !dimline_offset_paper.is_finite() || dimline_offset_paper.abs() >= DIMENSION2_COORD_MAX_ABS {
         return None;
     }
     let count = reader.read_bit_long()?;
@@ -1713,48 +1725,16 @@ fn resolve_dimension2_object_scale(data: &[u8], anchor_bit: i64) -> Option<f64> 
     }
 }
 
-/// Extract a TCH_DIMENSION2 measurement run from a 2007+ trailing-stream
-/// payload. Measurements come only from the inline field sequence that
-/// precedes the trailing string stream; the stream contents are not consulted.
+/// Select the genuine run among candidate spans `[anchor_bit, end_bit)` given
+/// in anchor order.
 ///
-/// Field order (all `BitDouble` unless noted), starting at a drifting anchor
-/// bit because earlier fields compress to variable widths:
-///
-/// `[x, y, z, direction, dimline offset (paper), BitLong n, n x segment]`
-///
-/// Structural predicate at bit `p` (strict readers: selector `11` rejects):
-///
-/// - x and y: raw, finite, `DIMENSION2_RAW_MIN_ABS <= |v| < DIMENSION2_COORD_MAX_ABS`,
-///   or compressed 0.0; compressed 1.0 rejects;
-/// - z: exactly 0.0;
-/// - direction: finite with `|dir| <= 4 tau`;
-/// - dimline offset: finite;
-/// - n: `1..=DIMENSION2_MAX_SEGMENTS`;
-/// - each segment: raw, finite, `DIMENSION2_RAW_MIN_ABS <= v < DIMENSION2_SEGMENT_MAX`,
-///   or compressed 1.0; compressed 0.0 rejects;
-/// - the sequence ends at or before `stream_start_bit`.
-///
-/// The raw floor exists because a canonical writer compresses exact 0.0 and
-/// 1.0: raw zero or subnormal reads come from misaligned windows over zero or
-/// constant bits. The segment ceiling rejects astronomic raw reads.
-///
-/// Selection: candidate spans `[anchor_bit, end_bit)` are grouped in anchor
-/// order into overlap clusters (a span joins the current cluster when its
-/// anchor bit is before the cluster's greatest end bit). Misreads that start
-/// inside or just before the genuine run overlap it and end earlier, so within
-/// a single cluster the candidate with the strictly greatest end bit is the
-/// run. No candidate is `NotFound`; two or more clusters, or a tie on the
-/// greatest end bit, is `Ambiguous`. There is no fallback reading.
-pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Result<TchDimension2StreamRun, Dimension2StreamFailure> {
-    let mut spans: Vec<(i64, i64)> = Vec::new();
-    for anchor_bit in 0..stream_start_bit.max(0) {
-        if let Some(fields) = read_dimension2_stream_fields(data, anchor_bit, None) {
-            if fields.end_bit <= stream_start_bit {
-                spans.push((anchor_bit, fields.end_bit));
-            }
-        }
-    }
-    // Spans are already in anchor order.
+/// Spans are grouped in anchor order into overlap clusters (a span joins the
+/// current cluster when its anchor bit is before the cluster's greatest end
+/// bit). Misreads that start inside or just before the genuine run overlap it
+/// and end earlier, so within a single cluster the candidate with the strictly
+/// greatest end bit is the run. No candidate is `NotFound`; two or more
+/// clusters, or a tie on the greatest end bit, is `Ambiguous`.
+fn select_dimension2_span(spans: &[(i64, i64)]) -> Result<(i64, i64), Dimension2StreamFailure> {
     let Some(&(_, first_end)) = spans.first() else {
         return Err(Dimension2StreamFailure::NotFound);
     };
@@ -1772,6 +1752,47 @@ pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Resu
     if widest.next().is_some() {
         return Err(Dimension2StreamFailure::Ambiguous);
     }
+    Ok((anchor_bit, end_bit))
+}
+
+/// Extract a TCH_DIMENSION2 measurement run from a 2007+ trailing-stream
+/// payload. Measurements come only from the inline field sequence that
+/// precedes the trailing string stream; the stream contents are not consulted.
+///
+/// Field order (all `BitDouble` unless noted), starting at a drifting anchor
+/// bit because earlier fields compress to variable widths:
+///
+/// `[x, y, z, direction, dimline offset (paper), BitLong n, n x segment]`
+///
+/// Structural predicate at bit `p` (strict readers: selector `11` rejects):
+///
+/// - x and y: raw, finite, `DIMENSION2_RAW_MIN_ABS <= |v| < DIMENSION2_COORD_MAX_ABS`,
+///   or compressed 0.0; compressed 1.0 rejects;
+/// - z: compressed 0.0 only (a raw 0.0 is a misaligned read);
+/// - direction: compressed 0.0 or 1.0, or raw, finite, `DIMENSION2_RAW_MIN_ABS <= |dir| <= 4 tau`;
+/// - dimline offset: finite with `|v| < DIMENSION2_COORD_MAX_ABS`;
+/// - n: `1..=DIMENSION2_MAX_SEGMENTS`;
+/// - each segment: raw, finite, `DIMENSION2_RAW_MIN_ABS <= v < DIMENSION2_SEGMENT_MAX`,
+///   or compressed 1.0; compressed 0.0 rejects;
+/// - the sequence ends at or before `stream_start_bit`.
+///
+/// The raw floor exists because a canonical writer compresses exact 0.0 and
+/// 1.0: raw zero or subnormal reads come from misaligned windows over zero or
+/// constant bits. The segment ceiling rejects astronomic raw reads.
+///
+/// Selection among the candidate spans is [`select_dimension2_span`]. There is
+/// no fallback reading.
+pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Result<TchDimension2StreamRun, Dimension2StreamFailure> {
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    for anchor_bit in 0..stream_start_bit.max(0) {
+        if let Some(fields) = read_dimension2_stream_fields(data, anchor_bit, None) {
+            if fields.end_bit <= stream_start_bit {
+                spans.push((anchor_bit, fields.end_bit));
+            }
+        }
+    }
+    // Spans are already in anchor order.
+    let (anchor_bit, end_bit) = select_dimension2_span(&spans)?;
     let mut segments = Vec::new();
     let fields = read_dimension2_stream_fields(data, anchor_bit, Some(&mut segments))
         .ok_or(Dimension2StreamFailure::NotFound)?;
@@ -2972,6 +2993,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_select_dimension2_span_rules() {
+        assert_eq!(select_dimension2_span(&[]), Err(Dimension2StreamFailure::NotFound));
+        // Tie on the greatest end bit inside one cluster.
+        assert_eq!(
+            select_dimension2_span(&[(10, 100), (20, 100)]),
+            Err(Dimension2StreamFailure::Ambiguous)
+        );
+        // One cluster with a strict greatest end bit.
+        assert_eq!(select_dimension2_span(&[(10, 90), (20, 120), (30, 100)]), Ok((20, 120)));
+        // Two disjoint clusters.
+        assert_eq!(
+            select_dimension2_span(&[(10, 50), (60, 120)]),
+            Err(Dimension2StreamFailure::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn test_dimension2_stream_locked_compressed_rules() {
+        // A compressed 1.0 is never an anchor ordinate; a compressed 0.0 is
+        // never a measurement.
+        assert_eq!(dimension2_stream_coord((1.0, 1)), None);
+        assert_eq!(dimension2_stream_segment((0.0, 2)), None);
+        for prefix_fill in [false, true] {
+            let unit_x = Dim2StreamSpec {
+                prefix_fill,
+                anchor: [1.0, 98765.25],
+                ..Dim2StreamSpec::default()
+            };
+            let zero_segment = Dim2StreamSpec {
+                prefix_fill,
+                segments: vec![1200.0, 0.0, 3600.0],
+                ..Dim2StreamSpec::default()
+            };
+            for spec in [unit_x, zero_segment] {
+                let (result, anchor_bit, _) = decode_dimension2_spec(&spec);
+                assert!(
+                    !matches!(result, Ok(ref run) if run.anchor_bit == anchor_bit),
+                    "fill {prefix_fill}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_direction_gate() {
+        use std::f64::consts::FRAC_PI_2;
+        assert_eq!(dimension2_stream_direction((0.0, 2)), Some(0.0));
+        assert_eq!(dimension2_stream_direction((1.0, 1)), Some(1.0));
+        assert_eq!(dimension2_stream_direction((0.0, 0)), None);
+        assert_eq!(dimension2_stream_direction((1e-9, 0)), None);
+        assert_eq!(dimension2_stream_direction((FRAC_PI_2, 0)), Some(FRAC_PI_2));
+        assert_eq!(dimension2_stream_direction((30.0, 0)), None);
+        assert_eq!(dimension2_stream_direction((f64::NAN, 0)), None);
+    }
+
+    #[test]
+    fn test_dimension2_stream_misaligned_trailer_rejected() {
+        // Trailer that a window starting at the second-to-last segment reads
+        // as [z = raw 0.0, dir = compressed 0.0, F5 = compressed 0.0, n = 1,
+        // segment 500.0]; that window ends after the genuine run. A raw z is
+        // a misaligned read, so only the genuine span may remain.
+        let mut scratch = BitWriter::new();
+        scratch.bit_double_raw(0.0);
+        scratch.bits(0b10, 2);
+        scratch.bits(0b10, 2);
+        scratch.bit_long8(1);
+        scratch.bit_double_raw(500.0);
+        scratch.bits(0, 12);
+        let mut trailer = Vec::with_capacity(scratch.bit);
+        for idx in 0..scratch.bit {
+            trailer.push(scratch.bytes[idx / 8] & (0x80 >> (idx % 8)) != 0);
+        }
+        for prefix_fill in [false, true] {
+            let spec = Dim2StreamSpec {
+                prefix_fill,
+                trailer: trailer.clone(),
+                ..Dim2StreamSpec::default()
+            };
+            let (data, anchor_bit, end_bit, stream_start_bit) = write_dimension2_stream_payload(&spec);
+            let misaligned_bit = end_bit - 2 * 66;
+            assert!(read_dimension2_stream_fields(&data, misaligned_bit, None).is_none());
+            let run = extract_dimension2_run_stream(&data, stream_start_bit)
+                .unwrap_or_else(|e| panic!("fill {prefix_fill}: {e:?}"));
+            assert_eq!(run.anchor_bit, anchor_bit);
+            assert_eq!(run.end_bit, end_bit);
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_f5_magnitude_rejected() {
+        for f5 in [2e8, -1e8, 1e308] {
+            for prefix_fill in [false, true] {
+                let spec = Dim2StreamSpec {
+                    prefix_fill,
+                    f5,
+                    ..Dim2StreamSpec::default()
+                };
+                let (result, _, _) = decode_dimension2_spec(&spec);
+                assert_eq!(
+                    result,
+                    Err(Dimension2StreamFailure::NotFound),
+                    "f5 {f5}, fill {prefix_fill}"
+                );
+            }
+        }
+        let spec = Dim2StreamSpec {
+            f5: 5e6,
+            ..Dim2StreamSpec::default()
+        };
+        let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+        let run = result.expect("in-range F5 must decode");
+        assert_eq!((run.anchor_bit, run.end_bit), (anchor_bit, end_bit));
+        assert_eq!(run.dimline_offset_paper, 5e6);
     }
 
     #[test]
