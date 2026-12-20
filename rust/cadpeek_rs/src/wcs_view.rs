@@ -6,27 +6,13 @@
 //! (`.insertion_point`, `.alignment_point`, `.text_middle_point`, `.start_angle`, `.end_angle`,
 //! `.center`, `.first_corner`, etc.), eliminating `#12`-class OCS/WCS drift by construction.
 
-use std::f64::consts::TAU;
-
 use acadrust::entities::{
-    Arc, AttributeEntity, Circle, DimensionBase, LwPolyline, MText, Polyline2D, Text,
-    TextHorizontalAlignment, TextVerticalAlignment, Tolerance,
+    Arc, AttributeEntity, Text, TextHorizontalAlignment, TextVerticalAlignment,
 };
 use acadrust::Vector3;
 
-use crate::geometry_core::{attrib_anchor_wcs, dimension_text_middle_wcs, ocs_arc_point_wcs};
+use crate::geometry_core::attrib_anchor_wcs;
 use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
-
-/// WCS-normalized circular arc view.
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-pub struct WcsArc {
-    pub center: [f64; 2],
-    pub radius: f64,
-    pub sweep_rad: f64,
-    pub start_pt: [f64; 2],
-    pub end_pt: [f64; 2],
-}
 
 /// Convert `TEXT` visual anchor (honoring horizontal/vertical alignment) from OCS to WCS.
 #[inline]
@@ -66,65 +52,11 @@ pub fn text_visual_anchor_wcs(t: &Text) -> [f64; 2] {
     [wx, wy]
 }
 
-/// Convert `TEXT` insertion point from OCS to WCS.
-#[inline]
-pub fn text_insertion_wcs(t: &Text) -> [f64; 2] {
-    let (wx, wy) = ocs_to_wcs_2d(
-        t.normal,
-        t.insertion_point.x,
-        t.insertion_point.y,
-        t.insertion_point.z,
-    );
-    [wx, wy]
-}
-
 /// Convert `ATTRIB` visual anchor from OCS to WCS.
 #[inline]
 pub fn attrib_anchor_wcs_2d(att: &AttributeEntity) -> [f64; 2] {
     let (wx, wy) = attrib_anchor_wcs(att);
     [wx, wy]
-}
-
-/// Extract `MTEXT` insertion point (already WCS per DXF spec).
-#[inline]
-pub fn mtext_anchor_wcs(m: &MText) -> [f64; 2] {
-    [m.insertion_point.x, m.insertion_point.y]
-}
-
-/// Extract `TOLERANCE` insertion point (already WCS per DXF spec).
-#[inline]
-pub fn tolerance_anchor_wcs(tol: &Tolerance) -> [f64; 2] {
-    [tol.insertion_point.x, tol.insertion_point.y]
-}
-
-/// Convert `DIMENSION` `text_middle_point` from OCS to WCS.
-#[inline]
-pub fn dimension_text_middle_wcs_2d(base: &DimensionBase) -> Option<[f64; 2]> {
-    dimension_text_middle_wcs(base).map(|(x, y)| [x, y])
-}
-
-/// Convert `CIRCLE` center from OCS to WCS and return `(center_wcs, abs_radius)`.
-#[inline]
-pub fn circle_wcs(c: &Circle) -> ([f64; 2], f64) {
-    let (wx, wy) = ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
-    ([wx, wy], c.radius.abs())
-}
-
-/// Convert `ARC` geometry from OCS to a [`WcsArc`].
-#[inline]
-pub fn arc_wcs(a: &Arc) -> WcsArc {
-    let (cx, cy) = ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
-    let r = a.radius.abs();
-    let sweep_rad = (a.end_angle - a.start_angle).rem_euclid(TAU);
-    let (sx, sy) = ocs_arc_point_wcs(a.normal, a.center, a.radius, a.start_angle);
-    let (ex, ey) = ocs_arc_point_wcs(a.normal, a.center, a.radius, a.end_angle);
-    WcsArc {
-        center: [cx, cy],
-        radius: r,
-        sweep_rad,
-        start_pt: [sx, sy],
-        end_pt: [ex, ey],
-    }
 }
 
 /// Project an `ARC` into a WCS polyline via `Mat4::IDENTITY.project_circle`
@@ -138,28 +70,6 @@ pub fn project_arc_poly_wcs(a: &Arc, steps: impl Fn(f64, f64) -> usize) -> Vec<[
     };
     let n = steps(arc.sweep.abs(), a.radius.abs()).max(1);
     arc.sample_with_steps(n, true)
-}
-
-/// Convert `LWPOLYLINE` vertices from OCS to WCS 2D points.
-pub fn lwpolyline_vertices_wcs(lp: &LwPolyline) -> Vec<[f64; 2]> {
-    lp.vertices
-        .iter()
-        .map(|v| {
-            let (wx, wy) = ocs_to_wcs_2d(lp.normal, v.location.x, v.location.y, lp.elevation);
-            [wx, wy]
-        })
-        .collect()
-}
-
-/// Convert `POLYLINE2D` vertices from OCS to WCS 2D points.
-pub fn polyline2d_vertices_wcs(p2: &Polyline2D) -> Vec<[f64; 2]> {
-    p2.vertices
-        .iter()
-        .map(|v| {
-            let (wx, wy) = ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
-            [wx, wy]
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -203,6 +203,7 @@ pub(crate) fn resolve_dimension_override_text(
 /// owns measurement computation × `insert_scale` × linear `DIMLFAC` (angular dimensions never
 /// multiply linear `DIMLFAC`), precision/rounding, `DIMPOST`, and `<>` substitution including
 /// empty-measurement `""` semantics.
+#[cfg(test)]
 pub(crate) fn resolve_dimension_text(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
