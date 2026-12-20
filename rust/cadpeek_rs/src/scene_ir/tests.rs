@@ -2925,8 +2925,8 @@ fn test_p0_conic_tangent_and_inscribed_polygon_containment_with_world_offset() {
 
 #[test]
 fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
-    use acadrust::entities::{Insert, Line, MText, Ole2Frame, Tolerance};
-    use acadrust::objects::{ObjectType, UnderlayDefinition, UnderlayType};
+    use acadrust::entities::{Insert, Line, MText, Ole2Frame, Tolerance, UnderlayType};
+    use acadrust::objects::{ObjectType, UnderlayDefinition};
     use acadrust::tables::{BlockRecord, Layer};
     use acadrust::types::{LineWeight, Vector3};
 
@@ -2982,13 +2982,13 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
     mt_plain.value = "PLAIN LABEL".to_string();
     mt_plain.insertion_point = Vector3::new(5.0, 30.0, 0.0);
     mt_plain.height = 3.0;
-    let h_mt_plain = doc.add_entity(EntityType::MText(mt_plain)).unwrap();
+    let h_mt_plain = doc.add_entity(EntityType::MText(Box::new(mt_plain))).unwrap();
 
     let mut mt_fmt = MText::new();
     mt_fmt.value = r"{\fArial;50\S+0.02^-0.01;}".to_string();
     mt_fmt.insertion_point = Vector3::new(5.0, 40.0, 0.0);
     mt_fmt.height = 3.0;
-    let h_mt_fmt = doc.add_entity(EntityType::MText(mt_fmt)).unwrap();
+    let h_mt_fmt = doc.add_entity(EntityType::MText(Box::new(mt_fmt))).unwrap();
 
     let mut tol = Tolerance::default();
     tol.text = r"{\Fgdt;j}%%v0.05%%vA".to_string();
