@@ -108,6 +108,11 @@ pub fn decode_from_dxf_codes(
         direction_rad: None,
         dimline_offset: None,
         measurements: Vec::new(),
+        measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
     })
 }
 
@@ -538,6 +543,82 @@ pub fn decode_binary_tarch_entity_scaled(
     Some(decoded)
 }
 
+/// Paper height of TCH_DIMENSION2 label text in millimetres; multiplied by the
+/// object-level drawing scale to give the label height in drawing units.
+const DIMENSION2_LABEL_PAPER_HEIGHT_MM: f64 = 3.0;
+
+/// Build a TCH_DIMENSION2 entity from the 2007+ trailing-stream generation.
+/// Measurements come only from `extract_dimension2_run_stream`; there is no
+/// fallback geometry when it fails. The offset and label height are scaled by
+/// the object's own scale field only — never by the host `$DIMSCALE` — and
+/// stay `None` when that scale is unresolved.
+///
+/// Failure reasons are reported in the typed fields
+/// `dimension_run_unavailable_reason` and `dimline_offset_unavailable_reason`,
+/// and the resolved scale in `object_scale` / `object_scale_source`; none of
+/// them is ever written into `properties`.
+fn dimension2_stream_entity(
+    dxf_name: &str,
+    kind: TarchEntityKind,
+    raw: &[u8],
+    payload: &crate::domains::tarch_binary::TchBinaryPayload,
+    stream_start_bit: i64,
+) -> TarchDecodedEntity {
+    let mut entity = TarchDecodedEntity {
+        handle: String::new(),
+        dxf_class: dxf_name.to_string(),
+        kind,
+        layer: String::new(),
+        has_proxy_graphics: false,
+        decoded_from: "tch_binary_stream_dimension2",
+        experimental_heuristic: false,
+        start: None,
+        end: None,
+        center: None,
+        width: None,
+        height: None,
+        thickness: None,
+        rotation_deg: None,
+        label: None,
+        properties: payload.properties.clone(),
+        text_items: payload.text_items.clone(),
+        points: Vec::new(),
+        direction_rad: None,
+        dimline_offset: None,
+        measurements: Vec::new(),
+        measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
+    };
+    match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
+        Ok(run) => {
+            entity.start = Some(run.anchor);
+            entity.center = Some(run.anchor);
+            entity.direction_rad = Some(run.direction);
+            entity.object_scale = run.object_scale;
+            entity.object_scale_source = run.object_scale_source.map(|s| s.as_str().to_string());
+            match run.dimline_offset() {
+                Ok(offset) => entity.dimline_offset = Some(offset),
+                Err(reason) => entity.dimline_offset_unavailable_reason = Some(reason.to_string()),
+            }
+            entity.height = run
+                .object_scale
+                .map(|s| DIMENSION2_LABEL_PAPER_HEIGHT_MM * s)
+                .filter(|h| h.is_finite() && *h > 0.0);
+            // Candidate override texts; acceptance (count match and non-empty
+            // entries) is decided by `dimension_chain`.
+            entity.measurement_labels = payload.text_items.iter().map(|t| t.trim().to_string()).collect();
+            entity.measurements = run.segments;
+        }
+        Err(failure) => {
+            entity.dimension_run_unavailable_reason = Some(failure.reason().to_string());
+        }
+    }
+    entity
+}
+
 /// Plugin-internal binary decode core: depends only on the raw payload bytes and the
 /// class name, never on the host application's entity representation, so the same
 /// code path serves both the kernel hook adapter and the `CustomObjectEnabler` plugin
@@ -550,14 +631,21 @@ pub fn decode_binary_tarch_fields(
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
-    // TCH_DIMENSION2 inline-generation runs are fully self-contained binary:
-    // anchor, direction, offset and measurements all sit at fixed bit offsets
-    // and the object carries no readable text at all, so the decode happens
-    // before the string-content guard below. The trailing-stream generation
-    // instead cipher-encodes its measurements as digit strings in the stream,
-    // which is the structural discriminator between the two layouts — a stream
-    // carrying pure numbers means the fixed-offset layout does not apply.
+    // TCH_DIMENSION2 is decoded before the string-content guard below because
+    // its measurements are binary fields, not stream text. The trailing-stream
+    // (2007+) generation — a non-degenerate trailing stream carrying a
+    // TDBXDATAMAP marker — goes to `dimension2_stream_entity` and never falls
+    // through to the generic point scan. Otherwise the pre-2007 fixed-offset
+    // reader (anchor, direction, offset and measurements at fixed bit offsets)
+    // runs unless the payload carries a non-empty
+    // pure-number text, in which case the fixed-offset layout does not apply
+    // (pre-2007 objects carry no readable text) and the payload continues to
+    // the generic path below.
     if kind == TarchEntityKind::Dimension && dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
+        if payload.trailing_stream_generation {
+            let stream_start = payload.stream.as_ref().map(|s| s.start_bit)?;
+            return Some(dimension2_stream_entity(dxf_name, kind, raw, &payload, stream_start));
+        }
         let stream_carrying_measurements = payload
             .text_items
             .iter()
@@ -586,6 +674,11 @@ pub fn decode_binary_tarch_fields(
                     direction_rad: Some(run.direction),
                     dimline_offset: Some(run.dimline_offset),
                     measurements: run.segments,
+                    measurement_labels: Vec::new(),
+                    object_scale: None,
+                    object_scale_source: None,
+                    dimline_offset_unavailable_reason: None,
+                    dimension_run_unavailable_reason: None,
                 });
             }
         }
@@ -1027,6 +1120,11 @@ pub fn decode_binary_tarch_fields(
         direction_rad: None,
         dimline_offset: None,
         measurements: Vec::new(),
+        measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
     })
 }
 
@@ -1161,6 +1259,11 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         direction_rad: None,
                         dimline_offset: None,
                         measurements: Vec::new(),
+                        measurement_labels: Vec::new(),
+                        object_scale: None,
+                        object_scale_source: None,
+                        dimline_offset_unavailable_reason: None,
+                        dimension_run_unavailable_reason: None,
                     });
                 }
                 let _ = &p.payload;
@@ -1478,19 +1581,23 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                         lineweight_mm: None,
                         linetype: None,
                     });
-                    // Extension lines tie every measured point to the dimension line.
-                    for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                        out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                            points: vec![*m, *d],
-                            bulges: Vec::new(),
-                            closed: false,
-                            layer: layer.clone(),
-                            aci_color: None,
-                            lineweight_mm: None,
-                            linetype: None,
-                        });
+                    // Extension lines tie every measured point to the dimension line;
+                    // a degraded chain draws the dimension line on the measured line,
+                    // so they would be zero-length and are skipped.
+                    if !chain.degraded {
+                        for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                            out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                                points: vec![*m, *d],
+                                bulges: Vec::new(),
+                                closed: false,
+                                layer: layer.clone(),
+                                aci_color: None,
+                                lineweight_mm: None,
+                                linetype: None,
+                            });
+                        }
                     }
-                    let text_height = 3.0 * dim_scale.max(1.0);
+                    let text_height = chain.label_height.unwrap_or(3.0 * dim_scale.max(1.0));
                     let dir = decoded.direction_rad.unwrap_or(0.0);
                     for (mid, content) in &chain.labels {
                         out.primitives.push(CanonicalPrimitiveDto::Text {
@@ -1975,6 +2082,388 @@ mod tests {
         }
     }
 
+    fn pad_bits_to(out: &mut TestBitWriter, bit: usize) {
+        while out.bits < bit {
+            out.bit(false);
+        }
+    }
+
+    /// Pre-2007 fixed-offset TCH_DIMENSION2 layout: offset at bit 153, anchor
+    /// x/y at 300/366, direction at 434, the raw segment run at 576, then two
+    /// compressed-zero terminators.
+    fn dimension2_inline_payload() -> TestBitWriter {
+        let mut raw = TestBitWriter::new();
+        pad_bits_to(&mut raw, 153);
+        raw.bit_double(-2081.5);
+        pad_bits_to(&mut raw, 300);
+        raw.bit_double(3429112.10);
+        pad_bits_to(&mut raw, 366);
+        raw.bit_double(175455.24);
+        pad_bits_to(&mut raw, 434);
+        raw.bit_double(std::f64::consts::FRAC_PI_2);
+        pad_bits_to(&mut raw, 576);
+        for seg in [1350.0, 2900.0, 1189.74] {
+            raw.bit_double(seg);
+        }
+        raw.bits(0b10, 2);
+        raw.bits(0b10, 2);
+        raw
+    }
+
+    #[test]
+    fn test_dimension2_pre2007_inline_unchanged() {
+        let plain = dimension2_inline_payload();
+        let mut pseudo_stream = dimension2_inline_payload();
+        append_tarch_string_stream(&mut pseudo_stream, &["", "", ""]);
+        for raw in [&plain.bytes, &pseudo_stream.bytes] {
+            let decoded = decode_binary_tarch_fields("TCH_DIMENSION2", raw, None, 1.0)
+                .expect("pre-2007 inline dimension must decode");
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::json!({
+                    "handle": "",
+                    "dxf_class": "TCH_DIMENSION2",
+                    "kind": "dimension",
+                    "layer": "",
+                    "has_proxy_graphics": false,
+                    "decoded_from": "tch_binary_inline_dimension2",
+                    "experimental_heuristic": false,
+                    "start": [3429112.10, 175455.24],
+                    "end": null,
+                    "center": [3429112.10, 175455.24],
+                    "width": null,
+                    "height": null,
+                    "thickness": null,
+                    "rotation_deg": null,
+                    "label": null,
+                    "direction_rad": std::f64::consts::FRAC_PI_2,
+                    "dimline_offset": -2081.5,
+                    "measurements": [1350.0, 2900.0, 1189.74]
+                })
+            );
+        }
+    }
+    const DIM2_MARKERS: [&str; 2] = ["TDBXDATAMAP_BLOCK_BEGIN_", "TDBXDATAMAP_BLOCK_END_"];
+
+    fn dim2_stream<'a>(tail: &[&'a str]) -> Vec<&'a str> {
+        DIM2_MARKERS.iter().copied().chain(tail.iter().copied()).collect()
+    }
+
+    /// 2007+ trailing-stream TCH_DIMENSION2 payload. The 255-bit prefix of ONE
+    /// bits makes every strict read starting inside it hit selector 11, so the
+    /// entity tests do not depend on predicate details. The optional scale
+    /// field is followed by the long fixed scale suffix, then the anchor, z,
+    /// direction, paper offset (F5), BitLong count, segments and a zero gap
+    /// before the trailing string stream.
+    fn dimension2_stream_payload(
+        scale: Option<f64>,
+        anchor: [f64; 2],
+        direction: f64,
+        f5: f64,
+        segments: &[f64],
+        stream: &[&str],
+    ) -> Vec<u8> {
+        let mut raw = TestBitWriter::new();
+        for _ in 0..255 {
+            raw.bit(true);
+        }
+        if let Some(scale) = scale {
+            raw.bit_double(scale);
+            raw.bits(0x8024_1501, 32);
+        }
+        raw.bit_double(anchor[0]);
+        raw.bit_double(anchor[1]);
+        raw.bit_double(0.0);
+        raw.bit_double(direction);
+        raw.bit_double(f5);
+        raw.bits(0b01, 2);
+        raw.bits(segments.len() as u64, 8);
+        for seg in segments {
+            raw.bit_double(*seg);
+        }
+        raw.bits(0, 12);
+        append_tarch_string_stream(&mut raw, stream);
+        raw.bytes
+    }
+
+    fn decode_dimension2(raw: &[u8]) -> TarchDecodedEntity {
+        decode_binary_tarch_fields("TCH_DIMENSION2", raw, None, 100.0)
+            .expect("stream-generation TCH_DIMENSION2 must yield an entity")
+    }
+
+    const DIM2_ANCHOR: [f64; 2] = [41250.5, 18730.25];
+
+    #[test]
+    fn test_dimension2_stream_entity_scale_resolved() {
+        let raw = dimension2_stream_payload(
+            Some(50.0),
+            DIM2_ANCHOR,
+            std::f64::consts::FRAC_PI_6,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
+        assert_eq!(decoded.start, Some(DIM2_ANCHOR));
+        assert_eq!(decoded.center, Some(DIM2_ANCHOR));
+        assert_eq!(decoded.dimline_offset, Some(300.0));
+        assert_eq!(decoded.height, Some(150.0));
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, Some(50.0));
+        assert_eq!(decoded.object_scale_source, Some("raw".to_string()));
+        assert_eq!(decoded.dimline_offset_unavailable_reason, None);
+        assert!(!decoded.properties.contains_key("dimline_offset_unavailable_reason"));
+        assert!(!decoded.dimension_chain().unwrap().degraded);
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_scale_unresolved_degrades() {
+        let raw = dimension2_stream_payload(
+            None,
+            DIM2_ANCHOR,
+            std::f64::consts::FRAC_PI_6,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
+        assert_eq!(decoded.dimline_offset, None);
+        assert_eq!(decoded.height, None);
+        assert_eq!(decoded.object_scale, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("object_scale_unresolved".to_string()));
+        assert!(!decoded.properties.contains_key("dimline_offset_unavailable_reason"));
+        let chain = decoded.dimension_chain().unwrap();
+        assert!(chain.degraded);
+        assert_eq!(chain.dimline, chain.measured);
+        let (x0, y0, x1, y1) = chain.measured.iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
+        );
+        let bbox = decoded.bbox_2d().unwrap();
+        for (got, want) in [(bbox.0, x0), (bbox.1, y0), (bbox.2, x1), (bbox.3, y1)] {
+            assert!((got - want).abs() <= 1e-9, "bbox {bbox:?} vs measured extent");
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_failure_has_no_fallback_geometry() {
+        // A position-like triple and a height-like double the generic
+        // `binary_points` path would pick, but no BitLong count or segment run.
+        let mut raw = TestBitWriter::new();
+        for _ in 0..255 {
+            raw.bit(true);
+        }
+        raw.bit_double(12345.25);
+        raw.bit_double(6789.5);
+        raw.bit_double(0.0);
+        raw.bit_double(3.5);
+        raw.bits(0, 12);
+        append_tarch_string_stream(&mut raw, &dim2_stream(&[]));
+        let decoded = decode_dimension2(&raw.bytes);
+        assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
+        assert_eq!(decoded.start, None);
+        assert_eq!(decoded.center, None);
+        assert!(decoded.measurements.is_empty());
+        assert_eq!(decoded.dimension_run_unavailable_reason, Some("not_found".to_string()));
+        assert!(!decoded.properties.contains_key("dimension_run_unavailable_reason"));
+        assert_eq!(serde_json::to_value(&decoded).unwrap()["dimension_run_unavailable_reason"], "not_found");
+        assert!(decoded.bbox_2d().is_none());
+    }
+
+    #[test]
+    fn test_dimension2_stream_plaintext_number_routes_structurally() {
+        // A plain number in the stream is display text, not a layout
+        // discriminator: the generation is chosen by the stream structure.
+        let raw = dimension2_stream_payload(
+            Some(100.0),
+            DIM2_ANCHOR,
+            std::f64::consts::FRAC_PI_2,
+            7.5,
+            &[600.0],
+            &dim2_stream(&["600"]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
+        assert_eq!(decoded.measurements, vec![600.0]);
+        assert_eq!(decoded.measurement_labels, vec!["600".to_string()]);
+    }
+
+    #[test]
+    fn test_dimension2_override_labels_require_matching_count() {
+        let segments = [500.0, 750.0, 500.0];
+        let decode = |tail: &[&str]| {
+            decode_dimension2(&dimension2_stream_payload(
+                Some(100.0),
+                DIM2_ANCHOR,
+                0.25,
+                -4.5,
+                &segments,
+                &dim2_stream(tail),
+            ))
+        };
+        let chain_labels = |e: &TarchDecodedEntity| -> Vec<String> {
+            e.dimension_chain().unwrap().labels.into_iter().map(|(_, t)| t).collect()
+        };
+
+        let matched = decode(&["200", "300", "200"]);
+        assert_eq!(matched.measurement_labels, vec!["200", "300", "200"]);
+        assert_eq!(chain_labels(&matched), vec!["200", "300", "200"]);
+        assert_eq!(matched.measurements, segments.to_vec());
+
+        // Supplied unconditionally; dimension_chain rejects the count mismatch.
+        let short = decode(&["300"]);
+        assert_eq!(short.measurement_labels, vec!["300"]);
+        assert_eq!(chain_labels(&short), vec!["500", "750", "500"]);
+        assert_eq!(short.measurements, segments.to_vec());
+
+        // A GUID is not payload text, so no candidate label is supplied.
+        let guid_only = decode(&["{6B29FC40-CA47-1067-B31D-00DD010662DA}"]);
+        assert!(guid_only.text_items.is_empty());
+        assert_eq!(guid_only.measurement_labels, guid_only.text_items);
+        assert_eq!(chain_labels(&guid_only), vec!["500", "750", "500"]);
+
+        // A blank text never overrides, whether or not payload filtering
+        // keeps it.
+        let blank = decode(&["200", " ", "200"]);
+        assert_eq!(chain_labels(&blank), vec!["500", "750", "500"]);
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_scale_out_of_series_degrades() {
+        let raw = dimension2_stream_payload(
+            Some(0.2),
+            DIM2_ANCHOR,
+            std::f64::consts::FRAC_PI_6,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, None);
+        assert_eq!(decoded.object_scale_source, None);
+        assert_eq!(decoded.dimline_offset, None);
+        assert_eq!(decoded.height, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("object_scale_unresolved".to_string()));
+        assert_eq!(decoded.dimension_run_unavailable_reason, None);
+        let chain = decoded.dimension_chain().unwrap();
+        assert!(chain.degraded);
+        assert_eq!(chain.dimline, chain.measured);
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_offset_out_of_range() {
+        let raw = dimension2_stream_payload(
+            Some(100.0),
+            DIM2_ANCHOR,
+            0.25,
+            5e6,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, Some(100.0));
+        assert_eq!(decoded.object_scale_source, Some("raw".to_string()));
+        assert_eq!(decoded.dimline_offset, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("dimline_offset_out_of_range".to_string()));
+        assert_eq!(decoded.height, Some(300.0));
+        let chain = decoded.dimension_chain().unwrap();
+        assert!(chain.degraded);
+        let (x0, y0, x1, y1) = chain.measured.iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
+        );
+        let bbox = decoded.bbox_2d().unwrap();
+        for (got, want) in [(bbox.0, x0), (bbox.1, y0), (bbox.2, x1), (bbox.3, y1)] {
+            assert!(got.is_finite());
+            assert!((got - want).abs() <= 1e-9, "bbox {bbox:?} vs measured extent");
+        }
+    }
+
+    #[test]
+    fn test_dimension2_two_tier_outer_anchor_on_inner_dimline() {
+        let (scale, f5) = (100.0, 8.0);
+        let inner_segments = [1500.0, 2250.0, 1750.0];
+        let total: f64 = inner_segments.iter().sum();
+        for d in [0.0, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_4] {
+            let a = [30500.75, 12250.5];
+            let inner = decode_dimension2(&dimension2_stream_payload(
+                Some(scale),
+                a,
+                d,
+                f5,
+                &inner_segments,
+                &dim2_stream(&[]),
+            ));
+            let offset = f5 * scale;
+            let outer_anchor = [a[0] - offset * d.sin(), a[1] + offset * d.cos()];
+            let outer = decode_dimension2(&dimension2_stream_payload(
+                Some(scale),
+                outer_anchor,
+                d,
+                2.0 * f5,
+                &[total],
+                &dim2_stream(&[]),
+            ));
+            let inner_dimline = inner.dimension_chain().unwrap().dimline[0];
+            let outer_start = outer.start.expect("outer run must decode");
+            for k in 0..2 {
+                assert!(
+                    (outer_start[k] - inner_dimline[k]).abs() <= 1e-6,
+                    "d={d}: outer {outer_start:?} vs inner dimline {inner_dimline:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_enabler_primitives() {
+        use cad_plugin_api::{CanonicalPrimitiveDto, CustomEntityRawView};
+        let reg = crate::domains::default_enabler_registry();
+        let decode = |scale: Option<f64>| {
+            let raw_bytes = dimension2_stream_payload(
+                scale,
+                DIM2_ANCHOR,
+                std::f64::consts::FRAC_PI_6,
+                6.0,
+                &[1200.0, 2400.0, 900.0],
+                &dim2_stream(&[]),
+            );
+            reg.decode_entity(&CustomEntityRawView {
+                dxf_name: "TCH_DIMENSION2".to_string(),
+                raw_bytes,
+                dim_scale: Some(100.0),
+                ..Default::default()
+            })
+            .output
+            .primitives
+        };
+        let summarize = |prims: &[CanonicalPrimitiveDto]| {
+            let heights: Vec<f64> = prims
+                .iter()
+                .filter_map(|p| match p {
+                    CanonicalPrimitiveDto::Text { height, .. } => Some(*height),
+                    _ => None,
+                })
+                .collect();
+            let polylines = prims
+                .iter()
+                .filter(|p| matches!(p, CanonicalPrimitiveDto::Polyline2D { .. }))
+                .count();
+            (heights, polylines)
+        };
+
+        let (heights, polylines) = summarize(&decode(Some(50.0)));
+        assert_eq!(heights, vec![150.0; 3]);
+        assert_eq!(polylines, 1 + 4);
+
+        let (heights, polylines) = summarize(&decode(None));
+        assert_eq!(heights, vec![300.0; 3]);
+        assert_eq!(polylines, 1);
+    }
 }
 
 #[cfg(test)]

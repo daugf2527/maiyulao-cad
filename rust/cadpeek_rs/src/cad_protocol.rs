@@ -590,25 +590,28 @@ pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
         .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
         .collect();
 
-    // 1. Exact whole-token non-numeric scale enumerations (typography-whitespace normalized, `V6-05`)
-    if matches!(
-        up_nodot.as_str(),
-        "NTS"
-            | "N T S"
-            | "NOT TO SCALE"
-            | "AS SHOWN"
-            | "AS NOTED"
-            | "VARIES"
-            | "NONE"
-            | "N/A"
-            | "NA"
-            | "FULL"
-            | "FULL SIZE"
-            | "FULL SCALE"
-    ) || matches!(
-        up_compact_nodot.as_str(),
-        "NTS" | "NOTTOSCALE" | "ASSHOWN" | "ASNOTED" | "N/A"
-    ) || tb_hooks().is_some_and(|h| (h.is_non_numeric_scale_token)(&compact_cjk))
+    // 1. Exact whole-token non-numeric scale enumerations (typography-whitespace normalized, `V6-05`).
+    // The English words are a lexicon too, so they honor `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
+    let en_non_numeric = !tb_ablated()
+        && (matches!(
+            up_nodot.as_str(),
+            "NTS"
+                | "N T S"
+                | "NOT TO SCALE"
+                | "AS SHOWN"
+                | "AS NOTED"
+                | "VARIES"
+                | "NONE"
+                | "N/A"
+                | "NA"
+                | "FULL"
+                | "FULL SIZE"
+                | "FULL SCALE"
+        ) || matches!(
+            up_compact_nodot.as_str(),
+            "NTS" | "NOTTOSCALE" | "ASSHOWN" | "ASNOTED" | "N/A"
+        ));
+    if en_non_numeric || tb_hooks().is_some_and(|h| (h.is_non_numeric_scale_token)(&compact_cjk))
     {
         return Some(ParsedScale { factor: None });
     }
@@ -676,7 +679,11 @@ pub fn validate_scale_bnf(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// English month names are a lexicon: disabled under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
 fn parse_en_month(tok: &str) -> Option<u32> {
+    if tb_ablated() {
+        return None;
+    }
     let clean = tok
         .trim()
         .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
@@ -3822,6 +3829,31 @@ mod tests {
         assert_eq!(parse_dim_physical_value(r#"Room1=12'-0""#), Some(144.0));
         assert_eq!(parse_dim_physical_value(r#"bldWALL=6""#), Some(6.0));
         assert_eq!(parse_dim_physical_value(r#"12'-6 1/2""#), Some(150.5));
+    }
+
+    #[test]
+    fn english_scale_and_month_words_follow_lexicon_ablation() {
+        // NTS / AS SHOWN and JAN..DEC are lexicons, so they must stop
+        // matching under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`; numeric grammars stay on.
+        // The switch is cached per process: also run this test once with it on.
+        if !cad_kernel::domain_lexicons_disabled() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cad_protocol::tests::english_scale_and_month_words_follow_lexicon_ablation"])
+                .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let ablated = tb_ablated();
+        for word in ["NTS", "N.T.S.", "AS SHOWN", "Not To Scale", "VARIES"] {
+            assert_eq!(parse_scale_bnf(word).is_none(), ablated, "{word}");
+        }
+        assert_eq!(parse_en_month("Sep").is_none(), ablated);
+        assert_eq!(is_valid_date_bnf("12 Sep 2022"), !ablated);
+        assert_eq!(parse_scale_bnf("1:100").unwrap().factor, Some(0.01));
+        assert!(is_valid_date_bnf("2026-12-10"));
     }
 
     #[test]

@@ -7,7 +7,23 @@ use acadrust::{objects::ObjectType, CadDocument};
 use std::{collections::BTreeMap, path::Path};
 
 const PT: f64 = 72. / 25.4;
+const MAX_PLOT_STYLE_BYTES: u64 = 16 * 1024 * 1024;
 type Rgb = (u8, u8, u8);
+
+fn read_plot_style(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let unreadable = |e: std::io::Error| format!("InvalidArgs: unreadable plot style: {e}");
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .map_err(unreadable)?
+        .take(MAX_PLOT_STYLE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(unreadable)?;
+    if raw.len() as u64 > MAX_PLOT_STYLE_BYTES {
+        return Err("InvalidArgs: plot style exceeds 16 MiB".into());
+    }
+    Ok(raw)
+}
 
 #[derive(Default)]
 pub(super) struct Plot {
@@ -33,8 +49,7 @@ impl Plot {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("InvalidArgs: invalid style filename")?;
-        let raw =
-            std::fs::read(path).map_err(|e| format!("InvalidArgs: unreadable plot style: {e}"))?;
+        let raw = read_plot_style(path)?;
         let table = ctb::parse_ctb_bytes(name, &raw).map_err(|e| format!("InvalidArgs: {e}"))?;
         plot.filename = Some(name.into());
         if table.is_stb {
@@ -164,5 +179,26 @@ impl Plot {
             rgb = (0, 0, 0)
         }
         (rgb, if weights { mm * PT as f32 } else { 0. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_plot_style_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.ctb");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PLOT_STYLE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            read_plot_style(&path).unwrap_err(),
+            "InvalidArgs: plot style exceeds 16 MiB"
+        );
+        std::fs::write(&path, b"ctb").unwrap();
+        assert_eq!(read_plot_style(&path).unwrap(), b"ctb");
     }
 }

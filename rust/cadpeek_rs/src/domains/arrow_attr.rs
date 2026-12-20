@@ -55,7 +55,11 @@ fn r3(v: f64) -> f64 {
     cad_kernel::ScaleContext::round_sig12(v)
 }
 
+/// Layer-name lexicon; under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` no layer is excluded by name.
 fn is_structural_or_border_layer(layer: &str) -> bool {
+    if cad_kernel::domain_lexicons_disabled() {
+        return false;
+    }
     let up = layer.trim().to_ascii_uppercase();
     up.starts_with("WALL")
         || up.contains("-WALL")
@@ -1196,6 +1200,27 @@ mod tests {
     use super::*;
     use acadrust::entities::{Leader, Line, LwPolyline, LwVertex, Solid, Text};
     use acadrust::{CadDocument, EntityType, Vector2, Vector3};
+
+    #[test]
+    fn structural_layer_lexicon_follows_ablation_switch() {
+        // wall/axis/border layer words are a lexicon.
+        // The switch is cached per process: also run this test once with it on.
+        if !cad_kernel::domain_lexicons_disabled() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "domains::arrow_attr::tests::structural_layer_lexicon_follows_ablation_switch"])
+                .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let enabled = !cad_kernel::domain_lexicons_disabled();
+        for layer in ["A-WALL", "AXIS", "BORDER", "墙体"] {
+            assert_eq!(is_structural_or_border_layer(layer), enabled, "{layer}");
+        }
+        assert!(!is_structural_or_border_layer("PART"));
+    }
 
     #[test]
     fn test_hand_drawn_two_line_arrow_and_native_leader_attribution() {

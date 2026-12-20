@@ -660,6 +660,26 @@ fn public_samples_keep_hint_invariants() {
     session.finish();
 }
 
+/// 隐藏 CLI 旧别名 loops / stats 在 blocked 与 missing 合成宿主上：结果根对象带 degraded_reasons，
+/// 且满足 check_object 不变量（degraded_hints 紧跟其后、逐条对应）
+#[test]
+fn legacy_loops_and_stats_carry_hints() {
+    let tmp = hermetic_tempdir();
+    let root = tmp.path();
+    for (name, host) in stage_synthetic(root) {
+        let file = path_str(&host);
+        for verb in ["loops", "stats"] {
+            let tag = format!("cli {name} {verb}");
+            let v = cli_json(&tag, &[verb, file, "--json"], root);
+            let obj = v
+                .as_object()
+                .unwrap_or_else(|| panic!("{tag}: result is not an object"));
+            assert!(obj.contains_key("degraded_reasons"), "{tag}: degraded_reasons missing");
+            check_object(&tag, obj);
+        }
+    }
+}
+
 /// 原因串数组中每条的 stem（断言消息用，不输出括号内可能含临时路径的参数）
 fn reason_stems(v: &Value) -> Vec<&str> {
     v.as_array()

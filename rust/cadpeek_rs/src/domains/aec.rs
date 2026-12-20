@@ -1320,6 +1320,10 @@ pub struct CrossCheckReport {
     pub plan_missing: usize,
     pub plan_extra: usize,
     pub items: Vec<CrossCheckItem>,
+    /// Requested filters the plan occurrences could not honour: `"layer"` when a layer filter
+    /// was given, since an occurrence carries no layer. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filter_not_applied: Vec<&'static str>,
 }
 
 fn is_schedule_header_or_title(text: &str) -> bool {
@@ -1463,7 +1467,9 @@ fn parse_schedule_rows(
     title: &str,
     rows: &[Vec<String>],
 ) -> Vec<(String, usize, String)> {
-    if rows.len() < 2 {
+    // Schedule title / code / qty / summary headers are all lexicons, so the whole
+    // schedule parse is off under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
+    if cad_kernel::domain_lexicons_disabled() || rows.len() < 2 {
         return Vec::new();
     }
     // Locate header row (within first 3 rows) containing code + qty column headers
@@ -1565,7 +1571,15 @@ pub(crate) fn cross_check_schedule_with_context(
     pack: Option<&cad_plugin_api::RulePack>,
 ) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
-    let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+    // Reuse the request-scoped inspect (audit already computed it) instead of re-running it.
+    let inspect = match crate::doc_loader::request_cached_inspect(path_str, layout_arg, auto_rotate, false) {
+        Some(ins) => ins,
+        None => {
+            let ins = std::sync::Arc::new(inspect_impl(path_str, layout_arg, auto_rotate)?);
+            crate::doc_loader::record_request_inspect(path_str, layout_arg, auto_rotate, false, &ins);
+            ins
+        }
+    };
     let owned_grid;
     let axis_grid: Option<&AxisGrid> = match precomputed_axis_grid {
         Some(g) => Some(g),
@@ -1760,13 +1774,14 @@ pub(crate) fn cross_check_schedule_with_context(
     Ok(CrossCheckReport {
         ok: true,
         file: path_str.to_string(),
-        layout: inspect.active_layout,
+        layout: inspect.active_layout.clone(),
         schedule_tables_found,
         items_checked: items.len(),
         matched,
         plan_missing,
         plan_extra,
         items,
+        filter_not_applied: Vec::new(),
     })
 }
 
@@ -2330,6 +2345,60 @@ mod tests {
 
         let _ = fs::remove_file(&arch_p);
         let _ = fs::remove_file(&mep_p);
+    }
+
+    #[test]
+    fn cross_check_shares_request_scoped_inspect() {
+        // cross_check reuses / records the request-level inspect cache.
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("cadpeek_aec_req_inspect_{ts}.dxf"));
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+        let file = p.to_str().unwrap();
+        let (cached_before, first, cached_after, second) =
+            crate::doc_loader::with_request_snapshot(file, || {
+                let before = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let first = cross_check_schedule_rs(file, "Model", false).unwrap();
+                let after = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let second = cross_check_schedule_rs(file, "Model", false).unwrap();
+                (before.is_some(), first, after, second)
+            });
+        let _ = fs::remove_file(&p);
+        assert!(!cached_before);
+        let cached = cached_after.expect("cross_check records the request-scoped inspect");
+        assert_eq!(first.layout, cached.active_layout);
+        assert_eq!(second.layout, first.layout);
+        assert_eq!(second.items_checked, first.items_checked);
+    }
+
+    #[test]
+    fn schedule_header_lexicon_follows_ablation_switch() {
+        // door/window schedule header words are a lexicon.
+        // The switch is cached per process: also run this test once with it on.
+        if !cad_kernel::domain_lexicons_disabled() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "domains::aec::tests::schedule_header_lexicon_follows_ablation_switch"])
+                .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let rows: Vec<Vec<String>> = [["CODE", "QTY"], ["M1021", "4"], ["C1515", "2"]]
+            .iter()
+            .map(|r| r.iter().map(|c| c.to_string()).collect())
+            .collect();
+        let items = parse_schedule_rows("DOOR SCHEDULE", &rows);
+        assert_eq!(items.is_empty(), cad_kernel::domain_lexicons_disabled());
+        if !cad_kernel::domain_lexicons_disabled() {
+            assert_eq!(items.len(), 2);
+        }
     }
 
     #[test]

@@ -101,8 +101,9 @@ struct Body {
     data: Vec<u8>,
     permit: Permit,
     cap: usize,
-    /// The frame outgrew `cap`; any other write error is contention, cancellation or OOM.
-    over_cap: bool,
+    /// Size of a frame that outgrew `cap`: past the cap the buffer and its permit are released
+    /// and the rest is only counted. Any write error is contention, cancellation or OOM.
+    over_cap: Option<usize>,
 }
 
 pub(super) struct Permit {
@@ -118,14 +119,24 @@ impl Drop for Permit {
 
 impl Write for Body {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(counted) = self.over_cap.as_mut() {
+            if request_cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            *counted = counted.saturating_add(buf.len());
+            return Ok(buf.len());
+        }
         let required = self
             .data
             .len()
             .checked_add(buf.len())
             .ok_or(io::ErrorKind::FileTooLarge)?;
         if required > self.cap {
-            self.over_cap = true;
-            return Err(io::ErrorKind::FileTooLarge.into());
+            self.over_cap = Some(required);
+            self.data = Vec::new();
+            self.permit.budget.used.fetch_sub(self.permit.bytes, Ordering::Relaxed);
+            self.permit.bytes = 0;
+            return Ok(buf.len());
         }
         if required > self.permit.bytes {
             if request_cancelled() {
@@ -245,21 +256,8 @@ fn is_core_tool(tool: &str) -> bool {
         .any(|s| s.mcp_tool_name == tool)
 }
 
-/// Counts the bytes of a frame without storing them.
-struct CountingWriter(usize);
-
-impl Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Arguments that name an output file or directory of the tool.
-const WRITE_ARGS: [&str; 8] = [
+const WRITE_ARGS: [&str; 9] = [
     "out",
     "out_dir",
     "export_dir",
@@ -268,6 +266,7 @@ const WRITE_ARGS: [&str; 8] = [
     "csv_dir",
     "pdf",
     "jpg",
+    "labels_json",
 ];
 
 /// Raw degradation reason and registry code of a result over the frame cap.
@@ -450,9 +449,13 @@ fn response<'a>(
     }
 }
 
-/// Serializes one frame against the budget. On failure, tells whether the frame outgrew
-/// the per-result cap; otherwise it met contention, cancellation or allocation failure.
-fn write_frame(budget: &Arc<Budget>, frame: &impl Serialize) -> Result<(String, Permit), bool> {
+/// Serializes one frame against the budget, in a single pass. On failure, carries the exact
+/// size of a frame that outgrew the per-result cap; `None` means contention, cancellation or
+/// allocation failure.
+fn write_frame(
+    budget: &Arc<Budget>,
+    frame: &impl Serialize,
+) -> Result<(String, Permit), Option<usize>> {
     let mut body = Body {
         data: Vec::new(),
         permit: Permit {
@@ -460,12 +463,15 @@ fn write_frame(budget: &Arc<Budget>, frame: &impl Serialize) -> Result<(String, 
             bytes: 0,
         },
         cap: budget.frame_cap,
-        over_cap: false,
+        over_cap: None,
     };
     if serde_json::to_writer(&mut body, frame).is_err() {
-        return Err(body.over_cap);
+        return Err(None);
     }
-    let text = String::from_utf8(body.data).map_err(|_| false)?;
+    if let Some(bytes) = body.over_cap {
+        return Err(Some(bytes));
+    }
+    let text = String::from_utf8(body.data).map_err(|_| None)?;
     Ok((text, body.permit))
 }
 
@@ -485,22 +491,20 @@ pub(super) fn encode(
         ),
     };
     let frame = response(id, call, &text, image.as_deref(), failed.is_some());
-    let over_cap = match write_frame(budget, &frame) {
+    let result_bytes = match write_frame(budget, &frame) {
         Ok(done) => return Some(done),
-        Err(over_cap) => over_cap,
+        Err(Some(bytes)) => bytes,
+        // In-flight contention, cancellation and allocation failure stay JSON-RPC -32002.
+        Err(None) => return None,
     };
-    // In-flight contention, cancellation and allocation failure stay JSON-RPC -32002.
-    if !over_cap {
-        return None;
-    }
-    let (result_bytes, limit_bytes) = (frame_size(&frame)?, budget.frame_cap);
+    let limit_bytes = budget.frame_cap;
     if let (None, Some(value)) = (failed, text.as_object()) {
         if wrote_files(call, &text) {
             let compact = receipt(value, image.is_some(), result_bytes, limit_bytes);
             match write_frame(budget, &response(id, call, &compact, None, false)) {
                 Ok(done) => return Some(done),
-                Err(false) => return None,
-                Err(true) => {
+                Err(None) => return None,
+                Err(Some(_)) => {
                     let outputs = Some(written(call));
                     let body = too_large(&text, result_bytes, budget, true, outputs, None);
                     return write_frame(budget, &response(id, call, &body, None, true)).ok();
@@ -514,14 +518,6 @@ pub(super) fn encode(
         Some(executed) => too_large(&text, result_bytes, budget, executed, None, None),
     };
     write_frame(budget, &response(id, call, &body, None, true)).ok()
-}
-
-/// The exact size of a frame over the cap: only such a frame is serialized a second time,
-/// counted without being stored.
-fn frame_size(frame: &impl Serialize) -> Option<usize> {
-    let mut counter = CountingWriter(0);
-    serde_json::to_writer(&mut counter, frame).ok()?;
-    Some(counter.0)
 }
 
 /// The isError body of a successful result over the frame cap, suggesting the narrower
@@ -568,9 +564,25 @@ struct ResourceText<'a> {
     text: &'a Value,
 }
 
+/// Longest piece of request text echoed back in an error, in characters.
+pub(super) const MAX_ECHO_CHARS: usize = 256;
+
+/// `text` as echoed in an error: its first [`MAX_ECHO_CHARS`] characters, followed by `…`
+/// when it was cut.
+pub(super) fn clip_echo(text: &str) -> String {
+    match text.char_indices().nth(MAX_ECHO_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// JSON-RPC -32002 of a `resources/read` whose URI names no readable resource or a missing
-/// file; `data.uri` echoes the requested URI.
+/// file; `data.uri` echoes the requested URI, clipped by [`clip_echo`].
 pub(super) fn resource_not_found(id: &Value, uri: &Value) -> Value {
+    let uri = match uri.as_str() {
+        Some(text) => Value::String(clip_echo(text)),
+        None => uri.clone(),
+    };
     json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32002, "message": "Resource not found", "data": {"uri": uri}
     }})
@@ -643,9 +655,8 @@ pub(super) fn encode_resource(
             };
             match write_frame(budget, &frame) {
                 Ok((text, permit)) => return Some((text, Some(permit))),
-                Err(false) => return None,
-                Err(true) => {
-                    let result_bytes = frame_size(&frame)?;
+                Err(None) => return None,
+                Err(Some(result_bytes)) => {
                     // The suggested call is a tools/call, which in a structured session carries
                     // the result twice (text and structuredContent); this frame has it once.
                     let call_bytes = if call.structured {
@@ -666,12 +677,9 @@ pub(super) fn encode_resource(
     let frame = resource_error(id, uri, error);
     match write_frame(budget, &frame) {
         Ok((text, permit)) => Some((text, Some(permit))),
-        Err(false) => None,
-        Err(true) => {
-            let result_bytes = match result_bytes {
-                Some(bytes) => bytes,
-                None => frame_size(&frame)?,
-            };
+        Err(None) => None,
+        Err(Some(bytes)) => {
+            let result_bytes = result_bytes.unwrap_or(bytes);
             Some((unfit_resource(id, uri, result_bytes, budget).to_string(), None))
         }
     }
@@ -680,6 +688,54 @@ pub(super) fn encode_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_cap_frame_is_sized_in_one_pass_and_frees_its_permit() {
+        // An oversized frame was serialized up to the cap, dropped, then serialized again in
+        // full just to learn its size. The count now continues in the same pass and holds
+        // neither the buffer nor its share of the output budget.
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let value = json!({"text": "x".repeat(10_000)});
+        let size = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(write_frame(&budget, &value).err(), Some(Some(size)));
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cancellation_stops_counting_an_over_cap_frame() {
+        // The size of an oversized frame was counted with no cancellation check, so a
+        // cancelled request kept a worker busy serializing the whole frame.
+        struct CancelMidway(CancelFlag);
+        impl Serialize for CancelMidway {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                // Past the 1024-byte cap: the frame is now only counted.
+                seq.serialize_element(&"x".repeat(2048))?;
+                self.0.store(true, Ordering::Release);
+                seq.serialize_element(&"y".repeat(2048))?;
+                seq.end()
+            }
+        }
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let flag = CancelFlag::default();
+        let frame = CancelMidway(flag.clone());
+        let result = with_request(Some(flag), || write_frame(&budget, &frame));
+        assert_eq!(result.err(), Some(None));
+    }
+
+    #[test]
+    fn resource_not_found_clips_the_echoed_uri() {
+        // data.uri used to echo the request URI in full, so one multi-megabyte URI made a
+        // reply larger than the reader's control queue accepts.
+        let uri = "x".repeat(1 << 20);
+        let frame = resource_not_found(&json!(1), &json!(uri));
+        let echoed = frame["error"]["data"]["uri"].as_str().unwrap();
+        assert_eq!(echoed.chars().count(), MAX_ECHO_CHARS + 1);
+        assert!(echoed.ends_with('…'));
+        let short = resource_not_found(&json!(1), &json!("cad://x"));
+        assert_eq!(short["error"]["data"]["uri"], "cad://x");
+    }
 
     #[test]
     fn encode_escapes_text_and_streams_image_and_releases_capacity() {

@@ -2044,12 +2044,18 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 };
                 push_line(chain.dimline[0], chain.dimline[n - 1]);
-                for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                    push_line(*m, *d);
+                // A degraded chain draws the dimension line on the measured
+                // line, so its extension lines would be zero-length.
+                if !chain.degraded {
+                    for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                        push_line(*m, *d);
+                    }
                 }
-                // Paper-standard dimension text height scaled by the drawing's
-                // dimension scale, the same rule native dimensions follow.
-                let height_world = 3.0 * self.doc.header.dim_scale.max(1.0) * mat.scale_est();
+                // Decoded label height when present; otherwise a fixed 3.0 paper-unit
+                // height x max($DIMSCALE, 1), the fixed fallback for decoded dimension
+                // runs. Unlike TOLERANCE it is not derived from $DIMTXT/$INSUNITS.
+                let height_world =
+                    chain.label_height.unwrap_or(3.0 * self.doc.header.dim_scale.max(1.0)) * mat.scale_est();
                 let dir = dec.direction_rad.unwrap_or(0.0);
                 for (mid, content) in &chain.labels {
                     let (wx, wy) = mat.apply(mid[0], mid[1]);

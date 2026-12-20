@@ -397,6 +397,7 @@ fn materialize_query_enrich(
         })?;
     let computed = Arc::new(crate::elicitation_eval::CachedQueryEnrich::from_doc_for_layout(
         &doc,
+        Some(std::path::Path::new(path_str)),
         Some(active_layout),
     ));
     Some(Arc::clone(cell.get_or_init(|| computed)))

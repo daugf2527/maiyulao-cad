@@ -2,7 +2,7 @@
 
 # 🐟 Maiyulao CAD（卖鱼佬看图王）
 
-### 免装 AutoCAD，让任何 AI 直接打开、读懂、修改和测量 DWG/DXF 图纸
+### 不装 AutoCAD 和天正，让 AI 直接看、画、算 DWG 图纸，DeepSeek 也能画 CAD 图
 
 **免费开源 · 任何 AI 工具都能接 · Windows、Mac、Linux、安卓手机都能跑 · 图纸不上传**
 
@@ -12,7 +12,7 @@
 > <a href="https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
 > 👉 [立即开通 / 查价](https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) · [已有 Plus 补差升 Pro](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad)
 
-电脑没装 AutoCAD，DWG 图纸打不开？要数门窗阀门、量管线面积、查假尺寸、批量 DWG 转 PDF？把图纸交给你的 AI，它直接读几何、图块、图层和文字，拿到真数字，不用对着截图猜。
+电脑没装 AutoCAD，DWG 图纸打不开？天正图纸打开全是代理对象、门窗墙柱不显示？Mac 上看不了 DWG？要数门窗阀门、量管线面积、查假尺寸、几百张 DWG 批量转 PDF，或者让 AI 从零画一张户型图、压力管道焊点图？把图纸交给你的 AI，它直接读几何、图块、图层和文字，拿到真数字，不用对着截图猜；画图也是真生成能打开的 DWG/DXF，不是生成一张图片。
 
 就一个约 21MB 的小文件。免 AutoCAD、免 ODA、免授权费，MIT 商用免费。全本地离线运行，图纸不出你的机器。
 
@@ -30,6 +30,14 @@
 | 自动算量：图块数量、管线长度、房间净面积 | 抓假尺寸：标 1500 实际画 1200，当场圈出 | 版本对比：改了什么出红线图 |
 | --- | --- | --- |
 | ![自动算量实测](./docs/screenshots/takeoff_area_showcase_zh.jpg) | ![假尺寸检查实测](./docs/screenshots/audit_tamper_showcase_zh.jpg) | ![版本对比红线实测](./docs/screenshots/diff_redline_showcase_zh.jpg) |
+
+## 你是不是遇到这些事
+
+- **天正图纸打不开、不装天正看图**：天正图纸打开全是代理对象、门窗墙柱不显示？不装天正也能看：墙、门、窗、柱、尺寸这 5 大构件能解出来，能数、能量、能算量；说实话，复杂的天正对象不全，解不出的会明确告诉你，不会装作看懂了。
+- **DWG批量转PDF**：几百张 DWG 一张张打开转 PDF 太费劲？DWG批量转PDF，一次转成可搜索的矢量 PDF，还能按图框拆分、列图号图名。
+- **焊点图怎么画**：压力管道焊点图要一个个标焊口？把单线图、管线图交给 AI，AI画CAD图生成焊点图，焊口编号和数量一起出来。
+- **DeepSeek画CAD**：DeepSeek 能画 CAD 图吗？能。DeepSeek画CAD、AI画CAD图，一句话生成户型图，生成的是能打开的 DWG/DXF，不是图片；text to CAD，本地运行，图纸不上云。
+- **Mac看DWG图纸**：Mac 上看不了 DWG、还要装虚拟机？Mac看DWG图纸不用折腾：Mac、Win、Linux、Android 都能跑，不装 AutoCAD 直接看、量、算，自动算量、AI审图、查假尺寸一起做。
 
 ## 安装：丢给 AI 一句话
 
@@ -71,7 +79,7 @@ MIT 协议，个人和商用都免费，可私有化部署，核心引擎一直�
 
 ## 关键词
 
-Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD · 一句话画图 · 一句话出图 · AI自动出图 · 户型图生成 · AI读DWG图纸 · AI读图纸 · DWG查看器 · DWG编辑器 · 免装CAD看图 · 手机看DWG · AutoCAD替代 · 自动算量 · AI自动算量 · DWG算量 · 图纸算量 · CAD算量 · 数门窗 · 图块统计 · 管线长度统计 · 房间面积测量 · 工程量清单 · 工程量统计 · AI审图 · 查假尺寸 · 假尺寸检查 · 图纸对比 · 红线对比 · 图纸拆分 · 图框拆分 · 批量转PDF · DWG转PDF · CAD MCP · DWG MCP · AI Agent CAD工具 · 免费CAD工具 · 本地运行 · 图纸不上传 · 企业私有化部署 · 内网部署 · 商业支持 · 定制开发
+AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 天正代理对象 · 焊点图怎么画 · 压力管道焊点图 · DWG批量转PDF · Mac看DWG图纸 · 不装AutoCAD看DWG · DWG打不开 · 自动算量 · AI审图 · 查假尺寸 · 数门窗 · 图块统计 · 管线长度统计 · 房间面积测量 · 工程量清单 · 图纸对比 · 红线对比 · 图框拆分 · text to CAD · DWG MCP · CAD MCP · quantity takeoff · fake dimension audit · AI读DWG图纸 · DWG查看器 · 免装CAD看图 · 手机看DWG · AutoCAD替代 · 本地运行 · 图纸不上传 · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · QQ群450053762
 
 ## 致谢
 

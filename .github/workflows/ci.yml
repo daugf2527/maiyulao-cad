@@ -52,6 +52,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Check version sync & kernel boundaries on Windows paths
+        shell: bash
+        run: |
+          python scripts/ci/sync_versions.py --check
+          python scripts/ci/verify_architecture_gates.py --phase p2
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs

@@ -1203,12 +1203,9 @@ impl ShxFontRegistry {
         for d in extra_dirs {
             reg.add_dir(d);
         }
-        if let Ok(env_dirs) = std::env::var("CADPEEK_SHX_DIR") {
-            for part in env_dirs.split([':', ';']) {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    reg.add_dir(trimmed);
-                }
+        if let Some(env_dirs) = std::env::var_os("CADPEEK_SHX_DIR") {
+            for dir in shx_dirs_from_env(&env_dirs) {
+                reg.add_dir(dir);
             }
         }
         for d in standard_shx_dirs() {
@@ -1741,11 +1738,46 @@ fn normalize_shx_key(raw: &str) -> String {
     lower.strip_suffix(".shx").unwrap_or(&lower).to_string()
 }
 
+/// Split a `CADPEEK_SHX_DIR` value into directories using the platform path-list separator
+/// (`;` on Windows, `:` elsewhere); non-Windows platforms also accept `;`.
+fn shx_dirs_from_env(value: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(value)
+        .flat_map(|dir| {
+            let dir = dir.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                vec![dir]
+            } else {
+                dir.split(';').map(str::to_owned).collect()
+            }
+        })
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
+        .collect()
+}
+
+/// Every installed `<program_files>/Autodesk/AutoCAD*/Fonts` directory, newest product name first.
+#[cfg(any(target_os = "windows", test))]
+fn autocad_font_dirs(program_files: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(program_files.join("Autodesk")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("AutoCAD"))
+        .map(|entry| entry.path().join("Fonts"))
+        .filter(|dir| dir.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| b.cmp(a));
+    dirs
+}
+
 fn standard_shx_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(&home).join(".local/share/cadpeek/shx"));
-        dirs.push(PathBuf::from(&home).join(".local/share/fonts/shx"));
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join(".local/share/cadpeek/shx"));
+        dirs.push(home.join(".local/share/fonts/shx"));
     }
     #[cfg(target_os = "linux")]
     {
@@ -1763,9 +1795,10 @@ fn standard_shx_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        for ver in ["AutoCAD 2025", "AutoCAD 2024", "AutoCAD 2023", "AutoCAD 2022", "AutoCAD 2020"] {
-            dirs.push(PathBuf::from(format!("C:\\Program Files\\Autodesk\\{ver}\\Fonts")));
-        }
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
+        dirs.extend(autocad_font_dirs(&program_files));
     }
     dirs
 }
@@ -2261,5 +2294,40 @@ mod tests {
         assert!(c3.is_rebar && c3.inferred_by_name);
         let c4 = crate::domains::aec::classify_rebar_shx_font("gbenor.shx", Some(&reg));
         assert!(!c4.is_rebar && !c4.inferred_by_name);
+    }
+
+    #[test]
+    fn shx_dir_env_splits_platform_path_lists() {
+        use std::path::PathBuf;
+        if cfg!(windows) {
+            assert_eq!(
+                shx_dirs_from_env(std::ffi::OsStr::new(r"C:\CAD\Fonts; D:\cad fonts ;;")),
+                vec![PathBuf::from(r"C:\CAD\Fonts"), PathBuf::from(r"D:\cad fonts")]
+            );
+        } else {
+            assert_eq!(
+                shx_dirs_from_env(std::ffi::OsStr::new(" /a/fonts :/b;/c ;; ")),
+                vec![PathBuf::from("/a/fonts"), PathBuf::from("/b"), PathBuf::from("/c")]
+            );
+        }
+    }
+
+    #[test]
+    fn autocad_font_dirs_lists_every_installed_release() {
+        let root = tempfile::tempdir().unwrap();
+        let autodesk = root.path().join("Autodesk");
+        for name in ["AutoCAD 2021", "AutoCAD 2027", "AutoCAD LT 2026", "Revit 2027"] {
+            std::fs::create_dir_all(autodesk.join(name).join("Fonts")).unwrap();
+        }
+        std::fs::create_dir_all(autodesk.join("AutoCAD 2019")).unwrap();
+        assert_eq!(
+            autocad_font_dirs(root.path()),
+            vec![
+                autodesk.join("AutoCAD LT 2026").join("Fonts"),
+                autodesk.join("AutoCAD 2027").join("Fonts"),
+                autodesk.join("AutoCAD 2021").join("Fonts"),
+            ]
+        );
+        assert!(autocad_font_dirs(&root.path().join("missing")).is_empty());
     }
 }

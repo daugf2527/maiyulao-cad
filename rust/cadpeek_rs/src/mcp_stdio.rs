@@ -2106,8 +2106,10 @@ fn run_stats_or_instances_tool(
         gap_tol,
         include_occluded,
     })?;
-    serde_json::to_value(&res)
-        .map_err(|e| CadError::runtime(format!("Failed serializing stats result: {e}")))
+    let mut value = serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing stats result: {e}")))?;
+    crate::agent_hints::attach_degraded_hints(&mut value);
+    Ok(value)
 }
 
 fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
@@ -2187,8 +2189,10 @@ fn tool_cad_loops(args: &Value) -> Result<Value, CadError> {
         gap_tol,
         include_occluded,
     })?;
-    serde_json::to_value(&res)
-        .map_err(|e| CadError::runtime(format!("Failed serializing loops result: {e}")))
+    let mut value = serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("Failed serializing loops result: {e}")))?;
+    crate::agent_hints::attach_degraded_hints(&mut value);
+    Ok(value)
 }
 
 fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {

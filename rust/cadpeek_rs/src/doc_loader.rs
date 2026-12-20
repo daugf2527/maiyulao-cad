@@ -1605,6 +1605,8 @@ struct RequestSnapshot {
 struct RequestIdentity {
     doc_id: Box<str>,
     legacy_v1: Option<Box<str>>,
+    /// XREF children seen by the first `derive_request_identity` of the request.
+    children: Option<crate::fidelity_ext::XrefChildSnapshot>,
 }
 
 thread_local! {
@@ -1663,6 +1665,7 @@ pub(crate) fn record_request_identity(
                 snapshot.identity = Some(RequestIdentity {
                     doc_id: doc_id.into(),
                     legacy_v1: legacy_v1.map(Into::into),
+                    children: None,
                 });
                 Ok(())
             }
@@ -1685,6 +1688,8 @@ pub fn request_doc_id(path_str: &str) -> Option<String> {
 
 /// `(doc_id, legacy_v1)` for `path_str`, preferring the identity already recorded in the
 /// current request; only an empty slot derives it from `deps` (once) and records it.
+/// The XREF children of the first derivation are kept with the identity; a later call
+/// whose `deps` saw different children means an XREF changed mid-request (`InputChanged`).
 pub(crate) fn derive_request_identity(
     path_str: &str,
     host: FileVersion,
@@ -1692,12 +1697,36 @@ pub(crate) fn derive_request_identity(
     policy: &crate::fidelity_ext::XrefSandboxPolicy,
     host_path: &Path,
 ) -> Result<(String, Option<String>), String> {
-    if let Some(recorded) = request_identity(path_str) {
+    let children = deps.child_snapshot();
+    if let Some(recorded) = recorded_identity_with_children(path_str, &children)? {
         return Ok(recorded);
     }
     let (doc_id, legacy) = deps.identity(host, policy, host_path);
     record_request_identity(path_str, &doc_id, legacy.as_deref())?;
+    recorded_identity_with_children(path_str, &children)?;
     Ok((doc_id, legacy))
+}
+
+/// The identity recorded for `path_str` in the current request, checked against the XREF
+/// `children` seen now: the first children seen become the baseline, a difference later is
+/// `InputChanged`. `None` outside a request or before an identity is recorded.
+fn recorded_identity_with_children(
+    path_str: &str,
+    children: &crate::fidelity_ext::XrefChildSnapshot,
+) -> Result<Option<(String, Option<String>)>, CadError> {
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        let Some(identity) = slot
+            .as_mut()
+            .filter(|s| s.path == path_str)
+            .and_then(|s| s.identity.as_mut())
+        else {
+            return Ok(None);
+        };
+        if *identity.children.get_or_insert_with(|| children.clone()) != *children {
+            return Err(CadError::input_changed("attached XREF changed during request"));
+        }
+        Ok(Some((identity.doc_id.to_string(), identity.legacy_v1.as_deref().map(str::to_owned))))
+    })
 }
 
 /// The host `CachedCadDoc` already loaded and version-verified in the current

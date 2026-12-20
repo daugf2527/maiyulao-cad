@@ -247,8 +247,9 @@ fn spline_degree_17_is_rejected_with_reason_in_inspect() {
         "degree 17 degraded_reasons mention {DEGREE_REASON}: {:?}",
         insp["degraded_reasons"]
     );
+    // SPLINE 实体与 HATCH 的样条边界边各计一次（HATCH 边不再被静默丢弃）
     let count = insp["warning_counts"][DEGREE_REASON].as_u64().unwrap_or(0);
-    assert!(count >= 1, "warning_counts[{DEGREE_REASON}] >= 1, got {:?}", insp["warning_counts"]);
+    assert!(count >= 2, "warning_counts[{DEGREE_REASON}] >= 2, got {:?}", insp["warning_counts"]);
 }
 
 #[test]

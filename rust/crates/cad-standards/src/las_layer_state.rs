@@ -92,7 +92,7 @@ pub fn state_to_summary(state: LayerState) -> LayerStateSummary {
 
 /// Read an AutoCAD `.las` layer state file from disk (supports UTF-8 and UTF-16LE/BE BOM).
 pub fn read_las_file(path: impl AsRef<Path>) -> Result<LayerState, StandardsError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::read_side_file(path.as_ref())?;
     let text = decode_text_with_bom(&bytes)?;
     parse_las_str(&text)
 }

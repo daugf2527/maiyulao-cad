@@ -547,6 +547,14 @@ pub fn resolve_xrefs_rs(
     resolve_xrefs_tracked(doc, parent_path, max_depth, &policy, None, None)
 }
 
+/// Child XREF versions and missing targets recorded with a request identity (see
+/// [`XrefDependencies::child_snapshot`]).
+#[derive(Clone, PartialEq)]
+pub(crate) struct XrefChildSnapshot {
+    versions: Vec<(PathBuf, crate::cache_version::FileVersion)>,
+    missing: Vec<String>,
+}
+
 /// Keep resolution decisions (including missing files) separate from file contents.
 /// A new sibling can take precedence even when the old target has not changed.
 #[derive(Default)]
@@ -575,6 +583,23 @@ impl XrefDependencies {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.paths.is_empty()
+    }
+
+    /// Order-independent view of the recorded child versions and missing targets, compared
+    /// within one request to notice an XREF rewritten mid-request (no hashing, not counted).
+    pub(crate) fn child_snapshot(&self) -> XrefChildSnapshot {
+        let mut versions: Vec<(PathBuf, crate::cache_version::FileVersion)> =
+            self.versions.iter().map(|(path, version)| (path.clone(), *version)).collect();
+        versions.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut missing: Vec<String> = self
+            .paths
+            .iter()
+            .filter(|(_, _, resolved)| resolved.is_none())
+            .map(|(_, raw, _)| raw.clone())
+            .collect();
+        missing.sort();
+        missing.dedup();
+        XrefChildSnapshot { versions, missing }
     }
 
     /// Document identity (see `doc_identity`): the host token when nothing was recorded,
@@ -2416,6 +2441,35 @@ mod tests {
         let deps = tracked_deps(&host_path, &policy);
         let version = FileVersion::read(&host_path, None).unwrap();
         (deps.doc_id(version, &policy, &host_path), deps.legacy_v1_token(version, &policy))
+    }
+
+    #[test]
+    fn derive_request_identity_rejects_xref_rewritten_mid_request() {
+        // a later derivation in the same request compares its XREF children
+        // with the first one instead of silently returning the first identity.
+        let dir = fs::canonicalize(make_temp_dir("midrequest_xref")).unwrap();
+        let host = write_closure(&dir);
+        let key = host.to_str().unwrap().to_owned();
+        let host_path = crate::scene_ir::scene_host_path(&host);
+        let policy = current_xref_sandbox_policy(&host_path);
+        let version = FileVersion::read(&host_path, None).unwrap();
+        let before = tracked_deps(&host_path, &policy);
+        let derive = |deps: &XrefDependencies| {
+            crate::doc_loader::derive_request_identity(&key, version, deps, &policy, &host_path)
+        };
+        let (first, again, after) = crate::doc_loader::with_request_snapshot(&key, || {
+            let first = derive(&before);
+            let again = derive(&tracked_deps(&host_path, &policy));
+            write_dxf_with_xref(&dir.join("child.dxf"), "Grand", "grandchild.dxf");
+            let after = derive(&tracked_deps(&host_path, &policy));
+            (first, again, after)
+        });
+        let first = first.unwrap();
+        assert!(first.0.starts_with("v2:"), "{first:?}");
+        assert_eq!(again, Ok(first));
+        let err = after.unwrap_err();
+        assert!(err.starts_with("InputChanged"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

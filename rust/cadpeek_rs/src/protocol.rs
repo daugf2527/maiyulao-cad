@@ -69,6 +69,27 @@ pub struct TarchDecodedEntity {
     /// Ordered measured segment lengths of a dimension run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<f64>,
+    /// Candidate per-segment display texts overriding the formatted measurements.
+    /// `dimension_chain` uses them only when their count equals `measurements.len()`
+    /// and every entry is non-empty after trimming; measurements themselves stay numeric.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurement_labels: Vec<String>,
+    /// Object-level drawing scale decoded from the entity itself, when resolved
+    /// (dimensionless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_scale: Option<f64>,
+    /// Producer-defined token naming how `object_scale` was encoded (for example
+    /// raw or compressed); `None` when the scale is unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_scale_source: Option<String>,
+    /// Why `dimline_offset` is `None` for a decoded run, as a stable snake_case
+    /// token; `None` when the offset is present or not applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimline_offset_unavailable_reason: Option<String>,
+    /// Why no dimension run (anchor, direction, measurements) was decoded, as a
+    /// stable snake_case token; `None` when a run was decoded or not applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_run_unavailable_reason: Option<String>,
 }
 
 /// Fully converted geometry of a decoded dimension run: the measured chain,
@@ -86,6 +107,12 @@ pub struct DimensionChainGeometry {
     pub dimline: Vec<[f64; 2]>,
     /// (midpoint on the dimension line, label text) per segment, in order.
     pub labels: Vec<([f64; 2], String)>,
+    /// True when the dimension-line offset was unavailable and the dimension
+    /// line was drawn on the measured line (`dimline == measured`).
+    pub degraded: bool,
+    /// The entity's decoded label text height in drawing units, present only
+    /// when finite and > 0; consumers fall back to their own default otherwise.
+    pub label_height: Option<f64>,
 }
 
 /// Format a measured segment length the way dimension text reads: integral
@@ -115,14 +142,27 @@ impl TarchDecodedEntity {
     /// format's documented semantics: measured points advance from the anchor
     /// along the direction by each segment, and the dimension line parallels
     /// the measured line at the signed offset (positive left of the run).
+    ///
+    /// A missing offset does not drop the run: the dimension line is drawn on
+    /// the measured line and the result is flagged `degraded`. A present but
+    /// non-finite offset (or direction) is corrupt data and yields `None`.
+    /// Any non-finite measured, dimension-line or label-midpoint coordinate
+    /// (overflow of finite inputs) yields `None`.
+    /// Per-segment `measurement_labels` replace the formatted measurements only
+    /// when their count matches `measurements` and
+    /// every entry is non-empty after trimming; otherwise all are ignored.
     pub fn dimension_chain(&self) -> Option<DimensionChainGeometry> {
         if self.measurements.is_empty() {
             return None;
         }
         let anchor = self.start?;
         let dir = self.direction_rad?;
-        let offset = self.dimline_offset?;
-        if !(dir.is_finite() && offset.is_finite()) {
+        let (offset, degraded) = match self.dimline_offset {
+            Some(o) if o.is_finite() => (o, false),
+            Some(_) => return None,
+            None => (0.0, true),
+        };
+        if !dir.is_finite() {
             return None;
         }
         let (cos, sin) = (dir.cos(), dir.sin());
@@ -134,12 +174,20 @@ impl TarchDecodedEntity {
             }
             cur = [cur[0] + seg * cos, cur[1] + seg * sin];
             measured.push(cur);
+            if !cur[0].is_finite() || !cur[1].is_finite() {
+                return None;
+            }
         }
         let dimline: Vec<[f64; 2]> = measured
             .iter()
             .map(|m| [m[0] - offset * sin, m[1] + offset * cos])
             .collect();
-        let labels = self
+        if dimline.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return None;
+        }
+        let use_overrides = self.measurement_labels.len() == self.measurements.len()
+            && self.measurement_labels.iter().all(|t| !t.trim().is_empty());
+        let labels: Vec<([f64; 2], String)> = self
             .measurements
             .iter()
             .enumerate()
@@ -148,13 +196,23 @@ impl TarchDecodedEntity {
                     (dimline[i][0] + dimline[i + 1][0]) / 2.0,
                     (dimline[i][1] + dimline[i + 1][1]) / 2.0,
                 ];
-                (mid, format_dimension_label(*seg))
+                let text = if use_overrides {
+                    self.measurement_labels[i].clone()
+                } else {
+                    format_dimension_label(*seg)
+                };
+                (mid, text)
             })
             .collect();
+        if labels.iter().any(|(m, _)| !m[0].is_finite() || !m[1].is_finite()) {
+            return None;
+        }
         Some(DimensionChainGeometry {
             measured,
             dimline,
             labels,
+            degraded,
+            label_height: self.height.filter(|h| h.is_finite() && *h > 0.0),
         })
     }
 
@@ -581,6 +639,11 @@ mod dimension_chain_tests {
             direction_rad: Some(0.0),
             dimline_offset: Some(-500.0),
             measurements: vec![1350.0, 1189.74],
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            dimension_run_unavailable_reason: None,
         }
     }
 
@@ -598,6 +661,7 @@ mod dimension_chain_tests {
         // Label midpoint sits on the dimension line midway through segment two.
         let expect_x = (chain.dimline[1][0] + chain.dimline[2][0]) / 2.0;
         assert!((chain.labels[1].0[0] - expect_x).abs() < 1e-9);
+        assert!(!chain.degraded);
     }
 
     #[test]
@@ -606,6 +670,8 @@ mod dimension_chain_tests {
         let (x0, y0, x1, y1) = ent.bbox_2d().expect("bbox exists");
         assert!(x0 <= 1000.0 && y0 <= 1500.0);
         assert!(x1 >= 1000.0 + 1350.0 + 1189.74 && y1 >= 2000.0);
+        let chain = ent.dimension_chain().expect("chain converts");
+        assert!(!chain.degraded);
     }
 
     #[test]
@@ -614,5 +680,129 @@ mod dimension_chain_tests {
         assert_eq!(format_dimension_label(1189.74), "1189.74");
         assert_eq!(format_dimension_label(0.45), "0.45");
         assert_eq!(format_dimension_label(2500.50), "2500.5");
+    }
+
+    #[test]
+    fn test_dimension_chain_missing_offset_is_degraded() {
+        let mut ent = dimension_entity();
+        ent.dimline_offset = None;
+        let chain = ent.dimension_chain().expect("missing offset still converts");
+        assert!(chain.degraded);
+        assert_eq!(chain.dimline, chain.measured);
+        assert_eq!(chain.labels.len(), 2);
+    }
+
+    #[test]
+    fn test_dimension_chain_nonfinite_offset_rejected() {
+        let mut ent = dimension_entity();
+        ent.dimline_offset = Some(f64::NAN);
+        assert!(ent.dimension_chain().is_none());
+    }
+
+    #[test]
+    fn test_dimension_chain_override_labels_when_counts_match() {
+        let mut ent = dimension_entity();
+        ent.measurement_labels = vec!["200".to_string(), "300".to_string()];
+        let chain = ent.dimension_chain().expect("chain converts");
+        assert_eq!(chain.labels[0].1, "200");
+        assert_eq!(chain.labels[1].1, "300");
+        assert_eq!(ent.measurements, vec![1350.0, 1189.74]);
+    }
+
+    #[test]
+    fn test_dimension_chain_override_labels_ignored_on_count_mismatch() {
+        let mut ent = dimension_entity();
+        ent.measurement_labels = vec!["200".to_string()];
+        let chain = ent.dimension_chain().expect("chain converts");
+        assert_eq!(chain.labels[0].1, "1350");
+        assert_eq!(chain.labels[1].1, "1189.74");
+    }
+
+    #[test]
+    fn test_dimension_chain_label_height() {
+        let mut ent = dimension_entity();
+        ent.height = Some(300.0);
+        assert_eq!(ent.dimension_chain().unwrap().label_height, Some(300.0));
+        for h in [None, Some(0.0), Some(f64::NAN)] {
+            ent.height = h;
+            assert_eq!(ent.dimension_chain().unwrap().label_height, None);
+        }
+    }
+
+    #[test]
+    fn test_dimension_chain_degraded_bbox_is_measured_extent() {
+        let mut ent = dimension_entity();
+        ent.dimline_offset = None;
+        let [x0, y] = ent.start.unwrap();
+        let mut xe = x0;
+        for s in &ent.measurements {
+            xe += s;
+        }
+        let (bx0, by0, bx1, by1) = ent.bbox_2d().expect("bbox exists");
+        for (a, b) in [(bx0, x0), (by0, y), (bx1, xe), (by1, y)] {
+            assert!((a - b).abs() <= 1e-9, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn test_dimension_chain_serialization_omits_empty_labels() {
+        let v = serde_json::to_value(&dimension_entity()).expect("serializes");
+        assert!(v.get("measurement_labels").is_none());
+    }
+
+    #[test]
+    fn test_dimension_chain_blank_override_label_falls_back() {
+        for labels in [
+            vec!["200".to_string(), "  ".to_string()],
+            vec!["".to_string(), "300".to_string()],
+        ] {
+            let mut ent = dimension_entity();
+            ent.measurement_labels = labels;
+            let chain = ent.dimension_chain().expect("chain converts");
+            assert_eq!(chain.labels[0].1, "1350");
+            assert_eq!(chain.labels[1].1, "1189.74");
+        }
+    }
+
+    #[test]
+    fn test_dimension_chain_nonfinite_geometry_rejected() {
+        // (start, dimline offset, measurements): each case has finite inputs
+        // whose derived geometry overflows.
+        let cases = [
+            // Measured point overflows.
+            ([1e308, 0.0], Some(-500.0), vec![1e308]),
+            // Dimension-line point overflows.
+            ([0.0, 1e308], Some(1e308), vec![1.0]),
+            // Points stay finite; the label midpoint sum overflows.
+            ([1.5e308, 0.0], Some(0.0), vec![1.0]),
+        ];
+        for (start, offset, measurements) in cases {
+            let mut ent = dimension_entity();
+            ent.start = Some(start);
+            ent.direction_rad = Some(0.0);
+            ent.dimline_offset = offset;
+            ent.measurements = measurements;
+            assert!(ent.dimension_chain().is_none(), "start {start:?}, offset {offset:?}");
+            if let Some((x0, y0, x1, y1)) = ent.bbox_2d() {
+                assert!([x0, y0, x1, y1].iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_dimension_chain_serialization_omits_unset_typed_fields() {
+        let v = serde_json::to_value(&dimension_entity()).expect("serializes");
+        for key in [
+            "object_scale",
+            "object_scale_source",
+            "dimline_offset_unavailable_reason",
+            "dimension_run_unavailable_reason",
+        ] {
+            assert!(v.get(key).is_none(), "{key} must be omitted when unset");
+        }
+        let mut ent = dimension_entity();
+        ent.dimension_run_unavailable_reason = Some("not_found".into());
+        let v = serde_json::to_value(&ent).expect("serializes");
+        assert_eq!(v["dimension_run_unavailable_reason"], "not_found");
     }
 }

@@ -2,7 +2,7 @@
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
-### Let any AI open, read, edit and measure DWG/DXF drawings — without AutoCAD
+### Read, draw and measure DWG drawings with any AI — no AutoCAD, no TianZheng, works with DeepSeek
 
 **Free and open source · Works with any AI tool · Windows, macOS, Linux and Android phones · Drawings never upload**
 
@@ -14,7 +14,7 @@
 >
 > 👉 [Get started / pricing](https://aipaypro.net/?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad) · [Upgrade Plus to Pro with prorated difference](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)
 
-No AutoCAD installed and a DWG file you cannot open? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, or convert DWG to PDF in batch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses.
+No AutoCAD installed and a DWG file you cannot open? A TianZheng drawing that opens as proxy objects, with walls, doors and windows missing? A DWG you cannot view on a Mac? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, batch-convert hundreds of DWG files to PDF, or have AI draw a floor plan or a pressure-piping weld map from scratch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses. And when it draws, it generates a real DWG/DXF you can open, not an image.
 
 One small file of about 21 MB. No AutoCAD, no ODA, no license fee — MIT, free for commercial use. Fully local and offline; drawings never leave your machine.
 
@@ -32,6 +32,14 @@ Both run locally, driven by a Chinese model (DeepSeek).
 | Quantity takeoff: block counts, pipe lengths, net room areas | Fake dimension audit: labeled 1500, drawn 1200 — caught | Revision diff: every change as redlines |
 | --- | --- | --- |
 | ![Quantity takeoff](./docs/screenshots/takeoff_area_showcase.jpg) | ![Fake dimension audit](./docs/screenshots/audit_tamper_showcase.jpg) | ![Revision diff redlines](./docs/screenshots/diff_redline_showcase.jpg) |
+
+## Sound familiar?
+
+- **TianZheng drawing will not open** — it shows proxy objects and the walls, doors, windows and columns are missing. Read it without TianZheng: the 5 main component types (walls, doors, windows, columns, dimensions) decode and can be counted and measured. Honestly, complex TianZheng objects are not all covered; anything it cannot decode is reported, not faked.
+- **Batch DWG to PDF** — hundreds of DWG files to convert one by one? Batch-convert them to searchable vector PDFs, split by sheet frame, with drawing numbers and titles listed.
+- **How to draw a weld map** — marking every weld on a pressure-piping weld map by hand? Hand the isometric or piping drawing to your AI and let AI CAD drawing generate the weld map, weld numbers and counts included.
+- **DeepSeek drawing CAD** — can DeepSeek draw CAD? Yes. DeepSeek CAD drawing and AI CAD drawing in one sentence: a floor plan from one sentence, as a real DWG/DXF you can open, not an image. Text to CAD, fully local, drawings never upload.
+- **View DWG on a Mac** — no DWG viewer on your Mac without a virtual machine? It runs on Mac, Windows, Linux and Android: read, measure and check DWG with no AutoCAD, quantity takeoff, AI drawing review and fake dimension audit included.
 
 ## Install: one sentence to your AI
 
@@ -73,7 +81,7 @@ If it saved you from installing a multi-gigabyte CAD suite, or helped your AI re
 
 ## Keywords
 
-Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · text to CAD · text to DWG · AI CAD drawing · AI floor plan generator · one sentence drawing · DWG viewer · DWG editor · DWG reader · read DWG without AutoCAD · AutoCAD alternative · quantity takeoff · construction takeoff · automatic quantity takeoff · block counting · pipe length measurement · room area measurement · BOM extraction · AI drawing review · fake dimension audit · drawing revision diff · redline comparison · sheet splitting · batch DWG to PDF · searchable PDF · CAD MCP · DWG MCP · MCP server for CAD · AI agent CAD tool · free CAD tool · local offline · drawings never upload · enterprise on-premise deployment · private deployment · commercial support · custom development
+AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence · TianZheng drawing will not open · view DWG without TianZheng · weld map drawing · pressure piping weld map · batch DWG to PDF · view DWG on Mac · read DWG without AutoCAD · quantity takeoff · AI drawing review · fake dimension audit · block counting · pipe length measurement · room area measurement · BOM extraction · drawing revision diff · redline comparison · sheet frame splitting · DWG MCP · CAD MCP · DWG viewer · DWG editor · AutoCAD alternative · local offline · drawings never upload · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 焊点图怎么画 · DWG批量转PDF · Mac看DWG图纸 · 自动算量 · AI审图 · 查假尺寸 · QQ群450053762
 
 ## Acknowledgments
 

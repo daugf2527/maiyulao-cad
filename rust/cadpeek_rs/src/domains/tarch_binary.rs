@@ -54,6 +54,14 @@ pub struct TchBinaryPayload {
     /// interleave strings with geometry, so consumers must not treat the first
     /// string as a geometry boundary.
     pub inline_generation: bool,
+    /// True when the payload carries a genuine 2007+ trailing string stream:
+    /// the stream found at the record end is non-degenerate (at least one
+    /// non-empty entry) and contains a `TDBXDATAMAP` marker. Objects of this
+    /// generation write their numeric fields inline before the stream, so
+    /// consumers route them to the stream-generation structural extractors.
+    /// Always false for inline (pre-2007) payloads, whose trailing stream is
+    /// absent or degenerate.
+    pub trailing_stream_generation: bool,
 }
 
 #[inline]
@@ -138,6 +146,39 @@ impl<'a> TchBitReader<'a> {
             0 => self.read_raw_double(),
             1 => Some(1.0),
             _ => Some(0.0),
+        }
+    }
+
+    /// Strict DWG `BitDouble`: returns the value together with its selector
+    /// (0 = raw little-endian double, 1 = compressed 1.0, 2 = compressed 0.0)
+    /// and rejects the undefined selector 3 instead of reading it as 0.0.
+    /// Structural field scans use it so that a misaligned window landing on
+    /// `11` fails rather than decoding a phantom zero, and so that predicates
+    /// can tell a raw encoding from a compressed one.
+    pub fn read_bit_double_strict(&mut self) -> Option<(f64, u8)> {
+        match self.read_bits(2)? {
+            0 => Some((self.read_raw_double()?, 0)),
+            1 => Some((1.0, 1)),
+            2 => Some((0.0, 2)),
+            _ => None,
+        }
+    }
+
+    /// DWG `BitLong`: selector 0 is a 32-bit little-endian signed integer
+    /// (four byte-sized fields, low byte first), 1 is one unsigned byte, 2 is
+    /// zero, and the undefined selector 3 is rejected.
+    pub fn read_bit_long(&mut self) -> Option<i64> {
+        match self.read_bits(2)? {
+            0 => {
+                let mut value: u32 = 0;
+                for shift in [0u32, 8, 16, 24] {
+                    value |= (self.read_bits(8)? as u32) << shift;
+                }
+                Some(value as i32 as i64)
+            }
+            1 => Some(self.read_bits(8)? as i64),
+            2 => Some(0),
+            _ => None,
         }
     }
 
@@ -917,6 +958,14 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
     let stream_is_degenerate = stream.as_ref().map_or(true, |st| {
         st.entries.iter().all(|e| e.text.trim().is_empty())
     });
+    // Evaluated on the trailing stream itself, before the byte scan may
+    // replace it with inline entries.
+    let trailing_stream_generation = !stream_is_degenerate
+        && stream.as_ref().is_some_and(|s| {
+            s.entries
+                .iter()
+                .any(|e| e.text.trim().starts_with("TDBXDATAMAP"))
+        });
     let mut inline_generation = false;
     if stream_is_degenerate {
         let entries = scan_byte_strings(data);
@@ -993,6 +1042,7 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
         text_items,
         point_triples,
         inline_generation,
+        trailing_stream_generation,
     }
 }
 
@@ -1481,6 +1531,322 @@ pub fn extract_dimension2_run_inline(data: &[u8]) -> Option<TchDimension2Run> {
         direction,
         dimline_offset,
         segments,
+    })
+}
+
+/// Smallest magnitude a raw (selector-0) anchor ordinate or segment length may
+/// carry. A canonical BitDouble writer always compresses exact 0.0 and 1.0, so
+/// a raw selector-0 encoding of 0.0 or of a near-zero/subnormal value is not a
+/// genuine coordinate or length field; such reads appear when a misaligned
+/// window covers zero-filled or constant bits (for example the bits right
+/// before a compressed-zero anchor ordinate).
+const DIMENSION2_RAW_MIN_ABS: f64 = 1e-6;
+
+/// Noise bound for raw anchor ordinates, the same magnitude as
+/// `plausible_horizontal`.
+const DIMENSION2_COORD_MAX_ABS: f64 = 1e8;
+
+/// Ceiling for a raw segment length: the span of the coordinate gate. A run
+/// cannot measure more than the coordinate range it lives in, and the bound
+/// rejects astronomic raw reads such as a misaligned window consuming a
+/// trailer.
+const DIMENSION2_SEGMENT_MAX: f64 = 2.0 * DIMENSION2_COORD_MAX_ABS;
+
+/// Drawing-scale denominators of the GB/T 50001 building-drawing ratio series
+/// (common and allowable ratios through 1:5000). This is a published standard,
+/// not a tuned threshold: an object scale is accepted only on exact membership.
+/// Every member is 1.0 or has top byte 0x40 (0x3F for 1.0), so a member raw
+/// reading never ends in the compressed `01` shape.
+const DIMENSION2_STANDARD_SCALES: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 600.0, 1000.0, 2000.0, 5000.0];
+
+/// Fixed bit patterns observed between the object-scale field and the anchor
+/// field of stream-generation dimension objects, as `(pattern, bit length)`.
+/// These are observed format constants of the object layout (the same pattern
+/// in every object that carries it), not tuned thresholds.
+const DIMENSION2_SCALE_SUFFIX_LONG: (u64, usize) = (0x8024_1501, 32);
+const DIMENSION2_SCALE_SUFFIX_SHORT: (u64, usize) = (0x8_0201, 20);
+
+/// How the object-level drawing scale of a stream-generation dimension object
+/// was encoded: a raw double, or the compressed 1.0 selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dimension2ScaleSource {
+    Raw,
+    Compressed,
+}
+
+impl Dimension2ScaleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Compressed => "compressed",
+        }
+    }
+}
+
+/// A TCH_DIMENSION2 measurement run decoded from the 2007+ trailing-stream
+/// generation. `anchor_bit`/`end_bit` delimit the decoded field sequence;
+/// `dimline_offset_paper` is the raw dimension-line offset field in paper
+/// units, converted to drawing units by [`TchDimension2StreamRun::dimline_offset`].
+/// `object_scale` and `object_scale_source` are both `Some` when the object
+/// scale resolved and both `None` otherwise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchDimension2StreamRun {
+    pub anchor_bit: i64,
+    pub end_bit: i64,
+    pub anchor: [f64; 2],
+    pub direction: f64,
+    pub dimline_offset_paper: f64,
+    pub segments: Vec<f64>,
+    pub object_scale: Option<f64>,
+    pub object_scale_source: Option<Dimension2ScaleSource>,
+}
+
+impl TchDimension2StreamRun {
+    /// Dimension-line offset in drawing units: `dimline_offset_paper` times
+    /// the resolved object scale. The only failure reasons are
+    /// `object_scale_unresolved` (no object scale) and
+    /// `dimline_offset_out_of_range` (non-finite product or
+    /// `|offset| >= DIMENSION2_COORD_MAX_ABS`).
+    pub fn dimline_offset(&self) -> Result<f64, &'static str> {
+        let scale = self.object_scale.ok_or("object_scale_unresolved")?;
+        let offset = self.dimline_offset_paper * scale;
+        if !offset.is_finite() || offset.abs() >= DIMENSION2_COORD_MAX_ABS {
+            return Err("dimline_offset_out_of_range");
+        }
+        Ok(offset)
+    }
+}
+
+/// Why [`extract_dimension2_run_stream`] produced no run. There is no fallback
+/// reading in either case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dimension2StreamFailure {
+    /// No bit position satisfies the structural predicate.
+    NotFound,
+    /// Candidates exist but do not single out one run.
+    Ambiguous,
+}
+
+impl Dimension2StreamFailure {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Dimension2StreamFailure::NotFound => "not_found",
+            Dimension2StreamFailure::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// Non-segment fields of one structural candidate window.
+struct Dimension2StreamFields {
+    anchor: [f64; 2],
+    direction: f64,
+    dimline_offset_paper: f64,
+    end_bit: i64,
+}
+
+/// Anchor ordinate gate: a raw value inside the noise band and above the raw
+/// floor, or the compressed 0.0. A compressed 1.0 is never a stored ordinate.
+fn dimension2_stream_coord((value, selector): (f64, u8)) -> Option<f64> {
+    match selector {
+        0 if value.is_finite()
+            && (DIMENSION2_RAW_MIN_ABS..DIMENSION2_COORD_MAX_ABS).contains(&value.abs()) =>
+        {
+            Some(value)
+        }
+        2 => Some(value),
+        _ => None,
+    }
+}
+
+/// Segment gate: a positive raw length between the raw floor and the segment
+/// ceiling, or the compressed 1.0. A compressed 0.0 is never a measurement.
+fn dimension2_stream_segment((value, selector): (f64, u8)) -> Option<f64> {
+    match selector {
+        0 if value.is_finite() && (DIMENSION2_RAW_MIN_ABS..DIMENSION2_SEGMENT_MAX).contains(&value) => {
+            Some(value)
+        }
+        1 => Some(value),
+        _ => None,
+    }
+}
+
+/// Direction gate: the compressed 0.0 or 1.0, or a raw finite angle with
+/// `DIMENSION2_RAW_MIN_ABS <= |d| <= 4 tau`. A canonical writer compresses
+/// exact 0.0 and 1.0, so a raw zero or subnormal is a misaligned read.
+fn dimension2_stream_direction((value, selector): (f64, u8)) -> Option<f64> {
+    match selector {
+        0 if value.is_finite()
+            && (DIMENSION2_RAW_MIN_ABS..=4.0 * std::f64::consts::TAU).contains(&value.abs()) =>
+        {
+            Some(value)
+        }
+        1 | 2 => Some(value),
+        _ => None,
+    }
+}
+
+/// Evaluate the structural predicate at `anchor_bit`. Segments are pushed into
+/// `segments` only when a sink is supplied, so the per-position scan does not
+/// allocate.
+fn read_dimension2_stream_fields(
+    data: &[u8],
+    anchor_bit: i64,
+    mut segments: Option<&mut Vec<f64>>,
+) -> Option<Dimension2StreamFields> {
+    let mut reader = TchBitReader::new(data, anchor_bit);
+    let x = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
+    let y = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
+    let (_, z_selector) = reader.read_bit_double_strict()?;
+    if z_selector != 2 {
+        return None;
+    }
+    let direction = dimension2_stream_direction(reader.read_bit_double_strict()?)?;
+    let (dimline_offset_paper, _) = reader.read_bit_double_strict()?;
+    if !dimline_offset_paper.is_finite() || dimline_offset_paper.abs() >= DIMENSION2_COORD_MAX_ABS {
+        return None;
+    }
+    let count = reader.read_bit_long()?;
+    if !(1..=DIMENSION2_MAX_SEGMENTS as i64).contains(&count) {
+        return None;
+    }
+    for _ in 0..count {
+        let segment = dimension2_stream_segment(reader.read_bit_double_strict()?)?;
+        if let Some(sink) = segments.as_deref_mut() {
+            sink.push(segment);
+        }
+    }
+    Some(Dimension2StreamFields {
+        anchor: [x, y],
+        direction,
+        dimline_offset_paper,
+        end_bit: reader.position,
+    })
+}
+
+/// Resolve the object-level drawing scale stored in the field that precedes
+/// the anchor of a stream-generation dimension object.
+///
+/// The scale field ends where one of the two observed fixed patterns
+/// ([`DIMENSION2_SCALE_SUFFIX_LONG`], then [`DIMENSION2_SCALE_SUFFIX_SHORT`])
+/// ends at the anchor; without either pattern the scale is unknown. The field
+/// is a `BitDouble` ending at that point, read both ways:
+///
+/// - uncompressed ([`Dimension2ScaleSource::Raw`]): selector `00` 66 bits
+///   before the field end and a finite raw double that is a member of
+///   [`DIMENSION2_STANDARD_SCALES`];
+/// - compressed ([`Dimension2ScaleSource::Compressed`]): selector `01` (1.0)
+///   in the last two bits of the field.
+///
+/// Exactly one valid reading resolves the scale; none or both yields `None`.
+/// A raw value outside the series is an unverified scale and does not resolve.
+///
+/// Accepted alias: an out-of-series raw value whose last two bits are `01`
+/// (e.g. 1e9 = 0x41CDCD6500000000, 2e5 = 0x41086A0000000000) resolves to the
+/// compressed 1.0 reading. Series members end in byte 0x3F or 0x40 (low bits
+/// `11`/`00`), so a member raw reading never presents the compressed shape;
+/// the alias stays auditable through the `Compressed` source.
+fn resolve_dimension2_object_scale(data: &[u8], anchor_bit: i64) -> Option<(f64, Dimension2ScaleSource)> {
+    let field_end = [DIMENSION2_SCALE_SUFFIX_LONG, DIMENSION2_SCALE_SUFFIX_SHORT]
+        .iter()
+        .find(|&&(pattern, len)| peek_bits(data, anchor_bit - len as i64, len) == Some(pattern))
+        .map(|&(_, len)| anchor_bit - len as i64)?;
+    let uncompressed = if peek_bits(data, field_end - 66, 2) == Some(0) {
+        TchBitReader::new(data, field_end - 64)
+            .read_raw_double()
+            .filter(|&v| v.is_finite() && DIMENSION2_STANDARD_SCALES.iter().any(|s| (v - s).abs() < 1e-9))
+            .map(|v| (v, Dimension2ScaleSource::Raw))
+    } else {
+        None
+    };
+    let compressed =
+        (peek_bits(data, field_end - 2, 2) == Some(1)).then_some((1.0, Dimension2ScaleSource::Compressed));
+    match (uncompressed, compressed) {
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Select the genuine run among candidate spans `[anchor_bit, end_bit)` given
+/// in anchor order.
+///
+/// Spans are grouped in anchor order into overlap clusters (a span joins the
+/// current cluster when its anchor bit is before the cluster's greatest end
+/// bit). Misreads that start inside or just before the genuine run overlap it
+/// and end earlier, so within a single cluster the candidate with the strictly
+/// greatest end bit is the run. No candidate is `NotFound`; two or more
+/// clusters, or a tie on the greatest end bit, is `Ambiguous`.
+fn select_dimension2_span(spans: &[(i64, i64)]) -> Result<(i64, i64), Dimension2StreamFailure> {
+    let Some(&(_, first_end)) = spans.first() else {
+        return Err(Dimension2StreamFailure::NotFound);
+    };
+    let mut cluster_end = first_end;
+    for &(anchor_bit, end_bit) in &spans[1..] {
+        if anchor_bit >= cluster_end {
+            return Err(Dimension2StreamFailure::Ambiguous);
+        }
+        cluster_end = cluster_end.max(end_bit);
+    }
+    let mut widest = spans.iter().filter(|&&(_, end_bit)| end_bit == cluster_end);
+    let Some(&(anchor_bit, end_bit)) = widest.next() else {
+        return Err(Dimension2StreamFailure::NotFound);
+    };
+    if widest.next().is_some() {
+        return Err(Dimension2StreamFailure::Ambiguous);
+    }
+    Ok((anchor_bit, end_bit))
+}
+
+/// Extract a TCH_DIMENSION2 measurement run from a 2007+ trailing-stream
+/// payload. Measurements come only from the inline field sequence that
+/// precedes the trailing string stream; the stream contents are not consulted.
+///
+/// Field order (all `BitDouble` unless noted), starting at a drifting anchor
+/// bit because earlier fields compress to variable widths:
+///
+/// `[x, y, z, direction, dimline offset (paper), BitLong n, n x segment]`
+///
+/// Structural predicate at bit `p` (strict readers: selector `11` rejects):
+///
+/// - x and y: raw, finite, `DIMENSION2_RAW_MIN_ABS <= |v| < DIMENSION2_COORD_MAX_ABS`,
+///   or compressed 0.0; compressed 1.0 rejects;
+/// - z: compressed 0.0 only (a raw 0.0 is a misaligned read);
+/// - direction: compressed 0.0 or 1.0, or raw, finite, `DIMENSION2_RAW_MIN_ABS <= |dir| <= 4 tau`;
+/// - dimline offset: finite with `|v| < DIMENSION2_COORD_MAX_ABS`;
+/// - n: `1..=DIMENSION2_MAX_SEGMENTS`;
+/// - each segment: raw, finite, `DIMENSION2_RAW_MIN_ABS <= v < DIMENSION2_SEGMENT_MAX`,
+///   or compressed 1.0; compressed 0.0 rejects;
+/// - the sequence ends at or before `stream_start_bit`.
+///
+/// The raw floor exists because a canonical writer compresses exact 0.0 and
+/// 1.0: raw zero or subnormal reads come from misaligned windows over zero or
+/// constant bits. The segment ceiling rejects astronomic raw reads.
+///
+/// Selection among the candidate spans is [`select_dimension2_span`]. There is
+/// no fallback reading.
+pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Result<TchDimension2StreamRun, Dimension2StreamFailure> {
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    for anchor_bit in 0..stream_start_bit.max(0) {
+        if let Some(fields) = read_dimension2_stream_fields(data, anchor_bit, None) {
+            if fields.end_bit <= stream_start_bit {
+                spans.push((anchor_bit, fields.end_bit));
+            }
+        }
+    }
+    // Spans are already in anchor order.
+    let (anchor_bit, end_bit) = select_dimension2_span(&spans)?;
+    let mut segments = Vec::new();
+    let fields = read_dimension2_stream_fields(data, anchor_bit, Some(&mut segments))
+        .ok_or(Dimension2StreamFailure::NotFound)?;
+    let scale = resolve_dimension2_object_scale(data, anchor_bit);
+    Ok(TchDimension2StreamRun {
+        anchor_bit,
+        end_bit,
+        anchor: fields.anchor,
+        direction: fields.direction,
+        dimline_offset_paper: fields.dimline_offset_paper,
+        segments,
+        object_scale: scale.map(|(v, _)| v),
+        object_scale_source: scale.map(|(_, s)| s),
     })
 }
 
@@ -2230,6 +2596,670 @@ mod tests {
                 mid[1] - oy
             );
         }
+    }
+
+    impl BitWriter {
+        /// Canonical BitDouble: 01 for 1.0, 10 for 0.0, otherwise 00 + raw.
+        fn bit_double(&mut self, v: f64) {
+            if v == 1.0 {
+                self.bits(0b01, 2);
+            } else if v == 0.0 {
+                self.bits(0b10, 2);
+            } else {
+                self.bit_double_raw(v);
+            }
+        }
+        /// BitLong in the selector-01 eight-bit form.
+        fn bit_long8(&mut self, n: u8) {
+            self.bits(0b01, 2);
+            self.bits(n as u64, 8);
+        }
+        /// BitLong exactly zero: selector 10.
+        fn bit_long_zero(&mut self) {
+            self.bits(0b10, 2);
+        }
+    }
+
+    /// Synthetic stream-generation TCH_DIMENSION2 payload description. All
+    /// values are synthetic.
+    #[derive(Clone)]
+    struct Dim2StreamSpec {
+        prefix_bits: usize,
+        prefix_fill: bool,
+        /// Object scale and whether the long (32-bit) suffix pattern follows it.
+        scale: Option<(f64, bool)>,
+        anchor: [f64; 2],
+        direction: f64,
+        f5: f64,
+        segments: Vec<f64>,
+        count_override: Option<u8>,
+        z_selector_11: bool,
+        bl_selector_11: bool,
+        trailer: Vec<bool>,
+    }
+
+    impl Default for Dim2StreamSpec {
+        fn default() -> Self {
+            Dim2StreamSpec {
+                prefix_bits: 255,
+                prefix_fill: false,
+                scale: Some((50.0, true)),
+                anchor: [123456.75, 98765.25],
+                direction: std::f64::consts::FRAC_PI_2,
+                f5: 7.5,
+                segments: vec![1200.0, 2400.0, 3600.0],
+                count_override: None,
+                z_selector_11: false,
+                bl_selector_11: false,
+                trailer: vec![false; 12],
+            }
+        }
+    }
+
+    /// Append the trailing UTF-16 string stream observed in this generation,
+    /// its u16le bit size and the sentinel bit. Returns the stream start bit.
+    fn append_dimension2_stream_tail(w: &mut BitWriter) -> i64 {
+        let start = w.bit;
+        for s in [
+            "TDBXDATAMAP_BLOCK_BEGIN_",
+            "T20d3",
+            "TDBXDATAMAP_BLOCK_END_",
+            "{00000000-0000-0000-0000-000000000000}",
+        ] {
+            w.utf16_str(s);
+        }
+        let end = w.bit;
+        w.u16_le((end - start) as u16);
+        w.bit(true); // sentinel
+        start as i64
+    }
+
+    /// Write the field sequence [x, y, z, dir, F5, BL n, n x segment] (with
+    /// the spec's corruption switches) and return (anchor_bit, end_bit).
+    fn write_dimension2_stream_fields(w: &mut BitWriter, spec: &Dim2StreamSpec) -> (i64, i64) {
+        let anchor_bit = w.bit as i64;
+        w.bit_double(spec.anchor[0]);
+        w.bit_double(spec.anchor[1]);
+        if spec.z_selector_11 {
+            w.bits(0b11, 2);
+        } else {
+            w.bit_double(0.0);
+        }
+        w.bit_double(spec.direction);
+        w.bit_double(spec.f5);
+        if spec.bl_selector_11 {
+            w.bits(0b11, 2);
+            w.bits(0, 8);
+        } else {
+            match spec.count_override.unwrap_or(spec.segments.len() as u8) {
+                0 => w.bit_long_zero(),
+                n => w.bit_long8(n),
+            }
+        }
+        for &segment in &spec.segments {
+            w.bit_double(segment);
+        }
+        (anchor_bit, w.bit as i64)
+    }
+
+    /// Returns (payload, anchor_bit, end_bit, stream_start_bit).
+    fn write_dimension2_stream_payload(spec: &Dim2StreamSpec) -> (Vec<u8>, i64, i64, i64) {
+        let mut w = BitWriter::new();
+        for _ in 0..spec.prefix_bits {
+            w.bit(spec.prefix_fill);
+        }
+        if let Some((scale, long_suffix)) = spec.scale {
+            w.bit_double(scale);
+            // Format constants written literally so the tests pin them.
+            if long_suffix {
+                w.bits(0x8024_1501, 32);
+            } else {
+                w.bits(0x8_0201, 20);
+            }
+        }
+        let (anchor_bit, end_bit) = write_dimension2_stream_fields(&mut w, spec);
+        for &b in &spec.trailer {
+            w.bit(b);
+        }
+        let stream_start_bit = append_dimension2_stream_tail(&mut w);
+        (w.bytes, anchor_bit, end_bit, stream_start_bit)
+    }
+
+    fn decode_dimension2_spec(
+        spec: &Dim2StreamSpec,
+    ) -> (Result<TchDimension2StreamRun, Dimension2StreamFailure>, i64, i64) {
+        let (data, anchor_bit, end_bit, stream_start_bit) = write_dimension2_stream_payload(spec);
+        (extract_dimension2_run_stream(&data, stream_start_bit), anchor_bit, end_bit)
+    }
+
+    #[test]
+    fn test_dimension2_stream_exact_decode() {
+        let spec = Dim2StreamSpec::default();
+        let (data, anchor_bit, end_bit, stream_start_bit) = write_dimension2_stream_payload(&spec);
+        // The builder's stream is the one the production locator finds.
+        assert_eq!(read_string_stream(&data).map(|s| s.start_bit), Some(stream_start_bit));
+        let run = extract_dimension2_run_stream(&data, stream_start_bit).expect("default run must decode");
+        assert_eq!(anchor_bit, 255 + 66 + 32);
+        assert_eq!(run.anchor_bit, anchor_bit);
+        assert_eq!(run.end_bit, end_bit);
+        assert_eq!(run.anchor, [123456.75, 98765.25]);
+        assert_eq!(run.direction, std::f64::consts::FRAC_PI_2);
+        assert_eq!(run.dimline_offset_paper, 7.5);
+        assert_eq!(run.segments, vec![1200.0, 2400.0, 3600.0]);
+        assert_eq!(run.object_scale, Some(50.0));
+    }
+
+    #[test]
+    fn test_dimension2_stream_drifting_anchor() {
+        let mut runs = Vec::new();
+        for prefix_bits in [255usize, 263, 461] {
+            let spec = Dim2StreamSpec {
+                prefix_bits,
+                direction: 0.0,
+                ..Dim2StreamSpec::default()
+            };
+            let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+            let run = result.expect("drifted run must decode");
+            assert_eq!(anchor_bit, prefix_bits as i64 + 66 + 32);
+            assert_eq!(run.anchor_bit, anchor_bit);
+            assert_eq!(run.end_bit, end_bit);
+            runs.push(run);
+        }
+        let width = runs[0].end_bit - runs[0].anchor_bit;
+        let strip = |r: &TchDimension2StreamRun| TchDimension2StreamRun {
+            anchor_bit: 0,
+            end_bit: 0,
+            ..r.clone()
+        };
+        for run in &runs {
+            assert_eq!(run.end_bit - run.anchor_bit, width);
+            assert_eq!(strip(run), strip(&runs[0]));
+        }
+        assert_eq!(runs[0].direction, 0.0);
+        assert_eq!(runs[0].segments, vec![1200.0, 2400.0, 3600.0]);
+    }
+
+    #[test]
+    fn test_dimension2_stream_compressed_unit_segment() {
+        let spec = Dim2StreamSpec {
+            segments: vec![1200.0, 1.0, 3600.0],
+            ..Dim2StreamSpec::default()
+        };
+        let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+        let run = result.expect("compressed 1.0 segment must decode");
+        assert_eq!(run.segments, vec![1200.0, 1.0, 3600.0]);
+        assert_eq!((run.anchor_bit, run.end_bit), (anchor_bit, end_bit));
+    }
+
+    #[test]
+    fn test_dimension2_stream_origin_anchor() {
+        // x exactly 0.0 is written compressed (selector 10); with and without
+        // a scale field ahead of it, over zero and one fill.
+        for scale in [None, Some((50.0, true))] {
+            for prefix_fill in [false, true] {
+                let spec = Dim2StreamSpec {
+                    prefix_fill,
+                    scale,
+                    anchor: [0.0, 98765.25],
+                    direction: 0.0,
+                    ..Dim2StreamSpec::default()
+                };
+                let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+                let run = result.unwrap_or_else(|e| {
+                    panic!("origin anchor must decode (scale {scale:?}, fill {prefix_fill}): {e:?}")
+                });
+                assert_eq!(run.anchor[0], 0.0);
+                assert_eq!(run.anchor[1], 98765.25);
+                assert_eq!(run.anchor_bit, anchor_bit);
+                assert_eq!(run.end_bit, end_bit);
+                assert_eq!(run.segments, vec![1200.0, 2400.0, 3600.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_origin_anchor_shadow_rejected() {
+        // A compressed-zero x right after the scale suffix: windows reading
+        // the suffix bits as a raw near-zero ordinate must not form a second
+        // cluster (the raw-min-abs floor guards this).
+        for long_suffix in [true, false] {
+            let spec = Dim2StreamSpec {
+                scale: Some((50.0, long_suffix)),
+                anchor: [0.0, 98765.25],
+                ..Dim2StreamSpec::default()
+            };
+            let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+            let run = result.unwrap_or_else(|e| panic!("long suffix {long_suffix}: {e:?}"));
+            assert_eq!(run.anchor_bit, anchor_bit);
+            assert_eq!(run.end_bit, end_bit);
+            assert_eq!(run.anchor, [0.0, 98765.25]);
+            assert_eq!(run.object_scale, Some(50.0));
+            assert_eq!(run.object_scale_source, Some(Dimension2ScaleSource::Raw));
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_two_chains_ambiguous() {
+        let second_spec = Dim2StreamSpec {
+            anchor: [55555.5, 44444.25],
+            ..Dim2StreamSpec::default()
+        };
+        let mut second = BitWriter::new();
+        let (second_anchor, _) = write_dimension2_stream_fields(&mut second, &second_spec);
+        assert_eq!(second_anchor, 0);
+        let mut trailer = vec![false; 12];
+        for idx in 0..second.bit {
+            trailer.push(second.bytes[idx / 8] & (0x80 >> (idx % 8)) != 0);
+        }
+        trailer.extend(std::iter::repeat(false).take(12));
+        let spec = Dim2StreamSpec {
+            trailer,
+            ..Dim2StreamSpec::default()
+        };
+        let (result, _, _) = decode_dimension2_spec(&spec);
+        assert_eq!(result, Err(Dimension2StreamFailure::Ambiguous));
+        assert_eq!(result.unwrap_err().reason(), "ambiguous");
+    }
+
+    #[test]
+    fn test_dimension2_stream_count_failures() {
+        let zero_count = Dim2StreamSpec {
+            count_override: Some(0),
+            ..Dim2StreamSpec::default()
+        };
+        let short_run = Dim2StreamSpec {
+            count_override: Some(3),
+            segments: vec![1200.0, 2400.0],
+            trailer: Vec::new(),
+            ..Dim2StreamSpec::default()
+        };
+        for spec in [zero_count, short_run] {
+            let (result, _, _) = decode_dimension2_spec(&spec);
+            assert_eq!(result, Err(Dimension2StreamFailure::NotFound));
+            assert_eq!(result.unwrap_err().reason(), "not_found");
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_rejects_selector_11() {
+        let z_bad = Dim2StreamSpec {
+            z_selector_11: true,
+            ..Dim2StreamSpec::default()
+        };
+        let bl_bad = Dim2StreamSpec {
+            bl_selector_11: true,
+            ..Dim2StreamSpec::default()
+        };
+        for spec in [z_bad, bl_bad] {
+            let (result, _, _) = decode_dimension2_spec(&spec);
+            assert_eq!(result, Err(Dimension2StreamFailure::NotFound));
+        }
+        // Unit check: strict readers reject selector 11, the legacy reader
+        // keeps reading it as 0.0.
+        let data = [0b1100_0000u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(TchBitReader::new(&data, 0).read_bit_double_strict(), None);
+        assert_eq!(TchBitReader::new(&data, 0).read_bit_long(), None);
+        assert_eq!(TchBitReader::new(&data, 0).read_bit_double(), Some(0.0));
+    }
+
+    #[test]
+    fn test_read_bit_long_forms() {
+        // Selector 00: 32-bit little-endian signed, low byte first.
+        let mut w = BitWriter::new();
+        w.bits(0b00, 2);
+        for byte in (-70000i32).to_le_bytes() {
+            w.bits(byte as u64, 8);
+        }
+        w.bit_long8(200);
+        w.bit_long_zero();
+        let mut r = TchBitReader::new(&w.bytes, 0);
+        assert_eq!(r.read_bit_long(), Some(-70000));
+        assert_eq!(r.read_bit_long(), Some(200));
+        assert_eq!(r.read_bit_long(), Some(0));
+        assert_eq!(r.position, 34 + 10 + 2);
+    }
+
+    #[test]
+    fn test_dimension2_stream_long_structured_trailer() {
+        let mut trailer = Vec::with_capacity(2250);
+        for _ in 0..1125 {
+            trailer.push(true);
+            trailer.push(false);
+        }
+        let spec = Dim2StreamSpec {
+            trailer,
+            ..Dim2StreamSpec::default()
+        };
+        let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+        let run = result.expect("run before a long structured trailer must decode");
+        assert_eq!(run.anchor_bit, anchor_bit);
+        assert_eq!(run.end_bit, end_bit);
+        assert_eq!(run.anchor, [123456.75, 98765.25]);
+        assert_eq!(run.direction, std::f64::consts::FRAC_PI_2);
+        assert_eq!(run.segments, vec![1200.0, 2400.0, 3600.0]);
+        assert_eq!(run.object_scale, Some(50.0));
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn test_dimension2_stream_random_payload_false_positive_rate() {
+        // Pre-registered bound: at most 1% of random payloads may produce a
+        // structural candidate.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut ok_count, mut ambiguous_count, mut not_found_count) = (0usize, 0usize, 0usize);
+        for _ in 0..10_000 {
+            let mut w = BitWriter::new();
+            for _ in 0..12 {
+                w.bits(xorshift64(&mut state), 64);
+            }
+            w.bits(xorshift64(&mut state) >> 32, 32);
+            assert_eq!(w.bit, 800);
+            let stream_start_bit = append_dimension2_stream_tail(&mut w);
+            match extract_dimension2_run_stream(&w.bytes, stream_start_bit) {
+                Ok(_) => ok_count += 1,
+                Err(Dimension2StreamFailure::Ambiguous) => ambiguous_count += 1,
+                Err(Dimension2StreamFailure::NotFound) => not_found_count += 1,
+            }
+        }
+        println!(
+            "random payloads: ok={ok_count} ambiguous={ambiguous_count} not_found={not_found_count}"
+        );
+        assert_eq!(ok_count + ambiguous_count + not_found_count, 10_000);
+        assert!(ok_count * 100 <= 10_000, "false-positive Ok rate too high: {ok_count}/10000");
+    }
+
+    #[test]
+    fn test_dimension2_stream_metamorphic() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let base = Dim2StreamSpec::default();
+        let variants = [
+            Dim2StreamSpec {
+                anchor: [base.anchor[0] + 12345.5, base.anchor[1] - 6789.25],
+                ..base.clone()
+            },
+            Dim2StreamSpec {
+                segments: base.segments.iter().map(|s| s * 2.0).collect(),
+                ..base.clone()
+            },
+            Dim2StreamSpec {
+                segments: base.segments.iter().map(|s| s * 0.5).collect(),
+                ..base.clone()
+            },
+            Dim2StreamSpec {
+                direction: FRAC_PI_2 + PI / 6.0,
+                ..base.clone()
+            },
+            Dim2StreamSpec {
+                direction: FRAC_PI_2 + FRAC_PI_2,
+                ..base.clone()
+            },
+        ];
+        for spec in &variants {
+            let (result, anchor_bit, end_bit) = decode_dimension2_spec(spec);
+            let run = result.expect("transformed run must decode");
+            assert_eq!(
+                run,
+                TchDimension2StreamRun {
+                    anchor_bit,
+                    end_bit,
+                    anchor: spec.anchor,
+                    direction: spec.direction,
+                    dimline_offset_paper: spec.f5,
+                    segments: spec.segments.clone(),
+                    object_scale: Some(50.0),
+                    object_scale_source: Some(Dimension2ScaleSource::Raw),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_segment_max_rejected() {
+        for segments in [vec![3e8], vec![1200.0, 3e8, 3600.0]] {
+            for prefix_fill in [false, true] {
+                let spec = Dim2StreamSpec {
+                    prefix_fill,
+                    segments: segments.clone(),
+                    ..Dim2StreamSpec::default()
+                };
+                let (result, _, _) = decode_dimension2_spec(&spec);
+                assert_eq!(
+                    result,
+                    Err(Dimension2StreamFailure::NotFound),
+                    "segments {segments:?}, fill {prefix_fill}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_select_dimension2_span_rules() {
+        assert_eq!(select_dimension2_span(&[]), Err(Dimension2StreamFailure::NotFound));
+        // Tie on the greatest end bit inside one cluster.
+        assert_eq!(
+            select_dimension2_span(&[(10, 100), (20, 100)]),
+            Err(Dimension2StreamFailure::Ambiguous)
+        );
+        // One cluster with a strict greatest end bit.
+        assert_eq!(select_dimension2_span(&[(10, 90), (20, 120), (30, 100)]), Ok((20, 120)));
+        // Two disjoint clusters.
+        assert_eq!(
+            select_dimension2_span(&[(10, 50), (60, 120)]),
+            Err(Dimension2StreamFailure::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn test_dimension2_stream_locked_compressed_rules() {
+        // A compressed 1.0 is never an anchor ordinate; a compressed 0.0 is
+        // never a measurement.
+        assert_eq!(dimension2_stream_coord((1.0, 1)), None);
+        assert_eq!(dimension2_stream_segment((0.0, 2)), None);
+        for prefix_fill in [false, true] {
+            let unit_x = Dim2StreamSpec {
+                prefix_fill,
+                anchor: [1.0, 98765.25],
+                ..Dim2StreamSpec::default()
+            };
+            let zero_segment = Dim2StreamSpec {
+                prefix_fill,
+                segments: vec![1200.0, 0.0, 3600.0],
+                ..Dim2StreamSpec::default()
+            };
+            for spec in [unit_x, zero_segment] {
+                let (result, anchor_bit, _) = decode_dimension2_spec(&spec);
+                assert!(
+                    !matches!(result, Ok(ref run) if run.anchor_bit == anchor_bit),
+                    "fill {prefix_fill}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_direction_gate() {
+        use std::f64::consts::FRAC_PI_2;
+        assert_eq!(dimension2_stream_direction((0.0, 2)), Some(0.0));
+        assert_eq!(dimension2_stream_direction((1.0, 1)), Some(1.0));
+        assert_eq!(dimension2_stream_direction((0.0, 0)), None);
+        assert_eq!(dimension2_stream_direction((1e-9, 0)), None);
+        assert_eq!(dimension2_stream_direction((FRAC_PI_2, 0)), Some(FRAC_PI_2));
+        assert_eq!(dimension2_stream_direction((30.0, 0)), None);
+        assert_eq!(dimension2_stream_direction((f64::NAN, 0)), None);
+    }
+
+    #[test]
+    fn test_dimension2_stream_misaligned_trailer_rejected() {
+        // Trailer that a window starting at the second-to-last segment reads
+        // as [z = raw 0.0, dir = compressed 0.0, F5 = compressed 0.0, n = 1,
+        // segment 500.0]; that window ends after the genuine run. A raw z is
+        // a misaligned read, so only the genuine span may remain.
+        let mut scratch = BitWriter::new();
+        scratch.bit_double_raw(0.0);
+        scratch.bits(0b10, 2);
+        scratch.bits(0b10, 2);
+        scratch.bit_long8(1);
+        scratch.bit_double_raw(500.0);
+        scratch.bits(0, 12);
+        let mut trailer = Vec::with_capacity(scratch.bit);
+        for idx in 0..scratch.bit {
+            trailer.push(scratch.bytes[idx / 8] & (0x80 >> (idx % 8)) != 0);
+        }
+        for prefix_fill in [false, true] {
+            let spec = Dim2StreamSpec {
+                prefix_fill,
+                trailer: trailer.clone(),
+                ..Dim2StreamSpec::default()
+            };
+            let (data, anchor_bit, end_bit, stream_start_bit) = write_dimension2_stream_payload(&spec);
+            let misaligned_bit = end_bit - 2 * 66;
+            assert!(read_dimension2_stream_fields(&data, misaligned_bit, None).is_none());
+            let run = extract_dimension2_run_stream(&data, stream_start_bit)
+                .unwrap_or_else(|e| panic!("fill {prefix_fill}: {e:?}"));
+            assert_eq!(run.anchor_bit, anchor_bit);
+            assert_eq!(run.end_bit, end_bit);
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_f5_magnitude_rejected() {
+        for f5 in [2e8, -1e8, 1e308] {
+            for prefix_fill in [false, true] {
+                let spec = Dim2StreamSpec {
+                    prefix_fill,
+                    f5,
+                    ..Dim2StreamSpec::default()
+                };
+                let (result, _, _) = decode_dimension2_spec(&spec);
+                assert_eq!(
+                    result,
+                    Err(Dimension2StreamFailure::NotFound),
+                    "f5 {f5}, fill {prefix_fill}"
+                );
+            }
+        }
+        let spec = Dim2StreamSpec {
+            f5: 5e6,
+            ..Dim2StreamSpec::default()
+        };
+        let (result, anchor_bit, end_bit) = decode_dimension2_spec(&spec);
+        let run = result.expect("in-range F5 must decode");
+        assert_eq!((run.anchor_bit, run.end_bit), (anchor_bit, end_bit));
+        assert_eq!(run.dimline_offset_paper, 5e6);
+    }
+
+    #[test]
+    fn test_dimension2_object_scale_resolution() {
+        let scale_of = |scale: Option<(f64, bool)>| {
+            let spec = Dim2StreamSpec {
+                scale,
+                ..Dim2StreamSpec::default()
+            };
+            let (data, anchor_bit, _, _) = write_dimension2_stream_payload(&spec);
+            resolve_dimension2_object_scale(&data, anchor_bit)
+        };
+        assert_eq!(scale_of(Some((50.0, true))), Some((50.0, Dimension2ScaleSource::Raw)));
+        assert_eq!(scale_of(Some((50.0, false))), Some((50.0, Dimension2ScaleSource::Raw)));
+        assert_eq!(scale_of(Some((30.0, true))), Some((30.0, Dimension2ScaleSource::Raw)));
+        // 1.0 is written compressed (selector 01) over the zero prefix.
+        assert_eq!(scale_of(Some((1.0, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        // Out of the standard series: an unverified scale degrades.
+        assert_eq!(scale_of(Some((0.2, true))), None);
+        assert_eq!(scale_of(None), None);
+        assert_eq!(scale_of(Some((-5.0, true))), None);
+        // 1e12 ends in byte 0x42 (low bits 10): neither reading is valid.
+        assert_eq!(scale_of(Some((1e12, true))), None);
+        assert_eq!(scale_of(Some((1e-4, true))), None);
+        // Documented alias, kept: an out-of-series raw value whose last byte
+        // ends in bits 01 (1e9 ends in 0x41, 2e5 ends in 0x41) reads as the
+        // compressed 1.0 and stays auditable through the Compressed source.
+        assert_eq!(scale_of(Some((1e9, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        assert_eq!(scale_of(Some((2e5, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        for &s in DIMENSION2_STANDARD_SCALES {
+            let source = if s == 1.0 {
+                Dimension2ScaleSource::Compressed
+            } else {
+                Dimension2ScaleSource::Raw
+            };
+            assert_eq!(scale_of(Some((s, true))), Some((s, source)), "series member {s}");
+        }
+    }
+
+    #[test]
+    fn test_dimension2_dimline_offset_reasons() {
+        let run = |f5: f64, object_scale: Option<f64>| TchDimension2StreamRun {
+            anchor_bit: 0,
+            end_bit: 0,
+            anchor: [1000.5, 2000.25],
+            direction: 0.0,
+            dimline_offset_paper: f5,
+            segments: vec![1200.0],
+            object_scale,
+            object_scale_source: object_scale.map(|_| Dimension2ScaleSource::Raw),
+        };
+        assert_eq!(run(6.0, Some(50.0)).dimline_offset(), Ok(300.0));
+        assert_eq!(run(6.0, None).dimline_offset(), Err("object_scale_unresolved"));
+        assert_eq!(run(5e6, Some(100.0)).dimline_offset(), Err("dimline_offset_out_of_range"));
+        // Boundary: |offset| == DIMENSION2_COORD_MAX_ABS rejects.
+        assert_eq!(run(1e6, Some(100.0)).dimline_offset(), Err("dimline_offset_out_of_range"));
+        assert_eq!(run(-4.5, Some(100.0)).dimline_offset(), Ok(-450.0));
+    }
+
+    #[test]
+    fn test_trailing_stream_generation_flag() {
+        // TDBXDATAMAP-carrying trailing stream.
+        let (data, _, _, _) = write_dimension2_stream_payload(&Dim2StreamSpec::default());
+        let decoded = decode_binary_payload(&data);
+        assert!(decoded.trailing_stream_generation);
+        assert!(!decoded.inline_generation);
+
+        // Non-degenerate stream without the marker.
+        let mut w = BitWriter::new();
+        for _ in 0..40 {
+            w.bit(false);
+        }
+        let start = w.bit;
+        w.utf16_str("PIPE_SYSTEM_NAME");
+        w.utf16_str("消防");
+        let size = (w.bit - start) as u16;
+        w.u16_le(size);
+        w.bit(true);
+        let decoded = decode_binary_payload(&w.bytes);
+        assert!(decoded.stream.is_some());
+        assert!(!decoded.trailing_stream_generation);
+
+        // All-empty pseudo stream.
+        let mut w = BitWriter::new();
+        for _ in 0..40 {
+            w.bit(false);
+        }
+        let start = w.bit;
+        for _ in 0..3 {
+            w.bit_short8(0);
+        }
+        let size = (w.bit - start) as u16;
+        w.u16_le(size);
+        w.bit(true);
+        let pseudo = read_string_stream(&w.bytes).expect("pseudo stream is located");
+        assert!(pseudo.entries.iter().all(|e| e.text.is_empty()));
+        assert!(!decode_binary_payload(&w.bytes).trailing_stream_generation);
+
+        // AC1018 inline byte-string payload.
+        let mut w = BitWriter::new();
+        w.inline_str(b"PIPE_SYSTEM_NAME");
+        w.inline_str(&[0xce, 0xdb, 0xcb, 0xae]);
+        w.inline_str(b"TDBXDATAMAP_BLOCK_BEGIN_");
+        let decoded = decode_binary_payload(&w.bytes);
+        assert!(decoded.inline_generation);
+        assert!(!decoded.trailing_stream_generation);
     }
 
 }
