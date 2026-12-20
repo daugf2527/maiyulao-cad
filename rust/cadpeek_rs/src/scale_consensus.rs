@@ -5,8 +5,10 @@
 //!
 //! 1. **NTS abstention**: explicit `NTS` / `NOT TO SCALE` / `无比例` with no dimensions or
 //!    scale bar fails closed (`Hallucination Rate == 0%`).
-//! 2. **Fake `$INSUNITS=1 (Inches)` physical sanity override**: detects metric drawings authored
-//!    on an English `acad.dwt` template (`doorWidthCheck` on 90° door-swing arcs + metric cues).
+//! 2. **Fake `$INSUNITS` physical sanity override**: detects metric millimeter drawings authored
+//!    on a mismatched `$INSUNITS` header (`Inches`, `Feet`, `Centimeters`, `Meters`) via
+//!    `doorWidthCheck` on 90° door-swing arcs (filtering out dense small MEP/duct elbow arcs)
+//!    plus metric corroboration cues.
 //! 3. **Directional Case-B disambiguation**: resolves standard `DIMLFAC` (e.g. `10.0`) when an
 //!    explicit drawing unit note runs in the *opposite* direction of a header→note conversion
 //!    (`header=mm, note=cm, DIMLFAC=10` cannot convert mm→cm, so `DIMLFAC` is a drawing scale).
@@ -32,8 +34,8 @@ use crate::{
 /// Plausible physical door leaf width range in meters (`doorWidthCheck`).
 const DOOR_MIN_M: f64 = 0.55;
 const DOOR_MAX_M: f64 = 1.35;
-/// Above this implied door leaf width (m) under `$INSUNITS=Inches`, the template header is suspect.
-const DOOR_IMPLAUSIBLE_INCHES_M: f64 = 2.5;
+/// Above this implied door leaf width (m) under a suspect `$INSUNITS` header, the header is suspect.
+const DOOR_IMPLAUSIBLE_HEADER_M: f64 = 2.5;
 
 /// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
 const PREFERRED_SCALE_DENOMS: &[f64] = &[
@@ -584,6 +586,65 @@ impl SceneScaleEvidence {
     }
 }
 
+fn detect_fake_header_mm_override(
+    header_insunits: i16,
+    evidence: &SceneScaleEvidence,
+) -> Option<&'static str> {
+    let (hdr_m, source_tag, min_mm_door_arcs, require_strict_cues) = match header_insunits {
+        1 => (0.0254, "physical_sanity_fake_inches_to_mm", 1usize, false),
+        2 => (0.3048, "physical_sanity_fake_feet_to_mm", 3usize, true),
+        5 => (0.01, "physical_sanity_fake_cm_to_mm", 3usize, true),
+        6 => (1.0, "physical_sanity_fake_meters_to_mm", 3usize, true),
+        _ => return None,
+    };
+
+    // Filter to 90-degree arcs whose radii are plausible millimeter door leaves (550..=1350 mm),
+    // preventing dense small MEP duct/pipe elbow arcs (e.g. r=10..200 mm) from pulling the global
+    // arc median below `DOOR_MIN_M`.
+    let mut mm_door_arcs: Vec<f64> = evidence
+        .door_arc_radii_cad
+        .iter()
+        .copied()
+        .filter(|&r| (DOOR_MIN_M..=DOOR_MAX_M).contains(&(r * 0.001)))
+        .collect();
+    if mm_door_arcs.len() < min_mm_door_arcs {
+        return None;
+    }
+
+    // Never override if the drawing already carries a comparable or larger set of plausible door
+    // arcs in the declared header unit (protects genuine Inches/Feet/cm/Meters drawings).
+    let hdr_door_arcs = evidence
+        .door_arc_radii_cad
+        .iter()
+        .filter(|&&r| (DOOR_MIN_M..=DOOR_MAX_M).contains(&(r * hdr_m)))
+        .count();
+    if hdr_door_arcs > 0 && mm_door_arcs.len() < 2 * hdr_door_arcs {
+        return None;
+    }
+
+    mm_door_arcs.sort_by(f64::total_cmp);
+    let med_r = *mm_door_arcs.get(mm_door_arcs.len() / 2)?;
+    let implied_header_m = med_r * hdr_m;
+    let implied_mm_m = med_r * 0.001;
+    let has_metric_cues = if require_strict_cues {
+        evidence.has_metric_range_dims
+            && (evidence.has_cjk_text || !evidence.printed_scale_ratios.is_empty())
+    } else {
+        evidence.has_cjk_text
+            || !evidence.printed_scale_ratios.is_empty()
+            || evidence.has_metric_range_dims
+    };
+
+    if implied_header_m > DOOR_IMPLAUSIBLE_HEADER_M
+        && (DOOR_MIN_M..=DOOR_MAX_M).contains(&implied_mm_m)
+        && has_metric_cues
+    {
+        Some(source_tag)
+    } else {
+        None
+    }
+}
+
 /// Multi-source scale resolver layering `SceneScaleEvidence` onto `resolve_m_per_cad_with_vote`.
 /// Preserves every V5/V6 fail-closed guardrail while recovering real-world Chinese & international
 /// drawings via independent physical corroboration.
@@ -649,36 +710,25 @@ pub(crate) fn resolve_m_per_cad_with_scene_evidence(
     let has_dimpost = samples.iter().any(|s| s.dimpost_unit_to_m.is_some());
     let has_explicit_em = samples.iter().any(|s| s.explicit_m_per_cad.is_some());
 
-    // Rule 1: Physical sanity override (`doorWidthCheck`) for fake `$INSUNITS=1 (Inches)` templates
-    // on un-noted metric millimeter drawings (zero false positives on real imperial drawings).
+    // Rule 1: Physical sanity override (`doorWidthCheck`) for fake `$INSUNITS` templates
+    // (`Inches`, `Feet`, `Centimeters`, `Meters`) on un-noted metric millimeter drawings
+    // (filtering out small MEP elbow arcs while sparing genuine drawings in those units).
     if resolved.is_some()
         && source == "insunits"
-        && header_insunits == 1
         && note_m.is_none()
         && !has_dimpost
         && !has_explicit_em
         && !evidence.has_imperial_dim_format
         && !evidence.door_arc_radii_cad.is_empty()
     {
-        let mut radii = evidence.door_arc_radii_cad.clone();
-        radii.sort_by(f64::total_cmp);
-        let med_r = radii[radii.len() / 2];
-        let implied_inches_m = med_r * 0.0254;
-        let implied_mm_m = med_r * 0.001;
-        let has_metric_cues = evidence.has_cjk_text
-            || !evidence.printed_scale_ratios.is_empty()
-            || evidence.has_metric_range_dims;
-        if implied_inches_m > DOOR_IMPLAUSIBLE_INCHES_M
-            && (DOOR_MIN_M..=DOOR_MAX_M).contains(&implied_mm_m)
-            && has_metric_cues
-        {
+        if let Some(override_source) = detect_fake_header_mm_override(header_insunits, evidence) {
             if let Some(ref mut cal) = cal_opt {
                 cal.confidence = "medium";
             }
             return (
                 Some(0.001),
                 cal_opt,
-                "physical_sanity_fake_inches_to_mm".to_string(),
+                override_source.to_string(),
                 None,
                 true,
             );
@@ -1026,6 +1076,125 @@ mod tests {
         );
         assert!((m_imp.unwrap() - 0.0254).abs() < 1e-9);
         assert_eq!(src_imp, "insunits");
+    }
+
+    #[test]
+    fn fake_meters_and_mep_elbow_noise_override_to_mm_while_sparing_real_meters() {
+        let samples = vec![
+            DimScaleSample {
+                bbox: [0.0; 4],
+                dimlfac: 1.0,
+                dimpost_unit_to_m: None,
+                explicit_m_per_cad: None,
+            };
+            4
+        ];
+
+        // Realistic Chinese HVAC/MEP drawing authored in mm with erroneous `$INSUNITS=6 (Meters)`:
+        // 150 small duct/valve 90° elbow arcs (r=10..200 mm) outnumber 6 real door arcs (r=866..962 mm).
+        let mut mep_arcs = vec![150.0; 100];
+        mep_arcs.extend(vec![200.0; 50]);
+        mep_arcs.extend([866.1, 866.1, 866.1, 900.0, 962.3, 962.3]);
+        let fake_meters_mep = SceneScaleEvidence {
+            door_arc_radii_cad: mep_arcs.clone(),
+            has_cjk_text: true,
+            has_metric_range_dims: true,
+            ..Default::default()
+        };
+        let (m_fix, _, src_fix, _, warn_fix) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            6,
+            Some(1.0),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &fake_meters_mep,
+        );
+        assert!((m_fix.unwrap() - 0.001).abs() < 1e-9);
+        assert_eq!(src_fix, "physical_sanity_fake_meters_to_mm");
+        assert!(warn_fix);
+
+        // Same MEP elbow-heavy drawing with fake `$INSUNITS=1 (Inches)` must also recover mm.
+        let (m_in_fix, _, src_in_fix, _, warn_in_fix) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            1,
+            Some(0.0254),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &fake_meters_mep,
+        );
+        assert!((m_in_fix.unwrap() - 0.001).abs() < 1e-9);
+        assert_eq!(src_in_fix, "physical_sanity_fake_inches_to_mm");
+        assert!(warn_in_fix);
+
+        // Genuine Meters architectural drawing (r=0.9m doors) -> must stay 1.0 m/CAD!
+        let real_meters = SceneScaleEvidence {
+            door_arc_radii_cad: vec![0.85, 0.9, 0.9, 1.0],
+            has_cjk_text: true,
+            has_metric_range_dims: false,
+            ..Default::default()
+        };
+        let (m_real, _, src_real, _, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            6,
+            Some(1.0),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &real_meters,
+        );
+        assert!((m_real.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(src_real, "insunits");
+
+        // Genuine Meters civil/site plan with only 2 isolated 800m road curves -> must stay 1.0!
+        let site_curves = SceneScaleEvidence {
+            door_arc_radii_cad: vec![800.0, 850.0],
+            has_cjk_text: true,
+            has_metric_range_dims: true,
+            ..Default::default()
+        };
+        let (m_site, _, src_site, _, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            6,
+            Some(1.0),
+            None,
+            &DeclaredUnitVote::Unspecified,
+            &samples,
+            None,
+            &site_curves,
+        );
+        assert!((m_site.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(src_site, "insunits");
+
+        // Explicit unit note declaring Meters must never be overridden by physical sanity check.
+        let note_meters = DeclaredUnitVote::Verified {
+            code: 6,
+            name: "meters",
+            len_to_m: 1.0,
+            area_to_m2: 1.0,
+            evidence: "图中尺寸均以米计".into(),
+        };
+        let (m_noted, _, src_noted, _, _) = resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            6,
+            Some(1.0),
+            None,
+            &note_meters,
+            &samples,
+            None,
+            &fake_meters_mep,
+        );
+        assert!((m_noted.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(src_noted, "insunits");
     }
 
     #[test]
