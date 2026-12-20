@@ -26,7 +26,7 @@ use rstar::{RTree, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -4453,6 +4453,10 @@ enum VerifiedCatalogSource {
 }
 
 const MAX_CATALOG_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+/// Bound one JSONL record independently of the total catalog snapshot.
+/// A malformed or hostile standalone catalog must not make `read_line` grow
+/// an unbounded allocation before JSON parsing can reject it.
+const MAX_CATALOG_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 fn open_verified_catalog_source(catalog_dir: &Path) -> Result<VerifiedCatalogSource, String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -4717,6 +4721,47 @@ pub fn search_catalog_rs(
     search_catalog_paged_rs(catalog_dir, query, is_regex, 0, limit)
 }
 
+/// Read one JSONL record without allowing a missing newline to grow memory
+/// without bound. `BufRead::read_line` allocates until it sees a newline, so a
+/// byte-by-byte limit must be enforced while consuming the buffered chunks.
+fn read_catalog_record_limited(
+    reader: &mut dyn BufRead,
+    line: &mut String,
+) -> Result<Option<usize>, String> {
+    let mut bytes = Vec::with_capacity(8 * 1024);
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed reading catalog_search.jsonl: {e}"))?;
+        if chunk.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let take = chunk
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(chunk.len());
+        if bytes.len().saturating_add(take) > MAX_CATALOG_RECORD_BYTES {
+            return Err(format!(
+                "CatalogIntegrityError: catalog_search.jsonl record exceeds maximum size of {} bytes",
+                MAX_CATALOG_RECORD_BYTES
+            ));
+        }
+        let finished = take < chunk.len() || chunk[take - 1] == b'\n';
+        bytes.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if finished {
+            break;
+        }
+    }
+    *line = String::from_utf8(bytes)
+        .map_err(|e| format!("Invalid UTF-8 in catalog_search.jsonl record: {e}"))?;
+    Ok(Some(line.len()))
+}
+
 pub fn search_catalog_paged_rs(
     catalog_dir: &str,
     query: &str,
@@ -4761,11 +4806,7 @@ pub fn search_catalog_paged_rs(
     let mut scan_reader = |reader: &mut dyn std::io::BufRead| -> Result<(), String> {
         let mut line = String::new();
         loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("Failed reading catalog_search.jsonl: {e}"))?;
-            if n == 0 {
+            if read_catalog_record_limited(reader, &mut line)?.is_none() {
                 break;
             }
             let trimmed = line.trim();
@@ -6067,6 +6108,28 @@ mod tests {
         let sv_b = fr.sub_views.iter().find(|s| s.title.as_deref() == Some("键槽大样图")).expect("subview 键槽大样图");
         assert_eq!(sv_a.inferred_scale, Some(100.0));
         assert_eq!(sv_b.inferred_scale, Some(10.0));
+    }
+
+    #[test]
+    fn test_catalog_search_rejects_oversized_jsonl_record() {
+        let unique = format!(
+            "cadpeek_catalog_oversized_record_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let mut record = vec![b'a'; MAX_CATALOG_RECORD_BYTES + 1];
+        record.push(b'\n');
+        fs::write(tmp_dir.join("catalog_search.jsonl"), record).unwrap();
+
+        let err = search_catalog_rs(tmp_dir.to_str().unwrap(), "anything", false, 10)
+            .expect_err("oversized JSONL records must be rejected before parsing");
+        assert!(err.contains("record exceeds maximum size"), "err={err}");
+        let _ = fs::remove_dir_all(tmp_dir);
     }
 
     #[test]
