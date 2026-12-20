@@ -1556,6 +1556,13 @@ fn parse_csv_list(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// CLI `inspect --json` doc_id: the inspect result's own identity, else the request snapshot's.
+fn inspect_doc_id(res: &InspectOutput, file: &str) -> Option<String> {
+    res.doc_id
+        .clone()
+        .or_else(|| _rust_core::request_doc_id_or_derive(file))
+}
+
 #[cfg(test)]
 fn format_inspect_json(
     res: &InspectOutput,
@@ -2627,10 +2634,7 @@ fn run() -> Result<(), CadError> {
                         json,
                     )?;
                     if json {
-                        let doc_id = res
-                            .doc_id
-                            .clone()
-                            .or_else(|| _rust_core::request_doc_id_or_derive(&file));
+                        let doc_id = inspect_doc_id(&res, &file);
                         let wrapped = TypedAgentEnvelope::with_doc_id(
                             &top_inspect,
                             doc_id.as_deref(),
@@ -2731,10 +2735,7 @@ fn run() -> Result<(), CadError> {
                 clear_scene_cache();
                 maybe_trim_heap(100_000);
                 if json {
-                    let doc_id = res
-                        .doc_id
-                        .clone()
-                        .or_else(|| _rust_core::request_doc_id_or_derive(&file));
+                    let doc_id = inspect_doc_id(&res, &file);
                     let fmt_opts = InspectFormatOpts {
                         frames_out: frames_out.as_ref(),
                         fields: fields.as_deref(),
