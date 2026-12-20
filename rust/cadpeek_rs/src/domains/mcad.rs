@@ -941,14 +941,14 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
 }
 
 /// Parse explicit bilateral/symmetric tolerances from a dimension text, e.g. `"50±0.05"`,
-/// `"50 +-0.1"`, `"20 +0.02/-0.01"`, `"20 +0.02 -0.01"`.
+/// `"50 +-0.1"`, `"1.250 +/-.005"`, `"20 +0.02/-0.01"`, `"20 +0.02 -0.01"`.
 fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
     let normalized = txt.replace(',', ".");
     let txt = normalized.as_str();
     static SYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ASYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let sym_re = SYM_RE.get_or_init(|| {
-        Regex::new(r"(?:±|\+-|%%p|%%P)\s*((?:\d+(?:\.\d+)?|\.\d+))").ok()
+        Regex::new(r"(?:±|\+/-|\+-|%%p|%%P)\s*((?:\d+(?:\.\d+)?|\.\d+))").ok()
     });
     if let Some(re) = sym_re {
         if let Some(caps) = re.captures(txt) {
@@ -2598,6 +2598,16 @@ mod tests {
         assert_eq!(parse_iso286_fit("Ø25,5H7").unwrap().nominal_mm, 25.5);
         assert_eq!(parse_stroked_roughness_label("Ra 1,6").unwrap().1, 1.6);
         assert_eq!(parse_explicit_dim_tolerance("50±0,05"), Some((0.05,-0.05)));
+    }
+
+    #[test]
+    fn us_plus_slash_minus_tolerance_is_explicit() {
+        // The US notation `+/-` (often with a leading-dot decimal) matched neither the
+        // symmetric nor the asymmetric pattern, so the explicit tolerance was lost and the
+        // dimension fell back to the general tolerance.
+        assert_eq!(parse_explicit_dim_tolerance("1.250 +/-.005"), Some((0.005, -0.005)));
+        assert_eq!(parse_explicit_dim_tolerance("50+/-0.1"), Some((0.1, -0.1)));
+        assert_eq!(parse_explicit_dim_tolerance("±.005"), Some((0.005, -0.005)));
     }
 
     #[test]
