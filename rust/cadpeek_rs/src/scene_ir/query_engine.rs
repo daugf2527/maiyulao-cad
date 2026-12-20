@@ -186,6 +186,8 @@ pub(crate) fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEnti
                 layer: src.layer.clone(),
                 aci: src.aci,
                 rgb: src.rgb,
+                lineweight_mm: src.lineweight_mm,
+                linetype: src.linetype.clone(),
                 space: src.space.clone(),
                 block_path: src.block_path.clone(),
                 insert_handle_path: src.insert_handle_path.clone(),

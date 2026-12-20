@@ -1632,7 +1632,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             self.ctx.parent_nonplot = !self.ctx.layers.is_plottable(&a_layer);
         }
         let prev_ec = self.ctx.current_entity_color;
+        let prev_lw = self.ctx.current_entity_lineweight_mm;
+        let prev_lt = self.ctx.current_entity_linetype.take();
         self.ctx.current_entity_color = visit.color;
+        let (lw_mm, lt_arc) = resolve_entity_line_style(self.ctx.doc, &att.common, &a_layer);
+        self.ctx.current_entity_lineweight_mm = lw_mm;
+        self.ctx.current_entity_linetype = lt_arc;
         let ah = att.common.handle.value();
         let block_path = Arc::clone(self.current_block_path());
         let att_leaf = LeafVisitCtx {
@@ -1653,6 +1658,8 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 .skipped(ah, "ATTRIB", visit.space, "empty_text_or_invalid_anchor");
         }
         self.ctx.current_entity_color = prev_ec;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_linetype = prev_lt;
         self.ctx.parent_nonplot = prev_np;
     }
 
@@ -1728,7 +1735,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             !self.ctx.layers.is_plottable(&eff_layer)
         };
         let prev_ec = self.ctx.current_entity_color;
+        let prev_lw = self.ctx.current_entity_lineweight_mm;
+        let prev_lt = self.ctx.current_entity_linetype.take();
         self.ctx.current_entity_color = visit.color;
+        let (lw_mm, lt_arc) = resolve_entity_line_style(self.ctx.doc, e.common(), &eff_layer);
+        self.ctx.current_entity_lineweight_mm = lw_mm;
+        self.ctx.current_entity_linetype = lt_arc;
 
         let handle = e.common().handle.value();
         let handle_hex = format!("{handle:X}");
@@ -1750,6 +1762,8 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
         self.ctx.parent_nonplot = prev_nonplot;
         self.ctx.current_entity_color = prev_ec;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_linetype = prev_lt;
 
         if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
             let reason = match e {

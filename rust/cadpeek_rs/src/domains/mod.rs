@@ -11,11 +11,13 @@
 pub mod aec;
 pub mod component;
 pub mod aec_rooms;
+pub mod aec_rooms_bridges;
 pub mod arrow_attr;
 pub mod mcad;
 pub mod project_consistency;
 pub mod project_lexicon;
 pub mod room_reconcile;
+pub mod takeoff_defaults;
 pub mod tarch;
 pub mod tarch_binary;
 pub mod titleblock;
@@ -763,13 +765,29 @@ pub fn compute_audit_domain_payload(
                 }
             }
 
+            let cached_scene =
+                crate::scene_ir::load_or_build_scene_with_rotate(file, layout, auto_rotate).ok();
+            let cached_inspect = crate::inspect_impl(file, layout, auto_rotate).ok();
+            let excluded_table_bboxes = cached_inspect
+                .as_ref()
+                .map(|ins| {
+                    room_reconcile::collect_excluded_table_bboxes(
+                        &ins.native_tables,
+                        &ins.grid_tables,
+                        pack,
+                    )
+                })
+                .unwrap_or_default();
+
             let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_context(
                 &doc,
                 file,
                 layout,
                 auto_rotate,
                 &aec_rooms::RoomExtractContext {
+                    scene: cached_scene.as_deref(),
                     axis_grid: Some(&grid),
+                    excluded_table_bboxes: &excluded_table_bboxes,
                     selected: &layer_set,
                     predecoded_tarch: Some(&decoded_tarch),
                     pack,
@@ -843,12 +861,29 @@ pub fn compute_audit_domain_payload(
                 .filter(|w| w.is_finite() && *w > 0.0)
                 .reduce(f64::min);
             let virtual_rooms_count = vrooms_vec.len();
-            let rec = room_reconcile::reconcile_rooms_for_file(
-                file,
-                layout,
-                auto_rotate,
-                &vrooms_vec,
-            );
+            let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
+                (Some(ins), Some(sc)) => {
+                    let block_pts: Vec<room_reconcile::PlanBlockPoint<'_>> = sc
+                        .block_instances
+                        .iter()
+                        .map(room_reconcile::PlanBlockPoint::from)
+                        .collect();
+                    room_reconcile::reconcile_rooms_with_pack(
+                        &vrooms_vec,
+                        &ins.native_tables,
+                        &ins.grid_tables,
+                        &block_pts,
+                        pack,
+                    )
+                }
+                _ => room_reconcile::reconcile_rooms_for_file(
+                    file,
+                    layout,
+                    auto_rotate,
+                    &vrooms_vec,
+                    pack,
+                ),
+            };
             let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
             let filtered_axis_grid = grid.has_grid().then(|| grid.clone());
 

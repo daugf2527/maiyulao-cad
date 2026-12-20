@@ -10,9 +10,13 @@
 
 use crate::dimensions_scale::{GridTableItem, NativeTableItem};
 use crate::domains::aec_rooms::VirtualRoom;
+use crate::domains::takeoff_defaults::{
+    effective_counting_rules, effective_room_closure_rules, effective_schedule_schemas,
+};
 use crate::scene_ir::{
     list_block_instances_with_opts, point_in_polygon, BlockInstanceQueryOpts, BlockInstanceRow,
 };
+use cad_plugin_api::{CountingRule, RulePack, ScheduleSchemaRule};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -21,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub struct PlanBlockPoint<'a> {
     pub block_name: &'a str,
     pub canonical_block: Option<&'a str>,
+    pub layer: &'a str,
     pub x: f64,
     pub y: f64,
 }
@@ -30,6 +35,7 @@ impl<'a> From<&'a BlockInstanceRow> for PlanBlockPoint<'a> {
         Self {
             block_name: r.block_name.as_str(),
             canonical_block: r.canonical_block.as_deref(),
+            layer: r.layer.as_str(),
             x: r.x,
             y: r.y,
         }
@@ -121,99 +127,62 @@ pub struct RoomScheduleReconciliation {
 }
 
 // ---------------------------------------------------------------------------
-// Schedule table parsing (EN / CN / European decimal comma)
+// Declarative RulePack-driven schedule parser + pure-structural SI fallback
+// (ZERO hardcoded language keywords in this module — all lexicons live in
+// `RulePack.takeoff.schedule_schemas` / ablatable `takeoff_defaults.rs`).
 // ---------------------------------------------------------------------------
 
-fn is_room_col_header(cell: &str) -> bool {
+fn cell_matches_header_token(cell: &str, tok: &str, strict_short: bool) -> bool {
     let t = cell.trim();
-    if t.is_empty() {
+    let k = tok.trim();
+    if t.is_empty() || k.is_empty() {
         return false;
     }
-    let lo = t.to_ascii_lowercase();
-    lo == "room"
-        || lo == "rooms"
-        || lo == "no"
-        || lo == "no."
-        || lo == "num"
-        || lo == "room no"
-        || lo == "room no."
-        || lo == "room id"
-        || lo == "space"
-        || lo == "code"
-        || lo.contains("room")
-        || lo.contains("explication")
-        || t.contains("房间")
-        || t.contains("室号")
-        || t.contains("房号")
-        || t.contains("编号")
-        || t.contains("空间")
-        || t.contains("功能")
-}
-
-fn is_name_col_header(cell: &str) -> bool {
-    let t = cell.trim();
-    if t.is_empty() {
+    let t_lo = t.to_ascii_lowercase();
+    let k_lo = k.to_ascii_lowercase();
+    if t_lo == k_lo {
+        return true;
+    }
+    let k_is_short_ascii = strict_short && k.is_ascii() && k.len() <= 3;
+    if k_is_short_ascii {
         return false;
     }
-    let lo = t.to_ascii_lowercase();
-    lo.contains("name")
-        || lo.contains("desc")
-        || lo.contains("title")
-        || lo.contains("use")
-        || lo.contains("function")
-        || t.contains("名称")
-        || t.contains("用途")
-        || t.contains("说明")
+    t_lo.contains(&k_lo) || t.contains(k)
 }
 
-fn is_area_col_header(cell: &str) -> bool {
+fn cell_matches_any_header(cell: &str, tokens: &[String], strict_short: bool) -> bool {
+    tokens
+        .iter()
+        .any(|tok| cell_matches_header_token(cell, tok, strict_short))
+}
+
+fn is_summary_row_with_schema(cell: &str, summary_tokens: &[String]) -> bool {
     let t = cell.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lo = t.to_ascii_lowercase();
-    lo.contains("area")
-        || lo.contains("m²")
-        || lo.contains("m2")
-        || lo.contains("sqm")
-        || lo.contains("sq.m")
-        || t.contains('㎡')
-        || t.contains("面积")
-}
-
-fn is_seats_col_header(cell: &str) -> bool {
-    let t = cell.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lo = t.to_ascii_lowercase();
-    lo.contains("seat")
-        || lo.contains("person")
-        || lo.contains("occupan")
-        || lo.contains("capacity")
-        || lo.contains("chair")
-        || t.contains("座位")
-        || t.contains("座数")
-        || t.contains("人数")
-        || t.contains("定员")
-        || t.contains("容量")
-}
-
-fn is_summary_row_label(s: &str) -> bool {
-    let t = s.trim();
     if t.is_empty() {
         return true;
     }
     let lo = t.to_ascii_lowercase();
-    lo == "total"
-        || lo.starts_with("total ")
-        || lo.starts_with("total:")
-        || lo == "subtotal"
-        || lo == "sum"
-        || t.contains("合计")
-        || t.contains("总计")
-        || t.contains("小计")
-        || t.contains("汇总")
+    summary_tokens.iter().any(|tok| {
+        let k = tok.trim();
+        if k.is_empty() {
+            return false;
+        }
+        if k.is_ascii() {
+            let kl = k.to_ascii_lowercase();
+            lo == kl
+                || lo.starts_with(&format!("{kl} "))
+                || lo.starts_with(&format!("{kl}:"))
+        } else {
+            t.contains(k)
+        }
+    })
+}
+
+/// Pure SI physical-unit indicator (ISO 80000 area symbols: `m²`, `m2`, `㎡`, `sq.m`) —
+/// language-independent structural signal used ONLY as fallback when schemas are ablated.
+fn has_si_area_unit_symbol(cell: &str) -> bool {
+    let lo = cell.trim().to_ascii_lowercase();
+    lo.contains("m²") || lo.contains("m2") || lo.contains("sq.m") || cell.contains('㎡')
 }
 
 /// Parse an area value in m² supporting standard decimal dot (`48.0`, `12.5m2`, `9.84 m²`)
@@ -223,13 +192,17 @@ pub fn parse_area_m2_cell(raw: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    // Extract first numeric token containing digits, '.' or ','
+    // Extract first standalone numeric token containing digits, '.' or ','
+    // (never treat the exponent '2' in unit symbols like `m2` / `M2` as an area value).
     let bytes = s.as_bytes();
     let mut start = None;
     let mut end = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_digit() {
             if start.is_none() {
+                if i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+                    continue;
+                }
                 start = Some(i);
             }
             end = i + 1;
@@ -289,17 +262,17 @@ fn parse_seats_cell(raw: &str) -> Option<usize> {
     (n > 0 && n <= 100_000).then_some(n)
 }
 
-/// Extract an inline capacity declaration from a room description string, such as:
-/// - `"Dining area for 208 persons"` -> `Some(208)`
-/// - `"Auditorium (120 seats)"` -> `Some(120)`
-/// - `"大会议室 40人"` / `"餐厅 208座"` -> `Some(40)` / `Some(208)`
-pub fn extract_inline_seats(text: &str) -> Option<usize> {
+/// Extract an inline capacity declaration from a room description string using the
+/// declarative prefix/suffix tokens from `schemas` (`RulePack.takeoff.schedule_schemas`).
+pub fn extract_inline_seats_with_schemas(
+    text: &str,
+    schemas: &[ScheduleSchemaRule],
+) -> Option<usize> {
     let t = text.trim();
-    if t.is_empty() {
+    if t.is_empty() || schemas.is_empty() {
         return None;
     }
     let lo = t.to_ascii_lowercase();
-    // 1. Scan ASCII digit spans and check immediate suffix / prefix keywords.
     let bytes = lo.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -309,7 +282,6 @@ pub fn extract_inline_seats(text: &str) -> Option<usize> {
                 i += 1;
             }
             let num_str = &lo[start..i];
-            // Skip decimals like "12.5" or "5,5"
             let prev_is_dec = start > 0 && matches!(bytes[start - 1], b'.' | b',');
             let next_is_dec = i < bytes.len() && matches!(bytes[i], b'.' | b',');
             if !prev_is_dec && !next_is_dec {
@@ -317,28 +289,22 @@ pub fn extract_inline_seats(text: &str) -> Option<usize> {
                     if n > 0 && n <= 100_000 {
                         let after = t[i..].trim_start();
                         let after_lo = after.to_ascii_lowercase();
-                        let en_suffix = after_lo.starts_with("person")
-                            || after_lo.starts_with("people")
-                            || after_lo.starts_with("seat")
-                            || after_lo.starts_with("chair")
-                            || after_lo.starts_with("pax")
-                            || after_lo.starts_with("guest")
-                            || after_lo.starts_with("diner");
-                        let cn_suffix = after.starts_with('座')
-                            || after.starts_with("个座")
-                            || after.starts_with('人')
-                            || after.starts_with("位座")
-                            || after.starts_with("席");
                         let before = t[..start].trim_end();
-                        let cn_prefix = before.ends_with("定员")
-                            || before.ends_with("座位数")
-                            || before.ends_with("座位数:")
-                            || before.ends_with("座位数：")
-                            || before.ends_with("容纳")
-                            || before.ends_with("人数")
-                            || before.ends_with("人数:")
-                            || before.ends_with("人数：");
-                        if en_suffix || cn_suffix || cn_prefix {
+                        let before_lo = before.to_ascii_lowercase();
+                        let matched = schemas.iter().any(|sc| {
+                            let suf = sc.inline_capacity_suffixes.iter().any(|tok| {
+                                !tok.is_empty()
+                                    && (after_lo.starts_with(&tok.to_ascii_lowercase())
+                                        || after.starts_with(tok.as_str()))
+                            });
+                            let pre = sc.inline_capacity_prefixes.iter().any(|tok| {
+                                !tok.is_empty()
+                                    && (before_lo.ends_with(&tok.to_ascii_lowercase())
+                                        || before.ends_with(tok.as_str()))
+                            });
+                            suf || pre
+                        });
+                        if matched {
                             return Some(n);
                         }
                     }
@@ -349,6 +315,12 @@ pub fn extract_inline_seats(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Extract an inline capacity declaration using the default (ablatable) schedule schemas.
+pub fn extract_inline_seats(text: &str) -> Option<usize> {
+    let schemas = effective_schedule_schemas(None);
+    extract_inline_seats_with_schemas(text, &schemas)
 }
 
 fn looks_like_room_code_token(tok: &str) -> bool {
@@ -365,13 +337,19 @@ fn looks_like_room_code_token(tok: &str) -> bool {
 
 /// Split a combined room cell like `"101 会议室"` into `(code="101", name=Some("会议室"))`,
 /// or preserve unnumbered labels like `"主卧"` as `(code="主卧", name=Some("主卧"))`.
-fn split_room_code_and_name(raw_code: &str, raw_name: Option<&str>) -> Option<(String, Option<String>)> {
+fn split_room_code_and_name(
+    raw_code: &str,
+    raw_name: Option<&str>,
+    summary_tokens: &[String],
+) -> Option<(String, Option<String>)> {
     let c = raw_code.trim();
     let n = raw_name.map(str::trim).filter(|s| !s.is_empty());
     if c.is_empty() {
         return n.map(|ns| (ns.to_string(), Some(ns.to_string())));
     }
-    if is_summary_row_label(c) || n.is_some_and(is_summary_row_label) {
+    if is_summary_row_with_schema(c, summary_tokens)
+        || n.is_some_and(|ns| is_summary_row_with_schema(ns, summary_tokens))
+    {
         return None;
     }
     if let Some(name_str) = n {
@@ -387,78 +365,228 @@ fn split_room_code_and_name(raw_code: &str, raw_name: Option<&str>) -> Option<(S
     Some((c.to_string(), Some(c.to_string())))
 }
 
-/// Parse room-area / seat-capacity rows from a single table grid (`Vec<Vec<String>>`).
-pub fn parse_room_schedule_grid(
+/// Pure-structural (zero-lexicon) room schedule detector used ONLY as fallback when
+/// `schemas` is empty (e.g. `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` without a RulePack):
+/// requires an explicit SI physical area unit symbol (`m²`, `m2`, `㎡`, `sq.m`) in a header
+/// or >= 2 data rows, paired with a column of short alphanumeric room-code tokens.
+fn parse_room_schedule_structural(
     grid: &[Vec<String>],
     bbox: [f64; 4],
 ) -> Vec<ScheduledRoomRow> {
     if grid.len() < 2 {
         return Vec::new();
     }
-    // Locate header row in the first 3 rows
-    let mut header_info: Option<(usize, usize, Option<usize>, Option<usize>, Option<usize>)> = None;
+    let max_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if max_cols < 2 {
+        return Vec::new();
+    }
+    // Find header row & SI area column
+    let mut header_row: Option<usize> = None;
+    let mut area_col: Option<usize> = None;
     for (r_idx, row) in grid.iter().enumerate().take(3) {
-        if row.len() < 2 {
-            continue;
-        }
-        let mut code_col: Option<usize> = None;
-        let mut name_col: Option<usize> = None;
-        let mut area_col: Option<usize> = None;
-        let mut seats_col: Option<usize> = None;
         for (c_idx, cell) in row.iter().enumerate() {
-            if area_col.is_none() && is_area_col_header(cell) {
+            if has_si_area_unit_symbol(cell) && parse_area_m2_cell(cell).is_none() {
+                header_row = Some(r_idx);
                 area_col = Some(c_idx);
-            } else if seats_col.is_none() && is_seats_col_header(cell) {
-                seats_col = Some(c_idx);
-            } else if code_col.is_none() && is_room_col_header(cell) {
-                code_col = Some(c_idx);
-            } else if name_col.is_none() && is_name_col_header(cell) {
-                name_col = Some(c_idx);
+                break;
             }
         }
-        if let Some(cc) = code_col {
-            if area_col.is_some() || seats_col.is_some() {
-                // Handle merged-header schedules like `Room | (blank) | Area, m²` (canteen.dwg)
-                if name_col.is_none() {
-                    for (c_idx, cell) in row.iter().enumerate() {
-                        if Some(c_idx) != Some(cc)
-                            && Some(c_idx) != area_col
-                            && Some(c_idx) != seats_col
-                            && cell.trim().is_empty()
-                        {
-                            // Confirm data rows populate this column with non-numeric text
-                            let non_empty_data = grid
-                                .iter()
-                                .skip(r_idx + 1)
-                                .take(8)
-                                .filter(|dr| {
-                                    dr.get(c_idx)
-                                        .map(|s| !s.trim().is_empty())
-                                        .unwrap_or(false)
-                                })
-                                .count();
-                            if non_empty_data > 0 {
-                                name_col = Some(c_idx);
-                                break;
-                            }
-                        }
-                    }
-                }
-                header_info = Some((r_idx, cc, name_col, area_col, seats_col));
+        if area_col.is_some() {
+            break;
+        }
+    }
+    let hdr_row = header_row.unwrap_or(0);
+    if area_col.is_none() {
+        // Fallback: look for a column with >= 2 data rows containing explicit SI area unit + number
+        for c_idx in 0..max_cols {
+            let si_area_hits = grid
+                .iter()
+                .skip(hdr_row + 1)
+                .filter(|row| {
+                    row.get(c_idx).is_some_and(|s| {
+                        has_si_area_unit_symbol(s) && parse_area_m2_cell(s).is_some()
+                    })
+                })
+                .count();
+            if si_area_hits >= 2 {
+                area_col = Some(c_idx);
                 break;
             }
         }
     }
-
-    let Some((hdr_row, code_col, name_col, area_col, seats_col)) = header_info else {
+    let Some(ac) = area_col else {
         return Vec::new();
     };
+    let min_code_hits = if header_row.is_some() { 1 } else { 2 };
+    // Find leftmost column (`!= ac`) whose data rows begin with short alphanumeric room codes
+    let mut code_col: Option<usize> = None;
+    for c_idx in 0..max_cols {
+        if c_idx == ac {
+            continue;
+        }
+        let code_hits = grid
+            .iter()
+            .skip(hdr_row + 1)
+            .filter(|row| {
+                row.get(c_idx).is_some_and(|s| {
+                    let first = s.split_whitespace().next().unwrap_or("");
+                    looks_like_room_code_token(first)
+                })
+            })
+            .count();
+        if code_hits >= min_code_hits {
+            code_col = Some(c_idx);
+            break;
+        }
+    }
+    let Some(cc) = code_col else {
+        return Vec::new();
+    };
+    // Optional name column: non-numeric descriptive column between/besides code & area
+    let mut name_col: Option<usize> = None;
+    for c_idx in 0..max_cols {
+        if c_idx == cc || c_idx == ac {
+            continue;
+        }
+        let desc_hits = grid
+            .iter()
+            .skip(hdr_row + 1)
+            .take(10)
+            .filter(|row| {
+                row.get(c_idx).is_some_and(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && parse_area_m2_cell(t).is_none() && parse_seats_cell(t).is_none()
+                })
+            })
+            .count();
+        if desc_hits >= min_code_hits {
+            name_col = Some(c_idx);
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for row in grid.iter().skip(hdr_row + 1) {
+        let raw_code = row.get(cc).map(String::as_str).unwrap_or("");
+        let first_tok = raw_code.split_whitespace().next().unwrap_or("");
+        if !looks_like_room_code_token(first_tok) {
+            continue;
+        }
+        let raw_name = name_col.and_then(|nc| row.get(nc).map(String::as_str));
+        let Some((code, name)) = split_room_code_and_name(raw_code, raw_name, &[]) else {
+            continue;
+        };
+        let Some(area) = row.get(ac).and_then(|s| parse_area_m2_cell(s)) else {
+            continue;
+        };
+        out.push(ScheduledRoomRow {
+            code,
+            name,
+            scheduled_area_m2: Some(area),
+            declared_seats: None,
+            table_bbox: bbox,
+        });
+    }
+    out
+}
+
+/// Parse room-area / seat-capacity rows from a single table grid using explicit
+/// `RulePack.takeoff.schedule_schemas` (with zero-lexicon SI structural fallback when empty).
+pub fn parse_room_schedule_with_schemas(
+    grid: &[Vec<String>],
+    bbox: [f64; 4],
+    schemas: &[ScheduleSchemaRule],
+) -> Vec<ScheduledRoomRow> {
+    if grid.len() < 2 {
+        return Vec::new();
+    }
+    if schemas.is_empty() {
+        return parse_room_schedule_structural(grid, bbox);
+    }
+
+    // Locate first matching schema + header row in the first 3 rows
+    let mut header_info: Option<(
+        usize,
+        usize,
+        usize,
+        Option<usize>,
+        Option<usize>,
+        Option<usize>,
+    )> = None;
+    'schema_search: for (s_idx, schema) in schemas.iter().enumerate() {
+        for (r_idx, row) in grid.iter().enumerate().take(3) {
+            if row.len() < 2 {
+                continue;
+            }
+            let mut code_col: Option<usize> = None;
+            let mut name_col: Option<usize> = None;
+            let mut area_col: Option<usize> = None;
+            let mut seats_col: Option<usize> = None;
+            for (c_idx, cell) in row.iter().enumerate() {
+                if area_col.is_none()
+                    && cell_matches_any_header(cell, &schema.area_headers, false)
+                {
+                    area_col = Some(c_idx);
+                } else if seats_col.is_none()
+                    && cell_matches_any_header(cell, &schema.capacity_headers, false)
+                {
+                    seats_col = Some(c_idx);
+                } else if code_col.is_none()
+                    && cell_matches_any_header(cell, &schema.code_headers, true)
+                {
+                    code_col = Some(c_idx);
+                } else if name_col.is_none()
+                    && cell_matches_any_header(cell, &schema.name_headers, false)
+                {
+                    name_col = Some(c_idx);
+                }
+            }
+            if let Some(cc) = code_col {
+                if area_col.is_some() || seats_col.is_some() {
+                    // Handle merged-header schedules like `Room | (blank) | Area, m²`
+                    if name_col.is_none() {
+                        for (c_idx, cell) in row.iter().enumerate() {
+                            if Some(c_idx) != Some(cc)
+                                && Some(c_idx) != area_col
+                                && Some(c_idx) != seats_col
+                                && cell.trim().is_empty()
+                            {
+                                let non_empty_data = grid
+                                    .iter()
+                                    .skip(r_idx + 1)
+                                    .take(8)
+                                    .filter(|dr| {
+                                        dr.get(c_idx)
+                                            .map(|s| !s.trim().is_empty())
+                                            .unwrap_or(false)
+                                    })
+                                    .count();
+                                if non_empty_data > 0 {
+                                    name_col = Some(c_idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    crate::rule_telemetry::record_hit("room_reconcile.schedule_schema_matched");
+                    header_info = Some((s_idx, r_idx, cc, name_col, area_col, seats_col));
+                    break 'schema_search;
+                }
+            }
+        }
+    }
+
+    let Some((s_idx, hdr_row, code_col, name_col, area_col, seats_col)) = header_info else {
+        return Vec::new();
+    };
+    let schema = &schemas[s_idx];
 
     let mut out = Vec::new();
     for row in grid.iter().skip(hdr_row + 1) {
         let raw_code = row.get(code_col).map(String::as_str).unwrap_or("");
         let raw_name = name_col.and_then(|nc| row.get(nc).map(String::as_str));
-        let Some((code, name)) = split_room_code_and_name(raw_code, raw_name) else {
+        let Some((code, name)) =
+            split_room_code_and_name(raw_code, raw_name, &schema.summary_row_tokens)
+        else {
             continue;
         };
         let scheduled_area_m2 = area_col
@@ -470,8 +598,8 @@ pub fn parse_room_schedule_grid(
         if declared_seats.is_none() {
             declared_seats = name
                 .as_deref()
-                .and_then(extract_inline_seats)
-                .or_else(|| extract_inline_seats(&code));
+                .and_then(|nm| extract_inline_seats_with_schemas(nm, schemas))
+                .or_else(|| extract_inline_seats_with_schemas(&code, schemas));
         }
         if scheduled_area_m2.is_none() && declared_seats.is_none() {
             continue;
@@ -485,6 +613,43 @@ pub fn parse_room_schedule_grid(
         });
     }
     out
+}
+
+/// Parse room-area / seat-capacity rows from a single table grid using default (ablatable) schemas.
+pub fn parse_room_schedule_grid(
+    grid: &[Vec<String>],
+    bbox: [f64; 4],
+) -> Vec<ScheduledRoomRow> {
+    let schemas = effective_schedule_schemas(None);
+    parse_room_schedule_with_schemas(grid, bbox, &schemas)
+}
+
+/// Collect bounding boxes of verified schedule/native tables (`native_tables` + schedule-verified
+/// `grid_tables`) so room topology extraction excludes table frames purely geometrically without
+/// ever excluding false-positive floor-plan grids.
+pub fn collect_excluded_table_bboxes(
+    native_tables: &[NativeTableItem],
+    grid_tables: &[GridTableItem],
+    pack: Option<&RulePack>,
+) -> Vec<[f64; 4]> {
+    let schemas = effective_schedule_schemas(pack);
+    let mut bboxes = Vec::new();
+    for nt in native_tables {
+        if nt.bbox[2] > nt.bbox[0] && nt.bbox[3] > nt.bbox[1] {
+            bboxes.push(nt.bbox);
+        }
+    }
+    for gt in grid_tables {
+        if gt.bbox[2] <= gt.bbox[0] || gt.bbox[3] <= gt.bbox[1] {
+            continue;
+        }
+        let is_sched = !parse_room_schedule_with_schemas(&gt.grid, gt.bbox, &schemas).is_empty()
+            || !parse_room_schedule_structural(&gt.grid, gt.bbox).is_empty();
+        if is_sched {
+            bboxes.push(gt.bbox);
+        }
+    }
+    bboxes
 }
 
 // ---------------------------------------------------------------------------
@@ -554,28 +719,10 @@ fn room_matches_scheduled(room: &VirtualRoom, sched: &ScheduledRoomRow) -> bool 
     false
 }
 
-fn is_seat_block_name(name: &str) -> bool {
-    let t = name.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lo = t.to_ascii_lowercase();
-    if lo.contains("wheelchair")
-        || t.contains("插座")
-        || t.contains("底座")
-        || t.contains("支座")
-        || t.contains("基座")
-        || t.contains("井座")
-        || t.contains("管座")
-    {
-        return false;
-    }
-    lo.contains("chair")
-        || lo.contains("stool")
-        || lo.contains("seat")
-        || lo.contains("bench")
-        || t.contains('椅')
-        || t.contains("座位")
+fn matches_any_counting_rule(bi: &PlanBlockPoint<'_>, rules: &[CountingRule]) -> bool {
+    rules
+        .iter()
+        .any(|r| r.matches(bi.block_name, bi.canonical_block, bi.layer))
 }
 
 fn point_in_bbox_padded(x: f64, y: f64, bb: [f64; 4], frac: f64) -> bool {
@@ -594,23 +741,31 @@ fn point_in_virtual_room(x: f64, y: f64, room: &VirtualRoom) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Public reconciliation engine
+// Public reconciliation engine (pure graph theory + RulePack-driven rules)
 // ---------------------------------------------------------------------------
 
 /// Reconcile extracted [`VirtualRoom`]s and floor-plan block placements against
-/// room-area and capacity schedule tables (`native_tables` + `grid_tables`).
-pub fn reconcile_rooms_with_tables(
+/// room-area and capacity schedule tables (`native_tables` + `grid_tables`) using
+/// declarative rules from `pack` (`takeoff.{room_closure, schedule_schemas, counting_rules}`).
+pub fn reconcile_rooms_with_pack(
     rooms: &[VirtualRoom],
     native_tables: &[NativeTableItem],
     grid_tables: &[GridTableItem],
     block_instances: &[PlanBlockPoint<'_>],
+    pack: Option<&RulePack>,
 ) -> RoomScheduleReconciliation {
+    let schemas = effective_schedule_schemas(pack);
+    let closure_rules = effective_room_closure_rules(pack);
+    let tight_tol_pct = closure_rules.area_tight_tol_pct;
+    let pass_tol_pct = closure_rules.area_pass_tol_pct;
+    let seat_rules = effective_counting_rules(pack, "seat");
+
     let mut schedule_tables_found = 0usize;
     let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut sched_rows: Vec<ScheduledRoomRow> = Vec::new();
 
     for nt in native_tables {
-        let rows = parse_room_schedule_grid(&nt.grid, nt.bbox);
+        let rows = parse_room_schedule_with_schemas(&nt.grid, nt.bbox, &schemas);
         if !rows.is_empty() {
             schedule_tables_found += 1;
             schedule_bboxes.push(nt.bbox);
@@ -618,7 +773,7 @@ pub fn reconcile_rooms_with_tables(
         }
     }
     for gt in grid_tables {
-        let rows = parse_room_schedule_grid(&gt.grid, gt.bbox);
+        let rows = parse_room_schedule_with_schemas(&gt.grid, gt.bbox, &schemas);
         if !rows.is_empty() {
             schedule_tables_found += 1;
             schedule_bboxes.push(gt.bbox);
@@ -810,14 +965,18 @@ pub fn reconcile_rooms_with_tables(
             total_matched_measured += meas;
             let diff = meas - scheduled_sum;
             let err_pct = (diff.abs() / scheduled_sum.max(1e-9)) * 100.0;
-            let status = if err_pct <= 5.0 { "ok" } else { "mismatch" };
-            if err_pct <= 2.0 {
+            let status = if err_pct <= pass_tol_pct {
+                "ok"
+            } else {
+                "mismatch"
+            };
+            if err_pct <= tight_tol_pct {
                 rooms_within_2_pct += area_s.len();
                 if match_kind == "one_to_one" {
                     standalone_within_2_pct += 1;
                 }
             }
-            if err_pct <= 5.0 {
+            if err_pct <= pass_tol_pct {
                 rooms_within_5_pct += area_s.len();
                 if match_kind == "one_to_one" {
                     standalone_within_5_pct += 1;
@@ -851,12 +1010,11 @@ pub fn reconcile_rooms_with_tables(
         }
     }
 
-    // Seat / capacity audit against chair/seat block instances outside schedule table bboxes
+    // Seat / capacity audit against counting-rule-matched block instances outside schedule bboxes
     let seat_instances: Vec<&PlanBlockPoint<'_>> = block_instances
         .iter()
         .filter(|bi| {
-            let eff_name = bi.canonical_block.unwrap_or(bi.block_name);
-            (is_seat_block_name(eff_name) || is_seat_block_name(bi.block_name))
+            matches_any_counting_rule(bi, &seat_rules)
                 && !schedule_bboxes
                     .iter()
                     .any(|&tb| point_in_bbox_padded(bi.x, bi.y, tb, 0.02))
@@ -961,27 +1119,39 @@ pub fn reconcile_rooms_with_tables(
     }
 }
 
+/// Default-RulePack convenience wrapper over [`reconcile_rooms_with_pack`].
+pub fn reconcile_rooms_with_tables(
+    rooms: &[VirtualRoom],
+    native_tables: &[NativeTableItem],
+    grid_tables: &[GridTableItem],
+    block_instances: &[PlanBlockPoint<'_>],
+) -> RoomScheduleReconciliation {
+    reconcile_rooms_with_pack(rooms, native_tables, grid_tables, block_instances, None)
+}
+
 /// High-level helper: load schedule tables (from cached `inspect_impl`) and, only if a room
 /// schedule declares seat/person capacities, expand floor-plan block instances, then run
-/// [`reconcile_rooms_with_tables`].
+/// [`reconcile_rooms_with_pack`].
 pub fn reconcile_rooms_for_file(
     file: &str,
     layout: &str,
     auto_rotate: bool,
     rooms: &[VirtualRoom],
+    pack: Option<&RulePack>,
 ) -> RoomScheduleReconciliation {
     let Ok(inspect) = crate::inspect_impl(file, layout, auto_rotate) else {
-        return reconcile_rooms_with_tables(rooms, &[], &[], &[]);
+        return reconcile_rooms_with_pack(rooms, &[], &[], &[], pack);
     };
+    let schemas = effective_schedule_schemas(pack);
     let has_capacity_schedule = inspect
         .native_tables
         .iter()
-        .flat_map(|t| parse_room_schedule_grid(&t.grid, t.bbox))
+        .flat_map(|t| parse_room_schedule_with_schemas(&t.grid, t.bbox, &schemas))
         .chain(
             inspect
                 .grid_tables
                 .iter()
-                .flat_map(|t| parse_room_schedule_grid(&t.grid, t.bbox)),
+                .flat_map(|t| parse_room_schedule_with_schemas(&t.grid, t.bbox, &schemas)),
         )
         .any(|r| r.declared_seats.is_some());
 
@@ -1001,11 +1171,12 @@ pub fn reconcile_rooms_for_file(
     };
 
     let block_pts: Vec<PlanBlockPoint<'_>> = instances.iter().map(PlanBlockPoint::from).collect();
-    reconcile_rooms_with_tables(
+    reconcile_rooms_with_pack(
         rooms,
         &inspect.native_tables,
         &inspect.grid_tables,
         &block_pts,
+        pack,
     )
 }
 
@@ -1029,6 +1200,8 @@ mod tests {
             virtual_bridges_used: 0,
             subtracted_islands: 0,
             axis_location: None,
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
         }
     }
 
@@ -1036,6 +1209,7 @@ mod tests {
         PlanBlockPoint {
             block_name,
             canonical_block: None,
+            layer: "FURN",
             x,
             y,
         }
@@ -1068,6 +1242,8 @@ mod tests {
         assert!((parse_area_m2_cell("5,5m²").unwrap() - 5.5).abs() < 1e-6);
         assert!((parse_area_m2_cell("396,0m²").unwrap() - 396.0).abs() < 1e-6);
         assert!((parse_area_m2_cell("48.0").unwrap() - 48.0).abs() < 1e-6);
+        assert_eq!(parse_area_m2_cell("面积(m2)"), None);
+        assert_eq!(parse_area_m2_cell("Area (m2)"), None);
         assert_eq!(extract_inline_seats("Dining area for 208 persons"), Some(208));
         assert_eq!(extract_inline_seats("大会议室 40人"), Some(40));
         assert_eq!(extract_inline_seats("餐厅 12座"), Some(12));
@@ -1168,5 +1344,100 @@ mod tests {
         assert_eq!(rec.capacity_checks[0].actual_blocks, 202);
         assert_eq!(rec.capacity_checks[0].diff, -6);
         assert_eq!(rec.capacity_checks[0].status, "plan_short");
+    }
+
+    #[test]
+    fn test_custom_rule_pack_german_schedule_and_counting_override() {
+        let toml_str = r#"
+[takeoff.room_closure]
+area_tight_tol_pct = 1.5
+area_pass_tol_pct = 4.0
+
+[[takeoff.schedule_schemas]]
+id = "de_din_room_schedule"
+code_headers = ["raum", "raum-nr"]
+name_headers = ["bezeichnung"]
+area_headers = ["fläche", "flaeche"]
+capacity_headers = ["stühle", "stuehle"]
+summary_row_tokens = ["summe", "gesamt"]
+
+[[takeoff.counting_rules]]
+category = "seat"
+include_block_tokens = ["stuhl", "hocker"]
+exclude_block_tokens = ["rollstuhl"]
+"#;
+        let pack = cad_plugin_api::RulePack::from_toml_str(toml_str).expect("valid pack");
+        let rooms = vec![make_vroom(
+            1,
+            Some("R-01 Konferenz"),
+            &["R-01", "Konferenz"],
+            32.0,
+            [0.0, 0.0, 8000.0, 4000.0],
+        )];
+        let de_tbl = make_grid_table(
+            vec![
+                vec!["Raum-Nr", "Bezeichnung", "Fläche", "Stühle"],
+                vec!["R-01", "Konferenz", "32,0m²", "8"],
+                vec!["Gesamt", "", "32,0m²", "8"],
+            ],
+            [12000.0, 0.0, 18000.0, 4000.0],
+        );
+        let blocks = vec![
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 1000.0, y: 1000.0 },
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 2000.0, y: 1000.0 },
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 3000.0, y: 1000.0 },
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 4000.0, y: 1000.0 },
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 5000.0, y: 1000.0 },
+            PlanBlockPoint { block_name: "STUHL_A", canonical_block: None, layer: "MOEBEL", x: 6000.0, y: 1000.0 },
+            // Wheelchair symbol must be excluded by exclude_block_tokens
+            PlanBlockPoint { block_name: "ROLLSTUHL_WC", canonical_block: None, layer: "MOEBEL", x: 7000.0, y: 1000.0 },
+        ];
+        let rec = reconcile_rooms_with_pack(&rooms, &[], &[de_tbl], &blocks, Some(&pack));
+        assert_eq!(rec.schedule_tables_found, 1);
+        assert_eq!(rec.scheduled_rooms_total, 1);
+        assert_eq!(rec.rooms_within_2_pct, 1);
+        assert_eq!(rec.capacity_checks.len(), 1);
+        assert_eq!(rec.capacity_checks[0].declared_seats, 8);
+        assert_eq!(rec.capacity_checks[0].actual_blocks, 6);
+        assert_eq!(rec.capacity_checks[0].diff, -2);
+        assert_eq!(rec.capacity_checks[0].status, "plan_short");
+    }
+
+    #[test]
+    fn test_schedule_parser_one_positive_three_negative_and_structural_fallback() {
+        // Structural zero-lexicon fallback (empty schema list): SI area unit + short room codes
+        let si_grid = vec![
+            vec!["No.".into(), "Desc".into(), "Val".into()],
+            vec!["101".into(), "Room A".into(), "12,5m²".into()],
+            vec!["102".into(), "Room B".into(), "24,0m²".into()],
+        ];
+        let si_rows = parse_room_schedule_with_schemas(&si_grid, [0.0, 0.0, 100.0, 100.0], &[]);
+        assert_eq!(si_rows.len(), 2, "structural SI fallback must parse 2 rows");
+
+        // Negative 1: Door schedule (mm dimensions, no area column)
+        let door_grid = vec![
+            vec!["Door No".into(), "Width (mm)".into(), "Qty".into()],
+            vec!["M0921".into(), "900".into(), "4".into()],
+            vec!["M1021".into(), "1000".into(), "2".into()],
+        ];
+        assert!(parse_room_schedule_grid(&door_grid, [0.0; 4]).is_empty());
+        assert!(parse_room_schedule_with_schemas(&door_grid, [0.0; 4], &[]).is_empty());
+
+        // Negative 2: Material weight schedule
+        let mat_grid = vec![
+            vec!["Item".into(), "Spec".into(), "Weight (kg)".into()],
+            vec!["1".into(), "DN50 Steel Pipe".into(), "125.0".into()],
+            vec!["2".into(), "DN80 Steel Pipe".into(), "210.5".into()],
+        ];
+        assert!(parse_room_schedule_grid(&mat_grid, [0.0; 4]).is_empty());
+        assert!(parse_room_schedule_with_schemas(&mat_grid, [0.0; 4], &[]).is_empty());
+
+        // Negative 3: Summary-only table (no real room rows)
+        let sum_grid = vec![
+            vec!["Room".into(), "Area, m²".into()],
+            vec!["Total".into(), "450.0".into()],
+            vec!["合计".into(), "450.0".into()],
+        ];
+        assert!(parse_room_schedule_grid(&sum_grid, [0.0; 4]).is_empty());
     }
 }

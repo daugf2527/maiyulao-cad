@@ -223,9 +223,11 @@ fn deterministic_budgets_trigger_structured_degradation_and_are_repeatable() {
     );
     assert!(r_faces.virtual_rooms.len() <= 2);
 
-    // 5. Per-face clip cap (prevents giant mega-faces from stalling FloatOverlay)
+    // 5. Per-face clip cap (prevents giant mega-faces from stalling FloatOverlay).
+    // Exterior tangent wall strips are pruned by `has_strict_interior_overlap`, so each
+    // 1-column room only needs 1 true interior clip; `max_clips_per_face: 0` verifies the cap.
     let b_clips = AecRoomsBudget {
-        max_clips_per_face: 1,
+        max_clips_per_face: 0,
         ..Default::default()
     };
     let r_clips =
@@ -244,9 +246,10 @@ fn deterministic_budgets_trigger_structured_degradation_and_are_repeatable() {
     // Over-clip faces are skipped cleanly rather than emitted as bogus unsubtracted rooms.
     assert!(r_clips.virtual_rooms.is_empty());
 
-    // 6. Total overlay work budget
+    // 6. Total overlay work budget (with exterior tangent strips pruned, each 1-column room
+    // costs only ~3 work units, so a budget of 8 stops mid-way through the 6 rooms).
     let b_ov = AecRoomsBudget {
-        max_overlay_work: 20,
+        max_overlay_work: 8,
         ..Default::default()
     };
     let r_ov =
@@ -305,4 +308,76 @@ fn cli_audit_domain_aec_emits_virtual_rooms_and_meta() {
         .as_f64()
         .expect("total area");
     assert!((total - 11.75).abs() < 0.05, "total={total}");
+}
+
+#[test]
+fn cli_measure_rooms_survives_domain_lexicon_ablation() {
+    // Governance invariant (`docs/heuristic_governance.md`):
+    // With `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (0 domain keywords), pure-geometry wall
+    // clustering, gridline overhang exclusion, fixture-block exclusion, and SI-unit structural
+    // schedule parsing must preserve T3A-04 (28.0 m²), T3A-05 (48.0 m²), and canteen.dwg
+    // (>= 75% within 5%, drop <= 10pp from lexicon-enabled mode).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+
+    let run_ablated = |rel: &str| -> Value {
+        let path = root.join(rel);
+        let mut cmd = Command::new(BIN);
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if ks.starts_with("CADPEEK_") || ks.starts_with("MAIYULAO_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1");
+        let out = cmd
+            .args([
+                "measure",
+                path.to_str().expect("utf8 path"),
+                "--rooms",
+                "--no-vertices",
+                "--json",
+            ])
+            .output()
+            .expect("run measure --rooms ablated");
+        assert!(
+            out.status.success(),
+            "measure --rooms failed on {rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid json")
+    };
+
+    // 1. T3A-04: open 900mm doorway + 45-deg chamfer + 0.50mm vs 0.13mm lineweight split
+    let j04 = run_ablated("tests/fixtures/takeoff_bench/04_open_doorway_diagonal_room.dxf");
+    let a04 = j04["rooms_total_area_m2"].as_f64().expect("T3A-04 area");
+    assert!((a04 - 28.0).abs() < 0.05, "T3A-04 ablated={a04}, json={j04}");
+    assert!(
+        !j04["rooms"][0]["source_handles"]
+            .as_array()
+            .expect("source_handles")
+            .is_empty(),
+        "evidence chain source_handles must be populated"
+    );
+
+    // 2. T3A-05: Axes overhanging gridlines + CHAIR_STD repeated blocks + schedule table excluded
+    let j05 = run_ablated("tests/fixtures/takeoff_bench/05_axes_seam_and_schedule.dxf");
+    let a05 = j05["rooms_total_area_m2"].as_f64().expect("T3A-05 area");
+    assert!((a05 - 48.0).abs() < 0.05, "T3A-05 ablated={a05}, json={j05}");
+
+    // 3. Real-world canteen.dwg: >= 36/36 matched & >= 75% within 5% with 0 lexicons
+    let canteen_rel = "tests/fixtures/public_dwgs/canteen.dwg";
+    if root.join(canteen_rel).is_file() {
+        let jc = run_ablated(canteen_rel);
+        let rec = &jc["room_reconciliation"];
+        assert_eq!(rec["scheduled_rooms_total"], 36, "rec={rec}");
+        assert_eq!(rec["rooms_matched"], 36, "rec={rec}");
+        let within5 = rec["rooms_within_5_pct"].as_u64().expect("within_5");
+        assert!(
+            within5 >= 27,
+            "canteen.dwg ablated within_5_pct={within5}/36 fell below 75% governance bar"
+        );
+    }
 }

@@ -167,6 +167,10 @@ pub struct SceneEntity {
     pub layer: String,
     pub aci: u16,
     pub rgb: Option<[u8; 3]>,
+    /// Resolved physical lineweight in millimeters (`None` when Default/unspecified).
+    pub lineweight_mm: Option<f64>,
+    /// Effective CAD linetype name (resolved through ByLayer; `None` when Continuous/unspecified).
+    pub linetype: Option<Arc<str>>,
     pub space: String,
     pub block_path: Arc<[String]>,
     /// Chain of INSERT instance handles from outermost to innermost (with `[row,col]` for MINSERT

@@ -2312,13 +2312,37 @@ pub fn execute_measure_rooms(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let cached_scene = crate::scene_ir::load_or_build_scene_with_rotate(
+        req.file,
+        &active_layout,
+        req.auto_rotate,
+    )
+    .ok();
+    let cached_inspect = crate::inspect_impl(req.file, &active_layout, req.auto_rotate).ok();
+    let axis_grid_opt =
+        crate::domains::aec::extract_axis_grid_rs(req.file, &active_layout, req.auto_rotate)
+            .ok()
+            .filter(|g| g.has_grid());
+    let excluded_table_bboxes = cached_inspect
+        .as_ref()
+        .map(|ins| {
+            crate::domains::room_reconcile::collect_excluded_table_bboxes(
+                &ins.native_tables,
+                &ins.grid_tables,
+                Some(req.pack),
+            )
+        })
+        .unwrap_or_default();
+
     let mut vr = crate::domains::aec_rooms::extract_rooms_on_layers_with_context(
         &cached.doc,
         req.file,
         &active_layout,
         req.auto_rotate,
         &crate::domains::aec_rooms::RoomExtractContext {
-            axis_grid: None,
+            scene: cached_scene.as_deref(),
+            axis_grid: axis_grid_opt.as_ref(),
+            excluded_table_bboxes: &excluded_table_bboxes,
             selected: &layer_set,
             predecoded_tarch: None,
             pack: Some(req.pack),
@@ -2352,13 +2376,30 @@ pub fn execute_measure_rooms(
     }
 
     // Reconcile BEFORE optional `--no-vertices` stripping or `--limit` truncation so
-    // polygon-scoped seat counts and full schedule checks stay exact.
-    let rec = crate::domains::room_reconcile::reconcile_rooms_for_file(
-        req.file,
-        &active_layout,
-        req.auto_rotate,
-        &vr.virtual_rooms,
-    );
+    // polygon-scoped seat counts and full schedule checks stay exact (reusing cached scene/inspect).
+    let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
+        (Some(ins), Some(sc)) => {
+            let block_pts: Vec<crate::domains::room_reconcile::PlanBlockPoint<'_>> = sc
+                .block_instances
+                .iter()
+                .map(crate::domains::room_reconcile::PlanBlockPoint::from)
+                .collect();
+            crate::domains::room_reconcile::reconcile_rooms_with_pack(
+                &vr.virtual_rooms,
+                &ins.native_tables,
+                &ins.grid_tables,
+                &block_pts,
+                Some(req.pack),
+            )
+        }
+        _ => crate::domains::room_reconcile::reconcile_rooms_for_file(
+            req.file,
+            &active_layout,
+            req.auto_rotate,
+            &vr.virtual_rooms,
+            Some(req.pack),
+        ),
+    };
     let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
 
     let total = vr.virtual_rooms.len();

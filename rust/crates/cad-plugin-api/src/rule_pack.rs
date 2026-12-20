@@ -204,6 +204,7 @@ impl ProjectContext {
                 | "semantic_layers"
                 | "titleblock_aliases"
                 | "compliance_rules"
+                | "takeoff"
                 | "extra" => {}
                 "multi_frame_target" => {
                     if let Some(s) = non_empty_str(val) {
@@ -612,6 +613,185 @@ pub struct ComplianceRule {
     pub description: Option<String>,
 }
 
+fn default_wall_min_mm() -> f64 { 60.0 }
+fn default_wall_max_mm() -> f64 { 500.0 }
+fn default_door_min_mm() -> f64 { 500.0 }
+fn default_door_max_mm() -> f64 { 2600.0 }
+fn default_column_pocket_max_mm() -> f64 { 350.0 }
+fn default_drafting_gap_max_mm() -> f64 { 175.0 }
+fn default_min_room_area_m2() -> f64 { 0.45 }
+fn default_min_island_area_m2() -> f64 { 0.02 }
+fn default_max_island_area_m2() -> f64 { 4.0 }
+fn default_door_facing_angle_deg() -> f64 { 15.0 }
+fn default_min_single_line_wall_mm() -> f64 { 150.0 }
+fn default_area_tight_tol_pct() -> f64 { 2.0 }
+fn default_area_pass_tol_pct() -> f64 { 5.0 }
+
+/// Physical & geometric parameters for semantic room closure (`[takeoff.room_closure]`).
+///
+/// Every length is expressed in physical millimeters (`mm`) so room topology remains
+/// scale-invariant across mm / cm / m / inch / foot drawings via the unified drawing scale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomClosureRules {
+    #[serde(default = "default_wall_min_mm")]
+    pub wall_min_mm: f64,
+    #[serde(default = "default_wall_max_mm")]
+    pub wall_max_mm: f64,
+    #[serde(default = "default_door_min_mm")]
+    pub door_min_mm: f64,
+    #[serde(default = "default_door_max_mm")]
+    pub door_max_mm: f64,
+    #[serde(default = "default_column_pocket_max_mm")]
+    pub column_pocket_max_mm: f64,
+    #[serde(default = "default_drafting_gap_max_mm")]
+    pub drafting_gap_max_mm: f64,
+    #[serde(default = "default_min_room_area_m2")]
+    pub min_room_area_m2: f64,
+    #[serde(default = "default_min_island_area_m2")]
+    pub min_island_area_m2: f64,
+    #[serde(default = "default_max_island_area_m2")]
+    pub max_island_area_m2: f64,
+    #[serde(default = "default_door_facing_angle_deg")]
+    pub door_facing_angle_deg: f64,
+    #[serde(default = "default_min_single_line_wall_mm")]
+    pub min_single_line_wall_mm: f64,
+    #[serde(default = "default_area_tight_tol_pct")]
+    pub area_tight_tol_pct: f64,
+    #[serde(default = "default_area_pass_tol_pct")]
+    pub area_pass_tol_pct: f64,
+}
+
+impl Default for RoomClosureRules {
+    fn default() -> Self {
+        Self {
+            wall_min_mm: default_wall_min_mm(),
+            wall_max_mm: default_wall_max_mm(),
+            door_min_mm: default_door_min_mm(),
+            door_max_mm: default_door_max_mm(),
+            column_pocket_max_mm: default_column_pocket_max_mm(),
+            drafting_gap_max_mm: default_drafting_gap_max_mm(),
+            min_room_area_m2: default_min_room_area_m2(),
+            min_island_area_m2: default_min_island_area_m2(),
+            max_island_area_m2: default_max_island_area_m2(),
+            door_facing_angle_deg: default_door_facing_angle_deg(),
+            min_single_line_wall_mm: default_min_single_line_wall_mm(),
+            area_tight_tol_pct: default_area_tight_tol_pct(),
+            area_pass_tol_pct: default_area_pass_tol_pct(),
+        }
+    }
+}
+
+/// Declarative column-header schema for room-area & capacity schedule tables
+/// (`[[takeoff.schedule_schemas]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ScheduleSchemaRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capacity_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_row_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_capacity_suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_capacity_prefixes: Vec<String>,
+}
+
+/// Declarative rule classifying CAD blocks/layers into a semantic quantity category
+/// (e.g. `"seat"`, `"smoke_detector"`, `"downlight"`) (`[[takeoff.counting_rules]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CountingRule {
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_block_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_block_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_regex: Option<String>,
+}
+
+impl CountingRule {
+    /// Evaluate whether a block placement (`block_name`, optional `canonical_block`, `layer`)
+    /// belongs to this counting rule.
+    pub fn matches(&self, block_name: &str, canonical_block: Option<&str>, layer: &str) -> bool {
+        let names = [canonical_block.unwrap_or(""), block_name];
+        for raw in names {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lo = t.to_ascii_lowercase();
+            if self
+                .exclude_block_tokens
+                .iter()
+                .any(|ex| !ex.is_empty() && lo.contains(&ex.to_ascii_lowercase()))
+            {
+                return false;
+            }
+        }
+        if let Some(ref lre) = self.layer_regex {
+            if !lre.is_empty() && !cached_regex_is_match(lre, layer) {
+                return false;
+            }
+        }
+        if let Some(ref bre) = self.block_regex {
+            if !bre.is_empty()
+                && names
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .any(|s| cached_regex_is_match(bre, s))
+            {
+                return true;
+            }
+        }
+        for raw in names {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lo = t.to_ascii_lowercase();
+            if self
+                .include_block_tokens
+                .iter()
+                .any(|inc| !inc.is_empty() && lo.contains(&inc.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Declarative quantity-takeoff rules section on [`RulePack`] (`[takeoff]`).
+///
+/// Open-source engines consume this strictly as typed configuration; domain packs and
+/// vertical industry plugins override thresholds, schedules, and counting rules via TOML/JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TakeoffRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_closure: Option<RoomClosureRules>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule_schemas: Vec<ScheduleSchemaRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counting_rules: Vec<CountingRule>,
+}
+
+impl TakeoffRules {
+    pub fn is_empty(&self) -> bool {
+        self.room_closure.is_none()
+            && self.schedule_schemas.is_empty()
+            && self.counting_rules.is_empty()
+    }
+}
+
 /// Unified declarative rule pack + project context stored in `.maiyulao-context.toml`
 /// or external institute `.toml` / `.json` standards packs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -626,6 +806,8 @@ pub struct RulePack {
     pub titleblock_aliases: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_rules: Vec<ComplianceRule>,
+    #[serde(default, skip_serializing_if = "TakeoffRules::is_empty")]
+    pub takeoff: TakeoffRules,
 }
 
 impl RulePack {
@@ -691,6 +873,29 @@ impl RulePack {
                 }
             }
         }
+        for (idx, rule) in self.takeoff.counting_rules.iter().enumerate() {
+            for (field, pat_opt) in [
+                ("block_regex", rule.block_regex.as_deref()),
+                ("layer_regex", rule.layer_regex.as_deref()),
+            ] {
+                if let Some(pat) = pat_opt.filter(|s| !s.is_empty()) {
+                    if pat.len() > MAX_PAT_BYTES {
+                        return Err(format!(
+                            "InvalidArgs: takeoff.counting_rules[{idx}].{field} exceeds maximum regex length of {MAX_PAT_BYTES} bytes"
+                        ));
+                    }
+                    regex::RegexBuilder::new(pat)
+                        .size_limit(2 * 1024 * 1024)
+                        .dfa_size_limit(2 * 1024 * 1024)
+                        .build()
+                        .map_err(|e| {
+                            format!(
+                                "InvalidArgs: takeoff.counting_rules[{idx}].{field} invalid regex: {e}"
+                            )
+                        })?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -715,7 +920,8 @@ impl RulePack {
             || obj.contains_key("context")
             || obj.contains_key("semantic_layers")
             || obj.contains_key("titleblock_aliases")
-            || obj.contains_key("compliance_rules");
+            || obj.contains_key("compliance_rules")
+            || obj.contains_key("takeoff");
         if has_pack_envelope {
             let mut pack: RulePack = serde_json::from_value(val.clone())
                 .map_err(|e| format!("Failed decoding RulePack JSON: {e}"))?;

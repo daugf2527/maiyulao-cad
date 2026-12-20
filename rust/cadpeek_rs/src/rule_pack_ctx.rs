@@ -199,6 +199,15 @@ fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
     if !overlay.compliance_rules.is_empty() {
         base.compliance_rules = overlay.compliance_rules.clone();
     }
+    if overlay.takeoff.room_closure.is_some() {
+        base.takeoff.room_closure = overlay.takeoff.room_closure.clone();
+    }
+    if !overlay.takeoff.schedule_schemas.is_empty() {
+        base.takeoff.schedule_schemas = overlay.takeoff.schedule_schemas.clone();
+    }
+    if !overlay.takeoff.counting_rules.is_empty() {
+        base.takeoff.counting_rules = overlay.takeoff.counting_rules.clone();
+    }
 }
 
 /// Extract an optional `--context`-equivalent string from MCP tool arguments where

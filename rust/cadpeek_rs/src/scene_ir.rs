@@ -177,6 +177,36 @@ impl<'a> PreparedSceneXref<'a> {
     }
 }
 
+/// Resolve effective entity physical lineweight (mm) and non-continuous linetype name,
+/// falling back to the effective layer's ByLayer properties when unspecified on the entity.
+pub(super) fn resolve_entity_line_style(
+    doc: &CadDocument,
+    common: &EntityCommon,
+    eff_layer: &str,
+) -> (Option<f64>, Option<Arc<str>>) {
+    let layer_rec = doc.layers.get(eff_layer);
+    let lw_mm = common
+        .line_weight
+        .millimeters()
+        .or_else(|| layer_rec.and_then(|l| l.line_weight.millimeters()));
+    let raw_lt = common.linetype.trim();
+    let eff_lt = if raw_lt.is_empty() || raw_lt.eq_ignore_ascii_case("bylayer") {
+        layer_rec.map(|l| l.line_type.trim()).unwrap_or("")
+    } else {
+        raw_lt
+    };
+    let linetype = if eff_lt.is_empty()
+        || eff_lt.eq_ignore_ascii_case("continuous")
+        || eff_lt.eq_ignore_ascii_case("bylayer")
+        || eff_lt.eq_ignore_ascii_case("byblock")
+    {
+        None
+    } else {
+        Some(Arc::<str>::from(eff_lt))
+    };
+    (lw_mm, linetype)
+}
+
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
     native_space: &'a str,
@@ -189,6 +219,8 @@ struct BuildCtx<'a> {
     layers: &'a LayerTable,
     parent_nonplot: bool,
     current_entity_color: (u16, Option<[u8; 3]>),
+    current_entity_lineweight_mm: Option<f64>,
+    current_entity_linetype: Option<Arc<str>>,
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
     sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
@@ -269,6 +301,12 @@ impl<'a> BuildCtx<'a> {
         if ent.aci == 0 && ent.rgb.is_none() {
             ent.aci = self.current_entity_color.0;
             ent.rgb = self.current_entity_color.1;
+        }
+        if ent.lineweight_mm.is_none() {
+            ent.lineweight_mm = self.current_entity_lineweight_mm;
+        }
+        if ent.linetype.is_none() {
+            ent.linetype = self.current_entity_linetype.clone();
         }
         if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
             ent.insert_handle_path = self.insert_handle_stack.clone();
@@ -846,6 +884,8 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             layers: cur.map(|p| &p.layers).unwrap_or(self.root_layers),
             parent_nonplot: false,
             current_entity_color: (7, None),
+            current_entity_lineweight_mm: None,
+            current_entity_linetype: None,
             xclip: cur.map(|p| &p.xclip).unwrap_or(self.root_xclip),
             model_clips: &mut probe_clips,
             sort_index: cur.map(|p| &p.sort_index).unwrap_or(self.root_sort_index),
@@ -1363,6 +1403,8 @@ fn build_scene_with_diagnostics(
         layers: &layers,
         parent_nonplot: false,
         current_entity_color: (7, None),
+        current_entity_lineweight_mm: None,
+        current_entity_linetype: None,
         xclip: &xclip,
         sort_index: &sort_index,
         style_fonts: &style_fonts,

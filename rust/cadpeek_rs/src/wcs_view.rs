@@ -22,6 +22,7 @@ use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
 
 /// WCS-normalized circular arc view.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct WcsArc {
     pub center: [f64; 2],
     pub radius: f64,
@@ -156,6 +157,7 @@ pub fn sample_arc_wcs(a: &Arc, min_steps: usize, max_steps: usize) -> Vec<[f64; 
 
 /// Project an `ARC` into a WCS polyline via `Mat4::IDENTITY.project_circle`
 /// (immune to `tan(sweep / 4)` singularities as `sweep -> TAU` and full-circle arcs).
+#[allow(dead_code)]
 pub fn project_arc_poly_wcs(a: &Arc, steps: impl Fn(f64, f64) -> usize) -> Vec<[f64; 2]> {
     let Some(arc) =
         Mat4::IDENTITY.project_circle(a.center, a.radius, a.normal, a.start_angle, a.end_angle)
