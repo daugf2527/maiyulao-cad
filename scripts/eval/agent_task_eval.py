@@ -18,6 +18,7 @@ the claude CLI in the live backend. Artifacts go to ``.oracle_eval/agent_tasks/<
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -224,11 +225,26 @@ def count_bypass(tool_inputs: list[tuple[str, object]]) -> int:
             count += bool(_DRAWING_RE.search(text))
             continue
         command = inp.get("command", "") if isinstance(inp, dict) else text
-        if name in ("Bash", "bash") and not str(command).lstrip().startswith("node") and _DRAWING_RE.search(text):
-            count += 1
+        if name in ("Bash", "bash"):
+            count += _bash_bypasses(str(command))
         elif _DRAWING_RE.search(text) and _FS_READ_RE.search(text):
             count += 1
     return count
+
+
+def _bash_bypasses(command: str) -> int:
+    """1 when a shell command touches a drawing (or the CLI) outside ``node``; ``cd`` segments are ignored."""
+    for segment in re.split(r"&&|\|\||;|\|", command):
+        words = segment.strip().split()
+        if not words or words[0] == "cd":
+            continue
+        if words[0] == "node":
+            if _DRAWING_RE.search(segment) and _FS_READ_RE.search(segment):
+                return 1
+            continue
+        if _DRAWING_RE.search(segment) or "maiyulao-cad" in segment or "CAD_AB_BIN" in segment:
+            return 1
+    return 0
 
 
 def extract_answer(final_text: str | None) -> object | None:
@@ -325,7 +341,7 @@ def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep
         "model": model,
         "first_tool": calls[0] if calls else None,
         "tool_calls": list(calls),
-        "wrong_tool_calls": sum(1 for name in calls if name not in acceptable),
+        "wrong_tool_calls": sum(1 for name in calls if (name if arm == ARM else name.capitalize()) not in acceptable),
         "is_error_calls": parsed["is_error_calls"],
         "input_tokens": parsed["input_tokens"],
         "output_tokens": parsed["output_tokens"],
@@ -405,6 +421,126 @@ def claude_version() -> str:
     if cp.returncode != 0:
         raise RuntimeError(f"claude --version failed rc={cp.returncode}: {cp.stderr[-400:]}")
     return cp.stdout.strip()
+
+
+# --- pi-cli backend -----------------------------------------------------------------------------
+# pi (https://pi.dev) runs models behind OpenAI-compatible gateways (e.g. DeepSeek). Each run gets a
+# throwaway --agent-dir holding only the provider config and this run's MCP server, so neither arm sees
+# the user's extensions, skills, context files or other MCP servers.
+PI = "pi"
+PI_MCP_PREFIX = "mcp__maiyulao_cad__"
+DEFAULT_PI_MODELS = Path.home() / ".pi" / "agent" / "models.json"
+
+
+def pi_version() -> str:
+    cp = subprocess.run([PI, "--version"], capture_output=True, text=True, timeout=30, env=_clean_env())
+    if cp.returncode != 0:
+        raise RuntimeError(f"pi --version failed rc={cp.returncode}: {cp.stderr[-400:]}")
+    return "pi " + cp.stdout.strip()
+
+
+def parse_pi_stream(lines: Iterable[str]) -> dict:
+    """Parse ``pi -p --mode json`` events into the same shape as :func:`parse_stream`."""
+    tool_calls: list[str] = []
+    tool_inputs: list[tuple[str, object]] = []
+    is_error_calls = input_tokens = output_tokens = peak = 0
+    cost = 0.0
+    served: set[str] = set()
+    final_text = None
+    last_stop = None
+    aborted = False
+    seen_assistant = False
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"pi stream line {number} is not JSON: {exc}") from exc
+        if not isinstance(event, dict):
+            raise ValueError(f"pi stream line {number} is not an event object")
+        if event.get("type") == "agent_settled":
+            aborted = bool(event.get("aborted"))
+        if event.get("type") != "message_end" or not isinstance(event.get("message"), dict):
+            continue
+        message = event["message"]
+        role = message.get("role")
+        content = message.get("content")
+        items = [i for i in content if isinstance(i, dict)] if isinstance(content, list) else []
+        if role == "assistant":
+            seen_assistant = True
+            for item in items:
+                if item.get("type") == "toolCall":
+                    name = str(item.get("name", ""))
+                    tool_calls.append(name.removeprefix(PI_MCP_PREFIX))
+                    tool_inputs.append((name, item.get("arguments")))
+            texts = [i.get("text", "") for i in items if i.get("type") == "text"]
+            if texts:
+                final_text = "\n".join(texts)
+            usage = message.get("usage") or {}
+            turn_in = sum(int(usage.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite"))
+            input_tokens += turn_in
+            output_tokens += int(usage.get("output") or 0)
+            peak = max(peak, turn_in)
+            cost += float((usage.get("cost") or {}).get("total") or 0.0)
+            if isinstance(message.get("model"), str):
+                served.add(message["model"])
+            last_stop = message.get("stopReason")
+        elif role == "toolResult" and message.get("isError"):
+            is_error_calls += 1
+    if not seen_assistant:
+        raise ValueError("pi stream has no assistant message")
+    return {
+        "tool_calls": tool_calls,
+        "is_error_calls": is_error_calls,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "final_text": final_text,
+        "result_is_error": aborted or last_stop in ("error", "aborted"),
+        "served_models": sorted(served),
+        "cost_usd": cost or None,  # OpenAI-compatible gateways often report no price
+        "peak_context_tokens": peak or None,
+        "bypass_calls": count_bypass(tool_inputs),
+    }
+
+
+def run_pi(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
+           max_budget_usd: float | None, *, bare: bool = False, raw_sink: Path | None = None,
+           arm: str = ARM, pi_models: Path = DEFAULT_PI_MODELS) -> tuple[dict, str | None]:
+    """One live pi run (either arm). Isolation is always on: pi runs from a throwaway agent dir."""
+    del bare, max_budget_usd  # pi has no budget flag
+    agent_dir = Path(tempfile.mkdtemp(prefix="pi-agent-"))
+    try:
+        os.chmod(agent_dir, 0o700)
+        shutil.copyfile(pi_models, agent_dir / "models.json")
+        (agent_dir / "settings.json").write_text(json.dumps({"quietStartup": True}), encoding="utf-8")
+        common_flags = [PI, "-p", "--mode", "json", "--no-session", "--no-skills", "--no-context-files",
+                        "--no-prompt-templates", "--no-themes", "--agent-dir", str(agent_dir), "--model", model]
+        env = _clean_env()
+        if arm == CODE_ARM:
+            for name in CODE_API_FILES:
+                shutil.copyfile(AB_DIR / name, Path(workspace) / name)
+            argv = [*common_flags, "--no-mcp", "--tools", "bash,write", "--append-system-prompt", CODE_SYSTEM_PROMPT]
+            env["CAD_AB_BIN"] = str(Path(cli).resolve())
+        else:
+            (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": {SERVER: {
+                "command": str(Path(cli).resolve()), "args": ["mcp", "--workspace", str(workspace)],
+                "exposure": "direct"}}}), encoding="utf-8")
+            argv = [*common_flags, "--no-builtin-tools", "--append-system-prompt", SYSTEM_PROMPT]
+        argv += ["--", prompt]
+        try:
+            cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=workspace, env=env)
+        except subprocess.TimeoutExpired:
+            incomplete = {"tool_calls": [], "is_error_calls": 0, "input_tokens": None, "output_tokens": None,
+                          "final_text": None, "result_is_error": True}
+            return incomplete, f"timeout after {timeout}s"
+        _save_raw(raw_sink, cp)
+        try:
+            return parse_pi_stream(cp.stdout.splitlines()), None
+        except ValueError as exc:
+            raise ValueError(f"pi exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
+    finally:
+        shutil.rmtree(agent_dir, ignore_errors=True)
 
 
 def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
@@ -508,7 +644,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--split", default="dev", help="task split; only dev is available")
     ap.add_argument("--task-ids", default=None, help="comma-separated task ids (default: all)")
     ap.add_argument("--repeats", type=int, default=5, help="runs per task (>= 1)")
-    ap.add_argument("--backend", choices=("replay", "claude-cli"), required=True)
+    ap.add_argument("--backend", choices=("replay", "claude-cli", "pi-cli"), required=True)
+    ap.add_argument("--pi-models", type=Path, default=DEFAULT_PI_MODELS,
+                    help="pi models.json holding the provider for --model (pi-cli backend)")
     ap.add_argument("--replay-dir", type=Path, default=None, help="replay fixtures (replay backend)")
     ap.add_argument("--model", default=None, help="model id passed to claude (claude-cli backend)")
     ap.add_argument("--max-tokens-per-run", type=int, default=200000,
@@ -532,7 +670,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = _parser()
     args = ap.parse_args(argv)
-    live = args.backend == "claude-cli"
+    live = args.backend in ("claude-cli", "pi-cli")
     if args.append_history and not live:
         ap.error("--append-history requires a live backend")
     if args.repeats < 1:
@@ -540,11 +678,12 @@ def main(argv: list[str] | None = None) -> int:
     if not live and args.replay_dir is None:
         ap.error("--replay-dir is required for the replay backend")
     if live and not args.model:
-        ap.error("--model is required for the claude-cli backend")
+        ap.error("--model is required for live backends")
     code_arm = args.arm == CODE_ARM
     if code_arm and not live:
         ap.error("--arm code_js requires the claude-cli backend (no replay transcripts exist for it)")
-    if args.bare and live and not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
+    if args.bare and args.backend == "claude-cli" and not (
+            os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
         ap.error("--bare needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in the environment")
     ids = [i.strip() for i in (args.task_ids or "").split(",") if i.strip()] or None
     try:
@@ -559,7 +698,8 @@ def main(argv: list[str] | None = None) -> int:
     plan = [(task, rep) for task in tasks for rep in range(args.repeats)]
     if live:
         tools = [] if code_arm else live_tool_list(cli)
-        version, model, replay = claude_version(), args.model, {}
+        version = pi_version() if args.backend == "pi-cli" else claude_version()
+        model, replay = args.model, {}
     else:
         replay = _load_replay(args.replay_dir)
         missing = [f"{t['id']}#{rep}" for t, rep in plan if (t["id"], rep) not in replay]
@@ -586,7 +726,10 @@ def main(argv: list[str] | None = None) -> int:
                     workspace = Path(tmp).resolve()
                     files = materialize(task, workspace, cli)
                     if live:
-                        runner = run_claude_code if code_arm else run_claude
+                        if args.backend == "pi-cli":
+                            runner = functools.partial(run_pi, arm=args.arm, pi_models=args.pi_models)
+                        else:
+                            runner = run_claude_code if code_arm else run_claude
                         parsed, error = runner(render_prompt(task, files, workspace), workspace, cli,
                                                model, args.timeout, args.max_budget_usd, bare=args.bare,
                                                raw_sink=out / "raw" / f"{task['id']}#{rep}.jsonl")

@@ -33,11 +33,17 @@ python3 scripts/eval/agent_ab/json_parity.py --old "$OLD" --new "$NEW" --report 
 ## Agent A/B
 
 ```bash
-# A 臂：现有 MCP 工具（默认）
-python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --cli "$OLD" --repeats 3
-# B 臂：JS 接口（cad.mjs / cad.d.ts 复制进工作区，Bash 只允许 node）
-python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --cli "$OLD" --repeats 3 --arm code_js
+COMMON="--cli $OLD --repeats 3 --max-tokens-per-run 2000000"
+# Claude（claude 命令行；--bare 需要环境里有 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN）
+python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --bare $COMMON                 # A 臂：MCP
+python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --bare $COMMON --arm code_js  # B 臂：JS
+# DeepSeek 等 OpenAI 兼容模型（pi 命令行；每次运行用一次性 agent 目录，不加载用户扩展/技能/上下文文件）
+python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/deepseek-v4.1-flash $COMMON
+python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/deepseek-v4.1-flash $COMMON --arm code_js
+# 新增 11 题：加 --tasks tests/fixtures/eval_agent_ab_tasks.jsonl
 ```
+
+- pi 后端无法把 bash 限制为只能跑 `node`，绕过行为由 `bypass_calls` 检测并判失败；也没有预算参数，网关通常不报价格（`cost_usd` 为空）。
 
 - `cad.mjs` 是 CLI 的薄封装，`cad.d.ts` 是 AI 看到的全部接口说明。它们同时是未来内嵌 `require("cad")` 的契约草案：如果真要内嵌，必须实现同样的函数和语义，A/B 结果才可比。
 - 两个臂用同一个二进制、同一批任务、同一个判分器（ezdxf 真值）。B 臂多做的只有一件事：在脚本里过滤数据。
@@ -55,6 +61,16 @@ python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --cli "
   - 运行：`agent_task_eval.py --tasks tests/fixtures/eval_agent_ab_tasks.jsonl ...`
 - **判分器对照**：`validate_tasks.py` 给每道题造一份正确答案和一份错误答案，正确的必须通过、错误的必须被拒。v11.6.0 上 11/11 正常。
 - 仍是草案的 5 题：`gap_tasks.draft.jsonl`（大图 L01–L04 需要不依赖本项目的独立真值；M01 需要房间面积真值），runner 不加载。
+
+## 试跑记录（2026-12-21，每格 1 次，只验证流程，不作结论）
+
+| 题目 | Claude（claude-opus-5）MCP | Claude JS | DeepSeek v4.1 flash MCP | DeepSeek JS |
+| :--- | :--- | :--- | :--- | :--- |
+| L4-DEV-003 数 TEXT（含冻结图层） | ✗ 9 次调用，超出旧 token 上限 | ✗ 直接读 DXF 原文（bypass），答 24 | ✗ 8 次调用，答 24 | ✗ 13 次调用，答 24 |
+| L4-AB-C01 从零画法兰 | ✓ 2 次调用 | ✓ 13 次调用（3 次被拒） | ✓ 2 次，单轮峰值 16.4k token | ✓ 6 次，单轮峰值 7.0k token |
+
+- L4-DEV-003 在两个模型、两种方式下 **4/4 全错**，答案都是 24（真值 25，冻结图层上那条默认不返回）。这是产品的可发现性问题，不是方式差异，需要单独跟进。
+- 试跑同时暴露并修复了 5 个评测流程问题：个人配置污染、权限白名单失效、事件解析崩溃、缺原始记录、bypass 误判 `cd … && node -e …`。
 
 ## 预先登记的判定规则（跑之前写死，跑完不改）
 
