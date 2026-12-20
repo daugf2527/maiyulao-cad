@@ -2260,6 +2260,7 @@ pub struct MeasureFlagSpec<'a> {
     pub only: Option<&'a str>,
     pub loops: bool,
     pub rooms: bool,
+    pub symbols: bool,
     pub instances: bool,
     pub line_faces: bool,
     pub mixed_faces: bool,
@@ -2281,6 +2282,7 @@ impl<'a> MeasureFlagSpec<'a> {
             && (only_canon.is_none()
                 || self.loops
                 || self.rooms
+                || self.symbols
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
@@ -2296,6 +2298,7 @@ impl<'a> MeasureFlagSpec<'a> {
         }
         if self.rooms
             && (self.loops
+                || self.symbols
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
@@ -2308,10 +2311,25 @@ impl<'a> MeasureFlagSpec<'a> {
                 "rooms requires a single layout without other measurement modes",
             ));
         }
+        if self.symbols
+            && (self.loops
+                || self.rooms
+                || self.instances
+                || self.line_faces
+                || self.mixed_faces
+                || self.has_csv_dir
+                || self.has_block
+                || self.has_source
+                || self.layout.eq_ignore_ascii_case("all"))
+        {
+            return Err(CadError::invalid_args(
+                "symbols requires a single layout without other measurement modes",
+            ));
+        }
         validate_stats_csv_mode(
             self.has_csv_dir,
             self.layout,
-            !self.loops && !self.instances && !self.rooms,
+            !self.loops && !self.instances && !self.rooms && !self.symbols,
         )?;
         if (self.line_faces || self.mixed_faces)
             && (self.instances || self.layout.eq_ignore_ascii_case("all"))
@@ -2476,6 +2494,78 @@ pub fn execute_measure_rooms(
         rooms: vr.virtual_rooms,
         door_openings: vr.door_openings,
         room_reconciliation,
+        degraded,
+        degraded_reasons,
+        degraded_hints,
+    })
+}
+
+/// Strongly-typed request for `measure --symbols` / `cad_measure(symbols=true)`.
+#[derive(Debug, Clone)]
+pub struct MeasureSymbolsRequest<'a> {
+    pub file: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub limit: usize,
+    pub pack: &'a RulePack,
+}
+
+/// Execute legend-guided and unsupervised 0-layer exploded-symbol takeoff, shared identically
+/// by CLI `measure --symbols` and MCP `cad_measure(symbols=true)`.
+pub fn execute_measure_symbols(
+    req: &MeasureSymbolsRequest<'_>,
+) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    let cached = load_cad_doc_cached(req.file)?;
+    let layer_states = crate::build_layer_states(&cached.doc);
+    let (active_layout, _, _) =
+        resolve_measure_layout_with_reason(&cached.doc, req.layout, &layer_states)?;
+    let scene = crate::scene_ir::load_or_build_scene_with_rotate(
+        req.file,
+        &active_layout,
+        req.auto_rotate,
+    )
+    .map_err(CadError::runtime)?;
+    let inspect = crate::inspect_impl(req.file, &active_layout, req.auto_rotate).ok();
+    let (native_tables, grid_tables) = match inspect.as_ref() {
+        Some(ins) => (ins.native_tables.as_slice(), ins.grid_tables.as_slice()),
+        None => (&[][..], &[][..]),
+    };
+
+    let mut rep = crate::symbol_takeoff::extract_exploded_symbols_from_scene(
+        &scene,
+        native_tables,
+        grid_tables,
+        req.layers,
+        req.bbox,
+        Some(req.pack),
+    )
+    .map_err(CadError::runtime)?;
+
+    let total = rep.symbols.len();
+    let truncated = req.limit > 0 && total > req.limit;
+    if truncated {
+        rep.symbols.truncate(req.limit);
+    }
+    let returned = rep.symbols.len();
+    let degraded = rep.degradation.degraded;
+    let degraded_reasons = rep.degradation.degraded_reasons.clone();
+    let degraded_hints =
+        crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
+
+    Ok(crate::response_envelope::MeasureSymbolsBody {
+        active_layout: rep.active_layout,
+        total,
+        returned,
+        truncated,
+        legend_tables_found: rep.legend_tables_found,
+        legend_templates_count: rep.legend_templates_count,
+        unlabeled_clusters_count: rep.unlabeled_clusters_count,
+        total_symbol_groups: rep.total_symbol_groups,
+        total_field_instances: rep.total_field_instances,
+        total_legend_excluded: rep.total_legend_excluded,
+        symbols: rep.symbols,
         degraded,
         degraded_reasons,
         degraded_hints,

@@ -12,7 +12,9 @@
 //!    by `!cad_kernel::domain_lexicons_disabled()` with `rule_telemetry::record_hit` instrumentation.
 
 use crate::domains::aec::AxisGrid;
-use cad_plugin_api::{CountingRule, RoomClosureRules, RulePack, ScheduleSchemaRule};
+use cad_plugin_api::{
+    CountingRule, RoomClosureRules, RulePack, ScheduleSchemaRule, SymbolTakeoffRules,
+};
 
 /// Semantic role assigned to a CAD scene entity during room-topology extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub enum EntityRole {
 /// to physically-anchored ISO/GB defaults (`wall 60..500mm`, `door 500..2600mm`, etc.).
 pub fn effective_room_closure_rules(pack: Option<&RulePack>) -> RoomClosureRules {
     pack.and_then(|p| p.takeoff.room_closure.clone())
+        .unwrap_or_default()
+}
+
+/// Resolve effective [`SymbolTakeoffRules`] from `pack.takeoff.symbol_takeoff`.
+pub fn effective_symbol_takeoff_rules(pack: Option<&RulePack>) -> SymbolTakeoffRules {
+    pack.and_then(|p| p.takeoff.symbol_takeoff.clone())
         .unwrap_or_default()
 }
 

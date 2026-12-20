@@ -439,8 +439,11 @@ struct MeasureArgs {
     #[arg(long)]
     loops: bool,
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
-    #[arg(long, conflicts_with_all = ["source", "loops", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
     rooms: bool,
+    /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
+    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     line_faces: bool,
@@ -449,7 +452,7 @@ struct MeasureArgs {
     mixed_faces: bool,
     /// Skip area solving. Return grouped blocks or Model lengths for one layout.
     #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -3410,6 +3413,7 @@ fn run() -> Result<(), CadError> {
                 block,
                 loops,
                 rooms,
+                symbols,
                 line_faces,
                 mixed_faces,
                 only,
@@ -3433,6 +3437,7 @@ fn run() -> Result<(), CadError> {
                 only: only.as_deref(),
                 loops,
                 rooms,
+                symbols,
                 instances,
                 line_faces,
                 mixed_faces,
@@ -3681,6 +3686,57 @@ fn run() -> Result<(), CadError> {
                         .lock()
                         .write_all(&bytes)
                         .map_err(|e| CadError::runtime(e.to_string()))?;
+                    return Ok(());
+                }
+                if symbols {
+                    let body = command_dispatch::execute_measure_symbols(
+                        &command_dispatch::MeasureSymbolsRequest {
+                            file: &file,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            layers: &layers,
+                            bbox: bb,
+                            limit,
+                            pack: &pack,
+                        },
+                    )?;
+                    if json {
+                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
+                            &MeasureFinalizeOpts {
+                                file: &file,
+                                active_layout: Some(body.active_layout.as_str()),
+                                unit_name: None,
+                                region_bbox: bb_arr,
+                                skip_block_enrichments: true,
+                                unit_from_context,
+                                source_file: source_file.as_deref(),
+                                pack: &pack,
+                                save_context,
+                            },
+                        )?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+                        print_json_pretty(&env)?;
+                    } else {
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                        }
+                        println!(
+                            "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
+                            body.active_layout,
+                            body.total_symbol_groups,
+                            body.legend_templates_count,
+                            body.unlabeled_clusters_count,
+                            body.total_field_instances,
+                            body.total_legend_excluded
+                        );
+                        for s in &body.symbols {
+                            println!(
+                                "  [{}] {} => count={} (legend_excluded={})",
+                                s.source, s.label, s.field_count, s.legend_excluded_count
+                            );
+                        }
+                    }
                     return Ok(());
                 }
                 if rooms {
