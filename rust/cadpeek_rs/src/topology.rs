@@ -1057,7 +1057,15 @@ pub(crate) fn audit_doc_filtered_with_source(
         loop_summary.total_gross_area_lower_bound.map(crate::round_sig12)
     };
 
-    let raw_unit_mismatch = crate::detect_unit_mismatch_for_doc(doc, &ents);
+    let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
+        doc.header.insertion_units,
+        scene
+            .entities
+            .iter()
+            .filter(|e| !e.occluded_by_wipeout)
+            .filter_map(|e| e.text.as_deref())
+            .filter(|s| !s.is_empty()),
+    );
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
         scene.entities.iter().filter_map(|e| e.text.as_deref()),
         bbox_filter.is_some(),

@@ -257,6 +257,9 @@ pub(super) fn load_snapshot(
                     } else {
                         crate::doc_loader::derive_request_identity(path_str, version, &deps, &key.policy, path)?;
                     }
+                    if window.is_none() {
+                        crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &hit);
+                    }
                     return Ok(hit);
                 }
             }
@@ -329,6 +332,9 @@ pub(super) fn load_snapshot(
         drop(evicted);
         crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
         crate::doc_loader::record_request_identity(path_str, &doc_id, legacy.as_deref())?;
+        if window.is_none() {
+            crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &scene);
+        }
         return Ok(scene);
     }
     Err("InputChanged: file changed repeatedly during scene construction".to_owned())

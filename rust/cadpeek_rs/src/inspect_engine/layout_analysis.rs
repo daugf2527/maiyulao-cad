@@ -74,6 +74,8 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         opts.policy,
         deps,
     ) {
+        let scene = std::sync::Arc::new(scene);
+        crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &scene);
         occluded_entities_count = scene.occluded_entities_count;
         xref_cycle_cnt = scene.xref_cycle_count();
         if !opts.include_occluded && occluded_entities_count > 0 {

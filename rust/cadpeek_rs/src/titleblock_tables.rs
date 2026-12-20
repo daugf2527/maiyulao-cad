@@ -85,141 +85,158 @@ pub(crate) fn extract_grid_tables_rs(
     };
     let min_seg_len = (med_th * 0.45).max(1e-12);
 
-    // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
-    // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
-    // reaching parameter tables and title blocks at the end of the DWG.
-    let text_tree_opt: Option<(RTree<[f64; 2]>, f64, f64)> = if ents.len() > 20_000 {
+    let scene_opt = infer_layout_name_for_ents(doc, ents).and_then(|layout_name| {
+        crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()
+    });
+
+    // On massive terrain/plan drawings (>20k top-level entities), pre-filter orthogonal segments
+    // by proximity to extracted texts so 400k+ distant contour lines cannot exhaust the segment
+    // budget before reaching parameter tables and title blocks at the end of the DWG.
+    // Intentionally check top-level `ents.len()` rather than expanded `scene.entities.len()` so
+    // block-expansion fan-outs that exceed `SEGMENT_LIMIT` remain visible as
+    // `segment_budget_exhausted` instead of being silently dropped by text-proximity culling.
+    let text_tree_opt: Option<(RTree<[f64; 2]>, f64)> = if ents.len() > 20_000 {
         let pts: Vec<[f64; 2]> = texts.iter().map(|t| [t.x, t.y]).collect();
         let pad = (med_th * 16.0).max(sheet_ref * 0.04);
-        Some((RTree::bulk_load(pts), pad, min_seg_len))
+        Some((RTree::bulk_load(pts), pad))
     } else {
         None
     };
 
-    // (p0, p1, is_horizontal) + non-orthogonal straight segments for rotated table discovery
-    let mut ortho_segs: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
-    let mut oblique_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-
     // One extra qualifying segment distinguishes overflow from a full, complete table.
     const SEGMENT_LIMIT: usize = 120_000;
-    let tf_ref = text_tree_opt.as_ref().map(|(t, p, ml)| (t, *p, *ml));
-    let min_len = tf_ref.map(|(_, _, ml)| ml).unwrap_or(min_seg_len);
-    cad_kernel::walk_entity_dag_with_ctx(
-        doc,
-        ents,
-        layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        (),
-        cad_kernel::DagWalkOpts {
+    let tf_ref = text_tree_opt.as_ref().map(|(t, p)| (t, *p));
+    let max_poly_verts = tf_ref.map(|_| 16usize);
+
+    struct GridSegCollector<'t> {
+        ortho_segs: Vec<((f64, f64), (f64, f64), bool)>,
+        oblique_segs: Vec<((f64, f64), (f64, f64))>,
+        tf_ref: Option<(&'t RTree<[f64; 2]>, f64)>,
+        min_len: f64,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        max_poly_verts: Option<usize>,
+    }
+    impl GridSegCollector<'_> {
+        #[inline]
+        fn is_full(&self) -> bool {
+            self.ortho_segs.len() > SEGMENT_LIMIT || self.oblique_segs.len() > SEGMENT_LIMIT
+        }
+
+        fn push_world_seg(&mut self, p0_raw: (f64, f64), p1_raw: (f64, f64)) {
+            if self.is_full() {
+                return;
+            }
+            let p0 = if self.do_rot {
+                rot_xy(p0_raw.0, p0_raw.1, self.cos_a, self.sin_a)
+            } else {
+                p0_raw
+            };
+            let p1 = if self.do_rot {
+                rot_xy(p1_raw.0, p1_raw.1, self.cos_a, self.sin_a)
+            } else {
+                p1_raw
+            };
+            let dx = (p1.0 - p0.0).abs();
+            let dy = (p1.1 - p0.1).abs();
+            let len = dx.hypot(dy);
+            if len < self.min_len {
+                return;
+            }
+            let is_h = dy <= len * 0.015 && dx >= self.min_len;
+            let is_v = !is_h && dx <= len * 0.015 && dy >= self.min_len;
+            if let Some((ttree, pad)) = self.tf_ref {
+                let env = AABB::from_corners(
+                    [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
+                    [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
+                );
+                if ttree.locate_in_envelope_intersecting(env).next().is_none() {
+                    return;
+                }
+            }
+            if !is_h && !is_v {
+                self.oblique_segs.push((p0, p1));
+                return;
+            }
+            if is_h {
+                let y = 0.5 * (p0.1 + p1.1);
+                self.ortho_segs
+                    .push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
+            } else {
+                let x = 0.5 * (p0.0 + p1.0);
+                self.ortho_segs
+                    .push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
+            }
+        }
+    }
+    impl<'a> cad_kernel::expander::SceneSink<'a> for GridSegCollector<'_> {
+        fn on_entity(
+            &mut self,
+            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        ) -> cad_kernel::WalkControl {
+            if self.is_full() {
+                return cad_kernel::WalkControl::Stop;
+            }
+            emit_entity_straight_segs(
+                visit.entity,
+                &visit.world_mat,
+                0.05,
+                self.max_poly_verts,
+                |a, b| self.push_world_seg(a, b),
+            );
+            if self.is_full() {
+                cad_kernel::WalkControl::Stop
+            } else {
+                cad_kernel::WalkControl::Continue
+            }
+        }
+    }
+
+    let mut collector = GridSegCollector {
+        ortho_segs: Vec::new(),
+        oblique_segs: Vec::new(),
+        tf_ref,
+        min_len: min_seg_len,
+        do_rot,
+        cos_a,
+        sin_a,
+        max_poly_verts,
+    };
+
+    if let Some(scene) = scene_opt {
+        for ent in &scene.entities {
+            if collector.is_full() {
+                break;
+            }
+            for_each_scene_straight_seg(ent, max_poly_verts, |a, b| {
+                collector.push_world_seg((a[0], a[1]), (b[0], b[1]));
+            });
+        }
+    } else {
+        let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+            max_depth: MAX_BLOCK_DEPTH,
             max_entities: usize::MAX,
             max_block_entities: 4000,
+            track_paths: false,
+            emit_attribs_on_skip_children: false,
             ..Default::default()
-        },
-        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
-            if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
-                return (cad_kernel::WalkControl::Stop, ());
-            }
-            let parent_mat = mat4.to_affine2d();
-            let xf = |lx: f64, ly: f64| -> (f64, f64) {
-                let wx = parent_mat[0] * lx + parent_mat[1] * ly + parent_mat[4];
-                let wy = parent_mat[2] * lx + parent_mat[3] * ly + parent_mat[5];
-                if do_rot {
-                    rot_xy(wx, wy, cos_a, sin_a)
-                } else {
-                    (wx, wy)
-                }
-            };
-            let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
-                if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
-                    return;
-                }
-                let dx = (p1.0 - p0.0).abs();
-                let dy = (p1.1 - p0.1).abs();
-                let len = dx.hypot(dy);
-                if len < min_len {
-                    return;
-                }
-                let is_h = dy <= len * 0.015 && dx >= min_len;
-                let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
-                if let Some((ttree, pad, _)) = tf_ref {
-                    let env = AABB::from_corners(
-                        [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
-                        [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
-                    );
-                    if ttree.locate_in_envelope_intersecting(env).next().is_none() {
-                        return;
-                    }
-                }
-                if !is_h && !is_v {
-                    oblique_segs.push((p0, p1));
-                    return;
-                }
-                if is_h {
-                    let y = 0.5 * (p0.1 + p1.1);
-                    ortho_segs.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
-                } else {
-                    let x = 0.5 * (p0.0 + p1.0);
-                    ortho_segs.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
-                }
-            };
-            match e {
-                EntityType::Line(ln) => {
-                    push_seg(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
-                }
-                EntityType::LwPolyline(lp) => {
-                    let n = lp.vertices.len();
-                    if n >= 2 && (tf_ref.is_none() || n <= 16) {
-                        let count = if lp.is_closed { n } else { n - 1 };
-                        for i in 0..count {
-                            let v0 = &lp.vertices[i];
-                            let v1 = &lp.vertices[(i + 1) % n];
-                            if v0.bulge.abs() > 0.05 {
-                                continue;
-                            }
-                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                                lp.normal,
-                                v0.location.x,
-                                v0.location.y,
-                                lp.elevation,
-                            );
-                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                                lp.normal,
-                                v1.location.x,
-                                v1.location.y,
-                                lp.elevation,
-                            );
-                            push_seg(xf(ox0, oy0), xf(ox1, oy1));
-                        }
-                    }
-                }
-                EntityType::Polyline2D(p2) => {
-                    let n = p2.vertices.len();
-                    if n >= 2 && (tf_ref.is_none() || n <= 16) {
-                        let count = if p2.flags.is_closed() { n } else { n - 1 };
-                        for i in 0..count {
-                            let v0 = &p2.vertices[i];
-                            let v1 = &p2.vertices[(i + 1) % n];
-                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                                p2.normal,
-                                v0.location.x,
-                                v0.location.y,
-                                p2.elevation,
-                            );
-                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                                p2.normal,
-                                v1.location.x,
-                                v1.location.y,
-                                p2.elevation,
-                            );
-                            push_seg(xf(ox0, oy0), xf(ox1, oy1));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            (cad_kernel::WalkControl::Continue, ())
-        },
-    );
+        });
+        let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+        walker.walk_entities(
+            doc,
+            Handle::NULL,
+            ents,
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut collector,
+        );
+    }
+
+    let ortho_segs = collector.ortho_segs;
+    let oblique_segs = collector.oblique_segs;
     if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
         return (Vec::new(), 0, true, Some("segment_budget_exhausted".into()));
     }
@@ -3277,6 +3294,139 @@ mod tests {
             "outlier giant room heading must not hijack ungridded title candidate: {:?}",
             tb.drawing_title_candidate
         );
+    }
+
+    #[test]
+    fn paperspace_1_to_100_viewport_extracts_3x3_grid_table() {
+        use acadrust::entities::{Line, Viewport};
+        use acadrust::objects::Layout;
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+
+        let mut doc = CadDocument::new();
+
+        // 3x3 grid table in ModelSpace: x in [0..30_000], y in [0..15_000]
+        for &y in &[0.0, 5_000.0, 10_000.0, 15_000.0] {
+            doc.add_entity(EntityType::Line(Line::from_coords(
+                0.0, y, 0.0, 30_000.0, y, 0.0,
+            )))
+            .expect("add model horizontal line");
+        }
+        for &x in &[0.0, 10_000.0, 20_000.0, 30_000.0] {
+            doc.add_entity(EntityType::Line(Line::from_coords(
+                x, 0.0, 0.0, x, 15_000.0, 0.0,
+            )))
+            .expect("add model vertical line");
+        }
+
+        // Ensure a PaperSpace layout bound to *Paper_Space
+        let (layout_name, ps_br_h) = {
+            let existing = doc.objects.values().find_map(|obj| {
+                if let ObjectType::Layout(ly) = obj {
+                    if !ly.name.eq_ignore_ascii_case("Model") && !ly.block_record.is_null() {
+                        return Some((ly.name.clone(), ly.block_record));
+                    }
+                }
+                None
+            });
+            if let Some(found) = existing {
+                found
+            } else {
+                if doc.block_records.get("*Paper_Space").is_none() {
+                    let mut br = BlockRecord::new("*Paper_Space");
+                    br.handle = doc.allocate_handle();
+                    let _ = doc.block_records.add(br);
+                }
+                let ps_h = doc
+                    .block_records
+                    .get("*Paper_Space")
+                    .expect("*Paper_Space exists")
+                    .handle;
+                let ly_h = doc.allocate_handle();
+                let mut ly = Layout::new("Layout1");
+                ly.handle = ly_h;
+                ly.block_record = ps_h;
+                doc.objects.insert(ly_h, ObjectType::Layout(Box::new(ly)));
+                ("Layout1".to_string(), ps_h)
+            }
+        };
+
+        // 1:100 PaperSpace Viewport projecting [0..30_000, 0..15_000] -> [50..350, 75..225]
+        let mut vp = Viewport::new();
+        vp.common.layer = "0".to_string();
+        vp.id = 2;
+        vp.center = Vector3::new(200.0, 150.0, 0.0);
+        vp.width = 400.0;
+        vp.height = 200.0;
+        vp.view_center = Vector3::ZERO;
+        vp.view_target = Vector3::new(15_000.0, 7_500.0, 0.0);
+        vp.view_direction = Vector3::UNIT_Z;
+        vp.view_height = 20_000.0; // scale = 200 / 20_000 = 0.01 (1:100)
+        vp.twist_angle = 0.0;
+        vp.status.is_off = false;
+        vp.off_screen = false;
+        vp.dxf_status = Some(1);
+
+        let vp_h = doc
+            .add_entity(EntityType::Viewport(Box::new(vp)))
+            .expect("add viewport");
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&eh| eh != vp_h);
+        }
+        if let Some(ps_br) = doc.block_records.iter_mut().find(|br| br.handle == ps_br_h) {
+            ps_br.entity_handles.push(vp_h);
+        }
+
+        // PaperSpace texts positioned at the 9 projected cell centers
+        let texts = vec![
+            mk_text(100.0, 200.0, 3.5, "ITEM"),
+            mk_text(200.0, 200.0, 3.5, "SPEC"),
+            mk_text(300.0, 200.0, 3.5, "QTY"),
+            mk_text(100.0, 150.0, 3.5, "P1"),
+            mk_text(200.0, 150.0, 3.5, "DN100"),
+            mk_text(300.0, 150.0, 3.5, "12"),
+            mk_text(100.0, 100.0, 3.5, "P2"),
+            mk_text(200.0, 100.0, 3.5, "DN150"),
+            mk_text(300.0, 100.0, 3.5, "8"),
+        ];
+
+        let layer_states = build_layer_states(&doc);
+        let (_, _, ents, _) =
+            resolve_active_layout(&doc, &layout_name, &layer_states).expect("resolve PaperSpace");
+        assert_eq!(
+            ents.len(),
+            1,
+            "PaperSpace itself holds only the Viewport entity (no direct table lines)"
+        );
+
+        let paper_bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
+        let (tables, _, truncated, skipped) = extract_grid_tables_rs(
+            &doc,
+            &ents,
+            &layer_states,
+            &texts,
+            &[],
+            Some(&paper_bb),
+            false,
+            1.0,
+            0.0,
+        );
+        assert!(!truncated, "unexpected truncation: {skipped:?}");
+        assert_eq!(
+            tables.len(),
+            1,
+            "3x3 grid table inside 1:100 PaperSpace viewport must be extracted"
+        );
+        let tbl = &tables[0];
+        assert_eq!(tbl.row_count, 3);
+        assert_eq!(tbl.col_count, 3);
+        assert_eq!(tbl.grid[0], vec!["ITEM", "SPEC", "QTY"]);
+        assert_eq!(tbl.grid[1], vec!["P1", "DN100", "12"]);
+        assert_eq!(tbl.grid[2], vec!["P2", "DN150", "8"]);
+        assert!((tbl.bbox[0] - 50.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
+        assert!((tbl.bbox[1] - 75.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
+        assert!((tbl.bbox[2] - 350.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
+        assert!((tbl.bbox[3] - 225.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
     }
 }
 

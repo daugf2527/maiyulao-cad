@@ -487,7 +487,8 @@ fn extract_tb_csv_roles(tb: Option<&TitleBlockInfo>) -> [String; 8] {
     ]
 }
 
-/// Check whether a block definition contains border-like lines/polylines along its bbox perimeter.
+/// Check whether a block definition contains border-like lines/polylines along its bbox perimeter,
+/// traversing nested block definitions through the single `cad_kernel::expander::SceneWalker`.
 fn block_looks_like_border(
     doc: &CadDocument,
     bname: &str,
@@ -495,38 +496,9 @@ fn block_looks_like_border(
     layer_states: &HashMap<String, LayerState>,
     parent_layer: &str,
 ) -> bool {
-    let mut stack = Vec::with_capacity(4);
-    block_looks_like_border_rec(
-        doc,
-        bname,
-        local_bbox,
-        layer_states,
-        parent_layer,
-        0,
-        &mut stack,
-        cad_kernel::transform::Mat4::IDENTITY,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn block_looks_like_border_rec(
-    doc: &CadDocument,
-    bname: &str,
-    local_bbox: (f64, f64, f64, f64),
-    layer_states: &HashMap<String, LayerState>,
-    parent_layer: &str,
-    depth: usize,
-    stack: &mut Vec<String>,
-    xf: cad_kernel::transform::Mat4,
-) -> bool {
-    if depth >= 2
-        || cad_kernel::check_block_expand(depth, bname, stack) != cad_kernel::BlockExpandGuard::Allow
-    {
+    if bname.is_empty() || cad_kernel::resolve_block_record(doc, bname).is_none() {
         return false;
     }
-    let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
-        return false;
-    };
     let (bx0, by0, bx1, by1) = local_bbox;
     let bw = bx1 - bx0;
     let bh = by1 - by0;
@@ -534,126 +506,142 @@ fn block_looks_like_border_rec(
     if bw <= dim_eps || bh <= dim_eps {
         return false;
     }
-    let tol_x = bw * 0.06;
-    let tol_y = bh * 0.06;
-    let mut hits = [false; 4]; // left, right, bottom, top
+    struct BorderSink {
+        bx0: f64,
+        by0: f64,
+        bx1: f64,
+        by1: f64,
+        bw: f64,
+        bh: f64,
+        tol_x: f64,
+        tol_y: f64,
+        hits: [bool; 4], // left, right, bottom, top
+        matched_full: bool,
+    }
+    impl BorderSink {
+        fn check_seg(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+            let len = (x2 - x1).hypot(y2 - y1);
+            if (y1 - y2).abs() <= self.tol_y * 0.5 && len >= self.bw * 0.5 {
+                let ym = 0.5 * (y1 + y2);
+                if (ym - self.by0).abs() <= self.tol_y {
+                    self.hits[2] = true;
+                }
+                if (ym - self.by1).abs() <= self.tol_y {
+                    self.hits[3] = true;
+                }
+            }
+            if (x1 - x2).abs() <= self.tol_x * 0.5 && len >= self.bh * 0.5 {
+                let xm = 0.5 * (x1 + x2);
+                if (xm - self.bx0).abs() <= self.tol_x {
+                    self.hits[0] = true;
+                }
+                if (xm - self.bx1).abs() <= self.tol_x {
+                    self.hits[1] = true;
+                }
+            }
+        }
 
-    let mut check_seg = |x1: f64, y1: f64, x2: f64, y2: f64| {
-        let len = (x2 - x1).hypot(y2 - y1);
-        if (y1 - y2).abs() <= tol_y * 0.5 && len >= bw * 0.5 {
-            let ym = 0.5 * (y1 + y2);
-            if (ym - by0).abs() <= tol_y {
-                hits[2] = true;
+        fn check_poly_pts(&mut self, pts: &[(f64, f64)], closed: bool) {
+            if pts.len() < 4 {
+                return;
             }
-            if (ym - by1).abs() <= tol_y {
-                hits[3] = true;
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for &(x, y) in pts {
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
             }
-        }
-        if (x1 - x2).abs() <= tol_x * 0.5 && len >= bh * 0.5 {
-            let xm = 0.5 * (x1 + x2);
-            if (xm - bx0).abs() <= tol_x {
-                hits[0] = true;
+            if (xmax - xmin) >= self.bw * 0.85 && (ymax - ymin) >= self.bh * 0.85 {
+                self.matched_full = true;
+                return;
             }
-            if (xm - bx1).abs() <= tol_x {
-                hits[1] = true;
+            let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+            for i in 0..seg_count {
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % pts.len()];
+                self.check_seg(p0.0, p0.1, p1.0, p1.1);
             }
-        }
-    };
-
-    stack.push(bname.to_string());
-    let child_depth = depth + 1;
-    let mut matched_full = false;
-    for h in &br.entity_handles {
-        let Some(be) = doc.get_entity(*h) else {
-            continue;
-        };
-        if be.common().invisible {
-            continue;
-        }
-        let raw_ly =
-            cad_kernel::effective_child_layer(&be.common().layer, parent_layer, child_depth);
-        let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
-        if !layer_states
-            .get(&eff_ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        match be {
-            EntityType::LwPolyline(lp) if lp.vertices.len() >= 4 => {
-                let pts: Vec<(f64, f64)> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                            lp.normal,
-                            v.location.x,
-                            v.location.y,
-                            lp.elevation,
-                        );
-                        xf.apply_xy(ox, oy)
-                    })
-                    .collect();
-                let mut xmin = f64::INFINITY;
-                let mut ymin = f64::INFINITY;
-                let mut xmax = f64::NEG_INFINITY;
-                let mut ymax = f64::NEG_INFINITY;
-                for &(x, y) in &pts {
-                    xmin = xmin.min(x);
-                    ymin = ymin.min(y);
-                    xmax = xmax.max(x);
-                    ymax = ymax.max(y);
-                }
-                if (xmax - xmin) >= bw * 0.85 && (ymax - ymin) >= bh * 0.85 {
-                    matched_full = true;
-                    break;
-                }
-                let seg_count = if lp.is_closed { pts.len() } else { pts.len() - 1 };
-                for i in 0..seg_count {
-                    let p0 = pts[i];
-                    let p1 = pts[(i + 1) % pts.len()];
-                    check_seg(p0.0, p0.1, p1.0, p1.1);
-                }
-            }
-            EntityType::Line(ln) => {
-                let p0 = xf.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
-                let p1 = xf.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
-                check_seg(p0.0, p0.1, p1.0, p1.1);
-            }
-            other if child_depth < 2 && cad_kernel::is_insert(other) => {
-                let Some(sub) = cad_kernel::as_insert(other) else {
-                    continue;
-                };
-                let sub_base = cad_kernel::block_base_point(doc, &sub.block_name);
-                let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                    sub,
-                    sub_base,
-                    None,
-                    cad_kernel::MAX_MINSERT_DIM,
-                );
-                if let Some(cell) = cells.first() {
-                    if block_looks_like_border_rec(
-                        doc,
-                        &sub.block_name,
-                        local_bbox,
-                        layer_states,
-                        eff_ly,
-                        child_depth,
-                        stack,
-                        xf.mul(&cell.mat4),
-                    ) {
-                        matched_full = true;
-                        break;
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    stack.pop();
+    impl<'a> cad_kernel::expander::SceneSink<'a> for BorderSink {
+        fn on_entity(
+            &mut self,
+            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        ) -> cad_kernel::WalkControl {
+            let xf = visit.world_mat;
+            match visit.entity {
+                EntityType::LwPolyline(lp) if lp.vertices.len() >= 4 => {
+                    let pts: Vec<(f64, f64)> = lp
+                        .vertices
+                        .iter()
+                        .map(|v| xf.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation))
+                        .collect();
+                    self.check_poly_pts(&pts, lp.is_closed);
+                }
+                EntityType::Polyline2D(p2) if p2.vertices.len() >= 4 => {
+                    let pts: Vec<(f64, f64)> = p2
+                        .vertices
+                        .iter()
+                        .map(|v| xf.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation))
+                        .collect();
+                    self.check_poly_pts(&pts, p2.flags.is_closed());
+                }
+                EntityType::Line(ln) => {
+                    let p0 = xf.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
+                    let p1 = xf.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
+                    self.check_seg(p0.0, p0.1, p1.0, p1.1);
+                }
+                _ => {}
+            }
+            if self.matched_full || self.hits.iter().filter(|&&b| b).count() >= 3 {
+                cad_kernel::WalkControl::Stop
+            } else {
+                cad_kernel::WalkControl::Continue
+            }
+        }
+    }
 
-    matched_full || hits.iter().filter(|&&b| b).count() >= 3
+    let mut sink = BorderSink {
+        bx0,
+        by0,
+        bx1,
+        by1,
+        bw,
+        bh,
+        tol_x: bw * 0.06,
+        tol_y: bh * 0.06,
+        hits: [false; 4],
+        matched_full: false,
+    };
+    let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+        max_depth: 8,
+        max_entities: 8_000,
+        max_minsert_dim: 16,
+        max_minsert_cells: 64,
+        max_block_entities: usize::MAX,
+        track_paths: false,
+        emit_attribs_on_skip_children: false,
+        attribs_after_children: false,
+    });
+    let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+    walker.walk_block(
+        doc,
+        bname,
+        layer_states,
+        None,
+        cad_kernel::transform::Mat4::IDENTITY,
+        parent_layer,
+        (7, None),
+        1,
+        "Model",
+        &mut hooks,
+        &mut sink,
+    );
+    sink.matched_full || sink.hits.iter().filter(|&&b| b).count() >= 3
 }
 
 /// Remove large rectangles that merely concatenate several same-size sheet frames.

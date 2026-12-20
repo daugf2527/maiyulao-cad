@@ -657,19 +657,10 @@ pub fn stats_impl_with_opts(
     };
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
     let probe = cached.probe.clone();
-    let (effective_layout, layout_selection_reason, active_layout_per_tilemode, unit_mismatch_warning) = {
+    let (effective_layout, layout_selection_reason, active_layout_per_tilemode) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
-        let (eff_lay, reason, tm_lay) =
-            resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?;
-        let (_raw_layout, _br_h, ents, _layouts) =
-            resolve_active_layout(doc, &eff_lay, &layer_states)?;
-        let umw = if eff_lay.eq_ignore_ascii_case("Model") {
-            detect_unit_mismatch_for_doc(doc, &ents)
-        } else {
-            None
-        };
-        (eff_lay, reason, tm_lay, umw)
+        resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
 
@@ -679,6 +670,19 @@ pub fn stats_impl_with_opts(
         auto_rotate,
         Some((&cached, version)),
     )?;
+    let unit_mismatch_warning = if effective_layout.eq_ignore_ascii_case("Model") {
+        detect_unit_mismatch_from_texts(
+            cached.doc.header.insertion_units,
+            scene
+                .entities
+                .iter()
+                .filter(|e| !e.occluded_by_wipeout)
+                .filter_map(|e| e.text.as_deref())
+                .filter(|s| !s.is_empty()),
+        )
+    } else {
+        None
+    };
     let layers_vec: Vec<String> = layer_filter
         .map(|lf| {
             lf.split(',')

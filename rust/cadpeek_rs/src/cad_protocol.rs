@@ -16,7 +16,7 @@ use acadrust::{CadDocument, EntityType, Handle};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 
-use crate::transform::{walk_entity_dag_with_mat4, DagWalkOpts, Mat4};
+use crate::transform::Mat4;
 use crate::{
     resolve_field_object_text, rot_xy, BBoxDict, LayerState,
     NativeTableItem, RejectedTitleField, TextItem, TitleBlockInfo, TitleCandidate,
@@ -2317,7 +2317,9 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
         return None;
     }
 
-    // Collect orthogonal straight segments in the active coordinate frame via the single Mat4 DAG walker.
+    // Collect orthogonal straight segments in the active coordinate frame via `NormalizedScene`
+    // (`entity_rtree` query over current frame `bb`), with a `SceneWalker` fallback for detached
+    // synthetic entity slices not registered in `doc`.
     // 4-corner + perimeter-strip PSLG search (`V6-18a`, `P0-2`, `P1-G`):
     //   1. Strictly orthogonal segments only (<= 2 deg from sheet axes) — eliminates oblique terrain/hatching.
     //   2. Clip strictly to current frame `bb` (with 2% pad) so sibling frames on multi-frame mosaics
@@ -2370,183 +2372,282 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
     let text_tree = RTree::bulk_load(perim_text_pts);
     let border_eps = (sheet_max * 0.015).max(med_th * 0.5);
 
-    let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-    let mut border_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-    let mut grid_segs_capped = false;
-    let xf = |x: f64, y: f64| -> (f64, f64) {
-        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
-    };
-    let mut push_seg = |a: (f64, f64), b: (f64, f64)| {
-        let p0 = xf(a.0, a.1);
-        let p1 = xf(b.0, b.1);
-        if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
-            return;
-        }
-        let dx = (p1.0 - p0.0).abs();
-        let dy = (p1.1 - p0.1).abs();
-        let len = dx.hypot(dy);
-        if len <= geom_eps {
-            return;
-        }
-        // Strictly orthogonal filter: within 2 deg (sin(2 deg) ~= 0.0349) of horizontal or vertical.
-        if dx > len * 0.035 && dy > len * 0.035 {
-            return;
-        }
-        let s_x0 = p0.0.min(p1.0);
-        let s_x1 = p0.0.max(p1.0);
-        let s_y0 = p0.1.min(p1.1);
-        let s_y1 = p0.1.max(p1.1);
-        // Clip segments completely outside the current frame bbox (+2% pad) so sibling frames on
-        // multi-frame sheets never exhaust the local PSLG segment budget.
-        if s_x1 < outer_x0 || s_x0 > outer_x1 || s_y1 < outer_y0 || s_y0 > outer_y1 {
-            return;
-        }
-        let strictly_center =
-            s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
-        if strictly_center {
-            return;
-        }
-        // Classify ANY full-span orthogonal line (>70% sheet width or height) as a border candidate
-        // so inner neatline borders (e.g. 10mm margin inside A3) don't merge into the title-block
-        // cluster and trigger the 65%x65% full-frame rejection (#4.15).
-        let _ = border_eps;
-        let on_outer_h = dy <= len * 0.035 && len > bb.width * 0.70;
-        let on_outer_v = dx <= len * 0.035 && len > bb.height * 0.70;
-        if on_outer_h || on_outer_v {
-            if border_segs.len() < 128 {
-                border_segs.push((p0, p1));
+    struct PslgSegCollector {
+        grid_segs: Vec<((f64, f64), (f64, f64))>,
+        border_segs: Vec<((f64, f64), (f64, f64))>,
+        grid_segs_capped: bool,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        geom_eps: f64,
+        outer_x0: f64,
+        outer_x1: f64,
+        outer_y0: f64,
+        outer_y1: f64,
+        inner_x0: f64,
+        inner_x1: f64,
+        inner_y0: f64,
+        inner_y1: f64,
+        bb_w: f64,
+        bb_h: f64,
+    }
+    impl PslgSegCollector {
+        #[inline]
+        fn xf(&self, x: f64, y: f64) -> (f64, f64) {
+            if self.do_rot {
+                rot_xy(x, y, self.cos_a, self.sin_a)
+            } else {
+                (x, y)
             }
-            return;
         }
-        // Filter by text after clustering so wide cells keep their outer edges.
-        if grid_segs.len() < 12_000 {
-            grid_segs.push((p0, p1));
-        } else {
-            grid_segs_capped = true;
+
+        fn push_seg(&mut self, a: (f64, f64), b: (f64, f64)) {
+            let p0 = self.xf(a.0, a.1);
+            let p1 = self.xf(b.0, b.1);
+            if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+                return;
+            }
+            let dx = (p1.0 - p0.0).abs();
+            let dy = (p1.1 - p0.1).abs();
+            let len = dx.hypot(dy);
+            if len <= self.geom_eps {
+                return;
+            }
+            // Strictly orthogonal filter: within 2 deg (sin(2 deg) ~= 0.0349) of horizontal or vertical.
+            if dx > len * 0.035 && dy > len * 0.035 {
+                return;
+            }
+            let s_x0 = p0.0.min(p1.0);
+            let s_x1 = p0.0.max(p1.0);
+            let s_y0 = p0.1.min(p1.1);
+            let s_y1 = p0.1.max(p1.1);
+            // Clip segments completely outside the current frame bbox (+2% pad) so sibling frames on
+            // multi-frame sheets never exhaust the local PSLG segment budget.
+            if s_x1 < self.outer_x0
+                || s_x0 > self.outer_x1
+                || s_y1 < self.outer_y0
+                || s_y0 > self.outer_y1
+            {
+                return;
+            }
+            let strictly_center = s_x0 > self.inner_x0
+                && s_x1 < self.inner_x1
+                && s_y0 > self.inner_y0
+                && s_y1 < self.inner_y1;
+            if strictly_center {
+                return;
+            }
+            // Classify ANY full-span orthogonal line (>70% sheet width or height) as a border candidate
+            // so inner neatline borders (e.g. 10mm margin inside A3) don't merge into the title-block
+            // cluster and trigger the 65%x65% full-frame rejection (#4.15).
+            let on_outer_h = dy <= len * 0.035 && len > self.bb_w * 0.70;
+            let on_outer_v = dx <= len * 0.035 && len > self.bb_h * 0.70;
+            if on_outer_h || on_outer_v {
+                if self.border_segs.len() < 128 {
+                    self.border_segs.push((p0, p1));
+                }
+                return;
+            }
+            // Filter by text after clustering so wide cells keep their outer edges.
+            if self.grid_segs.len() < 12_000 {
+                self.grid_segs.push((p0, p1));
+            } else {
+                self.grid_segs_capped = true;
+            }
         }
+    }
+    impl<'a> cad_kernel::expander::SceneSink<'a> for PslgSegCollector {
+        fn on_entity(
+            &mut self,
+            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        ) -> cad_kernel::WalkControl {
+            crate::dimensions_scale::emit_entity_straight_segs(
+                visit.entity,
+                &visit.world_mat,
+                1e-3,
+                None,
+                |a, b| self.push_seg(a, b),
+            );
+            cad_kernel::WalkControl::Continue
+        }
+    }
+
+    let mut collector = PslgSegCollector {
+        grid_segs: Vec::new(),
+        border_segs: Vec::new(),
+        grid_segs_capped: false,
+        do_rot,
+        cos_a,
+        sin_a,
+        geom_eps,
+        outer_x0,
+        outer_x1,
+        outer_y0,
+        outer_y1,
+        inner_x0,
+        inner_x1,
+        inner_y0,
+        inner_y1,
+        bb_w: bb.width,
+        bb_h: bb.height,
     };
 
-    // Pre-filter top-level entities strictly outside the current frame or strictly inside the
-    // sheet center band so sibling frames and dense interior linework cannot exhaust the DAG
-    // entity budget before perimeter title-block geometry.
-    let perim_ents: Vec<&EntityType> = ents
-        .iter()
-        .copied()
-        .filter(|e| match e {
-            EntityType::Line(ln) => {
-                let p0 = xf(ln.start.x, ln.start.y);
-                let p1 = xf(ln.end.x, ln.end.y);
-                let s_x0 = p0.0.min(p1.0);
-                let s_x1 = p0.0.max(p1.0);
-                let s_y0 = p0.1.min(p1.1);
-                let s_y1 = p0.1.max(p1.1);
-                let outside_frame =
-                    s_x1 < outer_x0 || s_x0 > outer_x1 || s_y1 < outer_y0 || s_y0 > outer_y1;
-                let strictly_center =
-                    s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
-                !outside_frame && !strictly_center
-            }
-            EntityType::LwPolyline(lp) => {
-                if lp.vertices.is_empty() {
-                    false
-                } else {
-                    let (mut x0, mut y0, mut x1, mut y1) =
-                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                    for v in &lp.vertices {
-                        let w = Mat4::IDENTITY.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
-                        let p = xf(w.0, w.1);
-                        x0 = x0.min(p.0);
-                        y0 = y0.min(p.1);
-                        x1 = x1.max(p.0);
-                        y1 = y1.max(p.1);
-                    }
-                    let outside_frame =
-                        x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
-                    let strictly_center =
-                        x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
-                    !outside_frame && !strictly_center
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                if p2.vertices.is_empty() {
-                    false
-                } else {
-                    let (mut x0, mut y0, mut x1, mut y1) =
-                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                    for v in &p2.vertices {
-                        let w = Mat4::IDENTITY.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
-                        let p = xf(w.0, w.1);
-                        x0 = x0.min(p.0);
-                        y0 = y0.min(p.1);
-                        x1 = x1.max(p.0);
-                        y1 = y1.max(p.1);
-                    }
-                    let outside_frame =
-                        x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
-                    let strictly_center =
-                        x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
-                    !outside_frame && !strictly_center
-                }
-            }
-            other => cad_kernel::is_insert(other),
-        })
-        .collect();
-
-    let dag_truncated = walk_entity_dag_with_mat4(
-        doc,
-        &perim_ents,
-        layer_states,
-        Mat4::IDENTITY,
-        DagWalkOpts {
-            max_depth: 6,
-            max_entities: 40_000,
-            max_minsert_dim: 8,
-            ..Default::default()
+    let scene_opt = crate::dimensions_scale::infer_layout_name_for_ents(doc, ents).and_then(
+        |layout_name| {
+            crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()
         },
-        &mut |_d, e, mat, _ly, _depth| {
-            match e {
+    );
+
+    let dag_truncated = if let Some(scene) = scene_opt {
+        let scene_query_env = if do_rot {
+            let corners = [
+                rot_xy(outer_x0, outer_y0, cos_a, -sin_a),
+                rot_xy(outer_x1, outer_y0, cos_a, -sin_a),
+                rot_xy(outer_x1, outer_y1, cos_a, -sin_a),
+                rot_xy(outer_x0, outer_y1, cos_a, -sin_a),
+            ];
+            let mut qx0 = f64::INFINITY;
+            let mut qy0 = f64::INFINITY;
+            let mut qx1 = f64::NEG_INFINITY;
+            let mut qy1 = f64::NEG_INFINITY;
+            for (cx, cy) in corners {
+                qx0 = qx0.min(cx);
+                qy0 = qy0.min(cy);
+                qx1 = qx1.max(cx);
+                qy1 = qy1.max(cy);
+            }
+            AABB::from_corners([qx0, qy0], [qx1, qy1])
+        } else {
+            AABB::from_corners([outer_x0, outer_y0], [outer_x1, outer_y1])
+        };
+        let mut hit_idxs: Vec<usize> = scene
+            .entity_rtree
+            .locate_in_envelope_intersecting(scene_query_env)
+            .map(|h| h.data)
+            .collect();
+        hit_idxs.sort_unstable();
+        hit_idxs.dedup();
+        for idx in hit_idxs {
+            let ent = &scene.entities[idx];
+            crate::dimensions_scale::for_each_scene_straight_seg(ent, None, |a, b| {
+                collector.push_seg((a[0], a[1]), (b[0], b[1]));
+            });
+        }
+        scene.truncated
+    } else {
+        // Pre-filter top-level entities strictly outside the current frame or strictly inside the
+        // sheet center band so sibling frames and dense interior linework cannot exhaust the
+        // entity budget before perimeter title-block geometry (detached synthetic `ents` fallback).
+        let xf = |x: f64, y: f64| -> (f64, f64) {
+            if do_rot {
+                rot_xy(x, y, cos_a, sin_a)
+            } else {
+                (x, y)
+            }
+        };
+        let perim_ents: Vec<&EntityType> = ents
+            .iter()
+            .copied()
+            .filter(|e| match e {
                 EntityType::Line(ln) => {
-                    push_seg(
-                        mat.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z),
-                        mat.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z),
-                    );
+                    let p0 = xf(ln.start.x, ln.start.y);
+                    let p1 = xf(ln.end.x, ln.end.y);
+                    let s_x0 = p0.0.min(p1.0);
+                    let s_x1 = p0.0.max(p1.0);
+                    let s_y0 = p0.1.min(p1.1);
+                    let s_y1 = p0.1.max(p1.1);
+                    let outside_frame =
+                        s_x1 < outer_x0 || s_x0 > outer_x1 || s_y1 < outer_y0 || s_y0 > outer_y1;
+                    let strictly_center =
+                        s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
+                    !outside_frame && !strictly_center
                 }
                 EntityType::LwPolyline(lp) => {
-                    let n = lp.vertices.len();
-                    if n >= 2 {
-                        let cnt = if lp.is_closed { n } else { n - 1 };
-                        for i in 0..cnt {
-                            let va = lp.vertices[i];
-                            let vb = lp.vertices[(i + 1) % n];
-                            if va.bulge.abs() <= 1e-3 {
-                                push_seg(
-                                    mat.apply_ocs_xy(lp.normal, va.location.x, va.location.y, lp.elevation),
-                                    mat.apply_ocs_xy(lp.normal, vb.location.x, vb.location.y, lp.elevation),
-                                );
-                            }
+                    if lp.vertices.is_empty() {
+                        false
+                    } else {
+                        let (mut x0, mut y0, mut x1, mut y1) = (
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        );
+                        for v in &lp.vertices {
+                            let w = Mat4::IDENTITY.apply_ocs_xy(
+                                lp.normal,
+                                v.location.x,
+                                v.location.y,
+                                lp.elevation,
+                            );
+                            let p = xf(w.0, w.1);
+                            x0 = x0.min(p.0);
+                            y0 = y0.min(p.1);
+                            x1 = x1.max(p.0);
+                            y1 = y1.max(p.1);
                         }
+                        let outside_frame =
+                            x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
+                        let strictly_center =
+                            x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
+                        !outside_frame && !strictly_center
                     }
                 }
                 EntityType::Polyline2D(p2) => {
-                    let n = p2.vertices.len();
-                    if n >= 2 {
-                        let cnt = if p2.flags.is_closed() { n } else { n - 1 };
-                        for i in 0..cnt {
-                            let va = &p2.vertices[i];
-                            let vb = &p2.vertices[(i + 1) % n];
-                            if va.bulge.abs() <= 1e-3 {
-                                push_seg(
-                                    mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),
-                                    mat.apply_ocs_xy(p2.normal, vb.location.x, vb.location.y, p2.elevation),
-                                );
-                            }
+                    if p2.vertices.is_empty() {
+                        false
+                    } else {
+                        let (mut x0, mut y0, mut x1, mut y1) = (
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        );
+                        for v in &p2.vertices {
+                            let w = Mat4::IDENTITY.apply_ocs_xy(
+                                p2.normal,
+                                v.location.x,
+                                v.location.y,
+                                p2.elevation,
+                            );
+                            let p = xf(w.0, w.1);
+                            x0 = x0.min(p.0);
+                            y0 = y0.min(p.1);
+                            x1 = x1.max(p.0);
+                            y1 = y1.max(p.1);
                         }
+                        let outside_frame =
+                            x1 < outer_x0 || x0 > outer_x1 || y1 < outer_y0 || y0 > outer_y1;
+                        let strictly_center =
+                            x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1;
+                        !outside_frame && !strictly_center
                     }
                 }
-                _ => {}
-            }
-        },
-    );
+                other => cad_kernel::is_insert(other),
+            })
+            .collect();
+        let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+            max_depth: 6,
+            max_entities: 40_000,
+            track_paths: false,
+            emit_attribs_on_skip_children: false,
+            ..Default::default()
+        });
+        let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+        let outcome = walker.walk_entities(
+            doc,
+            Handle::NULL,
+            &perim_ents,
+            layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut collector,
+        );
+        outcome.truncated
+    };
+    let grid_segs = collector.grid_segs;
+    let border_segs = collector.border_segs;
+    let grid_segs_capped = collector.grid_segs_capped;
     if dag_truncated || grid_segs_capped {
         *pslg_budget_capped = true;
     }
