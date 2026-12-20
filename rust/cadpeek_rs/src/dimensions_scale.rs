@@ -1688,6 +1688,31 @@ pub(crate) fn append_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    append_pdf_degraded_reasons(reasons, probe);
+}
+
+fn append_pdf_degraded_reasons(reasons: &mut Vec<String>, probe: &ProbeInfo) {
+    if probe.pdf_page_count == 0 {
+        return;
+    }
+    let mut push_unique = |tag: String| {
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    };
+    if probe.pdf_is_raster_only {
+        push_unique(format!("raster_only_pdf({})", probe.pdf_raster_images));
+    } else if probe.pdf_is_nts {
+        push_unique("pdf_nts_abstained".to_string());
+    } else if probe.pdf_scale_ratio.is_none() {
+        push_unique("pdf_uncalibrated_scale".to_string());
+    }
+    if probe.pdf_truncated_pages {
+        push_unique(format!("pdf_pages_truncated({})", probe.pdf_page_count));
+    }
+    if probe.pdf_truncated_entities {
+        push_unique("pdf_entities_truncated".to_string());
+    }
 }
 
 /// Append full document & render-fidelity degradation reasons shared across `render`, `pdf`, and `svg`
@@ -1786,6 +1811,7 @@ pub(crate) fn append_scene_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    append_pdf_degraded_reasons(reasons, probe);
 }
 
 /// True when `reasons` contains a document/input completeness defect (skipped DWG records,

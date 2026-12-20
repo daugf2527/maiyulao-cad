@@ -14,7 +14,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        outside `cad_kernel::domain_lexicons_disabled()` (`cad-kernel/src/ablation.rs`), also
        scanned in `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
        literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
-    4. Release binary size cap: `<= 24.0 MiB` (`25_165_824` bytes) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 28.0 MiB` (`29_360_128` bytes; bumped from 24.0 MiB to account for pure-Rust `hayro-interpret` PDF engine + embedded Standard-14 fonts/CJK CMaps) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -42,7 +42,7 @@ SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(24.0 * 1024 * 1024)  # 25,165,824 bytes (24.0 MiB)
+MAX_RELEASE_BYTES = int(28.0 * 1024 * 1024)  # 29,360,128 bytes (28.0 MiB; includes hayro-interpret vector PDF engine)
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -408,7 +408,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             mib = sz / (1024 * 1024)
             if sz > MAX_RELEASE_BYTES:
                 errors.append(
-                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 24.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
+                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 28.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
                 )
 
     return errors
@@ -1024,7 +1024,7 @@ def check_p2() -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 24.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 28.0 MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 
@@ -1045,7 +1045,7 @@ def main() -> int:
     size_msg = ""
     if args.check_binary and args.binary.is_file():
         sz = args.binary.stat().st_size
-        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 24.00 MiB)"
+        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 28.00 MiB)"
     print(f"ARCHITECTURE GATE ({args.phase.upper()}) PASSED (0 violations{size_msg})")
     return 0
 

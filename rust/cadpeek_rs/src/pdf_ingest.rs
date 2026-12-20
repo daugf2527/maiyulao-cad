@@ -1,0 +1,1337 @@
+//! Pure-Rust vector PDF ingestion into `acadrust::CadDocument` via `hayro-interpret` (Issue #209).
+//!
+//! Projects CAD-exported vector PDFs (paths, Bézier circles/arcs, strokes, solid wall fills,
+//! OCG optional-content layers, rotated pages, and positioned Unicode text runs) into the
+//! single canonical `CadDocument` -> `NormalizedScene` pipeline so every read-only verb
+//! (`inspect`, `query`, `measure`, `measure --rooms`, `measure --symbols`, `render`, `audit`,
+//! `diff`) works uniformly across DWG, DXF, and vector PDF with zero parallel code paths.
+//!
+//! Safety & anti-hallucination guarantees:
+//! - Strictly pure kernel (zero `domains::` imports, zero CJK/domain lexicons).
+//! - Raster-only scanned PDFs (`0` vector paths + `0` text + `>=1` raster images) are flagged
+//!   explicitly as `is_raster_only = true` with `$INSUNITS = 0` so downstream takeoff fails closed.
+//! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale` (`graphic_scale_bar`,
+//!   `NTS` abstention, metric `1:N`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
+//!   PDFs keep `$INSUNITS = 0` (unitless paper mm) and never invent real-world metres/m².
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
+use std::path::Path;
+use std::sync::Arc;
+
+use acadrust::entities::{
+    Arc as CadArc, Circle as CadCircle, Line as CadLine, LwPolyline, Text as CadText,
+};
+use acadrust::tables::{Layer, LineType};
+use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
+use hayro_interpret::font::GlyphRun;
+use hayro_interpret::hayro_cmap::BfString;
+use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
+use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
+use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::hayro_syntax::Pdf;
+use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Point, Rect, Shape};
+use hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps,
+};
+
+use crate::error_classify::CadError;
+use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
+
+const PT_TO_MM: f64 = 25.4 / 72.0;
+const UNITS_PER_EM_F64: f64 = 1000.0;
+const MAX_PDF_PAGES: usize = 100;
+const MAX_PDF_ENTITIES_PER_PAGE: usize = 200_000;
+const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
+
+/// Structured outcome from vector PDF ingestion.
+#[derive(Debug)]
+pub(crate) struct PdfIngestOutcome {
+    pub doc: CadDocument,
+    pub pdf_version: Option<String>,
+    pub page_count: usize,
+    #[allow(dead_code)]
+    pub vector_entities: usize,
+    #[allow(dead_code)]
+    pub text_entities: usize,
+    pub raster_images: usize,
+    pub is_raster_only: bool,
+    pub scale_ratio: Option<f64>,
+    pub scale_source: &'static str,
+    pub is_nts: bool,
+    pub truncated_pages: bool,
+    pub truncated_entities: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RawGeom {
+    Line {
+        p0: [f64; 2],
+        p1: [f64; 2],
+    },
+    Polyline {
+        pts: Vec<[f64; 2]>,
+        closed: bool,
+    },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+    },
+    Arc {
+        center: [f64; 2],
+        radius: f64,
+        start_rad: f64,
+        end_rad: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RawPathEntity {
+    geom: RawGeom,
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    lineweight_mm: Option<f64>,
+    dashed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawGlyph {
+    text: String,
+    x_mm: f64,
+    y_mm: f64,
+    ux: f64,
+    uy: f64,
+    angle_rad: f64,
+    height_mm: f64,
+    adv_mm: f64,
+    layer: String,
+    rgb: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Clone)]
+struct RawTextEntity {
+    text: String,
+    x_mm: f64,
+    y_mm: f64,
+    cx_mm: f64,
+    cy_mm: f64,
+    height_mm: f64,
+    angle_rad: f64,
+    layer: String,
+    rgb: Option<[u8; 3]>,
+}
+
+struct PdfVectorCollector {
+    page_bbox_mm: Rect,
+    page_area_mm2: f64,
+    prop_ocg_names: HashMap<Vec<u8>, String>,
+    ocg_stack: Vec<Option<String>>,
+    clip_stack: Vec<Rect>,
+    paths: Vec<RawPathEntity>,
+    glyphs: Vec<RawGlyph>,
+    raster_images: usize,
+    truncated_entities: bool,
+}
+
+impl PdfVectorCollector {
+    fn new(page_bbox_mm: Rect, page: &Page<'_>) -> Self {
+        let mut prop_ocg_names = HashMap::new();
+        let props = &page.resources().properties;
+        for key in props.keys() {
+            if let Some(d) = props.get::<Dict<'_>>(key.clone()) {
+                if let Some(name) = extract_ocg_name(&d) {
+                    prop_ocg_names.insert(key.as_ref().to_vec(), name);
+                }
+            }
+        }
+        let area = (page_bbox_mm.width().abs() * page_bbox_mm.height().abs()).max(1.0);
+        Self {
+            page_bbox_mm,
+            page_area_mm2: area,
+            prop_ocg_names,
+            ocg_stack: Vec::new(),
+            clip_stack: Vec::new(),
+            paths: Vec::new(),
+            glyphs: Vec::new(),
+            raster_images: 0,
+            truncated_entities: false,
+        }
+    }
+
+    fn current_layer(&self) -> String {
+        for entry in self.ocg_stack.iter().rev() {
+            if let Some(name) = entry {
+                return name.clone();
+            }
+        }
+        "0".to_string()
+    }
+
+    fn current_clip(&self) -> Option<Rect> {
+        let mut acc: Option<Rect> = None;
+        for r in &self.clip_stack {
+            acc = Some(match acc {
+                None => *r,
+                Some(prev) => prev.intersect(*r),
+            });
+        }
+        acc
+    }
+
+    fn push_geom(
+        &mut self,
+        geom: RawGeom,
+        rgb: Option<[u8; 3]>,
+        lineweight_mm: Option<f64>,
+        dashed: bool,
+    ) {
+        if self.paths.len() >= MAX_PDF_ENTITIES_PER_PAGE {
+            self.truncated_entities = true;
+            return;
+        }
+        self.paths.push(RawPathEntity {
+            geom,
+            layer: self.current_layer(),
+            rgb,
+            lineweight_mm,
+            dashed,
+        });
+    }
+}
+
+fn sanitize_layer_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | '=' | '`')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('_');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(128).collect())
+    }
+}
+
+fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
+    if let Some(s) = dict.get::<PdfString<'_>>(NAME) {
+        let raw = decode_pdf_text_bytes(&s);
+        if let Some(clean) = sanitize_layer_name(&raw) {
+            return Some(clean);
+        }
+    }
+    if let Some(ocg) = dict.get::<Dict<'_>>(b"OCG") {
+        if let Some(s) = ocg.get::<PdfString<'_>>(NAME) {
+            let raw = decode_pdf_text_bytes(&s);
+            if let Some(clean) = sanitize_layer_name(&raw) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
+    match paint {
+        Paint::Color(c) => Some(c.to_rgba().to_rgba8()),
+        Paint::Pattern(_) => None,
+    }
+}
+
+fn affine_mean_scale(aff: Affine) -> f64 {
+    let [a, b, c, d, _, _] = aff.as_coeffs();
+    0.5 * (a.hypot(b) + c.hypot(d))
+}
+
+/// Split a transformed `BezPath` into subpaths and emit CAD `Line`, `LwPolyline`, `Circle`, or `Arc`.
+fn convert_subpaths(
+    path: &BezPath,
+    transform: Affine,
+    clip: Option<Rect>,
+    is_fill_only: bool,
+    is_white_fill: bool,
+    page_area_mm2: f64,
+) -> Vec<RawGeom> {
+    let mut subpaths: Vec<Vec<PathEl>> = Vec::new();
+    let mut cur: Vec<PathEl> = Vec::new();
+    for el in path.elements() {
+        let tel = match *el {
+            PathEl::MoveTo(p) => {
+                if !cur.is_empty() {
+                    subpaths.push(std::mem::take(&mut cur));
+                }
+                PathEl::MoveTo(transform * p)
+            }
+            PathEl::LineTo(p) => PathEl::LineTo(transform * p),
+            PathEl::QuadTo(p1, p2) => PathEl::QuadTo(transform * p1, transform * p2),
+            PathEl::CurveTo(p1, p2, p3) => {
+                PathEl::CurveTo(transform * p1, transform * p2, transform * p3)
+            }
+            PathEl::ClosePath => PathEl::ClosePath,
+        };
+        cur.push(tel);
+    }
+    if !cur.is_empty() {
+        subpaths.push(cur);
+    }
+
+    let mut out = Vec::new();
+    for sp in subpaths {
+        if sp.len() < 2 {
+            continue;
+        }
+        let bez = BezPath::from_vec(sp.clone());
+        let bb = bez.bounding_box();
+        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite() {
+            continue;
+        }
+        if bb.width().max(bb.height()) < 1e-4 {
+            continue;
+        }
+        // Skip full-page white background fill rectangles so they never become bogus outer rooms.
+        if is_fill_only && is_white_fill && (bb.width() * bb.height()) >= page_area_mm2 * 0.70 {
+            continue;
+        }
+        if let Some(c) = clip {
+            if bb.x1 < c.x0 - 0.5 || bb.x0 > c.x1 + 0.5 || bb.y1 < c.y0 - 0.5 || bb.y0 > c.y1 + 0.5
+            {
+                continue;
+            }
+        }
+
+        let has_curves = sp
+            .iter()
+            .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
+        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
+
+        if has_curves {
+            if let Some(geom) = try_fit_circle_or_arc(&sp, &bez, explicit_closed) {
+                out.push(geom);
+                continue;
+            }
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            kurbo::flatten(bez.elements().iter().copied(), FLATTEN_TOL_PAPER_MM, |el| {
+                match el {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                        let pt = [p.x, p.y];
+                        if pts
+                            .last()
+                            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+                        {
+                            pts.push(pt);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            emit_points(&mut out, pts, explicit_closed || is_fill_only);
+        } else {
+            let mut pts: Vec<[f64; 2]> = Vec::with_capacity(sp.len());
+            for el in &sp {
+                match *el {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                        let pt = [p.x, p.y];
+                        if pts
+                            .last()
+                            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+                        {
+                            pts.push(pt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            emit_points(&mut out, pts, explicit_closed || is_fill_only);
+        }
+    }
+    out
+}
+
+fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    if pts.len() >= 3 {
+        let first = pts[0];
+        if let Some(&last) = pts.last() {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+                pts.pop();
+                closed = true;
+            }
+        }
+    }
+    if pts.len() == 2 {
+        out.push(RawGeom::Line {
+            p0: pts[0],
+            p1: pts[1],
+        });
+    } else if pts.len() >= 3 {
+        out.push(RawGeom::Polyline { pts, closed });
+    }
+}
+
+/// Detect exact circles and circular arcs encoded as cubic/quadratic Bézier splines in PDF.
+/// CAD PDF exporters routinely encode circles (smoke detectors, downlights, columns) and 90°
+/// door-swing arcs as 1–4 cubic Bézier segments.
+fn try_fit_circle_or_arc(
+    sp: &[PathEl],
+    bez: &BezPath,
+    explicit_closed: bool,
+) -> Option<RawGeom> {
+    let mut curve_count = 0usize;
+    let mut line_count = 0usize;
+    for el in sp {
+        match el {
+            PathEl::CurveTo(..) | PathEl::QuadTo(..) => curve_count += 1,
+            PathEl::LineTo(_) => line_count += 1,
+            _ => {}
+        }
+    }
+    if curve_count == 0 || curve_count > 12 || line_count > 1 {
+        return None;
+    }
+    // Sample points along the flattened path.
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    kurbo::flatten(bez.elements().iter().copied(), 0.02, |el| match el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+            let pt = [p.x, p.y];
+            if pts
+                .last()
+                .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+            {
+                pts.push(pt);
+            }
+        }
+        _ => {}
+    });
+    if pts.len() < 5 {
+        return None;
+    }
+
+    let first = pts[0];
+    let last = *pts.last()?;
+    let closed_ends = (first[0] - last[0]).hypot(first[1] - last[1]) <= 0.05;
+    let is_closed = explicit_closed || closed_ends;
+
+    // Fit circle from 3 well-separated points (start, mid, 2/3 or end).
+    let (p1, p2, p3) = if is_closed {
+        let n = pts.len();
+        (pts[0], pts[n / 3], pts[(2 * n) / 3])
+    } else {
+        (pts[0], pts[pts.len() / 2], last)
+    };
+    let (cx, cy, r) = circumcircle(p1, p2, p3)?;
+    if !r.is_finite() || r < 0.05 || r > 1e6 {
+        return None;
+    }
+
+    // Refine center/radius check against every sampled point (relative tolerance <= 1.2%).
+    let max_dev = pts
+        .iter()
+        .map(|p| ((p[0] - cx).hypot(p[1] - cy) - r).abs())
+        .fold(0.0_f64, f64::max);
+    if max_dev > (r * 0.012).max(0.015) {
+        return None;
+    }
+
+    // Compute signed cumulative angle sweep along sampled points.
+    let mut sweep = 0.0_f64;
+    let mut prev_ang = (pts[0][1] - cy).atan2(pts[0][0] - cx);
+    for p in pts.iter().skip(1) {
+        let ang = (p[1] - cy).atan2(p[0] - cx);
+        let mut da = ang - prev_ang;
+        while da > PI {
+            da -= TAU;
+        }
+        while da < -PI {
+            da += TAU;
+        }
+        sweep += da;
+        prev_ang = ang;
+    }
+
+    if is_closed && sweep.abs() >= 340.0_f64.to_radians() {
+        return Some(RawGeom::Circle {
+            center: [cx, cy],
+            radius: r,
+        });
+    }
+
+    if !is_closed && line_count == 0 && sweep.abs() >= 10.0_f64.to_radians() && sweep.abs() < 355.0_f64.to_radians() {
+        let a0 = (pts[0][1] - cy).atan2(pts[0][0] - cx).rem_euclid(TAU);
+        let a1 = (last[1] - cy).atan2(last[0] - cx).rem_euclid(TAU);
+        // DXF/acadrust Arc is always counter-clockwise from start_rad to end_rad.
+        let (start_rad, end_rad) = if sweep > 0.0 { (a0, a1) } else { (a1, a0) };
+        return Some(RawGeom::Arc {
+            center: [cx, cy],
+            radius: r,
+            start_rad,
+            end_rad,
+        });
+    }
+
+    None
+}
+
+fn circumcircle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Option<(f64, f64, f64)> {
+    let ax = p1[0];
+    let ay = p1[1];
+    let bx = p2[0];
+    let by = p2[1];
+    let cx = p3[0];
+    let cy = p3[1];
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-9 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ux - ax).hypot(uy - ay);
+    Some((ux, uy, r))
+}
+
+impl Device<'_> for PdfVectorCollector {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+        if self.paths.len() >= MAX_PDF_ENTITIES_PER_PAGE {
+            self.truncated_entities = true;
+            return;
+        }
+        let rgba = paint_rgba(&props.paint);
+        if rgba.is_some_and(|c| c[3] == 0) {
+            return;
+        }
+        let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
+        let is_white = rgb.is_some_and(|c| c[0] >= 245 && c[1] >= 245 && c[2] >= 245);
+
+        let (is_fill_only, lineweight_mm, dashed) = match draw_mode {
+            DrawMode::Invisible => return,
+            DrawMode::Fill(_) => {
+                // Solid-filled architectural walls / symbols: assign 0.50mm paper weight for dark
+                // solid fills so downstream wall/symbol detectors treat filled walls cleanly.
+                let lw = if is_white { None } else { Some(0.50) };
+                (true, lw, false)
+            }
+            DrawMode::Stroke(StrokeProps {
+                line_width,
+                dash_array,
+                ..
+            })
+            | DrawMode::FillAndStroke(
+                _,
+                StrokeProps {
+                    line_width,
+                    dash_array,
+                    ..
+                },
+            ) => {
+                let lw = (*line_width as f64) * affine_mean_scale(props.transform);
+                let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
+                (false, lw_opt, !dash_array.is_empty())
+            }
+        };
+
+        let clip = self.current_clip();
+        let geoms = convert_subpaths(
+            path,
+            props.transform,
+            clip,
+            is_fill_only,
+            is_white,
+            self.page_area_mm2,
+        );
+        for g in geoms {
+            self.push_geom(g, rgb, lineweight_mm, dashed);
+        }
+    }
+
+    fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        let bb = clip_path.path.bounding_box();
+        if bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite() {
+            self.clip_stack.push(bb);
+        } else {
+            self.clip_stack.push(self.page_bbox_mm);
+        }
+    }
+
+    fn pop_clip(&mut self) {
+        self.clip_stack.pop();
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'_>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, '_>,
+        props: DrawProps<'_>,
+        draw_mode: &DrawMode,
+    ) {
+        if matches!(draw_mode, DrawMode::Invisible) {
+            return;
+        }
+        let rgb = paint_rgba(&props.paint).map(|c| [c[0], c[1], c[2]]);
+        let layer = self.current_layer();
+
+        for g in glyph_run.glyphs() {
+            let text_str = match g.as_unicode() {
+                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::String(s)) => s,
+                None => {
+                    let cc = g.char_code();
+                    if (0x20..=0x7E).contains(&cc) {
+                        char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
+                continue;
+            }
+            let full = props.transform * g.transform();
+            let origin = full * Point::ZERO;
+            if !origin.x.is_finite() || !origin.y.is_finite() {
+                continue;
+            }
+            let [a, b, c, d, _, _] = full.as_coeffs();
+            let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
+            let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
+            let height_mm = if sy > 1e-4 { sy } else { sx }.clamp(0.1, 1000.0);
+            let (ux, uy, angle_rad) = if sx > 1e-6 {
+                let ux = (a * UNITS_PER_EM_F64) / sx;
+                let uy = (b * UNITS_PER_EM_F64) / sx;
+                (ux, uy, uy.atan2(ux))
+            } else {
+                (1.0, 0.0, 0.0)
+            };
+            let adv_mm = estimate_glyph_advance_mm(&text_str, height_mm);
+            self.glyphs.push(RawGlyph {
+                text: text_str,
+                x_mm: origin.x,
+                y_mm: origin.y,
+                ux,
+                uy,
+                angle_rad,
+                height_mm,
+                adv_mm,
+                layer: layer.clone(),
+                rgb,
+            });
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {
+        self.raster_images = self.raster_images.saturating_add(1);
+    }
+
+    fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
+        let mut layer_name: Option<String> = None;
+        if tag == b"OC" {
+            if let Some(d) = properties {
+                layer_name = extract_ocg_name(d);
+            }
+        } else if let Some(d) = properties {
+            if let Some(name) = extract_ocg_name(d) {
+                layer_name = Some(name);
+            }
+        }
+        // Fallback: if tag itself matches a property-dict OCG key.
+        if layer_name.is_none() {
+            if let Some(found) = self.prop_ocg_names.get(tag) {
+                layer_name = Some(found.clone());
+            }
+        }
+        self.ocg_stack.push(layer_name);
+    }
+
+    fn end_marked_content(&mut self) {
+        self.ocg_stack.pop();
+    }
+}
+
+fn estimate_glyph_advance_mm(text: &str, height_mm: f64) -> f64 {
+    let sum_ratio: f64 = text
+        .chars()
+        .map(|ch| match ch {
+            'W' | 'M' => 0.92,
+            'w' | 'm' | '@' | '%' => 0.82,
+            'I' | 'i' | 'l' | 'j' | 't' | 'f' | 'r' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => {
+                0.32
+            }
+            'A'..='Z' => 0.70,
+            '0'..='9' => 0.58,
+            ' ' => 0.30,
+            c if c as u32 >= 0x2E80 => 1.00,
+            _ => 0.56,
+        })
+        .sum();
+    (height_mm * sum_ratio).max(0.05)
+}
+
+/// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
+fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<RawTextEntity> = Vec::new();
+    let mut cur_str = String::new();
+    let mut start_x = 0.0_f64;
+    let mut start_y = 0.0_f64;
+    let mut prev_x = 0.0_f64;
+    let mut prev_y = 0.0_f64;
+    let mut prev_adv = 0.0_f64;
+    let mut ux = 1.0_f64;
+    let mut uy = 0.0_f64;
+    let mut angle = 0.0_f64;
+    let mut height = 1.0_f64;
+    let mut layer = String::new();
+    let mut rgb: Option<[u8; 3]> = None;
+    let mut active = false;
+
+    let flush = |out: &mut Vec<RawTextEntity>,
+                 cur_str: &mut String,
+                 start_x: f64,
+                 start_y: f64,
+                 prev_x: f64,
+                 prev_y: f64,
+                 prev_adv: f64,
+                 ux: f64,
+                 uy: f64,
+                 height: f64,
+                 angle: f64,
+                 layer: &str,
+                 rgb: Option<[u8; 3]>| {
+        let trimmed = cur_str.trim();
+        if !trimmed.is_empty() {
+            let end_x = prev_x + ux * prev_adv;
+            let end_y = prev_y + uy * prev_adv;
+            let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
+            let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
+            out.push(RawTextEntity {
+                text: trimmed.to_string(),
+                x_mm: start_x,
+                y_mm: start_y,
+                cx_mm: cx,
+                cy_mm: cy,
+                height_mm: height,
+                angle_rad: angle,
+                layer: layer.to_string(),
+                rgb,
+            });
+        }
+        cur_str.clear();
+    };
+
+    for g in glyphs {
+        if active {
+            let dx = g.x_mm - prev_x;
+            let dy = g.y_mm - prev_y;
+            let along = dx * ux + dy * uy;
+            let perp = (-dx * uy + dy * ux).abs();
+            let mut da = (g.angle_rad - angle).abs();
+            if da > PI {
+                da = TAU - da;
+            }
+            let h_ratio = (g.height_mm / height.max(1e-6)).max(height / g.height_mm.max(1e-6));
+            let same_line = da <= 0.12
+                && h_ratio <= 1.35
+                && perp <= height * 0.40
+                && along >= -height * 0.20
+                && along <= height * 2.2
+                && g.layer == layer;
+            if same_line {
+                // Insert a single space if there is a clear inter-word gap beyond glyph advance.
+                let gap = along - prev_adv;
+                let is_space = g.text.chars().all(|c| c.is_whitespace());
+                if !is_space
+                    && gap > height * 0.36
+                    && !cur_str.ends_with(' ')
+                    && !cur_str.is_empty()
+                {
+                    cur_str.push(' ');
+                }
+                cur_str.push_str(&g.text);
+                prev_x = g.x_mm;
+                prev_y = g.y_mm;
+                prev_adv = g.adv_mm;
+                continue;
+            }
+            flush(
+                &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
+                angle, &layer, rgb,
+            );
+        }
+
+        if g.text.chars().all(|c| c.is_whitespace()) {
+            active = false;
+            continue;
+        }
+        active = true;
+        cur_str.push_str(&g.text);
+        start_x = g.x_mm;
+        start_y = g.y_mm;
+        prev_x = g.x_mm;
+        prev_y = g.y_mm;
+        prev_adv = g.adv_mm;
+        ux = g.ux;
+        uy = g.uy;
+        angle = g.angle_rad;
+        height = g.height_mm;
+        layer = g.layer.clone();
+        rgb = g.rgb;
+    }
+
+    if active {
+        flush(
+            &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
+            angle, &layer, rgb,
+        );
+    }
+    out
+}
+
+fn mm_to_lineweight(mm: f64) -> LineWeight {
+    let hundredths = (mm * 100.0).round() as i16;
+    const TABLE: &[i16] = &[
+        0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158,
+        200, 211,
+    ];
+    let best = TABLE
+        .iter()
+        .copied()
+        .min_by_key(|v| (v - hundredths).abs())
+        .unwrap_or(25);
+    LineWeight::Value(best)
+}
+
+fn apply_common_style(
+    entity: &mut EntityType,
+    layer: &str,
+    rgb: Option<[u8; 3]>,
+    lineweight_mm: Option<f64>,
+    dashed: bool,
+) {
+    let c = entity.common_mut();
+    c.layer = layer.to_string();
+    if let Some([r, g, b]) = rgb {
+        c.color = Color::from_rgb(r, g, b);
+    }
+    if let Some(lw_mm) = lineweight_mm {
+        c.line_weight = mm_to_lineweight(lw_mm);
+    }
+    if dashed {
+        c.linetype = "DASHED".to_string();
+    }
+}
+
+fn parse_pdf_header_version(bytes: &[u8]) -> Option<String> {
+    let head = bytes.get(..bytes.len().min(1024))?;
+    let idx = head.windows(5).position(|w| w == b"%PDF-")?;
+    let rest = &head[idx + 5..];
+    let ver: String = rest
+        .iter()
+        .copied()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .map(char::from)
+        .collect();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(format!("PDF-{ver}"))
+    }
+}
+
+fn read_page_user_unit(page: &Page<'_>) -> f64 {
+    let uu = page.raw().get::<f64>(b"UserUnit").unwrap_or(1.0);
+    if uu.is_finite() && uu > 0.0 && uu <= 75_000.0 {
+        uu
+    } else {
+        1.0
+    }
+}
+
+/// Load a vector PDF file via `hayro-interpret` and project it into an in-memory `CadDocument`.
+pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| CadError::runtime(format!("Failed to read PDF {}: {e}", path.display())))?;
+    if bytes.is_empty() {
+        return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+    let pdf_version = parse_pdf_header_version(&bytes);
+    if pdf_version.is_none() {
+        return Err(CadError::parse_error(
+            "Invalid PDF header (expected %PDF-x.y signature)",
+        ));
+    }
+
+    let pdf = Pdf::new(Arc::new(bytes))
+        .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
+    let pages = pdf.pages();
+    let total_pages = pages.len();
+    if total_pages == 0 {
+        return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+
+    let truncated_pages = total_pages > MAX_PDF_PAGES;
+    let process_pages = total_pages.min(MAX_PDF_PAGES);
+    let cache = InterpreterCache::new();
+    let settings = InterpreterSettings::default();
+
+    let mut doc = CadDocument::new();
+    // PDFs carry embedded/standard PDF fonts rather than AutoCAD SHX files; clear the
+    // default `txt` SHX filename on `Standard` so PDFs do not emit bogus `missing_shx_fonts`.
+    if let Some(std_style) = doc.text_styles.get_mut("Standard") {
+        std_style.font_file.clear();
+        std_style.big_font_file.clear();
+    }
+    let mut has_dashed = false;
+    let mut known_layers: HashSet<String> = HashSet::new();
+    known_layers.insert("0".to_string());
+
+    let mut total_vectors = 0usize;
+    let mut total_texts = 0usize;
+    let mut total_rasters = 0usize;
+    let mut truncated_entities = false;
+    let mut primary_scale = PdfScaleResolution {
+        ratio: None,
+        is_nts: false,
+        source: "uncalibrated",
+    };
+
+    for (page_idx, page) in pages.iter().take(process_pages).enumerate() {
+        let user_unit = read_page_user_unit(page);
+        let pt_to_mm = PT_TO_MM * user_unit;
+        let (w_pt, h_pt) = page.render_dimensions();
+        let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+        let init_aff =
+            Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
+
+        let mut context = Context::new(init_aff, page_bbox_mm, &cache, pdf.xref(), settings.clone());
+        let mut collector = PdfVectorCollector::new(page_bbox_mm, page);
+        interpret_page(page, &mut context, &mut collector);
+
+        let texts = merge_glyphs_into_texts(&collector.glyphs);
+        let scale_inputs: Vec<PdfScaleText<'_>> = texts
+            .iter()
+            .map(|t| PdfScaleText {
+                text: t.text.as_str(),
+                cx_mm: t.cx_mm,
+                cy_mm: t.cy_mm,
+                height_mm: t.height_mm,
+            })
+            .collect();
+        let page_scale = resolve_pdf_paper_scale(&scale_inputs);
+        if page_idx == 0 {
+            primary_scale = page_scale.clone();
+        }
+        let coord_scale = page_scale.ratio.unwrap_or(1.0);
+
+        total_vectors = total_vectors.saturating_add(collector.paths.len());
+        total_texts = total_texts.saturating_add(texts.len());
+        total_rasters = total_rasters.saturating_add(collector.raster_images);
+        truncated_entities |= collector.truncated_entities;
+
+        let layout_name = if page_idx == 0 {
+            None
+        } else {
+            let name = format!("Page {}", page_idx + 1);
+            let _ = doc.add_layout(&name);
+            Some(name)
+        };
+
+        let add_ent = |doc: &mut CadDocument, ent: EntityType| {
+            if let Some(ref lname) = layout_name {
+                let _ = doc.add_entity_to_layout(ent, lname);
+            } else {
+                let _ = doc.add_entity(ent);
+            }
+        };
+
+        for rp in collector.paths {
+            if known_layers.insert(rp.layer.clone()) {
+                let _ = doc.layers.add(Layer::new(rp.layer.clone()));
+            }
+            if rp.dashed {
+                has_dashed = true;
+            }
+            let mut ent = match rp.geom {
+                RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
+                    Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
+                    Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
+                )),
+                RawGeom::Polyline { pts, closed } => {
+                    let mut poly = LwPolyline::from_points(
+                        pts.into_iter()
+                            .map(|pt| Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale))
+                            .collect(),
+                    );
+                    poly.is_closed = closed;
+                    EntityType::LwPolyline(poly)
+                }
+                RawGeom::Circle { center, radius } => EntityType::Circle(
+                    CadCircle::from_center_radius(
+                        Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                        radius * coord_scale,
+                    ),
+                ),
+                RawGeom::Arc {
+                    center,
+                    radius,
+                    start_rad,
+                    end_rad,
+                } => EntityType::Arc(CadArc::from_center_radius_angles(
+                    Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                    radius * coord_scale,
+                    start_rad,
+                    end_rad,
+                )),
+            };
+            apply_common_style(&mut ent, &rp.layer, rp.rgb, rp.lineweight_mm, rp.dashed);
+            add_ent(&mut doc, ent);
+        }
+
+        for rt in texts {
+            if known_layers.insert(rt.layer.clone()) {
+                let _ = doc.layers.add(Layer::new(rt.layer.clone()));
+            }
+            let h = (rt.height_mm * coord_scale).max(1e-3);
+            let t = CadText::with_value(
+                rt.text,
+                Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
+            )
+            .with_height(h)
+            .with_rotation(rt.angle_rad.rem_euclid(TAU));
+            let mut ent = EntityType::Text(t);
+            apply_common_style(&mut ent, &rt.layer, rt.rgb, None, false);
+            add_ent(&mut doc, ent);
+        }
+    }
+
+    if has_dashed && !doc.line_types.contains("DASHED") {
+        let _ = doc.line_types.add(LineType::dashed());
+    }
+
+    let is_raster_only = total_vectors == 0 && total_texts == 0 && total_rasters > 0;
+    // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
+    // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
+    doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
+        4 // Millimeters
+    } else {
+        0 // Unitless
+    };
+
+    Ok(PdfIngestOutcome {
+        doc,
+        pdf_version,
+        page_count: total_pages,
+        vector_entities: total_vectors,
+        text_entities: total_texts,
+        raster_images: total_rasters,
+        is_raster_only,
+        scale_ratio: primary_scale.ratio,
+        scale_source: primary_scale.source,
+        is_nts: primary_scale.is_nts,
+        truncated_pages,
+        truncated_entities,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Build a minimal valid PDF 1.4 document with standard Type1 Helvetica font, optional
+    /// `/Rotate`, optional `/OC` OCG layer property, and optional 1x1 raster `/Image` XObject.
+    fn build_minimal_pdf(
+        width_pt: f64,
+        height_pt: f64,
+        rotate_deg: i32,
+        stream: &str,
+        ocg_layer: Option<&str>,
+        with_image: bool,
+    ) -> Vec<u8> {
+        let mut objs: Vec<String> = Vec::new();
+        // 1: Catalog
+        objs.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+        // 2: Pages
+        objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string());
+        // 3: Page (placeholder, filled below)
+        objs.push(String::new());
+        // 4: Font F1 (Helvetica)
+        objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+        // 5: Content stream
+        objs.push(format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            stream.len(),
+            stream
+        ));
+
+        let mut res_extra = String::new();
+        if let Some(layer_name) = ocg_layer {
+            let id = objs.len() + 1;
+            objs.push(format!("<< /Type /OCG /Name ({layer_name}) >>"));
+            res_extra.push_str(&format!(" /Properties << /L1 {id} 0 R >>"));
+        }
+        if with_image {
+            let id = objs.len() + 1;
+            objs.push(
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream"
+                    .to_string(),
+            );
+            res_extra.push_str(&format!(" /XObject << /Im0 {id} 0 R >>"));
+        }
+
+        let rot_entry = if rotate_deg != 0 {
+            format!(" /Rotate {rotate_deg}")
+        } else {
+            String::new()
+        };
+        objs[2] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width_pt:.2} {height_pt:.2}]{rot_entry} /Resources << /Font << /F1 4 0 R >>{res_extra} >> /Contents 5 0 R >>"
+        );
+
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets: Vec<usize> = vec![0];
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{}\nendobj", idx + 1, body);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}", objs.len() + 1);
+        let _ = writeln!(buf, "0000000000 65535 f ");
+        for off in offsets.iter().skip(1) {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
+            objs.len() + 1,
+            xref_pos
+        );
+        buf
+    }
+
+    fn mm_to_pt(mm: f64) -> f64 {
+        mm / PT_TO_MM
+    }
+
+    #[test]
+    fn pdf_ingest_metric_1_to_100_calibrates_and_extracts_exact_room() {
+        // Draw a 5m x 4m room at SCALE 1:100 (50mm x 40mm on paper) with 2mm (200mm real)
+        // filled walls and a 9mm (900mm real) doorway opening in the bottom wall.
+        let r = |x0: f64, y0: f64, w: f64, h: f64| {
+            format!(
+                "{:.4} {:.4} {:.4} {:.4} re f\n",
+                mm_to_pt(x0),
+                mm_to_pt(y0),
+                mm_to_pt(w),
+                mm_to_pt(h)
+            )
+        };
+        let mut s = String::from("0 0 0 rg\n");
+        // Bottom wall split by 9mm doorway at x=120..129
+        s.push_str(&r(100.0, 100.0, 20.0, 2.0));
+        s.push_str(&r(129.0, 100.0, 25.0, 2.0));
+        // Top wall (interior y=102..142 -> 40mm = 4.0m)
+        s.push_str(&r(100.0, 142.0, 54.0, 2.0));
+        // Left & right walls (interior x=102..152 -> 50mm = 5.0m)
+        s.push_str(&r(100.0, 100.0, 2.0, 44.0));
+        s.push_str(&r(152.0, 100.0, 2.0, 44.0));
+        // Room label + scale note
+        s.push_str(&format!(
+            "BT /F1 10 Tf {:.2} {:.2} Td (OFFICE) Tj ET\n",
+            mm_to_pt(120.0),
+            mm_to_pt(120.0)
+        ));
+        s.push_str(&format!(
+            "BT /F1 9 Tf {:.2} {:.2} Td (SCALE 1:100 @ A1) Tj ET\n",
+            mm_to_pt(20.0),
+            mm_to_pt(20.0)
+        ));
+
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metric_room.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document(&path).expect("load metric PDF");
+        assert!(!out.is_raster_only);
+        assert_eq!(out.scale_ratio, Some(100.0));
+        assert_eq!(out.scale_source, "printed_scale");
+        assert_eq!(out.doc.header.insertion_units, 4);
+
+        let rooms = crate::domains::aec_rooms::extract_virtual_rooms_rs(
+            path.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+        )
+        .expect("extract rooms");
+        assert_eq!(rooms.virtual_rooms.len(), 1, "rooms={:?}", rooms.virtual_rooms);
+        let area = rooms.virtual_rooms[0].area_m2.expect("area_m2");
+        assert!((area - 20.0).abs() < 0.05, "expected 20.0 m2, got {area}");
+        assert!(rooms.virtual_rooms[0].labels.iter().any(|l| l == "OFFICE"));
+    }
+
+    #[test]
+    fn pdf_ingest_imperial_rotated_and_ocg_layer_preserved() {
+        let stream = format!(
+            "/OC /L1 BDC\n0 0 0 RG 1 w {:.2} {:.2} m {:.2} {:.2} l S\nEMC\n\
+             BT /F1 9 Tf {:.2} {:.2} Td (SCALE: 1/8\" = 1'-0\") Tj ET\n",
+            mm_to_pt(10.0),
+            mm_to_pt(10.0),
+            mm_to_pt(50.0),
+            mm_to_pt(10.0),
+            mm_to_pt(20.0),
+            mm_to_pt(30.0)
+        );
+        let pdf_bytes = build_minimal_pdf(
+            mm_to_pt(200.0),
+            mm_to_pt(150.0),
+            90,
+            &stream,
+            Some("A-WALL"),
+            false,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imperial_ocg.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document(&path).expect("load imperial PDF");
+        let texts: Vec<String> = out
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out.scale_ratio, Some(96.0), "texts={texts:?}");
+        assert_eq!(out.doc.header.insertion_units, 4);
+        assert!(
+            out.doc.entities().any(|e| e.common().layer == "A-WALL"),
+            "expected OCG layer A-WALL to be preserved"
+        );
+    }
+
+    #[test]
+    fn pdf_ingest_graphic_scale_bar_only_resolves_1_to_200() {
+        // 0..5..10 METRES with 25mm per 5m -> 1:200
+        let stream = format!(
+            "0 0 0 RG 0.8 w {:.2} {:.2} m {:.2} {:.2} l S\n\
+             BT /F1 8 Tf {:.2} {:.2} Td (0) Tj ET\n\
+             BT /F1 8 Tf {:.2} {:.2} Td (5) Tj ET\n\
+             BT /F1 8 Tf {:.2} {:.2} Td (10) Tj ET\n\
+             BT /F1 8 Tf {:.2} {:.2} Td (METRES) Tj ET\n\
+             BT /F1 9 Tf {:.2} {:.2} Td (SEE GRAPHIC SCALE) Tj ET\n",
+            mm_to_pt(20.0),
+            mm_to_pt(30.0),
+            mm_to_pt(70.0),
+            mm_to_pt(30.0),
+            mm_to_pt(20.0),
+            mm_to_pt(34.0),
+            mm_to_pt(45.0),
+            mm_to_pt(34.0),
+            mm_to_pt(70.0),
+            mm_to_pt(34.0),
+            mm_to_pt(42.0),
+            mm_to_pt(24.0),
+            mm_to_pt(20.0),
+            mm_to_pt(10.0),
+        );
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(150.0), mm_to_pt(100.0), 0, &stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scale_bar.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document(&path).expect("load scale bar PDF");
+        assert_eq!(out.scale_ratio, Some(200.0));
+        assert_eq!(out.scale_source, "graphic_scale_bar");
+        assert_eq!(out.doc.header.insertion_units, 4);
+    }
+
+    #[test]
+    fn pdf_ingest_nts_and_raster_only_fail_closed_and_annotate_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Explicit NTS PDF must stay uncalibrated (insertion_units=0, is_nts=true).
+        let nts_stream = format!(
+            "0 0 0 RG 1 w {:.2} {:.2} {:.2} {:.2} re S\n\
+             BT /F1 10 Tf {:.2} {:.2} Td (SCALE: NTS) Tj ET\n",
+            mm_to_pt(20.0),
+            mm_to_pt(20.0),
+            mm_to_pt(40.0),
+            mm_to_pt(30.0),
+            mm_to_pt(20.0),
+            mm_to_pt(10.0)
+        );
+        let nts_path = dir.path().join("nts.pdf");
+        std::fs::write(
+            &nts_path,
+            build_minimal_pdf(mm_to_pt(120.0), mm_to_pt(100.0), 0, &nts_stream, None, false),
+        )
+        .unwrap();
+        let nts_out = load_pdf_as_cad_document(&nts_path).expect("load NTS PDF");
+        assert!(nts_out.is_nts);
+        assert_eq!(nts_out.scale_ratio, None);
+        assert_eq!(nts_out.doc.header.insertion_units, 0);
+
+        // 2. Raster-only scanned PDF must flag is_raster_only=true and insertion_units=0.
+        let raster_stream = "q 100 0 0 100 10 10 cm /Im0 Do Q\n";
+        let raster_path = dir.path().join("scan.pdf");
+        std::fs::write(
+            &raster_path,
+            build_minimal_pdf(200.0, 200.0, 0, raster_stream, None, true),
+        )
+        .unwrap();
+        let raster_out = load_pdf_as_cad_document(&raster_path).expect("load raster PDF");
+        assert!(raster_out.is_raster_only);
+        assert_eq!(raster_out.raster_images, 1);
+        assert_eq!(raster_out.doc.header.insertion_units, 0);
+
+        // 3. Writeback (annotate) must reject PDF input as read-only UNSUPPORTED_FORMAT.
+        let out_dxf = dir.path().join("out.dxf");
+        let err = crate::health_annotate::annotate_review_dxf_typed(
+            nts_path.to_str().unwrap(),
+            out_dxf.to_str().unwrap(),
+            &[],
+            &crate::health_annotate::AnnotateReviewOpts::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), crate::CadErrorCode::UnsupportedFormat);
+    }
+}

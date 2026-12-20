@@ -39,9 +39,9 @@ const DOOR_IMPLAUSIBLE_HEADER_M: f64 = 2.5;
 
 /// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
 const PREFERRED_SCALE_DENOMS: &[f64] = &[
-    1.0, 2.0, 5.0, 10.0, 12.0, 20.0, 24.0, 25.0, 48.0, 50.0, 75.0, 96.0, 100.0, 120.0, 150.0,
-    192.0, 200.0, 240.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 2000.0,
-    2500.0, 5000.0,
+    1.0, 2.0, 4.0, 5.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 25.0, 48.0, 50.0, 64.0, 75.0, 96.0,
+    100.0, 120.0, 128.0, 150.0, 192.0, 200.0, 240.0, 250.0, 300.0, 360.0, 400.0, 480.0, 500.0,
+    600.0, 750.0, 1000.0, 1200.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0,
 ];
 
 #[derive(Debug, Clone)]
@@ -90,12 +90,14 @@ struct StandaloneUnitToken {
 
 fn unit_str_to_m(u: &str) -> Option<f64> {
     match u.trim().to_ascii_lowercase().as_str() {
-        "mm" | "毫米" => Some(1e-3),
-        "cm" | "厘米" => Some(1e-2),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" | "毫米" => Some(1e-3),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" | "厘米" => Some(1e-2),
         "dm" | "分米" => Some(1e-1),
-        "m" | "米" => Some(1.0),
-        "km" | "千米" | "公里" => Some(1000.0),
-        "ft" | "feet" | "'" => Some(0.3048),
+        "m" | "meter" | "meters" | "metre" | "metres" | "米" => Some(1.0),
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "千米" | "公里" => {
+            Some(1000.0)
+        }
+        "ft" | "foot" | "feet" | "'" => Some(0.3048),
         "in" | "inch" | "inches" | "\"" => Some(0.0254),
         _ => None,
     }
@@ -164,19 +166,62 @@ fn parse_nts_cue(raw: &str) -> bool {
 
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
     static RATIO_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RATIO_RE
+    if let Some(re) = RATIO_RE
         .get_or_init(|| Regex::new(r"(?:^|[^0-9])1\s*[:：]\s*(\d{1,5})(?:[^0-9]|$)").ok())
         .as_ref()
-    else {
-        return;
-    };
-    for caps in re.captures_iter(raw) {
-        if let Some(m) = caps.get(1) {
-            if let Ok(denom) = m.as_str().parse::<f64>() {
-                if PREFERRED_SCALE_DENOMS
+    {
+        for caps in re.captures_iter(raw) {
+            if let Some(m) = caps.get(1) {
+                if let Ok(denom) = m.as_str().parse::<f64>() {
+                    if PREFERRED_SCALE_DENOMS
+                        .iter()
+                        .any(|&p| (denom - p).abs() <= 1e-6)
+                    {
+                        out.push(denom);
+                    }
+                }
+            }
+        }
+    }
+
+    // Imperial architectural (`1/8" = 1'-0"`, `1-1/2" = 1'-0"`, `3" = 1'-0"`) and
+    // engineering (`1" = 20'`, `1" = 100'-0"`) printed scale notations.
+    static IMPERIAL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = IMPERIAL_RE
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?i)(?:(\d+)\s*[- ]\s*)?(\d+)(?:\s*/\s*(\d+))?\s*(?:"|''|\u{201D}|\u{2033}|in\.?)\s*=\s*(\d+(?:\.\d+)?)\s*(?:'|\u{2019}|\u{2032}|ft\.?)(?:\s*-\s*0(?:\s*(?:"|''|\u{201D}|\u{2033}|in\.?))?)?"#,
+            )
+            .ok()
+        })
+        .as_ref()
+    {
+        for caps in re.captures_iter(raw) {
+            let whole = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let num: f64 = match caps.get(2).and_then(|m| m.as_str().parse::<f64>().ok()) {
+                Some(v) if v > 0.0 => v,
+                _ => continue,
+            };
+            let inches_on_paper = match caps.get(3).and_then(|m| m.as_str().parse::<f64>().ok()) {
+                Some(den) if den > 0.0 => whole + num / den,
+                None => whole + num,
+                _ => continue,
+            };
+            let feet_real: f64 = match caps.get(4).and_then(|m| m.as_str().parse::<f64>().ok()) {
+                Some(v) if v > 0.0 => v,
+                _ => continue,
+            };
+            let denom = (feet_real * 12.0) / inches_on_paper;
+            if denom.is_finite() && denom >= 1.0 && denom <= 10_000.0 {
+                if let Some(&snapped) = PREFERRED_SCALE_DENOMS
                     .iter()
-                    .any(|&p| (denom - p).abs() <= 1e-6)
+                    .find(|&&p| (denom - p).abs() / p <= 1e-4)
                 {
+                    out.push(snapped);
+                } else {
                     out.push(denom);
                 }
             }
@@ -275,12 +320,22 @@ fn detect_graphic_scale_bar(
                         continue;
                     };
                     if units.is_empty() {
-                        let reach = (last.height.abs() * 4.0).max(
-                            (if horizontal { last.cx - row[start].cx } else { last.cy - row[start].cy })
-                                * 0.25,
-                        );
+                        let first = row[start];
+                        let bar_span = (last.cx - first.cx).hypot(last.cy - first.cy);
+                        let reach = (last.height.abs() * 4.5).max(bar_span * 0.25);
+                        let dx = last.cx - first.cx;
+                        let dy = last.cy - first.cy;
+                        let len2 = dx * dx + dy * dy;
                         for ut in unit_tokens {
-                            let d = (ut.cx - last.cx).hypot(ut.cy - last.cy);
+                            let t = if len2 > 1e-12 {
+                                (((ut.cx - first.cx) * dx + (ut.cy - first.cy) * dy) / len2)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let px = first.cx + t * dx;
+                            let py = first.cy + t * dy;
+                            let d = (ut.cx - px).hypot(ut.cy - py);
                             if d <= reach {
                                 units.push(ut.unit_to_m);
                                 break;
@@ -840,7 +895,10 @@ pub(crate) fn resolve_m_per_cad_with_scene_evidence(
     // Rule 4: Graphic scale bar fallback when zero associative dimensions exist (`CN-DWG-03`).
     if resolved.is_none() && reason.as_deref() == Some("no_calibrating_dimensions") {
         if let Some(ref bar) = evidence.graphic_scale_bar {
-            let m_per_cad = round_sig12(bar.m_per_cad);
+            let m_per_cad = match header_to_m {
+                Some(hm) if hm > 0.0 && (bar.m_per_cad - hm).abs() / hm <= 0.015 => hm,
+                _ => round_sig12(bar.m_per_cad),
+            };
             resolved = Some(m_per_cad);
             cal_opt = Some(CalibratedScale {
                 value: round_sig12(bar.m_per_cad / header_to_m.unwrap_or(1.0)),
@@ -872,6 +930,120 @@ pub(crate) fn resolve_m_per_cad_with_scene_evidence(
     }
 
     (resolved, cal_opt, source, reason, emit_warn)
+}
+
+/// Text token in PDF paper-millimetre coordinates used for unified sheet scale calibration.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PdfScaleText<'a> {
+    pub text: &'a str,
+    pub cx_mm: f64,
+    pub cy_mm: f64,
+    pub height_mm: f64,
+}
+
+/// Result of calibrating a vector PDF sheet from paper millimetres to real-world millimetres.
+#[derive(Debug, Clone)]
+pub(crate) struct PdfScaleResolution {
+    /// Scale denominator `N` in `1:N` (real-world mm per paper mm). `None` when uncalibrated or NTS.
+    pub ratio: Option<f64>,
+    pub is_nts: bool,
+    pub source: &'static str,
+}
+
+/// Resolve the physical scale ratio (`1:N`, real-world mm per paper mm) of a vector PDF sheet
+/// using the exact same graphic-scale-bar, NTS abstention, and printed-ratio primitives as DWG/DXF.
+pub(crate) fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution {
+    let mut is_nts = false;
+    let mut ticks: Vec<ScaleTickToken> = Vec::new();
+    let mut unit_tokens: Vec<StandaloneUnitToken> = Vec::new();
+    let mut tagged_ratios: Vec<f64> = Vec::new();
+    let mut all_ratios: Vec<f64> = Vec::new();
+
+    for t in texts {
+        let s = t.text.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if parse_nts_cue(s) {
+            is_nts = true;
+        }
+        if let Some((val, unit_to_m)) = parse_scale_tick_token(s) {
+            ticks.push(ScaleTickToken {
+                value: val,
+                unit_to_m,
+                cx: t.cx_mm,
+                cy: t.cy_mm,
+                height: t.height_mm.max(0.5),
+            });
+        } else if let Some(u_m) = unit_str_to_m(s) {
+            unit_tokens.push(StandaloneUnitToken {
+                unit_to_m: u_m,
+                cx: t.cx_mm,
+                cy: t.cy_mm,
+            });
+        }
+        let before = all_ratios.len();
+        extract_printed_scale_ratios(s, &mut all_ratios);
+        if all_ratios.len() > before {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("scale") || s.contains("比例") {
+                tagged_ratios.extend_from_slice(&all_ratios[before..]);
+            }
+        }
+    }
+
+    // Priority 1: Direct geometric witness on the sheet — graphic scale bar (`0 — 5 — 10 METRES`).
+    if let Some(bar) = detect_graphic_scale_bar(&ticks, &unit_tokens) {
+        let raw_ratio = bar.m_per_cad * 1000.0;
+        if raw_ratio.is_finite() && raw_ratio >= 0.5 && raw_ratio <= 100_000.0 {
+            let ratio = PREFERRED_SCALE_DENOMS
+                .iter()
+                .copied()
+                .find(|&p| (raw_ratio - p).abs() / p <= 0.02)
+                .unwrap_or_else(|| round_sig12(raw_ratio));
+            return PdfScaleResolution {
+                ratio: Some(ratio),
+                is_nts: false,
+                source: "graphic_scale_bar",
+            };
+        }
+    }
+
+    // Priority 2: Explicit NTS / NOT TO SCALE fails closed with zero hallucination.
+    if is_nts {
+        return PdfScaleResolution {
+            ratio: None,
+            is_nts: true,
+            source: "nts_abstained",
+        };
+    }
+
+    // Priority 3: Printed scale ratio (`SCALE 1:100`, `SCALE: 1/8" = 1'-0"`).
+    // Prefer explicitly scale-tagged lines; require unambiguous agreement (within 2%).
+    let pick_consensus = |ratios: &[f64]| -> Option<f64> {
+        let &first = ratios.first()?;
+        if ratios
+            .iter()
+            .all(|&r| (r - first).abs() / first.max(1e-9) <= 0.02)
+        {
+            Some(first)
+        } else {
+            None
+        }
+    };
+    if let Some(r) = pick_consensus(&tagged_ratios).or_else(|| pick_consensus(&all_ratios)) {
+        return PdfScaleResolution {
+            ratio: Some(r),
+            is_nts: false,
+            source: "printed_scale",
+        };
+    }
+
+    PdfScaleResolution {
+        ratio: None,
+        is_nts: false,
+        source: "uncalibrated",
+    }
 }
 
 #[cfg(test)]
@@ -1217,5 +1389,35 @@ mod tests {
         assert!(m.is_none());
         assert_eq!(src, "uncalibrated");
         assert_eq!(rsn.as_deref(), Some("not_to_scale"));
+    }
+
+    #[test]
+    fn imperial_and_centered_metres_pdf_scales_resolve_and_nts_abstains() {
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios(r#"SCALE: 1/8" = 1'-0""#, &mut ratios);
+        extract_printed_scale_ratios(r#"1/4" = 1'-0""#, &mut ratios);
+        extract_printed_scale_ratios(r#"1" = 20'"#, &mut ratios);
+        assert_eq!(ratios, vec![96.0, 48.0, 240.0]);
+
+        // Graphic scale bar with centered `METRES` label below the bar (25 mm = 5 m -> 1:200).
+        let bar_texts = [
+            PdfScaleText { text: "0", cx_mm: 100.0, cy_mm: 50.0, height_mm: 2.5 },
+            PdfScaleText { text: "5", cx_mm: 125.0, cy_mm: 50.0, height_mm: 2.5 },
+            PdfScaleText { text: "10", cx_mm: 150.0, cy_mm: 50.0, height_mm: 2.5 },
+            PdfScaleText { text: "METRES", cx_mm: 125.0, cy_mm: 43.0, height_mm: 2.5 },
+            PdfScaleText { text: "SEE GRAPHIC SCALE", cx_mm: 100.0, cy_mm: 20.0, height_mm: 3.0 },
+        ];
+        let bar_res = resolve_pdf_paper_scale(&bar_texts);
+        assert_eq!(bar_res.ratio, Some(200.0));
+        assert_eq!(bar_res.source, "graphic_scale_bar");
+
+        // NTS abstains even if stray numbers exist.
+        let nts_texts = [
+            PdfScaleText { text: "SCALE: N.T.S.", cx_mm: 20.0, cy_mm: 10.0, height_mm: 3.0 },
+            PdfScaleText { text: "4800", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 },
+        ];
+        let nts_res = resolve_pdf_paper_scale(&nts_texts);
+        assert!(nts_res.is_nts);
+        assert_eq!(nts_res.ratio, None);
     }
 }

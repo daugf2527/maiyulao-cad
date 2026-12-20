@@ -5817,6 +5817,7 @@ mod tests {
                 invalid_entity_samples: Vec::new(),
                 minsert_clamped_count: 0,
                 dxf_has_geodata_marker: false,
+                ..Default::default()
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),

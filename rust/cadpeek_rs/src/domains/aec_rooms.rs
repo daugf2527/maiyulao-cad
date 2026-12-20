@@ -1320,6 +1320,15 @@ fn extract_rooms_on_layers_with_budget(
                 {
                     continue;
                 }
+                // On unclassified/0-layer drawings, two faces of the same architectural wall share
+                // a pen class; never pair a heavy wall face with a hairline background grid/hatch.
+                if !(si.is_wall_layer && sj.is_wall_layer) {
+                    if let (Some(lwi), Some(lwj)) = (si.lineweight_mm, sj.lineweight_mm) {
+                        if lwi > 0.0 && lwj > 0.0 && lwi.max(lwj) / lwi.min(lwj) > 2.5 {
+                            continue;
+                        }
+                    }
+                }
                 let nj_a = sj.a[0] * n_i[0] + sj.a[1] * n_i[1];
                 let nj_b = sj.b[0] * n_i[0] + sj.b[1] * n_i[1];
                 let nj_off = 0.5 * (nj_a + nj_b);
@@ -1511,9 +1520,55 @@ fn extract_rooms_on_layers_with_budget(
     let mut wall_pairs_detected = 0usize;
     let mut max_detected_wall_thick = 0.0_f64;
 
+    // Pure CAD-property bimodal pen-weight gate for unclassified double-line wall pairs:
+    // when no explicit wall layers are available and confirmed candidate pairs span both heavy
+    // wall pens (`>= 0.30 mm`) and hairline grid/dimension pens (`<= 0.18 mm`, ratio `>= 2.0`),
+    // keep the heavy pen class (`>= 0.55 * max_lw`) if at least 4 heavy wall pairs exist.
+    let heavy_pair_min_lw: Option<f64> = if explicit_wall_count == 0 {
+        let mut min_lw = f64::INFINITY;
+        let mut max_lw = 0.0_f64;
+        let mut heavy_pairs = 0usize;
+        for &(i, j, _, _, _, _, _, _, _) in &primary_pair_cands {
+            if is_comb_hatch[i] || is_comb_hatch[j] {
+                continue;
+            }
+            if let (Some(lwi), Some(lwj)) = (cand_segs[i].lineweight_mm, cand_segs[j].lineweight_mm) {
+                if lwi > 0.0 && lwj > 0.0 {
+                    min_lw = min_lw.min(lwi).min(lwj);
+                    max_lw = max_lw.max(lwi).max(lwj);
+                }
+            }
+        }
+        if max_lw >= 0.30 && min_lw <= 0.18 && max_lw / min_lw.max(1e-6) >= 2.0 {
+            let cut = max_lw * 0.55;
+            for &(i, j, _, _, _, _, _, _, _) in &primary_pair_cands {
+                if is_comb_hatch[i] || is_comb_hatch[j] {
+                    continue;
+                }
+                if cand_segs[i].lineweight_mm.is_some_and(|w| w >= cut)
+                    && cand_segs[j].lineweight_mm.is_some_and(|w| w >= cut)
+                {
+                    heavy_pairs += 1;
+                }
+            }
+            (heavy_pairs >= 4).then_some(cut)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in primary_pair_cands {
         if is_comb_hatch[i] || is_comb_hatch[j] {
             continue;
+        }
+        if let Some(cut) = heavy_pair_min_lw {
+            if cand_segs[i].lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+                || cand_segs[j].lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+            {
+                continue;
+            }
         }
         if let Some(ref allowed) = allowed_geo_wall_layers {
             if !allowed.contains(&cand_segs[i].layer.to_ascii_lowercase()) {
@@ -1636,6 +1691,13 @@ fn extract_rooms_on_layers_with_budget(
         for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in short_pair_cands {
             if is_comb_hatch[i] || is_comb_hatch[j] {
                 continue;
+            }
+            if let Some(cut) = heavy_pair_min_lw {
+                if cand_segs[i].lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+                    || cand_segs[j].lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+                {
+                    continue;
+                }
             }
             if let Some(ref allowed) = allowed_geo_wall_layers {
                 if !allowed.contains(&cand_segs[i].layer.to_ascii_lowercase()) {

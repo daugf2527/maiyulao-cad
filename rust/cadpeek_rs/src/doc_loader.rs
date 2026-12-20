@@ -70,6 +70,15 @@ pub struct ProbeInfo {
     pub minsert_clamped_count: usize,
     /// True when preflight ASCII DXF scan saw a `0 / GEODATA` record (avoids redundant full-file scans).
     pub dxf_has_geodata_marker: bool,
+    /// Vector PDF ingestion metadata (zero/false/None for DWG/DXF inputs).
+    pub pdf_page_count: usize,
+    pub pdf_raster_images: usize,
+    pub pdf_is_raster_only: bool,
+    pub pdf_scale_ratio: Option<f64>,
+    pub pdf_scale_source: Option<&'static str>,
+    pub pdf_is_nts: bool,
+    pub pdf_truncated_pages: bool,
+    pub pdf_truncated_entities: bool,
 }
 
 impl ProbeInfo {
@@ -160,6 +169,16 @@ impl Serialize for ProbeInfo {
             degenerate_entity_samples: &'a [String],
             #[serde(skip_serializing_if = "is_zero_usize")]
             unresolved_block_records: usize,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            pdf_page_count: usize,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            pdf_raster_images: usize,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            pdf_is_raster_only: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pdf_scale_ratio: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pdf_scale_source: Option<&'static str>,
         }
         let clean_invalid = self.clean_invalid_entity_samples();
         let (degen_cnt, unres_cnt) = self.parse_extra_counts();
@@ -185,6 +204,11 @@ impl Serialize for ProbeInfo {
             degenerate_entities_dropped: degen_cnt,
             degenerate_entity_samples: &degen_samples,
             unresolved_block_records: unres_cnt,
+            pdf_page_count: self.pdf_page_count,
+            pdf_raster_images: self.pdf_raster_images,
+            pdf_is_raster_only: self.pdf_is_raster_only,
+            pdf_scale_ratio: self.pdf_scale_ratio,
+            pdf_scale_source: self.pdf_scale_source,
         };
         wire.serialize(serializer)
     }
@@ -1161,9 +1185,35 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
         .as_ref()
         .is_some_and(|pf| pf.saw_geodata);
 
-    let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
+    let _reading = crate::memory_budget::reading(size, ext == "dwg" || ext == "pdf")?;
     let mut preserved_auxiliary_records = None;
+    let mut pdf_meta: Option<(
+        Option<String>,
+        usize,
+        usize,
+        bool,
+        Option<f64>,
+        &'static str,
+        bool,
+        bool,
+        bool,
+    )> = None;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), CadError> {
+        if ext == "pdf" {
+            let outcome = crate::pdf_ingest::load_pdf_as_cad_document(path)?;
+            pdf_meta = Some((
+                outcome.pdf_version,
+                outcome.page_count,
+                outcome.raster_images,
+                outcome.is_raster_only,
+                outcome.scale_ratio,
+                outcome.scale_source,
+                outcome.is_nts,
+                outcome.truncated_pages,
+                outcome.truncated_entities,
+            ));
+            return Ok((outcome.doc, 0, 0, 0));
+        }
         if ext == "dwg" {
             let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
             let opts = acadrust::io::dwg::DwgReadOptions::failsafe()
@@ -1360,8 +1410,24 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                      Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
                 )));
             }
+            let (
+                pdf_ver,
+                pdf_page_count,
+                pdf_raster_images,
+                pdf_is_raster_only,
+                pdf_scale_ratio,
+                pdf_scale_source,
+                pdf_is_nts,
+                pdf_truncated_pages,
+                pdf_truncated_entities,
+            ) = match pdf_meta {
+                Some((v, pc, ri, ro, sr, ss, nts, tp, te)) => {
+                    (v, pc, ri, ro, sr, Some(ss), nts, tp, te)
+                }
+                None => (None, 0, 0, false, None, None, false, false, false),
+            };
             let mut probe = ProbeInfo {
-                version_code: ver,
+                version_code: pdf_ver.or(ver),
                 tianzheng_suspected: tz,
                 tianzheng_markers: markers,
                 file_size_bytes: size,
@@ -1375,6 +1441,14 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                 invalid_entity_samples,
                 minsert_clamped_count,
                 dxf_has_geodata_marker,
+                pdf_page_count,
+                pdf_raster_images,
+                pdf_is_raster_only,
+                pdf_scale_ratio,
+                pdf_scale_source,
+                pdf_is_nts,
+                pdf_truncated_pages,
+                pdf_truncated_entities,
             };
             probe.attach_extra(ProbeExtra {
                 degenerate_entities_dropped,

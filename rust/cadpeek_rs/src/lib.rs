@@ -37,6 +37,7 @@ pub mod json_projection;
 pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
+pub(crate) mod pdf_ingest;
 pub mod project_audit;
 pub mod protocol;
 mod presentation;

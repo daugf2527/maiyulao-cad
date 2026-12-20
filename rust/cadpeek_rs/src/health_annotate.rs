@@ -1379,6 +1379,15 @@ pub fn annotate_review_dxf_typed(
         ));
     }
     let in_p = Path::new(input_path);
+    if in_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return Err(crate::CadError::unsupported_format(
+            "PDF input is read-only; annotate requires .dwg or .dxf",
+        ));
+    }
     let out_p = Path::new(out_dxf_path);
     if same_target_path(in_p, out_p) {
         return Err(crate::CadError::runtime(

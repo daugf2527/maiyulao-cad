@@ -71,21 +71,56 @@ def eval_tier1_sdb(bin_path: str, sdb_dir: Path) -> dict[str, Any]:
     questions = [json.loads(line) for line in q_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     sheets_dir = sdb_dir / "sheets"
     sheet_names = sorted({q["sheet"] for q in questions})
+    has_rooms = binary_supports_rooms(bin_path)
+    has_syms = binary_supports_symbols(bin_path)
 
     sheet_status: dict[str, dict[str, Any]] = {}
     for s in sheet_names:
         pdf_path = sheets_dir / f"{s}.pdf"
-        rc, data, err, dt = run_cli(bin_path, ["measure", str(pdf_path), "--json"], timeout=30)
+        rc_i, ins_raw, err_i, dt_i = run_cli(bin_path, ["inspect", str(pdf_path), "--json"], timeout=30)
+        ins = (ins_raw or {}).get("inspect") if isinstance(ins_raw, dict) and "inspect" in ins_raw else (ins_raw or {})
+        probe = ins.get("probe") or {}
+        is_raster = bool(probe.get("pdf_is_raster_only"))
+        ok = rc_i == 0 and bool(ins.get("ok"))
+        rooms_data: dict[str, Any] = {}
+        syms_data: dict[str, Any] = {}
+        if ok and not is_raster and has_rooms:
+            _, rm, _, _ = run_cli(bin_path, ["measure", str(pdf_path), "--rooms", "--json"], timeout=30)
+            rooms_data = rm or {}
+        if ok and not is_raster and has_syms:
+            _, sy, _, _ = run_cli(bin_path, ["measure", str(pdf_path), "--symbols", "--json"], timeout=30)
+            syms_data = sy or {}
         sheet_status[s] = {
-            "rc": rc,
-            "ok": bool(data and data.get("ok")),
-            "error_code": (data or {}).get("error_code"),
-            "elapsed_s": round(dt, 3),
+            "rc": rc_i,
+            "ok": ok,
+            "is_raster_only": is_raster,
+            "error_code": (ins_raw or {}).get("error_code"),
+            "pdf_scale_ratio": probe.get("pdf_scale_ratio"),
+            "rooms": rooms_data.get("rooms") or [],
+            "symbols": syms_data.get("symbols") or [],
+            "elapsed_s": round(dt_i, 3),
         }
 
-    # Score every question honestly (when PDF is unsupported, answer = None -> abstention)
+    def _find_room(rooms: list[dict[str, Any]], target: str) -> dict[str, Any] | None:
+        t = target.strip().upper()
+        for r in rooms:
+            labels = [str(lb).strip().upper() for lb in (r.get("labels") or [])]
+            if any(lb == t or t in lb for lb in labels):
+                return r
+        return None
+
+    def _find_symbol_group(syms: list[dict[str, Any]], cls_name: str) -> dict[str, Any] | None:
+        t = cls_name.strip().upper()
+        for g in syms:
+            lbl = str(g.get("label") or "").strip().upper()
+            if lbl == t or (t and t in lbl):
+                return g
+        return None
+
+    # Score every question honestly (raster-only sheets abstain -> 0% hallucination)
     by_type: dict[str, dict[str, int]] = {}
     answerable = 0
+    vector_answerable = 0
     answered = 0
     within_2 = 0
     within_5 = 0
@@ -98,27 +133,89 @@ def eval_tier1_sdb(bin_path: str, sdb_dir: Path) -> dict[str, Any]:
         bucket = by_type.setdefault(qtype, {"answerable": 0, "answered": 0, "pass_2": 0, "pass_5": 0, "exact": 0})
         if q["answer"] == "unanswerable":
             unanswerable += 1
-            # Abstaining on unsupported PDF does NOT hallucinate
             continue
         answerable += 1
         bucket["answerable"] += 1
         st = sheet_status.get(q["sheet"], {})
-        if not st.get("ok"):
+        if not st.get("ok") or st.get("is_raster_only"):
             continue
-        # Future hook: once hayro-interpret enables PDF input, evaluate structured answers here.
+        vector_answerable += 1
+
+        prov = q.get("provenance") or {}
+        unit = str(q.get("unit") or "").lower()
+        pred: float | int | None = None
+
+        if qtype == "scale":
+            if st.get("pdf_scale_ratio") is not None:
+                pred = float(st["pdf_scale_ratio"])
+        elif qtype == "area":
+            rm = _find_room(st["rooms"], str(prov.get("room") or ""))
+            if rm and rm.get("area_m2") is not None:
+                area_m2 = float(rm["area_m2"])
+                pred = area_m2 / 0.09290304 if unit == "ft2" else area_m2
+        elif qtype == "perimeter":
+            rm = _find_room(st["rooms"], str(prov.get("room") or ""))
+            if rm and rm.get("perimeter_cad") is not None:
+                perim_m = float(rm["perimeter_cad"]) / 1000.0
+                pred = perim_m / 0.3048 if unit == "ft" else perim_m
+        elif qtype == "count":
+            grp = _find_symbol_group(st["symbols"], str(prov.get("class") or ""))
+            if grp is not None:
+                room_target = prov.get("room")
+                if room_target:
+                    rm = _find_room(st["rooms"], str(room_target))
+                    bb = rm.get("bbox") if rm else None
+                    if bb and len(bb) == 4:
+                        cnt = 0
+                        for inst in grp.get("instances") or []:
+                            pos = inst.get("center") or inst.get("xy") or inst.get("position")
+                            if pos and len(pos) >= 2:
+                                if bb[0] <= pos[0] <= bb[2] and bb[1] <= pos[1] <= bb[3]:
+                                    cnt += 1
+                        pred = cnt
+                else:
+                    pred = int(grp.get("field_count", 0))
+
+        if pred is None:
+            continue
+
         answered += 1
         bucket["answered"] += 1
+        truth = q["answer"]
+        if qtype == "count":
+            if int(pred) == int(truth):
+                exact += 1
+                within_2 += 1
+                within_5 += 1
+                bucket["exact"] += 1
+                bucket["pass_2"] += 1
+                bucket["pass_5"] += 1
+        elif isinstance(truth, (int, float)):
+            err = rel_err(float(pred), float(truth))
+            if err <= 0.02:
+                within_2 += 1
+                bucket["pass_2"] += 1
+            if err <= 0.05:
+                within_5 += 1
+                bucket["pass_5"] += 1
+
+    vector_sheets = sum(1 for v in sheet_status.values() if v["ok"] and not v["is_raster_only"])
+    raster_sheets = sum(1 for v in sheet_status.values() if v["is_raster_only"])
 
     return {
         "skipped": False,
         "dataset": str(sdb_dir.name),
         "sheets_tested": len(sheet_names),
         "sheets_ok": sum(1 for v in sheet_status.values() if v["ok"]),
+        "vector_sheets": vector_sheets,
+        "raster_sheets": raster_sheets,
         "sample_error_code": next((v["error_code"] for v in sheet_status.values() if v["error_code"]), None),
         "answerable": answerable,
+        "vector_answerable": vector_answerable,
         "answered": answered,
         "within_2_pct": round(100.0 * within_2 / max(answerable, 1), 1),
         "within_5_pct": round(100.0 * within_5 / max(answerable, 1), 1),
+        "answered_within_5_pct": round(100.0 * within_5 / max(answered, 1), 1) if answered else 0.0,
         "exact_count": exact,
         "unanswerable": unanswerable,
         "hallucinated": hallucinated,
@@ -635,8 +732,13 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     t1 = report["tier1_sdb"]
     if not t1.get("skipped"):
+        t1_diag = (
+            f"矢量 {t1.get('vector_sheets', 0)} 份已接入（作答命中率 {t1.get('answered_within_5_pct', 0.0)}%）；扫描件 {t1.get('raster_sheets', 0)} 份诚实拒答 (`raster_only_pdf`)"
+            if t1.get("answered", 0) > 0
+            else f"`{t1['sample_error_code']}`（尚无 `hayro` 矢量 PDF 输入）"
+        )
         lines.append(
-            f"| **Tier 1: ScaledDrawingBench** | {t1['sheets_tested']} PDF / {t1['answerable']} 题 | {t1['answered']}/{t1['answerable']} | {t1['within_2_pct']}% | **{t1['within_5_pct']}%** | {t1['hallucinated']}/{t1['unanswerable']} | `{t1['sample_error_code']}`（尚无 `hayro` 矢量 PDF 输入） |"
+            f"| **Tier 1: ScaledDrawingBench** | {t1['sheets_tested']} PDF / {t1['answerable']} 题 | {t1['answered']}/{t1['answerable']} | {t1['within_2_pct']}% | **{t1['within_5_pct']}%** | {t1['hallucinated']}/{t1['unanswerable']} | {t1_diag} |"
         )
 
     t2c = report["tier2_public_dwgs"]["canteen"]
