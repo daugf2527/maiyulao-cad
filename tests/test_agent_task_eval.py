@@ -250,3 +250,45 @@ def test_not_wired_into_ci():
     assert workflows
     for path in workflows:
         assert "agent_task_eval" not in path.read_text(encoding="utf-8"), path.name
+
+
+# --- code_js arm (exp/agent-compiler A/B) -------------------------------------------------
+
+
+def test_code_arm_requires_live_backend(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--arm", "code_js",
+                  "--out", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "--arm code_js requires the claude-cli backend" in capsys.readouterr().err
+
+
+def test_score_run_code_arm_counts_only_code_tools_as_acceptable():
+    parsed = {"tool_calls": ["Read", "Write", "Bash", "WebFetch"], "is_error_calls": 0,
+              "input_tokens": 10, "output_tokens": 5, "final_text": "ANSWER: 1", "result_is_error": False}
+    run = ate.score_run(_task("L4-DEV-001"), parsed, True, 200000, arm=ate.CODE_ARM)
+    assert run["arm"] == "code_js" and run["wrong_tool_calls"] == 1 and run["correct"] is True
+    assert ate.score_run(_task("L4-DEV-001"), parsed, True, 200000)["arm"] == "mcp_core"
+
+
+def test_code_arm_builds_command_without_mcp(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "\n".join(_transcript("L4-DEV-001", 0)) + "\n", "")
+
+    monkeypatch.setenv("MAIYULAO_PROBE", "1")
+    monkeypatch.setattr(ate.subprocess, "run", fake_run)
+    parsed, error = ate.run_claude_code("提示", tmp_path, "/opt/cad", "model-x", 30, None)
+    assert error is None and parsed["final_text"]
+    (argv, kwargs), = calls
+    flag = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+    assert flag("--tools") == "Bash,Read,Write" and flag("--allowedTools") == "Bash(node:*)"
+    assert "--strict-mcp-config" in argv and "--max-budget-usd" not in argv
+    assert json.loads(Path(flag("--mcp-config")).read_text(encoding="utf-8")) == {"mcpServers": {}}
+    assert flag("--append-system-prompt") == ate.CODE_SYSTEM_PROMPT
+    assert all((tmp_path / name).is_file() for name in ate.CODE_API_FILES)
+    assert kwargs["env"]["CAD_AB_BIN"] == str(Path("/opt/cad").resolve())
+    assert not [k for k in kwargs["env"] if k.startswith(("CADPEEK_", "MAIYULAO_"))]
+    assert len(ate.code_api_sha256()) == 64

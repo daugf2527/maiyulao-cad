@@ -4,6 +4,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- Eval only (not shipped, not a release gate): `scripts/eval/agent_ab/` adds a pinned v11.6.0 baseline (`baseline.lock.json`, `fetch_baseline.sh`), `json_parity.py` (strict per-key JSON parity between two binaries; `golden_parity_gate.py` alone also passes v11.2.1 against a v11.6.0 baseline) and a pre-registered decision rule for #244. `scripts/eval/agent_task_eval.py` gains `--arm code_js`, where the agent writes JavaScript against `agent_ab/cad.mjs` instead of calling MCP tools; the default `mcp_core` arm is unchanged.
 - The hidden `loops` and `stats` commands (MCP `cad_loops` and `cad_stats`, except `stats --instances`) now carry `degraded_hints` right after `degraded_reasons`, like the read verbs.
 
 ## [11.6.0] - 2026-12-19
