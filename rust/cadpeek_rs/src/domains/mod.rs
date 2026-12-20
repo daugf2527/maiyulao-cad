@@ -953,7 +953,13 @@ pub fn compute_audit_domain_payload(
             })
         }
         "mcad" => {
-            let mut pmi = mcad::extract_pmi_rs_with_pack(file, layout, auto_rotate, pack)?;
+            let mut pmi = mcad::extract_pmi_rs_with_scene(
+                file,
+                layout,
+                auto_rotate,
+                pack,
+                filter.precomputed_scene.map(std::sync::Arc::as_ref),
+            )?;
             if !layer_set.is_empty() || norm_bbox.is_some() {
                 pmi.gdt_frames.retain(|g| keep_pt_layer(g.xy, &g.layer));
                 pmi.iso286_fits.retain(|f| {

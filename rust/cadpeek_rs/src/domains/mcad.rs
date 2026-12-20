@@ -14,21 +14,18 @@
 //!    Metric/trapezoidal/pipe threads (`M12x1.5-6H`, `Tr32x6`, `G1/2`), chamfers (`C2`, `2×45°`),
 //!    surface roughness (`Ra 1.6`, `Rz 6.3`), and datum feature references.
 
-use crate::domains::arrow_attr::{extract_arrow_attributions_from_doc, AnnotationAttribution};
-use crate::render::load_cached_doc;
-use crate::{
-    build_layer_states, collect_layouts, detect_ucs_deg, layout_entities, resolve_active_layout,
-    rot_xy,
-};
-use acadrust::entities::Dimension;
-use acadrust::{CadDocument, EntityType};
+use crate::domains::arrow_attr::{extract_arrow_attributions_from_scene, AnnotationAttribution};
+use crate::scene_ir::spatial::Representation;
+use crate::scene_ir::NormalizedScene;
+use crate::{collect_layouts, compute_smart_bbox_rs};
+use acadrust::CadDocument;
 use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 // ============================================================================
 // 1. Exact GB/T 1800 / ISO 286-1:2010 Tolerance Band Solver
@@ -821,6 +818,7 @@ struct ExtractedDimInfo {
     dim_kind: &'static str, // "linear" | "diameter" | "radius" | "chamfer" | "angular"
     nominal_mm: Option<f64>,
     shorter_leg_mm: Option<f64>,
+    leg_scale_inv: f64,
     ang_leg1: Option<([f64; 2], [f64; 2])>,
     ang_leg2: Option<([f64; 2], [f64; 2])>,
     explicit_tol: Option<(f64, f64)>, // (upper_dev_mm, lower_dev_mm)
@@ -1318,474 +1316,539 @@ fn suggest_gauge(category: &str, tol_width: Option<f64>, is_hole: Option<bool>) 
     }
 }
 
-/// Extract structured Mechanical PMI (GD&T frames, ISO 286 fits, threads, chamfers, roughness,
-/// proxy symbol decoding, 3-line stroked roughness, GB/T 1804 / ISO 2768 general tolerances,
-/// AS9102/PPAP auto-balloons, and arrow attributions) directly from a `CadDocument`.
-pub fn extract_pmi_from_doc(
-    doc: &CadDocument,
-    file_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-) -> Result<PmiReport, String> {
-    extract_pmi_from_doc_with_pack(doc, file_str, layout_arg, auto_rotate, None)
+#[derive(Default)]
+struct McadLayoutSpace {
+    source_layout: Option<String>,
+    geom_meta: Vec<(&'static str, String, [f64; 2])>,
+    geom_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    leaders: Vec<([f64; 2], [f64; 2])>,
+    raw_gdt: Vec<(String, String, [f64; 2], String, Vec<GdtRow>)>,
+    text_items: Vec<(String, [f64; 2], String, bool, bool)>,
+    stroke_segs: Vec<McadStrokeSeg>,
+    extracted_dims: Vec<ExtractedDimInfo>,
 }
 
-/// Explicit-RulePack variant of [`extract_pmi_from_doc`] (zero TLS dependency).
-pub fn extract_pmi_from_doc_with_pack(
-    doc: &CadDocument,
-    file_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    pack: Option<&cad_plugin_api::RulePack>,
-) -> Result<PmiReport, String> {
-    crate::rule_telemetry::record_hit("mcad.extract_pmi");
-    let layer_states = build_layer_states(doc);
-    let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
-    } else {
-        0.0
+fn scale_context_from_scene(scene: &NormalizedScene) -> cad_kernel::ScaleContext {
+    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(scene.entities.len().min(4096));
+    let mut text_hs: Vec<f64> = Vec::with_capacity(256);
+    for ent in &scene.entities {
+        if ent.occluded_by_wipeout {
+            continue;
+        }
+        if ent.bbox.iter().all(|v| v.is_finite()) {
+            boxes.push((ent.bbox[0], ent.bbox[1], ent.bbox[2], ent.bbox[3]));
+        }
+        if text_hs.len() < 2048
+            && matches!(ent.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB")
+            && ent.height.is_finite()
+            && ent.height.abs() > 1e-6
+        {
+            text_hs.push(ent.height.abs());
+        }
+    }
+    let (sw, sh) = compute_smart_bbox_rs(&boxes)
+        .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
+        .unwrap_or((100.0, 100.0));
+    cad_kernel::ScaleContext::new(
+        sw,
+        sh,
+        &text_hs,
+        scene.units.insunits_code,
+        scene.units.to_mm,
+    )
+}
+
+fn scene_has_top_level_pmi_entities(scene: &NormalizedScene) -> bool {
+    scene.entities.iter().any(|ent| {
+        !ent.occluded_by_wipeout
+            && !scene.space_scales.contains_key(&ent.space)
+            && ent.insert_handle_path.is_empty()
+            && matches!(
+                ent.etype.as_str(),
+                "DIMENSION" | "TOLERANCE" | "MULTILEADER" | "LEADER" | "TEXT" | "MTEXT"
+            )
+    })
+}
+
+fn collect_mcad_space_from_scene(
+    scene: &NormalizedScene,
+    source_layout: Option<String>,
+    skip_viewport_pmi: bool,
+    insunits_code: i16,
+    insunits_to_mm: Option<f64>,
+    proxy_entities_decoded: &mut usize,
+) -> McadLayoutSpace {
+    let mut space = McadLayoutSpace {
+        source_layout: source_layout.clone(),
+        ..Default::default()
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let mut decoded_proxy_keys: HashSet<(usize, u64, Arc<[String]>)> = HashSet::new();
 
-    #[derive(Default)]
-    struct McadLayoutSpace {
-        source_layout: Option<String>,
-        geom_meta: Vec<(&'static str, String, [f64; 2])>,
-        geom_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
-        leaders: Vec<([f64; 2], [f64; 2])>,
-        raw_gdt: Vec<(String, String, [f64; 2], String, Vec<GdtRow>)>,
-        text_items: Vec<(String, [f64; 2], String, bool, bool)>,
-        stroke_segs: Vec<McadStrokeSeg>,
-        extracted_dims: Vec<ExtractedDimInfo>,
-    }
+    for ent in &scene.entities {
+        if ent.occluded_by_wipeout {
+            continue;
+        }
+        let in_viewport = scene.space_scales.contains_key(&ent.space);
+        let vp_scale = scene
+            .space_scales
+            .get(&ent.space)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 1e-12);
+        let leg_scale_inv = vp_scale.map_or(1.0, |s| 1.0 / s);
+        let anchor_xy = ent.points.first().copied().unwrap_or([
+            0.5 * (ent.bbox[0] + ent.bbox[2]),
+            0.5 * (ent.bbox[1] + ent.bbox[3]),
+        ]);
 
-    let mut proxy_entities_decoded: usize = 0;
-
-    let insunits_to_mm = crate::rule_pack_ctx::model_unit_mm(pack, doc.header.insertion_units);
-
-    #[derive(Clone, Copy)]
-    struct McadVisitCtx<'a> {
-        decode_ctx: &'a crate::decode_ctx::DocDecodeCtx,
-        layer_states: &'a std::collections::HashMap<String, crate::LayerState>,
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-        insunits_to_mm: Option<f64>,
-    }
-
-    fn visit_mcad_entity(
-        ctx: &McadVisitCtx<'_>,
-        doc: &CadDocument,
-        e: &EntityType,
-        eff_ly: &str,
-        mat: cad_kernel::KernelMat2D,
-        space: &mut McadLayoutSpace,
-        proxy_entities_decoded: &mut usize,
-    ) {
-        let McadVisitCtx {
-            decode_ctx,
-            layer_states,
-            do_rot,
-            cos_a,
-            sin_a,
-            insunits_to_mm,
-        } = *ctx;
-        let geom_meta = &mut space.geom_meta;
-        let geom_nodes = &mut space.geom_nodes;
-        let leaders = &mut space.leaders;
-        let raw_gdt = &mut space.raw_gdt;
-        let text_items = &mut space.text_items;
-        let stroke_segs = &mut space.stroke_segs;
-        let extracted_dims = &mut space.extracted_dims;
-        let source_layout = space.source_layout.clone();
-        let layer = eff_ly.to_string();
-        let h_hex = format!("{:X}", e.common().handle.value());
-        let xform_raw = |x: f64, y: f64| -> [f64; 2] {
-            let (wx, wy) = mat.apply(x, y);
-            if do_rot {
-                let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
-                [rx, ry]
-            } else {
-                [wx, wy]
+        if ent.representation == Representation::Tolerance || ent.etype == "TOLERANCE" {
+            if skip_viewport_pmi && in_viewport {
+                continue;
             }
-        };
-        let xform = |x: f64, y: f64| -> [f64; 2] {
-            let [rx, ry] = xform_raw(x, y);
-            [rx, ry]
-        };
-        let scale_mag = mat.scale_est().max(1e-9);
+            let raw_str = ent
+                .raw_text
+                .as_deref()
+                .or(ent.text.as_deref())
+                .unwrap_or("");
+            let norm_tol = normalize_gdt_diameter_signs(raw_str);
+            let rows = parse_gdt_tolerance_text(&norm_tol);
+            if !rows.is_empty() {
+                space.raw_gdt.push((
+                    ent.handle_hex.clone(),
+                    ent.layer.clone(),
+                    anchor_xy,
+                    raw_str.to_string(),
+                    rows,
+                ));
+            }
+            continue;
+        }
 
-        match e {
-            EntityType::Tolerance(tol) => {
-                let [wx, wy] = crate::wcs_view::tolerance_anchor_wcs(tol);
-                let xy = xform(wx, wy);
-                let norm_tol = normalize_gdt_diameter_signs(&tol.text);
-                let rows = parse_gdt_tolerance_text(&norm_tol);
-                if !rows.is_empty() {
-                    raw_gdt.push((h_hex, layer, xy, tol.text.clone(), rows));
-                }
+        if ent.representation == Representation::ProxyText {
+            if skip_viewport_pmi && in_viewport {
+                continue;
             }
-            EntityType::Text(t) => {
-                let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
-                if !txt.is_empty() {
-                    let [wx, wy] = crate::wcs_view::text_insertion_wcs(t);
-                    let xy = xform(wx, wy);
-                    let norm_txt = normalize_gdt_diameter_signs(&txt);
-                    let rows = parse_gdt_tolerance_text(&norm_txt);
-                    if !rows.is_empty() {
-                        raw_gdt.push((h_hex, layer.clone(), xy, txt.clone(), rows));
-                    }
-                    text_items.push((txt, xy, layer, false, false));
-                }
-            }
-            EntityType::AttributeEntity(att) => {
-                if !att.flags.invisible {
-                    let txt = decode_ctx.extract_attrib_text(doc, att, "");
-                    if !txt.is_empty() {
-                        let [wx, wy] = crate::wcs_view::attrib_anchor_wcs_2d(att);
-                        let xy = xform(wx, wy);
-                        text_items.push((txt, xy, layer, false, false));
-                    }
-                }
-            }
-            EntityType::MText(m) => {
-                let raw_val = &m.value;
-                let [wx, wy] = crate::wcs_view::mtext_anchor_wcs(m);
-                let xy = xform(wx, wy);
-                let norm_raw = normalize_gdt_diameter_signs(raw_val);
+            decoded_proxy_keys.insert((
+                ent.source_document_id,
+                ent.handle,
+                Arc::clone(&ent.insert_handle_path),
+            ));
+            let display_txt = ent.text.as_deref().map(str::trim).unwrap_or("");
+            let gdt_src = ent.raw_text.as_deref().unwrap_or(display_txt);
+            if !gdt_src.is_empty() {
+                let norm_raw = normalize_gdt_diameter_signs(gdt_src);
                 let rows = parse_gdt_tolerance_text(&norm_raw);
                 if !rows.is_empty() {
-                    raw_gdt.push((h_hex, layer.clone(), xy, raw_val.clone(), rows));
-                }
-                let txt = decode_ctx.strip_mtext(raw_val, "");
-                if !txt.is_empty() {
-                    text_items.push((txt, xy, layer, false, false));
+                    space.raw_gdt.push((
+                        ent.handle_hex.clone(),
+                        ent.layer.clone(),
+                        anchor_xy,
+                        gdt_src.to_string(),
+                        rows,
+                    ));
                 }
             }
-            EntityType::Dimension(d) => {
-                // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
-                // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
-                if layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
-                    return;
+            if !display_txt.is_empty() {
+                space.text_items.push((
+                    display_txt.to_string(),
+                    anchor_xy,
+                    ent.layer.clone(),
+                    true,
+                    true,
+                ));
+            }
+            continue;
+        }
+
+        if ent.representation == Representation::ProxyStroke {
+            if skip_viewport_pmi && in_viewport {
+                continue;
+            }
+            decoded_proxy_keys.insert((
+                ent.source_document_id,
+                ent.handle,
+                Arc::clone(&ent.insert_handle_path),
+            ));
+            for win in ent.points.windows(2) {
+                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-5 {
+                    space.stroke_segs.push(McadStrokeSeg {
+                        a: win[0],
+                        b: win[1],
+                        layer: ent.layer.clone(),
+                        from_proxy: true,
+                    });
                 }
-                let eff = crate::effective_dim(doc, d, scale_mag);
-                let mut txt = crate::resolve_dimension_text(doc, d, scale_mag)
-                    .trim()
-                    .to_string();
-                // Preserve diameter sign if it's a Diameter dimension whose shown text omitted it
-                if matches!(d.as_ref(), Dimension::Diameter(_))
-                    && !txt.is_empty()
-                    && !txt.contains(['Ø', 'Φ', 'ø', 'φ', '∅', '⌀'])
-                    && !txt.contains("%%c")
-                    && !txt.contains("%%C")
-                {
-                    txt = format!("∅{txt}");
-                }
-                let Some([mw_x, mw_y]) = crate::wcs_view::dimension_text_middle_wcs_2d(d.base()) else {
-                    return;
-                };
-                let xy = xform(mw_x, mw_y);
-                if !txt.is_empty() {
-                    text_items.push((txt.clone(), xy, layer.clone(), true, false));
-                }
-                let mut dim_kind = match d.as_ref() {
-                    Dimension::Diameter(_) => "diameter",
-                    Dimension::Radius(_) | Dimension::LargeRadial(_) => "radius",
-                    Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_) => "angular",
-                    _ => "linear",
-                };
-                let chamfer_override_sz = is_chamfer_dim_override(&txt);
-                let is_thread = is_thread_dim_override(&txt);
-                if chamfer_override_sz.is_some() {
-                    dim_kind = "chamfer";
-                }
-                let shorter_leg = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
-                    let scale = insunits_to_mm?;
-                    let l1 = (b[0] - a[0]).hypot(b[1] - a[1]) * scale;
-                    let l2 = (d[0] - c[0]).hypot(d[1] - c[1]) * scale;
-                    (l1 > 1e-6 && l2 > 1e-6).then_some(l1.min(l2))
-                };
-                let (shorter_leg_mm, ang_leg1, ang_leg2) = match d.as_ref() {
-                    Dimension::Angular2Ln(ang) => {
-                        let p1a = xform_raw(ang.first_point.x, ang.first_point.y);
-                        let p1b = xform_raw(ang.second_point.x, ang.second_point.y);
-                        let p2a = xform_raw(ang.angle_vertex.x, ang.angle_vertex.y);
-                        let def_p = if ang.definition_point != acadrust::Vector3::ZERO
-                            || ang.base.definition_point == acadrust::Vector3::ZERO
-                        {
-                            ang.definition_point
-                        } else {
-                            ang.base.definition_point
-                        };
-                        let p2b = xform_raw(def_p.x, def_p.y);
+            }
+            continue;
+        }
+
+        if let Some(ref ml_geom) = ent.multileader {
+            if skip_viewport_pmi && in_viewport {
+                continue;
+            }
+            if let Some(txt) = ent.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let xy = ml_geom
+                    .content_at
+                    .or_else(|| ent.points.last().copied())
+                    .unwrap_or(anchor_xy);
+                space
+                    .text_items
+                    .push((txt.to_string(), xy, ent.layer.clone(), true, false));
+            }
+            continue;
+        }
+
+        if ent.representation == Representation::Leader {
+            if skip_viewport_pmi && in_viewport {
+                continue;
+            }
+            if let (Some(&first), Some(&last)) = (ent.points.first(), ent.points.last()) {
+                space.leaders.push((first, last));
+            }
+            continue;
+        }
+
+        if let Some(ref dim_geom) = ent.dimension {
+            if skip_viewport_pmi && in_viewport {
+                continue;
+            }
+            // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
+            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
+            if ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+                continue;
+            }
+            let cad_kernel::entity_geom::dimension::DimensionGeometry {
+                dimension_type,
+                defpoint1,
+                defpoint2,
+                angle_vertex,
+                defpoint3,
+                text_middle_point,
+                measured_cad,
+                override_text,
+                dimlfac,
+                style_name,
+                ..
+            } = dim_geom.as_ref();
+
+            let Some(xy) = *text_middle_point else {
+                continue;
+            };
+            let mut txt = ent.text.as_deref().unwrap_or("").trim().to_string();
+            // Preserve diameter sign if it's a Diameter dimension whose shown text omitted it
+            if *dimension_type == "diameter"
+                && !txt.is_empty()
+                && !txt.contains(['Ø', 'Φ', 'ø', 'φ', '∅', '⌀'])
+                && !txt.contains("%%c")
+                && !txt.contains("%%C")
+            {
+                txt = format!("∅{txt}");
+            }
+            if !txt.is_empty() {
+                space
+                    .text_items
+                    .push((txt.clone(), xy, ent.layer.clone(), true, false));
+            }
+            let is_angular = matches!(*dimension_type, "angular_2ln" | "angular_3pt");
+            let mut dim_kind = match *dimension_type {
+                "diameter" => "diameter",
+                "radius" | "large_radial" => "radius",
+                "angular_2ln" | "angular_3pt" => "angular",
+                _ => "linear",
+            };
+            let chamfer_override_sz = is_chamfer_dim_override(&txt);
+            let is_thread = is_thread_dim_override(&txt);
+            if chamfer_override_sz.is_some() {
+                dim_kind = "chamfer";
+            }
+            let shorter_leg = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+                let scale = insunits_to_mm?;
+                let l1 = (b[0] - a[0]).hypot(b[1] - a[1]) * leg_scale_inv * scale;
+                let l2 = (d[0] - c[0]).hypot(d[1] - c[1]) * leg_scale_inv * scale;
+                (l1 > 1e-6 && l2 > 1e-6).then_some(l1.min(l2))
+            };
+            let (shorter_leg_mm, ang_leg1, ang_leg2) = match *dimension_type {
+                "angular_2ln" => match (*defpoint1, *defpoint2, *angle_vertex, *defpoint3) {
+                    (Some(p1a), Some(p1b), Some(p2a), Some(p2b)) => {
                         let sl = shorter_leg(p1a, p1b, p2a, p2b);
                         (sl, Some((p1a, p1b)), Some((p2a, p2b)))
                     }
-                    Dimension::Angular3Pt(ang) => {
-                        let v = xform_raw(ang.angle_vertex.x, ang.angle_vertex.y);
-                        let p1 = xform_raw(ang.first_point.x, ang.first_point.y);
-                        let p2 = xform_raw(ang.second_point.x, ang.second_point.y);
+                    _ => (None, None, None),
+                },
+                "angular_3pt" => match (*angle_vertex, *defpoint1, *defpoint2) {
+                    (Some(v), Some(p1), Some(p2)) => {
                         let sl = shorter_leg(v, p1, v, p2);
                         (sl, Some((v, p1)), Some((v, p2)))
                     }
                     _ => (None, None, None),
-                };
-                let is_ezdxf_bogus_lfac = !eff.is_explicit_override
-                    && eff.dimlfac_eff >= 99.9
-                    && eff.measured_cad.is_finite()
-                    && eff.measured_cad > 0.0
-                    && (d.base().style_name.eq_ignore_ascii_case("EZDXF")
-                        || (doc.header.insertion_units == 4
-                            && eff.measured_cad <= 4000.0
-                            && eff.shown_numeric > 4000.0));
-                let nominal_val = if let Some(csz) = chamfer_override_sz {
-                    csz
-                } else if is_ezdxf_bogus_lfac {
-                    eff.measured_cad
-                } else if eff.shown_numeric.is_finite() && eff.shown_numeric > 0.0 {
-                    eff.shown_numeric
+                },
+                _ => (None, None, None),
+            };
+            let raw_measured = measured_cad.unwrap_or(ent.length);
+            let eff_measured_cad = if is_angular {
+                raw_measured
+            } else {
+                raw_measured * leg_scale_inv
+            };
+            let dimlfac_eff = if is_angular {
+                1.0
+            } else {
+                dimlfac.unwrap_or(1.0)
+            };
+            let shown_numeric = if is_angular {
+                eff_measured_cad
+            } else {
+                eff_measured_cad * dimlfac_eff
+            };
+            let is_explicit_override = override_text.as_deref().is_some_and(|ov| {
+                let clean = crate::strip_mtext_formatting_with_font(ov, "");
+                let clean = clean.trim();
+                !clean.is_empty() && !ov.contains("<>") && !clean.contains("<>")
+            });
+            let is_ezdxf_bogus_lfac = !is_explicit_override
+                && dimlfac_eff >= 99.9
+                && eff_measured_cad.is_finite()
+                && eff_measured_cad > 0.0
+                && (style_name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("EZDXF"))
+                    || (insunits_code == 4
+                        && eff_measured_cad <= 4000.0
+                        && shown_numeric > 4000.0));
+            let nominal_val = if let Some(csz) = chamfer_override_sz {
+                csz
+            } else if is_ezdxf_bogus_lfac {
+                eff_measured_cad
+            } else if shown_numeric.is_finite() && shown_numeric > 0.0 {
+                shown_numeric
+            } else {
+                eff_measured_cad
+            };
+            if is_ezdxf_bogus_lfac && (txt.is_empty() || txt.trim().parse::<f64>().is_ok()) {
+                txt = crate::format_dimension_number(nominal_val);
+            }
+            if nominal_val.is_finite() && nominal_val > 0.0 {
+                let nominal_mm = if dim_kind == "angular" {
+                    Some(nominal_val)
+                } else if dim_kind == "chamfer" {
+                    insunits_to_mm.map(|_| nominal_val)
                 } else {
-                    eff.measured_cad
+                    insunits_to_mm.map(|scale| nominal_val * scale)
                 };
-                if is_ezdxf_bogus_lfac && (txt.is_empty() || txt.trim().parse::<f64>().is_ok()) {
-                    txt = crate::format_dimension_number(nominal_val);
-                }
-                if nominal_val.is_finite() && nominal_val > 0.0 {
-                    let nominal_mm = if dim_kind == "angular" {
-                        Some(nominal_val)
-                    } else if dim_kind == "chamfer" {
-                        insunits_to_mm.map(|_| nominal_val)
+                let trimmed = txt.trim();
+                let is_ref = trimmed.starts_with('(') && trimmed.ends_with(')');
+                let has_fit = !parse_all_iso286_fits(&txt).is_empty();
+                let explicit_tol = parse_explicit_dim_tolerance(&txt);
+                space.extracted_dims.push(ExtractedDimInfo {
+                    handle: ent.handle_hex.clone(),
+                    raw_text: if txt.is_empty() {
+                        crate::format_dimension_number(nominal_val)
                     } else {
-                        insunits_to_mm.map(|scale| nominal_val * scale)
-                    };
-                    let trimmed = txt.trim();
-                    let is_ref = trimmed.starts_with('(') && trimmed.ends_with(')');
-                    let has_fit = !parse_all_iso286_fits(&txt).is_empty();
-                    let explicit_tol = parse_explicit_dim_tolerance(&txt);
-                    extracted_dims.push(ExtractedDimInfo {
-                        handle: h_hex,
-                        raw_text: if txt.is_empty() {
-                            crate::format_dimension_number(nominal_val)
-                        } else {
-                            txt
-                        },
-                        dim_kind,
-                        nominal_mm: nominal_mm.filter(|v| v.is_finite()).map(r4),
-                        shorter_leg_mm,
-                        ang_leg1,
-                        ang_leg2,
-                        explicit_tol,
-                        has_iso286_fit: has_fit,
-                        is_thread,
-                        is_reference: is_ref,
-                        xy,
-                        layer,
-                        source_layout,
-                    });
+                        txt
+                    },
+                    dim_kind,
+                    nominal_mm: nominal_mm.filter(|v| v.is_finite()).map(r4),
+                    shorter_leg_mm,
+                    leg_scale_inv,
+                    ang_leg1,
+                    ang_leg2,
+                    explicit_tol,
+                    has_iso286_fit: has_fit,
+                    is_thread,
+                    is_reference: is_ref,
+                    xy,
+                    layer: ent.layer.clone(),
+                    source_layout: source_layout.clone(),
+                });
+            }
+            continue;
+        }
+
+        match ent.etype.as_str() {
+            "TEXT" => {
+                if skip_viewport_pmi && in_viewport {
+                    continue;
+                }
+                if let Some(txt) = ent.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let norm_txt = normalize_gdt_diameter_signs(txt);
+                    let rows = parse_gdt_tolerance_text(&norm_txt);
+                    if !rows.is_empty() {
+                        space.raw_gdt.push((
+                            ent.handle_hex.clone(),
+                            ent.layer.clone(),
+                            anchor_xy,
+                            txt.to_string(),
+                            rows,
+                        ));
+                    }
+                    space
+                        .text_items
+                        .push((txt.to_string(), anchor_xy, ent.layer.clone(), false, false));
                 }
             }
-            EntityType::MultiLeader(ml) => {
-                let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
-                let xy = xform(ml.context.text_location.x, ml.context.text_location.y);
-                if !txt.is_empty() {
-                    text_items.push((txt, xy, layer, true, false));
+            "MTEXT" => {
+                if skip_viewport_pmi && in_viewport {
+                    continue;
                 }
-            }
-            EntityType::Extended(_) | EntityType::Unknown(_) => {
-                // Explode ACAD_PROXY_ENTITY / AcGi proxy graphics via CheckedProxyGraphics
-                if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx) {
-                    if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
-                        *proxy_entities_decoded += 1;
-                        for (tx, ty, _th, raw_txt) in pf.texts {
-                            let xy = xform(tx, ty);
-                            let norm_raw = normalize_gdt_diameter_signs(&raw_txt);
-                            let rows = parse_gdt_tolerance_text(&norm_raw);
-                            if !rows.is_empty() {
-                                raw_gdt.push((h_hex.clone(), layer.clone(), xy, raw_txt.clone(), rows));
-                            }
-                            let cleaned = decode_ctx.strip_mtext(&raw_txt, "").trim().to_string();
-                            if !cleaned.is_empty() {
-                                text_items.push((cleaned, xy, layer.clone(), true, true));
-                            }
-                        }
-                        for poly in pf.polylines {
-                            let xpts: Vec<[f64; 2]> = poly.iter().map(|&(x, y)| xform(x, y)).collect();
-                            for win in xpts.windows(2) {
-                                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-5 {
-                                    stroke_segs.push(McadStrokeSeg {
-                                        a: win[0],
-                                        b: win[1],
-                                        layer: layer.clone(),
-                                        from_proxy: true,
-                                    });
-                                }
-                            }
-                        }
+                let display_txt = ent.text.as_deref().map(str::trim).unwrap_or("");
+                let gdt_src = ent.raw_text.as_deref().unwrap_or(display_txt);
+                if !gdt_src.is_empty() {
+                    let norm_raw = normalize_gdt_diameter_signs(gdt_src);
+                    let rows = parse_gdt_tolerance_text(&norm_raw);
+                    if !rows.is_empty() {
+                        space.raw_gdt.push((
+                            ent.handle_hex.clone(),
+                            ent.layer.clone(),
+                            anchor_xy,
+                            gdt_src.to_string(),
+                            rows,
+                        ));
                     }
                 }
+                if !display_txt.is_empty() {
+                    space.text_items.push((
+                        display_txt.to_string(),
+                        anchor_xy,
+                        ent.layer.clone(),
+                        false,
+                        false,
+                    ));
+                }
             }
-            other if cad_kernel::is_insert(other) => {
-                let Some(ins) = cad_kernel::as_insert(other) else {
-                    return;
+            "ATTRIB" => {
+                if skip_viewport_pmi && in_viewport {
+                    continue;
+                }
+                if let Some(txt) = ent.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    space
+                        .text_items
+                        .push((txt.to_string(), anchor_xy, ent.layer.clone(), false, false));
+                }
+            }
+            "CIRCLE" | "ARC" => {
+                let kind_str: &'static str = if ent.etype == "CIRCLE" {
+                    "CIRCLE"
+                } else {
+                    "ARC"
                 };
-                // Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`);
-                // block child recursion is handled by `cad_kernel::walk_entity_dag_with_mat4`.
-                for att in &ins.attributes {
-                    let att_ly = cad_kernel::effective_child_layer(&att.common.layer, &layer, 1);
-                    let att_vis = !att.flags.invisible
-                        && !att.common.invisible
-                        && layer_states
-                            .get(&att_ly.to_ascii_lowercase())
-                            .map(|ls| ls.visible)
-                            .unwrap_or(true);
-                    if att_vis {
-                        let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
-                        if !txt.is_empty() {
-                            let [wx, wy] = crate::wcs_view::attrib_anchor_wcs_2d(att);
-                            let xy = xform(wx, wy);
-                            text_items.push((txt, xy, att_ly.to_string(), false, false));
-                        }
+                let idx = space.geom_meta.len();
+                if let Some(pa) = ent.projected_arc.as_deref() {
+                    let p = [pa.center.0, pa.center.1];
+                    let r = pa.u.0.hypot(pa.u.1).max(pa.v.0.hypot(pa.v.1));
+                    space.geom_meta.push((kind_str, ent.layer.clone(), p));
+                    space.geom_nodes.push(GeomWithData::new(
+                        Rectangle::from_corners([p[0] - r, p[1] - r], [p[0] + r, p[1] + r]),
+                        idx,
+                    ));
+                } else {
+                    let p = [
+                        0.5 * (ent.bbox[0] + ent.bbox[2]),
+                        0.5 * (ent.bbox[1] + ent.bbox[3]),
+                    ];
+                    space.geom_meta.push((kind_str, ent.layer.clone(), p));
+                    space.geom_nodes.push(GeomWithData::new(
+                        Rectangle::from_corners([ent.bbox[0], ent.bbox[1]], [ent.bbox[2], ent.bbox[3]]),
+                        idx,
+                    ));
+                }
+            }
+            "LINE" => {
+                if ent.points.len() >= 2 {
+                    let a = ent.points[0];
+                    let b = ent.points[1];
+                    if !(skip_viewport_pmi && in_viewport)
+                        && (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6
+                    {
+                        space.stroke_segs.push(McadStrokeSeg {
+                            a,
+                            b,
+                            layer: ent.layer.clone(),
+                            from_proxy: false,
+                        });
                     }
+                    let idx = space.geom_meta.len();
+                    space.geom_meta.push((
+                        "LINE",
+                        ent.layer.clone(),
+                        [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                    ));
+                    space.geom_nodes.push(GeomWithData::new(
+                        Rectangle::from_corners(
+                            [a[0].min(b[0]), a[1].min(b[1])],
+                            [a[0].max(b[0]), a[1].max(b[1])],
+                        ),
+                        idx,
+                    ));
                 }
             }
-            EntityType::Leader(ld) => {
-                if let (Some(first), Some(last)) = (ld.vertices.first(), ld.vertices.last()) {
-                    leaders.push((xform(first.x, first.y), xform(last.x, last.y)));
+            "LWPOLYLINE" | "POLYLINE2D" => {
+                if skip_viewport_pmi && in_viewport {
+                    continue;
                 }
-            }
-            EntityType::Circle(c) => {
-                let ([wx, wy], raw_r) = crate::wcs_view::circle_wcs(c);
-                let p = xform(wx, wy);
-                let sx = mat.a.hypot(mat.c).max(1e-9);
-                let sy = mat.b.hypot(mat.d).max(1e-9);
-                let r = raw_r * sx.max(sy);
-                let idx = geom_meta.len();
-                geom_meta.push(("CIRCLE", layer, p));
-                geom_nodes.push(GeomWithData::new(
-                    Rectangle::from_corners([p[0] - r, p[1] - r], [p[0] + r, p[1] + r]),
-                    idx,
-                ));
-            }
-            EntityType::Line(ln) => {
-                let a = xform(ln.start.x, ln.start.y);
-                let b = xform(ln.end.x, ln.end.y);
-                if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6 {
-                    stroke_segs.push(McadStrokeSeg {
-                        a,
-                        b,
-                        layer: layer.clone(),
-                        from_proxy: false,
-                    });
-                }
-                let idx = geom_meta.len();
-                geom_meta.push(("LINE", layer, [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]));
-                geom_nodes.push(GeomWithData::new(
-                    Rectangle::from_corners(
-                        [a[0].min(b[0]), a[1].min(b[1])],
-                        [a[0].max(b[0]), a[1].max(b[1])],
-                    ),
-                    idx,
-                ));
-            }
-            EntityType::LwPolyline(lp) => {
-                let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
-                    .into_iter()
-                    .map(|[wx, wy]| xform(wx, wy))
-                    .collect();
-                if pts.len() >= 2 {
-                    let count = if lp.is_closed { pts.len() } else { pts.len() - 1 };
-                    for i in 0..count {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % pts.len()];
-                        if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6 {
-                            stroke_segs.push(McadStrokeSeg {
-                                a,
-                                b,
-                                layer: layer.clone(),
+                if ent.points.len() >= 2 {
+                    for win in ent.points.windows(2) {
+                        if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                            space.stroke_segs.push(McadStrokeSeg {
+                                a: win[0],
+                                b: win[1],
+                                layer: ent.layer.clone(),
                                 from_proxy: false,
                             });
                         }
                     }
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
-                    .into_iter()
-                    .map(|[wx, wy]| xform(wx, wy))
-                    .collect();
-                let closed = p2.flags.is_closed();
-                if pts.len() >= 2 {
-                    let count = if closed { pts.len() } else { pts.len() - 1 };
-                    for i in 0..count {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % pts.len()];
-                        if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-6 {
-                            stroke_segs.push(McadStrokeSeg {
-                                a,
-                                b,
-                                layer: layer.clone(),
-                                from_proxy: false,
-                            });
+                    if ent.closed && ent.points.len() >= 3 {
+                        if let (Some(&first), Some(&last)) = (ent.points.first(), ent.points.last())
+                        {
+                            if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6 {
+                                space.stroke_segs.push(McadStrokeSeg {
+                                    a: last,
+                                    b: first,
+                                    layer: ent.layer.clone(),
+                                    from_proxy: false,
+                                });
+                            }
                         }
                     }
                 }
-            }
-            EntityType::Arc(a) => {
-                let w_arc = crate::wcs_view::arc_wcs(a);
-                let p = xform(w_arc.center[0], w_arc.center[1]);
-                let sx = mat.a.hypot(mat.c).max(1e-9);
-                let sy = mat.b.hypot(mat.d).max(1e-9);
-                let r = w_arc.radius * sx.max(sy);
-                let idx = geom_meta.len();
-                geom_meta.push(("ARC", layer, p));
-                geom_nodes.push(GeomWithData::new(
-                    Rectangle::from_corners([p[0] - r, p[1] - r], [p[0] + r, p[1] + r]),
-                    idx,
-                ));
             }
             _ => {}
         }
     }
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(std::path::Path::new(file_str)));
-    let walk_opts = cad_kernel::DagWalkOpts {
-        max_entities: usize::MAX,
-        max_minsert_cells: 256,
-        ..Default::default()
-    };
+    *proxy_entities_decoded += decoded_proxy_keys.len();
+    space
+}
+
+/// Extract structured Mechanical PMI directly from a pre-built [`NormalizedScene`]
+/// (zero `&CadDocument` traversal; honors XCLIP, WIPEOUT occlusion, PaperSpace viewports,
+/// and unbounded MINSERT grids).
+pub fn extract_pmi_from_scene(
+    scene: &NormalizedScene,
+    file_str: &str,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> PmiReport {
+    extract_pmi_from_scene_with_harvester(scene, file_str, pack, Vec::new)
+}
+
+fn extract_pmi_from_scene_with_harvester(
+    primary_scene: &NormalizedScene,
+    file_str: &str,
+    pack: Option<&cad_plugin_api::RulePack>,
+    mut harvest_other_layouts: impl FnMut() -> Vec<Arc<NormalizedScene>>,
+) -> PmiReport {
+    crate::rule_telemetry::record_hit("mcad.extract_pmi");
+
+    let insunits_code = primary_scene.units.insunits_code;
+    let insunits_to_mm = crate::rule_pack_ctx::model_unit_mm(pack, insunits_code);
+    let mut proxy_entities_decoded: usize = 0;
+
     let mut spaces: Vec<McadLayoutSpace> = Vec::new();
-    let mut primary_space = McadLayoutSpace {
-        source_layout: None,
-        ..Default::default()
-    };
-    let primary_visit_ctx = McadVisitCtx {
-        decode_ctx: &decode_ctx,
-        layer_states: &layer_states,
-        do_rot,
-        cos_a,
-        sin_a,
+    let primary_space = collect_mcad_space_from_scene(
+        primary_scene,
+        None,
+        false,
+        insunits_code,
         insunits_to_mm,
-    };
-    cad_kernel::walk_entity_dag_with_mat4(
-        doc,
-        &ents,
-        &layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        walk_opts,
-        &mut |d, e, mat4, eff_ly, _depth| {
-            visit_mcad_entity(
-                &primary_visit_ctx,
-                d,
-                e,
-                eff_ly,
-                cad_kernel::KernelMat2D::projected(*mat4),
-                &mut primary_space,
-                &mut proxy_entities_decoded,
-            );
-        },
+        &mut proxy_entities_decoded,
     );
     let primary_empty = primary_space.extracted_dims.is_empty()
         && primary_space.raw_gdt.is_empty()
@@ -1795,63 +1858,24 @@ pub fn extract_pmi_from_doc_with_pack(
             .any(|(t, _, _, _, _)| !parse_all_iso286_fits(t).is_empty());
     spaces.push(primary_space);
 
-    // AutoCAD Mechanical drawings (e.g., official `Hole-Charts-and-Fits.dwg`) frequently place
-    // 1:1 part geometry in `Model` and ALL `DIMENSION`/`TOLERANCE`/fit callouts on Paper Space
-    // (`Layout1`). Keep harvested layouts in separate `McadLayoutSpace` buckets so their geometry
-    // indexes never mix with Model Space coordinates and every item carries `source_layout` (#8.11).
+    // AutoCAD Mechanical drawings frequently place 1:1 part geometry in `Model` and ALL
+    // `DIMENSION`/`TOLERANCE`/fit callouts on Paper Space (`Layout1`). Keep harvested layouts in
+    // separate `McadLayoutSpace` buckets so their geometry indexes never mix with Model Space
+    // coordinates and every item carries `source_layout` (#8.11).
     let mut harvested_layouts: Vec<String> = Vec::new();
-    if raw_layout.eq_ignore_ascii_case("model") && primary_empty {
-        let mut other_layouts = collect_layouts(doc);
-        other_layouts.sort_by(|a, b| a.0.cmp(&b.0));
-        for (lname, br_h) in other_layouts {
-            if lname.eq_ignore_ascii_case("model") {
+    if primary_scene.active_layout.eq_ignore_ascii_case("model") && primary_empty {
+        for ps_scene in harvest_other_layouts() {
+            if !scene_has_top_level_pmi_entities(&ps_scene) {
                 continue;
             }
-            let ps_ents = layout_entities(doc, br_h);
-            let has_pmi_ents = ps_ents.iter().any(|e| {
-                matches!(
-                    e,
-                    EntityType::Dimension(_)
-                        | EntityType::Tolerance(_)
-                        | EntityType::MultiLeader(_)
-                        | EntityType::Leader(_)
-                        | EntityType::Text(_)
-                        | EntityType::MText(_)
-                )
-            });
-            if !has_pmi_ents {
-                continue;
-            }
-            let decoded_lname = decode_ctx.decode_text(&lname, "");
-            let mut ps_space = McadLayoutSpace {
-                source_layout: Some(decoded_lname.clone()),
-                ..Default::default()
-            };
-            let ps_visit_ctx = McadVisitCtx {
-                decode_ctx: &decode_ctx,
-                layer_states: &layer_states,
-                do_rot: false,
-                cos_a: 1.0,
-                sin_a: 0.0,
+            let decoded_lname = ps_scene.active_layout.clone();
+            let ps_space = collect_mcad_space_from_scene(
+                &ps_scene,
+                Some(decoded_lname.clone()),
+                true,
+                insunits_code,
                 insunits_to_mm,
-            };
-            cad_kernel::walk_entity_dag_with_mat4(
-                doc,
-                &ps_ents,
-                &layer_states,
-                cad_kernel::transform::Mat4::IDENTITY,
-                walk_opts,
-                &mut |d, pe, mat4, eff_ly, _depth| {
-                    visit_mcad_entity(
-                        &ps_visit_ctx,
-                        d,
-                        pe,
-                        eff_ly,
-                        cad_kernel::KernelMat2D::projected(*mat4),
-                        &mut ps_space,
-                        &mut proxy_entities_decoded,
-                    );
-                },
+                &mut proxy_entities_decoded,
             );
             if !ps_space.extracted_dims.is_empty()
                 || !ps_space.raw_gdt.is_empty()
@@ -1863,8 +1887,7 @@ pub fn extract_pmi_from_doc_with_pack(
         }
     }
 
-    let blk_bboxes = crate::compute_block_bboxes(doc, &layer_states);
-    let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
+    let scale_ctx = scale_context_from_scene(primary_scene);
     let leader_bind_r = (scale_ctx.median_text_h * 15.0)
         .max(scale_ctx.sheet_diag * 0.05)
         .max(1e-3);
@@ -2145,7 +2168,7 @@ pub fn extract_pmi_from_doc_with_pack(
                             best_seg_len = best_seg_len.max(sl);
                         }
                     }
-                    Some(best_seg_len * insunits_to_mm)
+                    Some(best_seg_len * d.leg_scale_inv * insunits_to_mm)
                 } else {
                     let mut best_seg_len = 0.0_f64;
                     for s in &space.stroke_segs {
@@ -2160,7 +2183,7 @@ pub fn extract_pmi_from_doc_with_pack(
                         }
                     }
                     if best_seg_len > 1e-6 {
-                        Some(best_seg_len * insunits_to_mm)
+                        Some(best_seg_len * d.leg_scale_inv * insunits_to_mm)
                     } else {
                         None
                     }
@@ -2460,30 +2483,40 @@ pub fn extract_pmi_from_doc_with_pack(
         b.balloon_no = idx + 1;
     }
 
-    // Universal arrow & hand-drawn leader attribution (D3)
-    let annotation_attributions =
-        extract_arrow_attributions_from_doc(doc, file_str, layout_arg, auto_rotate)
-            .unwrap_or_default();
+    // Universal arrow & hand-drawn leader attribution (D3) — reuse primary NormalizedScene directly.
+    let annotation_attributions = extract_arrow_attributions_from_scene(primary_scene);
 
     let mut degradation = cad_kernel::DegradationMeta::new();
     let unit_unavailable_reason = if insunits_to_mm.is_none() {
-        let reason = format!(
-            "unitless_or_unknown_insunits({})",
-            doc.header.insertion_units
-        );
+        let reason = format!("unitless_or_unknown_insunits({insunits_code})");
         degradation.push(reason.clone());
         Some(reason)
     } else {
         None
     };
+    if primary_scene.truncated {
+        degradation.push("scene_entity_limit_truncated");
+    }
+    if primary_scene.depth_truncated_count > 0 {
+        degradation.push(format!(
+            "block_depth_truncated({})",
+            primary_scene.depth_truncated_count
+        ));
+    }
+    if primary_scene.cycle_refs_count > 0 {
+        degradation.push(format!(
+            "block_cycle_refs({})",
+            primary_scene.cycle_refs_count
+        ));
+    }
     for hl in &harvested_layouts {
         degradation.push(format!("pmi_harvested_from_other_layout:{hl}"));
     }
 
-    Ok(PmiReport {
+    PmiReport {
         ok: true,
         file: file_str.to_string(),
-        layout: decode_ctx.decode_text(&raw_layout, ""),
+        layout: primary_scene.active_layout.clone(),
         unit_to_mm: insunits_to_mm,
         unit_unavailable_reason,
         degradation,
@@ -2504,7 +2537,66 @@ pub fn extract_pmi_from_doc_with_pack(
         general_toleranced_dims,
         balloons,
         annotation_attributions,
-    })
+    }
+}
+
+/// Extract structured Mechanical PMI (GD&T frames, ISO 286 fits, threads, chamfers, roughness,
+/// proxy symbol decoding, 3-line stroked roughness, GB/T 1804 / ISO 2768 general tolerances,
+/// AS9102/PPAP auto-balloons, and arrow attributions) from a `CadDocument` via `NormalizedScene`.
+pub fn extract_pmi_from_doc(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<PmiReport, String> {
+    extract_pmi_from_doc_with_pack(doc, file_str, layout_arg, auto_rotate, None)
+}
+
+/// Explicit-RulePack variant of [`extract_pmi_from_doc`] (zero TLS dependency).
+pub fn extract_pmi_from_doc_with_pack(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+) -> Result<PmiReport, String> {
+    let parent_path = (!file_str.is_empty())
+        .then(|| Path::new(file_str))
+        .filter(|p| p.exists());
+    let primary_scene = crate::scene_ir::build_normalized_scene_with_opts(
+        doc,
+        parent_path,
+        layout_arg,
+        auto_rotate,
+        &[],
+    )?;
+    Ok(extract_pmi_from_scene_with_harvester(
+        &primary_scene,
+        file_str,
+        pack,
+        || {
+            let mut other_layouts: Vec<String> = collect_layouts(doc)
+                .into_iter()
+                .map(|(lname, _)| lname)
+                .filter(|lname| !lname.eq_ignore_ascii_case("model"))
+                .collect();
+            other_layouts.sort();
+            other_layouts
+                .into_iter()
+                .filter_map(|lname| {
+                    crate::scene_ir::build_normalized_scene_with_opts(
+                        doc,
+                        parent_path,
+                        &lname,
+                        false,
+                        &[],
+                    )
+                    .ok()
+                    .map(Arc::new)
+                })
+                .collect()
+        },
+    ))
 }
 
 pub fn extract_pmi_rs(
@@ -2521,8 +2613,60 @@ pub fn extract_pmi_rs_with_pack(
     auto_rotate: bool,
     pack: Option<&cad_plugin_api::RulePack>,
 ) -> Result<PmiReport, String> {
-    let (doc, _, _) = load_cached_doc(Path::new(path_str))?;
-    extract_pmi_from_doc_with_pack(&doc, path_str, layout_arg, auto_rotate, pack)
+    extract_pmi_rs_with_scene(path_str, layout_arg, auto_rotate, pack, None)
+}
+
+pub(crate) fn extract_pmi_rs_with_scene(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    pack: Option<&cad_plugin_api::RulePack>,
+    precomputed_scene: Option<&NormalizedScene>,
+) -> Result<PmiReport, String> {
+    let owned_scene: Option<Arc<NormalizedScene>> = if precomputed_scene.is_some() {
+        None
+    } else if let Some(sc) =
+        crate::doc_loader::request_cached_scene(path_str, layout_arg, auto_rotate)
+    {
+        Some(sc)
+    } else {
+        let sc =
+            crate::scene_ir::load_or_build_scene_with_rotate(path_str, layout_arg, auto_rotate)?;
+        crate::doc_loader::record_request_scene(path_str, layout_arg, auto_rotate, &sc);
+        Some(sc)
+    };
+    let primary_scene = precomputed_scene
+        .or(owned_scene.as_deref())
+        .ok_or_else(|| "NormalizedScene unavailable for MCAD PMI extraction".to_string())?;
+
+    Ok(extract_pmi_from_scene_with_harvester(
+        primary_scene,
+        path_str,
+        pack,
+        || {
+            let mut other_layouts: Vec<String> = crate::list_target_layouts_for_all_file(path_str)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|lname| !lname.eq_ignore_ascii_case("model"))
+                .collect();
+            other_layouts.sort();
+            other_layouts
+                .into_iter()
+                .filter_map(|lname| {
+                    if let Some(sc) = crate::doc_loader::request_cached_scene(path_str, &lname, false)
+                    {
+                        return Some(sc);
+                    }
+                    let sc = crate::scene_ir::load_or_build_scene_with_rotate(
+                        path_str, &lname, false,
+                    )
+                    .ok()?;
+                    crate::doc_loader::record_request_scene(path_str, &lname, false, &sc);
+                    Some(sc)
+                })
+                .collect()
+        },
+    ))
 }
 
 /// Read-only `DomainAnalyzer` plugin for Mechanical / Manufacturing PMI semantics.
@@ -2584,7 +2728,7 @@ impl cad_plugin_api::DomainAnalyzer for McadDomainAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Circle, Leader, Text, Tolerance};
+    use acadrust::entities::{Circle, Dimension, Leader, Text, Tolerance};
     use acadrust::{CadDocument, EntityType, Vector3};
 
     #[test]
@@ -2744,7 +2888,7 @@ mod tests {
 
     #[test]
     fn test_unicode_diameter_gbt1804_stroked_roughness_and_balloons() {
-        use acadrust::entities::{Dimension, DimensionLinear, Line, LwPolyline, LwVertex, MText};
+        use acadrust::entities::{DimensionLinear, Line, LwPolyline, LwVertex, MText};
         use acadrust::Vector2;
 
         // 1. U+2205 `∅` and U+2300 `⌀` diameter signs + embedded callout token
@@ -2900,6 +3044,176 @@ mod tests {
                 && ang_item.sym_tol_deg.is_some_and(|t| (t - 1.0).abs() < 1e-4),
             "expected ±1.0 deg for 5mm shorter leg under GB/T 1804-m, got {:?}",
             ang_item
+        );
+    }
+
+    fn attach_xclip(doc: &mut CadDocument, ins_handle: acadrust::Handle, pts: Vec<acadrust::Vector2>) {
+        use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
+
+        let sf_h = doc.allocate_handle();
+        let mut sf = SpatialFilter::new();
+        sf.handle = sf_h;
+        sf.boundary_points = pts;
+        sf.display_enabled = true;
+
+        let filter_h = doc.allocate_handle();
+        let mut filter_dic = Dictionary::new();
+        filter_dic.handle = filter_h;
+        filter_dic.add_entry("SPATIAL", sf_h);
+
+        let root_h = doc.allocate_handle();
+        let mut root_dic = Dictionary::new();
+        root_dic.handle = root_h;
+        root_dic.owner = ins_handle;
+        root_dic.add_entry("ACAD_FILTER", filter_h);
+
+        sf.owner = filter_h;
+        filter_dic.owner = root_h;
+
+        doc.objects
+            .insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
+        doc.objects
+            .insert(filter_h, ObjectType::Dictionary(filter_dic));
+        doc.objects
+            .insert(root_h, ObjectType::Dictionary(root_dic));
+    }
+
+    #[test]
+    fn test_wipeout_occluded_m20_pmi_not_extracted() {
+        use acadrust::Vector2;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+
+        // Live PMI outside WIPEOUT
+        doc.add_entity(EntityType::Text(
+            Text::with_value("M12".to_string(), Vector3::new(10.0, 10.0, 0.0)).with_height(3.5),
+        ))
+        .unwrap();
+
+        // Obsolete PMI covered by higher-draw-order WIPEOUT
+        for (txt, x, y) in [
+            ("M20", 210.0, 15.0),
+            ("Ø40H7", 215.0, 22.0),
+            ("Ra 1.6", 220.0, 8.0),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.5),
+            ))
+            .unwrap();
+        }
+
+        let wipe_ring = [
+            Vector2::new(195.0, -5.0),
+            Vector2::new(275.0, -5.0),
+            Vector2::new(275.0, 40.0),
+            Vector2::new(195.0, 40.0),
+            Vector2::new(195.0, -5.0),
+        ];
+        doc.add_entity(EntityType::Wipeout(
+            acadrust::entities::Wipeout::polygonal(&wipe_ring, 0.0),
+        ))
+        .unwrap();
+
+        let pmi = extract_pmi_from_doc(&doc, "wipeout_pmi.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.thread_count, 1, "threads={:?}", pmi.threads);
+        assert_eq!(pmi.threads[0].designation, "M12");
+        assert!(
+            !pmi.threads.iter().any(|t| t.designation == "M20"),
+            "WIPEOUT-occluded M20 must not be extracted: {:?}",
+            pmi.threads
+        );
+        assert_eq!(pmi.iso286_count, 0, "iso286_fits={:?}", pmi.iso286_fits);
+        assert_eq!(pmi.roughness_count, 0, "roughness={:?}", pmi.roughness);
+        assert!(
+            !pmi.balloons.iter().any(|b| b.raw_callout.contains("M20")),
+            "WIPEOUT-occluded M20 must not produce a balloon: {:?}",
+            pmi.balloons
+        );
+    }
+
+    #[test]
+    fn test_xclip_outside_pmi_features_do_not_leak() {
+        use acadrust::Vector2;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+
+        let mut br = acadrust::tables::BlockRecord::new("PMI_CLIP_BLK");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+
+        // Inside XCLIP [0..50] x [0..50]
+        for (txt, x, y) in [("M10", 15.0, 15.0), ("Ø20H7", 20.0, 30.0)] {
+            let mut t =
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.0);
+            t.common.owner_handle = br_h;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+
+        // Outside XCLIP boundary — must never leak into MCAD PMI output
+        for (txt, x, y) in [
+            ("M24", 140.0, 20.0),
+            ("Ø50H7/k6", 145.0, 30.0),
+            ("Ra 3.2", 150.0, 10.0),
+        ] {
+            let mut t =
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.0);
+            t.common.owner_handle = br_h;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+        let mut clipped_tol = Tolerance::new();
+        clipped_tol.insertion_point = Vector3::new(155.0, 35.0, 0.0);
+        clipped_tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05%%vA".to_string();
+        clipped_tol.common.owner_handle = br_h;
+        doc.add_entity(EntityType::Tolerance(clipped_tol)).unwrap();
+
+        let ins = acadrust::entities::Insert::new("PMI_CLIP_BLK", Vector3::new(0.0, 0.0, 0.0));
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        attach_xclip(
+            &mut doc,
+            ins_h,
+            vec![Vector2::new(0.0, 0.0), Vector2::new(50.0, 50.0)],
+        );
+
+        let pmi = extract_pmi_from_doc(&doc, "xclip_pmi.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.thread_count, 1, "threads={:?}", pmi.threads);
+        assert_eq!(pmi.threads[0].designation, "M10");
+        assert_eq!(pmi.iso286_count, 1, "iso286_fits={:?}", pmi.iso286_fits);
+        assert!((pmi.iso286_fits[0].nominal_mm - 20.0).abs() < 1e-6);
+        assert_eq!(pmi.roughness_count, 0, "roughness={:?}", pmi.roughness);
+        assert_eq!(pmi.gdt_count, 0, "gdt_frames={:?}", pmi.gdt_frames);
+    }
+
+    #[test]
+    fn test_minsert_400_cells_zero_truncation_pmi() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+
+        let mut br = acadrust::tables::BlockRecord::new("M_THREAD_CELL");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+
+        let mut t = Text::with_value("M8".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        t.common.owner_handle = br_h;
+        doc.add_entity(EntityType::Text(t)).unwrap();
+
+        // 20 x 20 = 400 MINSERT cells (> old 256 truncation ceiling).
+        let mut ins = acadrust::entities::Insert::new("M_THREAD_CELL", Vector3::new(0.0, 0.0, 0.0));
+        ins.row_count = 20;
+        ins.column_count = 20;
+        ins.row_spacing = 20.0;
+        ins.column_spacing = 20.0;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let pmi = extract_pmi_from_doc(&doc, "minsert400_pmi.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.thread_count, 400, "expected all 400 MINSERT cells");
+        assert!(
+            !pmi.degradation.degraded,
+            "unexpected degradation: {:?}",
+            pmi.degradation
         );
     }
 }
