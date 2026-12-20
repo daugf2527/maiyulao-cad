@@ -3369,7 +3369,7 @@ mod tests {
         vp.dxf_status = Some(1);
 
         let vp_h = doc
-            .add_entity(EntityType::Viewport(vp))
+            .add_entity(EntityType::Viewport(Box::new(vp)))
             .expect("add viewport");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|&eh| eh != vp_h);
