@@ -84,18 +84,6 @@ pub fn attrib_anchor_wcs(att: &acadrust::entities::AttributeEntity) -> (f64, f64
     attrib_anchor_xy(att)
 }
 
-/// Evaluate a point on an OCS circular arc at `ocs_angle_rad` and project it into WCS XY.
-pub fn ocs_arc_point_wcs(
-    normal: acadrust::types::Vector3,
-    center: acadrust::types::Vector3,
-    radius: f64,
-    ocs_angle_rad: f64,
-) -> (f64, f64) {
-    let ox = center.x + radius * ocs_angle_rad.cos();
-    let oy = center.y + radius * ocs_angle_rad.sin();
-    cad_kernel::transform::ocs_to_wcs_2d(normal, ox, oy, center.z)
-}
-
 #[cfg(test)]
 #[test]
 fn projected_bulge_bounds_include_extrema_between_samples() {
