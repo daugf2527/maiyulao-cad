@@ -193,6 +193,11 @@ pub(crate) fn has_opening_hint_near(
     g: f64,
     w_max: f64,
 ) -> bool {
+    if g <= 1e-6 {
+        return false;
+    }
+    let ux = (p1[0] - p0[0]) / g;
+    let uy = (p1[1] - p0[1]) / g;
     let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
     let reach = g * 0.55 + w_max;
     let broad_pad = reach.max(w_max * 1.5);
@@ -211,17 +216,287 @@ pub(crate) fn has_opening_hint_near(
             }
             if let Some((sa, sb)) = oh.seg {
                 let end_tol = w_max * 1.2;
-                let d_end = (sa[0] - p0[0])
-                    .hypot(sa[1] - p0[1])
-                    .min((sa[0] - p1[0]).hypot(sa[1] - p1[1]))
-                    .min((sb[0] - p0[0]).hypot(sb[1] - p0[1]))
-                    .min((sb[0] - p1[0]).hypot(sb[1] - p1[1]));
+                let da0 = (sa[0] - p0[0]).hypot(sa[1] - p0[1]);
+                let da1 = (sa[0] - p1[0]).hypot(sa[1] - p1[1]);
+                let db0 = (sb[0] - p0[0]).hypot(sb[1] - p0[1]);
+                let db1 = (sb[0] - p1[0]).hypot(sb[1] - p1[1]);
+                let (d_end, hinge, tip, at_p0) = [
+                    (da0, sa, sb, true),
+                    (da1, sa, sb, false),
+                    (db0, sb, sa, true),
+                    (db1, sb, sa, false),
+                ]
+                .into_iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or((f64::INFINITY, sa, sb, true));
+                if d_end > end_tol {
+                    return false;
+                }
                 let d_mid = (oh.center[0] - mid[0]).hypot(oh.center[1] - mid[1]);
-                d_end <= end_tol && d_mid <= reach + oh.radius
+                if d_mid > reach + oh.radius {
+                    return false;
+                }
+                // Orientation guard: a door leaf or window sill anchored at `p0` (or `p1`)
+                // must project forward/orthogonally into the doorway gap (`<= 98°`), never
+                // backward (`120°..180°`) into an adjacent room across a corner wall.
+                let lx = tip[0] - hinge[0];
+                let ly = tip[1] - hinge[1];
+                let llen = lx.hypot(ly);
+                if llen > 1e-6 {
+                    let inward = if at_p0 { 1.0 } else { -1.0 };
+                    let proj_cos = ((lx * ux + ly * uy) / llen) * inward;
+                    if proj_cos < -0.15 {
+                        return false;
+                    }
+                    let center_t = (oh.center[0] - p0[0]) * ux + (oh.center[1] - p0[1]) * uy;
+                    let t_pad = g * 0.20 + w_max * 0.5;
+                    if center_t < -t_pad || center_t > g + t_pad {
+                        return false;
+                    }
+                }
+                true
             } else {
-                dist_pt_seg(oh.center, p0, p1) <= w_max + oh.radius
+                // Point-only opening hint (INSERT / decoded TArch opening): must project onto
+                // the doorway span `[0..g]` and sit within wall-thickness clearance perpendicularly
+                // (prevents an adjacent room's door block 500mm away from falsely bridging a corridor).
+                let dx_c = oh.center[0] - p0[0];
+                let dy_c = oh.center[1] - p0[1];
+                let t_along = dx_c * ux + dy_c * uy;
+                let d_perp = (dx_c * -uy + dy_c * ux).abs();
+                let t_pad = w_max * 0.25;
+                let perp_tol = (w_max * 0.75).max(oh.radius * 0.8);
+                t_along >= -t_pad && t_along <= g + t_pad && d_perp <= perp_tol
             }
         })
+}
+
+/// Pure-geometric obstruction check (ZERO lexicons): returns `true` when candidate gap `(p0, p1)`
+/// strictly crosses the interior of any non-parallel confirmed wall segment away from its own
+/// endpoints (`end_margin < t * len < len - end_margin`).
+///
+/// A genuine doorway cuts through open air between facing jambs and never punches transversely
+/// through a solid perpendicular corridor wall (which otherwise chops open corridors at aligned
+/// cross-wall partitions and open L/T junctions).
+pub(crate) fn gap_crosses_confirmed_wall(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    cand_segs: &[RawSeg],
+    confirmed_wall: &[bool],
+    seg_dirs: &[Option<([f64; 2], [f64; 2], f64)>],
+    seg_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    end_margin: f64,
+) -> bool {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= end_margin * 2.0 {
+        return false;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let pad = end_margin * 0.5;
+    let env = AABB::from_corners(
+        [p0[0].min(p1[0]) - pad, p0[1].min(p1[1]) - pad],
+        [p0[0].max(p1[0]) + pad, p0[1].max(p1[1]) + pad],
+    );
+    seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
+        let k = nb.data;
+        if !confirmed_wall[k] {
+            return false;
+        }
+        let Some((uk, _, klen)) = seg_dirs[k] else {
+            return false;
+        };
+        if (ux * uk[0] + uy * uk[1]).abs() > 0.70 {
+            return false;
+        }
+        let sk = &cand_segs[k];
+        let sx = sk.b[0] - sk.a[0];
+        let sy = sk.b[1] - sk.a[1];
+        let denom = dx * sy - dy * sx;
+        if denom.abs() <= 1e-10 {
+            return false;
+        }
+        let qpx = sk.a[0] - p0[0];
+        let qpy = sk.a[1] - p0[1];
+        let t_gap = (qpx * sy - qpy * sx) / denom;
+        let u_seg = (qpx * dy - qpy * dx) / denom;
+        t_gap * len > end_margin
+            && (1.0 - t_gap) * len > end_margin
+            && u_seg * klen > end_margin
+            && (1.0 - u_seg) * klen > end_margin
+    })
+}
+
+/// Pure-geometric Tier-3 door-leaf & window-sill detector (ZERO lexicons).
+///
+/// Recovers opening hints on drawings whose door/window layers carry non-English/arbitrary names
+/// or when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`:
+/// 1. **Swinging door leaf**: non-wall `LINE` (`len ∈ [0.45*g_min, 1.25*g_max]`) with one end
+///    anchored at a confirmed wall/jamb endpoint at a `20°..90°` swing angle (`|dot| <= 0.94`)
+///    and its free tip floating in open room space (touching neither a confirmed wall nor a
+///    perpendicular line on its own layer).
+/// 2. **Window sill / threshold frame**: non-wall `LINE` whose both ends anchor collinearly
+///    (`|dot| >= 0.97`) to confirmed wall endpoints across a doorway/window opening.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_geometric_opening_hints(
+    leaf_cands: &[([f64; 2], [f64; 2], String)],
+    wall_layers: &std::collections::HashSet<String>,
+    cand_segs: &[RawSeg],
+    confirmed_wall: &[bool],
+    is_jamb_cap: &[bool],
+    seg_dirs: &[Option<([f64; 2], [f64; 2], f64)>],
+    seg_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    g_min: f64,
+    g_max: f64,
+    jamb_snap: f64,
+) -> Vec<OpeningHint> {
+    const MAX_GEO_LEAF_CANDS: usize = 12_000;
+    let min_l = g_min * 0.45;
+    let max_l = g_max * 1.25;
+    let allow_layer0 = wall_layers.len() == 1 && wall_layers.contains("0");
+
+    let mut named_eligible: Vec<([f64; 2], [f64; 2], String, f64, [f64; 2])> = Vec::new();
+    let mut layer0_eligible: Vec<([f64; 2], [f64; 2], String, f64, [f64; 2])> = Vec::new();
+    for (a, b, ly) in leaf_cands {
+        let lk = ly.to_ascii_lowercase();
+        if !allow_layer0 && wall_layers.contains(&lk) {
+            continue;
+        }
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len < min_l || len > max_l {
+            continue;
+        }
+        let item = (*a, *b, lk, len, [dx / len, dy / len]);
+        if item.2 == "0" {
+            if layer0_eligible.len() < MAX_GEO_LEAF_CANDS {
+                layer0_eligible.push(item);
+            }
+        } else if named_eligible.len() < MAX_GEO_LEAF_CANDS {
+            named_eligible.push(item);
+        }
+    }
+    let rem = MAX_GEO_LEAF_CANDS.saturating_sub(named_eligible.len());
+    named_eligible.extend(layer0_eligible.into_iter().take(rem));
+    let eligible = named_eligible;
+
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    let cand_tree = RTree::bulk_load(
+        eligible
+            .iter()
+            .enumerate()
+            .map(|(i, (a, b, _, _, _))| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [a[0].min(b[0]), a[1].min(b[1])],
+                        [a[0].max(b[0]), a[1].max(b[1])],
+                    ),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let anchor_tol = jamb_snap * 2.5;
+    let free_wall_tol = jamb_snap * 3.0;
+    let tip_sib_tol = jamb_snap * 1.5;
+
+    // Returns `(touches_wall_end, has_oblique_wall_angle, has_colinear_wall_angle)`
+    let inspect_wall_anchor = |pt: [f64; 2], u_leaf: [f64; 2]| -> (bool, bool, bool) {
+        let env = AABB::from_corners(
+            [pt[0] - anchor_tol, pt[1] - anchor_tol],
+            [pt[0] + anchor_tol, pt[1] + anchor_tol],
+        );
+        let mut touches_end = false;
+        let mut has_oblique = false;
+        let mut has_colinear = false;
+        for nb in seg_tree.locate_in_envelope_intersecting(env) {
+            let k = nb.data;
+            if !(confirmed_wall[k] || is_jamb_cap[k]) {
+                continue;
+            }
+            let sk = &cand_segs[k];
+            let da = (pt[0] - sk.a[0]).hypot(pt[1] - sk.a[1]);
+            let db = (pt[0] - sk.b[0]).hypot(pt[1] - sk.b[1]);
+            if da <= anchor_tol || db <= anchor_tol {
+                touches_end = true;
+                if let Some((uk, _, _)) = seg_dirs[k] {
+                    let dot = (u_leaf[0] * uk[0] + u_leaf[1] * uk[1]).abs();
+                    if confirmed_wall[k] && dot <= 0.94 {
+                        has_oblique = true;
+                    }
+                    if confirmed_wall[k] && dot >= 0.97 {
+                        has_colinear = true;
+                    }
+                }
+            }
+        }
+        (touches_end, has_oblique, has_colinear)
+    };
+
+    let touches_any_confirmed_wall = |pt: [f64; 2], tol: f64| -> bool {
+        let env = AABB::from_corners([pt[0] - tol, pt[1] - tol], [pt[0] + tol, pt[1] + tol]);
+        seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let k = nb.data;
+            confirmed_wall[k] && dist_pt_seg(pt, cand_segs[k].a, cand_segs[k].b) <= tol
+        })
+    };
+
+    let tip_meets_sibling = |tip: [f64; 2], self_idx: usize, lk: &str, u_leaf: [f64; 2]| -> bool {
+        let env = AABB::from_corners(
+            [tip[0] - tip_sib_tol, tip[1] - tip_sib_tol],
+            [tip[0] + tip_sib_tol, tip[1] + tip_sib_tol],
+        );
+        cand_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let j = nb.data;
+            if j == self_idx {
+                return false;
+            }
+            let (ja, jb, ref jlk, _, ju) = eligible[j];
+            if jlk != lk {
+                return false;
+            }
+            let dot = (u_leaf[0] * ju[0] + u_leaf[1] * ju[1]).abs();
+            dot <= 0.85 && dist_pt_seg(tip, ja, jb) <= tip_sib_tol
+        })
+    };
+
+    let mut out = Vec::new();
+    for (idx, (a, b, lk, len, u)) in eligible.iter().enumerate() {
+        let (a_end, a_obl, a_col) = inspect_wall_anchor(*a, *u);
+        let (b_end, b_obl, b_col) = inspect_wall_anchor(*b, *u);
+        let is_swing_leaf = (a_end
+            && a_obl
+            && !b_end
+            && !touches_any_confirmed_wall(*b, free_wall_tol)
+            && !tip_meets_sibling(*b, idx, lk, *u))
+            || (b_end
+                && b_obl
+                && !a_end
+                && !touches_any_confirmed_wall(*a, free_wall_tol)
+                && !tip_meets_sibling(*a, idx, lk, *u));
+        let is_window_sill = a_end && b_end && a_col && b_col;
+        if is_swing_leaf || is_window_sill {
+            out.push(OpeningHint {
+                bbox: [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                ],
+                center: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                radius: 0.5 * *len,
+                seg: Some((*a, *b)),
+                span: Some(*len),
+            });
+        }
+    }
+    out
 }
 
 /// Pure geometric structural-gridline overhang filter (works with ZERO layer names / ZERO lexicons):

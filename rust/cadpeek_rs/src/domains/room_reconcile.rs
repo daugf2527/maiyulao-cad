@@ -365,6 +365,63 @@ fn split_room_code_and_name(
     Some((c.to_string(), Some(c.to_string())))
 }
 
+/// Parse a strictly positive integer token with no decimals, signs, or units (`"12"` -> `Some(12)`).
+fn parse_pure_pos_int(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = s.parse().ok()?;
+    (1..=10_000).contains(&n).then_some(n)
+}
+
+/// Pure-numeric / SI-area label check for split-chamber explicit area-tag corroboration
+/// (e.g. `"3.88"`, `"3,88"`, `"3.88m²"` — never matches descriptive text containing incidental digits).
+fn room_has_explicit_area_label(room: &VirtualRoom, target_m2: f64, rel_tol: f64) -> bool {
+    if !(target_m2.is_finite() && target_m2 > 0.05) {
+        return false;
+    }
+    room.labels.iter().any(|lbl| {
+        let t = lbl.trim();
+        if t.is_empty() || t.len() > 16 {
+            return false;
+        }
+        let only_num_or_si = t.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(c, '.' | ',' | ' ' | 'm' | 'M' | 's' | 'q' | '²' | '㎡')
+        });
+        if !only_num_or_si {
+            return false;
+        }
+        parse_area_m2_cell(t)
+            .is_some_and(|v| (v - target_m2).abs() / target_m2.max(1e-6) <= rel_tol)
+    })
+}
+
+/// Scale-invariant physical adjacency check across a single interior partition wall
+/// (`bbox` separation `<= max_wall_cad` along one axis and overlap `>= min_overlap_cad` along the other).
+fn rooms_adjacent_across_partition(
+    a: &VirtualRoom,
+    b: &VirtualRoom,
+    wall_max_mm: f64,
+) -> bool {
+    let Some(a_m2) = a.area_m2.filter(|v| *v > 1e-6 && a.area_cad > 1e-6) else {
+        return false;
+    };
+    let cad_per_m = (a.area_cad / a_m2).sqrt();
+    if !cad_per_m.is_finite() || cad_per_m <= 0.0 {
+        return false;
+    }
+    let max_wall_cad = (wall_max_mm / 1000.0) * cad_per_m * 1.2;
+    let min_overlap_cad = 0.30 * cad_per_m;
+    let dx = (a.bbox[0] - b.bbox[2]).max(b.bbox[0] - a.bbox[2]);
+    let dy = (a.bbox[1] - b.bbox[3]).max(b.bbox[1] - a.bbox[3]);
+    let ov_x = a.bbox[2].min(b.bbox[2]) - a.bbox[0].max(b.bbox[0]);
+    let ov_y = a.bbox[3].min(b.bbox[3]) - a.bbox[1].max(b.bbox[1]);
+    (dx >= -max_wall_cad * 0.25 && dx <= max_wall_cad && ov_y >= min_overlap_cad)
+        || (dy >= -max_wall_cad * 0.25 && dy <= max_wall_cad && ov_x >= min_overlap_cad)
+}
+
 /// Pure-structural (zero-lexicon) room schedule detector used ONLY as fallback when
 /// `schemas` is empty (e.g. `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` without a RulePack):
 /// requires an explicit SI physical area unit symbol (`m²`, `m2`, `㎡`, `sq.m`) in a header
@@ -464,6 +521,66 @@ fn parse_room_schedule_structural(
             break;
         }
     }
+    // Optional pure-integer count/capacity column (ZERO lexicons): sits right of `code_col`,
+    // carries a non-numeric header, and has pure positive integers across valid room rows
+    // (excluding 1..N serial-number columns and constant-1 floor-level columns).
+    let valid_row_indices: Vec<usize> = grid
+        .iter()
+        .enumerate()
+        .skip(hdr_row + 1)
+        .filter_map(|(ri, row)| {
+            let raw_code = row.get(cc).map(String::as_str).unwrap_or("");
+            let first_tok = raw_code.split_whitespace().next().unwrap_or("");
+            let has_code = looks_like_room_code_token(first_tok);
+            let has_area = row.get(ac).and_then(|s| parse_area_m2_cell(s)).is_some();
+            (has_code && has_area).then_some(ri)
+        })
+        .collect();
+
+    let mut seats_col: Option<usize> = None;
+    for c_idx in (cc + 1)..max_cols {
+        if c_idx == ac || Some(c_idx) == name_col {
+            continue;
+        }
+        let hdr_cell = grid
+            .get(hdr_row)
+            .and_then(|r| r.get(c_idx))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        if hdr_cell.is_empty()
+            || has_si_area_unit_symbol(hdr_cell)
+            || parse_area_m2_cell(hdr_cell).is_some()
+            || parse_pure_pos_int(hdr_cell).is_some()
+        {
+            continue;
+        }
+        let mut vals: Vec<usize> = Vec::new();
+        let mut all_valid = true;
+        for &ri in &valid_row_indices {
+            let raw = grid[ri].get(c_idx).map(String::as_str).unwrap_or("").trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(n) = parse_pure_pos_int(raw) {
+                vals.push(n);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if !all_valid || vals.is_empty() {
+            continue;
+        }
+        let is_serial = vals.len() >= 2 && vals.iter().enumerate().all(|(i, &v)| v == i + 1);
+        let is_const_one = vals.iter().all(|&v| v == 1);
+        let single_row_ok = vals.len() > 1 || (c_idx > ac && vals[0] >= 2);
+        if !is_serial && !is_const_one && single_row_ok {
+            seats_col = Some(c_idx);
+            break;
+        }
+    }
+
     let mut out = Vec::new();
     for row in grid.iter().skip(hdr_row + 1) {
         let raw_code = row.get(cc).map(String::as_str).unwrap_or("");
@@ -478,11 +595,14 @@ fn parse_room_schedule_structural(
         let Some(area) = row.get(ac).and_then(|s| parse_area_m2_cell(s)) else {
             continue;
         };
+        let declared_seats = seats_col
+            .and_then(|sc| row.get(sc))
+            .and_then(|s| parse_pure_pos_int(s));
         out.push(ScheduledRoomRow {
             code,
             name,
             scheduled_area_m2: Some(area),
-            declared_seats: None,
+            declared_seats,
             table_bbox: bbox,
         });
     }
@@ -844,6 +964,72 @@ pub fn reconcile_rooms_with_pack(
         }
     }
 
+    // Pure-structural split-chamber association (ZERO lexicons):
+    // When an architect places a room's code (e.g. "126") in one sub-chamber of a divided suite/bath
+    // and prints the combined scheduled area (e.g. "3.88") in the adjacent unmatched vestibule,
+    // bind the adjacent unmatched chamber iff:
+    //  1) `ru` has zero scheduled room codes of its own,
+    //  2) `ru` carries a pure numeric area tag matching `si.scheduled_area_m2` within 1%,
+    //  3) none of `si`'s currently matched rooms already carries that area tag,
+    //  4) `ru` is physically adjacent to one of `si`'s rooms across a single partition wall, AND
+    //  5) adding `ru`'s area strictly improves the match against `si.scheduled_area_m2` uniquely.
+    for ru in 0..nr {
+        if !clean_r_to_s[ru].is_empty() {
+            continue;
+        }
+        let Some(ru_area) = plan_rooms[ru].area_m2.filter(|v| *v > 0.05) else {
+            continue;
+        };
+        let mut candidate_si: Option<usize> = None;
+        let mut ambiguous = false;
+        for si in 0..ns {
+            let Some(a_sched) = sched_rows[si].scheduled_area_m2 else {
+                continue;
+            };
+            if clean_s_to_r[si].is_empty() {
+                continue;
+            }
+            if !room_has_explicit_area_label(plan_rooms[ru], a_sched, 0.01) {
+                continue;
+            }
+            let already_has_tag = clean_s_to_r[si]
+                .iter()
+                .any(|&ri| room_has_explicit_area_label(plan_rooms[ri], a_sched, 0.01));
+            if already_has_tag {
+                continue;
+            }
+            let adjacent = clean_s_to_r[si].iter().any(|&ri| {
+                rooms_adjacent_across_partition(
+                    plan_rooms[ri],
+                    plan_rooms[ru],
+                    closure_rules.wall_max_mm,
+                )
+            });
+            if !adjacent {
+                continue;
+            }
+            let cur_area: f64 = clean_s_to_r[si]
+                .iter()
+                .filter_map(|&ri| plan_rooms[ri].area_m2)
+                .sum();
+            if cur_area <= 0.0 || (cur_area + ru_area - a_sched).abs() >= (cur_area - a_sched).abs()
+            {
+                continue;
+            }
+            if candidate_si.is_some() {
+                ambiguous = true;
+                break;
+            }
+            candidate_si = Some(si);
+        }
+        if !ambiguous {
+            if let Some(si) = candidate_si {
+                clean_s_to_r[si].push(ru);
+                clean_r_to_s[ru].push(si);
+            }
+        }
+    }
+
     // Decompose into connected components for area reconciliation
     let mut s_visited = vec![false; ns];
     let mut r_visited = vec![false; nr];
@@ -1011,14 +1197,18 @@ pub fn reconcile_rooms_with_pack(
     }
 
     // Seat / capacity audit against counting-rule-matched block instances outside schedule bboxes
-    let seat_instances: Vec<&PlanBlockPoint<'_>> = block_instances
+    let non_schedule_blocks: Vec<&PlanBlockPoint<'_>> = block_instances
         .iter()
         .filter(|bi| {
-            matches_any_counting_rule(bi, &seat_rules)
-                && !schedule_bboxes
-                    .iter()
-                    .any(|&tb| point_in_bbox_padded(bi.x, bi.y, tb, 0.02))
+            !schedule_bboxes
+                .iter()
+                .any(|&tb| point_in_bbox_padded(bi.x, bi.y, tb, 0.02))
         })
+        .collect();
+    let seat_instances: Vec<&PlanBlockPoint<'_>> = non_schedule_blocks
+        .iter()
+        .copied()
+        .filter(|bi| matches_any_counting_rule(bi, &seat_rules))
         .collect();
 
     let cap_rows: Vec<usize> = (0..ns)
@@ -1036,17 +1226,52 @@ pub fn reconcile_rooms_with_pack(
         let mut in_room_names: BTreeMap<String, usize> = BTreeMap::new();
         let mut in_room_count = 0usize;
         if !comp_rooms.is_empty() {
-            for bi in &seat_instances {
-                if comp_rooms
-                    .iter()
-                    .any(|&ri| point_in_virtual_room(bi.x, bi.y, plan_rooms[ri]))
+            if !seat_rules.is_empty() {
+                for bi in &seat_instances {
+                    if comp_rooms
+                        .iter()
+                        .any(|&ri| point_in_virtual_room(bi.x, bi.y, plan_rooms[ri]))
+                    {
+                        in_room_count += 1;
+                        let nm = bi
+                            .canonical_block
+                            .unwrap_or(bi.block_name)
+                            .to_string();
+                        *in_room_names.entry(nm).or_insert(0) += 1;
+                    }
+                }
+            } else {
+                // Zero-lexicon structural fallback (used ONLY when no counting rules are active):
+                // find the dominant repeated interior block group (>= 2 instances within 0.25x..4x
+                // of the declared room capacity) inside the matched room polygon.
+                let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+                for bi in &non_schedule_blocks {
+                    if comp_rooms
+                        .iter()
+                        .any(|&ri| point_in_virtual_room(bi.x, bi.y, plan_rooms[ri]))
+                    {
+                        let nm = bi
+                            .canonical_block
+                            .unwrap_or(bi.block_name)
+                            .to_string();
+                        *by_name.entry(nm).or_insert(0) += 1;
+                    }
+                }
+                if let Some((best_nm, best_cnt)) = by_name
+                    .into_iter()
+                    .filter(|(_, cnt)| {
+                        *cnt >= 2
+                            && cnt.saturating_mul(4) >= declared
+                            && *cnt <= declared.saturating_mul(4)
+                    })
+                    .min_by(|(na, ca), (nb, cb)| {
+                        let da = (*ca as i64 - declared as i64).abs();
+                        let db = (*cb as i64 - declared as i64).abs();
+                        da.cmp(&db).then_with(|| cb.cmp(ca)).then_with(|| na.cmp(nb))
+                    })
                 {
-                    in_room_count += 1;
-                    let nm = bi
-                        .canonical_block
-                        .unwrap_or(bi.block_name)
-                        .to_string();
-                    *in_room_names.entry(nm).or_insert(0) += 1;
+                    in_room_count = best_cnt;
+                    in_room_names.insert(best_nm, best_cnt);
                 }
             }
         }
@@ -1439,5 +1664,83 @@ exclude_block_tokens = ["rollstuhl"]
             vec!["合计".into(), "450.0".into()],
         ];
         assert!(parse_room_schedule_grid(&sum_grid, [0.0; 4]).is_empty());
+    }
+
+    #[test]
+    fn test_split_chamber_area_tag_and_structural_capacity_one_pos_three_neg() {
+        // 1. Split-chamber explicit area-tag association (1 positive + 3 negative guards):
+        //    Positive: room "126" (2.055 m²) adjacent across 80mm wall to unmatched vestibule
+        //    bearing explicit area tag "3.88" (1.700 m²) -> merges into 3.755 vs 3.88 (3.22%).
+        let rooms = vec![
+            make_vroom(1, None, &["126"], 2.055, [47202.0, 13295.0, 48532.0, 14840.0]),
+            make_vroom(2, None, &["3.88"], 1.700, [48612.0, 13295.0, 49712.0, 14840.0]),
+            // Negative A: far-away unmatched room bearing "9.00" (> wall_max) must NOT bind to 101
+            make_vroom(3, None, &["101"], 5.000, [0.0, 0.0, 2500.0, 2000.0]),
+            make_vroom(4, None, &["9.00"], 4.000, [10000.0, 0.0, 12000.0, 2000.0]),
+            // Negative B: room "102" ALREADY carries its own "6.00" tag -> must NOT steal neighbor
+            make_vroom(5, None, &["102", "6.00"], 4.000, [20000.0, 0.0, 22000.0, 2000.0]),
+            make_vroom(6, None, &["6.00"], 2.000, [22080.0, 0.0, 23080.0, 2000.0]),
+            // Negative C: adjacent unmatched room whose area tag mismatches schedule ("7.50" != 5.00)
+            make_vroom(7, None, &["103"], 3.000, [30000.0, 0.0, 31500.0, 2000.0]),
+            make_vroom(8, None, &["7.50"], 2.000, [31580.0, 0.0, 32580.0, 2000.0]),
+        ];
+        let tbl = make_grid_table(
+            vec![
+                vec!["Room", "Area, m²"],
+                vec!["126", "3,88m²"],
+                vec!["101", "9,00m²"],
+                vec!["102", "6,00m²"],
+                vec!["103", "5,00m²"],
+            ],
+            [60000.0, 0.0, 70000.0, 5000.0],
+        );
+        let rec = reconcile_rooms_with_tables(&rooms, &[], &[tbl], &[]);
+        let c126 = rec.area_checks.iter().find(|c| c.room_codes == vec!["126"]).expect("126");
+        assert_eq!(c126.match_kind, "one_to_many_split");
+        assert_eq!(c126.virtual_room_ids, vec![1, 2]);
+        assert!((c126.measured_area_m2.unwrap() - 3.755).abs() < 0.01);
+        assert_eq!(c126.status, "ok");
+
+        for (code, expected_ids) in [("101", vec![3]), ("102", vec![5]), ("103", vec![7])] {
+            let chk = rec.area_checks.iter().find(|c| c.room_codes == vec![code]).expect(code);
+            assert_eq!(chk.virtual_room_ids, expected_ids, "negative guard failed for {code}");
+        }
+
+        // 2. Zero-lexicon structural capacity column + dominant repeated interior block audit:
+        //    Positive: single room row with SI area + right-side integer count ("12") and 10 blocks.
+        let pos_grid = vec![
+            vec!["ID".into(), "Val (m2)".into(), "Count".into()],
+            vec!["101 Hall".into(), "48.0".into(), "12".into()],
+        ];
+        let pos_rows = parse_room_schedule_with_schemas(&pos_grid, [10000.0, 0.0, 15000.0, 3000.0], &[]);
+        assert_eq!(pos_rows.len(), 1);
+        assert_eq!(pos_rows[0].declared_seats, Some(12));
+
+        //    Negative 1: sequential 1, 2, 3 serial-number column must NOT be parsed as capacity.
+        let serial_grid = vec![
+            vec!["Code".into(), "Val (m2)".into(), "Seq".into()],
+            vec!["101".into(), "20.0".into(), "1".into()],
+            vec!["102".into(), "30.0".into(), "2".into()],
+            vec!["103".into(), "40.0".into(), "3".into()],
+        ];
+        let serial_rows = parse_room_schedule_with_schemas(&serial_grid, [0.0; 4], &[]);
+        assert!(serial_rows.iter().all(|r| r.declared_seats.is_none()));
+
+        //    Negative 2: constant-1 floor-level column must NOT be parsed as capacity.
+        let floor_grid = vec![
+            vec!["Code".into(), "Val (m2)".into(), "Lvl".into()],
+            vec!["101".into(), "20.0".into(), "1".into()],
+            vec!["102".into(), "30.0".into(), "1".into()],
+        ];
+        let floor_rows = parse_room_schedule_with_schemas(&floor_grid, [0.0; 4], &[]);
+        assert!(floor_rows.iter().all(|r| r.declared_seats.is_none()));
+
+        //    Negative 3: single-row value == 1 must NOT be parsed as capacity.
+        let one_grid = vec![
+            vec!["Code".into(), "Val (m2)".into(), "Lvl".into()],
+            vec!["101".into(), "20.0".into(), "1".into()],
+        ];
+        let one_rows = parse_room_schedule_with_schemas(&one_grid, [0.0; 4], &[]);
+        assert!(one_rows.iter().all(|r| r.declared_seats.is_none()));
     }
 }

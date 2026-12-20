@@ -12,7 +12,8 @@
 
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
-    cluster_heavy_lineweight_indices, dist_pt_seg, filter_overhanging_gridlines, has_col_seg_near,
+    cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
+    filter_overhanging_gridlines, gap_crosses_confirmed_wall, has_col_seg_near,
     has_opening_hint_near, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
 };
 use crate::domains::takeoff_defaults::{
@@ -680,6 +681,7 @@ fn extract_rooms_on_layers_with_budget(
     let sl_cos_face = rules.door_facing_angle_deg.to_radians().cos();
 
     let mut all_segs: Vec<RawSeg> = Vec::new();
+    let mut geo_leaf_cands: Vec<([f64; 2], [f64; 2], String)> = Vec::new();
     let mut col_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut door_arcs: Vec<DoorArc> = Vec::new();
     let mut opening_hints: Vec<OpeningHint> = Vec::new();
@@ -854,19 +856,26 @@ fn extract_rooms_on_layers_with_budget(
                 }
                 continue;
             }
-            if let Some(pa) = e.projected_arc.as_deref() {
-                let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
-                let sweep_deg = pa.sweep.abs().to_degrees();
-                if r >= g_min * 0.4
-                    && r <= g_max * 1.25
-                    && (25.0..=190.0).contains(&sweep_deg)
-                {
-                    door_arcs.push(DoorArc {
-                        center: [pa.center.0, pa.center.1],
-                        radius: r,
-                        start_pt: eval_projected_arc(pa, pa.start),
-                        end_pt: eval_projected_arc(pa, pa.start + pa.sweep),
-                    });
+            if !in_small_repeated_block
+                && !matches!(
+                    role,
+                    EntityRole::AxisGridline | EntityRole::NonWall | EntityRole::ColumnObstacle
+                )
+            {
+                if let Some(pa) = e.projected_arc.as_deref() {
+                    let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
+                    let sweep_deg = pa.sweep.abs().to_degrees();
+                    if r >= g_min * 0.4
+                        && r <= g_max * 1.25
+                        && (40.0..=190.0).contains(&sweep_deg)
+                    {
+                        door_arcs.push(DoorArc {
+                            center: [pa.center.0, pa.center.1],
+                            radius: r,
+                            start_pt: eval_projected_arc(pa, pa.start),
+                            end_pt: eval_projected_arc(pa, pa.start + pa.sweep),
+                        });
+                    }
                 }
             }
             continue;
@@ -923,9 +932,6 @@ fn extract_rooms_on_layers_with_budget(
             // Tier 3 pure-geometry exclusions for unclassified Candidate segments:
             // schedule frames, geometric AxisGrid lines, and non-XREF fixture/equipment blocks.
             if !is_wall_ly {
-                if in_small_repeated_block {
-                    continue;
-                }
                 if is_segment_in_excluded_box(a, b, excluded_table_bboxes) {
                     continue;
                 }
@@ -935,6 +941,15 @@ fn extract_rooms_on_layers_with_budget(
                     {
                         continue;
                     }
+                }
+                // Record candidate doorway-length LINEs BEFORE skipping small blocks so
+                // INSERT door blocks (e.g. `d9`) are still recoverable geometrically when
+                // layer/block lexicons are non-standard or ablated.
+                if seg_len >= g_min * 0.45 && seg_len <= g_max * 1.25 {
+                    geo_leaf_cands.push((a, b, e.layer.clone()));
+                }
+                if in_small_repeated_block {
+                    continue;
                 }
             }
             if seg_len >= w_min * 0.4 {
@@ -1174,6 +1189,7 @@ fn extract_rooms_on_layers_with_budget(
     } else {
         all_segs
     };
+    let mut overflow_named_segs: Vec<RawSeg> = Vec::new();
     if cand_segs.len() > budget.max_cand_segments {
         let before = cand_segs.len();
         let mut indexed: Vec<(f64, RawSeg)> = cand_segs
@@ -1193,11 +1209,14 @@ fn extract_rooms_on_layers_with_budget(
             "virtual_rooms_segment_cap_applied(kept={},dropped={dropped})",
             budget.max_cand_segments
         ));
-        cand_segs = indexed
-            .into_iter()
-            .take(budget.max_cand_segments)
-            .map(|(_, s)| s)
-            .collect();
+        let mut iter = indexed.into_iter().map(|(_, s)| s);
+        cand_segs = iter.by_ref().take(budget.max_cand_segments).collect();
+        if explicit_wall_count == 0 {
+            overflow_named_segs = iter
+                .filter(|s| s.layer != "0")
+                .take(budget.max_cand_segments)
+                .collect();
+        }
     }
 
     if cand_segs.len() < 4 {
@@ -1220,26 +1239,251 @@ fn extract_rooms_on_layers_with_budget(
     // Step 1: Parallel Double-Line Wall Pair Detector
     // ========================================================================
     crate::cache_version::check_cancelled()?;
-    let seg_dirs: Vec<Option<([f64; 2], [f64; 2], f64)>> = cand_segs
-        .iter()
-        .map(|s| canonical_dir(s.a, s.b))
-        .collect();
-    let seg_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = cand_segs
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            GeomWithData::new(
-                Rectangle::from_corners(
-                    [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
-                    [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
-                ),
-                i,
-            )
-        })
-        .collect();
-    let seg_tree = RTree::bulk_load(seg_tree_items);
-
     let cos_ang_tol = 3.0_f64.to_radians().cos();
+    let comb_n_tol = (w_min * 0.25).max(10.0 * mm_to_unit);
+    let mut step1_checks = 0u64;
+    let mut step1_budget_hit = false;
+
+    let mut seg_dirs: Vec<Option<([f64; 2], [f64; 2], f64)>>;
+    let mut seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
+    let mut primary_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)>;
+    let mut short_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)>;
+    let mut is_comb_hatch: Vec<bool>;
+    let mut allowed_geo_wall_layers: Option<HashSet<String>> = None;
+
+    let mut pass = 0u8;
+    loop {
+        seg_dirs = cand_segs.iter().map(|s| canonical_dir(s.a, s.b)).collect();
+        seg_tree = RTree::bulk_load(
+            cand_segs
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                            [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                        ),
+                        i,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        primary_pair_cands = Vec::new();
+        short_pair_cands = Vec::new();
+        // Track distinct parallel normal offsets per segment to reject exploded hatches / periodic
+        // combs (>= 4 distinct parallel neighbors overlapping within [w_min, w_max]) purely geometrically.
+        let mut seg_parallel_offsets: Vec<Vec<f64>> = vec![Vec::new(); cand_segs.len()];
+
+        'step1_pairs: for i in 0..cand_segs.len() {
+            if i.is_multiple_of(256) {
+                crate::cache_version::check_cancelled()?;
+            }
+            let Some((u_i, n_i, _len_i)) = seg_dirs[i] else {
+                continue;
+            };
+            let si = &cand_segs[i];
+            let ti0 = si.a[0] * u_i[0] + si.a[1] * u_i[1];
+            let ti1 = si.b[0] * u_i[0] + si.b[1] * u_i[1];
+            let (ti_lo, ti_hi) = (ti0.min(ti1), ti0.max(ti1));
+            let ni_off = si.a[0] * n_i[0] + si.a[1] * n_i[1];
+
+            let env = AABB::from_corners(
+                [si.a[0].min(si.b[0]) - w_max, si.a[1].min(si.b[1]) - w_max],
+                [si.a[0].max(si.b[0]) + w_max, si.a[1].max(si.b[1]) + w_max],
+            );
+            for nb in seg_tree.locate_in_envelope_intersecting(env) {
+                step1_checks += 1;
+                if step1_checks > budget.max_step1_checks {
+                    step1_budget_hit = true;
+                    break 'step1_pairs;
+                }
+                if step1_checks.is_multiple_of(4096) {
+                    crate::cache_version::check_cancelled()?;
+                }
+                let j = nb.data;
+                if j <= i {
+                    continue;
+                }
+                let Some((u_j, _n_j, _len_j)) = seg_dirs[j] else {
+                    continue;
+                };
+                let dot = (u_i[0] * u_j[0] + u_i[1] * u_j[1]).abs();
+                if dot < cos_ang_tol {
+                    continue;
+                }
+                let sj = &cand_segs[j];
+                // Unclassified candidate segments only pair within their own layer (0 pairs with 0;
+                // named layers pair with themselves; explicit wall layers may pair across wall sub-layers).
+                if !si.layer.eq_ignore_ascii_case(&sj.layer)
+                    && !(si.is_wall_layer && sj.is_wall_layer)
+                {
+                    continue;
+                }
+                let nj_a = sj.a[0] * n_i[0] + sj.a[1] * n_i[1];
+                let nj_b = sj.b[0] * n_i[0] + sj.b[1] * n_i[1];
+                let nj_off = 0.5 * (nj_a + nj_b);
+                let d_perp = (nj_off - ni_off).abs();
+                if d_perp < w_min || d_perp > w_max {
+                    continue;
+                }
+                let tj0 = sj.a[0] * u_i[0] + sj.a[1] * u_i[1];
+                let tj1 = sj.b[0] * u_i[0] + sj.b[1] * u_i[1];
+                let (tj_lo, tj_hi) = (tj0.min(tj1), tj0.max(tj1));
+                let ov_lo = ti_lo.max(tj_lo);
+                let ov_hi = ti_hi.min(tj_hi);
+                let overlap = ov_hi - ov_lo;
+                let min_overlap = if si.is_wall_layer && sj.is_wall_layer {
+                    d_perp * 1.1
+                } else {
+                    d_perp * 1.5
+                };
+                if overlap >= min_overlap {
+                    // Record distinct parallel normal offsets on both segments (capped at 5)
+                    if seg_parallel_offsets[i].len() < 5
+                        && !seg_parallel_offsets[i]
+                            .iter()
+                            .any(|&v| (v - nj_off).abs() <= comb_n_tol)
+                    {
+                        seg_parallel_offsets[i].push(nj_off);
+                    }
+                    if seg_parallel_offsets[j].len() < 5
+                        && !seg_parallel_offsets[j]
+                            .iter()
+                            .any(|&v| (v - ni_off).abs() <= comb_n_tol)
+                    {
+                        seg_parallel_offsets[j].push(ni_off);
+                    }
+                    primary_pair_cands.push((i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off));
+                } else if overlap >= d_perp * 0.35
+                    && short_pair_cands.len() < budget.max_wall_strips
+                    && ((si.is_wall_layer && sj.is_wall_layer)
+                        || si.layer.eq_ignore_ascii_case(&sj.layer))
+                {
+                    short_pair_cands.push((i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off));
+                }
+            }
+        }
+
+        // Reject periodic parallel combs / exploded hatches (>= 4 distinct parallel neighbor tracks
+        // on unclassified Candidate segments) before committing confirmed double-line walls.
+        is_comb_hatch = (0..cand_segs.len())
+            .map(|i| !cand_segs[i].is_wall_layer && seg_parallel_offsets[i].len() >= 4)
+            .collect();
+
+        // Tier 3 pure-geometry architectural wall-layer corroboration (ZERO lexicons):
+        // On large cluttered multi-layer drawings (`cand_segs > 2000`) when no explicit wall layers
+        // were provided (e.g. non-English/arbitrary layer names or `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`),
+        // real architectural double-line wall layers exhibit BOTH:
+        //   1) High clean double-line wall purity (`clean_paired / total >= 0.40`, `comb_ratio < 0.25`), AND
+        //   2) Direct geometric contact with detected door swing ARCs (which terminate at wall openings,
+        //      never inside unrelated facade elevations or hatch clutter on layer "0").
+        // When at least one named non-"0" layer satisfies both geometric criteria, narrow `cand_segs`
+        // to those geometrically corroborated wall layers (restoring any short door nibs / jamb caps
+        // previously evicted by layer-"0" clutter under `max_cand_segments`) and re-run Step 1 cleanly.
+        if pass == 0
+            && explicit_wall_count == 0
+            && cand_segs.len() > 2000
+            && !primary_pair_cands.is_empty()
+        {
+            let mut layer_total: HashMap<String, usize> = HashMap::new();
+            let mut layer_comb: HashMap<String, usize> = HashMap::new();
+            for (i, s) in cand_segs.iter().enumerate() {
+                let lk = s.layer.to_ascii_lowercase();
+                *layer_total.entry(lk.clone()).or_insert(0) += 1;
+                if is_comb_hatch[i] {
+                    *layer_comb.entry(lk).or_insert(0) += 1;
+                }
+            }
+            let mut layer_clean_segs: HashMap<String, HashSet<usize>> = HashMap::new();
+            let mut layer_clean_pairs: HashMap<String, usize> = HashMap::new();
+            for &(i, j, _, _, _, _, _, _, _) in &primary_pair_cands {
+                if is_comb_hatch[i] || is_comb_hatch[j] {
+                    continue;
+                }
+                let lk = cand_segs[i].layer.to_ascii_lowercase();
+                *layer_clean_pairs.entry(lk.clone()).or_insert(0) += 1;
+                let set = layer_clean_segs.entry(lk).or_default();
+                set.insert(i);
+                set.insert(j);
+            }
+            // Count how many door swing ARCs touch each clean double-line layer
+            let mut layer_door_hits: HashMap<String, usize> = HashMap::new();
+            if !door_arcs.is_empty() {
+                let arc_tol = w_max * 1.5;
+                for da in &door_arcs {
+                    let mut touched: HashSet<String> = HashSet::new();
+                    for pt in [da.center, da.start_pt, da.end_pt] {
+                        let env = AABB::from_corners(
+                            [pt[0] - arc_tol, pt[1] - arc_tol],
+                            [pt[0] + arc_tol, pt[1] + arc_tol],
+                        );
+                        for nb in seg_tree.locate_in_envelope_intersecting(env) {
+                            let k = nb.data;
+                            if is_comb_hatch[k] {
+                                continue;
+                            }
+                            let lk = cand_segs[k].layer.to_ascii_lowercase();
+                            if layer_clean_segs.get(&lk).is_some_and(|s| s.contains(&k))
+                                && dist_pt_seg(pt, cand_segs[k].a, cand_segs[k].b) <= arc_tol
+                            {
+                                touched.insert(lk);
+                            }
+                        }
+                    }
+                    for lk in touched {
+                        *layer_door_hits.entry(lk).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut geo_wall_layers: HashSet<String> = HashSet::new();
+            let mut has_corroborated_named_wall = false;
+            for (lk, &tot) in &layer_total {
+                if tot == 0 {
+                    continue;
+                }
+                let clean_pairs = layer_clean_pairs.get(lk).copied().unwrap_or(0);
+                let clean_segs = layer_clean_segs.get(lk).map(HashSet::len).unwrap_or(0);
+                let comb_segs = layer_comb.get(lk).copied().unwrap_or(0);
+                let door_hits = layer_door_hits.get(lk).copied().unwrap_or(0);
+                let purity = clean_segs as f64 / tot as f64;
+                let comb_ratio = comb_segs as f64 / tot as f64;
+                if lk != "0" && clean_pairs >= 10 && purity >= 0.40 && comb_ratio < 0.25 && door_hits >= 1 {
+                    has_corroborated_named_wall = true;
+                }
+                if lk != "0" && clean_pairs >= 4 && purity >= 0.40 && comb_ratio < 0.25 && door_hits >= 1 {
+                    geo_wall_layers.insert(lk.clone());
+                }
+            }
+            if has_corroborated_named_wall && !geo_wall_layers.is_empty() && !step1_budget_hit {
+                let mut narrowed: Vec<RawSeg> = cand_segs
+                    .iter()
+                    .filter(|s| geo_wall_layers.contains(&s.layer.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+                for s in overflow_named_segs.drain(..) {
+                    if narrowed.len() >= budget.max_cand_segments {
+                        break;
+                    }
+                    if geo_wall_layers.contains(&s.layer.to_ascii_lowercase()) {
+                        narrowed.push(s);
+                    }
+                }
+                if narrowed.len() >= 4 {
+                    for s in &mut narrowed {
+                        s.is_wall_layer = true;
+                    }
+                    cand_segs = narrowed;
+                    allowed_geo_wall_layers = Some(geo_wall_layers);
+                    pass = 1;
+                    continue;
+                }
+                allowed_geo_wall_layers = Some(geo_wall_layers);
+            }
+        }
+        break;
+    }
+
     let mut confirmed_wall: Vec<bool> = vec![false; cand_segs.len()];
     let mut wall_strips: Vec<WallStrip> = Vec::new();
     let mut seen_strip_keys: HashSet<(i32, i64, i64, i64, i64)> = HashSet::new();
@@ -1266,199 +1510,6 @@ fn extract_rooms_on_layers_with_budget(
     };
     let mut wall_pairs_detected = 0usize;
     let mut max_detected_wall_thick = 0.0_f64;
-    let mut primary_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)> =
-        Vec::new();
-    let mut short_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)> =
-        Vec::new();
-    // Track distinct parallel normal offsets per segment to reject exploded hatches / periodic
-    // combs (>= 4 distinct parallel neighbors overlapping within [w_min, w_max]) purely geometrically.
-    let mut seg_parallel_offsets: Vec<Vec<f64>> = vec![Vec::new(); cand_segs.len()];
-    let comb_n_tol = (w_min * 0.25).max(10.0 * mm_to_unit);
-    let mut step1_checks = 0u64;
-    let mut step1_budget_hit = false;
-
-    'step1_pairs: for i in 0..cand_segs.len() {
-        if i.is_multiple_of(256) {
-            crate::cache_version::check_cancelled()?;
-        }
-        let Some((u_i, n_i, _len_i)) = seg_dirs[i] else {
-            continue;
-        };
-        let si = &cand_segs[i];
-        let ti0 = si.a[0] * u_i[0] + si.a[1] * u_i[1];
-        let ti1 = si.b[0] * u_i[0] + si.b[1] * u_i[1];
-        let (ti_lo, ti_hi) = (ti0.min(ti1), ti0.max(ti1));
-        let ni_off = si.a[0] * n_i[0] + si.a[1] * n_i[1];
-
-        let env = AABB::from_corners(
-            [si.a[0].min(si.b[0]) - w_max, si.a[1].min(si.b[1]) - w_max],
-            [si.a[0].max(si.b[0]) + w_max, si.a[1].max(si.b[1]) + w_max],
-        );
-        for nb in seg_tree.locate_in_envelope_intersecting(env) {
-            step1_checks += 1;
-            if step1_checks > budget.max_step1_checks {
-                step1_budget_hit = true;
-                break 'step1_pairs;
-            }
-            if step1_checks.is_multiple_of(4096) {
-                crate::cache_version::check_cancelled()?;
-            }
-            let j = nb.data;
-            if j <= i {
-                continue;
-            }
-            let Some((u_j, _n_j, _len_j)) = seg_dirs[j] else {
-                continue;
-            };
-            let dot = (u_i[0] * u_j[0] + u_i[1] * u_j[1]).abs();
-            if dot < cos_ang_tol {
-                continue;
-            }
-            let sj = &cand_segs[j];
-            // Unclassified candidate segments only pair within their own layer (0 pairs with 0;
-            // named layers pair with themselves; explicit wall layers may pair across wall sub-layers).
-            if !si.layer.eq_ignore_ascii_case(&sj.layer)
-                && !(si.is_wall_layer && sj.is_wall_layer)
-            {
-                continue;
-            }
-            let nj_a = sj.a[0] * n_i[0] + sj.a[1] * n_i[1];
-            let nj_b = sj.b[0] * n_i[0] + sj.b[1] * n_i[1];
-            let nj_off = 0.5 * (nj_a + nj_b);
-            let d_perp = (nj_off - ni_off).abs();
-            if d_perp < w_min || d_perp > w_max {
-                continue;
-            }
-            let tj0 = sj.a[0] * u_i[0] + sj.a[1] * u_i[1];
-            let tj1 = sj.b[0] * u_i[0] + sj.b[1] * u_i[1];
-            let (tj_lo, tj_hi) = (tj0.min(tj1), tj0.max(tj1));
-            let ov_lo = ti_lo.max(tj_lo);
-            let ov_hi = ti_hi.min(tj_hi);
-            let overlap = ov_hi - ov_lo;
-            let min_overlap = if si.is_wall_layer && sj.is_wall_layer {
-                d_perp * 1.1
-            } else {
-                d_perp * 1.5
-            };
-            if overlap >= min_overlap {
-                // Record distinct parallel normal offsets on both segments (capped at 5)
-                if seg_parallel_offsets[i].len() < 5
-                    && !seg_parallel_offsets[i]
-                        .iter()
-                        .any(|&v| (v - nj_off).abs() <= comb_n_tol)
-                {
-                    seg_parallel_offsets[i].push(nj_off);
-                }
-                if seg_parallel_offsets[j].len() < 5
-                    && !seg_parallel_offsets[j]
-                        .iter()
-                        .any(|&v| (v - ni_off).abs() <= comb_n_tol)
-                {
-                    seg_parallel_offsets[j].push(ni_off);
-                }
-                primary_pair_cands.push((i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off));
-            } else if overlap >= d_perp * 0.35
-                && short_pair_cands.len() < budget.max_wall_strips
-                && ((si.is_wall_layer && sj.is_wall_layer)
-                    || si.layer.eq_ignore_ascii_case(&sj.layer))
-            {
-                short_pair_cands.push((i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off));
-            }
-        }
-    }
-
-    // Reject periodic parallel combs / exploded hatches (>= 4 distinct parallel neighbor tracks
-    // on unclassified Candidate segments) before committing confirmed double-line walls.
-    let is_comb_hatch: Vec<bool> = (0..cand_segs.len())
-        .map(|i| !cand_segs[i].is_wall_layer && seg_parallel_offsets[i].len() >= 4)
-        .collect();
-
-    // Tier 3 pure-geometry architectural wall-layer corroboration (ZERO lexicons):
-    // On large cluttered multi-layer drawings (`cand_segs > 2000`) when no explicit wall layers
-    // were provided (e.g. non-English/arbitrary layer names or `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`),
-    // real architectural double-line wall layers exhibit BOTH:
-    //   1) High clean double-line wall purity (`clean_paired / total >= 0.40`, `comb_ratio < 0.25`), AND
-    //   2) Direct geometric contact with detected door swing ARCs (which terminate at wall openings,
-    //      never inside unrelated facade elevations or hatch clutter on layer "0").
-    // When at least one named non-"0" layer satisfies both geometric criteria, restrict Step 1/2/3
-    // wall pairs to geometrically clean architectural wall layers so clutter layers cannot drown rooms.
-    let mut allowed_geo_wall_layers: Option<HashSet<String>> = None;
-    if explicit_wall_count == 0 && cand_segs.len() > 2000 && !primary_pair_cands.is_empty() {
-        let mut layer_total: HashMap<String, usize> = HashMap::new();
-        let mut layer_comb: HashMap<String, usize> = HashMap::new();
-        for (i, s) in cand_segs.iter().enumerate() {
-            let lk = s.layer.to_ascii_lowercase();
-            *layer_total.entry(lk.clone()).or_insert(0) += 1;
-            if is_comb_hatch[i] {
-                *layer_comb.entry(lk).or_insert(0) += 1;
-            }
-        }
-        let mut layer_clean_segs: HashMap<String, HashSet<usize>> = HashMap::new();
-        let mut layer_clean_pairs: HashMap<String, usize> = HashMap::new();
-        for &(i, j, _, _, _, _, _, _, _) in &primary_pair_cands {
-            if is_comb_hatch[i] || is_comb_hatch[j] {
-                continue;
-            }
-            let lk = cand_segs[i].layer.to_ascii_lowercase();
-            *layer_clean_pairs.entry(lk.clone()).or_insert(0) += 1;
-            let set = layer_clean_segs.entry(lk).or_default();
-            set.insert(i);
-            set.insert(j);
-        }
-        // Count how many door swing ARCs touch each clean double-line layer
-        let mut layer_door_hits: HashMap<String, usize> = HashMap::new();
-        if !door_arcs.is_empty() {
-            let arc_tol = w_max * 1.5;
-            for da in &door_arcs {
-                let mut touched: HashSet<String> = HashSet::new();
-                for pt in [da.center, da.start_pt, da.end_pt] {
-                    let env = AABB::from_corners(
-                        [pt[0] - arc_tol, pt[1] - arc_tol],
-                        [pt[0] + arc_tol, pt[1] + arc_tol],
-                    );
-                    for nb in seg_tree.locate_in_envelope_intersecting(env) {
-                        let k = nb.data;
-                        if is_comb_hatch[k] {
-                            continue;
-                        }
-                        let lk = cand_segs[k].layer.to_ascii_lowercase();
-                        if layer_clean_segs.get(&lk).is_some_and(|s| s.contains(&k))
-                            && dist_pt_seg(pt, cand_segs[k].a, cand_segs[k].b) <= arc_tol
-                        {
-                            touched.insert(lk);
-                        }
-                    }
-                }
-                for lk in touched {
-                    *layer_door_hits.entry(lk).or_insert(0) += 1;
-                }
-            }
-        }
-        // Identify named non-"0" layers with clean double-line wall geometry + door-arc contact
-        let mut geo_wall_layers: HashSet<String> = HashSet::new();
-        let mut has_corroborated_named_wall = false;
-        for (lk, &tot) in &layer_total {
-            if tot == 0 {
-                continue;
-            }
-            let clean_pairs = layer_clean_pairs.get(lk).copied().unwrap_or(0);
-            let clean_segs = layer_clean_segs.get(lk).map(HashSet::len).unwrap_or(0);
-            let comb_segs = layer_comb.get(lk).copied().unwrap_or(0);
-            let door_hits = layer_door_hits.get(lk).copied().unwrap_or(0);
-            let purity = clean_segs as f64 / tot as f64;
-            let comb_ratio = comb_segs as f64 / tot as f64;
-            if lk != "0" && clean_pairs >= 10 && purity >= 0.40 && comb_ratio < 0.25 && door_hits >= 1 {
-                has_corroborated_named_wall = true;
-            }
-            // Keep clean non-clutter layers with genuine wall pairs + door contact (or very high purity)
-            if lk != "0" && clean_pairs >= 4 && purity >= 0.40 && comb_ratio < 0.25 && door_hits >= 1 {
-                geo_wall_layers.insert(lk.clone());
-            }
-        }
-        if has_corroborated_named_wall && !geo_wall_layers.is_empty() {
-            allowed_geo_wall_layers = Some(geo_wall_layers);
-        }
-    }
 
     for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in primary_pair_cands {
         if is_comb_hatch[i] || is_comb_hatch[j] {
@@ -1488,10 +1539,71 @@ fn extract_rooms_on_layers_with_budget(
         );
     }
 
-    // Second pass: promote short corner door nibs (>= 0.35 * d_perp) adjacent to corners/parallel walls
+    // Second pass: promote short corner door nibs (>= 0.35 * d_perp) adjacent to corners/parallel walls,
+    // while strictly excluding perpendicular jamb end-caps that span between two parallel faces of an
+    // intersecting wall (which otherwise create phantom interior wall tracks and destroy `is_jamb_cap`).
     let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
     if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
+        let is_perpendicular_jamb_cap = |idx: usize, checks: &mut u64| -> bool {
+            let Some((u_s, _, len_s)) = seg_dirs[idx] else {
+                return false;
+            };
+            if len_s < w_min * 0.75 || len_s > w_max * 1.35 {
+                return false;
+            }
+            let s = &cand_segs[idx];
+            let tol = jamb_snap * 1.2;
+            let collect_perp = |pt: [f64; 2], checks: &mut u64| -> Vec<(usize, [f64; 2], f64, f64)> {
+                let mut hits = Vec::new();
+                let env = AABB::from_corners([pt[0] - tol, pt[1] - tol], [pt[0] + tol, pt[1] + tol]);
+                for nb in seg_tree.locate_in_envelope_intersecting(env) {
+                    *checks += 1;
+                    if *checks > budget.max_step1_checks {
+                        break;
+                    }
+                    let k = nb.data;
+                    if k == idx || !confirmed_primary[k] {
+                        continue;
+                    }
+                    let sk = &cand_segs[k];
+                    let Some((uk, _, klen)) = seg_dirs[k] else {
+                        continue;
+                    };
+                    if klen < w_min * 0.9 || (u_s[0] * uk[0] + u_s[1] * uk[1]).abs() > 0.25 {
+                        continue;
+                    }
+                    if dist_pt_seg(pt, sk.a, sk.b) <= tol {
+                        let t0 = sk.a[0] * uk[0] + sk.a[1] * uk[1];
+                        let t1 = sk.b[0] * uk[0] + sk.b[1] * uk[1];
+                        hits.push((k, uk, t0.min(t1), t0.max(t1)));
+                    }
+                }
+                hits
+            };
+            let perp_a = collect_perp(s.a, checks);
+            if perp_a.is_empty() {
+                return false;
+            }
+            let perp_b = collect_perp(s.b, checks);
+            for &(ka, ua, ta0, ta1) in &perp_a {
+                for &(kb, ub, tb0, tb1) in &perp_b {
+                    if ka == kb {
+                        continue;
+                    }
+                    let dot = ua[0] * ub[0] + ua[1] * ub[1];
+                    if dot.abs() < 0.95 {
+                        continue;
+                    }
+                    let (b0, b1) = if dot >= 0.0 { (tb0, tb1) } else { (-tb1, -tb0) };
+                    let ov = ta1.min(b1) - ta0.max(b0);
+                    if ov >= w_min * 0.5 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
         let touches_confirmed_corner =
             |pt: [f64; 2], u_ref: [f64; 2], checks: &mut u64| -> bool {
                 let env = AABB::from_corners(
@@ -1534,6 +1646,11 @@ fn extract_rooms_on_layers_with_budget(
                 step1_budget_hit = true;
                 break;
             }
+            if is_perpendicular_jamb_cap(i, &mut step1_checks)
+                || is_perpendicular_jamb_cap(j, &mut step1_checks)
+            {
+                continue;
+            }
             let si = &cand_segs[i];
             let sj = &cand_segs[j];
             let corner_adj = touches_confirmed_corner(si.a, u_i, &mut step1_checks)
@@ -1570,18 +1687,6 @@ fn extract_rooms_on_layers_with_budget(
 
     let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
     let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
-    let opening_hint_tree = RTree::bulk_load(
-        opening_hints
-            .iter()
-            .enumerate()
-            .map(|(i, oh)| {
-                GeomWithData::new(
-                    Rectangle::from_corners([oh.bbox[0], oh.bbox[1]], [oh.bbox[2], oh.bbox[3]]),
-                    i,
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
     let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
     let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut single_line_mode = false;
@@ -1679,73 +1784,111 @@ fn extract_rooms_on_layers_with_budget(
         }
     }
 
-    if !single_line_mode {
-    // Identify jamb caps (short perpendicular end-caps connecting paired wall ends)
     let confirmed_indices: Vec<usize> = (0..cand_segs.len()).filter(|&i| confirmed_wall[i]).collect();
-    let mut jamb_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    for i in 0..cand_segs.len() {
-        if i.is_multiple_of(512) {
-            crate::cache_version::check_cancelled()?;
-        }
-        if step1_checks > budget.max_step1_checks {
-            break;
-        }
-        if confirmed_wall[i] {
-            continue;
-        }
-        let Some((u_i, _, len_i)) = seg_dirs[i] else {
-            continue;
-        };
-        if len_i < w_min * 0.75 || len_i > w_max * 1.35 {
-            continue;
-        }
-        let si = &cand_segs[i];
-        let env = AABB::from_corners(
-            [si.a[0].min(si.b[0]) - jamb_snap, si.a[1].min(si.b[1]) - jamb_snap],
-            [si.a[0].max(si.b[0]) + jamb_snap, si.a[1].max(si.b[1]) + jamb_snap],
-        );
-        let mut touches_a = false;
-        let mut touches_b = false;
-        for nb in seg_tree.locate_in_envelope_intersecting(env) {
-            step1_checks += 1;
+    let jamb_tree = if !single_line_mode {
+        // Identify jamb caps (short perpendicular end-caps connecting paired wall ends)
+        let mut jamb_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
+        for i in 0..cand_segs.len() {
+            if i.is_multiple_of(512) {
+                crate::cache_version::check_cancelled()?;
+            }
             if step1_checks > budget.max_step1_checks {
                 break;
             }
-            let j = nb.data;
-            if !confirmed_wall[j] {
+            if confirmed_wall[i] {
                 continue;
             }
-            let Some((u_j, _, _)) = seg_dirs[j] else {
+            let Some((u_i, _, len_i)) = seg_dirs[i] else {
                 continue;
             };
-            // Perpendicular to wall track (|dot| <= 0.2)
-            if (u_i[0] * u_j[0] + u_i[1] * u_j[1]).abs() > 0.25 {
+            if len_i < w_min * 0.75 || len_i > w_max * 1.35 {
                 continue;
             }
-            let sj = &cand_segs[j];
-            if dist_pt_seg(si.a, sj.a, sj.b) <= jamb_snap {
-                touches_a = true;
-            }
-            if dist_pt_seg(si.b, sj.a, sj.b) <= jamb_snap {
-                touches_b = true;
+            let si = &cand_segs[i];
+            let env = AABB::from_corners(
+                [si.a[0].min(si.b[0]) - jamb_snap, si.a[1].min(si.b[1]) - jamb_snap],
+                [si.a[0].max(si.b[0]) + jamb_snap, si.a[1].max(si.b[1]) + jamb_snap],
+            );
+            let mut touches_a = false;
+            let mut touches_b = false;
+            for nb in seg_tree.locate_in_envelope_intersecting(env) {
+                step1_checks += 1;
+                if step1_checks > budget.max_step1_checks {
+                    break;
+                }
+                let j = nb.data;
+                if !confirmed_wall[j] {
+                    continue;
+                }
+                let Some((u_j, _, _)) = seg_dirs[j] else {
+                    continue;
+                };
+                // Perpendicular to wall track (|dot| <= 0.25)
+                if (u_i[0] * u_j[0] + u_i[1] * u_j[1]).abs() > 0.25 {
+                    continue;
+                }
+                let sj = &cand_segs[j];
+                if dist_pt_seg(si.a, sj.a, sj.b) <= jamb_snap {
+                    touches_a = true;
+                }
+                if dist_pt_seg(si.b, sj.a, sj.b) <= jamb_snap {
+                    touches_b = true;
+                }
+                if touches_a && touches_b {
+                    break;
+                }
             }
             if touches_a && touches_b {
-                break;
+                is_jamb_cap[i] = true;
+                jamb_tree_items.push(GeomWithData::new(
+                    Rectangle::from_corners(
+                        [si.a[0].min(si.b[0]), si.a[1].min(si.b[1])],
+                        [si.a[0].max(si.b[0]), si.a[1].max(si.b[1])],
+                    ),
+                    i,
+                ));
             }
         }
-        if touches_a && touches_b {
-            is_jamb_cap[i] = true;
-            jamb_tree_items.push(GeomWithData::new(
-                Rectangle::from_corners(
-                    [si.a[0].min(si.b[0]), si.a[1].min(si.b[1])],
-                    [si.a[0].max(si.b[0]), si.a[1].max(si.b[1])],
-                ),
-                i,
-            ));
+        // Tier-3 pure-geometric door-leaf & window-sill opening hint augmentation (ZERO lexicons):
+        // recovers straight angled door leaves & window sills when layer names are non-standard or ablated.
+        if !geo_leaf_cands.is_empty() {
+            let wall_layers: HashSet<String> = confirmed_indices
+                .iter()
+                .map(|&ci| cand_segs[ci].layer.to_ascii_lowercase())
+                .collect();
+            let geo_hints = detect_geometric_opening_hints(
+                &geo_leaf_cands,
+                &wall_layers,
+                &cand_segs,
+                &confirmed_wall,
+                &is_jamb_cap,
+                &seg_dirs,
+                &seg_tree,
+                g_min,
+                g_max,
+                jamb_snap,
+            );
+            opening_hints.extend(geo_hints);
         }
-    }
-    let jamb_tree = RTree::bulk_load(jamb_tree_items);
+        RTree::bulk_load(jamb_tree_items)
+    } else {
+        RTree::new()
+    };
 
+    let opening_hint_tree = RTree::bulk_load(
+        opening_hints
+            .iter()
+            .enumerate()
+            .map(|(i, oh)| {
+                GeomWithData::new(
+                    Rectangle::from_corners([oh.bbox[0], oh.bbox[1]], [oh.bbox[2], oh.bbox[3]]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    if !single_line_mode {
     // ========================================================================
     // Step 2: Colinear Wall Track Clustering & Virtual Doorway Bridging
     // ========================================================================
@@ -1989,9 +2132,8 @@ fn extract_rooms_on_layers_with_budget(
     );
 
     let has_door_arc_near = |p0: [f64; 2], p1: [f64; 2], g: f64| -> bool {
-        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-        let reach = g * 0.45 + w_max;
-        let pad = reach.max(w_max * 1.2);
+        let end_tol = w_max * 1.2;
+        let pad = (g * 0.5 + end_tol).max(end_tol);
         let env = AABB::from_corners(
             [p0[0].min(p1[0]) - pad, p0[1].min(p1[1]) - pad],
             [p0[0].max(p1[0]) + pad, p0[1].max(p1[1]) + pad],
@@ -2002,17 +2144,13 @@ fn extract_rooms_on_layers_with_budget(
             if !r_ok {
                 return false;
             }
-            let dc = (da.center[0] - p0[0])
+            // A real door swing arc's hinge (`center`) sits at a jamb endpoint (`p0` or `p1`),
+            // and at least one arc endpoint lies on the doorway gap segment `(p0, p1)`.
+            let dc_end = (da.center[0] - p0[0])
                 .hypot(da.center[1] - p0[1])
-                .min((da.center[0] - p1[0]).hypot(da.center[1] - p1[1]))
-                .min((da.center[0] - mid[0]).hypot(da.center[1] - mid[1]));
-            let ds = (da.start_pt[0] - p0[0])
-                .hypot(da.start_pt[1] - p0[1])
-                .min((da.start_pt[0] - p1[0]).hypot(da.start_pt[1] - p1[1]));
-            let de = (da.end_pt[0] - p0[0])
-                .hypot(da.end_pt[1] - p0[1])
-                .min((da.end_pt[0] - p1[0]).hypot(da.end_pt[1] - p1[1]));
-            dc <= reach || ds <= w_max * 1.2 || de <= w_max * 1.2
+                .min((da.center[0] - p1[0]).hypot(da.center[1] - p1[1]));
+            let d_arc_end = dist_pt_seg(da.start_pt, p0, p1).min(dist_pt_seg(da.end_pt, p0, p1));
+            dc_end <= end_tol && d_arc_end <= end_tol
         })
     };
 
@@ -2029,6 +2167,22 @@ fn extract_rooms_on_layers_with_budget(
         })
     };
 
+    let gap_wall_margin = (snap_tol * 2.0).max(w_min * 0.25);
+    let gap_blocked: Vec<bool> = all_gaps
+        .iter()
+        .map(|gap| {
+            gap_crosses_confirmed_wall(
+                gap.p0,
+                gap.p1,
+                &cand_segs,
+                &confirmed_wall,
+                &seg_dirs,
+                &seg_tree,
+                gap_wall_margin,
+            )
+        })
+        .collect();
+
     let mut bridge_strips: Vec<WallStrip> = Vec::new();
 
     'gap_loop: for (gi, gap) in all_gaps.iter().enumerate() {
@@ -2038,6 +2192,9 @@ fn extract_rooms_on_layers_with_budget(
         if step2_ops > budget.max_step2_ops {
             step2_budget_hit = true;
             break;
+        }
+        if gap_blocked[gi] {
+            continue;
         }
         let tr = &tracks[gap.track_idx];
         let gap_pad = w_max * 2.5;
@@ -2060,7 +2217,7 @@ fn extract_rooms_on_layers_with_budget(
                 break 'gap_loop;
             }
             let oj = nb.data;
-            if oj == gi {
+            if oj == gi || gap_blocked[oj] {
                 continue;
             }
             let og = &all_gaps[oj];
@@ -3632,6 +3789,111 @@ mod tests {
                 (sl_rep.virtual_rooms[0].area_m2.unwrap() - 28.0).abs() < 0.05,
                 "sl factor={factor} area={:?}",
                 sl_rep.virtual_rooms[0].area_m2
+            );
+        }
+    }
+
+    #[test]
+    fn test_corridor_aligned_partitions_not_sliced_and_geo_door_leaf_recovers_without_lexicon() {
+        // Pure-geometry regression (0° + 30° rotated + ±30% threshold sweep):
+        // 1. A 1400mm central corridor (< g_max=2600mm) flanked by aligned vertical partitions
+        //    at x=3960..4040 MUST remain 1 continuous 11.2 m² corridor (never sliced across
+        //    the solid corridor walls y=2220..2300 and y=3700..3780).
+        // 2. A 900mm doorway into the bottom-left room corroborated ONLY by a 30° slanted
+        //    door-leaf LINE on arbitrary non-lexicon layer "XYZ_SWING" (NO ARC, NO "door" name)
+        //    must still separate the bottom-left room cleanly.
+        let build_plan = |rot_deg: f64, tx: f64, ty: f64| -> CadDocument {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            let rad = rot_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let xf = |x: f64, y: f64| (x * c - y * s + tx, x * s + y * c + ty);
+            let add_ln = |doc: &mut CadDocument, a: (f64, f64), b: (f64, f64), layer: &str| {
+                let (ax, ay) = xf(a.0, a.1);
+                let (bx, by) = xf(b.0, b.1);
+                let mut ln = Line::from_coords(ax, ay, 0.0, bx, by, 0.0);
+                ln.common.layer = layer.to_string();
+                doc.add_entity(EntityType::Line(ln)).unwrap();
+            };
+            let add_p = |doc: &mut CadDocument, pts: &[(f64, f64)], closed: bool, layer: &str| {
+                let rpts: Vec<(f64, f64)> = pts.iter().map(|&(x, y)| xf(x, y)).collect();
+                add_poly(doc, &rpts, closed, layer);
+            };
+            // Outer 8000x6000 shell with 80mm double-line wall
+            add_p(&mut doc, &[(0.0, 0.0), (8000.0, 0.0), (8000.0, 6000.0), (0.0, 6000.0)], true, "Wall");
+            add_p(&mut doc, &[(-80.0, -80.0), (8080.0, -80.0), (8080.0, 6080.0), (-80.0, 6080.0)], true, "Wall");
+            // Corridor north wall y=3700..3780 (continuous across x=0..8000)
+            add_ln(&mut doc, (0.0, 3700.0), (8000.0, 3700.0), "Wall");
+            add_ln(&mut doc, (0.0, 3780.0), (8000.0, 3780.0), "Wall");
+            // Corridor south wall y=2220..2300 with 900mm doorway [1000..1900] on bottom-left room
+            add_ln(&mut doc, (0.0, 2300.0), (1000.0, 2300.0), "Wall");
+            add_ln(&mut doc, (1900.0, 2300.0), (8000.0, 2300.0), "Wall");
+            add_ln(&mut doc, (0.0, 2220.0), (1000.0, 2220.0), "Wall");
+            add_ln(&mut doc, (1900.0, 2220.0), (8000.0, 2220.0), "Wall");
+            add_ln(&mut doc, (1000.0, 2220.0), (1000.0, 2300.0), "Wall");
+            add_ln(&mut doc, (1900.0, 2220.0), (1900.0, 2300.0), "Wall");
+            // Aligned cross-wall partitions ABOVE and BELOW the 1400mm corridor at x=3960..4040.
+            // Bottom partition stops at y=1300 (920mm T-junction corner doorway to y=2220)
+            // corroborated ONLY by a 30° slanted door-leaf LINE on non-lexicon layer "XYZ_SWING"
+            // (NO ARC, NO "door" layer name, NO parallel_match!).
+            add_ln(&mut doc, (3960.0, 0.0), (3960.0, 1300.0), "Wall");
+            add_ln(&mut doc, (4040.0, 0.0), (4040.0, 1300.0), "Wall");
+            add_ln(&mut doc, (3960.0, 1300.0), (4040.0, 1300.0), "Wall");
+            add_ln(&mut doc, (3960.0, 1300.0), (3960.0 - 460.0, 1300.0 + 796.7), "XYZ_SWING");
+            add_ln(&mut doc, (3960.0, 3780.0), (3960.0, 6000.0), "Wall");
+            add_ln(&mut doc, (4040.0, 3780.0), (4040.0, 6000.0), "Wall");
+
+            let (cx, cy) = xf(2000.0, 3000.0);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("CORR".to_string(), Vector3::new(cx, cy, 0.0)).with_height(200.0),
+            ))
+            .unwrap();
+            doc
+        };
+
+        let base = cad_plugin_api::RoomClosureRules::default();
+        for &(rot_deg, tx, ty, factor) in &[
+            (0.0, 0.0, 0.0, 1.0),
+            (30.0, 50_000.0, -30_000.0, 1.0),
+            (0.0, 0.0, 0.0, 0.70),
+            (0.0, 0.0, 0.0, 1.30),
+        ] {
+            let doc = build_plan(rot_deg, tx, ty);
+            let mut rules = base.clone();
+            rules.wall_min_mm = base.wall_min_mm * factor;
+            rules.wall_max_mm = base.wall_max_mm * factor;
+            rules.door_min_mm = base.door_min_mm * factor;
+            rules.door_max_mm = base.door_max_mm * factor;
+            let mut pack = cad_plugin_api::RulePack::default();
+            pack.takeoff.room_closure = Some(rules);
+
+            let rep = extract_virtual_rooms_from_doc_with_pack(
+                &doc,
+                "corridor_t.dxf",
+                "Model",
+                false,
+                None,
+                Some(&pack),
+            )
+            .expect("corridor plan");
+            assert_eq!(
+                rep.virtual_rooms.len(),
+                5,
+                "rot={rot_deg} factor={factor} expected 5 rooms (1 continuous corridor + 4 side rooms), got {:?}",
+                rep.virtual_rooms
+                    .iter()
+                    .map(|r| (r.id, r.name.as_deref(), r.area_m2))
+                    .collect::<Vec<_>>()
+            );
+            let corr = rep
+                .virtual_rooms
+                .iter()
+                .find(|r| r.name.as_deref() == Some("CORR"))
+                .expect("corridor room");
+            assert!(
+                (corr.area_m2.unwrap() - 11.20).abs() < 0.08,
+                "rot={rot_deg} factor={factor} corridor sliced? area={:?}",
+                corr.area_m2
             );
         }
     }

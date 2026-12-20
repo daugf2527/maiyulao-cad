@@ -363,11 +363,16 @@ fn cli_measure_rooms_survives_domain_lexicon_ablation() {
     );
 
     // 2. T3A-05: Axes overhanging gridlines + CHAIR_STD repeated blocks + schedule table excluded
+    //    AND zero-lexicon structural capacity audit (`12` declared vs `10` actual = `-2`)!
     let j05 = run_ablated("tests/fixtures/takeoff_bench/05_axes_seam_and_schedule.dxf");
     let a05 = j05["rooms_total_area_m2"].as_f64().expect("T3A-05 area");
     assert!((a05 - 48.0).abs() < 0.05, "T3A-05 ablated={a05}, json={j05}");
+    let cap05 = &j05["room_reconciliation"]["capacity_checks"][0];
+    assert_eq!(cap05["declared_seats"], 12, "T3A-05 ablated cap={cap05}");
+    assert_eq!(cap05["actual_blocks"], 10, "T3A-05 ablated cap={cap05}");
+    assert_eq!(cap05["diff"], -2, "T3A-05 ablated cap={cap05}");
 
-    // 3. Real-world canteen.dwg: >= 36/36 matched & >= 75% within 5% with 0 lexicons
+    // 3. Real-world canteen.dwg: 36/36 matched & >= 31/36 (86%+) within 5% with 0 lexicons
     let canteen_rel = "tests/fixtures/public_dwgs/canteen.dwg";
     if root.join(canteen_rel).is_file() {
         let jc = run_ablated(canteen_rel);
@@ -376,8 +381,8 @@ fn cli_measure_rooms_survives_domain_lexicon_ablation() {
         assert_eq!(rec["rooms_matched"], 36, "rec={rec}");
         let within5 = rec["rooms_within_5_pct"].as_u64().expect("within_5");
         assert!(
-            within5 >= 27,
-            "canteen.dwg ablated within_5_pct={within5}/36 fell below 75% governance bar"
+            within5 >= 31,
+            "canteen.dwg ablated within_5_pct={within5}/36 fell below 86% zero-drop regression bar"
         );
     }
 }
