@@ -234,7 +234,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                 errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
     if (KERNEL_CRATE_ROOT / "src").is_dir():
         for p in sorted((KERNEL_CRATE_ROOT / "src").rglob("*.rs")):
-            rel = str(p.relative_to(REPO))
+            rel = p.relative_to(REPO).as_posix()
             for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
                 if "domains::" in code:
                     errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
@@ -257,7 +257,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
 
     # 2a. Sidecar project graph holds no lexicon: 0 CJK literals and 0 regex construction
     if SIDECAR_PROJECT_GRAPH.exists():
-        rel = str(SIDECAR_PROJECT_GRAPH.relative_to(REPO))
+        rel = SIDECAR_PROJECT_GRAPH.relative_to(REPO).as_posix()
         for ln, code in strip_tests_and_comments(SIDECAR_PROJECT_GRAPH.read_text(encoding="utf-8")):
             for lit in STR_LIT_RE.findall(code):
                 if has_cjk(lit):
@@ -350,7 +350,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
     )
     for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SIDECAR_SRC_ROOT):
         for p in sorted(root_dir.rglob("*.rs")):
-            rel = str(p.relative_to(REPO))
+            rel = p.relative_to(REPO).as_posix()
             if rel in (
                 "rust/crates/cad-kernel/src/ablation.rs",
                 "rust/cadpeek_rs/src/lib_tests.rs",
@@ -399,7 +399,8 @@ def check_p1() -> list[str]:
     enablers = 0
     analyzers = 0
     for p in sorted((REPO / "rust").rglob("*.rs")):
-        if "/tests/" in str(p) or "/target/" in str(p) or p.name == "lib_tests.rs":
+        sp = p.as_posix()
+        if "/tests/" in sp or "/target/" in sp or p.name == "lib_tests.rs":
             continue
         for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if re.search(r"\bimpl\b.*\bCustomObjectEnabler\b", code):
@@ -479,11 +480,11 @@ def check_p2() -> list[str]:
         errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 2000 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
-        sp = str(p)
+        sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
-            insert_files.append(str(p.relative_to(REPO)))
+            insert_files.append(p.relative_to(REPO).as_posix())
     if len(insert_files) > 1:
         errors.append(f"[P2-INSERT] EntityType::Insert( found in {len(insert_files)} prod files (>1): {insert_files}")
 
@@ -496,10 +497,10 @@ def check_p2() -> list[str]:
     canonical_callers: set[str] = set()
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
-        sp = str(p)
+        sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
-        rel = str(p.relative_to(REPO))
+        rel = p.relative_to(REPO).as_posix()
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
         is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
         is_block_create_validator = rel == "rust/cadpeek_rs/src/drawing/document.rs"
@@ -547,10 +548,10 @@ def check_p2() -> list[str]:
 
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):
-        sp = str(p)
+        sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
-        rel = str(p.relative_to(REPO))
+        rel = p.relative_to(REPO).as_posix()
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if re.search(r"\bstruct\s+XClipMap\b", code):
                 errors.append(f"[P2-NO-XCLIPMAP] {rel}:{ln} resurrects legacy XClipMap (must use scene_ir::XClipIndex)")
@@ -679,7 +680,7 @@ def check_p2() -> list[str]:
             continue
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if mat_struct_re.search(code):
-                mat_defs.append(f"{p.relative_to(SRC_ROOT)}:{ln}")
+                mat_defs.append(f"{p.relative_to(SRC_ROOT).as_posix()}:{ln}")
     if mat_defs:
         errors.append(
             f"[P2-SINGLE-MAT2D] rust/cadpeek_rs/src must not define struct SceneMat2D/Mat2D (must re-export cad_kernel::KernelMat2D), found {mat_defs}"
@@ -761,7 +762,7 @@ def check_p2() -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-NO-RAW-78-TUPLES] {p.relative_to(SRC_ROOT)} reintroduced raw 7/8-element tuple at lines {hits[:5]}"
+                f"[P2-NO-RAW-78-TUPLES] {p.relative_to(SRC_ROOT).as_posix()} reintroduced raw 7/8-element tuple at lines {hits[:5]}"
             )
 
     # Global zero production .unwrap() gate across rust/cadpeek_rs/src (Nails 1-3):
@@ -776,7 +777,7 @@ def check_p2() -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(SRC_ROOT)} contains production .unwrap() at lines {hits[:5]}"
+                f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(SRC_ROOT).as_posix()} contains production .unwrap() at lines {hits[:5]}"
             )
 
     # Wave 1 permanent architecture ratchets (#189, #190, #192):
@@ -792,13 +793,13 @@ def check_p2() -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-ZERO-RULEPACK-TLS] {p.relative_to(SRC_ROOT)} resurrects RulePack TLS at lines {hits[:5]}"
+                f"[P2-ZERO-RULEPACK-TLS] {p.relative_to(SRC_ROOT).as_posix()} resurrects RulePack TLS at lines {hits[:5]}"
             )
 
     # 2) Single production writeback gate (only writeback/ may invoke DwgWriter/DxfWriter write_to*):
     writer_re = re.compile(r"DwgWriter::write_to|DxfWriter::new\([^)]*\)\.write_to")
     for p in sorted(SRC_ROOT.rglob("*.rs")):
-        rel = str(p.relative_to(SRC_ROOT))
+        rel = p.relative_to(SRC_ROOT).as_posix()
         if p.name in unwrap_test_only or rel.startswith("writeback/"):
             continue
         hits = [
@@ -841,7 +842,7 @@ def check_p2() -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-NO-V7-BRIDGE] {p.relative_to(SRC_ROOT)} references deleted v7_bridge at lines {hits[:5]}"
+                f"[P2-NO-V7-BRIDGE] {p.relative_to(SRC_ROOT).as_posix()} references deleted v7_bridge at lines {hits[:5]}"
             )
 
     # 4b) Domains must not import i_overlay directly (must route through scene_ir::overlay_ops):
@@ -854,7 +855,7 @@ def check_p2() -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-NO-DOMAIN-IOVERLAY] {p.relative_to(SRC_ROOT)} accesses i_overlay directly at lines {hits[:5]}"
+                f"[P2-NO-DOMAIN-IOVERLAY] {p.relative_to(SRC_ROOT).as_posix()} accesses i_overlay directly at lines {hits[:5]}"
             )
 
     # 4c) Core topology.rs must remain 0 CJK literals in production code:
