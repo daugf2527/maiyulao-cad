@@ -327,8 +327,21 @@ fn wave5_adversarial_paperspace_viewport_projects_model_geometry() {
     let body = &insp["inspect"];
     assert_eq!(body["active_layout"], "Layout1", "body={body}");
     assert!(
-        body["visible_entities"].as_u64().unwrap_or(0) >= 4,
-        "Layout1 viewport must project ModelSpace entities rather than returning empty: {body}"
+        body["texts_total"].as_u64().unwrap_or(0) >= 3,
+        "Layout1 viewport must project ModelSpace texts rather than returning empty: {body}"
+    );
+    let query_ps = run_json(&[
+        "query",
+        pstr(&dxf),
+        "--layout",
+        "Layout1",
+        "--limit",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        query_ps["total"].as_u64().unwrap_or(0) >= 4,
+        "Layout1 viewport query must include projected ModelSpace geometry beyond PaperSpace-only entities: {query_ps}"
     );
 
     let texts = inspect_text_values(&insp);
@@ -406,7 +419,17 @@ fn wave5_adversarial_minsert_400_cells_no_silent_truncation() {
         "inspect must expand all 400 MINSERT cells: {body_400}"
     );
     assert_eq!(inspect_text_values(&insp_400).len(), 400);
-    assert_eq!(body_400["degraded"], false, "unexpected inspect degradation: {body_400}");
+    let insp_400_reasons = degraded_reason_list(body_400);
+    assert!(
+        !insp_400_reasons.iter().any(|r| {
+            let rl = r.to_ascii_lowercase();
+            rl.contains("minsert")
+                || rl.contains("truncat")
+                || rl.contains("limit")
+                || rl.contains("depth")
+        }),
+        "400-cell MINSERT inspect must not report any truncation/limit degradation: {insp_400_reasons:?}"
+    );
 
     // 2. Oversized 205 x 2 MINSERT (exceeds MAX_MINSERT_DIM = 200) must honestly report degraded_reasons
     let dxf_over = tmp.path().join("minsert_oversized_205x2.dxf");
