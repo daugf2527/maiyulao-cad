@@ -1552,9 +1552,12 @@ const DIMENSION2_COORD_MAX_ABS: f64 = 1e8;
 /// trailer.
 const DIMENSION2_SEGMENT_MAX: f64 = 2.0 * DIMENSION2_COORD_MAX_ABS;
 
-/// Accepted band for the object-level drawing scale (a dimensionless factor).
-const DIMENSION2_OBJECT_SCALE_MIN: f64 = 1e-3;
-const DIMENSION2_OBJECT_SCALE_MAX: f64 = 1e5;
+/// Drawing-scale denominators of the GB/T 50001 building-drawing ratio series
+/// (common and allowable ratios through 1:5000). This is a published standard,
+/// not a tuned threshold: an object scale is accepted only on exact membership.
+/// Every member is 1.0 or has top byte 0x40 (0x3F for 1.0), so a member raw
+/// reading never ends in the compressed `01` shape.
+const DIMENSION2_STANDARD_SCALES: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 600.0, 1000.0, 2000.0, 5000.0];
 
 /// Fixed bit patterns observed between the object-scale field and the anchor
 /// field of stream-generation dimension objects, as `(pattern, bit length)`.
@@ -1563,10 +1566,29 @@ const DIMENSION2_OBJECT_SCALE_MAX: f64 = 1e5;
 const DIMENSION2_SCALE_SUFFIX_LONG: (u64, usize) = (0x8024_1501, 32);
 const DIMENSION2_SCALE_SUFFIX_SHORT: (u64, usize) = (0x8_0201, 20);
 
+/// How the object-level drawing scale of a stream-generation dimension object
+/// was encoded: a raw double, or the compressed 1.0 selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dimension2ScaleSource {
+    Raw,
+    Compressed,
+}
+
+impl Dimension2ScaleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Compressed => "compressed",
+        }
+    }
+}
+
 /// A TCH_DIMENSION2 measurement run decoded from the 2007+ trailing-stream
 /// generation. `anchor_bit`/`end_bit` delimit the decoded field sequence;
 /// `dimline_offset_paper` is the raw dimension-line offset field in paper
-/// units, to be multiplied by `object_scale` (when resolved) for drawing units.
+/// units, converted to drawing units by [`TchDimension2StreamRun::dimline_offset`].
+/// `object_scale` and `object_scale_source` are both `Some` when the object
+/// scale resolved and both `None` otherwise.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TchDimension2StreamRun {
     pub anchor_bit: i64,
@@ -1576,6 +1598,23 @@ pub struct TchDimension2StreamRun {
     pub dimline_offset_paper: f64,
     pub segments: Vec<f64>,
     pub object_scale: Option<f64>,
+    pub object_scale_source: Option<Dimension2ScaleSource>,
+}
+
+impl TchDimension2StreamRun {
+    /// Dimension-line offset in drawing units: `dimline_offset_paper` times
+    /// the resolved object scale. The only failure reasons are
+    /// `object_scale_unresolved` (no object scale) and
+    /// `dimline_offset_out_of_range` (non-finite product or
+    /// `|offset| >= DIMENSION2_COORD_MAX_ABS`).
+    pub fn dimline_offset(&self) -> Result<f64, &'static str> {
+        let scale = self.object_scale.ok_or("object_scale_unresolved")?;
+        let offset = self.dimline_offset_paper * scale;
+        if !offset.is_finite() || offset.abs() >= DIMENSION2_COORD_MAX_ABS {
+            return Err("dimline_offset_out_of_range");
+        }
+        Ok(offset)
+    }
 }
 
 /// Why [`extract_dimension2_run_stream`] produced no run. There is no fallback
@@ -1692,18 +1731,21 @@ fn read_dimension2_stream_fields(
 /// ends at the anchor; without either pattern the scale is unknown. The field
 /// is a `BitDouble` ending at that point, read both ways:
 ///
-/// - uncompressed: selector `00` 66 bits before the field end and a finite raw
-///   double in `[DIMENSION2_OBJECT_SCALE_MIN, DIMENSION2_OBJECT_SCALE_MAX]`;
-/// - compressed: selector `01` (1.0) in the last two bits of the field.
+/// - uncompressed ([`Dimension2ScaleSource::Raw`]): selector `00` 66 bits
+///   before the field end and a finite raw double that is a member of
+///   [`DIMENSION2_STANDARD_SCALES`];
+/// - compressed ([`Dimension2ScaleSource::Compressed`]): selector `01` (1.0)
+///   in the last two bits of the field.
 ///
 /// Exactly one valid reading resolves the scale; none or both yields `None`.
+/// A raw value outside the series is an unverified scale and does not resolve.
 ///
-/// Accepted alias: a raw out-of-range value whose last two bits are `01`
+/// Accepted alias: an out-of-series raw value whose last two bits are `01`
 /// (e.g. 1e9 = 0x41CDCD6500000000, 2e5 = 0x41086A0000000000) resolves to the
-/// compressed 1.0 reading. This is accepted because in-range raw scales end in
-/// byte 0x3F or 0x40 (low bits `11`/`00`) and real object scales lie in
-/// [1e-3, 1e5], so a genuine raw scale never presents the compressed shape.
-fn resolve_dimension2_object_scale(data: &[u8], anchor_bit: i64) -> Option<f64> {
+/// compressed 1.0 reading. Series members end in byte 0x3F or 0x40 (low bits
+/// `11`/`00`), so a member raw reading never presents the compressed shape;
+/// the alias stays auditable through the `Compressed` source.
+fn resolve_dimension2_object_scale(data: &[u8], anchor_bit: i64) -> Option<(f64, Dimension2ScaleSource)> {
     let field_end = [DIMENSION2_SCALE_SUFFIX_LONG, DIMENSION2_SCALE_SUFFIX_SHORT]
         .iter()
         .find(|&&(pattern, len)| peek_bits(data, anchor_bit - len as i64, len) == Some(pattern))
@@ -1711,14 +1753,13 @@ fn resolve_dimension2_object_scale(data: &[u8], anchor_bit: i64) -> Option<f64> 
     let uncompressed = if peek_bits(data, field_end - 66, 2) == Some(0) {
         TchBitReader::new(data, field_end - 64)
             .read_raw_double()
-            .filter(|v| {
-                v.is_finite()
-                    && (DIMENSION2_OBJECT_SCALE_MIN..=DIMENSION2_OBJECT_SCALE_MAX).contains(v)
-            })
+            .filter(|&v| v.is_finite() && DIMENSION2_STANDARD_SCALES.iter().any(|s| (v - s).abs() < 1e-9))
+            .map(|v| (v, Dimension2ScaleSource::Raw))
     } else {
         None
     };
-    let compressed = (peek_bits(data, field_end - 2, 2) == Some(1)).then_some(1.0);
+    let compressed =
+        (peek_bits(data, field_end - 2, 2) == Some(1)).then_some((1.0, Dimension2ScaleSource::Compressed));
     match (uncompressed, compressed) {
         (Some(v), None) | (None, Some(v)) => Some(v),
         _ => None,
@@ -1796,6 +1837,7 @@ pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Resu
     let mut segments = Vec::new();
     let fields = read_dimension2_stream_fields(data, anchor_bit, Some(&mut segments))
         .ok_or(Dimension2StreamFailure::NotFound)?;
+    let scale = resolve_dimension2_object_scale(data, anchor_bit);
     Ok(TchDimension2StreamRun {
         anchor_bit,
         end_bit,
@@ -1803,7 +1845,8 @@ pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Resu
         direction: fields.direction,
         dimline_offset_paper: fields.dimline_offset_paper,
         segments,
-        object_scale: resolve_dimension2_object_scale(data, anchor_bit),
+        object_scale: scale.map(|(v, _)| v),
+        object_scale_source: scale.map(|(_, s)| s),
     })
 }
 
@@ -2791,6 +2834,7 @@ mod tests {
             assert_eq!(run.end_bit, end_bit);
             assert_eq!(run.anchor, [0.0, 98765.25]);
             assert_eq!(run.object_scale, Some(50.0));
+            assert_eq!(run.object_scale_source, Some(Dimension2ScaleSource::Raw));
         }
     }
 
@@ -2971,6 +3015,7 @@ mod tests {
                     dimline_offset_paper: spec.f5,
                     segments: spec.segments.clone(),
                     object_scale: Some(50.0),
+                    object_scale_source: Some(Dimension2ScaleSource::Raw),
                 }
             );
         }
@@ -3121,21 +3166,51 @@ mod tests {
             let (data, anchor_bit, _, _) = write_dimension2_stream_payload(&spec);
             resolve_dimension2_object_scale(&data, anchor_bit)
         };
-        assert_eq!(scale_of(Some((50.0, true))), Some(50.0));
-        assert_eq!(scale_of(Some((50.0, false))), Some(50.0));
+        assert_eq!(scale_of(Some((50.0, true))), Some((50.0, Dimension2ScaleSource::Raw)));
+        assert_eq!(scale_of(Some((50.0, false))), Some((50.0, Dimension2ScaleSource::Raw)));
+        assert_eq!(scale_of(Some((30.0, true))), Some((30.0, Dimension2ScaleSource::Raw)));
         // 1.0 is written compressed (selector 01) over the zero prefix.
-        assert_eq!(scale_of(Some((1.0, true))), Some(1.0));
-        assert_eq!(scale_of(Some((0.2, true))), Some(0.2));
+        assert_eq!(scale_of(Some((1.0, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        // Out of the standard series: an unverified scale degrades.
+        assert_eq!(scale_of(Some((0.2, true))), None);
         assert_eq!(scale_of(None), None);
         assert_eq!(scale_of(Some((-5.0, true))), None);
         // 1e12 ends in byte 0x42 (low bits 10): neither reading is valid.
         assert_eq!(scale_of(Some((1e12, true))), None);
         assert_eq!(scale_of(Some((1e-4, true))), None);
-        // Documented alias: an out-of-range raw value whose last byte ends in
-        // bits 01 (1e9 ends in 0x41, 2e5 ends in 0x41) reads as the compressed
-        // 1.0. Accepted because in-range raw scales end in 0x3F/0x40.
-        assert_eq!(scale_of(Some((1e9, true))), Some(1.0));
-        assert_eq!(scale_of(Some((2e5, true))), Some(1.0));
+        // Documented alias, kept: an out-of-series raw value whose last byte
+        // ends in bits 01 (1e9 ends in 0x41, 2e5 ends in 0x41) reads as the
+        // compressed 1.0 and stays auditable through the Compressed source.
+        assert_eq!(scale_of(Some((1e9, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        assert_eq!(scale_of(Some((2e5, true))), Some((1.0, Dimension2ScaleSource::Compressed)));
+        for &s in DIMENSION2_STANDARD_SCALES {
+            let source = if s == 1.0 {
+                Dimension2ScaleSource::Compressed
+            } else {
+                Dimension2ScaleSource::Raw
+            };
+            assert_eq!(scale_of(Some((s, true))), Some((s, source)), "series member {s}");
+        }
+    }
+
+    #[test]
+    fn test_dimension2_dimline_offset_reasons() {
+        let run = |f5: f64, object_scale: Option<f64>| TchDimension2StreamRun {
+            anchor_bit: 0,
+            end_bit: 0,
+            anchor: [1000.5, 2000.25],
+            direction: 0.0,
+            dimline_offset_paper: f5,
+            segments: vec![1200.0],
+            object_scale,
+            object_scale_source: object_scale.map(|_| Dimension2ScaleSource::Raw),
+        };
+        assert_eq!(run(6.0, Some(50.0)).dimline_offset(), Ok(300.0));
+        assert_eq!(run(6.0, None).dimline_offset(), Err("object_scale_unresolved"));
+        assert_eq!(run(5e6, Some(100.0)).dimline_offset(), Err("dimline_offset_out_of_range"));
+        // Boundary: |offset| == DIMENSION2_COORD_MAX_ABS rejects.
+        assert_eq!(run(1e6, Some(100.0)).dimline_offset(), Err("dimline_offset_out_of_range"));
+        assert_eq!(run(-4.5, Some(100.0)).dimline_offset(), Ok(-450.0));
     }
 
     #[test]
