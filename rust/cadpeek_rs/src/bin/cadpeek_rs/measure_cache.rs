@@ -158,10 +158,7 @@ pub(super) fn output(
         {
             bytes.push(b'\n');
             entry.store(&bytes);
-            return std::io::stdout()
-                .lock()
-                .write_all(&bytes)
-                .map_err(|e| e.to_string());
+            return super::write_stdout_bytes(&bytes);
         }
     }
     super::print_json_pretty(value)

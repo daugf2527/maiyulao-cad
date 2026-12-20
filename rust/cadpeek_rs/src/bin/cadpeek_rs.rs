@@ -172,6 +172,40 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+fn write_bytes_to<W: Write>(mut writer: W, bytes: &[u8]) -> Result<(), String> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_stdout_bytes(bytes: &[u8]) -> Result<(), String> {
+    write_bytes_to(std::io::stdout().lock(), bytes)
+}
+
+fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_fmt(args).and_then(|()| out.write_all(b"\n")) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "error: stdout write failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Shadow `std::println!` in the CLI binary so piping output to consumers that close
+/// stdout early (e.g. `| head`) exits cleanly on `ErrorKind::BrokenPipe` instead of panicking.
+macro_rules! println {
+    () => {
+        write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        write_stdout_line(format_args!($($arg)*))
+    };
+}
+
 const TOP_LONG_ABOUT: &str = "\
 卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
 Zero Python, zero ODA, zero GUI required. Reads binary DWG (AC1009–AC1032) & DXF natively with
@@ -1604,20 +1638,44 @@ fn print_text_query_preview_note(page_rows: usize) {
     }
 }
 
+fn write_json_to<W: Write, T: serde::Serialize>(
+    writer: W,
+    val: &T,
+    pretty: bool,
+) -> Result<(), String> {
+    let mut writer = BufWriter::new(writer);
+    let ser_res = if pretty {
+        serde_json::to_writer_pretty(&mut writer, val)
+    } else {
+        serde_json::to_writer(&mut writer, val)
+    };
+    if let Err(e) = ser_res {
+        if e.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
+            return Ok(());
+        }
+        return Err(format!("json serialize: {e}"));
+    }
+    if let Err(e) = writeln!(&mut writer) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json write newline: {e}"));
+    }
+    if let Err(e) = writer.flush() {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json flush: {e}"));
+    }
+    Ok(())
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, true)
 }
 
 fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, false)
 }
 
 fn print_inspect_streaming(
@@ -2398,10 +2456,15 @@ fn run() -> Result<(), CadError> {
                     "hint": "Run `maiyulao-cad --help` for usage.",
                 });
                 match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
-                    Err(_) => println!(
-                        "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
-                    ),
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
+                    Err(_) => {
+                        let _ = writeln!(
+                            std::io::stdout().lock(),
+                            "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
+                        );
+                    }
                 }
                 std::process::exit(2);
             }
@@ -3669,10 +3732,7 @@ fn run() -> Result<(), CadError> {
                     None
                 };
                 if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
-                    std::io::stdout()
-                        .lock()
-                        .write_all(&bytes)
-                        .map_err(|e| CadError::runtime(e.to_string()))?;
+                    write_stdout_bytes(&bytes).map_err(CadError::runtime)?;
                     return Ok(());
                 }
                 if rooms {
@@ -5419,7 +5479,9 @@ fn main() -> ExitCode {
                     "hint": hint,
                 });
                 match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
                     Err(ser_err) => eprintln!("error [{error_code}]: {message} (json serialize failed: {ser_err})"),
                 }
                 eprintln!("error [{error_code}]: {message}");
@@ -6194,5 +6256,81 @@ mod tests {
             .expect("budget_tokens arg spec")
             .description;
         assert!(description.contains(PHRASE), "spec: {description}");
+    }
+
+    struct FailingWriter {
+        kind: std::io::ErrorKind,
+        fail_after_bytes: usize,
+        written: usize,
+    }
+
+    impl FailingWriter {
+        fn new(kind: std::io::ErrorKind, fail_after_bytes: usize) -> Self {
+            Self {
+                kind,
+                fail_after_bytes,
+                written: 0,
+            }
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated write failure"));
+            }
+            let take = buf.len().min(self.fail_after_bytes - self.written);
+            self.written += take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_write_json_to_ignores_broken_pipe_and_propagates_other_io_errors() {
+        let large_payload = json!({
+            "ok": true,
+            "items": (0..800).map(|i| format!("entity-{i:04}")).collect::<Vec<_>>(),
+        });
+        let small_payload = json!({ "ok": true });
+        for payload in [&small_payload, &large_payload] {
+            for pretty in [true, false] {
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "immediate BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 32),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "mid-stream BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_err(),
+                    "non-BrokenPipe IO error must propagate (pretty={pretty})"
+                );
+            }
+        }
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0), b"hello").is_ok());
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0), b"hello").is_err());
     }
 }
