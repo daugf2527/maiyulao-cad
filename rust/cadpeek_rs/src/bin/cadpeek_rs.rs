@@ -102,6 +102,18 @@ fn linux_rlimit_as() -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_vm_size_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmSize:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 /// Compute the planned Rayon thread count without spawning any OS threads.
 fn planned_rayon_threads() -> usize {
     if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
@@ -133,6 +145,23 @@ fn configure_global_rayon_pool() -> Result<(), String> {
     } else {
         8 * 1024 * 1024
     };
+
+    #[cfg(target_os = "linux")]
+    if let (Some(limit), Some(vm_used)) = (rlimit_as, linux_vm_size_bytes()) {
+        // Spawning a Rayon worker thread needs virtual address space for its stack,
+        // glibc TLS destructor registration (`__cxa_thread_atexit_impl`, which aborts on
+        // ENOMEM), and mimalloc thread-local metadata. Refuse cleanly before `pthread_create`
+        // if remaining virtual address-space headroom is too small.
+        let required_headroom = (stack_bytes as u64).saturating_add(16 * 1024 * 1024);
+        let free_as = limit.saturating_sub(vm_used);
+        if free_as < required_headroom {
+            return Err(format!(
+                "ResourceLimitExceeded: insufficient virtual address-space headroom ({} MiB free, need >= {} MiB) to initialize Rayon worker pool",
+                free_as / (1024 * 1024),
+                required_headroom / (1024 * 1024),
+            ));
+        }
+    }
 
     let build_with = |stack: Option<usize>, force_single: bool| {
         let mut builder = rayon::ThreadPoolBuilder::new()
