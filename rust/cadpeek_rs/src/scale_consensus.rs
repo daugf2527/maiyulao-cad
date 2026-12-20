@@ -239,7 +239,9 @@ fn detect_graphic_scale_bar(
                     let mut seq: Vec<&ScaleTickToken> = vec![row[start]];
                     for cand in row.iter().skip(start + 1) {
                         let pc = if horizontal { cand.cx } else { cand.cy };
-                        let prev = *seq.last().unwrap();
+                        let Some(&prev) = seq.last() else {
+                            continue;
+                        };
                         let pp = if horizontal { prev.cx } else { prev.cy };
                         if cand.value <= prev.value + 1e-9 || pc <= pp + 1e-6 {
                             continue;
@@ -267,8 +269,10 @@ fn detect_graphic_scale_bar(
                     }
                     // Determine explicit physical unit from ticks or an adjacent unit token.
                     let mut units: Vec<f64> = seq.iter().filter_map(|t| t.unit_to_m).collect();
+                    let Some(&last) = seq.last() else {
+                        continue;
+                    };
                     if units.is_empty() {
-                        let last = *seq.last().unwrap();
                         let reach = (last.height.abs() * 4.0).max(
                             (if horizontal { last.cx - row[start].cx } else { last.cy - row[start].cy })
                                 * 0.25,
@@ -287,7 +291,6 @@ fn detect_graphic_scale_bar(
                     if units.iter().any(|&u| (u - u_m).abs() / u_m > 0.01) {
                         continue;
                     }
-                    let last = *seq.last().unwrap();
                     let span_cad = (if horizontal { last.cx } else { last.cy }) - p0;
                     let span_val = last.value - seq[0].value;
                     if span_cad <= 1e-6 || span_val <= 1e-6 {
