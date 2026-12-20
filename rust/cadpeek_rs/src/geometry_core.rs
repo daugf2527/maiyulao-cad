@@ -96,36 +96,6 @@ pub fn ocs_arc_point_wcs(
     cad_kernel::transform::ocs_to_wcs_2d(normal, ox, oy, center.z)
 }
 
-/// Map an OCS counter-clockwise arc angle span `(start_angle, end_angle)` into WCS XY
-/// counter-clockwise angles when the canonical `Mat4::from_ocs_arbitrary_axis(normal)` basis
-/// is conformal in XY (i.e. parallel to `±Z`, regardless of non-unit magnitude).
-/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and sampled via OCS).
-pub fn ocs_arc_wcs_angles_xy(
-    normal: acadrust::types::Vector3,
-    start_angle: f64,
-    end_angle: f64,
-) -> Option<(f64, f64)> {
-    let tau = std::f64::consts::TAU;
-    let sweep = cad_kernel::transform::positive_sweep(start_angle, end_angle)?;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal);
-    if !ocs_m.is_conformal_xy() {
-        return None;
-    }
-    if sweep >= tau {
-        return Some((0.0, tau));
-    }
-    if ocs_m.is_mirrored_2d() {
-        // Under arbitrary-axis reflection (-x, y), OCS CCW [start, end] becomes WCS CW,
-        // which is equivalent to WCS CCW [PI - end, PI - start].
-        Some((
-            std::f64::consts::PI - end_angle,
-            std::f64::consts::PI - start_angle,
-        ))
-    } else {
-        Some((start_angle, end_angle))
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn projected_bulge_bounds_include_extrema_between_samples() {

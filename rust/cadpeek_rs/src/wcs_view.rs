@@ -9,15 +9,12 @@
 use std::f64::consts::TAU;
 
 use acadrust::entities::{
-    Arc, AttributeEntity, Circle, DimensionBase, Leader, LwPolyline, MText, Polyline2D, Solid,
-    Text, TextHorizontalAlignment, TextVerticalAlignment, Tolerance,
+    Arc, AttributeEntity, Circle, DimensionBase, LwPolyline, MText, Polyline2D, Text,
+    TextHorizontalAlignment, TextVerticalAlignment, Tolerance,
 };
 use acadrust::Vector3;
 
-use crate::geometry_core::{
-    attrib_anchor_wcs, dimension_text_middle_wcs, ocs_arc_point_wcs, ocs_arc_wcs_angles_xy,
-};
-use cad_kernel::curves::ArcStepPolicy;
+use crate::geometry_core::{attrib_anchor_wcs, dimension_text_middle_wcs, ocs_arc_point_wcs};
 use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
 
 /// WCS-normalized circular arc view.
@@ -28,8 +25,6 @@ pub struct WcsArc {
     pub sweep_rad: f64,
     pub start_pt: [f64; 2],
     pub end_pt: [f64; 2],
-    /// Exact WCS `(start_angle, end_angle)` when `normal` is ±Z; `None` when tilted in 3D.
-    pub wcs_angles: Option<(f64, f64)>,
 }
 
 /// Convert `TEXT` visual anchor (honoring horizontal/vertical alignment) from OCS to WCS.
@@ -122,36 +117,13 @@ pub fn arc_wcs(a: &Arc) -> WcsArc {
     let sweep_rad = (a.end_angle - a.start_angle).rem_euclid(TAU);
     let (sx, sy) = ocs_arc_point_wcs(a.normal, a.center, a.radius, a.start_angle);
     let (ex, ey) = ocs_arc_point_wcs(a.normal, a.center, a.radius, a.end_angle);
-    let wcs_angles = ocs_arc_wcs_angles_xy(a.normal, a.start_angle, a.end_angle);
     WcsArc {
         center: [cx, cy],
         radius: r,
         sweep_rad,
         start_pt: [sx, sy],
         end_pt: [ex, ey],
-        wcs_angles,
     }
-}
-
-/// Sample an `ARC` directly in WCS via single-matrix `Mat4::IDENTITY.project_circle`
-/// (handles 3D tilted normals and full-circle sweeps with O(1) OCS matrix construction).
-pub fn sample_arc_wcs(a: &Arc, min_steps: usize, max_steps: usize) -> Vec<[f64; 2]> {
-    let (start, end) = if (a.end_angle - a.start_angle).rem_euclid(TAU) <= 1e-9 {
-        (a.start_angle, a.start_angle + TAU)
-    } else {
-        (a.start_angle, a.end_angle)
-    };
-    let Some(arc) = Mat4::IDENTITY.project_circle(a.center, a.radius, a.normal, start, end) else {
-        return Vec::new();
-    };
-    let lo = min_steps.max(1);
-    let hi = max_steps.max(lo);
-    let policy = ArcStepPolicy::MaxAngle {
-        rad: std::f64::consts::PI / 12.0,
-        min: lo,
-        max: hi,
-    };
-    arc.sample(policy, true)
 }
 
 /// Project an `ARC` into a WCS polyline via `Mat4::IDENTITY.project_circle`
@@ -186,21 +158,6 @@ pub fn polyline2d_vertices_wcs(p2: &Polyline2D) -> Vec<[f64; 2]> {
             [wx, wy]
         })
         .collect()
-}
-
-/// Convert `SOLID` 4 corners from OCS to WCS (DXF `SOLID` corners live in entity OCS).
-#[inline]
-pub fn solid_corners_wcs(so: &Solid) -> [[f64; 2]; 4] {
-    let c0 = ocs_to_wcs_2d(so.normal, so.first_corner.x, so.first_corner.y, so.first_corner.z);
-    let c1 = ocs_to_wcs_2d(so.normal, so.second_corner.x, so.second_corner.y, so.second_corner.z);
-    let c2 = ocs_to_wcs_2d(so.normal, so.third_corner.x, so.third_corner.y, so.third_corner.z);
-    let c3 = ocs_to_wcs_2d(so.normal, so.fourth_corner.x, so.fourth_corner.y, so.fourth_corner.z);
-    [[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]]
-}
-
-/// Extract `LEADER` vertices (WCS per DXF spec).
-pub fn leader_vertices_wcs(ld: &Leader) -> Vec<[f64; 2]> {
-    ld.vertices.iter().map(|v| [v.x, v.y]).collect()
 }
 
 #[cfg(test)]
@@ -242,30 +199,5 @@ mod tests {
             let ymax = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
             assert!(xmin < 76.0 && xmax > 124.0 && ymin < -74.0 && ymax > -26.0, "{label}: dropped arc bbox=({xmin},{ymin},{xmax},{ymax})");
         }
-    }
-
-    #[test]
-    fn b1_sample_arc_wcs_handles_flipped_and_tilted_normals_and_degenerate_full_circle() {
-        let mut flipped = Arc::new();
-        flipped.normal = Vector3::new(0.0, 0.0, -1.0);
-        flipped.center = Vector3::new(10.0, 20.0, 5.0);
-        flipped.radius = 8.0;
-        flipped.start_angle = 0.0;
-        flipped.end_angle = std::f64::consts::FRAC_PI_2;
-
-        let pts = sample_arc_wcs(&flipped, 4, 24);
-        assert_eq!(pts.len(), 7); // 90 / 15 = 6 steps -> 7 points
-        // Under -Z normal, OCS (10+8, 20) -> WCS (-18, 20) and OCS (10, 20+8) -> WCS (-10, 28)
-        assert!((pts[0][0] - (-18.0)).abs() < 1e-9 && (pts[0][1] - 20.0).abs() < 1e-9);
-        assert!((pts[6][0] - (-10.0)).abs() < 1e-9 && (pts[6][1] - 28.0).abs() < 1e-9);
-
-        // Degenerate start == end treated as full circle in sample_arc_wcs
-        let mut full = Arc::new();
-        full.center = Vector3::new(0.0, 0.0, 0.0);
-        full.radius = 10.0;
-        full.start_angle = 0.0;
-        full.end_angle = 0.0;
-        let full_pts = sample_arc_wcs(&full, 4, 24);
-        assert_eq!(full_pts.len(), 25);
     }
 }
