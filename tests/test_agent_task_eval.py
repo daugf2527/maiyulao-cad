@@ -267,8 +267,22 @@ def test_score_run_code_arm_counts_only_code_tools_as_acceptable():
     parsed = {"tool_calls": ["Read", "Write", "Bash", "WebFetch"], "is_error_calls": 0,
               "input_tokens": 10, "output_tokens": 5, "final_text": "ANSWER: 1", "result_is_error": False}
     run = ate.score_run(_task("L4-DEV-001"), parsed, True, 200000, arm=ate.CODE_ARM)
-    assert run["arm"] == "code_js" and run["wrong_tool_calls"] == 1 and run["correct"] is True
+    assert run["arm"] == "code_js" and run["wrong_tool_calls"] == 2 and run["correct"] is True
     assert ate.score_run(_task("L4-DEV-001"), parsed, True, 200000)["arm"] == "mcp_core"
+    bypassed = ate.score_run(_task("L4-DEV-001"), dict(parsed, bypass_calls=1), True, 200000, arm=ate.CODE_ARM)
+    assert bypassed["correct"] is False and bypassed["bypass_calls"] == 1
+    # bypass is a code_js notion: the MCP arm has no file access at all
+    assert ate.score_run(_task("L4-DEV-001"), dict(parsed, bypass_calls=1), True, 200000)["correct"] is True
+
+
+def test_count_bypass_flags_direct_drawing_reads():
+    assert ate.count_bypass([("Read", {"file_path": "/w/torture_master.dxf"})]) == 1
+    assert ate.count_bypass([("Bash", {"command": "grep -c TEXT torture_master.dxf"})]) == 1
+    assert ate.count_bypass([("Write", {"file_path": "/w/a.mjs",
+                                        "content": "fs.readFileSync('x.dxf','utf8')"})]) == 1
+    assert ate.count_bypass([("Bash", {"command": "node a.mjs"}),
+                             ("Write", {"file_path": "/w/a.mjs", "content": "cad.query('x.dxf', {type: 'TEXT'})"}),
+                             ("mcp__maiyulao-cad__cad_query", {"path": "x.dxf"})]) == 0
 
 
 def test_code_arm_builds_command_without_mcp(tmp_path, monkeypatch):
@@ -284,7 +298,8 @@ def test_code_arm_builds_command_without_mcp(tmp_path, monkeypatch):
     assert error is None and parsed["final_text"]
     (argv, kwargs), = calls
     flag = lambda name: argv[argv.index(name) + 1]  # noqa: E731
-    assert flag("--tools") == "Bash,Read,Write" and flag("--allowedTools") == "Bash(node:*)"
+    assert flag("--tools") == "Bash,Write" and flag("--allowedTools") == "Bash(node:*)"
+    assert flag("--permission-mode") == "dontAsk" and "--bare" not in argv
     assert "--strict-mcp-config" in argv and "--max-budget-usd" not in argv
     assert json.loads(Path(flag("--mcp-config")).read_text(encoding="utf-8")) == {"mcpServers": {}}
     assert flag("--append-system-prompt") == ate.CODE_SYSTEM_PROMPT

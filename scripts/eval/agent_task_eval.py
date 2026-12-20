@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -56,20 +57,22 @@ SYSTEM_PROMPT = (
 )
 SUMMARY_META = (
     "model", "system_prompt_sha256", "tool_list_sha256", "binary_sha256", "backend",
-    "seed", "max_tokens_per_run", "claude_version", "arm",
+    "seed", "max_tokens_per_run", "claude_version", "arm", "bare",
 )
 # code_js arm (exp/agent-compiler A/B): the agent writes JavaScript against scripts/eval/agent_ab/cad.mjs
 # instead of calling MCP tools. Only `node` may run in Bash, so the CLI is reachable solely through the API.
 CODE_ARM = "code_js"
 AB_DIR = HERE / "agent_ab"
 CODE_API_FILES = ("cad.mjs", "cad.d.ts")
-CODE_TOOLS = ("Bash", "Read", "Write")
+CODE_TOOLS = ("Bash", "Write")
 CODE_SYSTEM_PROMPT = (
-    "你在评测中借助 CAD 图纸的 JavaScript 接口完成任务。工作目录里有 cad.mjs（接口实现）和 cad.d.ts（接口说明，先读它）。"
-    "用 Write 写 .mjs 脚本（import * as cad from \"./cad.mjs\"），再用 node 运行；不能直接调用其他命令。"
+    "你在评测中借助 CAD 图纸的 JavaScript 接口完成任务。工作目录里有 cad.mjs（接口实现），接口说明见末尾的 cad.d.ts。"
+    "用 Write 写 .mjs 脚本（import * as cad from \"./cad.mjs\"），再用 node 运行脚本；Bash 只允许执行 node。"
+    "只能通过 cad.* 读取或修改图纸，不要直接读取 .dxf/.dwg 文件内容（这样的运行会被判为失败）。"
     "结果可能很大，在脚本里筛选后只打印需要的内容。不要猜测；接口抛出 CadError 时根据错误信息修正后重试。"
     "需要另存图纸时，把输出文件写在任务给出的工作目录中。"
-    "完成后最后一行只输出 ANSWER: 后接一个 JSON 值（数字、字符串或字符串数组），不要附加其他文字。"
+    "完成后最后一行只输出 ANSWER: 后接一个 JSON 值（数字、字符串或字符串数组），不要附加其他文字。\n\n"
+    "cad.d.ts:\n" + (AB_DIR / "cad.d.ts").read_text(encoding="utf-8")
 )
 
 
@@ -152,6 +155,9 @@ def parse_stream(lines: Iterable[str]) -> dict:
     tool_calls: list[str] = []
     is_error_calls = 0
     result = None
+    served_models: set[str] = set()
+    tool_inputs: list[tuple[str, object]] = []
+    peak_context = 0
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -162,10 +168,19 @@ def parse_stream(lines: Iterable[str]) -> dict:
         if not isinstance(event, dict):
             raise ValueError(f"stream line {number} is not an event object")
         kind = event.get("type")
-        content = (event.get("message") or {}).get("content")
-        items = content if isinstance(content, list) else []
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        items = [i for i in content if isinstance(i, dict)] if isinstance(content, list) else []
         if kind == "assistant":
             tool_calls += [i["name"].removeprefix(TOOL_PREFIX) for i in items if i.get("type") == "tool_use"]
+            tool_inputs += [(i["name"], i.get("input")) for i in items if i.get("type") == "tool_use"]
+            turn_usage = message.get("usage") if isinstance(message, dict) else None
+            if isinstance(turn_usage, dict):
+                peak_context = max(peak_context, sum(int(turn_usage.get(k) or 0) for k in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+            model_name = message.get("model") if isinstance(message, dict) else None
+            if isinstance(model_name, str):
+                served_models.add(model_name)
         elif kind == "user":
             is_error_calls += sum(1 for i in items if i.get("type") == "tool_result" and i.get("is_error"))
         elif kind == "result":
@@ -183,7 +198,37 @@ def parse_stream(lines: Iterable[str]) -> dict:
         "output_tokens": int(usage.get("output_tokens") or 0),
         "final_text": text if isinstance(text, str) else None,
         "result_is_error": bool(result.get("is_error")) or result.get("subtype", "success") != "success",
+        "served_models": sorted(served_models),
+        "cost_usd": result.get("total_cost_usd"),
+        "peak_context_tokens": peak_context or None,
+        "bypass_calls": count_bypass(tool_inputs),
     }
+
+
+_DRAWING_RE = re.compile(r"\.(dxf|dwg)\b", re.IGNORECASE)
+_FS_READ_RE = re.compile(r"readFileSync|createReadStream|readFile\(|open\(", re.IGNORECASE)
+
+
+def count_bypass(tool_inputs: list[tuple[str, object]]) -> int:
+    """Tool calls that read a drawing without going through the CAD interface (code_js arm).
+
+    An embedded VM would only expose ``cad.*``, so reading the DXF text directly (Read/Grep tools,
+    ``cat``/``grep`` on a drawing, or ``fs`` reads of a drawing inside a script) would not exist there.
+    Such runs are scored as failures for code_js. MCP tool calls never count."""
+    count = 0
+    for name, inp in tool_inputs:
+        text = json.dumps(inp, ensure_ascii=False) if not isinstance(inp, str) else inp
+        if name.startswith("mcp__"):
+            continue
+        if name in ("Read", "Grep", "Glob", "read", "grep", "find", "ls"):
+            count += bool(_DRAWING_RE.search(text))
+            continue
+        command = inp.get("command", "") if isinstance(inp, dict) else text
+        if name in ("Bash", "bash") and not str(command).lstrip().startswith("node") and _DRAWING_RE.search(text):
+            count += 1
+        elif _DRAWING_RE.search(text) and _FS_READ_RE.search(text):
+            count += 1
+    return count
 
 
 def extract_answer(final_text: str | None) -> object | None:
@@ -268,6 +313,7 @@ def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep
               model: str | None = None, arm: str = ARM) -> dict:
     calls = parsed["tool_calls"]
     acceptable = set(task["acceptable_tools"]) if arm == ARM else set(CODE_TOOLS)
+    bypass = (parsed.get("bypass_calls") or 0) if arm != ARM else 0
     measured = parsed["input_tokens"] is not None and parsed["output_tokens"] is not None
     completed = (not parsed["result_is_error"] and measured
                  and parsed["input_tokens"] + parsed["output_tokens"] <= max_tokens
@@ -284,7 +330,11 @@ def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep
         "input_tokens": parsed["input_tokens"],
         "output_tokens": parsed["output_tokens"],
         "completed": completed,
-        "correct": completed and bool(answer_ok),
+        "correct": completed and bool(answer_ok) and not bypass,
+        "bypass_calls": bypass,
+        "peak_context_tokens": parsed.get("peak_context_tokens"),
+        "served_models": parsed.get("served_models", []),
+        "cost_usd": parsed.get("cost_usd"),
     }
 
 
@@ -324,6 +374,8 @@ def summarize(runs: list[dict], meta: dict) -> dict:
         "wrong_tool_rate": round(wrong_calls / total_calls, 4) if total_calls else 0.0,
         "is_error_calls": sum(r["is_error_calls"] for r in runs),
         "incomplete_runs": sum(1 for r in runs if not r["completed"]),
+        "cost_usd_total": round(sum(r.get("cost_usd") or 0.0 for r in runs), 4),
+        "served_models": sorted({m for r in runs for m in r.get("served_models", [])}),
     }
     summary.update({key: meta.get(key) for key in SUMMARY_META})
     return summary
@@ -356,7 +408,8 @@ def claude_version() -> str:
 
 
 def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
-               max_budget_usd: float | None) -> tuple[dict, str | None]:
+               max_budget_usd: float | None, *, bare: bool = False,
+               raw_sink: Path | None = None) -> tuple[dict, str | None]:
     """One live run; returns (parsed stream, error). A timeout yields an incomplete run."""
     config = Path(workspace) / "mcp.json"
     config.write_text(json.dumps({"mcpServers": {SERVER: {
@@ -366,6 +419,7 @@ def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: floa
         CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model,
         "--mcp-config", str(config), "--strict-mcp-config", "--tools", "",
         "--allowedTools", f"mcp__{SERVER}", "--append-system-prompt", SYSTEM_PROMPT,
+        *_isolation_flags(bare),
     ]
     if max_budget_usd is not None:
         argv += ["--max-budget-usd", str(max_budget_usd)]
@@ -376,9 +430,27 @@ def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: floa
                       "final_text": None, "result_is_error": True}
         return incomplete, f"timeout after {timeout}s"
     try:
+        _save_raw(raw_sink, cp)
         return parse_stream(cp.stdout.splitlines()), None
     except ValueError as exc:
         raise ValueError(f"claude exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
+
+
+def _save_raw(raw_sink: Path | None, cp: subprocess.CompletedProcess) -> None:
+    """Keep the raw stream-json (and stderr) of a live run so failures can be inspected afterwards."""
+    if raw_sink is None:
+        return
+    raw_sink.parent.mkdir(parents=True, exist_ok=True)
+    raw_sink.write_text(cp.stdout or "", encoding="utf-8")
+    if cp.stderr:
+        raw_sink.with_suffix(".stderr.txt").write_text(cp.stderr, encoding="utf-8")
+
+
+def _isolation_flags(bare: bool) -> list[str]:
+    """Enforce the allowlist even if user settings say bypassPermissions; --bare additionally skips the
+    user's CLAUDE.md, hooks and plugins so neither arm sees personal instructions (auth then comes only
+    from ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN in the environment)."""
+    return ["--permission-mode", "dontAsk", *(["--bare"] if bare else [])]
 
 
 def code_api_sha256() -> str:
@@ -387,7 +459,8 @@ def code_api_sha256() -> str:
 
 
 def run_claude_code(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
-                    max_budget_usd: float | None) -> tuple[dict, str | None]:
+                    max_budget_usd: float | None, *, bare: bool = False,
+                    raw_sink: Path | None = None) -> tuple[dict, str | None]:
     """One live code_js run: no MCP servers, Bash limited to node, API files copied into the workspace."""
     for name in CODE_API_FILES:
         shutil.copyfile(AB_DIR / name, Path(workspace) / name)
@@ -396,7 +469,8 @@ def run_claude_code(prompt: str, workspace: Path, cli: str, model: str, timeout:
     argv = [
         CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model,
         "--mcp-config", str(config), "--strict-mcp-config", "--tools", ",".join(CODE_TOOLS),
-        "--allowedTools", "Bash(node:*)", "Read", "Write", "--append-system-prompt", CODE_SYSTEM_PROMPT,
+        "--allowedTools", "Bash(node:*)", "Write", "--append-system-prompt", CODE_SYSTEM_PROMPT,
+        *_isolation_flags(bare),
     ]
     if max_budget_usd is not None:
         argv += ["--max-budget-usd", str(max_budget_usd)]
@@ -408,6 +482,7 @@ def run_claude_code(prompt: str, workspace: Path, cli: str, model: str, timeout:
                       "final_text": None, "result_is_error": True}
         return incomplete, f"timeout after {timeout}s"
     try:
+        _save_raw(raw_sink, cp)
         return parse_stream(cp.stdout.splitlines()), None
     except ValueError as exc:
         raise ValueError(f"claude exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
@@ -448,6 +523,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="bootstrap seed")
     ap.add_argument("--arm", choices=(ARM, CODE_ARM), default=ARM,
                     help="mcp_core: MCP tools only (default); code_js: JS API via node (live backend only)")
+    ap.add_argument("--bare", action="store_true",
+                    help="claude --bare: skip user CLAUDE.md/hooks/plugins (needs ANTHROPIC_API_KEY or "
+                         "ANTHROPIC_AUTH_TOKEN in the environment); required for A/B runs")
     return ap
 
 
@@ -466,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
     code_arm = args.arm == CODE_ARM
     if code_arm and not live:
         ap.error("--arm code_js requires the claude-cli backend (no replay transcripts exist for it)")
+    if args.bare and live and not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
+        ap.error("--bare needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in the environment")
     ids = [i.strip() for i in (args.task_ids or "").split(",") if i.strip()] or None
     try:
         tasks = load_tasks(args.tasks, args.split, ids)
@@ -490,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
         version, model = None, args.model or "replay"
     meta = {
         "split": args.split, "repeats": args.repeats, "backend": args.backend, "model": model, "arm": args.arm,
+        "bare": args.bare,
         "system_prompt_sha256": _sha256_text(CODE_SYSTEM_PROMPT if code_arm else SYSTEM_PROMPT),
         "tool_list_sha256": code_api_sha256() if code_arm else tools_sha256(tools),
         "binary_sha256": _sha256_file(Path(cli)) if Path(cli).is_file() else None,
@@ -507,11 +588,16 @@ def main(argv: list[str] | None = None) -> int:
                     if live:
                         runner = run_claude_code if code_arm else run_claude
                         parsed, error = runner(render_prompt(task, files, workspace), workspace, cli,
-                                               model, args.timeout, args.max_budget_usd)
+                                               model, args.timeout, args.max_budget_usd, bare=args.bare,
+                                               raw_sink=out / "raw" / f"{task['id']}#{rep}.jsonl")
                     else:
                         parsed = parse_stream(json.dumps(e, ensure_ascii=False) for e in replay[(task["id"], rep)])
                         error = None
                     ok = grade(task, extract_answer(parsed["final_text"]), workspace)
+                    if live:  # keep what the agent produced (drawings, scripts) next to the transcript
+                        keep = out / "artifacts" / f"{task['id']}#{rep}"
+                        shutil.copytree(workspace, keep, dirs_exist_ok=True,
+                                        ignore=shutil.ignore_patterns(".git", "mcp.json", *CODE_API_FILES))
                 run = score_run(task, parsed, ok, args.max_tokens_per_run, rep=rep, model=model, arm=args.arm)
                 run["error"] = error
                 runs.append(run)

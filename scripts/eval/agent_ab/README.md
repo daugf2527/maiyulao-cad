@@ -58,6 +58,12 @@ python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --cli "
 
 ## 预先登记的判定规则（跑之前写死，跑完不改）
 
+运行条件（试跑后补充）：
+- 必须加 `--bare`。不加时，用户全局的 CLAUDE.md 和钩子会被带进两组运行；实测一个字的回复，费用从 $0.0016 涨到 $0.124（约 76 倍），还会注入与评测无关的个人规则。
+- 两组都强制 `--permission-mode dontAsk`，防止用户设置里的 bypassPermissions 让工具白名单失效。
+- code_js 组如果绕过 `cad.*` 直接读图纸文件（Read 工具、`cat`/`grep` 图纸、脚本里用 `fs` 读 .dxf/.dwg），该次运行判失败（`bypass_calls`）。理由是内嵌 VM 只会暴露 `cad.*`，不会有这些捷径。试跑中就出现过一次：直接读 DXF 原文，答错。
+- 上下文消耗看 `peak_context_tokens`（单轮最大上下文）。`tokens_mean` 是各轮输入累加（含缓存读取），多轮调用会被重复计算，只作参考。A/B 运行时 `--max-tokens-per-run` 设为 2000000，不让这个累加值提前截断运行。
+
 在 ≥2 个模型、每题 ≥3 次重复的条件下，满足任一条，才进入阶段 2（内嵌 VM）：
 1. `code_js` 准确率比 `mcp_core` 高 ≥10 个百分点，且两者的 bootstrap 95% 区间不重叠；
 2. 准确率不低于 `mcp_core`，且平均 token 降低 ≥50%。
