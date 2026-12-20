@@ -15,6 +15,7 @@ pub mod arrow_attr;
 pub mod mcad;
 pub mod project_consistency;
 pub mod project_lexicon;
+pub mod room_reconcile;
 pub mod tarch;
 pub mod tarch_binary;
 pub mod titleblock;
@@ -226,7 +227,7 @@ pub struct VirtualRoomsMeta {
 }
 
 impl VirtualRoomsMeta {
-    fn from_report(r: &aec_rooms::VirtualRoomsReport) -> Self {
+    pub fn from_report(r: &aec_rooms::VirtualRoomsReport) -> Self {
         Self {
             unit_to_mm: r.unit_to_mm,
             unit_inferred: r.unit_inferred,
@@ -252,6 +253,8 @@ pub struct AecAuditPayload {
     pub virtual_rooms_count: usize,
     pub virtual_rooms_total_area_m2: Option<f64>,
     pub virtual_rooms_meta: Option<VirtualRoomsMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reconciliation: Option<room_reconcile::RoomScheduleReconciliation>,
     pub annotation_attributions: Vec<arrow_attr::AnnotationAttribution>,
 }
 
@@ -840,6 +843,13 @@ pub fn compute_audit_domain_payload(
                 .filter(|w| w.is_finite() && *w > 0.0)
                 .reduce(f64::min);
             let virtual_rooms_count = vrooms_vec.len();
+            let rec = room_reconcile::reconcile_rooms_for_file(
+                file,
+                layout,
+                auto_rotate,
+                &vrooms_vec,
+            );
+            let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
             let filtered_axis_grid = grid.has_grid().then(|| grid.clone());
 
             Ok(DomainAuditResult {
@@ -853,6 +863,7 @@ pub fn compute_audit_domain_payload(
                         virtual_rooms_count,
                         virtual_rooms_total_area_m2: vrooms_total_m2,
                         virtual_rooms_meta,
+                        room_reconciliation,
                         annotation_attributions: arrow_attrs,
                     }),
                     mcad: None,

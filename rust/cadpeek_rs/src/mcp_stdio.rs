@@ -1075,6 +1075,7 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), C
     }
     for (k, ty) in [
         ("overwrite", ArgType::Boolean),
+        ("rooms", ArgType::Boolean),
         ("line_faces", ArgType::Boolean),
         ("mixed_faces", ArgType::Boolean),
         ("include_vertices", ArgType::Boolean),
@@ -1514,7 +1515,7 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, C
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value, CadError> {
     for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
-        "instances","include_blocks","loops","line_faces","mixed_faces","block","block_name","text","pattern",
+        "instances","include_blocks","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
         "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
         "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
         if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
@@ -2247,11 +2248,13 @@ fn measure_with_context(
     let has_source = args.get("source").is_some_and(|v| !v.is_null());
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let loops = opt_bool(args, "loops", false);
+    let rooms = opt_bool(args, "rooms", false);
     let instances = opt_bool(args, "instances", false);
     let only = MeasureFlagSpec {
         layout,
         only: opt_str(args, "only"),
         loops,
+        rooms,
         instances,
         line_faces,
         mixed_faces,
@@ -2308,6 +2311,42 @@ fn measure_with_context(
     let csv_dir = opt_str(args, "csv_dir");
     if let Some(dir) = csv_dir {
         policy::validate_mcp_output_path(dir, OutputTargetKind::Directory, &[file], config)?;
+    }
+
+    if rooms {
+        let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
+        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, !no_rotate, true)?;
+        let bounds_arr = bounds.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+        let body = command_dispatch::execute_measure_rooms(
+            &command_dispatch::MeasureRoomsRequest {
+                file,
+                layout,
+                auto_rotate: !no_rotate,
+                layers: &layers,
+                bbox: bounds,
+                include_vertices,
+                limit,
+                pack: &pack,
+            },
+        )?;
+        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
+            &MeasureFinalizeOpts {
+                file,
+                active_layout: Some(body.active_layout.as_str()),
+                unit_name: None,
+                region_bbox: bounds_arr,
+                skip_block_enrichments: true,
+                unit_from_context,
+                source_file: source_file.as_deref(),
+                pack: &pack,
+                save_context,
+            },
+        )?;
+        let doc_id = crate::request_doc_id_or_derive(file);
+        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+        return serde_json::to_value(&env).map_err(|e| {
+            CadError::runtime(format!("Failed serializing measure rooms result: {e}"))
+        });
     }
 
     if let Some(mode) = only {

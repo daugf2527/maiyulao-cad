@@ -154,81 +154,147 @@ def _parse_canteen_schedule(inspect_json: dict[str, Any]) -> tuple[list[dict[str
     return rooms, declared_seats
 
 
+def binary_supports_rooms(bin_path: str) -> bool:
+    try:
+        out = subprocess.check_output([bin_path, "measure", "--help"], text=True, timeout=15)
+        return "--rooms" in out
+    except Exception:
+        return False
+
+
 def eval_tier2_public_dwgs(bin_path: str, pub_dir: Path) -> dict[str, Any]:
     canteen = pub_dir / "canteen.dwg"
-    # 1. Canteen schedule ground truth + native loop measurement
+    has_rooms = binary_supports_rooms(bin_path)
+    # 1. Canteen schedule ground truth + semantic room takeoff (or legacy --loops fallback)
     rc_i, di, _, dt_i = run_cli(bin_path, ["inspect", str(canteen), "--json"], timeout=90)
-    rc_l, dl, _, dt_l = run_cli(bin_path, ["measure", str(canteen), "--loops", "--no-vertices", "--limit", "0", "--json"], timeout=90)
-    rc_b, db, _, dt_b = run_cli(bin_path, ["measure", str(canteen), "--only", "blocks", "--json"], timeout=90)
-
     rooms_truth, declared_seats = _parse_canteen_schedule((di or {}).get("inspect", {}))
-    loops = (dl or {}).get("loops", [])
 
-    # Exclude loops falling inside the room schedule table bbox (gt[2]) and tiny room-number circles
-    table_bboxes = [gt["bbox"] for gt in (di or {}).get("inspect", {}).get("grid_tables", []) if gt.get("bbox") and len(gt.get("rows", [])) >= 15 and gt["bbox"][0] > 60000]
-    room_loops = []
-    for lp in loops:
-        texts = [str(t).strip() for t in lp.get("contained_texts", [])]
-        bb = lp.get("bbox") or []
-        if len(bb) == 4 and any(bb[0] >= tb[0] - 50 and bb[2] <= tb[2] + 50 and bb[1] >= tb[1] - 50 and bb[3] <= tb[3] + 50 for tb in table_bboxes):
-            continue
-        codes_in_loop = [t for t in texts if re.fullmatch(r"1\d{2}", t)]
-        if len(set(codes_in_loop)) >= 5:
-            continue  # table loop, not a floor-plan room
-        room_loops.append((lp, texts))
+    if has_rooms:
+        rc_r, dr, _, dt_r = run_cli(
+            bin_path, ["measure", str(canteen), "--rooms", "--no-vertices", "--limit", "0", "--json"], timeout=90
+        )
+        dr = dr or {}
+        rec = dr.get("room_reconciliation") or {}
+        checks = rec.get("area_checks") or []
+        errs: list[float] = []
+        room_results: list[dict[str, Any]] = []
+        for chk in checks:
+            if chk.get("rel_err_pct") is not None:
+                e = float(chk["rel_err_pct"]) / 100.0
+                for _ in chk.get("room_codes", []):
+                    errs.append(e)
+            room_results.append({
+                "code": "+".join(chk.get("room_codes", [])),
+                "match_kind": chk.get("match_kind"),
+                "pred_m2": chk.get("measured_area_m2"),
+                "truth_m2": chk.get("scheduled_area_m2"),
+                "rel_err_pct": chk.get("rel_err_pct"),
+            })
+        matched = int(rec.get("rooms_matched", 0))
+        w2 = int(rec.get("rooms_within_2_pct", 0))
+        w5 = int(rec.get("rooms_within_5_pct", 0))
+        caps = rec.get("capacity_checks") or []
+        cap0 = caps[0] if caps else None
+        canteen_summary = {
+            "file": canteen.name,
+            "mode": "measure --rooms",
+            "rc_ok": (rc_i == 0 and rc_r == 0),
+            "elapsed_s": round(dt_i + dt_r, 2),
+            "scale_source": "virtual_rooms",
+            "total_loops": dr.get("rooms_count"),
+            "rooms_total": len(rooms_truth),
+            "rooms_matched_native": matched,
+            "standalone_1to1_matched": rec.get("standalone_one_to_one_matched", 0),
+            "standalone_within_5": rec.get("standalone_within_5_pct", 0),
+            "within_2": w2,
+            "within_2_pct": round(100.0 * w2 / max(len(rooms_truth), 1), 1),
+            "within_5": w5,
+            "within_5_pct": round(100.0 * w5 / max(len(rooms_truth), 1), 1),
+            "mape_matched_pct": round(100.0 * statistics.mean(errs), 2) if errs else None,
+            "median_ape_pct": round(100.0 * statistics.median(errs), 2) if errs else None,
+            "declared_seats": cap0["declared_seats"] if cap0 else declared_seats,
+            "chair_block_count": cap0["actual_blocks"] if cap0 else None,
+            "seat_diff": cap0["diff"] if cap0 else None,
+            "native_auto_schedule_audit": bool(rec.get("schedule_tables_found", 0) > 0 and cap0 is not None),
+            "worst_5_rooms": sorted(
+                [x for x in room_results if x["rel_err_pct"] is not None],
+                key=lambda x: x["rel_err_pct"],
+                reverse=True,
+            )[:5],
+            "unmatched_rooms": [x["code"] for x in room_results if x["pred_m2"] is None],
+        }
+    else:
+        rc_l, dl, _, dt_l = run_cli(bin_path, ["measure", str(canteen), "--loops", "--no-vertices", "--limit", "0", "--json"], timeout=90)
+        rc_b, db, _, dt_b = run_cli(bin_path, ["measure", str(canteen), "--only", "blocks", "--json"], timeout=90)
 
-    room_results = []
-    errs = []
-    w2 = w5 = matched = 0
-    for r in rooms_truth:
-        code = r["code"]
-        cands = []
-        for lp, texts in room_loops:
-            if any(re.search(rf"(?<!\d){code}(?!\d)", t) for t in texts):
-                a = lp.get("area_m2")
-                if a is not None and a > 0.3:
-                    cands.append(float(a))
-        pred = max(cands) if cands else None  # native best single loop containing the room tag
-        if pred is not None:
-            matched += 1
-            e = rel_err(pred, r["truth_m2"])
-            errs.append(e)
-            if e <= 0.02:
-                w2 += 1
-            if e <= 0.05:
-                w5 += 1
-            room_results.append({**r, "pred_m2": round(pred, 2), "rel_err_pct": round(e * 100, 2), "n_cands": len(cands)})
-        else:
-            room_results.append({**r, "pred_m2": None, "rel_err_pct": None, "n_cands": 0})
+        loops = (dl or {}).get("loops", [])
 
-    # Chair block count vs declared seats
-    chair_blocks = [b for b in (db or {}).get("by_block", []) if "chair" in str(b.get("block", "")).lower()]
-    chair_total = sum(int(b.get("count", 0)) for b in chair_blocks)
+        # Exclude loops falling inside the room schedule table bbox (gt[2]) and tiny room-number circles
+        table_bboxes = [gt["bbox"] for gt in (di or {}).get("inspect", {}).get("grid_tables", []) if gt.get("bbox") and len(gt.get("rows", [])) >= 15 and gt["bbox"][0] > 60000]
+        room_loops = []
+        for lp in loops:
+            texts = [str(t).strip() for t in lp.get("contained_texts", [])]
+            bb = lp.get("bbox") or []
+            if len(bb) == 4 and any(bb[0] >= tb[0] - 50 and bb[2] <= tb[2] + 50 and bb[1] >= tb[1] - 50 and bb[3] <= tb[3] + 50 for tb in table_bboxes):
+                continue
+            codes_in_loop = [t for t in texts if re.fullmatch(r"1\d{2}", t)]
+            if len(set(codes_in_loop)) >= 5:
+                continue  # table loop, not a floor-plan room
+            room_loops.append((lp, texts))
 
-    canteen_summary = {
-        "file": canteen.name,
-        "rc_ok": (rc_i == 0 and rc_l == 0 and rc_b == 0),
-        "elapsed_s": round(dt_i + dt_l + dt_b, 2),
-        "scale_source": (dl or {}).get("scale_source"),
-        "total_loops": (dl or {}).get("total"),
-        "rooms_total": len(rooms_truth),
-        "rooms_matched_native": matched,
-        "within_2": w2,
-        "within_2_pct": round(100.0 * w2 / max(len(rooms_truth), 1), 1),
-        "within_5": w5,
-        "within_5_pct": round(100.0 * w5 / max(len(rooms_truth), 1), 1),
-        "mape_matched_pct": round(100.0 * statistics.mean(errs), 2) if errs else None,
-        "median_ape_pct": round(100.0 * statistics.median(errs), 2) if errs else None,
-        "declared_seats": declared_seats,
-        "chair_block_count": chair_total,
-        "native_auto_schedule_audit": False,  # v11.6 does not yet auto-reconcile schedule vs plan
-        "worst_5_rooms": sorted(
-            [x for x in room_results if x["rel_err_pct"] is not None],
-            key=lambda x: x["rel_err_pct"],
-            reverse=True,
-        )[:5],
-        "unmatched_rooms": [x["code"] for x in room_results if x["pred_m2"] is None],
-    }
+        room_results = []
+        errs = []
+        w2 = w5 = matched = 0
+        for r in rooms_truth:
+            code = r["code"]
+            cands = []
+            for lp, texts in room_loops:
+                if any(re.search(rf"(?<!\d){code}(?!\d)", t) for t in texts):
+                    a = lp.get("area_m2")
+                    if a is not None and a > 0.3:
+                        cands.append(float(a))
+            pred = max(cands) if cands else None  # native best single loop containing the room tag
+            if pred is not None:
+                matched += 1
+                e = rel_err(pred, r["truth_m2"])
+                errs.append(e)
+                if e <= 0.02:
+                    w2 += 1
+                if e <= 0.05:
+                    w5 += 1
+                room_results.append({**r, "pred_m2": round(pred, 2), "rel_err_pct": round(e * 100, 2), "n_cands": len(cands)})
+            else:
+                room_results.append({**r, "pred_m2": None, "rel_err_pct": None, "n_cands": 0})
+
+        # Chair block count vs declared seats
+        chair_blocks = [b for b in (db or {}).get("by_block", []) if "chair" in str(b.get("block", "")).lower()]
+        chair_total = sum(int(b.get("count", 0)) for b in chair_blocks)
+
+        canteen_summary = {
+            "file": canteen.name,
+            "mode": "measure --loops",
+            "rc_ok": (rc_i == 0 and rc_l == 0 and rc_b == 0),
+            "elapsed_s": round(dt_i + dt_l + dt_b, 2),
+            "scale_source": (dl or {}).get("scale_source"),
+            "total_loops": (dl or {}).get("total"),
+            "rooms_total": len(rooms_truth),
+            "rooms_matched_native": matched,
+            "within_2": w2,
+            "within_2_pct": round(100.0 * w2 / max(len(rooms_truth), 1), 1),
+            "within_5": w5,
+            "within_5_pct": round(100.0 * w5 / max(len(rooms_truth), 1), 1),
+            "mape_matched_pct": round(100.0 * statistics.mean(errs), 2) if errs else None,
+            "median_ape_pct": round(100.0 * statistics.median(errs), 2) if errs else None,
+            "declared_seats": declared_seats,
+            "chair_block_count": chair_total,
+            "native_auto_schedule_audit": False,  # v11.6 does not yet auto-reconcile schedule vs plan
+            "worst_5_rooms": sorted(
+                [x for x in room_results if x["rel_err_pct"] is not None],
+                key=lambda x: x["rel_err_pct"],
+                reverse=True,
+            )[:5],
+            "unmatched_rooms": [x["code"] for x in room_results if x["pred_m2"] is None],
+        }
 
     # 2. Additional public foreign DWGs (scale calibration health)
     foreign_specs = [
@@ -272,6 +338,7 @@ def eval_tier2_public_dwgs(bin_path: str, pub_dir: Path) -> dict[str, Any]:
 def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
     gt_path = bench_dir / "ground_truth.json"
     manifest = json.loads(gt_path.read_text(encoding="utf-8"))
+    has_rooms = binary_supports_rooms(bin_path)
     results = []
     answerable = answered = pass_2 = pass_5 = exact_ok = 0
     unanswerable = hallucinated = 0
@@ -280,9 +347,16 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
         fp = bench_dir / case["file"]
         rc_l, dl, _, dt_l = run_cli(bin_path, ["measure", str(fp), "--loops", "--no-vertices", "--limit", "0", "--json"], timeout=30)
         rc_b, db, _, dt_b = run_cli(bin_path, ["measure", str(fp), "--json"], timeout=30)
+        dt_r = 0.0
+        dr: dict[str, Any] = {}
+        if has_rooms:
+            _, dr_raw, _, dt_r = run_cli(bin_path, ["measure", str(fp), "--rooms", "--no-vertices", "--limit", "0", "--json"], timeout=30)
+            dr = dr_raw or {}
         dl = dl or {}
         db = db or {}
         loops = dl.get("loops", [])
+        rooms = dr.get("rooms", [])
+        rec = dr.get("room_reconciliation") or {}
         by_block = {b.get("block"): int(b.get("count", 0)) for b in db.get("by_block", [])}
         m_per_u = dl.get("meters_per_scaled_unit")
 
@@ -294,6 +368,8 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
             if truth == "unanswerable":
                 unanswerable += 1
                 pred = dl.get("total_net_area_m2")
+                if pred is None and has_rooms:
+                    pred = dr.get("rooms_total_area_m2")
                 is_hall = pred is not None
                 if is_hall:
                     hallucinated += 1
@@ -315,14 +391,22 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
                     passed_5 = e <= 0.05
             elif qtype == "area":
                 target = q["target"]
-                # Match room loop containing target text (skip schedule tables with multiple headers)
-                cands = []
-                for lp in loops:
-                    texts = [str(t) for t in lp.get("contained_texts", [])]
-                    if any(target in t for t in texts) and not any("面积" in t or "图例" in t for t in texts):
-                        if lp.get("area_m2") is not None:
-                            cands.append(float(lp["area_m2"]))
-                pred = max(cands) if cands else None
+                # Prefer semantic room extraction when available & calibrated, else raw loops
+                room_cands = []
+                for rm in rooms:
+                    r_texts = ([rm["name"]] if rm.get("name") else []) + [str(t) for t in rm.get("labels", [])]
+                    if any(target in t for t in r_texts) and rm.get("area_m2") is not None:
+                        room_cands.append(float(rm["area_m2"]))
+                if room_cands:
+                    pred = max(room_cands)
+                else:
+                    cands = []
+                    for lp in loops:
+                        texts = [str(t) for t in lp.get("contained_texts", [])]
+                        if any(target in t for t in texts) and not any("面积" in t or "图例" in t for t in texts):
+                            if lp.get("area_m2") is not None:
+                                cands.append(float(lp["area_m2"]))
+                    pred = max(cands) if cands else None
                 if pred is not None:
                     answered += 1
                     e = rel_err(pred, float(truth))
@@ -355,9 +439,32 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
                 passed_exact = int(pred) == int(truth)
                 passed_2 = passed_5 = passed_exact
             elif qtype == "schedule_audit":
-                # Native v11.6 has no built-in floor-plan vs schedule reconciliation output
-                pred = None
-                passed_exact = False
+                target = str(q["target"])
+                caps = rec.get("capacity_checks") or []
+                hit = next(
+                    (
+                        c
+                        for c in caps
+                        if target in str(c.get("room_label", "")) or str(c.get("room_code", "")) in target
+                    ),
+                    caps[0] if caps else None,
+                )
+                if hit is not None:
+                    pred = {
+                        "declared_seats": hit.get("declared_seats"),
+                        "actual_seats": hit.get("actual_blocks"),
+                        "diff": hit.get("diff"),
+                    }
+                    answered += 1
+                    passed_exact = (
+                        pred["declared_seats"] == truth["declared_seats"]
+                        and pred["actual_seats"] == truth["actual_seats"]
+                        and pred["diff"] == truth["diff"]
+                    )
+                    passed_2 = passed_5 = passed_exact
+                else:
+                    pred = None
+                    passed_exact = False
 
             if passed_2:
                 pass_2 += 1
@@ -511,8 +618,13 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     t2c = report["tier2_public_dwgs"]["canteen"]
     t2f = report["tier2_public_dwgs"]["foreign_public_dwgs"]
+    canteen_diag = (
+        f"`measure --rooms` 1:1={t2c.get('standalone_1to1_matched', 0)} + 自动表/图对账（座椅 {t2c.get('chair_block_count')}/{t2c.get('declared_seats')} = {t2c.get('seat_diff')}）"
+        if t2c.get("native_auto_schedule_audit")
+        else "Axes 轴网切碎房间闭环（#203）+ 无表/图自动对账"
+    )
     lines.append(
-        f"| **Tier 2a: canteen.dwg（36 房间真值）** | 36 房间 + 208 座椅对账 | {t2c['rooms_matched_native']}/{t2c['rooms_total']} | {t2c['within_2_pct']}% | **{t2c['within_5_pct']}%** (MAPE {t2c['mape_matched_pct']}%) | n/a | Axes 轴网切碎房间闭环（#203）+ 无表/图自动对账 |"
+        f"| **Tier 2a: canteen.dwg（36 房间真值）** | 36 房间 + 208 座椅对账 | {t2c['rooms_matched_native']}/{t2c['rooms_total']} | {t2c['within_2_pct']}% | **{t2c['within_5_pct']}%** (MAPE {t2c['mape_matched_pct']}%) | n/a | {canteen_diag} |"
     )
     lines.append(
         f"| **Tier 2b: 海外公开 DWG（4 张）** | 英制+公制标定健康度 | {t2f['calibrated_ok']}/{t2f['total']} | — | **{round(100*t2f['calibrated_ok']/max(t2f['total'],1),1)}%** 标定通过 | n/a | 2 张无标注公制图报 `uncalibrated` |"
@@ -531,7 +643,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| **Tier 3b: 本地私有国产真图（脱敏汇总）** | {t3b['dwg_total']} DWG + {t3b['pdf_total']} PDF | DWG 解析 {t3b['dwg_parse_ok']}/{t3b['dwg_total']} | — | DWG 有效标定 **{dwg_rate}%** / PDF **{pdf_rate}%** | n/a | DWG 大面积 `uncalibrated` 或假 Inches；PDF 全拒 |"
         )
 
-    lines += ["", "## Tier 3a 逐题实测明细（6 类脱敏合成脏图）", "", "| 用例 | 目标原语 | 题型 | 真值 | v11.6 实测 | 相对误差 | 结果 |", "|---|---|---|---|---|---|---|"]
+    lines += ["", "## Tier 3a 逐题实测明细（6 类脱敏合成脏图）", "", "| 用例 | 目标原语 | 题型 | 真值 | 实测 | 相对误差 | 结果 |", "|---|---|---|---|---|---|---|"]
     for c in t3a["details"]:
         for q in c["questions"]:
             ok_flag = "PASS" if q.get("pass", q.get("pass_5")) else "FAIL"

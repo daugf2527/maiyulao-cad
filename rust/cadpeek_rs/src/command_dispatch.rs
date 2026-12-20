@@ -2213,6 +2213,7 @@ pub struct MeasureFlagSpec<'a> {
     pub layout: &'a str,
     pub only: Option<&'a str>,
     pub loops: bool,
+    pub rooms: bool,
     pub instances: bool,
     pub line_faces: bool,
     pub mixed_faces: bool,
@@ -2233,6 +2234,7 @@ impl<'a> MeasureFlagSpec<'a> {
         if self.only.is_some()
             && (only_canon.is_none()
                 || self.loops
+                || self.rooms
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
@@ -2246,7 +2248,25 @@ impl<'a> MeasureFlagSpec<'a> {
                 "only requires a single layout without other measurement modes",
             ));
         }
-        validate_stats_csv_mode(self.has_csv_dir, self.layout, !self.loops && !self.instances)?;
+        if self.rooms
+            && (self.loops
+                || self.instances
+                || self.line_faces
+                || self.mixed_faces
+                || self.has_csv_dir
+                || self.has_block
+                || self.has_source
+                || self.layout.eq_ignore_ascii_case("all"))
+        {
+            return Err(CadError::invalid_args(
+                "rooms requires a single layout without other measurement modes",
+            ));
+        }
+        validate_stats_csv_mode(
+            self.has_csv_dir,
+            self.layout,
+            !self.loops && !self.instances && !self.rooms,
+        )?;
         if (self.line_faces || self.mixed_faces)
             && (self.instances || self.layout.eq_ignore_ascii_case("all"))
         {
@@ -2262,6 +2282,118 @@ impl<'a> MeasureFlagSpec<'a> {
         error_classify::validate_finite_nonneg_typed("--min-area", self.min_area)?;
         Ok(only_canon)
     }
+}
+
+/// Strongly-typed request for `measure --rooms` / `cad_measure(rooms=true)`.
+#[derive(Debug, Clone)]
+pub struct MeasureRoomsRequest<'a> {
+    pub file: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub include_vertices: bool,
+    pub limit: usize,
+    pub pack: &'a RulePack,
+}
+
+/// Execute semantic enclosed-room takeoff with automatic room-area and seat-capacity
+/// schedule reconciliation, shared identically by CLI `measure --rooms` and MCP `cad_measure(rooms=true)`.
+pub fn execute_measure_rooms(
+    req: &MeasureRoomsRequest<'_>,
+) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
+    let cached = load_cad_doc_cached(req.file)?;
+    let layer_states = build_layer_states(&cached.doc);
+    let (active_layout, _, _) =
+        resolve_measure_layout_with_reason(&cached.doc, req.layout, &layer_states)?;
+    let layer_set: std::collections::HashSet<String> = req
+        .layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut vr = crate::domains::aec_rooms::extract_rooms_on_layers_with_context(
+        &cached.doc,
+        req.file,
+        &active_layout,
+        req.auto_rotate,
+        &crate::domains::aec_rooms::RoomExtractContext {
+            axis_grid: None,
+            selected: &layer_set,
+            predecoded_tarch: None,
+            pack: Some(req.pack),
+        },
+    )
+    .map_err(CadError::runtime)?;
+
+    if let Some((x0, y0, x1, y1)) = req.bbox {
+        vr.virtual_rooms.retain(|r| {
+            r.centroid[0] >= x0
+                && r.centroid[0] <= x1
+                && r.centroid[1] >= y0
+                && r.centroid[1] <= y1
+        });
+        vr.door_openings.retain(|d| {
+            d.xy[0] >= x0 && d.xy[0] <= x1 && d.xy[1] >= y0 && d.xy[1] <= y1
+        });
+        vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
+            None
+        } else {
+            Some(
+                (vr.virtual_rooms
+                    .iter()
+                    .filter_map(|r| r.area_m2)
+                    .sum::<f64>()
+                    * 1000.0)
+                    .round()
+                    / 1000.0,
+            )
+        };
+    }
+
+    // Reconcile BEFORE optional `--no-vertices` stripping or `--limit` truncation so
+    // polygon-scoped seat counts and full schedule checks stay exact.
+    let rec = crate::domains::room_reconcile::reconcile_rooms_for_file(
+        req.file,
+        &active_layout,
+        req.auto_rotate,
+        &vr.virtual_rooms,
+    );
+    let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
+
+    let total = vr.virtual_rooms.len();
+    let truncated = req.limit > 0 && total > req.limit;
+    if truncated {
+        vr.virtual_rooms.truncate(req.limit);
+    }
+    if !req.include_vertices {
+        for r in &mut vr.virtual_rooms {
+            r.vertices.clear();
+            r.holes.clear();
+        }
+    }
+    let returned = vr.virtual_rooms.len();
+    let rooms_meta = crate::domains::VirtualRoomsMeta::from_report(&vr);
+    let degraded = vr.degradation.degraded;
+    let degraded_reasons = vr.degradation.degraded_reasons.clone();
+    let degraded_hints =
+        crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
+
+    Ok(crate::response_envelope::MeasureRoomsBody {
+        active_layout,
+        total,
+        returned,
+        truncated,
+        rooms_count: total,
+        rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
+        rooms_meta,
+        rooms: vr.virtual_rooms,
+        door_openings: vr.door_openings,
+        room_reconciliation,
+        degraded,
+        degraded_reasons,
+        degraded_hints,
+    })
 }
 
 /// Strongly-typed full-statistics request (eliminates `too_many_arguments` in CLI `execute_stats_cmd`).
@@ -3012,6 +3144,28 @@ mod tests {
             ..Default::default()
         };
         assert!(faces_inst.validate().is_err());
+
+        let rooms_ok = MeasureFlagSpec {
+            layout: "Model",
+            rooms: true,
+            ..Default::default()
+        };
+        assert_eq!(rooms_ok.validate().unwrap(), None);
+
+        let rooms_loops = MeasureFlagSpec {
+            layout: "Model",
+            rooms: true,
+            loops: true,
+            ..Default::default()
+        };
+        assert!(rooms_loops.validate().is_err());
+
+        let rooms_all = MeasureFlagSpec {
+            layout: "all",
+            rooms: true,
+            ..Default::default()
+        };
+        assert!(rooms_all.validate().is_err());
 
         let bad_unit = MeasureFlagSpec {
             layout: "Model",

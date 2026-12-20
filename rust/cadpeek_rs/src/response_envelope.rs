@@ -1111,6 +1111,26 @@ pub struct MeasureFacesExtra {
     pub mixed_faces: Option<Value>,
 }
 
+/// Strongly-typed body for `measure --rooms` / `cad_measure(rooms=true)` inside
+/// [`ResponseEnvelope`].
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureRoomsBody {
+    pub active_layout: String,
+    pub total: usize,
+    pub returned: usize,
+    pub truncated: bool,
+    pub rooms_count: usize,
+    pub rooms_total_area_m2: Option<f64>,
+    pub rooms_meta: crate::domains::VirtualRoomsMeta,
+    pub rooms: Vec<crate::domains::aec_rooms::VirtualRoom>,
+    pub door_openings: Vec<crate::domains::aec_rooms::DoorOpeningItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reconciliation: Option<crate::domains::room_reconcile::RoomScheduleReconciliation>,
+    pub degraded: bool,
+    pub degraded_reasons: Vec<String>,
+    pub degraded_hints: Vec<Value>,
+}
+
 /// Trailing `"executed": true` receipt flag for mutating commands (`annotate`).
 #[derive(Clone, Copy, Serialize)]
 pub struct ExecutedFlag {

@@ -111,6 +111,14 @@ struct DoorArc {
 #[derive(Clone)]
 struct OpeningHint {
     bbox: [f64; 4],
+    /// Rotation-invariant center point for Euclidean narrow-phase distance tests.
+    center: [f64; 2],
+    /// Rotation-invariant radius/half-extent around `center`.
+    radius: f64,
+    /// Optional line/chord endpoints for stroke-based door/window hints.
+    seg: Option<([f64; 2], [f64; 2])>,
+    /// Optional stroke span for doorway width ratio validation (`[0.42*g, 1.45*g]`).
+    span: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -197,6 +205,7 @@ fn is_explicit_wall_layer(layer: &str) -> bool {
 fn is_non_wall_layer(layer: &str) -> bool {
     let up = layer.to_ascii_uppercase();
     let hit = up.contains("AXIS")
+        || up.contains("AXES")
         || up.contains("GRID")
         || up.contains("DOTE")
         || up.contains("DIM")
@@ -212,6 +221,8 @@ fn is_non_wall_layer(layer: &str) -> bool {
         || up.contains("FRAME")
         || up.contains("ELEV")
         || up.contains("SYM")
+        || up.contains("TABLE")
+        || up.contains("SCHED")
         || layer.contains('轴')
         || layer.contains("标注")
         || layer.contains("尺寸")
@@ -220,7 +231,10 @@ fn is_non_wall_layer(layer: &str) -> bool {
         || layer.contains("门窗")
         || layer.contains("填充")
         || layer.contains("图框")
-        || layer.contains("标高");
+        || layer.contains("标高")
+        || layer.contains("明细")
+        || layer.contains("附表")
+        || layer.contains("图例");
     if hit {
         crate::rule_telemetry::record_hit("aec_rooms.non_wall_layer_excluded");
     }
@@ -520,7 +534,7 @@ impl Default for AecRoomsBudget {
             max_step2_ops: 1_000_000,
             max_candidate_faces: 4_000,
             max_containment_checks: 1_500_000,
-            max_clips_per_face: 128,
+            max_clips_per_face: 512,
             max_overlay_work: 20_000,
         }
     }
@@ -564,7 +578,7 @@ fn cap_segments_by_length(segs: &mut Vec<([f64; 2], [f64; 2])>, max_len: usize) 
 }
 
 /// Optional context for [`extract_rooms_on_layers_with_context`].
-pub(super) struct RoomExtractContext<'a> {
+pub(crate) struct RoomExtractContext<'a> {
     pub axis_grid: Option<&'a AxisGrid>,
     pub selected: &'a std::collections::HashSet<String>,
     pub predecoded_tarch: Option<&'a crate::domains::tarch::TarchDecodeReport>,
@@ -632,7 +646,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
     )
 }
 
-pub(super) fn extract_rooms_on_layers_with_context(
+pub(crate) fn extract_rooms_on_layers_with_context(
     doc: &CadDocument,
     file_str: &str,
     layout_arg: &str,
@@ -792,6 +806,7 @@ fn extract_rooms_on_layers_with_budget(
         }
         let is_wall_ly = is_explicit_wall_layer(&layer) || sem_is_wall;
         let non_wall_ly = !sem_is_wall && is_non_wall_layer(&layer);
+        let is_open_ly = !is_wall_ly && is_opening_name(&layer);
 
         // Keep angular sampling finer than display tessellation. Bound segment count
         // by wall scale so short chords survive topology snapping.
@@ -804,12 +819,30 @@ fn extract_rooms_on_layers_with_budget(
                 let is_col = is_column_or_shaft_layer(&layer);
                 let a = xform(ln.start.x, ln.start.y);
                 let b = xform(ln.end.x, ln.end.y);
+                let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
                 if is_col {
-                    if (b[0] - a[0]).hypot(b[1] - a[1]) >= w_min * 0.25 {
+                    if seg_len >= w_min * 0.25 {
                         col_segs.push((a, b));
                     }
+                } else if is_open_ly {
+                    // Straight door-leaf / window-sill LINEs on door/window layers (no ARC,
+                    // e.g. slanted unblocked door leaves in European/Russian architectural DWGs).
+                    if seg_len >= g_min * 0.4 && seg_len <= g_max * 1.25 {
+                        opening_hints.push(OpeningHint {
+                            bbox: [
+                                a[0].min(b[0]),
+                                a[1].min(b[1]),
+                                a[0].max(b[0]),
+                                a[1].max(b[1]),
+                            ],
+                            center: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                            radius: 0.5 * seg_len,
+                            seg: Some((a, b)),
+                            span: Some(seg_len),
+                        });
+                    }
                 } else if !non_wall_ly || is_wall_ly {
-                    if (b[0] - a[0]).hypot(b[1] - a[1]) >= w_min * 0.4 {
+                    if seg_len >= w_min * 0.4 {
                         all_segs.push(RawSeg {
                             a,
                             b,
@@ -829,6 +862,35 @@ fn extract_rooms_on_layers_with_budget(
                 );
                 if pts.len() >= 2 {
                     let is_col = is_column_or_shaft_layer(&layer);
+                    if is_open_ly && !is_col {
+                        let bb = poly_bbox(&pts);
+                        // Compute rotation-invariant diameter & centroid from polyline vertices.
+                        let p0 = pts[0];
+                        let p1 = pts[pts.len() - 1];
+                        let mut max_d = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                        let mut far_pair = (p0, p1);
+                        for i in 0..pts.len().min(16) {
+                            for j in (i + 1)..pts.len().min(16) {
+                                let d = (pts[j][0] - pts[i][0]).hypot(pts[j][1] - pts[i][1]);
+                                if d > max_d {
+                                    max_d = d;
+                                    far_pair = (pts[i], pts[j]);
+                                }
+                            }
+                        }
+                        if max_d >= g_min * 0.4 && max_d <= g_max * 1.5 {
+                            opening_hints.push(OpeningHint {
+                                bbox: bb,
+                                center: [
+                                    0.5 * (far_pair.0[0] + far_pair.1[0]),
+                                    0.5 * (far_pair.0[1] + far_pair.1[1]),
+                                ],
+                                radius: 0.5 * max_d,
+                                seg: Some(far_pair),
+                                span: Some(max_d),
+                            });
+                        }
+                    }
                     if lp.is_closed && pts.len() >= 3 {
                         let area = poly_signed_area(&pts).abs();
                         if area >= min_island_area && area <= max_island_area && (is_wall_ly || is_col) {
@@ -870,6 +932,35 @@ fn extract_rooms_on_layers_with_budget(
                 );
                 if pts.len() >= 2 {
                     let is_col = is_column_or_shaft_layer(&layer);
+                    if is_open_ly && !is_col {
+                        let bb = poly_bbox(&pts);
+                        // Compute rotation-invariant diameter & centroid from polyline vertices.
+                        let p0 = pts[0];
+                        let p1 = pts[pts.len() - 1];
+                        let mut max_d = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                        let mut far_pair = (p0, p1);
+                        for i in 0..pts.len().min(16) {
+                            for j in (i + 1)..pts.len().min(16) {
+                                let d = (pts[j][0] - pts[i][0]).hypot(pts[j][1] - pts[i][1]);
+                                if d > max_d {
+                                    max_d = d;
+                                    far_pair = (pts[i], pts[j]);
+                                }
+                            }
+                        }
+                        if max_d >= g_min * 0.4 && max_d <= g_max * 1.5 {
+                            opening_hints.push(OpeningHint {
+                                bbox: bb,
+                                center: [
+                                    0.5 * (far_pair.0[0] + far_pair.1[0]),
+                                    0.5 * (far_pair.0[1] + far_pair.1[1]),
+                                ],
+                                radius: 0.5 * max_d,
+                                seg: Some(far_pair),
+                                span: Some(max_d),
+                            });
+                        }
+                    }
                     if closed && pts.len() >= 3 {
                         let area = poly_signed_area(&pts).abs();
                         if area >= min_island_area && area <= max_island_area && (is_wall_ly || is_col) {
@@ -975,6 +1066,10 @@ fn extract_rooms_on_layers_with_budget(
                     let pad = g_min * 0.5;
                     opening_hints.push(OpeningHint {
                         bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
+                        center: p,
+                        radius: pad,
+                        seg: None,
+                        span: None,
                     });
                 }
                 // Propagate `in_opening_block` to nested children via `walk_entity_dag_with_ctx`
@@ -1093,6 +1188,10 @@ fn extract_rooms_on_layers_with_budget(
                     let hw = 0.5 * width;
                     opening_hints.push(OpeningHint {
                         bbox: [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw],
+                        center: p,
+                        radius: hw,
+                        seg: None,
+                        span: Some(width),
                     });
                 }
             }
@@ -1381,44 +1480,101 @@ fn extract_rooms_on_layers_with_budget(
         ));
     }
 
-    if wall_pairs_detected == 0 {
-        let mut door_openings: Vec<DoorOpeningItem> = door_arcs
+    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
+    let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
+    let opening_hint_tree = RTree::bulk_load(
+        opening_hints
             .iter()
-            .filter_map(|da| {
-                let w_mm = da.radius * unit_to_mm;
-                (w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm)).then_some(DoorOpeningItem {
-                    clear_width_mm: r2(w_mm),
-                    source: "door_arc",
-                    xy: [r2(da.center[0]), r2(da.center[1])],
-                })
+            .enumerate()
+            .map(|(i, oh)| {
+                GeomWithData::new(
+                    Rectangle::from_corners([oh.bbox[0], oh.bbox[1]], [oh.bbox[2], oh.bbox[3]]),
+                    i,
+                )
             })
-            .collect();
-        door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-        let total_doors = door_openings.len();
-        let door_openings_truncated = total_doors > 256;
-        if door_openings_truncated {
-            degradation.push(format!(
-                "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
-            ));
-            door_openings.truncate(256);
+            .collect::<Vec<_>>(),
+    );
+    let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
+    let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut single_line_mode = false;
+
+    if wall_pairs_detected == 0 {
+        let mut sl_indices: Vec<usize> = Vec::new();
+        if !step1_budget_hit {
+            let min_sl_len = (150.0 * mm_to_unit).max(w_min * 0.5);
+            let cand_explicit_wall_count = cand_segs.iter().filter(|s| s.is_wall_layer).count();
+            let has_arch_signal = cand_explicit_wall_count >= 3
+                || room_texts
+                    .iter()
+                    .any(|rt| is_room_name_candidate(&rt.text) > 0)
+                || !door_arcs.is_empty()
+                || !opening_hints.is_empty();
+            if has_arch_signal {
+                let use_only_wall_layer = cand_explicit_wall_count >= 3;
+                for (i, s) in cand_segs.iter().enumerate() {
+                    if use_only_wall_layer && !s.is_wall_layer {
+                        continue;
+                    }
+                    if (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) >= min_sl_len {
+                        sl_indices.push(i);
+                    }
+                }
+            }
         }
-        return Ok(VirtualRoomsReport {
-            unit_to_mm,
-            unit_inferred,
-            area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
-            wall_pairs_detected: 0,
-            virtual_bridges_inserted: 0,
-            virtual_rooms: Vec::new(),
-            virtual_rooms_total_area_m2: None,
-            door_openings,
-            segments_filtered,
-            door_openings_truncated,
-            degradation,
-        });
+        if sl_indices.len() >= 3 {
+            for &i in &sl_indices {
+                confirmed_wall[i] = true;
+            }
+            single_line_door_bridges(
+                &cand_segs,
+                &sl_indices,
+                snap_tol,
+                g_min,
+                g_max,
+                &mut virtual_bridges,
+            );
+            single_line_mode = true;
+        } else {
+            let mut door_openings: Vec<DoorOpeningItem> = door_arcs
+                .iter()
+                .filter_map(|da| {
+                    let w_mm = da.radius * unit_to_mm;
+                    (w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm)).then_some(
+                        DoorOpeningItem {
+                            clear_width_mm: r2(w_mm),
+                            source: "door_arc",
+                            xy: [r2(da.center[0]), r2(da.center[1])],
+                        },
+                    )
+                })
+                .collect();
+            door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
+            let total_doors = door_openings.len();
+            let door_openings_truncated = total_doors > 256;
+            if door_openings_truncated {
+                degradation.push(format!(
+                    "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+                ));
+                door_openings.truncate(256);
+            }
+            return Ok(VirtualRoomsReport {
+                unit_to_mm,
+                unit_inferred,
+                area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
+                wall_pairs_detected: 0,
+                virtual_bridges_inserted: 0,
+                virtual_rooms: Vec::new(),
+                virtual_rooms_total_area_m2: None,
+                door_openings,
+                segments_filtered,
+                door_openings_truncated,
+                degradation,
+            });
+        }
     }
 
+    if !single_line_mode {
     // Identify jamb caps (short perpendicular end-caps connecting paired wall ends)
-    let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
     let confirmed_indices: Vec<usize> = (0..cand_segs.len()).filter(|&i| confirmed_wall[i]).collect();
     let mut jamb_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     for i in 0..cand_segs.len() {
@@ -1650,7 +1806,8 @@ fn extract_rooms_on_layers_with_budget(
             .collect::<Vec<_>>(),
     );
 
-    // Collect candidate colinear gaps across tracks
+    // Collect candidate colinear gaps across tracks (both doorway gaps [g_min, g_max]
+    // and structural column/drafting pockets (merge_tol, g_min) corroborated by columns or parallel matches).
     struct TrackGap {
         track_idx: usize,
         t0: f64,
@@ -1663,7 +1820,7 @@ fn extract_rooms_on_layers_with_budget(
     for (ti, tr) in tracks.iter().enumerate() {
         for win in tr.spans.windows(2) {
             let g = win[1].0 - win[0].1;
-            if g >= g_min && g <= g_max {
+            if g > merge_tol && g <= g_max {
                 all_gaps.push(TrackGap {
                     track_idx: ti,
                     t0: win[0].1,
@@ -1691,6 +1848,39 @@ fn extract_rooms_on_layers_with_budget(
             .collect::<Vec<_>>(),
     );
 
+    let col_seg_tree = RTree::bulk_load(
+        col_segs
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [a[0].min(b[0]), a[1].min(b[1])],
+                        [a[0].max(b[0]), a[1].max(b[1])],
+                    ),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let has_col_seg_near = |p0: [f64; 2], p1: [f64; 2]| -> bool {
+        let tol = w_min.max(100.0 * mm_to_unit);
+        let broad_pad = tol + w_max;
+        let env = AABB::from_corners(
+            [p0[0].min(p1[0]) - broad_pad, p0[1].min(p1[1]) - broad_pad],
+            [p0[0].max(p1[0]) + broad_pad, p0[1].max(p1[1]) + broad_pad],
+        );
+        col_seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let (ca, cb) = col_segs[nb.data];
+            let cm = [0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1])];
+            dist_pt_seg(ca, p0, p1) <= tol
+                || dist_pt_seg(cb, p0, p1) <= tol
+                || dist_pt_seg(cm, p0, p1) <= tol
+                || dist_pt_seg(p0, ca, cb) <= tol
+                || dist_pt_seg(p1, ca, cb) <= tol
+        })
+    };
+
     let door_arc_tree = RTree::bulk_load(
         door_arcs
             .iter()
@@ -1701,18 +1891,6 @@ fn extract_rooms_on_layers_with_budget(
                 let x1 = da.center[0].max(da.start_pt[0]).max(da.end_pt[0]);
                 let y1 = da.center[1].max(da.start_pt[1]).max(da.end_pt[1]);
                 GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
-            })
-            .collect::<Vec<_>>(),
-    );
-    let opening_hint_tree = RTree::bulk_load(
-        opening_hints
-            .iter()
-            .enumerate()
-            .map(|(i, oh)| {
-                GeomWithData::new(
-                    Rectangle::from_corners([oh.bbox[0], oh.bbox[1]], [oh.bbox[2], oh.bbox[3]]),
-                    i,
-                )
             })
             .collect::<Vec<_>>(),
     );
@@ -1745,15 +1923,36 @@ fn extract_rooms_on_layers_with_budget(
         })
     };
 
-    let has_opening_hint_near = |p0: [f64; 2], p1: [f64; 2]| -> bool {
+    let has_opening_hint_near = |p0: [f64; 2], p1: [f64; 2], g: f64| -> bool {
+        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+        let reach = g * 0.55 + w_max;
+        let broad_pad = reach.max(w_max * 1.5);
         let env = AABB::from_corners(
-            [p0[0].min(p1[0]) - w_max, p0[1].min(p1[1]) - w_max],
-            [p0[0].max(p1[0]) + w_max, p0[1].max(p1[1]) + w_max],
+            [p0[0].min(p1[0]) - broad_pad, p0[1].min(p1[1]) - broad_pad],
+            [p0[0].max(p1[0]) + broad_pad, p0[1].max(p1[1]) + broad_pad],
         );
         opening_hint_tree
             .locate_in_envelope_intersecting(env)
-            .next()
-            .is_some()
+            .any(|nb| {
+                let oh = &opening_hints[nb.data];
+                if let Some(sp) = oh.span {
+                    if sp < g * 0.42 || sp > g * 1.45 {
+                        return false;
+                    }
+                }
+                if let Some((sa, sb)) = oh.seg {
+                    let end_tol = w_max * 1.2;
+                    let d_end = (sa[0] - p0[0])
+                        .hypot(sa[1] - p0[1])
+                        .min((sa[0] - p1[0]).hypot(sa[1] - p1[1]))
+                        .min((sb[0] - p0[0]).hypot(sb[1] - p0[1]))
+                        .min((sb[0] - p1[0]).hypot(sb[1] - p1[1]));
+                    let d_mid = (oh.center[0] - mid[0]).hypot(oh.center[1] - mid[1]);
+                    d_end <= end_tol && d_mid <= reach + oh.radius
+                } else {
+                    dist_pt_seg(oh.center, p0, p1) <= w_max + oh.radius
+                }
+            })
     };
 
     let has_jamb_at = |pt: [f64; 2]| -> bool {
@@ -1765,7 +1964,6 @@ fn extract_rooms_on_layers_with_budget(
         })
     };
 
-    let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut bridge_strips: Vec<WallStrip> = Vec::new();
 
     'gap_loop: for (gi, gap) in all_gaps.iter().enumerate() {
@@ -1825,10 +2023,18 @@ fn extract_rooms_on_layers_with_budget(
             }
         }
 
-        let corroborated = parallel_match.is_some()
-            || has_door_arc_near(gap.p0, gap.p1, gap.span)
-            || has_opening_hint_near(gap.p0, gap.p1)
-            || (has_jamb_at(gap.p0) && has_jamb_at(gap.p1));
+        let corroborated = if gap.span >= g_min {
+            parallel_match.is_some()
+                || has_door_arc_near(gap.p0, gap.p1, gap.span)
+                || has_opening_hint_near(gap.p0, gap.p1, gap.span)
+                || (has_jamb_at(gap.p0) && has_jamb_at(gap.p1))
+        } else {
+            // Sub-doorway colinear pocket (e.g. structural column interrupting a straight wall)
+            (parallel_match.is_some()
+                && (gap.span <= w_max * 0.6 || has_col_seg_near(gap.p0, gap.p1)))
+                || (gap.span <= w_max * 0.4 && has_col_seg_near(gap.p0, gap.p1))
+                || (has_jamb_at(gap.p0) && has_jamb_at(gap.p1) && gap.span <= w_max * 0.5)
+        };
 
         if corroborated {
             virtual_bridges.push((gap.p0, gap.p1));
@@ -1896,11 +2102,12 @@ fn extract_rooms_on_layers_with_budget(
         }
     }
 
-    // T-junction corner doorway bridging: free wall track end facing a perpendicular wall
-    // across a doorway gap corroborated by a door arc or opening block.
+    // T-junction corner doorway & structural column-pocket bridging: free wall track end facing
+    // a perpendicular wall across either (a) a small drafting/column pocket (touch_tol..=w_max)
+    // or (b) a doorway gap [g_min..=g_max] corroborated by a door arc or opening hint.
     // Reuse `seg_tree` (already built at O(N log N)) instead of O(T * |confirmed_indices|) linear scans!
     let mut t_junction_bridges: Vec<(usize, f64, f64)> = Vec::new();
-    let conn_tol = jamb_snap * 1.5;
+    let touch_tol = (snap_tol * 0.9).max(1e-4);
     'tj_loop: for (ti, tr) in tracks.iter().enumerate() {
         if ti.is_multiple_of(128) {
             crate::cache_version::check_cancelled()?;
@@ -1909,18 +2116,40 @@ fn extract_rooms_on_layers_with_budget(
             step2_budget_hit = true;
             break;
         }
-        for &(t_lo, t_hi, p_lo, p_hi) in &tr.spans {
-            for (end_pt, dir_sign) in [(p_lo, -1.0_f64), (p_hi, 1.0_f64)] {
+        for (span_idx, &(t_lo, t_hi, p_lo, p_hi)) in tr.spans.iter().enumerate() {
+            for (end_pt, dir_sign, max_t_ray) in [
+                (
+                    p_lo,
+                    -1.0_f64,
+                    if span_idx > 0 {
+                        g_max.min((t_lo - tr.spans[span_idx - 1].1).max(0.0))
+                    } else {
+                        g_max
+                    },
+                ),
+                (
+                    p_hi,
+                    1.0_f64,
+                    if span_idx + 1 < tr.spans.len() {
+                        g_max.min((tr.spans[span_idx + 1].0 - t_hi).max(0.0))
+                    } else {
+                        g_max
+                    },
+                ),
+            ] {
+                if max_t_ray < touch_tol {
+                    continue;
+                }
                 step2_ops += 1;
                 if step2_ops > budget.max_step2_ops {
                     step2_budget_hit = true;
                     break 'tj_loop;
                 }
                 let ray_dir = [tr.u[0] * dir_sign, tr.u[1] * dir_sign];
-                // Skip if end_pt already touches another confirmed wall (perpendicular wall)
+                // Skip if end_pt already connects within planar noding `touch_tol` to a perpendicular wall
                 let conn_env = AABB::from_corners(
-                    [end_pt[0] - conn_tol, end_pt[1] - conn_tol],
-                    [end_pt[0] + conn_tol, end_pt[1] + conn_tol],
+                    [end_pt[0] - touch_tol, end_pt[1] - touch_tol],
+                    [end_pt[0] + touch_tol, end_pt[1] + touch_tol],
                 );
                 let already_connected = seg_tree
                     .locate_in_envelope_intersecting(conn_env)
@@ -1930,28 +2159,52 @@ fn extract_rooms_on_layers_with_budget(
                             return false;
                         }
                         let cs = &cand_segs[ci];
-                        if let Some((cu, _, _)) = seg_dirs[ci] {
-                            (cu[0] * tr.u[0] + cu[1] * tr.u[1]).abs() < 0.3
-                                && dist_pt_seg(end_pt, cs.a, cs.b) <= conn_tol
-                        } else {
-                            false
+                        let Some((cu, _, c_len)) = seg_dirs[ci] else {
+                            return false;
+                        };
+                        if (cu[0] * tr.u[0] + cu[1] * tr.u[1]).abs() >= 0.3
+                            || dist_pt_seg(end_pt, cs.a, cs.b) > touch_tol
+                        {
+                            return false;
                         }
+                        // Ignore a short jamb end-cap spanning only this wall's thickness
+                        // (e.g. an 80mm partition cap paired with a nearby outer wall across a column pocket).
+                        if c_len <= w_max * 1.15 {
+                            let pt_on_par_wall = |pt: [f64; 2]| -> bool {
+                                let e = AABB::from_corners(
+                                    [pt[0] - jamb_snap, pt[1] - jamb_snap],
+                                    [pt[0] + jamb_snap, pt[1] + jamb_snap],
+                                );
+                                seg_tree.locate_in_envelope_intersecting(e).any(|n2| {
+                                    let k = n2.data;
+                                    if k == ci || !confirmed_wall[k] {
+                                        return false;
+                                    }
+                                    let Some((ku, _, _)) = seg_dirs[k] else {
+                                        return false;
+                                    };
+                                    (ku[0] * cu[0] + ku[1] * cu[1]).abs() < 0.3
+                                        && dist_pt_seg(pt, cand_segs[k].a, cand_segs[k].b)
+                                            <= jamb_snap
+                                })
+                            };
+                            if pt_on_par_wall(cs.a) && pt_on_par_wall(cs.b) {
+                                return false;
+                            }
+                        }
+                        true
                     });
                 if already_connected {
                     continue;
                 }
                 let _ = (t_lo, t_hi);
-                // Cast ray along ray_dir in [g_min, g_max] to find nearest perpendicular confirmed wall
-                // bounded by the ray segment AABB `[end_pt + g_min*ray_dir, end_pt + g_max*ray_dir]`.
-                let r0 = [
-                    end_pt[0] + ray_dir[0] * g_min,
-                    end_pt[1] + ray_dir[1] * g_min,
-                ];
+                // Cast ray along ray_dir in [touch_tol, max_t_ray] to find nearest perpendicular confirmed wall.
+                let r0 = end_pt;
                 let r1 = [
-                    end_pt[0] + ray_dir[0] * g_max,
-                    end_pt[1] + ray_dir[1] * g_max,
+                    end_pt[0] + ray_dir[0] * max_t_ray,
+                    end_pt[1] + ray_dir[1] * max_t_ray,
                 ];
-                let ray_pad = (g_max * 0.05).max(conn_tol * 2.0);
+                let ray_pad = (max_t_ray * 0.05).max(jamb_snap * 2.0);
                 let ray_env = AABB::from_corners(
                     [r0[0].min(r1[0]) - ray_pad, r0[1].min(r1[1]) - ray_pad],
                     [r0[0].max(r1[0]) + ray_pad, r0[1].max(r1[1]) + ray_pad],
@@ -1982,8 +2235,8 @@ fn extract_rooms_on_layers_with_budget(
                     let qp = [cs.a[0] - end_pt[0], cs.a[1] - end_pt[1]];
                     let t_ray = (qp[0] * s[1] - qp[1] * s[0]) / denom;
                     let u_seg = (qp[0] * ray_dir[1] - qp[1] * ray_dir[0]) / denom;
-                    if t_ray >= g_min
-                        && t_ray <= g_max
+                    if t_ray >= touch_tol
+                        && t_ray <= max_t_ray
                         && u_seg >= -0.05
                         && u_seg <= 1.05
                     {
@@ -1994,9 +2247,16 @@ fn extract_rooms_on_layers_with_budget(
                     }
                 }
                 if let Some((dist, hit_pt)) = best_hit {
-                    if has_door_arc_near(end_pt, hit_pt, dist)
-                        || has_opening_hint_near(end_pt, hit_pt)
-                    {
+                    let bridge_ok = if dist >= g_min {
+                        has_door_arc_near(end_pt, hit_pt, dist)
+                            || has_opening_hint_near(end_pt, hit_pt, dist)
+                    } else {
+                        // Structural column pocket or small wall-to-wall drafting clearance
+                        dist <= w_max * 0.35
+                            || (dist <= w_max
+                                && (has_col_seg_near(end_pt, hit_pt) || has_jamb_at(end_pt)))
+                    };
+                    if bridge_ok {
                         virtual_bridges.push((end_pt, hit_pt));
                         let te0 = end_pt[0] * tr.u[0] + end_pt[1] * tr.u[1];
                         let te1 = hit_pt[0] * tr.u[0] + hit_pt[1] * tr.u[1];
@@ -2131,9 +2391,7 @@ fn extract_rooms_on_layers_with_budget(
             budget.max_wall_strips
         ));
     }
-
-    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
-    let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
+    } // end if !single_line_mode
 
     let text_tree = RTree::bulk_load(
         room_texts
@@ -2809,6 +3067,198 @@ fn extract_rooms_on_layers_with_budget(
     })
 }
 
+/// Insert doorway bridges across free endpoints of single-line architectural walls
+/// (arbitrary orientation + corner ray-cast, inspired by pdf2takeoff's `doorBridges`).
+fn single_line_door_bridges(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    snap_tol: f64,
+    g_min: f64,
+    g_max: f64,
+    out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
+) {
+    if sl_indices.len() < 2 {
+        return;
+    }
+    let sl_snap = snap_tol.max(1e-3);
+    let sl_tree = RTree::bulk_load(
+        sl_indices
+            .iter()
+            .map(|&si| {
+                let s = &cand_segs[si];
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                        [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                    ),
+                    si,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
+    let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
+    for &si in sl_indices {
+        let s = &cand_segs[si];
+        let dx = s.b[0] - s.a[0];
+        let dy = s.b[1] - s.a[1];
+        let len = dx.hypot(dy);
+        if len <= sl_snap * 2.0 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
+            let env = AABB::from_corners(
+                [pt[0] - sl_snap, pt[1] - sl_snap],
+                [pt[0] + sl_snap, pt[1] + sl_snap],
+            );
+            let touches_other = sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                let oi = nb.data;
+                if oi == si {
+                    return false;
+                }
+                let os = &cand_segs[oi];
+                dist_pt_seg(pt, os.a, os.b) <= sl_snap
+            });
+            if !touches_other {
+                free_ends.push((si, pt, out_dir));
+            }
+        }
+    }
+    if free_ends.is_empty() {
+        return;
+    }
+
+    free_ends.sort_by(|a, b| {
+        a.1[0]
+            .total_cmp(&b.1[0])
+            .then_with(|| a.1[1].total_cmp(&b.1[1]))
+            .then_with(|| a.2[0].total_cmp(&b.2[0]))
+            .then_with(|| a.2[1].total_cmp(&b.2[1]))
+    });
+
+    let sl_g_min = g_min * 0.85;
+    let cos_face = 15.0_f64.to_radians().cos();
+
+    let seg_crosses_open_interior =
+        |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
+            let env = AABB::from_corners(
+                [p0[0].min(p1[0]) - sl_snap, p0[1].min(p1[1]) - sl_snap],
+                [p0[0].max(p1[0]) + sl_snap, p0[1].max(p1[1]) + sl_snap],
+            );
+            let d = [p1[0] - p0[0], p1[1] - p0[1]];
+            sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                let oi = nb.data;
+                if oi == skip_a || oi == skip_b {
+                    return false;
+                }
+                let os = &cand_segs[oi];
+                let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
+                let denom = d[0] * s[1] - d[1] * s[0];
+                if denom.abs() < 1e-8 {
+                    return false;
+                }
+                let qp = [os.a[0] - p0[0], os.a[1] - p0[1]];
+                let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+                let u = (qp[0] * d[1] - qp[1] * d[0]) / denom;
+                t > 0.05 && t < 0.95 && (-0.02..=1.02).contains(&u)
+            })
+        };
+
+    // Pass 1: Facing free wall ends (arbitrary angle, <= 15 deg deviation)
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for i in 0..free_ends.len() {
+        let (sa, pa, da) = free_ends[i];
+        for j in (i + 1)..free_ends.len() {
+            let (sb, pb, db) = free_ends[j];
+            if sa == sb {
+                continue;
+            }
+            let vx = pb[0] - pa[0];
+            let vy = pb[1] - pa[1];
+            let dist = vx.hypot(vy);
+            if dist < sl_g_min || dist > g_max {
+                continue;
+            }
+            let inv_d = 1.0 / dist;
+            let ux = vx * inv_d;
+            let uy = vy * inv_d;
+            if da[0] * ux + da[1] * uy >= cos_face
+                && -(db[0] * ux + db[1] * uy) >= cos_face
+                && !seg_crosses_open_interior(pa, pb, sa, sb)
+            {
+                pairs.push((dist, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut used = vec![false; free_ends.len()];
+    for (_, i, j) in pairs {
+        if used[i] || used[j] {
+            continue;
+        }
+        used[i] = true;
+        used[j] = true;
+        out_bridges.push((free_ends[i].1, free_ends[j].1));
+    }
+
+    // Pass 2: Corner doorway ray-cast from remaining unused free wall ends into another wall
+    for (idx, &(sa, pa, da)) in free_ends.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        let r1 = [pa[0] + da[0] * g_max, pa[1] + da[1] * g_max];
+        let pad = sl_snap * 2.0;
+        let ray_env = AABB::from_corners(
+            [pa[0].min(r1[0]) - pad, pa[1].min(r1[1]) - pad],
+            [pa[0].max(r1[0]) + pad, pa[1].max(r1[1]) + pad],
+        );
+        let mut best: Option<(f64, usize, [f64; 2])> = None;
+        for nb in sl_tree.locate_in_envelope_intersecting(ray_env) {
+            let oi = nb.data;
+            if oi == sa {
+                continue;
+            }
+            let os = &cand_segs[oi];
+            let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
+            let slen = s[0].hypot(s[1]);
+            if slen <= 1e-6 {
+                continue;
+            }
+            let cos_par = (da[0] * s[0] + da[1] * s[1]).abs() / slen;
+            if cos_par > 0.7 {
+                continue;
+            }
+            let denom = da[0] * s[1] - da[1] * s[0];
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let qp = [os.a[0] - pa[0], os.a[1] - pa[1]];
+            let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+            let u = (qp[0] * da[1] - qp[1] * da[0]) / denom;
+            if t >= sl_g_min && t <= g_max && (-0.02..=1.02).contains(&u) {
+                let hit = [pa[0] + da[0] * t, pa[1] + da[1] * t];
+                if best.map(|b| t < b.0).unwrap_or(true) {
+                    best = Some((t, oi, hit));
+                }
+            }
+        }
+        if let Some((_, oi, hit)) = best {
+            if !seg_crosses_open_interior(pa, hit, sa, oi) {
+                used[idx] = true;
+                out_bridges.push((pa, hit));
+            }
+        }
+    }
+}
+
 pub fn extract_virtual_rooms_rs(
     path_str: &str,
     layout_arg: &str,
@@ -3057,5 +3507,121 @@ mod tests {
         })
         .expect_err("pre-cancelled request must abort cleanly");
         assert!(err.contains("Cancelled"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_single_line_open_doorway_45deg_chamfer_room() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        // 6m x 5m minus 2m x 2m/2 chamfer = 28.0 m², with 900mm open doorway [2000..2900] on y=0
+        for ((x0, y0), (x1, y1)) in [
+            ((0.0, 0.0), (2000.0, 0.0)),
+            ((2900.0, 0.0), (6000.0, 0.0)),
+            ((6000.0, 0.0), (6000.0, 3000.0)),
+            ((6000.0, 3000.0), (4000.0, 5000.0)),
+            ((4000.0, 5000.0), (0.0, 5000.0)),
+            ((0.0, 5000.0), (0.0, 0.0)),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+        // Thin interior furniture lines must be excluded and never steal area
+        for ((x0, y0), (x1, y1)) in [
+            ((1000.0, 2000.0), (2000.0, 2000.0)),
+            ((1000.0, 2000.0), (1000.0, 3000.0)),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-FURN".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+        doc.add_entity(EntityType::Text(
+            Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                .with_height(250.0),
+        ))
+        .unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "rooms={:?}", rep.virtual_rooms);
+        let r = &rep.virtual_rooms[0];
+        assert_eq!(r.name.as_deref(), Some("斜角办公室"));
+        assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
+        assert_eq!(r.virtual_bridges_used, 1);
+    }
+
+    #[test]
+    fn test_single_line_axes_seam_and_table_excluded() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        // 8m x 6m = 48.0 m² single-line room crossed by Axes gridlines + side TABLE
+        for ((x0, y0), (x1, y1)) in [
+            ((0.0, 0.0), (8000.0, 0.0)),
+            ((8000.0, 0.0), (8000.0, 6000.0)),
+            ((8000.0, 6000.0), (0.0, 6000.0)),
+            ((0.0, 6000.0), (0.0, 0.0)),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+        for ((x0, y0), (x1, y1)) in [
+            ((4000.0, -800.0), (4000.0, 6800.0)),
+            ((-800.0, 3000.0), (8800.0, 3000.0)),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "Axes".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+        add_poly(
+            &mut doc,
+            &[(10000.0, 3000.0), (15000.0, 3000.0), (15000.0, 6000.0), (10000.0, 6000.0)],
+            true,
+            "TABLE",
+        );
+        doc.add_entity(EntityType::Text(
+            Text::with_value("101 会议室".to_string(), Vector3::new(1200.0, 4200.0, 0.0))
+                .with_height(260.0),
+        ))
+        .unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "axes_room.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "rooms={:?}", rep.virtual_rooms);
+        let r = &rep.virtual_rooms[0];
+        assert_eq!(r.name.as_deref(), Some("101 会议室"));
+        assert!((r.area_m2.unwrap() - 48.0).abs() < 0.05, "room={:?}", r);
+    }
+
+    #[test]
+    fn test_door_line_and_column_pocket_split_double_line_rooms() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        // Outer shell: 6000 x 3000 interior [0..6000] x [0..3000] with 120mm double-line outer wall
+        add_poly(&mut doc, &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 3000.0), (0.0, 3000.0)], true, "Wall");
+        add_poly(&mut doc, &[(-120.0, -120.0), (6120.0, -120.0), (6120.0, 3120.0), (-120.0, 3120.0)], true, "Wall");
+        // Middle partition at x=2960..3040 (80mm thick) with:
+        //  - 150mm H-column pocket at top (y=2850..3000)
+        //  - 1000mm doorway at bottom (y=0..1000) with ONLY a slanted LINE on layer `door` (NO ARC!)
+        add_poly(&mut doc, &[(2960.0, 1000.0), (3040.0, 1000.0), (3040.0, 2850.0), (2960.0, 2850.0)], true, "Wall");
+        // Slanted door leaf LINE on layer `door`
+        let mut leaf = Line::from_coords(2960.0, 1000.0, 0.0, 2460.0, 134.0, 0.0);
+        leaf.common.layer = "door".to_string();
+        doc.add_entity(EntityType::Line(leaf)).unwrap();
+        // Column lines in top pocket y=2850..3000
+        add_poly(&mut doc, &[(2920.0, 2850.0), (3080.0, 2850.0), (3080.0, 3000.0), (2920.0, 3000.0)], true, "Columns");
+
+        doc.add_entity(EntityType::Text(
+            Text::with_value("左室".to_string(), Vector3::new(1400.0, 1500.0, 0.0)).with_height(200.0),
+        )).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("右室".to_string(), Vector3::new(4400.0, 1500.0, 0.0)).with_height(200.0),
+        )).unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "split_col.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 2, "rooms={:?}", rep.virtual_rooms);
+        let names: Vec<&str> = rep.virtual_rooms.iter().filter_map(|r| r.name.as_deref()).collect();
+        assert!(names.contains(&"左室") && names.contains(&"右室"), "names={names:?}");
+        for r in &rep.virtual_rooms {
+            assert!((r.area_m2.unwrap() - 8.88).abs() < 0.25, "room={:?}", r);
+        }
     }
 }

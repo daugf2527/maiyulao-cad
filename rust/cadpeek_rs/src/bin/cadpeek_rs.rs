@@ -415,7 +415,7 @@ struct MeasureArgs {
     /// Path to .dwg or .dxf file
     file: String,
     /// Measure a native source_ref or a viewport path in paper units
-    #[arg(long, conflicts_with_all = ["instances","loops","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
+    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
     source: Option<String>,
     /// Layout name (default: auto)
     #[arg(long, default_value = "auto")]
@@ -438,6 +438,9 @@ struct MeasureArgs {
     /// Extract individual closed planar polygon loops with area_m2 & contained_texts
     #[arg(long)]
     loops: bool,
+    /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
+    #[arg(long, conflicts_with_all = ["source", "loops", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    rooms: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     line_faces: bool,
@@ -446,7 +449,7 @@ struct MeasureArgs {
     mixed_faces: bool,
     /// Skip area solving. Return grouped blocks or Model lengths for one layout.
     #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+        "source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -3398,6 +3401,7 @@ fn run() -> Result<(), CadError> {
                 no_rotate,
                 block,
                 loops,
+                rooms,
                 line_faces,
                 mixed_faces,
                 only,
@@ -3420,6 +3424,7 @@ fn run() -> Result<(), CadError> {
                 layout: &layout,
                 only: only.as_deref(),
                 loops,
+                rooms,
                 instances,
                 line_faces,
                 mixed_faces,
@@ -3647,7 +3652,7 @@ fn run() -> Result<(), CadError> {
                 let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
                 let cache = if json && !save_context && csv_dir.is_none() && !line_faces
-                    && !mixed_faces && !instances && only.is_none() && measure_cache::enabled()
+                    && !mixed_faces && !instances && !rooms && only.is_none() && measure_cache::enabled()
                 {
                     // Load the scene under the key the loops/stats pipeline uses, so the cache
                     // key carries the doc_id this request reports; the pipeline then hits it.
@@ -3668,6 +3673,78 @@ fn run() -> Result<(), CadError> {
                         .lock()
                         .write_all(&bytes)
                         .map_err(|e| CadError::runtime(e.to_string()))?;
+                    return Ok(());
+                }
+                if rooms {
+                    let body = command_dispatch::execute_measure_rooms(
+                        &command_dispatch::MeasureRoomsRequest {
+                            file: &file,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            layers: &layers,
+                            bbox: bb,
+                            include_vertices: !no_vertices,
+                            limit,
+                            pack: &pack,
+                        },
+                    )?;
+                    if json {
+                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
+                            &MeasureFinalizeOpts {
+                                file: &file,
+                                active_layout: Some(body.active_layout.as_str()),
+                                unit_name: None,
+                                region_bbox: bb_arr,
+                                skip_block_enrichments: true,
+                                unit_from_context,
+                                source_file: source_file.as_deref(),
+                                pack: &pack,
+                                save_context,
+                            },
+                        )?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+                        print_json_pretty(&env)?;
+                    } else {
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                        }
+                        println!(
+                            "Rooms Layout: {} | count={} | total_area_m2={:?} | wall_pairs={} | bridges={}",
+                            body.active_layout,
+                            body.rooms_count,
+                            body.rooms_total_area_m2,
+                            body.rooms_meta.wall_pairs_detected,
+                            body.rooms_meta.virtual_bridges_inserted,
+                        );
+                        for r in &body.rooms {
+                            println!(
+                                "  #{:2} area_m2={:<8} bridges={} name={:?} labels={:?}",
+                                r.id,
+                                r.area_m2.map(|v| format!("{v:.3}")).unwrap_or_else(|| "None".to_string()),
+                                r.virtual_bridges_used,
+                                r.name,
+                                r.labels
+                            );
+                        }
+                        if let Some(ref rec) = body.room_reconciliation {
+                            println!(
+                                "Schedule Reconciliation: tables={} | matched={}/{} | within_2%={} | within_5%={} | standalone_1to1={}",
+                                rec.schedule_tables_found,
+                                rec.rooms_matched,
+                                rec.scheduled_rooms_total,
+                                rec.rooms_within_2_pct,
+                                rec.rooms_within_5_pct,
+                                rec.standalone_one_to_one_matched,
+                            );
+                            for cap in &rec.capacity_checks {
+                                println!(
+                                    "  Capacity [{}]: declared={} actual={} diff={} ({})",
+                                    cap.room_label, cap.declared_seats, cap.actual_blocks, cap.diff, cap.status
+                                );
+                            }
+                        }
+                    }
                     return Ok(());
                 }
                 if let Some(mode) = only_canon {

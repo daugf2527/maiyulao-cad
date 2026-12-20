@@ -574,6 +574,13 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
             "INVALID_ARGS",
         ),
         (
+            "measure rooms rejects layout=all",
+            vec!["measure", dwg_s, "--rooms", "--layout", "all", "--json"],
+            "cad_measure",
+            json!({ "file": dwg_s, "rooms": true, "layout": "all" }),
+            "INVALID_ARGS",
+        ),
+        (
             "audit line_faces rejects layout=all",
             vec!["audit", dwg_s, "--line-faces", "--layout", "all", "--json"],
             "cad_audit",
@@ -599,4 +606,48 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
             "{label}: MCP error_code mismatch: {mcp_val}"
         );
     }
+}
+
+#[test]
+fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
+    let tmp = hermetic_tempdir();
+    let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    let dxf4 = tmp.path().join("04_open_doorway_diagonal_room.dxf");
+    let dxf5 = tmp.path().join("05_axes_seam_and_schedule.dxf");
+    std::fs::copy(bench_dir.join("04_open_doorway_diagonal_room.dxf"), &dxf4).expect("copy dxf4");
+    std::fs::copy(bench_dir.join("05_axes_seam_and_schedule.dxf"), &dxf5).expect("copy dxf5");
+    let dxf4_s = dxf4.to_str().unwrap();
+    let dxf5_s = dxf5.to_str().unwrap();
+
+    // 1. T3A-04: single-line 45-deg chamfer room with 900mm open doorway -> 28.0 m²
+    let (rc4, cli4) = run_cli_json(&["measure", dxf4_s, "--rooms", "--no-vertices", "--json"]);
+    assert_eq!(rc4, 0, "CLI measure --rooms on dxf4 failed: {cli4}");
+    let (err4, mcp4) = run_mcp_tool(
+        "cad_measure",
+        json!({ "file": dxf4_s, "rooms": true, "include_vertices": false }),
+        tmp.path(),
+    );
+    assert!(!err4, "MCP cad_measure(rooms=true) on dxf4 failed: {mcp4}");
+    assert_eq!(cli4["rooms_count"], 1);
+    assert_eq!(cli4["rooms_total_area_m2"], 28.0);
+    assert_eq!(cli4["rooms"], mcp4["rooms"]);
+    assert_eq!(cli4["rooms_total_area_m2"], mcp4["rooms_total_area_m2"]);
+
+    // 2. T3A-05: Axes-split 48.0 m² room + schedule reconciliation (12 declared vs 10 chairs = -2)
+    let (rc5, cli5) = run_cli_json(&["measure", dxf5_s, "--rooms", "--no-vertices", "--json"]);
+    assert_eq!(rc5, 0, "CLI measure --rooms on dxf5 failed: {cli5}");
+    let (err5, mcp5) = run_mcp_tool(
+        "cad_measure",
+        json!({ "file": dxf5_s, "rooms": true, "include_vertices": false }),
+        tmp.path(),
+    );
+    assert!(!err5, "MCP cad_measure(rooms=true) on dxf5 failed: {mcp5}");
+    assert_eq!(cli5["rooms_count"], 1);
+    assert_eq!(cli5["rooms_total_area_m2"], 48.0);
+    assert_eq!(cli5["rooms"], mcp5["rooms"]);
+    assert_eq!(cli5["room_reconciliation"], mcp5["room_reconciliation"]);
+    assert_eq!(cli5["room_reconciliation"]["rooms_within_2_pct"], 1);
+    assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["declared_seats"], 12);
+    assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["actual_blocks"], 10);
+    assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["diff"], -2);
 }
