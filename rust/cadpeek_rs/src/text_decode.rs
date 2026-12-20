@@ -85,7 +85,6 @@ impl DrawingScaleContext {
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
     ) -> Self {
         let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
-        let mut text_hs: Vec<f64> = Vec::with_capacity(256);
         for &e in ents {
             if !entity_is_visible(e, layer_states) {
                 continue;
@@ -94,61 +93,75 @@ impl DrawingScaleContext {
                 boxes.push(bb);
             }
         }
-        cad_kernel::walk_entity_dag_with_ctx(
+        struct TextHeightSink {
+            text_hs: Vec<f64>,
+        }
+        impl<'a> cad_kernel::expander::SceneSink<'a> for TextHeightSink {
+            fn on_entity(
+                &mut self,
+                visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+            ) -> cad_kernel::WalkControl {
+                if self.text_hs.len() >= 2048 {
+                    return cad_kernel::WalkControl::Stop;
+                }
+                let raw_h = match visit.entity {
+                    EntityType::Text(t) => Some(t.height),
+                    EntityType::MText(m) => Some(m.height),
+                    EntityType::AttributeEntity(a) if !a.flags.invisible => Some(a.height),
+                    _ => None,
+                };
+                if let Some(h) = raw_h {
+                    if h.is_finite() && h.abs() > 1e-6 {
+                        let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
+                        self.text_hs.push(h.abs() * scale_est);
+                    }
+                }
+                if self.text_hs.len() >= 2048 {
+                    cad_kernel::WalkControl::Stop
+                } else {
+                    cad_kernel::WalkControl::Continue
+                }
+            }
+
+            fn on_insert_attrib(&mut self, visit: &cad_kernel::expander::AttribVisit<'a, '_>) {
+                if self.text_hs.len() >= 2048 {
+                    return;
+                }
+                let h = visit.attrib.height;
+                if h.is_finite() && h.abs() > 1e-6 {
+                    let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
+                    self.text_hs.push(h.abs() * scale_est);
+                }
+            }
+        }
+        let mut sink = TextHeightSink {
+            text_hs: Vec::with_capacity(256),
+        };
+        let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+            max_depth: MAX_BLOCK_DEPTH,
+            max_entities: 200_000,
+            max_minsert_dim: 1,
+            max_minsert_cells: 1,
+            max_block_entities: usize::MAX,
+            track_paths: false,
+            emit_attribs_on_skip_children: true,
+            attribs_after_children: false,
+        });
+        let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+        walker.walk_entities(
             doc,
+            Handle::NULL,
             ents,
             layer_states,
             cad_kernel::transform::Mat4::IDENTITY,
-            1.0_f64,
-            cad_kernel::DagWalkOpts {
-                max_entities: usize::MAX,
-                max_minsert_cells: 1,
-                ..Default::default()
-            },
-            &mut |_d, e, _mat, eff_ly, _depth, scale_est| {
-                if text_hs.len() >= 2048 {
-                    return (cad_kernel::WalkControl::Stop, scale_est);
-                }
-                match e {
-                    EntityType::Text(t) if t.height.is_finite() && t.height.abs() > 1e-6 => {
-                        text_hs.push(t.height.abs() * scale_est);
-                    }
-                    EntityType::MText(m) if m.height.is_finite() && m.height.abs() > 1e-6 => {
-                        text_hs.push(m.height.abs() * scale_est);
-                    }
-                    EntityType::AttributeEntity(a)
-                        if a.height.is_finite() && a.height.abs() > 1e-6 =>
-                    {
-                        text_hs.push(a.height.abs() * scale_est);
-                    }
-                    other => {
-                        if let Some(ins) = cad_kernel::as_insert(other) {
-                            for att in &ins.attributes {
-                                let att_ly =
-                                    cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                                let att_vis = !att.flags.invisible
-                                    && !att.common.invisible
-                                    && layer_states
-                                        .get(&att_ly.to_ascii_lowercase())
-                                        .map(|ls| ls.visible)
-                                        .unwrap_or(true);
-                                if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
-                                    text_hs.push(att.height.abs() * scale_est);
-                                }
-                            }
-                            let child_s = scale_est
-                                * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
-                            return (cad_kernel::WalkControl::Continue, child_s);
-                        }
-                    }
-                }
-                (cad_kernel::WalkControl::Continue, scale_est)
-            },
+            "Model",
+            &mut hooks,
+            &mut sink,
         );
         let (sw, sh) = compute_smart_bbox_rs(&boxes)
             .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
             .unwrap_or((100.0, 100.0));
-        Self::from_span_and_texts(doc, sw, sh, &text_hs)
+        Self::from_span_and_texts(doc, sw, sh, &sink.text_hs)
     }
 }
 

@@ -2325,69 +2325,236 @@ pub(crate) fn resolve_area_m2_calibration(
     (m, src, rsn, warn)
 }
 
+/// Infer the owning layout name (`"Model"` or a PaperSpace layout) for a slice of layout entities.
+///
+/// Returns `None` when `ents` is empty or contains detached synthetic entities not registered in
+/// any of `doc`'s layout block records (allowing callers to fall back to `SceneWalker` directly).
+pub(crate) fn infer_layout_name_for_ents(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+) -> Option<String> {
+    if ents.is_empty() {
+        return None;
+    }
+    let layouts = crate::collect_layouts(doc);
+    let sample_handles: Vec<Handle> = ents
+        .iter()
+        .map(|e| e.common().handle)
+        .filter(|h| !h.is_null())
+        .take(32)
+        .collect();
+    if !sample_handles.is_empty() {
+        for (raw_name, br_h) in &layouts {
+            if let Some(br) = doc.block_records.iter().find(|b| b.handle == *br_h) {
+                if !br.entity_handles.is_empty()
+                    && sample_handles.iter().any(|h| br.entity_handles.contains(h))
+                {
+                    return Some(raw_name.clone());
+                }
+            }
+        }
+    }
+    for &e in ents.iter().take(32) {
+        let oh = e.common().owner_handle;
+        if !oh.is_null() {
+            if let Some((raw_name, _)) = layouts.iter().find(|(_, br_h)| *br_h == oh) {
+                return Some(raw_name.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Emit straight 2D segments from a normalized `LINE`, `LWPOLYLINE`, or `POLYLINE` entity,
+/// skipping wipeout-occluded entities and curved bulge arcs while preserving closing edges.
+pub(crate) fn for_each_scene_straight_seg(
+    ent: &crate::scene_ir::SceneEntity,
+    max_poly_verts: Option<usize>,
+    mut f: impl FnMut([f64; 2], [f64; 2]),
+) {
+    if ent.occluded_by_wipeout {
+        return;
+    }
+    match ent.etype.as_str() {
+        "LINE" => {
+            for w in ent.points.windows(2) {
+                f(w[0], w[1]);
+            }
+        }
+        "LWPOLYLINE" | "POLYLINE" => {
+            if let Some(ref segs) = ent.curve_segments {
+                if max_poly_verts.is_some_and(|cap| segs.len() > cap) {
+                    return;
+                }
+                for seg in segs.iter() {
+                    match *seg {
+                        crate::scene_ir::PolyCurveSeg::Line(a, b)
+                        | crate::scene_ir::PolyCurveSeg::Shallow(_, [a, b]) => f(a, b),
+                        crate::scene_ir::PolyCurveSeg::Arc(_) => {}
+                    }
+                }
+            } else {
+                let n = ent.points.len();
+                if n < 2 || max_poly_verts.is_some_and(|cap| n > cap) {
+                    return;
+                }
+                let count = if ent.closed { n } else { n - 1 };
+                for i in 0..count {
+                    f(ent.points[i], ent.points[(i + 1) % n]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit straight 2D segments from a raw `Line`, `LwPolyline`, or `Polyline2D` under an SE(3)
+/// transform matrix (used by `SceneWalker` fallbacks for detached synthetic entity slices).
+pub(crate) fn emit_entity_straight_segs(
+    e: &EntityType,
+    mat: &cad_kernel::transform::Mat4,
+    bulge_tol: f64,
+    max_poly_verts: Option<usize>,
+    mut f: impl FnMut((f64, f64), (f64, f64)),
+) {
+    match e {
+        EntityType::Line(ln) => {
+            f(
+                mat.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z),
+                mat.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z),
+            );
+        }
+        EntityType::LwPolyline(lp) => {
+            let n = lp.vertices.len();
+            if n >= 2 && max_poly_verts.is_none_or(|cap| n <= cap) {
+                let count = if lp.is_closed { n } else { n - 1 };
+                for i in 0..count {
+                    let va = &lp.vertices[i];
+                    let vb = &lp.vertices[(i + 1) % n];
+                    if va.bulge.abs() <= bulge_tol {
+                        f(
+                            mat.apply_ocs_xy(lp.normal, va.location.x, va.location.y, lp.elevation),
+                            mat.apply_ocs_xy(lp.normal, vb.location.x, vb.location.y, lp.elevation),
+                        );
+                    }
+                }
+            }
+        }
+        EntityType::Polyline2D(p2) => {
+            let n = p2.vertices.len();
+            if n >= 2 && max_poly_verts.is_none_or(|cap| n <= cap) {
+                let count = if p2.flags.is_closed() { n } else { n - 1 };
+                for i in 0..count {
+                    let va = &p2.vertices[i];
+                    let vb = &p2.vertices[(i + 1) % n];
+                    if va.bulge.abs() <= bulge_tol {
+                        f(
+                            mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),
+                            mat.apply_ocs_xy(p2.normal, vb.location.x, vb.location.y, p2.elevation),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn detect_unit_mismatch_for_doc(
     doc: &CadDocument,
     ents: &[&EntityType],
 ) -> Option<UnitMismatchWarning> {
+    if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
+        if let Ok(scene) =
+            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
+        {
+            return detect_unit_mismatch_from_texts(
+                doc.header.insertion_units,
+                scene
+                    .entities
+                    .iter()
+                    .filter(|e| !e.occluded_by_wipeout)
+                    .filter_map(|e| e.text.as_deref())
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+    }
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let layer_states = build_layer_states(doc);
-    let mut snippets: Vec<String> = Vec::new();
-    cad_kernel::walk_entity_dag_with_ctx(
-        doc,
-        ents,
-        &layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        (),
-        cad_kernel::DagWalkOpts {
-            max_entities: usize::MAX,
-            max_minsert_cells: 1,
-            ..Default::default()
-        },
-        &mut |_d, e, _mat4, eff_ly, _depth, ()| {
-            if snippets.len() >= 2000 {
-                return (cad_kernel::WalkControl::Stop, ());
+    struct UnitTextSink<'d> {
+        decode_ctx: &'d crate::decode_ctx::DocDecodeCtx,
+        snippets: Vec<String>,
+    }
+    impl<'a> cad_kernel::expander::SceneSink<'a> for UnitTextSink<'_> {
+        fn on_entity(
+            &mut self,
+            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        ) -> cad_kernel::WalkControl {
+            if self.snippets.len() >= 2000 {
+                return cad_kernel::WalkControl::Stop;
             }
-            match e {
+            match visit.entity {
                 EntityType::MText(m) => {
-                    let s = decode_ctx.strip_mtext(&m.value, "");
+                    let s = self.decode_ctx.strip_mtext(&m.value, "");
                     if !s.is_empty() {
-                        snippets.push(s);
+                        self.snippets.push(s);
                     }
                 }
                 EntityType::Text(t) => {
-                    let s = decode_ctx.decode_text(&t.value, "");
+                    let s = self.decode_ctx.decode_text(&t.value, "");
                     if !s.is_empty() {
-                        snippets.push(s);
+                        self.snippets.push(s);
                     }
                 }
-                other if cad_kernel::is_insert(other) => {
-                    if let Some(ins) = cad_kernel::as_insert(other) {
-                        for att in &ins.attributes {
-                            let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                            if att.flags.invisible
-                                || att.common.invisible
-                                || !layer_states
-                                    .get(&att_ly.to_ascii_lowercase())
-                                    .map(|ls| ls.visible)
-                                    .unwrap_or(true)
-                            {
-                                continue;
-                            }
-                            let s = decode_ctx.decode_text(&att.value, "");
-                            if !s.is_empty() {
-                                snippets.push(s);
-                            }
-                        }
+                EntityType::AttributeEntity(att) if !att.flags.invisible => {
+                    let s = self.decode_ctx.decode_text(&att.value, "");
+                    if !s.is_empty() {
+                        self.snippets.push(s);
                     }
                 }
                 _ => {}
             }
-            (cad_kernel::WalkControl::Continue, ())
-        },
+            if self.snippets.len() >= 2000 {
+                cad_kernel::WalkControl::Stop
+            } else {
+                cad_kernel::WalkControl::Continue
+            }
+        }
+
+        fn on_insert_attrib(&mut self, visit: &cad_kernel::expander::AttribVisit<'a, '_>) {
+            if self.snippets.len() >= 2000 {
+                return;
+            }
+            let s = self.decode_ctx.decode_text(&visit.attrib.value, "");
+            if !s.is_empty() {
+                self.snippets.push(s);
+            }
+        }
+    }
+    let mut sink = UnitTextSink {
+        decode_ctx: &decode_ctx,
+        snippets: Vec::new(),
+    };
+    let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+        max_depth: MAX_BLOCK_DEPTH,
+        max_entities: 200_000,
+        track_paths: false,
+        ..Default::default()
+    });
+    let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+    walker.walk_entities(
+        doc,
+        Handle::NULL,
+        ents,
+        &layer_states,
+        cad_kernel::transform::Mat4::IDENTITY,
+        "Model",
+        &mut hooks,
+        &mut sink,
     );
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
-        snippets.iter().map(|s| s.as_str()),
+        sink.snippets.iter().map(|s| s.as_str()),
     )
 }
 
@@ -2774,100 +2941,192 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
     let (ucs_cos, ucs_sin) = (ucs_offset.cos(), ucs_offset.sin());
     let mut samples: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(256);
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    cad_kernel::walk_entity_dag_with_ctx(
-        doc,
-        ents,
-        layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        (),
-        cad_kernel::DagWalkOpts {
-            max_entities: usize::MAX,
-            max_minsert_cells: 256,
-            ..Default::default()
-        },
-        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
-            if samples.len() >= 4000 {
-                return (cad_kernel::WalkControl::Stop, ());
+    let mut used_scene = false;
+    if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
+        if let Ok(scene) =
+            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
+        {
+            used_scene = true;
+            for ent in &scene.entities {
+                if samples.len() >= 4000 {
+                    break;
+                }
+                if ent.occluded_by_wipeout
+                    || !matches!(ent.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB" | "MULTILEADER")
+                {
+                    continue;
+                }
+                let Some(ref txt) = ent.text else {
+                    continue;
+                };
+                let w = txt.chars().filter(|c| !c.is_whitespace()).count();
+                if w == 0 || !ent.rotation_deg.is_finite() {
+                    continue;
+                }
+                let (wx, wy) = if ent.etype == "MULTILEADER" {
+                    ent.multileader
+                        .as_deref()
+                        .and_then(|ml| ml.content_at)
+                        .map(|p| (p[0], p[1]))
+                        .unwrap_or_else(|| {
+                            (
+                                0.5 * (ent.bbox[0] + ent.bbox[2]),
+                                0.5 * (ent.bbox[1] + ent.bbox[3]),
+                            )
+                        })
+                } else if let Some(p) = ent.points.first() {
+                    (p[0], p[1])
+                } else {
+                    (
+                        0.5 * (ent.bbox[0] + ent.bbox[2]),
+                        0.5 * (ent.bbox[1] + ent.bbox[3]),
+                    )
+                };
+                let (ox, oy) = if do_rot {
+                    rot_xy(wx, wy, ucs_cos, ucs_sin)
+                } else {
+                    (wx, wy)
+                };
+                let a = (ent.rotation_deg.to_radians() + ucs_offset).rem_euclid(TAU);
+                samples.push((ox, oy, a, w));
             }
-            let mat = cad_kernel::KernelMat2D::projected(*mat4);
-            let dir_angle = |local_ang: f64| -> Option<f64> {
-                if !local_ang.is_finite() {
-                    return None;
+        }
+    }
+    if !used_scene {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        struct AngleSampleSink<'d> {
+            decode_ctx: &'d crate::decode_ctx::DocDecodeCtx,
+            do_rot: bool,
+            ucs_offset: f64,
+            ucs_cos: f64,
+            ucs_sin: f64,
+            samples: Vec<(f64, f64, f64, usize)>,
+        }
+        impl AngleSampleSink<'_> {
+            fn push_sample(
+                &mut self,
+                mat: &cad_kernel::KernelMat2D,
+                lx: f64,
+                ly: f64,
+                local_ang: f64,
+                text: &str,
+            ) {
+                if self.samples.len() >= 4000 || !local_ang.is_finite() {
+                    return;
+                }
+                let w = text.chars().filter(|c| !c.is_whitespace()).count();
+                if w == 0 {
+                    return;
                 }
                 let (s, c) = local_ang.sin_cos();
                 let dx = mat.a * c + mat.b * s;
                 let dy = mat.c * c + mat.d * s;
                 if dx.hypot(dy) <= 1e-12 {
-                    return None;
+                    return;
                 }
-                Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
-            };
-            let out_xy = |lx: f64, ly: f64| -> (f64, f64) {
+                let ang = (dy.atan2(dx) + self.ucs_offset).rem_euclid(TAU);
                 let (wx, wy) = mat.apply(lx, ly);
-                if do_rot {
-                    rot_xy(wx, wy, ucs_cos, ucs_sin)
+                let (ox, oy) = if self.do_rot {
+                    rot_xy(wx, wy, self.ucs_cos, self.ucs_sin)
                 } else {
                     (wx, wy)
+                };
+                self.samples.push((ox, oy, ang, w));
+            }
+        }
+        impl<'a> cad_kernel::expander::SceneSink<'a> for AngleSampleSink<'_> {
+            fn on_entity(
+                &mut self,
+                visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+            ) -> cad_kernel::WalkControl {
+                if self.samples.len() >= 4000 {
+                    return cad_kernel::WalkControl::Stop;
                 }
-            };
-            let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
-            match e {
-                EntityType::Text(t) => {
-                    let w = char_weight(&decode_ctx.decode_text(&t.value, ""));
-                    if w > 0 {
-                        if let Some(a) = dir_angle(t.rotation) {
-                            let (ox, oy) = out_xy(t.insertion_point.x, t.insertion_point.y);
-                            samples.push((ox, oy, a, w));
-                        }
+                let mat = cad_kernel::KernelMat2D::projected(visit.world_mat);
+                match visit.entity {
+                    EntityType::Text(t) => {
+                        let s = self.decode_ctx.decode_text(&t.value, "");
+                        self.push_sample(&mat, t.insertion_point.x, t.insertion_point.y, t.rotation, &s);
                     }
-                }
-                EntityType::MText(m) => {
-                    let w = char_weight(&decode_ctx.strip_mtext(&m.value, ""));
-                    if w > 0 {
-                        if let Some(a) = dir_angle(m.rotation) {
-                            let (ox, oy) = out_xy(m.insertion_point.x, m.insertion_point.y);
-                            samples.push((ox, oy, a, w));
-                        }
+                    EntityType::MText(m) => {
+                        let s = self.decode_ctx.strip_mtext(&m.value, "");
+                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, m.rotation, &s);
                     }
-                }
-                EntityType::MultiLeader(ml) => {
-                    let w = char_weight(&decode_ctx.strip_mtext(&ml.context.text_string, ""));
-                    if w > 0 {
+                    EntityType::MultiLeader(ml) => {
+                        let s = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
                         let td = ml.context.text_direction;
                         let local_ang = if td.x.hypot(td.y) > 1e-9 {
                             td.y.atan2(td.x)
                         } else {
                             0.0
                         };
-                        if let Some(a) = dir_angle(local_ang) {
-                            let (ox, oy) =
-                                out_xy(ml.context.text_location.x, ml.context.text_location.y);
-                            samples.push((ox, oy, a, w));
-                        }
+                        self.push_sample(
+                            &mat,
+                            ml.context.text_location.x,
+                            ml.context.text_location.y,
+                            local_ang,
+                            &s,
+                        );
                     }
-                }
-                other if cad_kernel::is_insert(other) => {
-                    if let Some(ins) = cad_kernel::as_insert(other) {
-                        for att in &ins.attributes {
-                            if att.flags.invisible || att.common.invisible {
-                                continue;
-                            }
-                            let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
-                            if w > 0 {
-                                if let Some(a) = dir_angle(att.rotation) {
-                                    let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
-                                    samples.push((ox, oy, a, w));
-                                }
-                            }
-                        }
+                    EntityType::AttributeEntity(att) if !att.flags.invisible => {
+                        let s = self.decode_ctx.decode_text(&att.value, "");
+                        self.push_sample(
+                            &mat,
+                            att.insertion_point.x,
+                            att.insertion_point.y,
+                            att.rotation,
+                            &s,
+                        );
                     }
+                    _ => {}
                 }
-                _ => {}
+                if self.samples.len() >= 4000 {
+                    cad_kernel::WalkControl::Stop
+                } else {
+                    cad_kernel::WalkControl::Continue
+                }
             }
-            (cad_kernel::WalkControl::Continue, ())
-        },
-    );
+
+            fn on_insert_attrib(&mut self, visit: &cad_kernel::expander::AttribVisit<'a, '_>) {
+                let mat = cad_kernel::KernelMat2D::projected(visit.world_mat);
+                let att = visit.attrib;
+                let s = self.decode_ctx.decode_text(&att.value, "");
+                self.push_sample(
+                    &mat,
+                    att.insertion_point.x,
+                    att.insertion_point.y,
+                    att.rotation,
+                    &s,
+                );
+            }
+        }
+        let mut sink = AngleSampleSink {
+            decode_ctx: &decode_ctx,
+            do_rot,
+            ucs_offset,
+            ucs_cos,
+            ucs_sin,
+            samples,
+        };
+        let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+            max_depth: MAX_BLOCK_DEPTH,
+            max_entities: 200_000,
+            track_paths: false,
+            ..Default::default()
+        });
+        let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+        walker.walk_entities(
+            doc,
+            Handle::NULL,
+            ents,
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut sink,
+        );
+        samples = sink.samples;
+    }
     let total_w: usize = samples.iter().map(|&(_, _, _, w)| w).sum();
     if total_w < 20 {
         return (0.0, samples);
@@ -2936,103 +3195,135 @@ pub(crate) fn has_axis_aligned_outer_border(
     if bb.width <= dim_floor || bb.height <= dim_floor {
         return false;
     }
-    let mut top_x = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut bot_x = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut left_y = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut right_y = (f64::INFINITY, f64::NEG_INFINITY);
-    let min_h_seg = bb.width * 0.15;
-    let min_v_seg = bb.height * 0.15;
-    let band_y = bb.height * 0.25;
-    let band_x = bb.width * 0.25;
-    let slope_tol = 0.025; // ~1.4 deg
-
-    let mut feed_seg = |p0: (f64, f64), p1: (f64, f64)| {
-        let (x0, y0) = if do_rot { rot_xy(p0.0, p0.1, cos_a, sin_a) } else { p0 };
-        let (x1, y1) = if do_rot { rot_xy(p1.0, p1.1, cos_a, sin_a) } else { p1 };
-        let dx = (x1 - x0).abs();
-        let dy = (y1 - y0).abs();
-        if dx >= min_h_seg && dy <= dx * slope_tol {
-            let ym = 0.5 * (y0 + y1);
-            let lx = x0.min(x1);
-            let rx = x0.max(x1);
-            if ym >= bb.ymax - band_y {
-                top_x.0 = top_x.0.min(lx);
-                top_x.1 = top_x.1.max(rx);
-            }
-            if ym <= bb.ymin + band_y {
-                bot_x.0 = bot_x.0.min(lx);
-                bot_x.1 = bot_x.1.max(rx);
-            }
-        } else if dy >= min_v_seg && dx <= dy * slope_tol {
-            let xm = 0.5 * (x0 + x1);
-            let by = y0.min(y1);
-            let ty = y0.max(y1);
-            if xm <= bb.xmin + band_x {
-                left_y.0 = left_y.0.min(by);
-                left_y.1 = left_y.1.max(ty);
-            }
-            if xm >= bb.xmax - band_x {
-                right_y.0 = right_y.0.min(by);
-                right_y.1 = right_y.1.max(ty);
+    struct BorderAccum {
+        bb_xmin: f64,
+        bb_ymin: f64,
+        bb_xmax: f64,
+        bb_ymax: f64,
+        min_h_seg: f64,
+        min_v_seg: f64,
+        band_x: f64,
+        band_y: f64,
+        slope_tol: f64,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        top_x: (f64, f64),
+        bot_x: (f64, f64),
+        left_y: (f64, f64),
+        right_y: (f64, f64),
+    }
+    impl BorderAccum {
+        fn feed(&mut self, p0: (f64, f64), p1: (f64, f64)) {
+            let (x0, y0) = if self.do_rot {
+                rot_xy(p0.0, p0.1, self.cos_a, self.sin_a)
+            } else {
+                p0
+            };
+            let (x1, y1) = if self.do_rot {
+                rot_xy(p1.0, p1.1, self.cos_a, self.sin_a)
+            } else {
+                p1
+            };
+            let dx = (x1 - x0).abs();
+            let dy = (y1 - y0).abs();
+            if dx >= self.min_h_seg && dy <= dx * self.slope_tol {
+                let ym = 0.5 * (y0 + y1);
+                let lx = x0.min(x1);
+                let rx = x0.max(x1);
+                if ym >= self.bb_ymax - self.band_y {
+                    self.top_x.0 = self.top_x.0.min(lx);
+                    self.top_x.1 = self.top_x.1.max(rx);
+                }
+                if ym <= self.bb_ymin + self.band_y {
+                    self.bot_x.0 = self.bot_x.0.min(lx);
+                    self.bot_x.1 = self.bot_x.1.max(rx);
+                }
+            } else if dy >= self.min_v_seg && dx <= dy * self.slope_tol {
+                let xm = 0.5 * (x0 + x1);
+                let by = y0.min(y1);
+                let ty = y0.max(y1);
+                if xm <= self.bb_xmin + self.band_x {
+                    self.left_y.0 = self.left_y.0.min(by);
+                    self.left_y.1 = self.left_y.1.max(ty);
+                }
+                if xm >= self.bb_xmax - self.band_x {
+                    self.right_y.0 = self.right_y.0.min(by);
+                    self.right_y.1 = self.right_y.1.max(ty);
+                }
             }
         }
+    }
+    impl<'a> cad_kernel::expander::SceneSink<'a> for BorderAccum {
+        fn on_entity(
+            &mut self,
+            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+        ) -> cad_kernel::WalkControl {
+            emit_entity_straight_segs(visit.entity, &visit.world_mat, 1e-4, None, |a, b| {
+                self.feed(a, b);
+            });
+            cad_kernel::WalkControl::Continue
+        }
+    }
+
+    let mut accum = BorderAccum {
+        bb_xmin: bb.xmin,
+        bb_ymin: bb.ymin,
+        bb_xmax: bb.xmax,
+        bb_ymax: bb.ymax,
+        min_h_seg: bb.width * 0.15,
+        min_v_seg: bb.height * 0.15,
+        band_x: bb.width * 0.25,
+        band_y: bb.height * 0.25,
+        slope_tol: 0.025, // ~1.4 deg
+        do_rot,
+        cos_a,
+        sin_a,
+        top_x: (f64::INFINITY, f64::NEG_INFINITY),
+        bot_x: (f64::INFINITY, f64::NEG_INFINITY),
+        left_y: (f64::INFINITY, f64::NEG_INFINITY),
+        right_y: (f64::INFINITY, f64::NEG_INFINITY),
     };
 
-    crate::transform::walk_entity_dag_with_mat4(
-        doc,
-        ents,
-        layer_states,
-        crate::transform::Mat4::IDENTITY,
-        crate::transform::DagWalkOpts {
-            max_depth: 4,
-            max_entities: 20_000,
-            max_minsert_dim: 4,
+    let mut used_scene = false;
+    if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
+        if let Ok(scene) =
+            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
+        {
+            used_scene = true;
+            for ent in &scene.entities {
+                for_each_scene_straight_seg(ent, None, |p0, p1| {
+                    accum.feed((p0[0], p0[1]), (p1[0], p1[1]));
+                });
+            }
+        }
+    }
+    if !used_scene {
+        let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+            max_depth: MAX_BLOCK_DEPTH,
+            max_entities: 200_000,
+            track_paths: false,
+            emit_attribs_on_skip_children: false,
             ..Default::default()
-        },
-        &mut |_d, e, mat, _eff_ly, _depth| match e {
-            EntityType::Line(l) => feed_seg(
-                mat.apply_xyz_xy(l.start.x, l.start.y, l.start.z),
-                mat.apply_xyz_xy(l.end.x, l.end.y, l.end.z),
-            ),
-            EntityType::LwPolyline(lp) => {
-                let n = lp.vertices.len();
-                if n >= 2 {
-                    let segs = if lp.is_closed { n } else { n - 1 };
-                    for i in 0..segs {
-                        let a = lp.vertices[i];
-                        let b = lp.vertices[(i + 1) % n];
-                        if a.bulge.abs() <= 1e-4 {
-                            feed_seg(
-                                mat.apply_ocs_xy(lp.normal, a.location.x, a.location.y, lp.elevation),
-                                mat.apply_ocs_xy(lp.normal, b.location.x, b.location.y, lp.elevation),
-                            );
-                        }
-                    }
-                }
-            }
-            EntityType::Polyline2D(p) => {
-                let n = p.vertices.len();
-                if n >= 2 {
-                    let segs = if p.flags.is_closed() { n } else { n - 1 };
-                    for i in 0..segs {
-                        let a = &p.vertices[i];
-                        let b = &p.vertices[(i + 1) % n];
-                        if a.bulge.abs() <= 1e-4 {
-                            feed_seg(
-                                mat.apply_ocs_xy(p.normal, a.location.x, a.location.y, p.elevation),
-                                mat.apply_ocs_xy(p.normal, b.location.x, b.location.y, p.elevation),
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
-        },
-    );
-    let has_top = top_x.1 > top_x.0 && (top_x.1 - top_x.0) >= bb.width * 0.45;
-    let has_bot = bot_x.1 > bot_x.0 && (bot_x.1 - bot_x.0) >= bb.width * 0.45;
-    let has_left = left_y.1 > left_y.0 && (left_y.1 - left_y.0) >= bb.height * 0.45;
-    let has_right = right_y.1 > right_y.0 && (right_y.1 - right_y.0) >= bb.height * 0.45;
+        });
+        let mut hooks = cad_kernel::expander::DefaultWalkHooks;
+        walker.walk_entities(
+            doc,
+            Handle::NULL,
+            ents,
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut accum,
+        );
+    }
+    let has_top = accum.top_x.1 > accum.top_x.0 && (accum.top_x.1 - accum.top_x.0) >= bb.width * 0.45;
+    let has_bot = accum.bot_x.1 > accum.bot_x.0 && (accum.bot_x.1 - accum.bot_x.0) >= bb.width * 0.45;
+    let has_left =
+        accum.left_y.1 > accum.left_y.0 && (accum.left_y.1 - accum.left_y.0) >= bb.height * 0.45;
+    let has_right =
+        accum.right_y.1 > accum.right_y.0 && (accum.right_y.1 - accum.right_y.0) >= bb.height * 0.45;
     has_top && has_bot && has_left && has_right
 }
 
