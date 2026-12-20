@@ -56,7 +56,20 @@ SYSTEM_PROMPT = (
 )
 SUMMARY_META = (
     "model", "system_prompt_sha256", "tool_list_sha256", "binary_sha256", "backend",
-    "seed", "max_tokens_per_run", "claude_version",
+    "seed", "max_tokens_per_run", "claude_version", "arm",
+)
+# code_js arm (exp/agent-compiler A/B): the agent writes JavaScript against scripts/eval/agent_ab/cad.mjs
+# instead of calling MCP tools. Only `node` may run in Bash, so the CLI is reachable solely through the API.
+CODE_ARM = "code_js"
+AB_DIR = HERE / "agent_ab"
+CODE_API_FILES = ("cad.mjs", "cad.d.ts")
+CODE_TOOLS = ("Bash", "Read", "Write")
+CODE_SYSTEM_PROMPT = (
+    "你在评测中借助 CAD 图纸的 JavaScript 接口完成任务。工作目录里有 cad.mjs（接口实现）和 cad.d.ts（接口说明，先读它）。"
+    "用 Write 写 .mjs 脚本（import * as cad from \"./cad.mjs\"），再用 node 运行；不能直接调用其他命令。"
+    "结果可能很大，在脚本里筛选后只打印需要的内容。不要猜测；接口抛出 CadError 时根据错误信息修正后重试。"
+    "需要另存图纸时，把输出文件写在任务给出的工作目录中。"
+    "完成后最后一行只输出 ANSWER: 后接一个 JSON 值（数字、字符串或字符串数组），不要附加其他文字。"
 )
 
 
@@ -234,9 +247,9 @@ def grade(task: dict, answer: object, workspace: Path) -> bool:
 
 
 def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep: int = 0,
-              model: str | None = None) -> dict:
+              model: str | None = None, arm: str = ARM) -> dict:
     calls = parsed["tool_calls"]
-    acceptable = set(task["acceptable_tools"])
+    acceptable = set(task["acceptable_tools"]) if arm == ARM else set(CODE_TOOLS)
     measured = parsed["input_tokens"] is not None and parsed["output_tokens"] is not None
     completed = (not parsed["result_is_error"] and measured
                  and parsed["input_tokens"] + parsed["output_tokens"] <= max_tokens
@@ -244,7 +257,7 @@ def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep
     return {
         "task_id": task["id"],
         "rep": rep,
-        "arm": ARM,
+        "arm": arm,
         "model": model,
         "first_tool": calls[0] if calls else None,
         "tool_calls": list(calls),
@@ -350,6 +363,38 @@ def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: floa
         raise ValueError(f"claude exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
 
 
+def code_api_sha256() -> str:
+    """Identity of the code_js arm's tool surface (the API files the agent sees)."""
+    return _sha256_text("".join((AB_DIR / name).read_text(encoding="utf-8") for name in CODE_API_FILES))
+
+
+def run_claude_code(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
+                    max_budget_usd: float | None) -> tuple[dict, str | None]:
+    """One live code_js run: no MCP servers, Bash limited to node, API files copied into the workspace."""
+    for name in CODE_API_FILES:
+        shutil.copyfile(AB_DIR / name, Path(workspace) / name)
+    config = Path(workspace) / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    argv = [
+        CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model,
+        "--mcp-config", str(config), "--strict-mcp-config", "--tools", ",".join(CODE_TOOLS),
+        "--allowedTools", "Bash(node:*)", "Read", "Write", "--append-system-prompt", CODE_SYSTEM_PROMPT,
+    ]
+    if max_budget_usd is not None:
+        argv += ["--max-budget-usd", str(max_budget_usd)]
+    env = dict(_clean_env(), CAD_AB_BIN=str(Path(cli).resolve()))
+    try:
+        cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=workspace, env=env)
+    except subprocess.TimeoutExpired:
+        incomplete = {"tool_calls": [], "is_error_calls": 0, "input_tokens": None, "output_tokens": None,
+                      "final_text": None, "result_is_error": True}
+        return incomplete, f"timeout after {timeout}s"
+    try:
+        return parse_stream(cp.stdout.splitlines()), None
+    except ValueError as exc:
+        raise ValueError(f"claude exit {cp.returncode}: {exc}; stderr: {cp.stderr[-400:]}") from exc
+
+
 def _load_replay(replay_dir: Path) -> dict[tuple[str, int], list[dict]]:
     records = {}
     for line in (replay_dir / "transcripts.jsonl").read_text(encoding="utf-8").splitlines():
@@ -383,6 +428,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--append-history", action="store_true",
                     help="append the summary to scripts/eval/history.jsonl (live backend only)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="bootstrap seed")
+    ap.add_argument("--arm", choices=(ARM, CODE_ARM), default=ARM,
+                    help="mcp_core: MCP tools only (default); code_js: JS API via node (live backend only)")
     return ap
 
 
@@ -398,6 +445,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--replay-dir is required for the replay backend")
     if live and not args.model:
         ap.error("--model is required for the claude-cli backend")
+    code_arm = args.arm == CODE_ARM
+    if code_arm and not live:
+        ap.error("--arm code_js requires the claude-cli backend (no replay transcripts exist for it)")
     ids = [i.strip() for i in (args.task_ids or "").split(",") if i.strip()] or None
     try:
         tasks = load_tasks(args.tasks, args.split, ids)
@@ -410,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
 
     plan = [(task, rep) for task in tasks for rep in range(args.repeats)]
     if live:
-        tools, version, model, replay = live_tool_list(cli), claude_version(), args.model, {}
+        tools = [] if code_arm else live_tool_list(cli)
+        version, model, replay = claude_version(), args.model, {}
     else:
         replay = _load_replay(args.replay_dir)
         missing = [f"{t['id']}#{rep}" for t, rep in plan if (t["id"], rep) not in replay]
@@ -420,8 +471,9 @@ def main(argv: list[str] | None = None) -> int:
         tools = json.loads((args.replay_dir / "tools_list.json").read_text(encoding="utf-8"))["tools"]
         version, model = None, args.model or "replay"
     meta = {
-        "split": args.split, "repeats": args.repeats, "backend": args.backend, "model": model,
-        "system_prompt_sha256": _sha256_text(SYSTEM_PROMPT), "tool_list_sha256": tools_sha256(tools),
+        "split": args.split, "repeats": args.repeats, "backend": args.backend, "model": model, "arm": args.arm,
+        "system_prompt_sha256": _sha256_text(CODE_SYSTEM_PROMPT if code_arm else SYSTEM_PROMPT),
+        "tool_list_sha256": code_api_sha256() if code_arm else tools_sha256(tools),
         "binary_sha256": _sha256_file(Path(cli)) if Path(cli).is_file() else None,
         "seed": args.seed, "max_tokens_per_run": args.max_tokens_per_run, "claude_version": version,
     }
@@ -435,13 +487,14 @@ def main(argv: list[str] | None = None) -> int:
                     workspace = Path(tmp).resolve()
                     files = materialize(task, workspace, cli)
                     if live:
-                        parsed, error = run_claude(render_prompt(task, files, workspace), workspace, cli,
-                                                   model, args.timeout, args.max_budget_usd)
+                        runner = run_claude_code if code_arm else run_claude
+                        parsed, error = runner(render_prompt(task, files, workspace), workspace, cli,
+                                               model, args.timeout, args.max_budget_usd)
                     else:
                         parsed = parse_stream(json.dumps(e, ensure_ascii=False) for e in replay[(task["id"], rep)])
                         error = None
                     ok = grade(task, extract_answer(parsed["final_text"]), workspace)
-                run = score_run(task, parsed, ok, args.max_tokens_per_run, rep=rep, model=model)
+                run = score_run(task, parsed, ok, args.max_tokens_per_run, rep=rep, model=model, arm=args.arm)
                 run["error"] = error
                 runs.append(run)
                 sink.write(json.dumps(run, ensure_ascii=False) + "\n")
