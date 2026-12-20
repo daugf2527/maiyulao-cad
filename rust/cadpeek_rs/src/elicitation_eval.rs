@@ -1236,26 +1236,21 @@ pub fn build_scene_summary(
         return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
     }
 
-    let built_scene = crate::scene_ir::build_normalized_scene_with_opts(
-        doc,
-        signals.file_path.as_deref(),
-        layout_arg,
-        false,
-        &[],
-    )
-    .or_else(|_| {
-        if layout_arg.eq_ignore_ascii_case("auto") {
-            Err(String::new())
-        } else {
-            crate::scene_ir::build_normalized_scene_with_opts(
-                doc,
-                signals.file_path.as_deref(),
-                "auto",
-                false,
-                &[],
-            )
-        }
-    });
+    // Never pass `signals.file_path` as XREF `parent_path` here: fallback summary construction
+    // must stay purely in-memory so callers that do not build a full scene (e.g. `diff`) never
+    // trigger duplicate disk XREF child parses (`ChildParses` budget). Host-relative underlay
+    // resolution still uses `signals.file_path` inside `build_scene_summary_from_scene`.
+    let built_scene =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, layout_arg, false, &[])
+            .or_else(|_| {
+                if layout_arg.eq_ignore_ascii_case("auto") {
+                    Err(String::new())
+                } else {
+                    crate::scene_ir::build_normalized_scene_with_opts(
+                        doc, None, "auto", false, &[],
+                    )
+                }
+            });
 
     if let Ok(scene) = built_scene {
         return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
