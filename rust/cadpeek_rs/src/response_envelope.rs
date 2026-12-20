@@ -1131,6 +1131,26 @@ pub struct MeasureRoomsBody {
     pub degraded_hints: Vec<Value>,
 }
 
+/// Strongly-typed body for `measure --symbols` / `cad_measure(symbols=true)` inside
+/// [`ResponseEnvelope`].
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureSymbolsBody {
+    pub active_layout: String,
+    pub total: usize,
+    pub returned: usize,
+    pub truncated: bool,
+    pub legend_tables_found: usize,
+    pub legend_templates_count: usize,
+    pub unlabeled_clusters_count: usize,
+    pub total_symbol_groups: usize,
+    pub total_field_instances: usize,
+    pub total_legend_excluded: usize,
+    pub symbols: Vec<crate::symbol_takeoff::ExplodedSymbolGroup>,
+    pub degraded: bool,
+    pub degraded_reasons: Vec<String>,
+    pub degraded_hints: Vec<Value>,
+}
+
 /// Trailing `"executed": true` receipt flag for mutating commands (`annotate`).
 #[derive(Clone, Copy, Serialize)]
 pub struct ExecutedFlag {

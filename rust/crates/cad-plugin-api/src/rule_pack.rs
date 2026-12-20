@@ -770,6 +770,73 @@ impl CountingRule {
     }
 }
 
+fn default_sym_min_score() -> f64 {
+    0.85
+}
+fn default_sym_size_band_min() -> f64 {
+    0.55
+}
+fn default_sym_size_band_max() -> f64 {
+    1.80
+}
+fn default_sym_min_mm() -> f64 {
+    30.0
+}
+fn default_sym_max_mm() -> f64 {
+    1800.0
+}
+fn default_sym_min_cluster_count() -> usize {
+    2
+}
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Declarative exploded-symbol takeoff parameters (`[takeoff.symbol_takeoff]`).
+///
+/// Governs legend-guided template matching and unsupervised 0-layer exploded-symbol
+/// clustering across rotations, mirrors, and bounded scale bands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolTakeoffRules {
+    #[serde(default = "default_sym_min_score")]
+    pub min_score: f64,
+    #[serde(default = "default_sym_size_band_min")]
+    pub size_band_min: f64,
+    #[serde(default = "default_sym_size_band_max")]
+    pub size_band_max: f64,
+    #[serde(default = "default_sym_min_mm")]
+    pub min_symbol_mm: f64,
+    #[serde(default = "default_sym_max_mm")]
+    pub max_symbol_mm: f64,
+    #[serde(default = "default_true_flag")]
+    pub allow_scale: bool,
+    #[serde(default = "default_true_flag")]
+    pub allow_mirror: bool,
+    #[serde(default = "default_true_flag")]
+    pub exclude_legend_tables: bool,
+    #[serde(default = "default_true_flag")]
+    pub discover_unlabeled: bool,
+    #[serde(default = "default_sym_min_cluster_count")]
+    pub min_cluster_count: usize,
+}
+
+impl Default for SymbolTakeoffRules {
+    fn default() -> Self {
+        Self {
+            min_score: default_sym_min_score(),
+            size_band_min: default_sym_size_band_min(),
+            size_band_max: default_sym_size_band_max(),
+            min_symbol_mm: default_sym_min_mm(),
+            max_symbol_mm: default_sym_max_mm(),
+            allow_scale: true,
+            allow_mirror: true,
+            exclude_legend_tables: true,
+            discover_unlabeled: true,
+            min_cluster_count: default_sym_min_cluster_count(),
+        }
+    }
+}
+
 /// Declarative quantity-takeoff rules section on [`RulePack`] (`[takeoff]`).
 ///
 /// Open-source engines consume this strictly as typed configuration; domain packs and
@@ -778,6 +845,8 @@ impl CountingRule {
 pub struct TakeoffRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_closure: Option<RoomClosureRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_takeoff: Option<SymbolTakeoffRules>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedule_schemas: Vec<ScheduleSchemaRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -787,6 +856,7 @@ pub struct TakeoffRules {
 impl TakeoffRules {
     pub fn is_empty(&self) -> bool {
         self.room_closure.is_none()
+            && self.symbol_takeoff.is_none()
             && self.schedule_schemas.is_empty()
             && self.counting_rules.is_empty()
     }

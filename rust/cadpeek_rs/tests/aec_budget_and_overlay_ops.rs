@@ -412,7 +412,34 @@ fn cli_measure_rooms_survives_domain_lexicon_ablation() {
     assert_eq!(cap05["actual_blocks"], 10, "T3A-05 ablated cap={cap05}");
     assert_eq!(cap05["diff"], -2, "T3A-05 ablated cap={cap05}");
 
-    // 3. Real-world canteen.dwg: 36/36 matched & >= 31/36 (86%+) within 5% with 0 lexicons
+    // 3. T3A-03: 100% Layer-0 exploded wall-touching symbols + legend exclusion with 0 lexicons
+    {
+        let path03 = root.join("tests/fixtures/takeoff_bench/03_layer0_exploded_symbols.dxf");
+        let mut cmd = Command::new(BIN);
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            if ks.starts_with("CADPEEK_") || ks.starts_with("MAIYULAO_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1");
+        let out = cmd
+            .args([
+                "measure",
+                path03.to_str().expect("utf8 path"),
+                "--symbols",
+                "--json",
+            ])
+            .output()
+            .expect("run measure --symbols ablated");
+        assert!(out.status.success(), "measure --symbols failed");
+        let j03: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert_eq!(j03["legend_tables_found"], 1, "j03={j03}");
+        assert_eq!(j03["total_field_instances"], 10, "j03={j03}");
+        assert_eq!(j03["total_legend_excluded"], 2, "j03={j03}");
+    }
+
+    // 4. Real-world canteen.dwg: 36/36 matched & >= 31/36 (86%+) within 5% with 0 lexicons
     let canteen_rel = "tests/fixtures/public_dwgs/canteen.dwg";
     if root.join(canteen_rel).is_file() {
         let jc = run_ablated(canteen_rel);

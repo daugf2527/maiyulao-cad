@@ -651,3 +651,48 @@ fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
     assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["actual_blocks"], 10);
     assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["diff"], -2);
 }
+
+#[test]
+fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
+    let tmp = hermetic_tempdir();
+    let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    let dxf3 = tmp.path().join("03_layer0_exploded_symbols.dxf");
+    std::fs::copy(bench_dir.join("03_layer0_exploded_symbols.dxf"), &dxf3).expect("copy dxf3");
+    let dxf3_s = dxf3.to_str().unwrap();
+
+    let (rc3, cli3) = run_cli_json(&["measure", dxf3_s, "--symbols", "--json"]);
+    assert_eq!(rc3, 0, "CLI measure --symbols failed: {cli3}");
+    let (err3, mcp3) = run_mcp_tool(
+        "cad_measure",
+        json!({ "file": dxf3_s, "symbols": true }),
+        tmp.path(),
+    );
+    assert!(!err3, "MCP cad_measure(symbols=true) failed: {mcp3}");
+    assert_eq!(cli3["legend_tables_found"], 1);
+    assert_eq!(cli3["legend_templates_count"], 2);
+    assert_eq!(cli3["total_field_instances"], 10);
+    assert_eq!(cli3["total_legend_excluded"], 2);
+    assert_eq!(cli3["symbols"], mcp3["symbols"]);
+    assert_eq!(cli3["total_field_instances"], mcp3["total_field_instances"]);
+
+    let syms = cli3["symbols"].as_array().expect("symbols array");
+    let smoke = syms
+        .iter()
+        .find(|s| s["label"] == "烟感探测器")
+        .expect("smoke detector group");
+    let light = syms
+        .iter()
+        .find(|s| s["label"] == "嵌入式筒灯")
+        .expect("downlight group");
+    assert_eq!(smoke["field_count"], 6);
+    assert_eq!(smoke["legend_excluded_count"], 1);
+    assert_eq!(light["field_count"], 4);
+    assert_eq!(light["legend_excluded_count"], 1);
+    assert!(
+        !smoke["instances"][0]["source_handles"]
+            .as_array()
+            .expect("source_handles")
+            .is_empty(),
+        "evidence handles must be populated"
+    );
+}

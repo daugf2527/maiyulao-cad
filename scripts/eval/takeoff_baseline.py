@@ -162,6 +162,14 @@ def binary_supports_rooms(bin_path: str) -> bool:
         return False
 
 
+def binary_supports_symbols(bin_path: str) -> bool:
+    try:
+        out = subprocess.check_output([bin_path, "measure", "--help"], text=True, timeout=15)
+        return "--symbols" in out
+    except Exception:
+        return False
+
+
 def eval_tier2_public_dwgs(bin_path: str, pub_dir: Path) -> dict[str, Any]:
     canteen = pub_dir / "canteen.dwg"
     has_rooms = binary_supports_rooms(bin_path)
@@ -339,6 +347,7 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
     gt_path = bench_dir / "ground_truth.json"
     manifest = json.loads(gt_path.read_text(encoding="utf-8"))
     has_rooms = binary_supports_rooms(bin_path)
+    has_symbols = binary_supports_symbols(bin_path)
     results = []
     answerable = answered = pass_2 = pass_5 = exact_ok = 0
     unanswerable = hallucinated = 0
@@ -352,11 +361,17 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
         if has_rooms:
             _, dr_raw, _, dt_r = run_cli(bin_path, ["measure", str(fp), "--rooms", "--no-vertices", "--limit", "0", "--json"], timeout=30)
             dr = dr_raw or {}
+        ds: dict[str, Any] = {}
+        needs_symbols = any(q.get("type") == "exploded_count" for q in case["questions"])
+        if has_symbols and needs_symbols:
+            _, ds_raw, _, _ = run_cli(bin_path, ["measure", str(fp), "--symbols", "--limit", "0", "--json"], timeout=30)
+            ds = ds_raw or {}
         dl = dl or {}
         db = db or {}
         loops = dl.get("loops", [])
         rooms = dr.get("rooms", [])
         rec = dr.get("room_reconciliation") or {}
+        symbols = ds.get("symbols", [])
         by_block = {b.get("block"): int(b.get("count", 0)) for b in db.get("by_block", [])}
         m_per_u = dl.get("meters_per_scaled_unit")
 
@@ -433,8 +448,16 @@ def eval_tier3a_synthetic(bin_path: str, bench_dir: Path) -> dict[str, Any]:
                 passed_exact = int(pred) == int(truth)
                 passed_2 = passed_5 = passed_exact
             elif qtype == "exploded_count":
-                # Native v11.6 has no vector exploded-symbol counter; check by_block only
-                pred = by_block.get(q["target"], 0)
+                target = str(q["target"])
+                sym_hit = next(
+                    (
+                        s
+                        for s in symbols
+                        if str(s.get("label", "")) == target or target in str(s.get("label", ""))
+                    ),
+                    None,
+                )
+                pred = int(sym_hit["field_count"]) if sym_hit is not None else by_block.get(target, 0)
                 answered += 1
                 passed_exact = int(pred) == int(truth)
                 passed_2 = passed_5 = passed_exact

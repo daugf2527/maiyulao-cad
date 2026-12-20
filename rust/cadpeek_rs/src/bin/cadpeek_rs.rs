@@ -102,6 +102,18 @@ fn linux_rlimit_as() -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_vm_size_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmSize:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 /// Compute the planned Rayon thread count without spawning any OS threads.
 fn planned_rayon_threads() -> usize {
     if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
@@ -133,6 +145,23 @@ fn configure_global_rayon_pool() -> Result<(), String> {
     } else {
         8 * 1024 * 1024
     };
+
+    #[cfg(target_os = "linux")]
+    if let (Some(limit), Some(vm_used)) = (rlimit_as, linux_vm_size_bytes()) {
+        // Spawning a Rayon worker thread needs virtual address space for its stack,
+        // glibc TLS destructor registration (`__cxa_thread_atexit_impl`, which aborts on
+        // ENOMEM), and mimalloc thread-local metadata. Refuse cleanly before `pthread_create`
+        // if remaining virtual address-space headroom is too small.
+        let required_headroom = (stack_bytes as u64).saturating_add(16 * 1024 * 1024);
+        let free_as = limit.saturating_sub(vm_used);
+        if free_as < required_headroom {
+            return Err(format!(
+                "ResourceLimitExceeded: insufficient virtual address-space headroom ({} MiB free, need >= {} MiB) to initialize Rayon worker pool",
+                free_as / (1024 * 1024),
+                required_headroom / (1024 * 1024),
+            ));
+        }
+    }
 
     let build_with = |stack: Option<usize>, force_single: bool| {
         let mut builder = rayon::ThreadPoolBuilder::new()
@@ -171,6 +200,40 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
+
+fn write_bytes_to<W: Write>(mut writer: W, bytes: &[u8]) -> Result<(), String> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_stdout_bytes(bytes: &[u8]) -> Result<(), String> {
+    write_bytes_to(std::io::stdout().lock(), bytes)
+}
+
+fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_fmt(args).and_then(|()| out.write_all(b"\n")) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "error: stdout write failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Shadow `std::println!` in the CLI binary so piping output to consumers that close
+/// stdout early (e.g. `| head`) exits cleanly on `ErrorKind::BrokenPipe` instead of panicking.
+macro_rules! println {
+    () => {
+        write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        write_stdout_line(format_args!($($arg)*))
+    };
+}
 
 const TOP_LONG_ABOUT: &str = "\
 卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
@@ -439,8 +502,11 @@ struct MeasureArgs {
     #[arg(long)]
     loops: bool,
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
-    #[arg(long, conflicts_with_all = ["source", "loops", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
     rooms: bool,
+    /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
+    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     line_faces: bool,
@@ -449,7 +515,7 @@ struct MeasureArgs {
     mixed_faces: bool,
     /// Skip area solving. Return grouped blocks or Model lengths for one layout.
     #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -1618,20 +1684,44 @@ fn with_degraded_hints<T: serde::Serialize>(val: &T) -> Result<Value, String> {
     Ok(value)
 }
 
+fn write_json_to<W: Write, T: serde::Serialize>(
+    writer: W,
+    val: &T,
+    pretty: bool,
+) -> Result<(), String> {
+    let mut writer = BufWriter::new(writer);
+    let ser_res = if pretty {
+        serde_json::to_writer_pretty(&mut writer, val)
+    } else {
+        serde_json::to_writer(&mut writer, val)
+    };
+    if let Err(e) = ser_res {
+        if e.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
+            return Ok(());
+        }
+        return Err(format!("json serialize: {e}"));
+    }
+    if let Err(e) = writeln!(&mut writer) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json write newline: {e}"));
+    }
+    if let Err(e) = writer.flush() {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json flush: {e}"));
+    }
+    Ok(())
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, true)
 }
 
 fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, false)
 }
 
 fn print_inspect_streaming(
@@ -2412,10 +2502,15 @@ fn run() -> Result<(), CadError> {
                     "hint": "Run `maiyulao-cad --help` for usage.",
                 });
                 match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
-                    Err(_) => println!(
-                        "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
-                    ),
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
+                    Err(_) => {
+                        let _ = writeln!(
+                            std::io::stdout().lock(),
+                            "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
+                        );
+                    }
                 }
                 std::process::exit(2);
             }
@@ -3410,6 +3505,7 @@ fn run() -> Result<(), CadError> {
                 block,
                 loops,
                 rooms,
+                symbols,
                 line_faces,
                 mixed_faces,
                 only,
@@ -3433,6 +3529,7 @@ fn run() -> Result<(), CadError> {
                 only: only.as_deref(),
                 loops,
                 rooms,
+                symbols,
                 instances,
                 line_faces,
                 mixed_faces,
@@ -3677,10 +3774,58 @@ fn run() -> Result<(), CadError> {
                     None
                 };
                 if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
-                    std::io::stdout()
-                        .lock()
-                        .write_all(&bytes)
-                        .map_err(|e| CadError::runtime(e.to_string()))?;
+                    write_stdout_bytes(&bytes).map_err(CadError::runtime)?;
+                    return Ok(());
+                }
+                if symbols {
+                    let body = command_dispatch::execute_measure_symbols(
+                        &command_dispatch::MeasureSymbolsRequest {
+                            file: &file,
+                            layout: &layout,
+                            auto_rotate: !no_rotate,
+                            layers: &layers,
+                            bbox: bb,
+                            limit,
+                            pack: &pack,
+                        },
+                    )?;
+                    if json {
+                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
+                            &MeasureFinalizeOpts {
+                                file: &file,
+                                active_layout: Some(body.active_layout.as_str()),
+                                unit_name: None,
+                                region_bbox: bb_arr,
+                                skip_block_enrichments: true,
+                                unit_from_context,
+                                source_file: source_file.as_deref(),
+                                pack: &pack,
+                                save_context,
+                            },
+                        )?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
+                        print_json_pretty(&env)?;
+                    } else {
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                        }
+                        println!(
+                            "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
+                            body.active_layout,
+                            body.total_symbol_groups,
+                            body.legend_templates_count,
+                            body.unlabeled_clusters_count,
+                            body.total_field_instances,
+                            body.total_legend_excluded
+                        );
+                        for s in &body.symbols {
+                            println!(
+                                "  [{}] {} => count={} (legend_excluded={})",
+                                s.source, s.label, s.field_count, s.legend_excluded_count
+                            );
+                        }
+                    }
                     return Ok(());
                 }
                 if rooms {
@@ -5427,7 +5572,9 @@ fn main() -> ExitCode {
                     "hint": hint,
                 });
                 match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
                     Err(ser_err) => eprintln!("error [{error_code}]: {message} (json serialize failed: {ser_err})"),
                 }
                 eprintln!("error [{error_code}]: {message}");
@@ -6202,5 +6349,81 @@ mod tests {
             .expect("budget_tokens arg spec")
             .description;
         assert!(description.contains(PHRASE), "spec: {description}");
+    }
+
+    struct FailingWriter {
+        kind: std::io::ErrorKind,
+        fail_after_bytes: usize,
+        written: usize,
+    }
+
+    impl FailingWriter {
+        fn new(kind: std::io::ErrorKind, fail_after_bytes: usize) -> Self {
+            Self {
+                kind,
+                fail_after_bytes,
+                written: 0,
+            }
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated write failure"));
+            }
+            let take = buf.len().min(self.fail_after_bytes - self.written);
+            self.written += take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_write_json_to_ignores_broken_pipe_and_propagates_other_io_errors() {
+        let large_payload = json!({
+            "ok": true,
+            "items": (0..800).map(|i| format!("entity-{i:04}")).collect::<Vec<_>>(),
+        });
+        let small_payload = json!({ "ok": true });
+        for payload in [&small_payload, &large_payload] {
+            for pretty in [true, false] {
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "immediate BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 32),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "mid-stream BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_err(),
+                    "non-BrokenPipe IO error must propagate (pretty={pretty})"
+                );
+            }
+        }
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0), b"hello").is_ok());
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0), b"hello").is_err());
     }
 }

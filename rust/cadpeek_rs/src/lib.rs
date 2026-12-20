@@ -51,6 +51,7 @@ pub mod shx_font;
 pub mod sidecar_accore;
 pub mod svg_labels;
 pub mod symbol_match;
+pub mod symbol_takeoff;
 pub mod tiles;
 pub mod topology;
 pub mod block_defs;

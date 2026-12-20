@@ -841,6 +841,7 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
     flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
     flg("rooms", "--rooms", None, ArgType::Boolean, false, Some("false"), &[], "Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways, subtracting columns) with room-area and seat-capacity schedule reconciliation"),
+    flg("symbols", "--symbols", None, ArgType::Boolean, false, Some("false"), &[], "Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering (rotation/mirror/scale invariant with legend exclusion)"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE faces in scene XY before gap repair, hole deduction and area filters. Use loops for edge sources. CLI requires JSON."),
     flg("only", "--only", None, ArgType::String, false, None, &["blocks", "lengths"], "Skip area solving and return grouped blocks or Model lengths in drawing units with separate meter conversion evidence",),
     flg("mixed_faces", "--mixed-faces", None, ArgType::Boolean, false, Some("false"), &[], "Compare current and source-curve faces in bounded single-layout partitions before gap repair and area rules. CLI requires JSON."),
@@ -1153,6 +1154,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "total_net_area", "total_net_area_m2", "loops", "instances", "elicitation",
             "rooms", "rooms_count", "rooms_total_area_m2", "rooms_meta", "door_openings",
             "room_reconciliation",
+            "symbols", "legend_tables_found", "legend_templates_count", "unlabeled_clusters_count",
+            "total_symbol_groups", "total_field_instances", "total_legend_excluded",
             "degraded_hints",
             "units", "units_source", "meters_per_scaled_unit", "scale_source", "length_unit_unavailable_reason", "degraded",
             "degraded_reasons",
@@ -2041,12 +2044,26 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
         }
         "cad_measure" => {
             put(json!({ "type": "string" }), &["active_layout"]);
-            put(json!({ "type": "integer" }), &["total", "returned", "offset", "rooms_count"]);
+            put(
+                json!({ "type": "integer" }),
+                &[
+                    "total",
+                    "returned",
+                    "offset",
+                    "rooms_count",
+                    "legend_tables_found",
+                    "legend_templates_count",
+                    "unlabeled_clusters_count",
+                    "total_symbol_groups",
+                    "total_field_instances",
+                    "total_legend_excluded",
+                ],
+            );
             put(json!({ "type": "boolean" }), &["truncated"]);
             put(json!({ "type": ["integer", "null"] }), &["next_offset"]);
             put(
                 json!({ "type": "array" }),
-                &["loops", "by_block", "by_layer", "instances", "rooms", "door_openings"],
+                &["loops", "by_block", "by_layer", "instances", "rooms", "door_openings", "symbols"],
             );
             put(
                 json!({ "type": ["number", "null"] }),

@@ -38,6 +38,6 @@ pub use rule_pack::{
     discover_context_for_drawing, discover_context_for_drawing_bounded, normalize_unit_name,
     save_or_merge_context_toml, unit_conversion_for, unit_conversion_from_insunits,
     ComplianceRule, CountingRule, ProjectContext, RoomClosureRules, RulePack, RulePackMeta,
-    ScheduleSchemaRule, SemanticLayerRule, TakeoffRules, UnitConversion,
+    ScheduleSchemaRule, SemanticLayerRule, SymbolTakeoffRules, TakeoffRules, UnitConversion,
     CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME,
 };
