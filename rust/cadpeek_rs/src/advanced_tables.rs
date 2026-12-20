@@ -45,35 +45,192 @@ pub struct DiagonalHeaderInfo {
     pub formatted: String,
 }
 
-/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell.
+#[inline]
+fn table_eligible_for_diagonal_header(table: &GridTableItem) -> bool {
+    if table.row_count < 2 || table.col_count < 2 {
+        return false;
+    }
+    let [tx0, ty0, tx1, ty1] = table.bbox;
+    let tw = (tx1 - tx0).abs();
+    let th = (ty1 - ty0).abs();
+    tw >= 1e-12 && th >= 1e-12
+}
+
+fn infer_layout_name_from_ents(doc: &CadDocument, ents: &[&EntityType]) -> String {
+    let layouts = crate::collect_layouts(doc);
+    for ent in ents.iter().take(16) {
+        let owner = ent.common().owner_handle;
+        if let Some((name, _)) = layouts.iter().find(|(_, br_h)| *br_h == owner) {
+            return name.clone();
+        }
+        let h = ent.common().handle;
+        for (name, br_h) in &layouts {
+            if let Some(br) = doc.block_records.iter().find(|b| b.handle == *br_h) {
+                if br.entity_handles.contains(&h) {
+                    return name.clone();
+                }
+            }
+        }
+    }
+    "auto".to_string()
+}
+
+/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell
+/// directly from a [`crate::scene_ir::NormalizedScene`] via `scene.entity_rtree` in `O(log N)`.
 ///
-/// Scans non-orthogonal `LINE` / `LWPOLYLINE` / `POLYLINE2D` segments (including nested `INSERT`
-/// blocks) inside the table's top-left cell, classifies texts inside `(0, 0)` by signed cross
-/// product against 1 or 2 diagonal lines, and returns `Some(DiagonalHeaderInfo)` when split.
-pub fn detect_diagonal_headers_rs(
-    doc: &CadDocument,
-    ents: &[&EntityType],
+/// `(do_rot, cos_a, sin_a)` describes the rotation applied to `table.bbox` and `texts`
+/// relative to WCS; when `scene.ucs_deg` differs from the caller's rotation, the query box
+/// is inverse-rotated into `scene` space and matched segments are rotated back into the
+/// caller's table coordinate frame with zero coordinate drift.
+pub fn detect_diagonal_headers_from_scene(
+    scene: &crate::scene_ir::NormalizedScene,
     table: &GridTableItem,
     texts: &[TextItem],
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
 ) -> Option<DiagonalHeaderInfo> {
-    let layer_states = build_layer_states(doc);
-    detect_diagonal_headers_with_layers(
-        doc,
-        ents,
-        &layer_states,
-        table,
-        texts,
-        (do_rot, cos_a, sin_a),
-    )
+    if !table_eligible_for_diagonal_header(table) {
+        return None;
+    }
+    let [tx0, ty0, tx1, ty1] = table.bbox;
+    let tw = (tx1 - tx0).abs();
+    let th = (ty1 - ty0).abs();
+    let pad = tw.min(th) * 0.03;
+    let clip = (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad);
+
+    let (s_cos, s_sin) = if scene.ucs_deg.abs() > 1.0 {
+        let rad = -scene.ucs_deg.to_radians();
+        (rad.cos(), rad.sin())
+    } else {
+        (1.0, 0.0)
+    };
+    let (t_cos, t_sin) = if do_rot { (cos_a, sin_a) } else { (1.0, 0.0) };
+    // Relative rotation mapping scene coordinates -> caller table frame: p_target = R(delta) * p_scene.
+    let d_cos = t_cos * s_cos + t_sin * s_sin;
+    let d_sin = t_sin * s_cos - t_cos * s_sin;
+    let need_rel_rot = (d_cos - 1.0).abs() > 1e-6 || d_sin.abs() > 1e-6;
+
+    let (qmin_x, qmin_y, qmax_x, qmax_y) = if need_rel_rot {
+        let corners = [
+            rot_xy(clip.0, clip.1, d_cos, -d_sin),
+            rot_xy(clip.2, clip.1, d_cos, -d_sin),
+            rot_xy(clip.2, clip.3, d_cos, -d_sin),
+            rot_xy(clip.0, clip.3, d_cos, -d_sin),
+        ];
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            x0 = x0.min(cx);
+            y0 = y0.min(cy);
+            x1 = x1.max(cx);
+            y1 = y1.max(cy);
+        }
+        (x0, y0, x1, y1)
+    } else {
+        clip
+    };
+
+    if !qmin_x.is_finite() || !qmin_y.is_finite() || !qmax_x.is_finite() || !qmax_y.is_finite() {
+        return None;
+    }
+
+    let query_env = rstar::AABB::from_corners([qmin_x, qmin_y], [qmax_x, qmax_y]);
+    let mut hit_indices: Vec<usize> = scene
+        .entity_rtree
+        .locate_in_envelope_intersecting(query_env)
+        .map(|h| h.data)
+        .collect();
+    if hit_indices.is_empty() {
+        return None;
+    }
+    hit_indices.sort_unstable();
+
+    let xf = |pt: [f64; 2]| -> (f64, f64) {
+        if need_rel_rot {
+            rot_xy(pt[0], pt[1], d_cos, d_sin)
+        } else {
+            (pt[0], pt[1])
+        }
+    };
+
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let push_if_inside = |segs: &mut Vec<((f64, f64), (f64, f64))>, p0: (f64, f64), p1: (f64, f64)| {
+        if segs.len() >= 16_384 {
+            return;
+        }
+        let smin_x = p0.0.min(p1.0);
+        let smin_y = p0.1.min(p1.1);
+        let smax_x = p0.0.max(p1.0);
+        let smax_y = p0.1.max(p1.1);
+        if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
+            return;
+        }
+        segs.push((p0, p1));
+    };
+
+    for idx in hit_indices {
+        if segs.len() >= 16_384 {
+            break;
+        }
+        let Some(ent) = scene.entities.get(idx) else {
+            continue;
+        };
+        if ent.occluded_by_wipeout {
+            continue;
+        }
+        match ent.etype.as_str() {
+            "LINE" => {
+                if ent.points.len() >= 2 {
+                    push_if_inside(&mut segs, xf(ent.points[0]), xf(ent.points[1]));
+                }
+            }
+            "LWPOLYLINE" | "POLYLINE2D" => {
+                if let Some(curve_segs) = ent.curve_segments.as_deref() {
+                    for seg in curve_segs {
+                        match seg {
+                            crate::scene_ir::PolyCurveSeg::Line(p0, p1) => {
+                                push_if_inside(&mut segs, xf(*p0), xf(*p1));
+                            }
+                            crate::scene_ir::PolyCurveSeg::Shallow(arc, [p0, p1])
+                                if arc.sweep.abs() <= 0.2 =>
+                            {
+                                push_if_inside(&mut segs, xf(*p0), xf(*p1));
+                            }
+                            crate::scene_ir::PolyCurveSeg::Arc(_)
+                            | crate::scene_ir::PolyCurveSeg::Shallow(_, _) => {}
+                        }
+                    }
+                } else if ent.points.len() >= 2 {
+                    for win in ent.points.windows(2) {
+                        push_if_inside(&mut segs, xf(win[0]), xf(win[1]));
+                    }
+                    if ent.closed && ent.points.len() >= 3 {
+                        if let (Some(&first), Some(&last)) = (ent.points.first(), ent.points.last())
+                        {
+                            push_if_inside(&mut segs, xf(last), xf(first));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if segs.is_empty() {
+        return None;
+    }
+
+    let cell_bbox = infer_corner_cell_bbox(table, &segs);
+    detect_diagonal_header_from_segments(table, cell_bbox, &segs, texts)
 }
 
-/// Batch variant of [`detect_diagonal_headers_rs`] scanning all `GridTableItem`s on a sheet.
-pub fn detect_all_diagonal_headers_rs(
-    doc: &CadDocument,
-    ents: &[&EntityType],
+/// Batch variant of [`detect_diagonal_headers_from_scene`] scanning all `GridTableItem`s
+/// against `scene.entity_rtree` in `O(T log N)`.
+pub fn detect_all_diagonal_headers_from_scene(
+    scene: &crate::scene_ir::NormalizedScene,
     tables: &[GridTableItem],
     texts: &[TextItem],
     do_rot: bool,
@@ -83,21 +240,64 @@ pub fn detect_all_diagonal_headers_rs(
     if tables.is_empty() {
         return Vec::new();
     }
-    let layer_states = build_layer_states(doc);
     let mut out = Vec::new();
     for (idx, tbl) in tables.iter().enumerate() {
-        if let Some(info) = detect_diagonal_headers_with_layers(
-            doc,
-            ents,
-            &layer_states,
-            tbl,
-            texts,
-            (do_rot, cos_a, sin_a),
-        ) {
+        if let Some(info) =
+            detect_diagonal_headers_from_scene(scene, tbl, texts, do_rot, cos_a, sin_a)
+        {
             out.push((idx, info));
         }
     }
     out
+}
+
+/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell.
+///
+/// Builds a single [`crate::scene_ir::NormalizedScene`] and queries `scene.entity_rtree` in
+/// `O(log N)` (honoring `XCLIP`, `WIPEOUT`, unbounded `MINSERT`, and full 3D `Mat4` projection).
+pub fn detect_diagonal_headers_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    table: &GridTableItem,
+    texts: &[TextItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Option<DiagonalHeaderInfo> {
+    if ents.is_empty() || !table_eligible_for_diagonal_header(table) {
+        return None;
+    }
+    let layout_name = infer_layout_name_from_ents(doc, ents);
+    let scene =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
+            .ok()?;
+    detect_diagonal_headers_from_scene(&scene, table, texts, do_rot, cos_a, sin_a)
+}
+
+/// Batch variant of [`detect_diagonal_headers_rs`] scanning all `GridTableItem`s on a sheet.
+///
+/// Builds the [`crate::scene_ir::NormalizedScene`] once for all tables instead of re-walking
+/// the full entity DAG per table (`O(N + T log N)` instead of `O(T * N)`).
+pub fn detect_all_diagonal_headers_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    tables: &[GridTableItem],
+    texts: &[TextItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Vec<(usize, DiagonalHeaderInfo)> {
+    if tables.is_empty() || ents.is_empty() || !tables.iter().any(table_eligible_for_diagonal_header)
+    {
+        return Vec::new();
+    }
+    let layout_name = infer_layout_name_from_ents(doc, ents);
+    let Ok(scene) =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
+    else {
+        return Vec::new();
+    };
+    detect_all_diagonal_headers_from_scene(&scene, tables, texts, do_rot, cos_a, sin_a)
 }
 
 /// Core segment-based diagonal header detector (testable without a full `CadDocument`).
@@ -260,131 +460,6 @@ pub fn detect_diagonal_header_from_segments(
         mid_axis,
         formatted,
     })
-}
-
-fn detect_diagonal_headers_with_layers(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    table: &GridTableItem,
-    texts: &[TextItem],
-    (do_rot, cos_a, sin_a): (bool, f64, f64),
-) -> Option<DiagonalHeaderInfo> {
-    if table.row_count < 2 || table.col_count < 2 {
-        return None;
-    }
-    let [tx0, ty0, tx1, ty1] = table.bbox;
-    let tw = (tx1 - tx0).abs();
-    let th = (ty1 - ty0).abs();
-    if tw < 1e-12 || th < 1e-12 {
-        return None;
-    }
-
-    let pad = tw.min(th) * 0.03;
-    let mut segs = Vec::new();
-    let clip = (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad);
-    cad_kernel::walk_entity_dag_with_ctx(
-        doc,
-        ents,
-        layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        (),
-        cad_kernel::DagWalkOpts {
-            max_entities: usize::MAX,
-            max_minsert_cells: 256,
-            max_block_entities: 4000,
-            ..Default::default()
-        },
-        &mut |_d, e, mat4, _eff_ly, _depth, ()| {
-            if segs.len() >= 16_384 {
-                return (cad_kernel::WalkControl::Stop, ());
-            }
-            let mat = cad_kernel::KernelMat2D::projected(*mat4);
-            let xf = |lx: f64, ly: f64| -> (f64, f64) {
-                let (wx, wy) = mat.apply(lx, ly);
-                if do_rot {
-                    rot_xy(wx, wy, cos_a, sin_a)
-                } else {
-                    (wx, wy)
-                }
-            };
-            let mut push_if_inside = |p0: (f64, f64), p1: (f64, f64)| {
-                let smin_x = p0.0.min(p1.0);
-                let smin_y = p0.1.min(p1.1);
-                let smax_x = p0.0.max(p1.0);
-                let smax_y = p0.1.max(p1.1);
-                if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
-                    return;
-                }
-                segs.push((p0, p1));
-            };
-            match e {
-                EntityType::Line(ln) => {
-                    push_if_inside(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
-                }
-                EntityType::LwPolyline(lp) => {
-                    let n = lp.vertices.len();
-                    if n >= 2 {
-                        let count = if lp.is_closed { n } else { n - 1 };
-                        for i in 0..count {
-                            let v0 = &lp.vertices[i];
-                            let v1 = &lp.vertices[(i + 1) % n];
-                            if v0.bulge.abs() > 0.05 {
-                                continue;
-                            }
-                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                                lp.normal,
-                                v0.location.x,
-                                v0.location.y,
-                                lp.elevation,
-                            );
-                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                                lp.normal,
-                                v1.location.x,
-                                v1.location.y,
-                                lp.elevation,
-                            );
-                            push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                        }
-                    }
-                }
-                EntityType::Polyline2D(p2) => {
-                    let n = p2.vertices.len();
-                    if n >= 2 {
-                        let count = if p2.flags.is_closed() { n } else { n - 1 };
-                        for i in 0..count {
-                            let v0 = &p2.vertices[i];
-                            let v1 = &p2.vertices[(i + 1) % n];
-                            if v0.bulge.abs() > 0.05 {
-                                continue;
-                            }
-                            let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                                p2.normal,
-                                v0.location.x,
-                                v0.location.y,
-                                p2.elevation,
-                            );
-                            let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                                p2.normal,
-                                v1.location.x,
-                                v1.location.y,
-                                p2.elevation,
-                            );
-                            push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            (cad_kernel::WalkControl::Continue, ())
-        },
-    );
-    if segs.is_empty() {
-        return None;
-    }
-
-    let cell_bbox = infer_corner_cell_bbox(table, &segs);
-    detect_diagonal_header_from_segments(table, cell_bbox, &segs, texts)
 }
 
 fn infer_corner_cell_bbox(
@@ -2839,6 +2914,138 @@ mod tests {
         assert_eq!(info2.mid_axis.as_deref(), Some("Unit"));
         assert_eq!(info2.col_axis, "Model");
         assert_eq!(info2.formatted, "No/Unit/Model");
+    }
+
+    #[test]
+    fn test_diagonal_headers_from_scene_rtree_minsert_wipeout_and_rotation() {
+        use acadrust::entities::{Insert, Line, Wipeout};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector2;
+
+        let mut doc = CadDocument::new();
+
+        // 1. Block containing a 2x2 table [0..20]x[0..20] with top-left corner diagonal (0,20)-(10,10).
+        let mut br = BlockRecord::new("DIAG_TBL_BLK");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 20.0, 0.0),
+            (20.0, 0.0, 20.0, 20.0),
+            (20.0, 20.0, 0.0, 20.0),
+            (0.0, 20.0, 0.0, 0.0),
+            (10.0, 0.0, 10.0, 20.0),
+            (0.0, 10.0, 20.0, 10.0),
+            (0.0, 20.0, 10.0, 10.0),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.owner_handle = br_h;
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+
+        // 15 x 20 = 300 MINSERT cells (> old 256 truncation ceiling).
+        let mut ins = Insert::new("DIAG_TBL_BLK", Vector3::new(0.0, 0.0, 0.0));
+        ins.row_count = 15;
+        ins.column_count = 20;
+        ins.row_spacing = 30.0;
+        ins.column_spacing = 30.0;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        // 2. Standalone table [1000..1040]x[0..40] whose diagonal is hidden behind a WIPEOUT.
+        for (x0, y0, x1, y1) in [
+            (1000.0, 0.0, 1040.0, 0.0),
+            (1040.0, 0.0, 1040.0, 40.0),
+            (1040.0, 40.0, 1000.0, 40.0),
+            (1000.0, 40.0, 1000.0, 0.0),
+            (1020.0, 0.0, 1020.0, 40.0),
+            (1000.0, 20.0, 1040.0, 20.0),
+            (1000.0, 40.0, 1020.0, 20.0),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+        }
+        let wipe_ring = [
+            Vector2::new(995.0, -5.0),
+            Vector2::new(1045.0, -5.0),
+            Vector2::new(1045.0, 45.0),
+            Vector2::new(995.0, 45.0),
+            Vector2::new(995.0, -5.0),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&wipe_ring, 0.0)))
+            .unwrap();
+
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        assert_eq!(scene.block_instances.len(), 300);
+
+        let tbl_first = make_grid_table([0.0, 0.0, 20.0, 20.0], vec![vec!["", "A"], vec!["1", "2"]], None);
+        // Cell (row=14, col=19) sits at [19*30 .. 19*30+20] x [14*30 .. 14*30+20] = [570..590]x[420..440].
+        let tbl_300th = make_grid_table(
+            [570.0, 420.0, 590.0, 440.0],
+            vec![vec!["", "A"], vec!["1", "2"]],
+            None,
+        );
+        let tbl_masked = make_grid_table(
+            [1000.0, 0.0, 1040.0, 40.0],
+            vec![vec!["", "A"], vec!["1", "2"]],
+            None,
+        );
+        let tables = [tbl_first, tbl_300th, tbl_masked];
+        let texts = vec![
+            make_text_item(8.0, 18.0, "Spec"),
+            make_text_item(2.0, 12.0, "Item"),
+            make_text_item(578.0, 438.0, "Col300"),
+            make_text_item(572.0, 432.0, "Row300"),
+            make_text_item(1015.0, 35.0, "HiddenCol"),
+            make_text_item(1005.0, 24.0, "HiddenRow"),
+        ];
+
+        let hits = detect_all_diagonal_headers_from_scene(&scene, &tables, &texts, false, 1.0, 0.0);
+        assert_eq!(hits.len(), 2, "expected first + 300th cell, excluding wipeout-masked table");
+        assert_eq!(hits[0].0, 0);
+        assert_eq!(hits[0].1.formatted, "Item/Spec");
+        assert_eq!(hits[1].0, 1);
+        assert_eq!(hits[1].1.formatted, "Row300/Col300");
+
+        // Backward-compatible wrapper must share the exact same single-build fastpath result.
+        let ls = build_layer_states(&doc);
+        let (_, _, ents, _) = resolve_active_layout(&doc, "Model", &ls).unwrap();
+        let compat_hits =
+            detect_all_diagonal_headers_rs(&doc, &ents, &tables, &texts, false, 1.0, 0.0);
+        assert_eq!(compat_hits, hits);
+
+        // 3. Coordinate alignment when caller table frame is rotated +90 deg relative to scene WCS.
+        // Inverse of (x, y) -> (-y, x) maps upright [0..20]x[0..20] to WCS [0..20]x[-20..0].
+        let mut rot_doc = CadDocument::new();
+        for (u0, v0, u1, v1) in [
+            (0.0, 0.0, 20.0, 0.0),
+            (20.0, 0.0, 20.0, 20.0),
+            (20.0, 20.0, 0.0, 20.0),
+            (0.0, 20.0, 0.0, 0.0),
+            (10.0, 0.0, 10.0, 20.0),
+            (0.0, 10.0, 20.0, 10.0),
+            (0.0, 20.0, 10.0, 10.0),
+        ] {
+            rot_doc
+                .add_entity(EntityType::Line(Line::from_coords(
+                    v0, -u0, 0.0, v1, -u1, 0.0,
+                )))
+                .unwrap();
+        }
+        let rot_scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&rot_doc, None, "Model", false, &[])
+                .unwrap();
+        let rot_info = detect_diagonal_headers_from_scene(
+            &rot_scene,
+            &tables[0],
+            &texts[..2],
+            true,
+            0.0,
+            1.0,
+        )
+        .expect("rotated table frame must align cleanly with unrotated scene.entity_rtree");
+        assert_eq!(rot_info.formatted, "Item/Spec");
     }
 
     #[test]
