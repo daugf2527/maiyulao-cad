@@ -2922,3 +2922,171 @@ fn test_p0_conic_tangent_and_inscribed_polygon_containment_with_world_offset() {
         Some(false)
     );
 }
+
+#[test]
+fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
+    use acadrust::entities::{Insert, Line, MText, Ole2Frame, Tolerance};
+    use acadrust::objects::{ObjectType, UnderlayDefinition, UnderlayType};
+    use acadrust::tables::{BlockRecord, Layer};
+    use acadrust::types::{LineWeight, Vector3};
+
+    let mut doc = CadDocument::new();
+    doc.header.code_page = "ANSI_1252".to_string();
+    doc.version = acadrust::DxfVersion::AC1014;
+    doc.classes.add_or_update(acadrust::classes::DxfClass::new_entity(
+        "CUSTOM_ITEM",
+        "AcDbCustomItem",
+    ));
+
+    let def_h = doc.allocate_handle();
+    let mut udef = UnderlayDefinition::new(UnderlayType::Pdf);
+    udef.handle = def_h;
+    udef.file_path = "ref_sheet.pdf".to_string();
+    doc.objects
+        .insert(def_h, ObjectType::UnderlayDefinition(udef));
+
+    let mut wall_ly = Layer::new("A-WALL");
+    wall_ly.line_weight = LineWeight::W0_35;
+    wall_ly.line_type = "DASHED".to_string();
+    doc.layers.add(wall_ly).unwrap();
+
+    // 1. Line inheriting ByLayer lineweight & linetype from A-WALL
+    let mut bylayer_ln = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    bylayer_ln.common.layer = "A-WALL".to_string();
+    bylayer_ln.common.line_weight = LineWeight::ByLayer;
+    bylayer_ln.common.linetype = "ByLayer".to_string();
+    let h_bylayer = doc.add_entity(EntityType::Line(bylayer_ln)).unwrap();
+
+    // 2. Line overriding lineweight & linetype explicitly
+    let mut explicit_ln = Line::from_coords(0.0, 10.0, 0.0, 100.0, 10.0, 0.0);
+    explicit_ln.common.layer = "A-WALL".to_string();
+    explicit_ln.common.line_weight = LineWeight::W0_15;
+    explicit_ln.common.linetype = "CENTER".to_string();
+    let h_explicit = doc.add_entity(EntityType::Line(explicit_ln)).unwrap();
+
+    // 3. Block child on layer "0" inheriting parent INSERT layer "A-WALL"
+    let mut br = BlockRecord::new("SYM_BLK");
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut blk_ln = Line::from_coords(0.0, 0.0, 0.0, 20.0, 0.0, 0.0);
+    blk_ln.common.owner_handle = br_h;
+    blk_ln.common.layer = "0".to_string();
+    doc.add_entity(EntityType::Line(blk_ln)).unwrap();
+    let mut ins = Insert::new("SYM_BLK", Vector3::new(0.0, 20.0, 0.0));
+    ins.common.layer = "A-WALL".to_string();
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+    // 4. Plain MTEXT (raw_text = None) vs formatted MTEXT (raw_text = Some) vs TOLERANCE (raw_text = Some)
+    let mut mt_plain = MText::new();
+    mt_plain.value = "PLAIN LABEL".to_string();
+    mt_plain.insertion_point = Vector3::new(5.0, 30.0, 0.0);
+    mt_plain.height = 3.0;
+    let h_mt_plain = doc.add_entity(EntityType::MText(mt_plain)).unwrap();
+
+    let mut mt_fmt = MText::new();
+    mt_fmt.value = r"{\fArial;50\S+0.02^-0.01;}".to_string();
+    mt_fmt.insertion_point = Vector3::new(5.0, 40.0, 0.0);
+    mt_fmt.height = 3.0;
+    let h_mt_fmt = doc.add_entity(EntityType::MText(mt_fmt)).unwrap();
+
+    let mut tol = Tolerance::default();
+    tol.text = r"{\Fgdt;j}%%v0.05%%vA".to_string();
+    tol.insertion_point = Vector3::new(5.0, 50.0, 0.0);
+    let h_tol = doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+
+    // 5. Two high-byte Latin-1 texts to trigger r14_high_byte_suspicion on AC1014/ANSI_1252
+    for (idx, val) in ["\u{00C4}\u{00D6}", "\u{00DC}\u{00DF}"].iter().enumerate() {
+        let mut t = Text::default();
+        t.value = (*val).to_string();
+        t.insertion_point = Vector3::new(10.0, 60.0 + idx as f64 * 5.0, 0.0);
+        t.height = 2.5;
+        doc.add_entity(EntityType::Text(t)).unwrap();
+    }
+
+    // 6. Lightweight OLE2FRAME entry
+    let mut ole = Ole2Frame::new();
+    ole.common.layer = "A-WALL".to_string();
+    ole.source_application = "Excel.Sheet.12".to_string();
+    ole.upper_left_corner = Vector3::new(0.0, 100.0, 0.0);
+    ole.lower_right_corner = Vector3::new(50.0, 80.0, 0.0);
+    let h_ole = doc.add_entity(EntityType::Ole2Frame(Box::new(ole))).unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+
+    let e_bylayer = scene
+        .entities
+        .iter()
+        .find(|e| e.handle == h_bylayer.value())
+        .expect("bylayer line");
+    assert_eq!(e_bylayer.lineweight_mm, Some(0.35));
+    assert_eq!(e_bylayer.linetype.as_deref(), Some("DASHED"));
+    assert!(!e_bylayer.inherited_parent_layer);
+    assert!(e_bylayer.raw_text.is_none());
+
+    // Wire JSON serialization must remain 100% backward compatible (internal fields omitted).
+    let wire = serde_json::to_value(e_bylayer).unwrap();
+    assert!(wire.get("lineweight_mm").is_none());
+    assert!(wire.get("linetype").is_none());
+    assert!(wire.get("inherited_parent_layer").is_none());
+    assert!(wire.get("raw_text").is_none());
+
+    let e_explicit = scene
+        .entities
+        .iter()
+        .find(|e| e.handle == h_explicit.value())
+        .expect("explicit line");
+    assert_eq!(e_explicit.lineweight_mm, Some(0.15));
+    assert_eq!(e_explicit.linetype.as_deref(), Some("CENTER"));
+
+    let e_blk = scene
+        .entities
+        .iter()
+        .find(|e| e.etype == "LINE" && !e.block_path.is_empty())
+        .expect("block child line");
+    assert_eq!(e_blk.layer, "A-WALL");
+    assert!(e_blk.inherited_parent_layer);
+
+    let e_mt_plain = scene
+        .entities
+        .iter()
+        .find(|e| e.handle == h_mt_plain.value())
+        .expect("plain mtext");
+    assert!(e_mt_plain.raw_text.is_none());
+
+    let e_mt_fmt = scene
+        .entities
+        .iter()
+        .find(|e| e.handle == h_mt_fmt.value())
+        .expect("formatted mtext");
+    assert_eq!(
+        e_mt_fmt.raw_text.as_deref(),
+        Some(r"{\fArial;50\S+0.02^-0.01;}")
+    );
+
+    let e_tol = scene
+        .entities
+        .iter()
+        .find(|e| e.handle == h_tol.value())
+        .expect("tolerance");
+    assert_eq!(e_tol.raw_text.as_deref(), Some(r"{\Fgdt;j}%%v0.05%%vA"));
+
+    assert_eq!(scene.ole_frames.len(), 1);
+    assert_eq!(scene.ole_frames[0].handle, h_ole.value());
+    assert_eq!(scene.ole_frames[0].layer, "A-WALL");
+    assert_eq!(
+        scene.ole_frames[0].source_application.as_deref(),
+        Some("Excel.Sheet.12")
+    );
+    assert_eq!(scene.ole_frames[0].bbox, [0.0, 80.0, 50.0, 100.0]);
+
+    assert_eq!(scene.doc_meta.code_page.as_deref(), Some("ANSI_1252"));
+    assert!(scene.doc_meta.is_legacy_r14);
+    assert!(scene
+        .doc_meta
+        .custom_classes
+        .iter()
+        .any(|c| c == "CUSTOM_ITEM"));
+    assert_eq!(scene.doc_meta.underlay_paths, vec!["ref_sheet.pdf"]);
+    assert!(scene.doc_meta.r14_high_byte_suspicion);
+}

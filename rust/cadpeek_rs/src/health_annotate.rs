@@ -354,28 +354,52 @@ fn resolve_external_asset_exists(raw_path: &str, host_path: &Path) -> bool {
 struct DocHygieneCounts {
     missing_image_count: usize,
     zero_length_count: usize,
+    filtered_zero_length_count: usize,
     unexploded_proxy_count: usize,
     missing_shx_fonts: Vec<String>,
 }
 
-fn collect_doc_hygiene_counts(
-    doc: &CadDocument,
-    host_path: &Path,
-    layout_arg: &str,
-) -> DocHygieneCounts {
-    let layer_states = build_layer_states(doc);
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout_arg, &layer_states) {
+struct DocHygieneOpts<'a> {
+    cached: &'a crate::CachedCadDoc,
+    host_path: &'a Path,
+    layout_arg: &'a str,
+    kept_handles: Option<&'a std::collections::HashSet<String>>,
+    precomputed_missing_shx: Option<&'a [String]>,
+}
+
+#[inline]
+fn is_zero_length_entity(e: &EntityType) -> bool {
+    match e {
+        EntityType::Line(ln) => {
+            (ln.end.x - ln.start.x)
+                .hypot(ln.end.y - ln.start.y)
+                .hypot(ln.end.z - ln.start.z)
+                < 1e-6
+        }
+        EntityType::Circle(c) => c.radius.abs() < 1e-6,
+        EntityType::Arc(a) => a.radius.abs() < 1e-6,
+        EntityType::LwPolyline(lp) => lp.vertices.len() < 2,
+        EntityType::Polyline2D(p2) => p2.vertices.len() < 2,
+        _ => false,
+    }
+}
+
+fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
+    let doc = &opts.cached.doc;
+    let layer_states = opts.cached.layer_states();
+    let ents: Vec<&EntityType> = match resolve_active_layout(doc, opts.layout_arg, layer_states) {
         Ok((_name, _h, list, _summaries)) => list,
         Err(_) => doc.entities().collect(),
     };
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(host_path));
+    let decode_ctx = &opts.cached.decode_ctx;
     let mut missing_image_count = 0usize;
     let mut zero_length_count = 0usize;
+    let mut filtered_zero_length_count = 0usize;
     let mut unexploded_proxy_count = 0usize;
 
     for e in ents {
-        if !entity_is_visible(e, &layer_states) {
+        if !entity_is_visible(e, layer_states) {
             continue;
         }
         match e {
@@ -388,7 +412,7 @@ fn collect_doc_hygiene_counts(
                         }
                     }
                 }
-                if !resolve_external_asset_exists(&raw, host_path) {
+                if !resolve_external_asset_exists(&raw, opts.host_path) {
                     missing_image_count += 1;
                 }
             }
@@ -397,45 +421,33 @@ fn collect_doc_hygiene_counts(
                     .objects
                     .get(&ul.definition_handle)
                     .and_then(|o| match o {
-                        ObjectType::UnderlayDefinition(def) => Some(def.file_path.trim().to_string()),
+                        ObjectType::UnderlayDefinition(def) => {
+                            Some(def.file_path.trim().to_string())
+                        }
                         _ => None,
                     })
                     .unwrap_or_default();
-                if !resolve_external_asset_exists(&raw, host_path) {
+                if !resolve_external_asset_exists(&raw, opts.host_path) {
                     missing_image_count += 1;
                 }
             }
-            EntityType::Line(ln) => {
-                if (ln.end.x - ln.start.x)
-                    .hypot(ln.end.y - ln.start.y)
-                    .hypot(ln.end.z - ln.start.z)
-                    < 1e-6
-                {
+            EntityType::Line(_)
+            | EntityType::Circle(_)
+            | EntityType::Arc(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_) => {
+                if is_zero_length_entity(e) {
                     zero_length_count += 1;
-                }
-            }
-            EntityType::Circle(c) => {
-                if c.radius.abs() < 1e-6 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::Arc(a) => {
-                if a.radius.abs() < 1e-6 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::LwPolyline(lp) => {
-                if lp.vertices.len() < 2 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 2 {
-                    zero_length_count += 1;
+                    if let Some(kept) = opts.kept_handles {
+                        let h_hex = format!("{:X}", e.common().handle.value());
+                        if kept.contains(&h_hex) {
+                            filtered_zero_length_count += 1;
+                        }
+                    }
                 }
             }
             EntityType::Unknown(_) => {
-                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
+                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
                     .map(|pf| {
                         !pf.is_placeholder && (!pf.polylines.is_empty() || !pf.texts.is_empty())
                     })
@@ -447,7 +459,7 @@ fn collect_doc_hygiene_counts(
             EntityType::Extended(ext) => {
                 if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
                     let has_gfx =
-                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
+                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
                             .map(|pf| {
                                 !pf.is_placeholder
                                     && (!pf.polylines.is_empty() || !pf.texts.is_empty())
@@ -462,14 +474,17 @@ fn collect_doc_hygiene_counts(
         }
     }
 
-    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(
-        crate::decode_ctx::parent_dir_or_dot(host_path),
-    );
-    let missing_shx_fonts =
-        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
+    let missing_shx_fonts = match opts.precomputed_missing_shx {
+        Some(fonts) => fonts.to_vec(),
+        None => crate::shx_font::find_missing_shx_fonts_with_registry(
+            doc,
+            &decode_ctx.shx_registry,
+        ),
+    };
     DocHygieneCounts {
         missing_image_count,
         zero_length_count,
+        filtered_zero_length_count,
         unexploded_proxy_count,
         missing_shx_fonts,
     }
@@ -576,6 +591,38 @@ pub fn compute_health_filtered_rs(
     health_for_scope(path_str, layout_arg, auto_rotate, bbox_filter, layers, None)
 }
 
+/// Options for [`health_for_scope_with_precomputed`], allowing callers to inject already
+/// computed [`InspectOutput`] and [`crate::scene_ir::NormalizedScene`] instances.
+pub(crate) struct HealthScopeOpts<'a> {
+    pub(crate) path_str: &'a str,
+    pub(crate) layout_arg: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) bbox_filter: Option<[f64; 4]>,
+    pub(crate) layers: &'a [String],
+    pub(crate) existing_audit: Option<&'a AuditOutcome>,
+    pub(crate) precomputed_inspect: Option<&'a InspectOutput>,
+    pub(crate) precomputed_scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
+}
+
+/// Options for [`audit_with_health_and_context`].
+pub(crate) struct AuditWithHealthOpts<'a> {
+    pub(crate) path_str: &'a str,
+    pub(crate) layout_arg: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) bbox_filter: Option<[f64; 4]>,
+    pub(crate) layers: &'a [String],
+    pub(crate) gap_tol: Option<f64>,
+}
+
+/// Result of [`audit_with_health_and_context`] carrying the shared `InspectOutput` and
+/// optional `NormalizedScene` alongside the audit outcome and health report.
+pub(crate) struct AuditWithHealthContext {
+    pub(crate) audit: AuditOutcome,
+    pub(crate) health: DrawingHealthReport,
+    pub(crate) inspect: Option<std::sync::Arc<InspectOutput>>,
+    pub(crate) scene: Option<std::sync::Arc<crate::scene_ir::NormalizedScene>>,
+}
+
 /// Both transports compute health from the same audit before truncating its output.
 pub fn audit_with_health(
     path_str: &str,
@@ -585,13 +632,79 @@ pub fn audit_with_health(
     layers: &[String],
     gap_tol: Option<f64>,
 ) -> Result<(AuditOutcome, DrawingHealthReport), String> {
+    let ctx = audit_with_health_and_context(&AuditWithHealthOpts {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        bbox_filter,
+        layers,
+        gap_tol,
+    })?;
+    Ok((ctx.audit, ctx.health))
+}
+
+/// Run core topological audit + engineering health while sharing a single `InspectOutput`
+/// (and any request-scoped `NormalizedScene`) with downstream audit domain enrichers.
+pub(crate) fn audit_with_health_and_context(
+    opts: &AuditWithHealthOpts<'_>,
+) -> Result<AuditWithHealthContext, String> {
     let audit = crate::topology::audit_impl_opts_with_gap_tol(
-        path_str, layout_arg, auto_rotate, bbox_filter, layers, gap_tol,
+        opts.path_str,
+        opts.layout_arg,
+        opts.auto_rotate,
+        opts.bbox_filter,
+        opts.layers,
+        opts.gap_tol,
     )?;
-    let health = health_for_scope(
-        path_str, &audit.active_layout, auto_rotate, bbox_filter, layers, Some(&audit),
-    )?;
-    Ok((audit, health))
+    let include_occluded = !(opts.bbox_filter.is_none() && opts.layers.is_empty());
+    let scene = crate::doc_loader::request_cached_scene(
+        opts.path_str,
+        &audit.active_layout,
+        opts.auto_rotate,
+    );
+    let inspect = if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+        opts.path_str,
+        &audit.active_layout,
+        opts.auto_rotate,
+        include_occluded,
+    ) {
+        cached_ins
+    } else {
+        let ins = std::sync::Arc::new(if include_occluded {
+            crate::inspect_impl_with_opts(
+                opts.path_str,
+                &audit.active_layout,
+                opts.auto_rotate,
+                true,
+            )?
+        } else {
+            inspect_impl(opts.path_str, &audit.active_layout, opts.auto_rotate)?
+        });
+        crate::doc_loader::record_request_inspect(
+            opts.path_str,
+            &audit.active_layout,
+            opts.auto_rotate,
+            include_occluded,
+            &ins,
+        );
+        ins
+    };
+    let health = health_for_scope_with_precomputed(&HealthScopeOpts {
+        path_str: opts.path_str,
+        layout_arg: &audit.active_layout,
+        auto_rotate: opts.auto_rotate,
+        bbox_filter: opts.bbox_filter,
+        layers: opts.layers,
+        existing_audit: Some(&audit),
+        precomputed_inspect: Some(inspect.as_ref()),
+        precomputed_scene: scene.as_ref(),
+    })?;
+    Ok(AuditWithHealthContext {
+        audit,
+        health,
+        inspect: Some(inspect),
+        scene,
+    })
 }
 
 fn health_for_scope(
@@ -602,18 +715,65 @@ fn health_for_scope(
     layers: &[String],
     existing: Option<&AuditOutcome>,
 ) -> Result<DrawingHealthReport, String> {
-    let inspect = if bbox_filter.is_none() && layers.is_empty() {
-        inspect_impl(path_str, layout_arg, auto_rotate)?
+    health_for_scope_with_precomputed(&HealthScopeOpts {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        bbox_filter,
+        layers,
+        existing_audit: existing,
+        precomputed_inspect: None,
+        precomputed_scene: None,
+    })
+}
+
+pub(crate) fn health_for_scope_with_precomputed(
+    opts: &HealthScopeOpts<'_>,
+) -> Result<DrawingHealthReport, String> {
+    let path_str = opts.path_str;
+    let layout_arg = opts.layout_arg;
+    let auto_rotate = opts.auto_rotate;
+    let bbox_filter = opts.bbox_filter;
+    let layers = opts.layers;
+    let existing = opts.existing_audit;
+
+    let include_occluded = !(bbox_filter.is_none() && layers.is_empty());
+    let owned_inspect: std::sync::Arc<InspectOutput>;
+    let inspect: &InspectOutput = if let Some(ins) = opts.precomputed_inspect {
+        ins
+    } else if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        include_occluded,
+    ) {
+        owned_inspect = cached_ins;
+        &owned_inspect
     } else {
-        crate::inspect_impl_with_opts(path_str, layout_arg, auto_rotate, true)?
+        let ins = std::sync::Arc::new(if include_occluded {
+            crate::inspect_impl_with_opts(path_str, layout_arg, auto_rotate, true)?
+        } else {
+            inspect_impl(path_str, layout_arg, auto_rotate)?
+        });
+        crate::doc_loader::record_request_inspect(
+            path_str,
+            layout_arg,
+            auto_rotate,
+            include_occluded,
+            &ins,
+        );
+        owned_inspect = ins;
+        &owned_inspect
     };
+
     let p = Path::new(path_str);
-    let (doc, _probe, _) = load_cached_doc(p)?;
+    let cached = crate::load_cad_doc_cached(path_str)?;
+    let doc = &cached.doc;
     // Health only reads dimension anomalies and drawing regime, both determined
     // before gap repair. Preserve standalone health's best-effort fallback.
     let standalone = if existing.is_none() && inspect.visible_entities > 0 {
         crate::topology::audit_doc_filtered_with_source(
-            &doc,
+            doc,
             Some(p),
             layout_arg,
             auto_rotate,
@@ -626,7 +786,15 @@ fn health_for_scope(
         None
     };
     let audit = existing.or(standalone.as_ref()).filter(|_| inspect.visible_entities > 0);
-    let hygiene = collect_doc_hygiene_counts(&doc, p, layout_arg);
+
+    let request_scene = if opts.precomputed_scene.is_none() {
+        crate::doc_loader::request_cached_scene(path_str, layout_arg, auto_rotate)
+    } else {
+        None
+    };
+    let active_scene = opts.precomputed_scene.or(request_scene.as_ref());
+    let precomputed_missing_shx = active_scene.map(|s| s.missing_shx_fonts.as_slice());
+
     let nb = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     // Identity bbox covering the full drawing extents with no layer filter MUST produce
     // the exact same health report as unfiltered health (#5.12).
@@ -641,9 +809,16 @@ fn health_for_scope(
                 })
         });
     if (bbox_filter.is_none() && layers.is_empty()) || is_identity_bbox {
+        let hygiene = collect_doc_hygiene_counts(&DocHygieneOpts {
+            cached: cached.as_ref(),
+            host_path: p,
+            layout_arg,
+            kept_handles: None,
+            precomputed_missing_shx,
+        });
         return Ok(evaluate_health_from_inspect(
             path_str,
-            &inspect,
+            inspect,
             audit,
             &hygiene,
             layers,
@@ -696,36 +871,16 @@ fn health_for_scope(
             true
         })
         .count();
-    // Count zero-length entities strictly among surviving top-level layout entities
-    // (same predicate as `collect_doc_hygiene_counts`, never expanding block children).
-    let layer_states = build_layer_states(&doc);
-    let top_ents: Vec<&EntityType> = match resolve_active_layout(&doc, layout_arg, &layer_states) {
-        Ok((_name, _h, list, _summaries)) => list,
-        Err(_) => doc.entities().collect(),
-    };
-    let mut zero_len_filtered = 0usize;
-    for e in top_ents {
-        let h_hex = format!("{:X}", e.common().handle.value());
-        if !kept_handles.contains(&h_hex) {
-            continue;
-        }
-        match e {
-            EntityType::Line(ln) => {
-                if (ln.end.x - ln.start.x)
-                    .hypot(ln.end.y - ln.start.y)
-                    .hypot(ln.end.z - ln.start.z)
-                    < 1e-6
-                {
-                    zero_len_filtered += 1;
-                }
-            }
-            EntityType::Circle(c) if c.radius.abs() < 1e-6 => zero_len_filtered += 1,
-            EntityType::Arc(a) if a.radius.abs() < 1e-6 => zero_len_filtered += 1,
-            EntityType::LwPolyline(lp) if lp.vertices.len() < 2 => zero_len_filtered += 1,
-            EntityType::Polyline2D(p2) if p2.vertices.len() < 2 => zero_len_filtered += 1,
-            _ => {}
-        }
-    }
+    // Single-pass hygiene scan computing missing images, proxies, missing SHX fonts, and
+    // zero-length entities strictly among surviving top-level layout entities (#5.12).
+    let hygiene = collect_doc_hygiene_counts(&DocHygieneOpts {
+        cached: cached.as_ref(),
+        host_path: p,
+        layout_arg,
+        kept_handles: Some(&kept_handles),
+        precomputed_missing_shx,
+    });
+    let zero_len_filtered = hygiene.filtered_zero_length_count;
     let filtered_design_notes_empty = if inspect.design_notes.is_empty() {
         true
     } else if let Some(b) = nb {
@@ -760,12 +915,12 @@ fn health_for_scope(
         table_count,
         has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
         has_title_block: inspect.title_block.is_some(),
-        paper_title_block_layouts: paper_titles(&inspect),
+        paper_title_block_layouts: paper_titles(inspect),
         design_notes_empty: if nb.is_some() {
             filtered_design_notes_empty
                 && inspect.paper_layouts_summary.iter().all(|p| p.design_notes_count == 0)
         } else {
-            design_notes_missing(&inspect)
+            design_notes_missing(inspect)
         },
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),

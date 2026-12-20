@@ -43,6 +43,10 @@ pub struct DimensionGeometry {
     pub defpoint1: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defpoint2: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_vertex: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defpoint3: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dim_line_point: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,6 +61,8 @@ pub struct DimensionGeometry {
     pub override_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dimlfac: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graphics: Option<DimensionGraphics>,
 }
@@ -273,6 +279,27 @@ pub fn extract_dimension_geometry(
         ),
     };
 
+    let (raw_angle_vertex, raw_defpoint3) = match d {
+        Dimension::Angular2Ln(da2) => {
+            let def_p = if da2.definition_point != acadrust::types::Vector3::ZERO
+                || da2.base.definition_point == acadrust::types::Vector3::ZERO
+            {
+                da2.definition_point
+            } else {
+                da2.base.definition_point
+            };
+            (
+                Some((da2.angle_vertex.x, da2.angle_vertex.y)),
+                Some((def_p.x, def_p.y)),
+            )
+        }
+        Dimension::Angular3Pt(da3) => (Some((da3.angle_vertex.x, da3.angle_vertex.y)), None),
+        _ => (None, None),
+    };
+    let style_name = {
+        let trimmed = base.style_name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
     let text_middle_point =
         dimension_text_middle_wcs(base).and_then(|(mw_x, mw_y)| xform_pt(mw_x, mw_y));
     let resolved_dimlfac = if is_angular {
@@ -291,6 +318,8 @@ pub fn extract_dimension_geometry(
         dimension_type,
         defpoint1: raw_p1.and_then(|(vx, vy)| xform_pt(vx, vy)),
         defpoint2: raw_p2.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        angle_vertex: raw_angle_vertex.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        defpoint3: raw_defpoint3.and_then(|(vx, vy)| xform_pt(vx, vy)),
         dim_line_point: raw_lp.and_then(|(vx, vy)| xform_pt(vx, vy)),
         text_middle_point,
         direction,
@@ -298,6 +327,7 @@ pub fn extract_dimension_geometry(
         measured_cad: measured_cad.is_finite().then_some(measured_cad),
         override_text: override_text.filter(|s| !s.is_empty()),
         dimlfac: resolved_dimlfac,
+        style_name,
         graphics,
     }
 }
@@ -417,7 +447,7 @@ fn extract_dimension_graphics(
 mod tests {
     use super::*;
     use acadrust::entities::{
-        DimensionAngular2Ln, DimensionLinear, DimensionType, Line, Solid,
+        DimensionAngular2Ln, DimensionAngular3Pt, DimensionLinear, DimensionType, Line, Solid,
     };
     use acadrust::tables::{BlockRecord, DimStyle};
     use acadrust::types::Vector3;
@@ -516,11 +546,14 @@ mod tests {
         assert_eq!(g.lines.len(), 1);
         assert_eq!(g.solids.len(), 1);
 
-        let ang = Dimension::Angular2Ln(DimensionAngular2Ln::new(
-            Vector3::new(0.0, 0.0, 0.0),
-            Vector3::new(10.0, 0.0, 0.0),
-            Vector3::new(0.0, 10.0, 0.0),
-        ));
+        let mut ang2 = DimensionAngular2Ln::new(
+            Vector3::new(1.0, 2.0, 0.0),
+            Vector3::new(10.0, 2.0, 0.0),
+            Vector3::new(1.0, 12.0, 0.0),
+        );
+        ang2.definition_point = Vector3::new(1.0, 15.0, 0.0);
+        ang2.base.style_name = "ISO-25".to_string();
+        let ang = Dimension::Angular2Ln(ang2);
         let ang_geom = extract_dimension_geometry(
             &doc,
             &ang,
@@ -533,5 +566,28 @@ mod tests {
         assert_eq!(ang_geom.dimension_type, "angular_2ln");
         assert_eq!(ang_geom.dimlfac, None);
         assert_eq!(ang_geom.angle_deg, Some(90.0));
+        assert_eq!(ang_geom.angle_vertex, Some([1.0, 2.0]));
+        assert_eq!(ang_geom.defpoint3, Some([1.0, 15.0]));
+        assert_eq!(ang_geom.style_name.as_deref(), Some("ISO-25"));
+
+        let mut ang3 = DimensionAngular3Pt::new(
+            Vector3::new(3.0, 4.0, 0.0),
+            Vector3::new(13.0, 4.0, 0.0),
+            Vector3::new(3.0, 14.0, 0.0),
+        );
+        ang3.base.style_name = "Standard".to_string();
+        let ang3_geom = extract_dimension_geometry(
+            &doc,
+            &Dimension::Angular3Pt(ang3),
+            90.0,
+            None,
+            false,
+            |x, y| Some([x + 10.0, y - 4.0]),
+            |_, _| None,
+        );
+        assert_eq!(ang3_geom.dimension_type, "angular_3pt");
+        assert_eq!(ang3_geom.angle_vertex, Some([13.0, 0.0]));
+        assert_eq!(ang3_geom.defpoint3, None);
+        assert_eq!(ang3_geom.style_name.as_deref(), Some("Standard"));
     }
 }

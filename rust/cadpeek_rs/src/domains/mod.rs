@@ -601,12 +601,13 @@ pub fn compute_audit_domain_payload(
     match domain_norm {
         "aec" => {
             let path = Path::new(file);
-            let (doc, _, _) = load_cached_doc(path)?;
+            let cached_doc = crate::load_cad_doc_cached(file)?;
+            let doc = &cached_doc.doc;
             // Build TArch report and AxisGrid once per audit call, sharing them across
             // cross_check_schedule, virtual rooms, and optional --with-axes attachment.
-            let decoded_tarch = tarch::decode_tarch_entities(&doc);
+            let decoded_tarch = tarch::decode_tarch_entities(doc);
             let unfiltered_grid = aec::extract_axis_grid_with_doc(
-                &doc,
+                doc,
                 path,
                 layout,
                 auto_rotate,
@@ -765,11 +766,50 @@ pub fn compute_audit_domain_payload(
                 }
             }
 
-            let cached_scene =
-                crate::scene_ir::load_or_build_scene_with_rotate(file, layout, auto_rotate).ok();
-            let cached_inspect = crate::inspect_impl(file, layout, auto_rotate).ok();
-            let excluded_table_bboxes = cached_inspect
-                .as_ref()
+            let owned_scene: Option<std::sync::Arc<crate::scene_ir::NormalizedScene>> =
+                if filter.precomputed_scene.is_some() {
+                    None
+                } else if let Some(sc) =
+                    crate::doc_loader::request_cached_scene(file, layout, auto_rotate)
+                {
+                    Some(sc)
+                } else {
+                    crate::scene_ir::load_or_build_scene_with_rotate(file, layout, auto_rotate)
+                        .ok()
+                        .inspect(|sc| {
+                            crate::doc_loader::record_request_scene(file, layout, auto_rotate, sc);
+                        })
+                };
+            let shared_scene: Option<&crate::scene_ir::NormalizedScene> = filter
+                .precomputed_scene
+                .map(std::sync::Arc::as_ref)
+                .or(owned_scene.as_deref());
+
+            let owned_inspect: Option<std::sync::Arc<crate::InspectOutput>> =
+                if filter.precomputed_inspect.is_some() {
+                    None
+                } else if let Some(ins) =
+                    crate::doc_loader::request_cached_inspect(file, layout, auto_rotate, false)
+                {
+                    Some(ins)
+                } else {
+                    crate::inspect_impl(file, layout, auto_rotate).ok().map(|ins| {
+                        let arc = std::sync::Arc::new(ins);
+                        crate::doc_loader::record_request_inspect(
+                            file,
+                            layout,
+                            auto_rotate,
+                            false,
+                            &arc,
+                        );
+                        arc
+                    })
+                };
+            let shared_inspect: Option<&crate::InspectOutput> = filter
+                .precomputed_inspect
+                .or(owned_inspect.as_deref());
+
+            let excluded_table_bboxes = shared_inspect
                 .map(|ins| {
                     room_reconcile::collect_excluded_table_bboxes(
                         &ins.native_tables,
@@ -780,12 +820,12 @@ pub fn compute_audit_domain_payload(
                 .unwrap_or_default();
 
             let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_context(
-                &doc,
+                doc,
                 file,
                 layout,
                 auto_rotate,
                 &aec_rooms::RoomExtractContext {
-                    scene: cached_scene.as_deref(),
+                    scene: shared_scene,
                     axis_grid: Some(&grid),
                     excluded_table_bboxes: &excluded_table_bboxes,
                     selected: &layer_set,
@@ -861,7 +901,7 @@ pub fn compute_audit_domain_payload(
                 .filter(|w| w.is_finite() && *w > 0.0)
                 .reduce(f64::min);
             let virtual_rooms_count = vrooms_vec.len();
-            let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
+            let rec = match (shared_inspect, shared_scene) {
                 (Some(ins), Some(sc)) => {
                     let block_pts: Vec<room_reconcile::PlanBlockPoint<'_>> = sc
                         .block_instances
@@ -982,11 +1022,14 @@ pub fn enrich_audit_json_with_domain_filtered(
     Ok(())
 }
 
-/// Optional filter & explicit rule-pack bundle for domain-enriched audits.
+/// Optional filter, explicit rule-pack, and precomputed IR bundle for domain-enriched audits.
+#[derive(Default)]
 pub struct DomainAuditFilter<'a> {
     pub bbox_filter: Option<[f64; 4]>,
     pub layers: &'a [String],
     pub pack: Option<&'a cad_plugin_api::RulePack>,
+    pub precomputed_inspect: Option<&'a crate::InspectOutput>,
+    pub precomputed_scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
 }
 
 /// Same as [`enrich_audit_json_with_domain_filtered`], additionally returning the unfiltered
@@ -1011,6 +1054,8 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
             bbox_filter,
             layers,
             pack: None,
+            precomputed_inspect: None,
+            precomputed_scene: None,
         },
     )
 }

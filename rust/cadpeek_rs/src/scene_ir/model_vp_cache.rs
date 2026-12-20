@@ -975,6 +975,7 @@ pub(crate) struct CachedViewportModelSnapshot {
     pub(crate) entities: Vec<SceneEntity>,
     pub(crate) block_instances: Vec<BlockInstanceRow>,
     pub(crate) dim_samples: Vec<crate::DimScaleSample>,
+    pub(crate) ole_frames: Vec<OleFrameRef>,
     /// True when pure translation `(s == 1.0)` is 100% exact (`!has_spline_map`).
     pub(crate) can_translate_exact: bool,
     /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
@@ -1134,6 +1135,14 @@ pub(crate) fn transform_scene_entity_similarity(
                 p[0] = p[0] * s + tx;
                 p[1] = p[1] * s + ty;
             }
+            if let Some(ref mut p) = dim.angle_vertex {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.defpoint3 {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
             if let Some(ref mut p) = dim.dim_line_point {
                 p[0] = p[0] * s + tx;
                 p[1] = p[1] * s + ty;
@@ -1219,14 +1228,12 @@ pub(crate) fn transform_scene_entity_similarity(
 ///
 /// Returns `true` if materialized from cache, or `false` if the target viewport requires a
 /// direct walk fallback (e.g. cross-scale snapshot containing a `Dimension` or `Spline`).
-pub(crate) fn try_materialize_from_snapshot(
+pub(super) fn try_materialize_from_snapshot(
     snap: &CachedViewportModelSnapshot,
     vp_mat: &Mat4,
     vp_box: [f64; 4],
     vp_space: &str,
-    dst_entities: &mut Vec<SceneEntity>,
-    dst_blocks: &mut Vec<BlockInstanceRow>,
-    dst_dims: &mut Vec<crate::DimScaleSample>,
+    ctx: &mut BuildCtx<'_>,
 ) -> bool {
     let Some((s, tx, ty, is_pure_translation)) =
         relative_similarity_2d(snap.origin_scale, snap.origin_tx, snap.origin_ty, vp_mat)
@@ -1245,7 +1252,8 @@ pub(crate) fn try_materialize_from_snapshot(
         if !boxes_intersect(shifted_bb, vp_box) {
             continue;
         }
-        dst_entities.push(transform_scene_entity_similarity(ent, s, tx, ty, vp_space));
+        ctx.entities
+            .push(transform_scene_entity_similarity(ent, s, tx, ty, vp_space));
     }
     let mut def_remap: HashMap<usize, Arc<InsertFields>> = HashMap::new();
     for blk in &snap.block_instances {
@@ -1270,7 +1278,7 @@ pub(crate) fn try_materialize_from_snapshot(
                 })
             })
             .clone();
-        dst_blocks.push(BlockInstanceRow {
+        ctx.block_instances.push(BlockInstanceRow {
             source_document_id: blk.source_document_id,
             referenced_document_id: blk.referenced_document_id,
             insert_handle_path: Arc::clone(&blk.insert_handle_path),
@@ -1291,11 +1299,27 @@ pub(crate) fn try_materialize_from_snapshot(
         if !boxes_intersect(shifted_bb, vp_box) {
             continue;
         }
-        dst_dims.push(crate::DimScaleSample {
+        ctx.dim_samples.push(crate::DimScaleSample {
             bbox: shifted_bb,
             dimlfac: sample.dimlfac,
             dimpost_unit_to_m: sample.dimpost_unit_to_m,
             explicit_m_per_cad: sample.explicit_m_per_cad,
+        });
+    }
+    for ole in &snap.ole_frames {
+        let shifted_bb = scale_shift_bbox(ole.bbox, s, tx, ty);
+        if !boxes_intersect(shifted_bb, vp_box) {
+            continue;
+        }
+        ctx.ole_frames.push(OleFrameRef {
+            source_document_id: ole.source_document_id,
+            handle: ole.handle,
+            handle_hex: ole.handle_hex.clone(),
+            layer: ole.layer.clone(),
+            space: vp_space.to_string(),
+            insert_handle_path: Arc::clone(&ole.insert_handle_path),
+            bbox: shifted_bb,
+            source_application: ole.source_application.clone(),
         });
     }
     true
@@ -1345,6 +1369,7 @@ struct SavedXrefCtx<'a> {
     source_document_id: usize,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
+    layer_states: &'a HashMap<String, crate::LayerState>,
     xclip: &'a XClipIndex,
     sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
     style_fonts: &'a HashMap<String, String>,
@@ -1453,6 +1478,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 Arc::clone(&prep.xref.decode_ctx),
             ),
             layers: std::mem::replace(&mut self.ctx.layers, &prep.layers),
+            layer_states: std::mem::replace(&mut self.ctx.layer_states, &prep.layer_states),
             xclip: std::mem::replace(&mut self.ctx.xclip, &prep.xclip),
             sort_index: std::mem::replace(&mut self.ctx.sort_index, &prep.sort_index),
             style_fonts: std::mem::replace(&mut self.ctx.style_fonts, &prep.style_fonts),
@@ -1480,6 +1506,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.ctx.doc = saved.doc;
         self.ctx.source_document_id = saved.source_document_id;
         self.ctx.layers = saved.layers;
+        self.ctx.layer_states = saved.layer_states;
         self.ctx.xclip = saved.xclip;
         self.ctx.sort_index = saved.sort_index;
         self.ctx.style_fonts = saved.style_fonts;
@@ -1632,12 +1659,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             self.ctx.parent_nonplot = !self.ctx.layers.is_plottable(&a_layer);
         }
         let prev_ec = self.ctx.current_entity_color;
-        let prev_lw = self.ctx.current_entity_lineweight_mm;
-        let prev_lt = self.ctx.current_entity_linetype.take();
         self.ctx.current_entity_color = visit.color;
-        let (lw_mm, lt_arc) = resolve_entity_line_style(self.ctx.doc, &att.common, &a_layer);
-        self.ctx.current_entity_lineweight_mm = lw_mm;
-        self.ctx.current_entity_linetype = lt_arc;
+        let (lw_mm, lt) = self.ctx.resolve_entity_line_style(&att.common, &a_layer);
+        let prev_lw = std::mem::replace(&mut self.ctx.current_entity_lineweight_mm, lw_mm);
+        let prev_lt = std::mem::replace(&mut self.ctx.current_entity_linetype, lt);
+        let prev_inh = std::mem::replace(
+            &mut self.ctx.current_entity_inherited_parent_layer,
+            att_inherited,
+        );
         let ah = att.common.handle.value();
         let block_path = Arc::clone(self.current_block_path());
         let att_leaf = LeafVisitCtx {
@@ -1657,9 +1686,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             self.ctx
                 .skipped(ah, "ATTRIB", visit.space, "empty_text_or_invalid_anchor");
         }
-        self.ctx.current_entity_color = prev_ec;
-        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_inherited_parent_layer = prev_inh;
         self.ctx.current_entity_linetype = prev_lt;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_color = prev_ec;
         self.ctx.parent_nonplot = prev_np;
     }
 
@@ -1735,12 +1765,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             !self.ctx.layers.is_plottable(&eff_layer)
         };
         let prev_ec = self.ctx.current_entity_color;
-        let prev_lw = self.ctx.current_entity_lineweight_mm;
-        let prev_lt = self.ctx.current_entity_linetype.take();
         self.ctx.current_entity_color = visit.color;
-        let (lw_mm, lt_arc) = resolve_entity_line_style(self.ctx.doc, e.common(), &eff_layer);
-        self.ctx.current_entity_lineweight_mm = lw_mm;
-        self.ctx.current_entity_linetype = lt_arc;
+        let (lw_mm, lt) = self.ctx.resolve_entity_line_style(e.common(), &eff_layer);
+        let prev_lw = std::mem::replace(&mut self.ctx.current_entity_lineweight_mm, lw_mm);
+        let prev_lt = std::mem::replace(&mut self.ctx.current_entity_linetype, lt);
+        let prev_inh = std::mem::replace(
+            &mut self.ctx.current_entity_inherited_parent_layer,
+            visit.inherited_parent_layer,
+        );
 
         let handle = e.common().handle.value();
         let handle_hex = format!("{handle:X}");
@@ -1761,9 +1793,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         };
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
         self.ctx.parent_nonplot = prev_nonplot;
-        self.ctx.current_entity_color = prev_ec;
-        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_inherited_parent_layer = prev_inh;
         self.ctx.current_entity_linetype = prev_lt;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_color = prev_ec;
 
         if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
             let reason = match e {
@@ -1898,6 +1931,7 @@ pub(super) struct ViewportFinalizeSpec<'a> {
     pub(super) before_len: usize,
     pub(super) before_blk_len: usize,
     pub(super) before_dim_len: usize,
+    pub(super) before_ole_len: usize,
 }
 
 pub(super) fn finalize_viewport_suffix(
@@ -1938,6 +1972,9 @@ pub(super) fn finalize_viewport_suffix(
         .for_each(drop);
     ctx.dim_samples
         .extract_if(spec.before_dim_len.., |sample| !visible(sample.bbox))
+        .for_each(drop);
+    ctx.ole_frames
+        .extract_if(spec.before_ole_len.., |ole| !visible(ole.bbox))
         .for_each(drop);
     let vp_rect_contour: [[f64; 2]; 4] = [
         [vp_box[0], vp_box[1]],

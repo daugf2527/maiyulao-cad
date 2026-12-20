@@ -171,6 +171,9 @@ pub struct SceneEntity {
     pub lineweight_mm: Option<f64>,
     /// Effective CAD linetype name (resolved through ByLayer; `None` when Continuous/unspecified).
     pub linetype: Option<Arc<str>>,
+    /// True when this entity originated on layer `"0"` and inherited its parent `INSERT` layer.
+    /// Not serialized.
+    pub inherited_parent_layer: bool,
     pub space: String,
     pub block_path: Arc<[String]>,
     /// Chain of INSERT instance handles from outermost to innermost (with `[row,col]` for MINSERT
@@ -182,6 +185,10 @@ pub struct SceneEntity {
     pub contributors: Option<Box<Vec<TextContributor>>>,
     pub bbox: [f64; 4],
     pub text: Option<String>,
+    /// On-demand raw unstripped text preserved only for `TOLERANCE` entities and formatted
+    /// `MTEXT` / `ProxyText` containing control codes (`{\`, `\S`, `%%`, `^J`) that differ from
+    /// display `text`. `None` for ordinary entities; not serialized.
+    pub raw_text: Option<Box<str>>,
     pub points: Vec<[f64; 2]>,
     pub hatch_paths: Option<Box<HatchPaths>>,
     pub hatch: Option<Box<crate::entity_geom::hatch::HatchGeometry>>,
@@ -994,6 +1001,100 @@ pub(super) struct XrefIssue {
     pub(super) first_insert_handle_path: Vec<String>,
 }
 
+/// Lightweight spatial index entry for a visible `OLE2FRAME` entity (without copying
+/// binary OLE compound-file payload into the scene IR).
+#[derive(Debug, Clone)]
+pub struct OleFrameRef {
+    pub source_document_id: usize,
+    pub handle: u64,
+    pub handle_hex: String,
+    pub layer: String,
+    pub space: String,
+    pub insert_handle_path: Arc<[String]>,
+    pub bbox: [f64; 4],
+    pub source_application: Option<String>,
+}
+
+/// Pure format-level diagnostic metadata collected once during scene construction
+/// (domain-agnostic, zero-lexicon).
+#[derive(Debug, Clone, Default)]
+pub struct DocDiagnosticMeta {
+    pub code_page: Option<String>,
+    pub is_legacy_r14: bool,
+    pub custom_classes: Vec<String>,
+    pub underlay_paths: Vec<String>,
+    pub r14_high_byte_suspicion: bool,
+}
+
+impl DocDiagnosticMeta {
+    pub(super) fn from_doc(doc: &CadDocument, ents: &[&EntityType]) -> Self {
+        let code_page = {
+            let cp = doc.header.code_page.trim();
+            (!cp.is_empty()).then(|| cp.to_string())
+        };
+        let is_legacy_r14 = matches!(
+            doc.version,
+            acadrust::DxfVersion::AC1009
+                | acadrust::DxfVersion::AC1012
+                | acadrust::DxfVersion::AC1014
+        );
+        let mut custom_classes: Vec<String> = Vec::new();
+        for cls in doc.classes.iter() {
+            let name = cls.dxf_name.trim();
+            if !name.is_empty() && !custom_classes.iter().any(|existing| existing == name) {
+                custom_classes.push(name.to_string());
+            }
+        }
+        let mut underlay_paths: Vec<String> = Vec::new();
+        for obj in doc.objects.values() {
+            if let ObjectType::UnderlayDefinition(def) = obj {
+                let raw = def.file_path.trim();
+                if !raw.is_empty() && !underlay_paths.iter().any(|existing| existing == raw) {
+                    underlay_paths.push(raw.to_string());
+                }
+            }
+        }
+        underlay_paths.sort();
+
+        let is_legacy_cp = is_legacy_r14
+            || code_page.as_deref().is_some_and(|cp| {
+                let up = cp.to_ascii_uppercase();
+                up.contains("1252") || up.contains("8859")
+            });
+        let r14_high_byte_suspicion = if is_legacy_cp {
+            let mut hits = 0usize;
+            for &ent in ents.iter().take(2000) {
+                let raw_txt: Option<&str> = match ent {
+                    EntityType::Text(t) => Some(t.value.as_str()),
+                    EntityType::MText(m) => Some(m.value.as_str()),
+                    _ => None,
+                };
+                if let Some(s) = raw_txt {
+                    if s.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c))
+                        && !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                    {
+                        hits += 1;
+                        if hits >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            hits >= 2
+        } else {
+            false
+        };
+
+        Self {
+            code_page,
+            is_legacy_r14,
+            custom_classes,
+            underlay_paths,
+            r14_high_byte_suspicion,
+        }
+    }
+}
+
 pub struct NormalizedScene {
     pub path: String,
     // Bound to the loaded drawing and its tracked XREFs before publishing the scene.
@@ -1006,6 +1107,10 @@ pub struct NormalizedScene {
     pub missing_shx_fonts: Vec<String>,
     pub entities: Vec<SceneEntity>,
     pub block_instances: Vec<BlockInstanceRow>,
+    /// Lightweight spatial index of visible `OLE2FRAME` entities (zero binary payload copy).
+    pub ole_frames: Vec<OleFrameRef>,
+    /// Format-level diagnostic metadata collected once during scene construction.
+    pub doc_meta: DocDiagnosticMeta,
     // Only placed model clips. Descendants reuse their ancestors via INSERT path prefixes.
     pub(super) model_clips: BTreeMap<Arc<[String]>, ActiveClip>,
     pub entity_rtree: cad_kernel::canonical_scene::EntityIndex,

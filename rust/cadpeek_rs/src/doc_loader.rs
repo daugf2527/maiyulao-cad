@@ -1401,7 +1401,16 @@ pub struct CachedCadDoc {
     pub doc: Arc<CadDocument>,
     pub probe: ProbeInfo,
     pub decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
+    pub layer_states: Arc<HashMap<String, LayerState>>,
     pub(crate) _mem_lease: Arc<crate::memory_budget::Lease>,
+}
+
+impl CachedCadDoc {
+    /// Shared case-insensitive layer-state table built once per loaded document.
+    #[inline]
+    pub fn layer_states(&self) -> &HashMap<String, LayerState> {
+        self.layer_states.as_ref()
+    }
 }
 
 pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
@@ -1589,6 +1598,8 @@ struct RequestSnapshot {
     /// Host version given by a caller that parses the drawing itself, bypassing the cache.
     version: Option<FileVersion>,
     identity: Option<RequestIdentity>,
+    inspect_cache: HashMap<(String, bool, bool), Arc<InspectOutput>>,
+    scene_cache: HashMap<(String, bool), Arc<scene_ir::NormalizedScene>>,
 }
 
 struct RequestIdentity {
@@ -1624,6 +1635,8 @@ fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnO
         loaded: None,
         version,
         identity: None,
+        inspect_cache: HashMap::new(),
+        scene_cache: HashMap::new(),
     })));
     run()
 }
@@ -1717,6 +1730,98 @@ pub(crate) fn request_identity_pending(path_str: &str) -> bool {
     })
 }
 
+#[inline]
+fn normalize_request_layout_key(layout: &str) -> String {
+    let trimmed = layout.trim();
+    if trimmed.is_empty() {
+        "auto".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Borrow a request-scoped `InspectOutput` already computed for `(path_str, layout, auto_rotate,
+/// include_occluded)` within the active `with_request_snapshot` scope.
+pub(crate) fn request_cached_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Option<Arc<InspectOutput>> {
+    let key = (
+        normalize_request_layout_key(layout),
+        auto_rotate,
+        include_occluded,
+    );
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|s| s.path == path_str)
+            .and_then(|s| s.inspect_cache.get(&key).map(Arc::clone))
+    })
+}
+
+/// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
+/// the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+    inspect: &Arc<InspectOutput>,
+) {
+    let req_key = (
+        normalize_request_layout_key(layout),
+        auto_rotate,
+        include_occluded,
+    );
+    let active_key = (
+        normalize_request_layout_key(&inspect.active_layout),
+        auto_rotate,
+        include_occluded,
+    );
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
+            snapshot.inspect_cache.insert(req_key, Arc::clone(inspect));
+            snapshot
+                .inspect_cache
+                .insert(active_key, Arc::clone(inspect));
+        }
+    });
+}
+
+/// Borrow a request-scoped `NormalizedScene` already built for `(path_str, layout, auto_rotate)`
+/// within the active `with_request_snapshot` scope.
+pub(crate) fn request_cached_scene(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<scene_ir::NormalizedScene>> {
+    let key = (normalize_request_layout_key(layout), auto_rotate);
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|s| s.path == path_str)
+            .and_then(|s| s.scene_cache.get(&key).map(Arc::clone))
+    })
+}
+
+/// Record a built `NormalizedScene` in the active `with_request_snapshot` scope under both
+/// the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_scene(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    scene: &Arc<scene_ir::NormalizedScene>,
+) {
+    let req_key = (normalize_request_layout_key(layout), auto_rotate);
+    let active_key = (normalize_request_layout_key(&scene.active_layout), auto_rotate);
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
+            snapshot.scene_cache.insert(req_key, Arc::clone(scene));
+            snapshot.scene_cache.insert(active_key, Arc::clone(scene));
+        }
+    });
+}
+
 pub(crate) fn load_versioned_doc(
     path_str: &str,
     known: Option<FileVersion>,
@@ -1793,10 +1898,12 @@ fn load_versioned_doc_inner(
                 crate::memory_budget::reserve_typed("expanded scene workspace", ws_bytes)?;
         }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
+        let layer_states = Arc::new(build_layer_states(&doc));
         let cached = Arc::new(CachedCadDoc {
             doc: Arc::new(doc),
             probe,
             decode_ctx,
+            layer_states,
             _mem_lease: mem_lease,
         });
         let evicted = {

@@ -177,36 +177,6 @@ impl<'a> PreparedSceneXref<'a> {
     }
 }
 
-/// Resolve effective entity physical lineweight (mm) and non-continuous linetype name,
-/// falling back to the effective layer's ByLayer properties when unspecified on the entity.
-pub(super) fn resolve_entity_line_style(
-    doc: &CadDocument,
-    common: &EntityCommon,
-    eff_layer: &str,
-) -> (Option<f64>, Option<Arc<str>>) {
-    let layer_rec = doc.layers.get(eff_layer);
-    let lw_mm = common
-        .line_weight
-        .millimeters()
-        .or_else(|| layer_rec.and_then(|l| l.line_weight.millimeters()));
-    let raw_lt = common.linetype.trim();
-    let eff_lt = if raw_lt.is_empty() || raw_lt.eq_ignore_ascii_case("bylayer") {
-        layer_rec.map(|l| l.line_type.trim()).unwrap_or("")
-    } else {
-        raw_lt
-    };
-    let linetype = if eff_lt.is_empty()
-        || eff_lt.eq_ignore_ascii_case("continuous")
-        || eff_lt.eq_ignore_ascii_case("bylayer")
-        || eff_lt.eq_ignore_ascii_case("byblock")
-    {
-        None
-    } else {
-        Some(Arc::<str>::from(eff_lt))
-    };
-    (lw_mm, linetype)
-}
-
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
     native_space: &'a str,
@@ -217,10 +187,13 @@ struct BuildCtx<'a> {
     surfaces: &'a mut crate::rich_ir::explode_bridge::SurfaceCache,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
+    layer_states: &'a HashMap<String, crate::LayerState>,
+    linetype_intern: HashMap<String, Arc<str>>,
     parent_nonplot: bool,
     current_entity_color: (u16, Option<[u8; 3]>),
     current_entity_lineweight_mm: Option<f64>,
     current_entity_linetype: Option<Arc<str>>,
+    current_entity_inherited_parent_layer: bool,
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
     sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
@@ -233,6 +206,7 @@ struct BuildCtx<'a> {
     anno_active_scale_name: String,
     entities: Vec<SceneEntity>,
     block_instances: Vec<BlockInstanceRow>,
+    ole_frames: Vec<OleFrameRef>,
     insert_handle_stack: Arc<[String]>,
     truncated: bool,
     depth_truncated_count: usize,
@@ -308,6 +282,9 @@ impl<'a> BuildCtx<'a> {
         if ent.linetype.is_none() {
             ent.linetype = self.current_entity_linetype.clone();
         }
+        if !ent.inherited_parent_layer {
+            ent.inherited_parent_layer = self.current_entity_inherited_parent_layer;
+        }
         if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
             ent.insert_handle_path = self.insert_handle_stack.clone();
         }
@@ -355,6 +332,7 @@ impl<'a> BuildCtx<'a> {
             | EntityType::Body(_)
             | EntityType::MLine(_) => self.visit_exploded_3d_or_mline(e, leaf),
             EntityType::Tolerance(tol) => self.visit_tolerance(tol, leaf),
+            EntityType::Ole2Frame(ole) => self.visit_ole2frame(ole, e, leaf),
             EntityType::Unknown(_) | EntityType::Extended(_) => self.visit_custom_or_proxy(e, leaf),
             _ => self.visit_fallback_bbox(e, leaf),
         }
@@ -757,6 +735,7 @@ struct SceneIrWalkHooks<'a, 'b> {
     root_doc: &'a CadDocument,
     root_decode_ctx: &'b Arc<crate::decode_ctx::DocDecodeCtx>,
     root_layers: &'a LayerTable,
+    root_layer_states: &'a HashMap<String, crate::LayerState>,
     root_xclip: &'a XClipIndex,
     root_sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
     root_style_fonts: &'a HashMap<String, String>,
@@ -882,10 +861,13 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
                 .map(|p| Arc::clone(&p.xref.decode_ctx))
                 .unwrap_or_else(|| Arc::clone(self.root_decode_ctx)),
             layers: cur.map(|p| &p.layers).unwrap_or(self.root_layers),
+            layer_states: cur.map(|p| &p.layer_states).unwrap_or(self.root_layer_states),
+            linetype_intern: HashMap::new(),
             parent_nonplot: false,
             current_entity_color: (7, None),
             current_entity_lineweight_mm: None,
             current_entity_linetype: None,
+            current_entity_inherited_parent_layer: false,
             xclip: cur.map(|p| &p.xclip).unwrap_or(self.root_xclip),
             model_clips: &mut probe_clips,
             sort_index: cur.map(|p| &p.sort_index).unwrap_or(self.root_sort_index),
@@ -897,6 +879,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             anno_active_scale_name: String::new(),
             entities: Vec::new(),
             block_instances: Vec::new(),
+            ole_frames: Vec::new(),
             insert_handle_stack: Arc::default(),
             truncated: false,
             depth_truncated_count: 0,
@@ -1341,6 +1324,7 @@ fn build_scene_with_diagnostics(
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
     let (raw_layout, br_h, ents, _summaries) =
         crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
+    let doc_meta = DocDiagnosticMeta::from_doc(doc, &ents);
     let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
 
     let units = resolve_space_units(doc, &raw_layout);
@@ -1401,10 +1385,13 @@ fn build_scene_with_diagnostics(
         surfaces: &mut surfaces,
         decode_ctx: Arc::clone(&decode_ctx),
         layers: &layers,
+        layer_states: &canonical_layer_states,
+        linetype_intern: HashMap::new(),
         parent_nonplot: false,
         current_entity_color: (7, None),
         current_entity_lineweight_mm: None,
         current_entity_linetype: None,
+        current_entity_inherited_parent_layer: false,
         xclip: &xclip,
         sort_index: &sort_index,
         style_fonts: &style_fonts,
@@ -1415,6 +1402,7 @@ fn build_scene_with_diagnostics(
         anno_active_scale_name: root_anno_scale.clone(),
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
+        ole_frames: Vec::new(),
         insert_handle_stack: Arc::default(),
         truncated: false,
         depth_truncated_count: 0,
@@ -1462,6 +1450,7 @@ fn build_scene_with_diagnostics(
             root_doc: doc,
             root_decode_ctx: &decode_ctx,
             root_layers: &layers,
+            root_layer_states: &canonical_layer_states,
             root_xclip: &xclip,
             root_sort_index: &sort_index,
             root_style_fonts: &style_fonts,
@@ -1596,6 +1585,7 @@ fn build_scene_with_diagnostics(
                         let before_len = ctx.entities.len();
                         let before_blk_len = ctx.block_instances.len();
                         let before_dim_len = ctx.dim_samples.len();
+                        let before_ole_len = ctx.ole_frames.len();
 
                         let shared_sig = pvp
                             .sig
@@ -1632,6 +1622,7 @@ fn build_scene_with_diagnostics(
                                     root_doc: doc,
                                     root_decode_ctx: &decode_ctx,
                                     root_layers: &layers,
+                                    root_layer_states: &canonical_layer_states,
                                     root_xclip: &xclip,
                                     root_sort_index: &sort_index,
                                     root_style_fonts: &style_fonts,
@@ -1673,6 +1664,7 @@ fn build_scene_with_diagnostics(
                                 let snap_entities = ctx.entities.split_off(before_len);
                                 let snap_blocks = ctx.block_instances.split_off(before_blk_len);
                                 let snap_dims = ctx.dim_samples.split_off(before_dim_len);
+                                let snap_ole_frames = ctx.ole_frames.split_off(before_ole_len);
                                 let has_spline = snap_entities.iter().any(|e| e.spline_map.is_some());
                                 let has_dim_or_exploded = snap_entities.iter().any(|e| {
                                     e.dimension.is_some()
@@ -1687,6 +1679,7 @@ fn build_scene_with_diagnostics(
                                         entities: snap_entities,
                                         block_instances: snap_blocks,
                                         dim_samples: snap_dims,
+                                        ole_frames: snap_ole_frames,
                                         can_translate_exact: !has_spline,
                                         can_uniform_scale_exact: !has_spline && !has_dim_or_exploded,
                                     },
@@ -1698,9 +1691,7 @@ fn build_scene_with_diagnostics(
                                     &pvp.vp_mat,
                                     vp_box,
                                     &pvp.vp_space,
-                                    &mut ctx.entities,
-                                    &mut ctx.block_instances,
-                                    &mut ctx.dim_samples,
+                                    &mut ctx,
                                 );
                             }
                         }
@@ -1715,6 +1706,7 @@ fn build_scene_with_diagnostics(
                                 root_doc: doc,
                                 root_decode_ctx: &decode_ctx,
                                 root_layers: &layers,
+                                root_layer_states: &canonical_layer_states,
                                 root_xclip: &xclip,
                                 root_sort_index: &sort_index,
                                 root_style_fonts: &style_fonts,
@@ -1765,6 +1757,7 @@ fn build_scene_with_diagnostics(
                                 before_len,
                                 before_blk_len,
                                 before_dim_len,
+                                before_ole_len,
                             },
                         );
                     }
@@ -1784,6 +1777,7 @@ fn build_scene_with_diagnostics(
                 root_doc: doc,
                 root_decode_ctx: &decode_ctx,
                 root_layers: &layers,
+                root_layer_states: &canonical_layer_states,
                 root_xclip: &xclip,
                 root_sort_index: &sort_index,
                 root_style_fonts: &style_fonts,
@@ -1827,6 +1821,7 @@ fn build_scene_with_diagnostics(
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);
     let block_instances = ctx.block_instances;
+    let ole_frames = ctx.ole_frames;
     let truncated = ctx.truncated;
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
@@ -1892,6 +1887,8 @@ fn build_scene_with_diagnostics(
         missing_shx_fonts,
         entities,
         block_instances,
+        ole_frames,
+        doc_meta,
         model_clips,
         entity_rtree,
         block_rtree,

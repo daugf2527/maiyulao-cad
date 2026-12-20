@@ -5,6 +5,22 @@
 
 use super::*;
 
+#[inline]
+fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
+    if raw != display
+        && (raw.contains("{\\")
+            || raw.contains("\\S")
+            || raw.contains("\\s")
+            || raw.contains("%%")
+            || raw.contains("^J")
+            || raw.contains("^j"))
+    {
+        Some(raw.into())
+    } else {
+        None
+    }
+}
+
 pub(super) struct LeafVisitCtx<'b> {
     pub(super) world: Mat4,
     pub(super) mat: SceneMat2D,
@@ -18,6 +34,40 @@ pub(super) struct LeafVisitCtx<'b> {
 }
 
 impl<'a> BuildCtx<'a> {
+    pub(super) fn resolve_entity_line_style(
+        &mut self,
+        common: &EntityCommon,
+        eff_layer: &str,
+    ) -> (Option<f64>, Option<Arc<str>>) {
+        let layer_state = cad_kernel::layer_table::get_ascii_ci(self.layer_states, eff_layer);
+        let lw = common
+            .line_weight
+            .millimeters()
+            .filter(|&v| v >= 0.0)
+            .or_else(|| layer_state.and_then(|ls| ls.lineweight_mm));
+        let raw_lt = common.linetype.trim();
+        let eff_lt = if raw_lt.is_empty() || raw_lt.eq_ignore_ascii_case("BYLAYER") {
+            layer_state.map(|ls| ls.linetype.trim()).unwrap_or("")
+        } else {
+            raw_lt
+        };
+        let lt = if eff_lt.is_empty()
+            || eff_lt.eq_ignore_ascii_case("CONTINUOUS")
+            || eff_lt.eq_ignore_ascii_case("BYLAYER")
+            || eff_lt.eq_ignore_ascii_case("BYBLOCK")
+        {
+            None
+        } else if let Some(existing) = self.linetype_intern.get(eff_lt) {
+            Some(Arc::clone(existing))
+        } else {
+            let arc: Arc<str> = Arc::from(eff_lt);
+            self.linetype_intern
+                .insert(eff_lt.to_string(), Arc::clone(&arc));
+            Some(arc)
+        };
+        (lw, lt)
+    }
+
     pub(super) fn visit_point(
         &mut self,
         pt: &acadrust::entities::Point,
@@ -358,6 +408,7 @@ impl<'a> BuildCtx<'a> {
                 bbox_from_points(&wpts)
             })
             .unwrap_or([wx, wy, wx, wy]);
+        let raw_text = raw_text_if_formatted(&m.value, &txt);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
@@ -369,6 +420,7 @@ impl<'a> BuildCtx<'a> {
                 block_path: Arc::clone(leaf.block_path),
                 bbox,
                 text: Some(txt),
+                raw_text,
                 points: vec![[wx, wy]],
                 length: 0.0,
                 area: 0.0,
@@ -551,6 +603,7 @@ impl<'a> BuildCtx<'a> {
             tol.direction.y.atan2(tol.direction.x),
         );
         let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
+        let raw_text = (!tol.text.is_empty()).then(|| tol.text.as_str().into());
         self.push_entity(
             SceneEntity {
                 representation: Representation::Tolerance,
@@ -562,6 +615,7 @@ impl<'a> BuildCtx<'a> {
                 block_path: Arc::clone(leaf.block_path),
                 bbox,
                 text: (!txt.is_empty()).then_some(txt),
+                raw_text,
                 points: vec![[wx, wy]],
                 length: 0.0,
                 area: 0.0,
@@ -981,6 +1035,7 @@ impl<'a> BuildCtx<'a> {
             let est_w = crate::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
             let tb = [wx, wy, wx + est_w, wy + h_eff];
             merge_bb(&mut merged_bbox, tb);
+            let raw_text = raw_text_if_formatted(raw_txt, &clean);
             self.push_entity(
                 SceneEntity {
                     representation: Representation::ProxyText,
@@ -993,6 +1048,7 @@ impl<'a> BuildCtx<'a> {
                     sub_id: Some(format!("t{t_idx}")),
                     bbox: tb,
                     text: Some(clean),
+                    raw_text,
                     points: vec![[wx, wy]],
                     length: 0.0,
                     area: 0.0,
@@ -1046,6 +1102,58 @@ impl<'a> BuildCtx<'a> {
             }
         }
         merged_bbox
+    }
+
+    pub(super) fn visit_ole2frame(
+        &mut self,
+        ole: &acadrust::entities::Ole2Frame,
+        e: &EntityType,
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
+        let c0 = ole.upper_left_corner;
+        let c1 = ole.lower_right_corner;
+        let raw = if c0.x.is_finite()
+            && c0.y.is_finite()
+            && c1.x.is_finite()
+            && c1.y.is_finite()
+        {
+            [
+                c0.x.min(c1.x),
+                c0.y.min(c1.y),
+                c0.x.max(c1.x),
+                c0.y.max(c1.y),
+            ]
+        } else {
+            let bb = e.bounding_box();
+            [bb.min.x, bb.min.y, bb.max.x, bb.max.y]
+        };
+        if raw.iter().all(|v| v.is_finite()) {
+            let corners = [
+                leaf.mat.apply(raw[0], raw[1]),
+                leaf.mat.apply(raw[2], raw[1]),
+                leaf.mat.apply(raw[2], raw[3]),
+                leaf.mat.apply(raw[0], raw[3]),
+            ];
+            let pts: Vec<[f64; 2]> = corners.into_iter().map(|(x, y)| [x, y]).collect();
+            if let Some(bbox) = bbox_from_points(&pts) {
+                if bbox.iter().all(|&v| crate::coord_is_valid(v))
+                    && (leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox))
+                {
+                    let src_app = ole.source_application.trim();
+                    self.ole_frames.push(OleFrameRef {
+                        source_document_id: self.source_document_id,
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex.clone(),
+                        layer: leaf.layer.clone(),
+                        space: leaf.space.to_string(),
+                        insert_handle_path: self.insert_handle_stack.clone(),
+                        bbox,
+                        source_application: (!src_app.is_empty()).then(|| src_app.to_string()),
+                    });
+                }
+            }
+        }
+        self.visit_fallback_bbox(e, leaf)
     }
 
     pub(super) fn visit_fallback_bbox(

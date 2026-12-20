@@ -61,7 +61,7 @@ use crate::response_envelope::{
     ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::{
-    build_layer_states, inspect_for_output_with_aliases, list_target_layouts_for_all,
+    inspect_for_output_with_aliases, list_target_layouts_for_all,
     load_cad_doc_cached, project_audit, resolve_measure_layout_with_reason, rule_pack_ctx,
     stats_impl_with_all_opts, CachedCadDoc, InspectOutput, InspectOutputOpts,
 };
@@ -260,8 +260,8 @@ pub fn resolve_measure_norm_layout(
         return Ok((layout.to_string(), None));
     }
     let cached = load_cad_doc_cached(file)?;
-    let layer_states = build_layer_states(&cached.doc);
-    let (resolved, reason, _) = resolve_measure_layout_with_reason(&cached.doc, layout, &layer_states)?;
+    let (resolved, reason, _) =
+        resolve_measure_layout_with_reason(&cached.doc, layout, cached.layer_states())?;
     Ok((resolved, Some(reason)))
 }
 
@@ -537,7 +537,7 @@ fn inspect_all_layouts_parts(
     pack: Option<&RulePack>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Vec<Value>), CadError> {
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
-    let layout_names = list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
+    let layout_names = list_target_layouts_for_all(&cached.doc, cached.layer_states());
     let mut primary_res: Option<InspectOutput> = None;
     let mut primary_frames: Option<FramesOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
@@ -944,12 +944,42 @@ pub struct BuiltAuditLayout {
     pub signals: SceneSummarySignals,
 }
 
+/// Optional precomputed IR shared between `audit_with_health` and `prepare_audit_layout`.
+#[derive(Default, Clone, Copy)]
+pub struct AuditLayoutPrecomputed<'a> {
+    pub inspect: Option<&'a InspectOutput>,
+    pub scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
+}
+
 /// Compute vertical-domain audit enrichments, compliance metrics, and elicitation signals
 /// purely in typed Rust structs without intermediate `serde_json::Value` DOM construction.
 pub fn prepare_audit_layout(
     res: &AuditOutcome,
     opts: &AuditLayoutBuildOpts<'_>,
 ) -> Result<PreparedAuditLayout, CadError> {
+    prepare_audit_layout_with_precomputed(res, opts, AuditLayoutPrecomputed::default())
+}
+
+/// Same as [`prepare_audit_layout`], accepting precomputed [`InspectOutput`] and
+/// [`crate::scene_ir::NormalizedScene`] instances (falling back to the active
+/// `with_request_snapshot` cache when not explicitly supplied).
+pub fn prepare_audit_layout_with_precomputed(
+    res: &AuditOutcome,
+    opts: &AuditLayoutBuildOpts<'_>,
+    precomputed: AuditLayoutPrecomputed<'_>,
+) -> Result<PreparedAuditLayout, CadError> {
+    let req_inspect = if precomputed.inspect.is_none() {
+        crate::doc_loader::request_cached_inspect(opts.file, opts.layout, opts.auto_rotate, false)
+    } else {
+        None
+    };
+    let req_scene = if precomputed.scene.is_none() {
+        crate::doc_loader::request_cached_scene(opts.file, opts.layout, opts.auto_rotate)
+    } else {
+        None
+    };
+    let eff_inspect = precomputed.inspect.or(req_inspect.as_deref());
+    let eff_scene = precomputed.scene.or(req_scene.as_ref());
     let domain_result = compute_audit_domain_payload(
         opts.file,
         opts.layout,
@@ -959,6 +989,8 @@ pub fn prepare_audit_layout(
             bbox_filter: opts.bbox_filter,
             layers: opts.layers,
             pack: Some(opts.pack),
+            precomputed_inspect: eff_inspect,
+            precomputed_scene: eff_scene,
         },
     )?;
     let metrics = AuditComplianceMetrics {
@@ -1529,56 +1561,70 @@ pub fn pyo3_audit_json(
     auto_rotate: bool,
     gap_tol: Option<f64>,
 ) -> Result<String, CadError> {
-    let file_path = Path::new(path);
-    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
-    let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
-    let (res, health) =
-        crate::health_annotate::audit_with_health(path, layout, auto_rotate, None, &[], gap_tol)?;
-    let prepared = prepare_audit_layout(
-        &res,
-        &AuditLayoutBuildOpts {
-            file: path,
-            layout: &res.active_layout,
-            auto_rotate,
+    crate::with_request_snapshot(path, || -> Result<String, CadError> {
+        let file_path = Path::new(path);
+        let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
+        let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
+        let ctx = crate::health_annotate::audit_with_health_and_context(
+            &crate::health_annotate::AuditWithHealthOpts {
+                path_str: path,
+                layout_arg: layout,
+                auto_rotate,
+                bbox_filter: None,
+                layers: &[],
+                gap_tol,
+            },
+        )?;
+        let prepared = prepare_audit_layout_with_precomputed(
+            &ctx.audit,
+            &AuditLayoutBuildOpts {
+                file: path,
+                layout: &ctx.audit.active_layout,
+                auto_rotate,
+                domain: eff_domain,
+                bbox_filter: None,
+                layers: &[],
+                max_anomalies: None,
+                pack: &pack,
+            },
+            AuditLayoutPrecomputed {
+                inspect: ctx.inspect.as_deref(),
+                scene: ctx.scene.as_ref(),
+            },
+        )?;
+        let (native, envelope) = build_audit_enablers_and_envelope(
+            path,
+            &prepared.signals,
+            &prepared.metrics,
+            &AuditNativeOpts {
+                dwg_path: Some(file_path),
+                ..AuditNativeOpts::default()
+            },
+            &EnvelopeFinalizeOpts {
+                target_path: file_path,
+                source_file: source_file.as_deref(),
+                pack: &pack,
+                save_context: false,
+                fields_filter: None,
+            },
+            true,
+        )?;
+        let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+            res: &ctx.audit,
+            health: &ctx.health,
             domain: eff_domain,
-            bbox_filter: None,
-            layers: &[],
+            domain_payload: &prepared.domain_result.payload,
+            extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
             max_anomalies: None,
-            pack: &pack,
-        },
-    )?;
-    let (native, envelope) = build_audit_enablers_and_envelope(
-        path,
-        &prepared.signals,
-        &prepared.metrics,
-        &AuditNativeOpts {
-            dwg_path: Some(file_path),
-            ..AuditNativeOpts::default()
-        },
-        &EnvelopeFinalizeOpts {
-            target_path: file_path,
-            source_file: source_file.as_deref(),
-            pack: &pack,
-            save_context: false,
-            fields_filter: None,
-        },
-        true,
-    )?;
-    let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
-        res: &res,
-        health: &health,
-        domain: eff_domain,
-        domain_payload: &prepared.domain_result.payload,
-        extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
-        max_anomalies: None,
-        item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
-        axis_grid_summary: None,
-        native: Some(&native),
-        context: envelope.as_ref(),
-        line_faces: None,
-    });
-    serde_json::to_string(&AuditLayoutItemEnvelope { ok: true, body })
-        .map_err(|e| CadError::runtime(e.to_string()))
+            item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
+            axis_grid_summary: None,
+            native: Some(&native),
+            context: envelope.as_ref(),
+            line_faces: None,
+        });
+        serde_json::to_string(&AuditLayoutItemEnvelope { ok: true, body })
+            .map_err(|e| CadError::runtime(e.to_string()))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2303,9 +2349,8 @@ pub fn execute_measure_rooms(
     req: &MeasureRoomsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
     let cached = load_cad_doc_cached(req.file)?;
-    let layer_states = build_layer_states(&cached.doc);
     let (active_layout, _, _) =
-        resolve_measure_layout_with_reason(&cached.doc, req.layout, &layer_states)?;
+        resolve_measure_layout_with_reason(&cached.doc, req.layout, cached.layer_states())?;
     let layer_set: std::collections::HashSet<String> = req
         .layers
         .iter()
