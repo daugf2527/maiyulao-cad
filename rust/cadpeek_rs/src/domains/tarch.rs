@@ -108,6 +108,7 @@ pub fn decode_from_dxf_codes(
         direction_rad: None,
         dimline_offset: None,
         measurements: Vec::new(),
+        measurement_labels: Vec::new(),
     })
 }
 
@@ -586,6 +587,7 @@ pub fn decode_binary_tarch_fields(
                     direction_rad: Some(run.direction),
                     dimline_offset: Some(run.dimline_offset),
                     measurements: run.segments,
+                    measurement_labels: Vec::new(),
                 });
             }
         }
@@ -1027,6 +1029,7 @@ pub fn decode_binary_tarch_fields(
         direction_rad: None,
         dimline_offset: None,
         measurements: Vec::new(),
+        measurement_labels: Vec::new(),
     })
 }
 
@@ -1161,6 +1164,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         direction_rad: None,
                         dimline_offset: None,
                         measurements: Vec::new(),
+                        measurement_labels: Vec::new(),
                     });
                 }
                 let _ = &p.payload;
@@ -1478,19 +1482,23 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                         lineweight_mm: None,
                         linetype: None,
                     });
-                    // Extension lines tie every measured point to the dimension line.
-                    for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                        out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                            points: vec![*m, *d],
-                            bulges: Vec::new(),
-                            closed: false,
-                            layer: layer.clone(),
-                            aci_color: None,
-                            lineweight_mm: None,
-                            linetype: None,
-                        });
+                    // Extension lines tie every measured point to the dimension line;
+                    // a degraded chain draws the dimension line on the measured line,
+                    // so they would be zero-length and are skipped.
+                    if !chain.degraded {
+                        for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                            out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
+                                points: vec![*m, *d],
+                                bulges: Vec::new(),
+                                closed: false,
+                                layer: layer.clone(),
+                                aci_color: None,
+                                lineweight_mm: None,
+                                linetype: None,
+                            });
+                        }
                     }
-                    let text_height = 3.0 * dim_scale.max(1.0);
+                    let text_height = chain.label_height.unwrap_or(3.0 * dim_scale.max(1.0));
                     let dir = decoded.direction_rad.unwrap_or(0.0);
                     for (mid, content) in &chain.labels {
                         out.primitives.push(CanonicalPrimitiveDto::Text {
