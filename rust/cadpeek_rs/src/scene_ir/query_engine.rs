@@ -22,6 +22,91 @@ pub struct PageCursor {
     pub limit: usize,
 }
 
+/// Lower-case entity type names a `--type` filter accepts even when the drawing has none of them:
+/// DXF entity types (`cad_kernel::dxftype_name`), synthetic scene rows and filter aliases.
+const KNOWN_ENTITY_TYPES: &[&str] = &[
+    "point", "line", "circle", "arc", "ellipse", "polyline", "lwpolyline", "text", "mtext", "spline",
+    "helix", "dimension", "hatch", "solid", "trace", "3dface", "insert", "minsert", "ray", "xline",
+    "viewport", "attdef", "attrib", "leader", "multileader", "mline", "mesh", "image", "3dsolid",
+    "region", "body", "surface", "acad_table", "tolerance", "polyface", "wipeout", "shape", "underlay",
+    "ole2frame", "polygonmesh", "acad_proxy_entity", "unknown", "other",
+    // synthetic scene rows
+    "acad_table_cell", "acad_table_field", "acad_proxy_text", "vertical_label", "callout_cluster",
+    "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
+    "table", "linetype",
+    // aliases understood by the type filter
+    "any_text", "dim", "mleader", "native_table",
+];
+
+/// Requested `--type` values that are neither known entity types nor present in `observed`
+/// (lower-case etypes of the loaded scene).
+fn unknown_entity_types<'t>(etypes: &'t [String], observed: &HashSet<String>) -> Vec<&'t str> {
+    etypes
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            let low = t.to_ascii_lowercase();
+            let canon = crate::canonical_entity_type(&low);
+            !KNOWN_ENTITY_TYPES.contains(&low.as_str())
+                && !KNOWN_ENTITY_TYPES.contains(&canon)
+                && !observed.contains(&low)
+                && !observed.contains(canon)
+        })
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Closest known entity type within a small edit distance (`TXT` -> `TEXT`, `LWPOLYLIN` -> `LWPOLYLINE`).
+fn closest_entity_type(raw: &str) -> Option<&'static str> {
+    let low = raw.to_ascii_lowercase();
+    KNOWN_ENTITY_TYPES
+        .iter()
+        .map(|k| (edit_distance(&low, k), *k))
+        .filter(|(d, k)| *d <= 2usize.max(k.len() / 4))
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+/// Reject `--type` values that cannot match anything instead of silently returning zero rows (#258).
+pub fn validate_entity_types(scene: &NormalizedScene, etypes: &[String]) -> Result<(), String> {
+    if etypes.is_empty() {
+        return Ok(());
+    }
+    let observed: HashSet<String> = scene.entities.iter().map(|e| e.etype.to_ascii_lowercase()).collect();
+    let unknown = unknown_entity_types(etypes, &observed);
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let listed = unknown.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>().join(", ");
+    let guesses: Vec<String> = unknown
+        .iter()
+        .filter_map(|u| closest_entity_type(u).map(|k| format!("'{}'", k.to_ascii_uppercase())))
+        .collect();
+    let did_you_mean = if guesses.is_empty() {
+        String::new()
+    } else {
+        format!(" (did you mean {}?)", guesses.join(", "))
+    };
+    Err(format!(
+        "InvalidArgs: unknown entity type {listed}{did_you_mean}; valid --type values include LINE, \
+         LWPOLYLINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, DIMENSION, HATCH, LEADER, MULTILEADER, \
+         and ANY_TEXT for every text entity; run `maiyulao-cad schema query` for the full list"
+    ))
+}
+
 impl PageCursor {
     pub const fn new(offset: usize, limit: usize) -> Self {
         Self { offset, limit }
@@ -844,4 +929,32 @@ pub fn list_block_instances_rs(
             cursor: PageCursor::new(0, limit),
         },
     )
+}
+
+#[cfg(test)]
+mod type_filter_tests {
+    use super::{closest_entity_type, edit_distance, unknown_entity_types};
+    use std::collections::HashSet;
+
+    fn types(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn known_aliases_and_observed_types_pass() {
+        let observed: HashSet<String> = ["custom_row".to_string()].into_iter().collect();
+        let ok = types(&["LINE", "any_text", "DIM", "mleader", "STITCHED_TOKEN", "3DSOLID", "custom_row"]);
+        assert!(unknown_entity_types(&ok, &observed).is_empty());
+    }
+
+    #[test]
+    fn unknown_types_are_reported_with_suggestions() {
+        let observed = HashSet::new();
+        let req = types(&["TEXT", "TXT", "NOPE_TYPE", "LWPOLYLIN"]);
+        assert_eq!(unknown_entity_types(&req, &observed), vec!["TXT", "NOPE_TYPE", "LWPOLYLIN"]);
+        assert_eq!(closest_entity_type("TXT"), Some("text"));
+        assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
+        assert_eq!(closest_entity_type("NOPE_TYPE"), None);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
 }

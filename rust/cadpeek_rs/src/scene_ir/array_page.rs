@@ -292,6 +292,7 @@ impl<'a> QueryPage<'a> {
             None,
             (can_page || window.bounds.is_some()).then_some(&window),
         )?;
+        validate_entity_types(&scene, types)?;
         Ok(Self {
             scene,
             request,

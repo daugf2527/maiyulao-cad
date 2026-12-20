@@ -74,9 +74,31 @@ fn new_target(out: &str) -> Result<(&Path, String), String> {
     Ok((target, format))
 }
 
+/// Name the failing element of a drawing spec (`layers[0]: missing field ...`) when the whole-document
+/// error from serde carries no path (#259). Entities are checked later by `document::build` with their own
+/// `entities[i]` prefix, so only the typed top-level arrays are probed here.
+fn locate_spec_error(spec: &Value) -> Option<String> {
+    fn first_bad<T: serde::de::DeserializeOwned>(spec: &Value, key: &str) -> Option<String> {
+        let items = spec.get(key)?.as_array()?;
+        items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| T::deserialize(item).err().map(|e| format!("{key}[{i}]: {e}")))
+    }
+    first_bad::<schema::LayerSpec>(spec, "layers")
+        .or_else(|| first_bad::<schema::Block>(spec, "blocks"))
+        .or_else(|| first_bad::<schema::LineTypeSpec>(spec, "linetypes"))
+        .or_else(|| first_bad::<schema::Style>(spec, "dimension_styles"))
+        .or_else(|| first_bad::<schema::TextStyleSpec>(spec, "text_styles"))
+        .or_else(|| first_bad::<schema::Sheet>(spec, "layouts"))
+}
+
 pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     let (target, format) = new_target(out)?;
-    let drawing = Drawing::deserialize(spec).map_err(|e| format!("InvalidArgs: drawing: {e}"))?;
+    let drawing = Drawing::deserialize(spec).map_err(|e| {
+        let detail = locate_spec_error(spec).unwrap_or_else(|| format!("drawing: {e}"));
+        format!("InvalidArgs: {detail} (see drawing_schema in `maiyulao-cad schema annotate`)")
+    })?;
     let mut result = json!({
         "ok":true, "mode":"create", "out_path":out, "format":format, "units":drawing.units,
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),

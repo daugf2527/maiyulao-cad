@@ -45,10 +45,16 @@ pub(super) struct TextStyleSpec {
 #[serde(deny_unknown_fields)]
 pub(super) struct LayerSpec {
     pub(super) name: String,
+    /// ACI color; defaults to 7 (white/black) so a layer only needs a name (#259).
+    #[serde(default = "default_layer_color")]
     pub(super) color: u8,
     pub lineweight: Option<super::properties::Weight>,
     pub linetype: Option<String>,
     pub plot: Option<bool>,
+}
+
+const fn default_layer_color() -> u8 {
+    7
 }
 
 #[derive(Deserialize)]
