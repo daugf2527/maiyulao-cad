@@ -31,6 +31,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -1016,6 +1017,58 @@ def check_p2() -> list[str]:
             if hits:
                 errors.append(
                     f"[P2-NO-RAW-MAT6] {rel_str} uses raw [f64; 6] instead of KernelMat2D at lines {hits[:5]}"
+                )
+
+    # 6) Wave 5C2 permanent ratchets:
+    # 6a) All 3 legacy DAG walkers and `DagWalkOpts` are physically deleted across the entire Rust workspace.
+    legacy_dag_re = re.compile(
+        r"\b(?:walk_entity_dag_with_ctx|walk_entity_dag_with_mat4|walk_insert_entities_rec|DagWalkOpts)\b"
+    )
+    rust_root = REPO / "rust"
+    for dirpath, dirnames, filenames in os.walk(rust_root):
+        dirnames[:] = sorted(d for d in dirnames if d != "target")
+        for fname in sorted(filenames):
+            if not fname.endswith(".rs"):
+                continue
+            p = Path(dirpath) / fname
+            rel_str = p.relative_to(REPO).as_posix()
+            # Strip comments only (scan both production and test code so deleted walkers never return).
+            raw_text = re.sub(
+                r"/\*.*?\*/",
+                lambda m: "\n" * m.group(0).count("\n"),
+                p.read_text(encoding="utf-8"),
+                flags=re.S,
+            )
+            hits = []
+            for ln, raw_line in enumerate(raw_text.splitlines(), 1):
+                code_part = raw_line.split("//", 1)[0]
+                if legacy_dag_re.search(code_part):
+                    hits.append(ln)
+            if hits:
+                errors.append(
+                    f"[P2-ZERO-LEGACY-DAG-WALKER] {rel_str} references deleted legacy DAG walker/DagWalkOpts at lines {hits[:5]}"
+                )
+
+    # 6b) Domain analyzers must consume `NormalizedScene` instead of raw `CadDocument` entity/block traversal
+    # (allowlist: binary TianZheng custom-object decoders that inspect raw entity streams directly).
+    domain_raw_doc_allowlist = {"tarch.rs", "tarch_binary.rs", "tarch_enabler.rs"}
+    domain_raw_doc_re = re.compile(
+        r"(?:\.entities\s*\(|\.model_space\s*\(|\.block_records\b|\.get_entity\s*\(|\bwalk_entity_dag\w*|\bSceneWalker::new\s*\()"
+    )
+    domains_dir = SRC_ROOT / "domains"
+    if domains_dir.is_dir():
+        for p in sorted(domains_dir.rglob("*.rs")):
+            if p.name in domain_raw_doc_allowlist:
+                continue
+            rel_str = p.relative_to(REPO).as_posix()
+            hits = [
+                ln
+                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                if domain_raw_doc_re.search(code)
+            ]
+            if hits:
+                errors.append(
+                    f"[P2-DOMAINS-NO-RAW-CADDOC] {rel_str} bypasses NormalizedScene via raw CadDocument traversal at lines {hits[:5]}"
                 )
 
     return errors
