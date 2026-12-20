@@ -553,10 +553,10 @@ const DIMENSION2_LABEL_PAPER_HEIGHT_MM: f64 = 3.0;
 /// the object's own scale field only — never by the host `$DIMSCALE` — and
 /// stay `None` when that scale is unresolved.
 ///
-/// The lowercase `*_unavailable_reason` property keys added here
-/// (`dimension2_unavailable_reason`, `dimline_offset_unavailable_reason`) are
-/// decoder diagnostics, not drawing properties: the object's own property map
-/// uses upper-snake names and never carries them.
+/// Failure reasons are reported in the typed fields
+/// `dimension_run_unavailable_reason` and `dimline_offset_unavailable_reason`,
+/// and the resolved scale in `object_scale` / `object_scale_source`; none of
+/// them is ever written into `properties`.
 fn dimension2_stream_entity(
     dxf_name: &str,
     kind: TarchEntityKind,
@@ -597,34 +597,23 @@ fn dimension2_stream_entity(
             entity.start = Some(run.anchor);
             entity.center = Some(run.anchor);
             entity.direction_rad = Some(run.direction);
-            entity.dimline_offset = run
-                .object_scale
-                .map(|s| run.dimline_offset_paper * s)
-                .filter(|v| v.is_finite());
+            entity.object_scale = run.object_scale;
+            entity.object_scale_source = run.object_scale_source.map(|s| s.as_str().to_string());
+            match run.dimline_offset() {
+                Ok(offset) => entity.dimline_offset = Some(offset),
+                Err(reason) => entity.dimline_offset_unavailable_reason = Some(reason.to_string()),
+            }
             entity.height = run
                 .object_scale
                 .map(|s| DIMENSION2_LABEL_PAPER_HEIGHT_MM * s)
                 .filter(|h| h.is_finite() && *h > 0.0);
-            if entity.dimline_offset.is_none() {
-                entity.properties.insert(
-                    "dimline_offset_unavailable_reason".to_string(),
-                    Some("object_scale_unresolved".to_string()),
-                );
-            }
-            // Override texts replace the formatted measurements only when there
-            // is exactly one non-empty text per segment.
-            let labels: Vec<String> =
-                payload.text_items.iter().map(|t| t.trim().to_string()).collect();
-            if labels.len() == run.segments.len() && labels.iter().all(|t| !t.is_empty()) {
-                entity.measurement_labels = labels;
-            }
+            // Candidate override texts; acceptance (count match and non-empty
+            // entries) is decided by `dimension_chain`.
+            entity.measurement_labels = payload.text_items.iter().map(|t| t.trim().to_string()).collect();
             entity.measurements = run.segments;
         }
         Err(failure) => {
-            entity.properties.insert(
-                "dimension2_unavailable_reason".to_string(),
-                Some(failure.reason().to_string()),
-            );
+            entity.dimension_run_unavailable_reason = Some(failure.reason().to_string());
         }
     }
     entity
@@ -644,12 +633,14 @@ pub fn decode_binary_tarch_fields(
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
     // TCH_DIMENSION2 is decoded before the string-content guard below because
     // its measurements are binary fields, not stream text. The trailing-stream
-    // (2007+) generation is selected structurally: a non-degenerate trailing
-    // stream carrying a TDBXDATAMAP marker. Its measurements are inline bit
-    // doubles located by `extract_dimension2_run_stream` (the stream holds no
-    // cipher measurements), and the object never falls through to the generic
-    // point scan. Every other payload keeps the pre-2007 fixed-offset path, in
-    // which anchor, direction, offset and measurements sit at fixed bit offsets.
+    // (2007+) generation — a non-degenerate trailing stream carrying a
+    // TDBXDATAMAP marker — goes to `dimension2_stream_entity` and never falls
+    // through to the generic point scan. Otherwise the pre-2007 fixed-offset
+    // reader (anchor, direction, offset and measurements at fixed bit offsets)
+    // runs unless the payload carries a non-empty
+    // pure-number text, in which case the fixed-offset layout does not apply
+    // (pre-2007 objects carry no readable text) and the payload continues to
+    // the generic path below.
     if kind == TarchEntityKind::Dimension && dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
         if payload.trailing_stream_generation {
             let stream_start = payload.stream.as_ref().map(|s| s.start_bit)?;
@@ -2219,6 +2210,9 @@ mod tests {
         assert_eq!(decoded.dimline_offset, Some(300.0));
         assert_eq!(decoded.height, Some(150.0));
         assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, Some(50.0));
+        assert_eq!(decoded.object_scale_source, Some("raw".to_string()));
+        assert_eq!(decoded.dimline_offset_unavailable_reason, None);
         assert!(!decoded.properties.contains_key("dimline_offset_unavailable_reason"));
         assert!(!decoded.dimension_chain().unwrap().degraded);
     }
@@ -2237,10 +2231,9 @@ mod tests {
         assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
         assert_eq!(decoded.dimline_offset, None);
         assert_eq!(decoded.height, None);
-        assert_eq!(
-            decoded.properties.get("dimline_offset_unavailable_reason"),
-            Some(&Some("object_scale_unresolved".to_string()))
-        );
+        assert_eq!(decoded.object_scale, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("object_scale_unresolved".to_string()));
+        assert!(!decoded.properties.contains_key("dimline_offset_unavailable_reason"));
         let chain = decoded.dimension_chain().unwrap();
         assert!(chain.degraded);
         assert_eq!(chain.dimline, chain.measured);
@@ -2273,10 +2266,9 @@ mod tests {
         assert_eq!(decoded.start, None);
         assert_eq!(decoded.center, None);
         assert!(decoded.measurements.is_empty());
-        assert_eq!(
-            decoded.properties.get("dimension2_unavailable_reason"),
-            Some(&Some("not_found".to_string()))
-        );
+        assert_eq!(decoded.dimension_run_unavailable_reason, Some("not_found".to_string()));
+        assert!(!decoded.properties.contains_key("dimension_run_unavailable_reason"));
+        assert_eq!(serde_json::to_value(&decoded).unwrap()["dimension_run_unavailable_reason"], "not_found");
         assert!(decoded.bbox_2d().is_none());
     }
 
@@ -2320,14 +2312,75 @@ mod tests {
         assert_eq!(chain_labels(&matched), vec!["200", "300", "200"]);
         assert_eq!(matched.measurements, segments.to_vec());
 
+        // Supplied unconditionally; dimension_chain rejects the count mismatch.
         let short = decode(&["300"]);
-        assert!(short.measurement_labels.is_empty());
+        assert_eq!(short.measurement_labels, vec!["300"]);
         assert_eq!(chain_labels(&short), vec!["500", "750", "500"]);
         assert_eq!(short.measurements, segments.to_vec());
 
+        // A GUID is not payload text, so no candidate label is supplied.
         let guid_only = decode(&["{6B29FC40-CA47-1067-B31D-00DD010662DA}"]);
-        assert!(guid_only.measurement_labels.is_empty());
+        assert!(guid_only.text_items.is_empty());
+        assert_eq!(guid_only.measurement_labels, guid_only.text_items);
         assert_eq!(chain_labels(&guid_only), vec!["500", "750", "500"]);
+
+        // A blank text never overrides, whether or not payload filtering
+        // keeps it.
+        let blank = decode(&["200", " ", "200"]);
+        assert_eq!(chain_labels(&blank), vec!["500", "750", "500"]);
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_scale_out_of_series_degrades() {
+        let raw = dimension2_stream_payload(
+            Some(0.2),
+            DIM2_ANCHOR,
+            std::f64::consts::FRAC_PI_6,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, None);
+        assert_eq!(decoded.object_scale_source, None);
+        assert_eq!(decoded.dimline_offset, None);
+        assert_eq!(decoded.height, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("object_scale_unresolved".to_string()));
+        assert_eq!(decoded.dimension_run_unavailable_reason, None);
+        let chain = decoded.dimension_chain().unwrap();
+        assert!(chain.degraded);
+        assert_eq!(chain.dimline, chain.measured);
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_offset_out_of_range() {
+        let raw = dimension2_stream_payload(
+            Some(100.0),
+            DIM2_ANCHOR,
+            0.25,
+            5e6,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&raw);
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.object_scale, Some(100.0));
+        assert_eq!(decoded.object_scale_source, Some("raw".to_string()));
+        assert_eq!(decoded.dimline_offset, None);
+        assert_eq!(decoded.dimline_offset_unavailable_reason, Some("dimline_offset_out_of_range".to_string()));
+        assert_eq!(decoded.height, Some(300.0));
+        let chain = decoded.dimension_chain().unwrap();
+        assert!(chain.degraded);
+        let (x0, y0, x1, y1) = chain.measured.iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
+        );
+        let bbox = decoded.bbox_2d().unwrap();
+        for (got, want) in [(bbox.0, x0), (bbox.1, y0), (bbox.2, x1), (bbox.3, y1)] {
+            assert!(got.is_finite());
+            assert!((got - want).abs() <= 1e-9, "bbox {bbox:?} vs measured extent");
+        }
     }
 
     #[test]
