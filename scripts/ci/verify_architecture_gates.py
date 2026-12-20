@@ -289,13 +289,38 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             "GENERAL NOTE", "ALL DIMENSION", "DETAIL ", "SECTION ",
             "ELEV", "EL.", "COORD", "STATION", "SLOPE",
         }
+        # Standard ISO/ASME/GB non-numeric dimension annotation tokens.
+        en_modifier_tokens = {
+            "EQ", "EQUAL", "TYP", "TYPICAL", "REF", "MIN", "MAX", "NTS", "N.T.S",
+            "VARIES", "VAR", "SIM", "MATCH", "VIF", "VERIFY", "HOLD", "TBD", "UNO", "CLR", "CL",
+        }
+        en_registered = en_scope_tokens | en_modifier_tokens
+        en_keyword_re = re.compile(r"^[A-Z][A-Z .]*$")
         en_hits = 0
-        for _, code in strip_tests_and_comments(fmt_units_path.read_text(encoding="utf-8")):
+        en_keywords = 0
+        for ln, code in strip_tests_and_comments(fmt_units_path.read_text(encoding="utf-8")):
             for lit in STR_LIT_RE.findall(code):
                 if lit in en_scope_tokens:
                     en_hits += 1
+                if sum(c.isalpha() for c in lit) >= 2 and en_keyword_re.match(lit):
+                    en_keywords += 1
+                    if lit not in en_registered:
+                        errors.append(
+                            f"[FORMAT-EN-UNREGISTERED] format_units.rs:{ln} English keyword literal {lit!r} "
+                            "is not registered in the gate allowlist / docs/heuristic_governance.md"
+                        )
         if en_hits > 12:
             errors.append(f"[FORMAT-EN-SCOPE-CAP] format_units.rs English scope literals={en_hits} > 12")
+        if en_keywords > 32:
+            errors.append(f"[FORMAT-EN-CAP] format_units.rs English keyword literals={en_keywords} > 32")
+        governance_doc = REPO / "docs/heuristic_governance.md"
+        if governance_doc.exists():
+            doc_text = governance_doc.read_text(encoding="utf-8")
+            for tok in sorted(en_registered):
+                if f"`{tok.strip()}`" not in doc_text:
+                    errors.append(
+                        f"[FORMAT-EN-DOC] English keyword {tok!r} allowed in format_units.rs is not listed in docs/heuristic_governance.md"
+                    )
 
     # 2b-ii. Pure-kernel modules must NEVER bypass hook registries to call `domains::` directly
     pure_kernel_no_domain_files = (
