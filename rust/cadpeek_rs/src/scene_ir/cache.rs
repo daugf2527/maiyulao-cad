@@ -381,7 +381,7 @@ pub fn peek_cached_query_enrich_for_file(
 fn materialize_query_enrich(
     path_str: &str,
     cell: &OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>,
-    active_layout: &str,
+    scene: &NormalizedScene,
     source_doc: &std::sync::Weak<acadrust::CadDocument>,
 ) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     if let Some(existing) = cell.get() {
@@ -395,10 +395,10 @@ fn materialize_query_enrich(
                 .ok()
                 .map(|c| Arc::clone(&c.doc))
         })?;
-    let computed = Arc::new(crate::elicitation_eval::CachedQueryEnrich::from_doc_for_layout(
+    let computed = Arc::new(crate::elicitation_eval::CachedQueryEnrich::from_scene(
         &doc,
+        scene,
         Some(std::path::Path::new(path_str)),
-        Some(active_layout),
     ));
     Some(Arc::clone(cell.get_or_init(|| computed)))
 }
@@ -419,17 +419,17 @@ pub fn get_or_init_cached_query_enrich(
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
-    let (cell, active_layout, source_doc) = {
+    let (cell, scene, source_doc) = {
         let cache = SCENE_CACHE.get()?;
         let lru = lock_scene_cache(cache);
         let slot = lru.entries.iter().find(|s| s.key == key)?;
         (
             slot.scene.query_enrich_cell()?,
-            slot.scene.active_layout.clone(),
+            Arc::clone(&slot.scene),
             slot.source_doc.clone(),
         )
     };
-    materialize_query_enrich(path_str, &cell, &active_layout, &source_doc)
+    materialize_query_enrich(path_str, &cell, &scene, &source_doc)
 }
 
 /// Lazily compute and memoize [`crate::elicitation_eval::CachedQueryEnrich`] on any matching
@@ -440,17 +440,17 @@ pub fn get_or_init_cached_query_enrich_for_file(
 ) -> Option<Arc<crate::elicitation_eval::CachedQueryEnrich>> {
     let host = scene_host_path(Path::new(path_str));
     let target = host.to_string_lossy();
-    let (cell, active_layout, source_doc) = {
+    let (cell, scene, source_doc) = {
         let cache = SCENE_CACHE.get()?;
         let lru = lock_scene_cache(cache);
         let slot = lru.entries.iter().find(|s| s.key.path == target)?;
         (
             slot.scene.query_enrich_cell()?,
-            slot.scene.active_layout.clone(),
+            Arc::clone(&slot.scene),
             slot.source_doc.clone(),
         )
     };
-    materialize_query_enrich(path_str, &cell, &active_layout, &source_doc)
+    materialize_query_enrich(path_str, &cell, &scene, &source_doc)
 }
 
 /// Compute the document identity `(doc_id, legacy_v1)` for `path` covering the host drawing,
