@@ -705,6 +705,9 @@ where
 /// [`expand_insert_cells_se3`], applying `base_point`, enforcing `max_depth` and cycle detection),
 /// passing the active `visited_blocks` cycle-detection set through to the visitor callback so
 /// recursive callers never allocate a fresh empty `HashSet`.
+///
+/// MINSERT cells beyond `max_cells` are skipped silently; use
+/// [`walk_insert_entities_rec_checked`] to learn whether that happened.
 #[allow(clippy::too_many_arguments)]
 pub fn walk_insert_entities_rec<'a, F>(
     doc: &'a CadDocument,
@@ -719,15 +722,48 @@ pub fn walk_insert_entities_rec<'a, F>(
 ) where
     F: FnMut(&'a EntityType, KernelMat2D, &str, usize, &mut HashSet<String>),
 {
+    walk_insert_entities_rec_checked(
+        doc,
+        ins,
+        parent_mat,
+        parent_layer,
+        depth,
+        max_depth,
+        max_cells,
+        visited_blocks,
+        visitor,
+    );
+}
+
+/// Same as [`walk_insert_entities_rec`], but returns `true` when this `Insert`'s MINSERT
+/// grid was truncated (dimension clamp or `max_cells`) so callers can report the degradation.
+/// Nested inserts are reported by the caller's own recursive calls through `visitor`.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_insert_entities_rec_checked<'a, F>(
+    doc: &'a CadDocument,
+    ins: &'a Insert,
+    parent_mat: KernelMat2D,
+    parent_layer: &str,
+    depth: usize,
+    max_depth: usize,
+    max_cells: usize,
+    visited_blocks: &mut HashSet<String>,
+    visitor: &mut F,
+) -> bool
+where
+    F: FnMut(&'a EntityType, KernelMat2D, &str, usize, &mut HashSet<String>),
+{
     if depth >= max_depth || ins.block_name.is_empty() {
-        return;
+        return false;
     }
     let key_up = ins.block_name.to_ascii_uppercase();
     if !visited_blocks.insert(key_up.clone()) {
-        return;
+        return false;
     }
+    let mut truncated = false;
     if let Some(blk) = resolve_insert_block(doc, ins) {
-        let cells = expand_insert_cells(doc, ins, max_cells);
+        let (cells, cells_truncated) = expand_insert_cells_checked(doc, ins, max_cells);
+        truncated = cells_truncated;
         let eff_parent_layer = effective_child_layer(ins.common.layer.as_str(), parent_layer, depth + 1);
         for cell in cells {
             let child_mat = parent_mat.mul(&cell.mat2d);
@@ -739,6 +775,7 @@ pub fn walk_insert_entities_rec<'a, F>(
         }
     }
     visited_blocks.remove(&key_up);
+    truncated
 }
 
 // ===========================================================================
@@ -2038,6 +2075,66 @@ mod tests {
         assert!((cells[5].cell_origin[0] - 180.0).abs() < 1e-6);
         assert!((cells[5].cell_origin[1] - 250.0).abs() < 1e-6);
         let _ = doc.add_entity(ent);
+    }
+
+    #[test]
+    fn test_walk_insert_entities_rec_checked_reports_minsert_truncation() {
+        use acadrust::tables::BlockRecord;
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("GRID_BLK");
+        let h = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+            .unwrap();
+        br.entity_handles.push(h);
+        doc.block_records.add(br).unwrap();
+
+        let mut ins = Insert::new("GRID_BLK", Vector3::ZERO);
+        ins.row_count = 10;
+        ins.column_count = 10;
+        ins.row_spacing = 5.0;
+        ins.column_spacing = 5.0;
+
+        let (cells, trunc) = expand_insert_cells_checked(&doc, &ins, 64);
+        assert_eq!(cells.len(), 64);
+        assert!(trunc);
+        // Legacy API keeps its signature and cell list.
+        assert_eq!(expand_insert_cells(&doc, &ins, 64).len(), 64);
+
+        let walk = |max_cells: usize| {
+            let mut visited = HashSet::new();
+            let mut visits = 0usize;
+            let trunc = walk_insert_entities_rec_checked(
+                &doc,
+                &ins,
+                KernelMat2D::identity(),
+                "0",
+                0,
+                MAX_BLOCK_DEPTH,
+                max_cells,
+                &mut visited,
+                &mut |_e, _m, _ly, _depth, _vb| visits += 1,
+            );
+            assert!(visited.is_empty());
+            (visits, trunc)
+        };
+        assert_eq!(walk(64), (64, true));
+        assert_eq!(walk(100), (100, false));
+
+        // Legacy walker visits the same capped cells without reporting.
+        let mut visited = HashSet::new();
+        let mut visits = 0usize;
+        walk_insert_entities_rec(
+            &doc,
+            &ins,
+            KernelMat2D::identity(),
+            "0",
+            0,
+            MAX_BLOCK_DEPTH,
+            64,
+            &mut visited,
+            &mut |_e, _m, _ly, _depth, _vb| visits += 1,
+        );
+        assert_eq!(visits, 64);
     }
 
     #[test]

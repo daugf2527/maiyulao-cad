@@ -794,6 +794,8 @@ struct SummaryWalkState {
     has_general_tolerance_note: bool,
     has_seismic_grade_note: bool,
     has_concrete_grade_note: bool,
+    /// Number of `INSERT`s whose MINSERT grid was truncated during the walk.
+    minsert_cells_truncated: usize,
 }
 
 impl SummaryWalkState {
@@ -814,6 +816,7 @@ impl SummaryWalkState {
             has_general_tolerance_note: false,
             has_seismic_grade_note: false,
             has_concrete_grade_note: false,
+            minsert_cells_truncated: 0,
         }
     }
 
@@ -1024,7 +1027,7 @@ fn visit_entity_rec(
                 }
             }
             if depth < MAX_REC_DEPTH && state.open.count < MAX_COLLECT_SEGS {
-                cad_kernel::walk_insert_entities_rec(
+                let truncated = cad_kernel::walk_insert_entities_rec_checked(
                     doc,
                     ins,
                     mat,
@@ -1047,6 +1050,9 @@ fn visit_entity_rec(
                         }
                     },
                 );
+                if truncated {
+                    state.minsert_cells_truncated += 1;
+                }
             }
         }
         _ => {}
@@ -1299,6 +1305,12 @@ pub fn build_scene_summary(
         false
     };
 
+    let degraded_reasons = if state.minsert_cells_truncated > 0 {
+        vec![format!("minsert_cells_truncated({})", state.minsert_cells_truncated)]
+    } else {
+        Vec::new()
+    };
+
     let mut view = SceneSummaryView {
         sheet_bbox,
         insunits,
@@ -1335,6 +1347,7 @@ pub fn build_scene_summary(
         },
         domain_scores: BTreeMap::new(),
         custom_classes,
+        degraded_reasons,
     };
     if need_domain {
         view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
@@ -1349,6 +1362,43 @@ mod tests {
     #[test]
     fn test_cli_mcp_flag_parity_from_bridge() {
         cad_plugin_api::verify_cli_mcp_flag_parity().expect("CLI/MCP CommandSpec parity");
+    }
+
+    #[test]
+    fn scene_summary_reports_truncated_minsert_cells_as_degraded() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+
+        let build = |rows: u16, cols: u16| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("GRID_BLK");
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+                .unwrap();
+            br.entity_handles.push(h);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("GRID_BLK", Vector3::ZERO);
+            ins.row_count = rows;
+            ins.column_count = cols;
+            ins.row_spacing = 5.0;
+            ins.column_spacing = 5.0;
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            build_scene_summary(&doc, &SceneSummarySignals::default(), None, None)
+        };
+
+        // 10 x 10 = 100 cells exceeds the 64-cell summary budget.
+        let truncated = build(10, 10);
+        assert_eq!(truncated.degraded_reasons, vec!["minsert_cells_truncated(1)".to_string()]);
+        assert_eq!(
+            cad_plugin_api::reason_codes::classify(&truncated.degraded_reasons[0]).as_str(),
+            "minsert_cells_truncated"
+        );
+
+        let full = build(2, 2);
+        assert!(full.degraded_reasons.is_empty());
+        let wire = serde_json::to_value(&full).unwrap();
+        assert!(wire.get("degraded_reasons").is_none());
     }
 
     #[test]

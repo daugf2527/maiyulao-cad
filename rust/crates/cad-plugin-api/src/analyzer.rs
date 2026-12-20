@@ -154,6 +154,10 @@ pub struct SceneSummaryView {
     /// Custom DXF/C++ class names present in the drawing (e.g. `TCH_WALL`, `AECC_TIN_SURFACE`).
     #[serde(default)]
     pub custom_classes: Vec<String>,
+    /// Raw `degraded_reasons` (registered reason codes in `code(param)` form, e.g.
+    /// `minsert_cells_truncated(3)`) when the summary walk hit a budget and statistics are partial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 impl SceneSummaryView {

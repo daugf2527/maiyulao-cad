@@ -54,8 +54,9 @@ pub use expander::{
     expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
     expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert, minsert_grid_dims,
     minsert_raw_cell_count, resolve_block_record, resolve_insert_block, walk_entity_dag_with_ctx,
-    walk_entity_dag_with_mat4, walk_insert_entities_rec, BlockExpandGuard, DagWalkOpts,
-    InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
+    walk_entity_dag_with_mat4, walk_insert_entities_rec, walk_insert_entities_rec_checked,
+    BlockExpandGuard, DagWalkOpts, InsertCellSe3, InsertCellTransform, LayerState, WalkControl,
+    MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
     detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, DeclaredUnitVote,
