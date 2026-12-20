@@ -4,8 +4,30 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
-- Eval only (not shipped, not a release gate): `scripts/eval/agent_ab/` adds a pinned v11.6.0 baseline (`baseline.lock.json`, `fetch_baseline.sh`), `json_parity.py` (strict per-key JSON parity between two binaries; `golden_parity_gate.py` alone also passes v11.2.1 against a v11.6.0 baseline) and a pre-registered decision rule for #244. `scripts/eval/agent_task_eval.py` gains `--arm code_js`, where the agent writes JavaScript against `agent_ab/cad.mjs` instead of calling MCP tools; the default `mcp_core` arm is unchanged. `tests/fixtures/eval_agent_ab_tasks.jsonl` adds 11 construction-truth tasks (parametric create, parameter change with protected geometry, geometric audit on generated drawings, multi-step edit) graded by `agent_ab/dxf_checks.py`; `agent_ab/validate_tasks.py` checks every grader accepts a reference solution and rejects a wrong one. The runner also gains a `pi-cli` backend (OpenAI-compatible models such as DeepSeek through pi, one throwaway agent dir per run), `--bare` isolation for claude, and per-run raw transcripts, served model, peak context and `bypass_calls`.
-- The hidden `loops` and `stats` commands (MCP `cad_loops` and `cad_stats`, except `stats --instances`) now carry `degraded_hints` right after `degraded_reasons`, like the read verbs.
+## [11.7.0] - 2026-12-21
+
+**全引擎单源架构收敛（Wave 1–5 彻底清零老遍历器）、2D 语义房间算量与 0 层炸开符号计数、多源比例共识、天正 `TCH_DIMENSION2` 解码与 Windows/MCP 全面加固 · Full Single-Source Scene Convergence (Waves 1–5), 2D Semantic Takeoff & 0-Layer Exploded Symbols, Multi-Source Scale Consensus, Tianzheng `TCH_DIMENSION2` & Cross-Platform Hardening**
+
+### Single-Source Architecture Convergence (Waves 1–5: `#189`, `#190`, `#192`, `#195`–`#202`, `#210`, `#215`–`#219`, `#225`–`#227`, `#229`–`#231`, `#233`, `#254`, `#256`)
+
+- **Unified Push-Based `SceneWalker` & Zero Legacy DAG Walkers**: Consolidated all analysis, domain, inspection, table/titleblock, dimension/scale, frame, and OLE2 pipelines onto `NormalizedScene` + `cad_kernel::SceneWalker`. Physically deleted `walk_entity_dag_with_ctx`, `walk_entity_dag_with_mat4`, `walk_insert_entities_rec`, and `DagWalkOpts`, and locked permanent P2 gates (`[P2-ZERO-LEGACY-DAG-WALKER]`, `[P2-DOMAINS-NO-RAW-CADDOC]`) with end-to-end adversarial tests covering XCLIP clipping, WIPEOUT occlusion, PaperSpace 1:100 viewports, and 400-cell MINSERT zero truncation.
+- **Eliminated Multi-Viewport & Audit Redundant Work**: Shared single ModelSpace expansion across multiple PaperSpace viewports, introduced request-scoped `inspect_cache` / `scene_cache` / `with_doc_scene_scope` deduplication and `CachedCadDoc.layer_states`, and moved `advanced_tables` diagonal header matching onto `entity_rtree` `O(T log N)`.
+- **Single Curve, Transform & Writeback Kernel**: Unified curve/bulge/conic discretization, `KernelMat2D`, `leaf_entity_bbox_mat4`, scale-adaptive Class (b) tolerances, and a single checked `WritebackTransaction` gate across `annotate` / `edit` / `create` / `batch_frames` (fixing `0600` output permissions and PDF `bbox` parity).
+- **Typed Envelopes & Zero `v7_bridge.rs` / Zero JSON Patching**: Deleted `v7_bridge.rs` and `ACTIVE_RULE_PACK` TLS; migrated CLI/MCP/dispatch/domains onto typed `ResponseEnvelope<T>`, single-point `json_projection.rs` (fixing `--budget-tokens` overflow), and end-to-end typed `CadError` propagation.
+
+### 2D Semantic Takeoff, Scale Consensus & Tianzheng (`#214`, `#228`, `#231`, `#232`, `#234`, `#236`, `#253`)
+
+- **Semantic Room Takeoff & Schedule Reconciliation (`measure --rooms`, `#228`, `#231`, `#253`)**: Rebuilt `aec_rooms` onto a 5-layer `NormalizedScene + RulePack` pipeline with pure-geometry corridor/jamb/door-leaf closure and structural capacity audit, achieving **0.0 pp** lexicon-ablation drop under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` and **33/36 (91.7%) Within 5% / MAPE 1.26%** on real-world `canteen.dwg`.
+- **0-Layer Exploded-Symbol Counting (`measure --symbols`, `#232`)**: Added legend-guided and unsupervised 0-layer exploded-symbol counting shared across CLI and MCP with legend exclusion.
+- **Multi-Source Scale Consensus (`#214`, `#236`)**: Replaced single-heuristic scale inference with multi-source voting across graphic scale bars, consistent dimension overrides, directional `DIMLFAC`, and `doorWidthCheck` (extended to fake Meters/Feet/cm headers while filtering dense small MEP elbow arcs).
+- **Tianzheng 2007+ `TCH_DIMENSION2` (`#234`, `#188`)**: Added structured measurement decoding and single-source `dimension_chain` rendering for 2007+ `TCH_DIMENSION2` entities and rejected false `TCH_MULTILEADER` leader runs.
+
+### Reliability, Security Bounds, MCP/CLI Parity & Windows Support (`#204`–`#208`, `#218`, `#220`–`#224`, `#235`, `#241`, `#245`, `#248`–`#252`)
+
+- **Windows Cross-Platform Fixes**: Normalized architecture gate paths on Windows (`#248`), fixed `install.ps1` `ExpandString` PATH updates & live-upgrade rollback (`#249`), and fixed Windows SHX font path splitting (`std::env::split_paths`) + dynamic `AutoCAD*/Fonts` discovery (`#250`).
+- **Bounded Reads & Pipe Safety**: Capped `.ctb`/`.stb`/`.toml`/`.las` side-file reads at 16 MiB (`#251`), capped JSONL catalog records at 8 MiB (`#252`), and exited cleanly (`0`) on `BrokenPipe` instead of panicking (`#235`).
+- **MCP & Core Fixes**: Prevented oversized (>4 MiB) MCP control frames from killing active sessions, truncated error echoes (`#241`), wired `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` ablation end-to-end with `format_units.rs` English allowlist gates, surfaced rejected HATCH spline edges in `warning_counts`, detected mid-request XREF rewrites (`InputChanged`), labeled `unfiltered_scope` on filtered health reports, and attached `degraded_hints` to hidden `loops`/`stats` commands (`#245`).
+- **Eval Harness (`#257`, eval-only, not shipped)**: Added pinned v11.6.0 baseline tooling, strict per-key `json_parity.py`, 11 construction-truth tasks with `ezdxf` graders, and `--arm code_js` / `pi-cli` evaluation support under `scripts/eval/agent_ab/`.
 
 ## [11.6.0] - 2026-12-19
 

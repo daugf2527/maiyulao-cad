@@ -232,7 +232,7 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cad-enablers"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "acadrust",
  "kurbo",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "cad-plugin-api"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "cad-sidecar"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "cad-standards"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "maiyulao-cad"
-version = "11.6.0"
+version = "11.7.0"
 dependencies = [
  "acadrust",
  "adler2",
