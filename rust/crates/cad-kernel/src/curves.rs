@@ -798,6 +798,14 @@ pub fn eval_spline_2d_arr(sp: &Spline) -> Vec<[f64; 2]> {
 
 /// Evaluate a 2D NURBS / fit-point spline from a Hatch `BoundaryEdge::Spline`.
 pub fn eval_hatch_spline_edge_2d(se: &acadrust::entities::hatch::SplineEdge) -> Vec<(f64, f64)> {
+    eval_hatch_spline_edge_2d_checked(se).unwrap_or_default()
+}
+
+/// Like [`eval_hatch_spline_edge_2d`] but returns the same error codes as [`trace_spline`]
+/// (e.g. `spline_degree_exceeds_limit`) instead of an empty point list.
+pub fn eval_hatch_spline_edge_2d_checked(
+    se: &acadrust::entities::hatch::SplineEdge,
+) -> CurveResult<Vec<(f64, f64)>> {
     let ctrl: Vec<(f64, f64)> = se.control_points.iter().map(|p| (p.x, p.y)).collect();
     let weights: Vec<f64> = if se.rational {
         se.control_points.iter().map(|p| p.z).collect()
@@ -805,7 +813,7 @@ pub fn eval_hatch_spline_edge_2d(se: &acadrust::entities::hatch::SplineEdge) -> 
         Vec::new()
     };
     let fits: Vec<(f64, f64)> = se.fit_points.iter().map(|p| (p.x, p.y)).collect();
-    eval_nurbs_2d_raw(se.degree, &se.knots, &ctrl, &weights, &fits, se.periodic)
+    eval_nurbs_2d_raw_checked(se.degree, &se.knots, &ctrl, &weights, &fits, se.periodic)
 }
 
 /// Evaluate a 2D NURBS / fit-point spline given raw Hatch `BoundaryEdge::Spline` arrays.
@@ -817,6 +825,19 @@ pub fn eval_nurbs_2d_raw(
     fit_points: &[(f64, f64)],
     closed: bool,
 ) -> Vec<(f64, f64)> {
+    eval_nurbs_2d_raw_checked(degree, knots, control_points, weights, fit_points, closed)
+        .unwrap_or_default()
+}
+
+/// Like [`eval_nurbs_2d_raw`] but surfaces the evaluation error code.
+pub fn eval_nurbs_2d_raw_checked(
+    degree: i32,
+    knots: &[f64],
+    control_points: &[(f64, f64)],
+    weights: &[f64],
+    fit_points: &[(f64, f64)],
+    closed: bool,
+) -> CurveResult<Vec<(f64, f64)>> {
     let ctrl3: Vec<Vector3> = control_points
         .iter()
         .map(|&(x, y)| Vector3::new(x, y, 0.0))
@@ -837,12 +858,7 @@ pub fn eval_nurbs_2d_raw(
             .collect();
         trace_fit(&fits, closed, None, None, 0, |p| p, SplineTrace::default())
     };
-    trace
-        .map(SplineTrace::single)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| (p.x, p.y))
-        .collect()
+    trace.map(|t| t.single().into_iter().map(|p| (p.x, p.y)).collect())
 }
 
 #[inline]
@@ -1693,5 +1709,35 @@ mod tests {
             len > 60.0 && len < 66.0,
             "expected smooth closed loop ~62.83, got {len}"
         );
+    }
+
+    #[test]
+    fn hatch_spline_edge_checked_surfaces_degree_error() {
+        // a rejected HATCH spline edge must report why, not just vanish.
+        let edge = |degree: i32| {
+            let d = degree as usize;
+            let n = d + 2;
+            let mut knots = vec![0.0; d + 1];
+            knots.push(0.5);
+            knots.extend(std::iter::repeat(1.0).take(d + 1));
+            acadrust::entities::hatch::SplineEdge {
+                degree,
+                rational: false,
+                periodic: false,
+                knots,
+                control_points: (0..n).map(|i| Vector3::new(i as f64, (i % 2) as f64, 1.0)).collect(),
+                fit_points: Vec::new(),
+                start_tangent: acadrust::types::Vector2::new(0.0, 0.0),
+                end_tangent: acadrust::types::Vector2::new(0.0, 0.0),
+            }
+        };
+        let ok = eval_hatch_spline_edge_2d_checked(&edge(3)).expect("degree 3 evaluates");
+        assert!(ok.len() >= 2);
+        assert_eq!(eval_hatch_spline_edge_2d(&edge(3)), ok);
+        assert_eq!(
+            eval_hatch_spline_edge_2d_checked(&edge(17)).unwrap_err(),
+            "spline_degree_exceeds_limit"
+        );
+        assert!(eval_hatch_spline_edge_2d(&edge(17)).is_empty());
     }
 }

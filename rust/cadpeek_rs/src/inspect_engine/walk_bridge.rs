@@ -194,6 +194,19 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
                 *self.accum.spline_error_counts.entry(err_code).or_insert(0) += 1;
             }
         }
+        // HATCH spline boundary edges that fail to evaluate are dropped from the boundary;
+        // count them with the same SPLINE error codes so the loss stays observable.
+        if let EntityType::Hatch(h) = e {
+            for path in &h.paths {
+                for edge in &path.edges {
+                    if let acadrust::entities::BoundaryEdge::Spline(se) = edge {
+                        if let Err(err_code) = crate::curves::eval_hatch_spline_edge_2d_checked(se) {
+                            *self.accum.spline_error_counts.entry(err_code).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn emit_dimension(
