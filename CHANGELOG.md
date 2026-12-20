@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- The hidden `loops` and `stats` commands (MCP `cad_loops` and `cad_stats`, except `stats --instances`) now carry `degraded_hints` right after `degraded_reasons`, like the read verbs.
+
 ## [11.6.0] - 2026-12-19
 
 **项目级一致性校核、可验证编辑闭环、天正 AC1018 解码与内核单源无 unwrap 加固 · Project Consistency, Verified Edits, Tianzheng AC1018 Decoding & Unwrap-Free Core Hardening**

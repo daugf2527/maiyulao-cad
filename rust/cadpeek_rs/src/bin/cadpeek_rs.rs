@@ -1611,6 +1611,13 @@ fn print_text_query_preview_note(page_rows: usize) {
     }
 }
 
+/// JSON value of `val` with `degraded_hints` derived from its `degraded_reasons` (idempotent).
+fn with_degraded_hints<T: serde::Serialize>(val: &T) -> Result<Value, String> {
+    let mut value = serde_json::to_value(val).map_err(|e| format!("json serialize: {e}"))?;
+    _rust_core::agent_hints::attach_degraded_hints(&mut value);
+    Ok(value)
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -2095,7 +2102,7 @@ fn execute_instances_cmd(
 fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
     let res = command_dispatch::execute_stats(req)?;
     if json {
-        print_json_pretty(&res)?;
+        print_json_pretty(&with_degraded_hints(&res)?)?;
     } else {
         println!(
             "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
@@ -2127,7 +2134,7 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError>
 fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError> {
     let res = command_dispatch::execute_loops(req)?;
     if json {
-        print_json_pretty(&res)?;
+        print_json_pretty(&with_degraded_hints(&res)?)?;
     } else {
         println!(
             "Layout: {} | Loops: {} (returned={}, truncated={}, incomplete={}) | Net Area: {:?} ({:?} m2)",
