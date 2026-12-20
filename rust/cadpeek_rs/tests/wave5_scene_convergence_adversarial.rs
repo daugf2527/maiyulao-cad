@@ -49,7 +49,12 @@ fn run_json(args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr),
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
-    assert_eq!(json["ok"], true, "command returned ok!=true: {json}");
+    let ok = if args.first() == Some(&"inspect") {
+        json["inspect"]["ok"].as_bool() == Some(true)
+    } else {
+        json["ok"].as_bool() == Some(true)
+    };
+    assert!(ok, "command returned ok!=true: {json}");
     json
 }
 
