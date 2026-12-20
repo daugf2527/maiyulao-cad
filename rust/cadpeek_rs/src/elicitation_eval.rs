@@ -333,11 +333,16 @@ pub struct CachedQueryEnrich {
 
 impl CachedQueryEnrich {
     pub fn from_doc(doc: &CadDocument) -> Self {
-        Self::from_doc_for_layout(doc, None)
+        Self::from_doc_for_layout(doc, None, None)
     }
 
-    pub fn from_doc_for_layout(doc: &CadDocument, active_layout: Option<&str>) -> Self {
-        let signals = SceneSummarySignals::from_file_and_layout(None, active_layout);
+    /// `file_path` is the host drawing; relative underlay paths resolve against its directory.
+    pub fn from_doc_for_layout(
+        doc: &CadDocument,
+        file_path: Option<&Path>,
+        active_layout: Option<&str>,
+    ) -> Self {
+        let signals = SceneSummarySignals::from_file_and_layout(file_path, active_layout);
         let query_summary = build_scene_summary(doc, &signals, Some(VerbKind::Query), None);
         let dynamic_blocks = extract_all_dynamic_blocks(doc);
         Self {

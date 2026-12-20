@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use acadrust::entities::{Dimension, DimensionAligned, Line, Text};
+use acadrust::entities::{Dimension, DimensionAligned, Line, Text, Underlay, UnderlayDefinition};
+use acadrust::objects::ObjectType;
 use acadrust::types::{Color, LineWeight, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
 use cad_plugin_api::RulePack;
@@ -391,7 +392,7 @@ fn paperspace_query_enrich_avoids_scanning_inactive_model_space() {
             .expect("add paperspace line");
     }
 
-    let ps_enrich = elicitation_eval::CachedQueryEnrich::from_doc_for_layout(&doc, Some("Layout1"));
+    let ps_enrich = elicitation_eval::CachedQueryEnrich::from_doc_for_layout(&doc, None, Some("Layout1"));
     assert_eq!(
         ps_enrich.query_summary.layer_distribution.get("PS_TITLE").copied(),
         Some(2),
@@ -403,4 +404,33 @@ fn paperspace_query_enrich_avoids_scanning_inactive_model_space() {
         "PaperSpace summary MUST NOT scan inactive Model space layer 0: {:?}",
         ps_enrich.query_summary.layer_distribution
     );
+}
+
+#[test]
+fn query_enrich_resolves_underlays_next_to_the_host_drawing() {
+    // The query path built its summary without the drawing path, so an underlay stored next
+    // to the drawing was looked up relative to the process working directory and reported
+    // missing.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pdf = "query_enrich_host_dir_underlay.pdf";
+    std::fs::write(tmp.path().join(pdf), b"%PDF-1.4\n").expect("write underlay");
+    let mut doc = CadDocument::new();
+    let definition = doc.allocate_handle();
+    let mut def = UnderlayDefinition::pdf(pdf, "1");
+    def.handle = definition;
+    doc.objects.insert(definition, ObjectType::UnderlayDefinition(def));
+    let mut underlay = Underlay::pdf();
+    underlay.definition_handle = definition;
+    doc.add_entity(EntityType::Underlay(underlay)).expect("add underlay");
+
+    let host = tmp.path().join("host.dxf");
+    let with_host =
+        elicitation_eval::CachedQueryEnrich::from_doc_for_layout(&doc, Some(&host), None);
+    assert!(
+        with_host.query_summary.missing_underlays.is_empty(),
+        "underlay next to the host drawing reported missing: {:?}",
+        with_host.query_summary.missing_underlays
+    );
+    let without_host = elicitation_eval::CachedQueryEnrich::from_doc_for_layout(&doc, None, None);
+    assert_eq!(without_host.query_summary.missing_underlays, [pdf]);
 }
