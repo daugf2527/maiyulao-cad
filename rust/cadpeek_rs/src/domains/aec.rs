@@ -1463,7 +1463,9 @@ fn parse_schedule_rows(
     title: &str,
     rows: &[Vec<String>],
 ) -> Vec<(String, usize, String)> {
-    if rows.len() < 2 {
+    // Schedule title / code / qty / summary headers are all lexicons, so the whole
+    // schedule parse is off under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
+    if cad_kernel::domain_lexicons_disabled() || rows.len() < 2 {
         return Vec::new();
     }
     // Locate header row (within first 3 rows) containing code + qty column headers
@@ -2330,6 +2332,31 @@ mod tests {
 
         let _ = fs::remove_file(&arch_p);
         let _ = fs::remove_file(&mep_p);
+    }
+
+    #[test]
+    fn schedule_header_lexicon_follows_ablation_switch() {
+        // door/window schedule header words are a lexicon.
+        // The switch is cached per process: also run this test once with it on.
+        if !cad_kernel::domain_lexicons_disabled() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "domains::aec::tests::schedule_header_lexicon_follows_ablation_switch"])
+                .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let rows: Vec<Vec<String>> = [["CODE", "QTY"], ["M1021", "4"], ["C1515", "2"]]
+            .iter()
+            .map(|r| r.iter().map(|c| c.to_string()).collect())
+            .collect();
+        let items = parse_schedule_rows("DOOR SCHEDULE", &rows);
+        assert_eq!(items.is_empty(), cad_kernel::domain_lexicons_disabled());
+        if !cad_kernel::domain_lexicons_disabled() {
+            assert_eq!(items.len(), 2);
+        }
     }
 
     #[test]
