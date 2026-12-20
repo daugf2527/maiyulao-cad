@@ -133,6 +133,8 @@ def materialize(task: dict, workspace: Path, cli: str) -> list[Path]:
             project = workspace / "project"
             build_project_set(project, ref.removeprefix("project:"))
             files.extend(sorted(project.glob("*.dxf")))
+        elif ref.startswith("gen:"):
+            files.append(_gen_fixtures().build(ref.removeprefix("gen:"), workspace))
         else:
             dst = workspace / Path(ref).name
             shutil.copyfile(ROOT / ref, dst)
@@ -221,8 +223,24 @@ def _edit_values(path: Path, select: str) -> list[str]:
     raise ValueError(f"unknown grade select: {select!r}")
 
 
+def _gen_fixtures():
+    """Deterministic synthetic drawings for the agent A/B audit tasks (scripts/eval/agent_ab)."""
+    if str(AB_DIR) not in sys.path:
+        sys.path.insert(0, str(AB_DIR))
+    import gen_fixtures
+
+    return gen_fixtures
+
+
 def grade(task: dict, answer: object, workspace: Path) -> bool:
     expected = task["answer"]
+    if "grade" in task and "checks" in task["grade"]:
+        if str(AB_DIR) not in sys.path:
+            sys.path.insert(0, str(AB_DIR))
+        from dxf_checks import run_checks
+
+        output = Path(workspace) / task["grade"]["output"]
+        return output.is_file() and run_checks(output, task["grade"]["checks"])[0]
     if "grade" in task:
         output = Path(workspace) / task["grade"]["output"]
         if not output.is_file():

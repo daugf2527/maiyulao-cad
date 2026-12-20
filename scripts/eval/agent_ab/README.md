@@ -46,13 +46,15 @@ python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --cli "
 ## 任务库
 
 - 已有 30 题：`tests/fixtures/eval_agent_tasks.jsonl`（T1–T8：元数据、标注、空间查询、标题栏、算量、审图、改图、套图一致性），都有 ezdxf 真值。
-- 补缺 16 题草案：`gap_tasks.draft.jsonl`。现有题库缺的正是 #244 声称收益最大的场景：
-  - 参数化新建（4 题）
-  - 改参数后受保护几何不变（3 题，即 L2-Z）
-  - 大图输出压力（4 题，canteen.dwg：inspect ≈61 KB，audit ≈178 KB）
-  - 几何废图审查（3 题）
-  - 多步任务（2 题）
-- 草案 **不会被 runner 加载**（`split: draft`），转正前每题都要满足：有独立真值（不能用本项目 CLI 自证）、有判分器、有固定输入。`status` 字段标明了缺什么。
+- 新增 11 题：`tests/fixtures/eval_agent_ab_tasks.jsonl`，补现有题库测不到、而 #244 声称收益最大的场景：
+  - 参数化新建（C01–C04：法兰、柱网、双线墙房间、轴网+标注）
+  - 改参数后受保护几何不变（Z01–Z03，即 L2-Z）
+  - 几何废图审查（A01–A03：未闭合房间、重复线、假尺寸；图纸由 `gen_fixtures.py` 确定性生成）
+  - 多步改图（M02）
+  - 真值全部来自构造（题面写死了每个数），判分器 `dxf_checks.py` 用 ezdxf 读 AI 的输出图，不用本项目 CLI 自证。
+  - 运行：`agent_task_eval.py --tasks tests/fixtures/eval_agent_ab_tasks.jsonl ...`
+- **判分器对照**：`validate_tasks.py` 给每道题造一份正确答案和一份错误答案，正确的必须通过、错误的必须被拒。v11.6.0 上 11/11 正常。
+- 仍是草案的 5 题：`gap_tasks.draft.jsonl`（大图 L01–L04 需要不依赖本项目的独立真值；M01 需要房间面积真值），runner 不加载。
 
 ## 预先登记的判定规则（跑之前写死，跑完不改）
 
