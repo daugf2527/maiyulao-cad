@@ -144,6 +144,54 @@ function Download-WithFallback {
     throw "All download attempts failed for $RawUrl. Last error: $LastErr"
 }
 
+function Move-InstalledBinaryAside {
+    param([string]$Dir)
+    Get-ChildItem -LiteralPath $Dir -Filter "maiyulao-cad.exe.*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+    $Current = Join-Path $Dir "maiyulao-cad.exe"
+    if (-not (Test-Path -LiteralPath $Current)) {
+        return $null
+    }
+    $AsideName = "maiyulao-cad.exe.$([guid]::NewGuid().ToString('N')).old"
+    Rename-Item -LiteralPath $Current -NewName $AsideName
+    return (Join-Path $Dir $AsideName)
+}
+
+function Publish-EnvironmentChange {
+    if (-not ("MaiyulaoCad.NativeMethods" -as [type])) {
+        Add-Type -Namespace MaiyulaoCad -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+    }
+    $Result = [UIntPtr]::Zero
+    [void][MaiyulaoCad.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$Result)
+}
+
+function Add-UserPathEntry {
+    param(
+        [string]$Dir,
+        [string]$EnvironmentKey = "Environment"
+    )
+    $Key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($EnvironmentKey)
+    try {
+        $Raw = [string]$Key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $Wanted = $Dir.TrimEnd('\')
+        foreach ($Entry in ($Raw -split ';')) {
+            if ($Entry -and ([Environment]::ExpandEnvironmentVariables($Entry).TrimEnd('\') -ieq $Wanted)) {
+                return $false
+            }
+        }
+        $NewPath = if ($Raw) { "$Dir;$Raw" } else { $Dir }
+        $Key.SetValue("Path", $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+        $Key.Close()
+    }
+    Publish-EnvironmentChange
+    return $true
+}
+
 $Version = Resolve-LatestVersion
 $InstallDir = if ($env:MAIYULAO_CAD_INSTALL_DIR) { $env:MAIYULAO_CAD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "maiyulao-cad\bin" }
 $IsLegacyWin = ($env:MAIYULAO_CAD_WIN7 -eq "1") -or ([System.Environment]::OSVersion.Version -lt [Version]"10.0")
@@ -218,11 +266,23 @@ try {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
+    $Aside = Move-InstalledBinaryAside -Dir $InstallDir
+    try {
+        Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
+    } catch {
+        if ($Aside) {
+            Move-Item -LiteralPath $Aside -Destination (Join-Path $InstallDir "maiyulao-cad.exe") -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if ($Aside) {
+        Remove-Item -LiteralPath $Aside -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $Aside) {
+            Write-Warning "The previous maiyulao-cad.exe is still running (for example as an MCP server). Restart that application to use $Version; the old copy is removed on the next install."
+        }
+    }
 
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($UserPath -notlike "*$InstallDir*") {
-        [Environment]::SetEnvironmentVariable("Path", "$InstallDir;$UserPath", "User")
+    if (Add-UserPathEntry -Dir $InstallDir) {
         $env:Path = "$InstallDir;$env:Path"
         Write-Host "Added $InstallDir to user PATH."
     }
