@@ -109,6 +109,10 @@ pub fn decode_from_dxf_codes(
         dimline_offset: None,
         measurements: Vec::new(),
         measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
     })
 }
 
@@ -583,6 +587,10 @@ fn dimension2_stream_entity(
         dimline_offset: None,
         measurements: Vec::new(),
         measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
     };
     match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
         Ok(run) => {
@@ -676,6 +684,10 @@ pub fn decode_binary_tarch_fields(
                     dimline_offset: Some(run.dimline_offset),
                     measurements: run.segments,
                     measurement_labels: Vec::new(),
+                    object_scale: None,
+                    object_scale_source: None,
+                    dimline_offset_unavailable_reason: None,
+                    dimension_run_unavailable_reason: None,
                 });
             }
         }
@@ -1118,6 +1130,10 @@ pub fn decode_binary_tarch_fields(
         dimline_offset: None,
         measurements: Vec::new(),
         measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
     })
 }
 
@@ -1253,6 +1269,10 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         dimline_offset: None,
                         measurements: Vec::new(),
                         measurement_labels: Vec::new(),
+                        object_scale: None,
+                        object_scale_source: None,
+                        dimline_offset_unavailable_reason: None,
+                        dimension_run_unavailable_reason: None,
                     });
                 }
                 let _ = &p.payload;

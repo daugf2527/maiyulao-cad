@@ -2051,9 +2051,9 @@ impl<'a> RichBuildCtx<'a> {
                         push_line(*m, *d);
                     }
                 }
-                // Decoded label height when present; otherwise the paper-standard
-                // dimension text height scaled by the drawing's dimension scale,
-                // the same rule native dimensions follow.
+                // Decoded label height when present; otherwise a fixed 3.0 paper-unit
+                // height x max($DIMSCALE, 1), the fixed fallback for decoded dimension
+                // runs. Unlike TOLERANCE it is not derived from $DIMTXT/$INSUNITS.
                 let height_world =
                     chain.label_height.unwrap_or(3.0 * self.doc.header.dim_scale.max(1.0)) * mat.scale_est();
                 let dir = dec.direction_rad.unwrap_or(0.0);
