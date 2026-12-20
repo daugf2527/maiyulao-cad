@@ -2395,9 +2395,9 @@ const TILE_META = {meta_json};
 
 fn collect_text_label_points_from_ir(
     ir: &RichSceneIR,
-    _do_rot: bool,
-    _cos_a: f64,
-    _sin_a: f64,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
 ) -> Vec<(f64, f64, String)> {
     let mut out = Vec::new();
     let mut seen_groups: HashSet<u32> = HashSet::new();
