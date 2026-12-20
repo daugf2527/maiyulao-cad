@@ -1600,6 +1600,10 @@ struct RequestSnapshot {
     identity: Option<RequestIdentity>,
     inspect_cache: HashMap<(String, bool, bool), Arc<InspectOutput>>,
     scene_cache: HashMap<(String, bool), Arc<scene_ir::NormalizedScene>>,
+    /// Per-layout unrotated (`ucs_deg == 0`) in-memory scenes for the loaded host document,
+    /// kept separate from `scene_cache` so `parent_path = None` builds never poison callers of
+    /// `request_cached_scene` expecting XREF-tracked scenes.
+    doc_scene_cache: HashMap<String, Arc<scene_ir::NormalizedScene>>,
 }
 
 struct RequestIdentity {
@@ -1611,6 +1615,7 @@ struct RequestIdentity {
 
 thread_local! {
     static REQUEST_SNAPSHOT: std::cell::RefCell<Option<RequestSnapshot>> = const { std::cell::RefCell::new(None) };
+    static ACTIVE_DOC_SCENES: std::cell::RefCell<Option<(usize, HashMap<String, Arc<scene_ir::NormalizedScene>>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Reuse one host document during synchronous layout selection, query, measurement and
@@ -1639,7 +1644,28 @@ fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnO
         identity: None,
         inspect_cache: HashMap::new(),
         scene_cache: HashMap::new(),
+        doc_scene_cache: HashMap::new(),
     })));
+    run()
+}
+
+/// Scope an in-memory per-layout unrotated `NormalizedScene` cache to the live borrow of `doc`.
+/// Ensures `inspect_with_rows` builds at most one unrotated `NormalizedScene` per layout even
+/// outside `with_request_snapshot` (e.g. `with_request_version` or standalone unit tests).
+pub(crate) fn with_doc_scene_scope<T>(doc: &CadDocument, run: impl FnOnce() -> T) -> T {
+    let doc_ptr = std::ptr::from_ref(doc) as usize;
+    let already_active = ACTIVE_DOC_SCENES
+        .with_borrow(|slot| slot.as_ref().is_some_and(|(p, _)| *p == doc_ptr));
+    if already_active {
+        return run();
+    }
+    struct Restore(Option<(usize, HashMap<String, Arc<scene_ir::NormalizedScene>>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_DOC_SCENES.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(ACTIVE_DOC_SCENES.replace(Some((doc_ptr, HashMap::new()))));
     run()
 }
 
@@ -1849,6 +1875,98 @@ pub(crate) fn record_request_scene(
             snapshot.scene_cache.insert(active_key, Arc::clone(scene));
         }
     });
+}
+
+/// Record an unrotated (`ucs_deg.abs() <= 1.0`) `NormalizedScene` for `doc` in any matching
+/// request snapshot or active [`with_doc_scene_scope`]. Does not overwrite
+/// `REQUEST_SNAPSHOT.scene_cache`, keeping XREF-tracked scenes isolated from in-memory builds.
+pub(crate) fn record_request_doc_scene(
+    doc: &CadDocument,
+    layout_name: &str,
+    scene: &Arc<scene_ir::NormalizedScene>,
+) {
+    if scene.ucs_deg.abs() > 1.0 {
+        return;
+    }
+    let req_key = normalize_request_layout_key(layout_name);
+    let active_key = normalize_request_layout_key(&scene.active_layout);
+    let doc_ptr = std::ptr::from_ref(doc) as usize;
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        if let Some(snapshot) = slot.as_mut().filter(|s| {
+            s.loaded
+                .as_ref()
+                .is_some_and(|(loaded, _)| std::ptr::eq(loaded.doc.as_ref(), doc))
+        }) {
+            snapshot
+                .doc_scene_cache
+                .insert(req_key.clone(), Arc::clone(scene));
+            snapshot
+                .doc_scene_cache
+                .insert(active_key.clone(), Arc::clone(scene));
+        }
+    });
+    ACTIVE_DOC_SCENES.with_borrow_mut(|slot| {
+        if let Some((cur_ptr, map)) = slot.as_mut() {
+            if *cur_ptr == doc_ptr {
+                map.insert(req_key, Arc::clone(scene));
+                map.insert(active_key, Arc::clone(scene));
+            }
+        }
+    });
+}
+
+/// Borrow or lazily build-and-cache an unrotated (`ucs_deg == 0`) `NormalizedScene` for
+/// `(doc, layout_name)`.
+///
+/// Reuses `REQUEST_SNAPSHOT.scene_cache` (from `request_cached_scene` / `load_scene_snapshot`)
+/// first when `doc` matches the request host, then `REQUEST_SNAPSHOT.doc_scene_cache` /
+/// [`with_doc_scene_scope`], avoiding duplicate `NormalizedScene` construction across inspect,
+/// table/titleblock/angle/border/unit/diagonal-header passes.
+pub(crate) fn request_or_build_unrotated_scene(
+    doc: &CadDocument,
+    layout_name: &str,
+) -> Result<Arc<scene_ir::NormalizedScene>, String> {
+    let key = normalize_request_layout_key(layout_name);
+    let doc_ptr = std::ptr::from_ref(doc) as usize;
+    if let Some(hit) = REQUEST_SNAPSHOT.with_borrow(|slot| {
+        let snapshot = slot.as_ref()?;
+        let matches_host = snapshot
+            .loaded
+            .as_ref()
+            .is_some_and(|(loaded, _)| std::ptr::eq(loaded.doc.as_ref(), doc));
+        if !matches_host {
+            return None;
+        }
+        if let Some(sc) = snapshot.scene_cache.get(&(key.clone(), false)) {
+            return Some(Arc::clone(sc));
+        }
+        if let Some(sc) = snapshot
+            .scene_cache
+            .get(&(key.clone(), true))
+            .filter(|sc| sc.ucs_deg.abs() <= 1.0)
+        {
+            return Some(Arc::clone(sc));
+        }
+        snapshot.doc_scene_cache.get(&key).map(Arc::clone)
+    }) {
+        return Ok(hit);
+    }
+    if let Some(hit) = ACTIVE_DOC_SCENES.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|(p, _)| *p == doc_ptr)
+            .and_then(|(_, map)| map.get(&key).map(Arc::clone))
+    }) {
+        return Ok(hit);
+    }
+    let scene = Arc::new(crate::scene_ir::build_normalized_scene_with_opts(
+        doc,
+        None,
+        layout_name,
+        false,
+        &[],
+    )?);
+    record_request_doc_scene(doc, layout_name, &scene);
+    Ok(scene)
 }
 
 pub(crate) fn load_versioned_doc(

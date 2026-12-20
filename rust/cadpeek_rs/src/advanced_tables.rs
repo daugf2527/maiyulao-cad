@@ -268,9 +268,7 @@ pub fn detect_diagonal_headers_rs(
         return None;
     }
     let layout_name = infer_layout_name_from_ents(doc, ents);
-    let scene =
-        crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-            .ok()?;
+    let scene = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()?;
     detect_diagonal_headers_from_scene(&scene, table, texts, do_rot, cos_a, sin_a)
 }
 
@@ -292,9 +290,7 @@ pub fn detect_all_diagonal_headers_rs(
         return Vec::new();
     }
     let layout_name = infer_layout_name_from_ents(doc, ents);
-    let Ok(scene) =
-        crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-    else {
+    let Ok(scene) = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name) else {
         return Vec::new();
     };
     detect_all_diagonal_headers_from_scene(&scene, tables, texts, do_rot, cos_a, sin_a)

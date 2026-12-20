@@ -86,17 +86,16 @@ pub(crate) fn extract_grid_tables_rs(
     let min_seg_len = (med_th * 0.45).max(1e-12);
 
     let scene_opt = infer_layout_name_for_ents(doc, ents).and_then(|layout_name| {
-        crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[]).ok()
+        crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()
     });
 
-    // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
-    // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
-    // reaching parameter tables and title blocks at the end of the DWG.
-    let large_scene = ents.len() > 20_000
-        || scene_opt
-            .as_ref()
-            .is_some_and(|s| s.entities.len() > 20_000);
-    let text_tree_opt: Option<(RTree<[f64; 2]>, f64)> = if large_scene {
+    // On massive terrain/plan drawings (>20k top-level entities), pre-filter orthogonal segments
+    // by proximity to extracted texts so 400k+ distant contour lines cannot exhaust the segment
+    // budget before reaching parameter tables and title blocks at the end of the DWG.
+    // Intentionally check top-level `ents.len()` rather than expanded `scene.entities.len()` so
+    // block-expansion fan-outs that exceed `SEGMENT_LIMIT` remain visible as
+    // `segment_budget_exhausted` instead of being silently dropped by text-proximity culling.
+    let text_tree_opt: Option<(RTree<[f64; 2]>, f64)> = if ents.len() > 20_000 {
         let pts: Vec<[f64; 2]> = texts.iter().map(|t| [t.x, t.y]).collect();
         let pad = (med_th * 16.0).max(sheet_ref * 0.04);
         Some((RTree::bulk_load(pts), pad))

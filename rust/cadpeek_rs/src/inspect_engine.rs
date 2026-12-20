@@ -551,6 +551,17 @@ fn inspect_with_rows(
     probe: ProbeInfo,
     opts: InspectRunOptions<'_>,
 ) -> Result<InspectOutput, String> {
+    crate::doc_loader::with_doc_scene_scope(doc, || {
+        inspect_with_rows_inner(path_str, doc, probe, opts)
+    })
+}
+
+fn inspect_with_rows_inner(
+    path_str: &str,
+    doc: &CadDocument,
+    probe: ProbeInfo,
+    opts: InspectRunOptions<'_>,
+) -> Result<InspectOutput, String> {
     crate::cache_version::check_cancelled()?;
     crate::cad_trace!("inspect.extract", "retain_rows" => opts.retain_rows);
     let _inspection =

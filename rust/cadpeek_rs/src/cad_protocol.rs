@@ -2494,8 +2494,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
 
     let scene_opt = crate::dimensions_scale::infer_layout_name_for_ents(doc, ents).and_then(
         |layout_name| {
-            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-                .ok()
+            crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()
         },
     );
 

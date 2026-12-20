@@ -2465,9 +2465,7 @@ pub fn detect_unit_mismatch_for_doc(
     ents: &[&EntityType],
 ) -> Option<UnitMismatchWarning> {
     if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
-        if let Ok(scene) =
-            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-        {
+        if let Ok(scene) = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name) {
             return detect_unit_mismatch_from_texts(
                 doc.header.insertion_units,
                 scene
@@ -2943,9 +2941,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
 
     let mut used_scene = false;
     if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
-        if let Ok(scene) =
-            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-        {
+        if let Ok(scene) = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name) {
             used_scene = true;
             for ent in &scene.entities {
                 if samples.len() >= 4000 {
@@ -3287,9 +3283,7 @@ pub(crate) fn has_axis_aligned_outer_border(
 
     let mut used_scene = false;
     if let Some(layout_name) = infer_layout_name_for_ents(doc, ents) {
-        if let Ok(scene) =
-            crate::scene_ir::build_normalized_scene_with_opts(doc, None, &layout_name, false, &[])
-        {
+        if let Ok(scene) = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name) {
             used_scene = true;
             for ent in &scene.entities {
                 for_each_scene_straight_seg(ent, None, |p0, p1| {
