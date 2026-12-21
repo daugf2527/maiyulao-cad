@@ -142,13 +142,10 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-          CARGO_PROFILE: ${{ github.event_name == 'push' && 'release' || 'ci' }}
-        run: cargo build --locked --profile "${CARGO_PROFILE}" --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
+        run: cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
       - name: Verify copied CLI on DXF and DWG
         shell: bash
-        env:
-          CARGO_PROFILE: ${{ github.event_name == 'push' && 'release' || 'ci' }}
-        run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/${CARGO_PROFILE}/maiyulao-cad.exe"
+        run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/ci/maiyulao-cad.exe"
 
   standalone-macos:
     name: Standalone CLI (macOS ${{ matrix.arch }})
@@ -182,15 +179,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build & verify macOS ${{ matrix.arch }} standalone CLI
         shell: bash
-        env:
-          CARGO_PROFILE: ${{ github.event_name == 'push' && 'release' || 'ci' }}
         run: |
           set -euo pipefail
           (
             cd rust/cadpeek_rs
-            cargo build --locked --profile "${CARGO_PROFILE}" --no-default-features --features cli --bin maiyulao-cad --target "${{ matrix.target }}"
+            cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad --target "${{ matrix.target }}"
           )
-          BIN="rust/cadpeek_rs/target/${{ matrix.target }}/${CARGO_PROFILE}/maiyulao-cad"
+          BIN="rust/cadpeek_rs/target/${{ matrix.target }}/ci/maiyulao-cad"
           lipo "${BIN}" -verify_arch "${{ matrix.arch }}"
           python3 scripts/ci/verify_platform_compat.py --macos-bin "${BIN}" --max-minos 11.0
           if [ "${{ matrix.run_standalone }}" = "true" ]; then
@@ -237,9 +232,7 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
       - name: Build & install PyO3 extension into .venv
-        env:
-          CARGO_PROFILE: ${{ github.event_name == 'push' && 'release' || 'ci' }}
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile "${CARGO_PROFILE}"
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
       - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |
           set -euo pipefail
@@ -248,6 +241,7 @@ jobs:
           export CAD_BIN="$MAIYULAO_CAD_BIN"
           export CADPEEK_CLI_BIN="$MAIYULAO_CAD_BIN"
           SERIAL_TESTS=(
+            tests/test_python_runtime.py
             tests/test_runtime_stress.py
             tests/test_resource_budget_p0.py
             tests/test_mcp_transport.py
@@ -303,9 +297,7 @@ jobs:
       - name: Check curve topology, area, elapsed time and peak memory
         run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Build & install PyO3 extension into .venv
-        env:
-          CARGO_PROFILE: ${{ github.event_name == 'push' && 'release' || 'ci' }}
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile "${CARGO_PROFILE}"
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
       - name: Check paired geometry and rendered fill oracles
         timeout-minutes: 5
         run: .venv/bin/python scripts/eval/geometry_oracle.py --count 36 --out verification/geometry

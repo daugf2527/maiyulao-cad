@@ -147,6 +147,7 @@ strip = "symbols"
 [profile.ci]
 inherits = "release"
 opt-level = 2
-lto = "thin"
+lto = false
 codegen-units = 16
+incremental = false
 strip = "symbols"
