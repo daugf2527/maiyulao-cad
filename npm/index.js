@@ -103,11 +103,22 @@ function isWrapperCandidate(candidate) {
   return false;
 }
 
+function getEnvironmentValue(env, name) {
+  if (!env || process.platform !== "win32") return env?.[name];
+  // Plain objects passed as opts.env do not behave like Windows process.env.
+  // Match Node's Windows child environment order for case-duplicate keys.
+  let first;
+  for (const key in env) {
+    if (key.toUpperCase() === name && (first === undefined || key < first)) first = key;
+  }
+  return first === undefined ? undefined : env[first];
+}
+
 function getBinaryPath(env = process.env) {
   const isWin = process.platform === "win32";
   const binName = isWin ? "maiyulao-cad.exe" : "maiyulao-cad";
 
-  const explicit = ((env && env.MAIYULAO_CAD_BINARY_PATH) || "").trim();
+  const explicit = (getEnvironmentValue(env, "MAIYULAO_CAD_BINARY_PATH") || "").trim();
   if (explicit) {
     if (isExecutableFile(explicit) && !isWrapperCandidate(explicit)) {
       return fs.realpathSync(explicit);
@@ -132,7 +143,8 @@ function getBinaryPath(env = process.env) {
   );
   if (isExecutableFile(localDev) && !isWrapperCandidate(localDev)) return localDev;
 
-  const rawPath = (env && env.PATH !== undefined ? env.PATH : process.env.PATH) || "";
+  const envPath = getEnvironmentValue(env, "PATH");
+  const rawPath = (envPath === undefined ? process.env.PATH : envPath) || "";
   for (const entry of rawPath.split(path.delimiter)) {
     const dir = entry.trim();
     if (!dir) continue;

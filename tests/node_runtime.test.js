@@ -147,6 +147,47 @@ test("abort also cancels an output stream stalled after child exit", { timeout: 
   await Promise.all([cad.runAsync([]), cad.runAsync([])]);
 });
 
+test("SDK Windows lookup honors mixed-case keys in a plain environment object", () => {
+  const pkg = fs.mkdtempSync(path.join(dir, "win-lookup-"));
+  const sdk = path.join(pkg, "index.js");
+  fs.copyFileSync(path.join(__dirname, "../npm/index.js"), sdk);
+  const parent = path.join(pkg, "parent");
+  const child = path.join(pkg, "child");
+  const manual = path.join(pkg, "manual.exe");
+  for (const folder of [parent, child]) {
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "maiyulao-cad.exe"), "binary fixture");
+  }
+  fs.writeFileSync(manual, "binary fixture");
+
+  // Test resolution only. No Windows binary needs to run on the test host.
+  const script = `
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const [sdk, parent, child, manual] = process.argv.slice(1);
+    process.env.PATH = parent;
+    const { getBinaryPath } = require(sdk);
+    const assert = require("node:assert/strict");
+    for (const Path of ["", null]) {
+      assert.throws(() => getBinaryPath({ Path }), { code: "ENOENT" });
+    }
+    const results = [
+      getBinaryPath({ Path: child }),
+      getBinaryPath({ Path: child, PATH: parent }),
+      getBinaryPath({ Path: child, maiyulao_cad_binary_path: manual }),
+      getBinaryPath({}),
+      getBinaryPath(Object.create({ Path: child })),
+    ];
+    process.stdout.write(JSON.stringify(results));
+  `;
+  const found = JSON.parse(execFileSync(process.execPath, ["-e", script, sdk, parent, child, manual], {
+    encoding: "utf8",
+  }));
+  const parentExe = path.join(parent, "maiyulao-cad.exe");
+  const childExe = path.join(child, "maiyulao-cad.exe");
+  assert.deepEqual(found, [childExe, parentExe, manual, parentExe, childExe]
+    .map(name => fs.realpathSync(name)));
+});
+
 test("CLI wrapper and SDK never self-recurse when vendor binary is missing and npm/bin leads PATH (#30)", () => {
   const iso = fs.mkdtempSync(path.join(dir, "no-vendor-"));
   const pkgNpm = path.join(iso, "pkg", "npm");
