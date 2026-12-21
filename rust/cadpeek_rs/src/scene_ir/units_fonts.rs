@@ -254,7 +254,7 @@ pub fn substitute_dim_measurement(override_text: &str, actual_measurement: f64) 
 
 pub fn default_shx_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = cad_runtime::runtime_config::RuntimeConfig::from_env().home_dir {
         dirs.push(PathBuf::from(&home).join(".local/share/cadpeek/shx"));
         dirs.push(PathBuf::from(&home).join(".local/share/fonts/shx"));
     }

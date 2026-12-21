@@ -1,0 +1,315 @@
+//! Centralized, strongly-typed runtime configuration boundary (`#283`).
+//!
+//! All `L1..L5` modules in `cad-runtime` and `maiyulao-cad` read runtime configuration
+//! exclusively through [`RuntimeConfig`] rather than calling `std::env::var` / `var_os`
+//! with scattered string keys. Every registered knob declares a canonical `MAIYULAO_*`
+//! primary name alongside its backwards-compatible `CADPEEK_*` alias in [`ENV_VAR_SPECS`].
+//!
+//! Note: [`RuntimeConfig`] intentionally exposes **no** arbitrary string-key pass-through
+//! (`var(&str)` / `var_os(&str)`), ensuring every runtime environment variable is registered,
+//! typed, documented, and unit-testable via [`RuntimeConfig::from_lookup`] without unsafe
+//! `std::env::set_var` races.
+
+use std::ffi::OsString;
+
+/// Default memory & budget constants mirrored from runtime subsystems.
+pub const DEFAULT_WORKING_SET_MB: usize = 2048;
+pub const DEFAULT_DOC_CACHE_MB: usize = 192;
+pub const DEFAULT_SCENE_CACHE_MB: usize = 128;
+pub const DEFAULT_SURFACE_CACHE_MB: usize = 16;
+pub const DEFAULT_MAX_DWG_DECOMPRESSED_MB: usize = 512;
+pub const DEFAULT_MCP_INPUT_MB: usize = 64;
+pub const DEFAULT_MCP_OUTPUT_MB: usize = 64;
+pub const DEFAULT_MCP_RESULT_MB: usize = 6;
+pub const DEFAULT_NODING_BUDGET_MS: u64 = 30_000;
+
+/// Machine-readable descriptor for every supported runtime environment variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvVarSpec {
+    pub primary: &'static str,
+    pub legacy_alias: Option<&'static str>,
+    pub description: &'static str,
+}
+
+/// Complete single-source catalog of `L1..L5` runtime configuration environment knobs.
+pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
+    EnvVarSpec { primary: "MAIYULAO_VERIFY_CONTENT", legacy_alias: Some("CADPEEK_VERIFY_CONTENT"), description: "Hash file bytes during cache version checks when set to 1" },
+    EnvVarSpec { primary: "MAIYULAO_XREF_CACHE", legacy_alias: Some("CADPEEK_XREF_CACHE"), description: "Enable XREF/scene/measure caches unless set to 0" },
+    EnvVarSpec { primary: "MAIYULAO_XREF_ROOT", legacy_alias: Some("CADPEEK_XREF_ROOT"), description: "Explicit strict root directory for XREF sandbox policy" },
+    EnvVarSpec { primary: "MAIYULAO_XREF_SANDBOX", legacy_alias: Some("CADPEEK_XREF_SANDBOX"), description: "XREF sandbox policy mode (disabled|allow_local|strict_dir)" },
+    EnvVarSpec { primary: "MAIYULAO_MCP_STRUCTURED", legacy_alias: Some("CADPEEK_MCP_STRUCTURED"), description: "Emit structured MCP tool output unless set to 0" },
+    EnvVarSpec { primary: "MAIYULAO_MCP_WORKERS", legacy_alias: Some("CADPEEK_MCP_WORKERS"), description: "MCP worker thread count override" },
+    EnvVarSpec { primary: "MAIYULAO_MCP_INPUT_MB", legacy_alias: Some("CADPEEK_MCP_INPUT_MB"), description: "Max MCP inbound JSON-RPC message size in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_MCP_OUTPUT_MB", legacy_alias: Some("CADPEEK_MCP_OUTPUT_MB"), description: "Max MCP buffered output size in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_MCP_RESULT_MB", legacy_alias: Some("CADPEEK_MCP_RESULT_MB"), description: "Max single MCP tool result size in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_WORKING_SET_MB", legacy_alias: Some("CADPEEK_WORKING_SET_MB"), description: "Process working-set admission budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_DOC_CACHE_MB", legacy_alias: Some("CADPEEK_DOC_CACHE_MB"), description: "In-memory parsed CAD document LRU cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_SCENE_CACHE_MB", legacy_alias: Some("CADPEEK_SCENE_CACHE_MB"), description: "NormalizedScene LRU cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D surface explode cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_MAX_DWG_DECOMPRESSED_MB", legacy_alias: Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB"), description: "DWG decompression ceiling in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_TRACE_JSONL", legacy_alias: Some("CADPEEK_TRACE_JSONL"), description: "Optional JSONL path for structured runtime traces" },
+    EnvVarSpec { primary: "MAIYULAO_MEASURE_CACHE_DIR", legacy_alias: Some("CADPEEK_MEASURE_CACHE_DIR"), description: "Opt-in disk directory for CLI measure cache" },
+    EnvVarSpec { primary: "MAIYULAO_PDF_OCG", legacy_alias: Some("CADPEEK_PDF_OCG"), description: "Override PDF Optional Content Group (OCG) layer export" },
+    EnvVarSpec { primary: "MAIYULAO_BATCH_THREADS", legacy_alias: Some("CADPEEK_BATCH_THREADS"), description: "Dedicated Rayon batch thread pool size" },
+    EnvVarSpec { primary: "RAYON_NUM_THREADS", legacy_alias: None, description: "Global Rayon worker thread count" },
+    EnvVarSpec { primary: "MAIYULAO_PYTHON_THREADS", legacy_alias: Some("CADPEEK_PYTHON_THREADS"), description: "PyO3 worker thread count override" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_MAX_EXPANDED", legacy_alias: Some("CADPEEK_MAX_EXPANDED_ENTITIES"), description: "Max expanded INSERT/MINSERT entities per drawing (0 disables)" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_MAX_OLE_BYTES", legacy_alias: Some("CADPEEK_MAX_OLE_BYTES"), description: "Max OLE2 payload bytes per drawing (0 disables)" },
+    EnvVarSpec { primary: "MAIYULAO_ACCORE_BIN", legacy_alias: None, description: "Optional AutoCAD Core Console sidecar binary path" },
+    EnvVarSpec { primary: "MAIYULAO_ACCORE_COMMANDS", legacy_alias: None, description: "Optional comma-separated AcCore sidecar command list" },
+    EnvVarSpec { primary: "MAIYULAO_KEEP_ACCORE_SANDBOX", legacy_alias: None, description: "Retain AcCore sidecar temporary directory when set to 1/true" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_FONT", legacy_alias: Some("CADPEEK_CJK_FONT"), description: "Preferred CJK/TrueType font file path for rendering" },
+    EnvVarSpec { primary: "MAIYULAO_NODING_BUDGET_MS", legacy_alias: Some("CADPEEK_NODING_BUDGET_MS"), description: "Planar cycle noding virtual millisecond budget" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_LOOP_WORK_BUDGET", legacy_alias: Some("CADPEEK_LOOP_WORK_BUDGET"), description: "Closed-loop work-unit budget cap" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_LOOP_BUDGET_MS", legacy_alias: Some("CADPEEK_LOOP_BUDGET_MS"), description: "Closed-loop virtual millisecond budget cap" },
+    EnvVarSpec { primary: "MAIYULAO_CAD_LOOP_MAX_CONTOURS", legacy_alias: Some("CADPEEK_LOOP_MAX_CONTOURS"), description: "Closed-loop maximum contour count cap" },
+    EnvVarSpec { primary: "MAIYULAO_OVERLAY_POINT_BUDGET", legacy_alias: Some("CADPEEK_OVERLAY_POINT_BUDGET"), description: "Maximum overlay polygon vertex budget" },
+    EnvVarSpec { primary: "MAIYULAO_POLYGONIZER", legacy_alias: Some("CADPEEK_POLYGONIZER"), description: "Select polygonizer engine (`legacy` enables fallback)" },
+];
+
+/// Immutable, strongly-typed snapshot of all `L1..L5` runtime configuration knobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub verify_content: bool,
+    pub xref_cache_enabled: bool,
+    pub xref_root: Option<String>,
+    pub xref_sandbox: Option<String>,
+    pub mcp_structured: bool,
+    pub mcp_workers: Option<usize>,
+    pub mcp_input_mb: usize,
+    pub mcp_output_mb: usize,
+    pub mcp_result_mb: usize,
+    pub working_set_mb: usize,
+    pub doc_cache_mb: usize,
+    pub scene_cache_mb: usize,
+    pub surface_cache_mb: usize,
+    pub max_dwg_decompressed_mb: usize,
+    pub trace_jsonl: Option<String>,
+    pub measure_cache_dir: Option<OsString>,
+    pub pdf_ocg: Option<OsString>,
+    pub batch_threads: Option<usize>,
+    pub rayon_num_threads: Option<usize>,
+    pub rayon_num_threads_is_set: bool,
+    pub python_threads: Result<String, std::env::VarError>,
+    pub max_expanded_entities: Option<u64>,
+    pub max_ole_bytes: Option<usize>,
+    pub accore_bin: Option<String>,
+    pub accore_commands: Option<String>,
+    pub keep_accore_sandbox: bool,
+    pub font_paths: Vec<String>,
+    pub xdg_data_home: Option<String>,
+    pub home_dir: Option<String>,
+    pub noding_budget_ms: u64,
+    pub loop_work_budget: Option<u64>,
+    pub loop_budget_ms: Option<u64>,
+    pub loop_max_contours: Option<usize>,
+    pub overlay_point_budget: Option<usize>,
+    pub polygonizer_legacy: bool,
+}
+
+struct EnvLookup<F> {
+    lookup: F,
+}
+
+impl<F: FnMut(&str) -> Option<OsString>> EnvLookup<F> {
+    fn os(&mut self, primary: &str, alias: Option<&str>) -> Option<OsString> {
+        (self.lookup)(primary).or_else(|| alias.and_then(&mut self.lookup))
+    }
+
+    fn text(&mut self, primary: &str, alias: Option<&str>) -> Option<String> {
+        self.os(primary, alias).and_then(|v| v.into_string().ok())
+    }
+
+    fn result(&mut self, primary: &str, alias: Option<&str>) -> Result<String, std::env::VarError> {
+        match self.os(primary, alias) {
+            None => Err(std::env::VarError::NotPresent),
+            Some(v) => v.into_string().map_err(std::env::VarError::NotUnicode),
+        }
+    }
+
+    fn usize_opt(&mut self, primary: &str, alias: Option<&str>) -> Option<usize> {
+        self.text(primary, alias)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    }
+
+    fn u64_opt(&mut self, primary: &str, alias: Option<&str>) -> Option<u64> {
+        self.text(primary, alias)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }
+}
+
+impl RuntimeConfig {
+    /// Snapshot the current process environment into a typed [`RuntimeConfig`].
+    pub fn from_env() -> Self {
+        Self::from_os_lookup(|key| std::env::var_os(key))
+    }
+
+    /// Build a [`RuntimeConfig`] from a pure UTF-8 lookup closure (zero global env mutation).
+    pub fn from_lookup<'a, F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<&'a str>,
+    {
+        Self::from_os_lookup(|key| lookup(key).map(OsString::from))
+    }
+
+    /// Build a [`RuntimeConfig`] from an arbitrary OS-string lookup closure.
+    pub fn from_os_lookup<F>(lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let mut env = EnvLookup { lookup };
+        let rayon_raw = env.os("RAYON_NUM_THREADS", None);
+        let rayon_num_threads_is_set = rayon_raw.is_some();
+        let rayon_num_threads = rayon_raw
+            .and_then(|v| v.into_string().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let mut font_paths = Vec::new();
+        for k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
+            if let Some(v) = env.text(k, None).filter(|s| !s.is_empty()) {
+                font_paths.push(v);
+            }
+        }
+        Self {
+            verify_content: env.os("MAIYULAO_VERIFY_CONTENT", Some("CADPEEK_VERIFY_CONTENT")).is_some_and(|v| v == "1"),
+            xref_cache_enabled: env.os("MAIYULAO_XREF_CACHE", Some("CADPEEK_XREF_CACHE")).is_none_or(|v| v != "0"),
+            xref_root: env.text("MAIYULAO_XREF_ROOT", Some("CADPEEK_XREF_ROOT")),
+            xref_sandbox: env.text("MAIYULAO_XREF_SANDBOX", Some("CADPEEK_XREF_SANDBOX")),
+            mcp_structured: env.text("MAIYULAO_MCP_STRUCTURED", Some("CADPEEK_MCP_STRUCTURED")).is_none_or(|v| v.trim() != "0"),
+            mcp_workers: env.usize_opt("MAIYULAO_MCP_WORKERS", Some("CADPEEK_MCP_WORKERS")),
+            mcp_input_mb: env.usize_opt("MAIYULAO_MCP_INPUT_MB", Some("CADPEEK_MCP_INPUT_MB")).unwrap_or(DEFAULT_MCP_INPUT_MB),
+            mcp_output_mb: env.usize_opt("MAIYULAO_MCP_OUTPUT_MB", Some("CADPEEK_MCP_OUTPUT_MB")).unwrap_or(DEFAULT_MCP_OUTPUT_MB),
+            mcp_result_mb: env.usize_opt("MAIYULAO_MCP_RESULT_MB", Some("CADPEEK_MCP_RESULT_MB")).unwrap_or(DEFAULT_MCP_RESULT_MB),
+            working_set_mb: env.usize_opt("MAIYULAO_WORKING_SET_MB", Some("CADPEEK_WORKING_SET_MB")).unwrap_or(DEFAULT_WORKING_SET_MB),
+            doc_cache_mb: env.usize_opt("MAIYULAO_DOC_CACHE_MB", Some("CADPEEK_DOC_CACHE_MB")).unwrap_or(DEFAULT_DOC_CACHE_MB),
+            scene_cache_mb: env.usize_opt("MAIYULAO_SCENE_CACHE_MB", Some("CADPEEK_SCENE_CACHE_MB")).unwrap_or(DEFAULT_SCENE_CACHE_MB),
+            surface_cache_mb: env.usize_opt("MAIYULAO_SURFACE_CACHE_MB", Some("CADPEEK_SURFACE_CACHE_MB")).unwrap_or(DEFAULT_SURFACE_CACHE_MB),
+            max_dwg_decompressed_mb: env.usize_opt("MAIYULAO_MAX_DWG_DECOMPRESSED_MB", Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB")).unwrap_or(DEFAULT_MAX_DWG_DECOMPRESSED_MB),
+            trace_jsonl: env.text("MAIYULAO_TRACE_JSONL", Some("CADPEEK_TRACE_JSONL")).filter(|v| !v.trim().is_empty()),
+            measure_cache_dir: env.os("MAIYULAO_MEASURE_CACHE_DIR", Some("CADPEEK_MEASURE_CACHE_DIR")).filter(|v| !v.is_empty()),
+            pdf_ocg: env.os("MAIYULAO_PDF_OCG", Some("CADPEEK_PDF_OCG")),
+            batch_threads: env.usize_opt("MAIYULAO_BATCH_THREADS", Some("CADPEEK_BATCH_THREADS")),
+            rayon_num_threads,
+            rayon_num_threads_is_set,
+            python_threads: env.result("MAIYULAO_PYTHON_THREADS", Some("CADPEEK_PYTHON_THREADS")),
+            max_expanded_entities: env.u64_opt("MAIYULAO_CAD_MAX_EXPANDED", Some("CADPEEK_MAX_EXPANDED_ENTITIES")),
+            max_ole_bytes: env.usize_opt("MAIYULAO_CAD_MAX_OLE_BYTES", Some("CADPEEK_MAX_OLE_BYTES")),
+            accore_bin: env.text("MAIYULAO_ACCORE_BIN", None).filter(|v| !v.trim().is_empty()),
+            accore_commands: env.text("MAIYULAO_ACCORE_COMMANDS", None),
+            keep_accore_sandbox: env.text("MAIYULAO_KEEP_ACCORE_SANDBOX", None).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")),
+            font_paths,
+            xdg_data_home: env.text("XDG_DATA_HOME", None),
+            home_dir: env.text("HOME", None),
+            noding_budget_ms: env.u64_opt("MAIYULAO_NODING_BUDGET_MS", Some("CADPEEK_NODING_BUDGET_MS")).unwrap_or(DEFAULT_NODING_BUDGET_MS),
+            loop_work_budget: env.u64_opt("MAIYULAO_CAD_LOOP_WORK_BUDGET", Some("CADPEEK_LOOP_WORK_BUDGET")),
+            loop_budget_ms: env.u64_opt("MAIYULAO_CAD_LOOP_BUDGET_MS", Some("CADPEEK_LOOP_BUDGET_MS")),
+            loop_max_contours: env.usize_opt("MAIYULAO_CAD_LOOP_MAX_CONTOURS", Some("CADPEEK_LOOP_MAX_CONTOURS")),
+            overlay_point_budget: env.usize_opt("MAIYULAO_OVERLAY_POINT_BUDGET", Some("CADPEEK_OVERLAY_POINT_BUDGET")),
+            polygonizer_legacy: env.text("MAIYULAO_POLYGONIZER", Some("CADPEEK_POLYGONIZER")).is_some_and(|v| v.trim() == "legacy"),
+        }
+    }
+
+    #[inline]
+    pub fn working_set_bytes(&self) -> usize {
+        self.working_set_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn doc_cache_bytes(&self) -> usize {
+        self.doc_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn scene_cache_bytes(&self) -> usize {
+        self.scene_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn surface_cache_bytes(&self) -> usize {
+        self.surface_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn max_dwg_decompressed_bytes(&self) -> usize {
+        self.max_dwg_decompressed_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn mcp_input_bytes(&self) -> usize {
+        self.mcp_input_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn mcp_output_bytes(&self) -> usize {
+        self.mcp_output_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn mcp_result_bytes(&self) -> usize {
+        self.mcp_result_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Collect sorted runtime environment pairs for CLI measure disk-cache key fingerprinting,
+    /// excluding trace output paths so enabling tracing never invalidates cached measurements.
+    pub fn fingerprint_env_vars() -> Vec<(OsString, OsString)> {
+        let mut settings: Vec<_> = std::env::vars_os()
+            .filter(|(k, _)| {
+                let k = k.to_string_lossy();
+                (k.starts_with("CADPEEK_")
+                    || k.starts_with("MAIYULAO_")
+                    || k == "RAYON_NUM_THREADS")
+                    && k != "CADPEEK_TRACE_JSONL"
+                    && k != "MAIYULAO_TRACE_JSONL"
+            })
+            .collect();
+        settings.sort();
+        settings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_prefers_maiyulao_primary_and_falls_back_to_cadpeek_alias() {
+        let legacy = RuntimeConfig::from_lookup(|k| match k {
+            "CADPEEK_WORKING_SET_MB" => Some("512"),
+            "CADPEEK_VERIFY_CONTENT" => Some("1"),
+            "CADPEEK_XREF_CACHE" => Some("0"),
+            "CADPEEK_NODING_BUDGET_MS" => Some("12000"),
+            "CADPEEK_POLYGONIZER" => Some("legacy"),
+            _ => None,
+        });
+        assert_eq!(legacy.working_set_mb, 512);
+        assert!(legacy.verify_content);
+        assert!(!legacy.xref_cache_enabled);
+        assert_eq!(legacy.noding_budget_ms, 12_000);
+        assert!(legacy.polygonizer_legacy);
+
+        let primary_wins = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_WORKING_SET_MB" => Some("1024"),
+            "CADPEEK_WORKING_SET_MB" => Some("512"),
+            "MAIYULAO_MCP_STRUCTURED" => Some("0"),
+            "CADPEEK_MCP_STRUCTURED" => Some("1"),
+            _ => None,
+        });
+        assert_eq!(primary_wins.working_set_mb, 1024);
+        assert!(!primary_wins.mcp_structured);
+    }
+
+    #[test]
+    fn runtime_config_defaults_match_documented_budgets() {
+        let cfg = RuntimeConfig::from_lookup(|_| None);
+        assert_eq!(cfg.working_set_mb, DEFAULT_WORKING_SET_MB);
+        assert_eq!(cfg.doc_cache_mb, DEFAULT_DOC_CACHE_MB);
+        assert_eq!(cfg.scene_cache_mb, DEFAULT_SCENE_CACHE_MB);
+        assert_eq!(cfg.surface_cache_mb, DEFAULT_SURFACE_CACHE_MB);
+        assert_eq!(cfg.max_dwg_decompressed_mb, DEFAULT_MAX_DWG_DECOMPRESSED_MB);
+        assert_eq!(cfg.noding_budget_ms, DEFAULT_NODING_BUDGET_MS);
+        assert!(cfg.xref_cache_enabled);
+        assert!(cfg.mcp_structured);
+        assert!(!cfg.verify_content);
+        assert!(!cfg.polygonizer_legacy);
+        assert!(ENV_VAR_SPECS.len() >= 30);
+    }
+}

@@ -1,15 +1,15 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
 
-/// Scene cache budget in bytes: `CADPEEK_SCENE_CACHE_MB` in whole MiB (default 128).
+/// Scene cache budget in bytes: `MAIYULAO_SCENE_CACHE_MB` / `CADPEEK_SCENE_CACHE_MB` (default 128).
 pub(crate) fn scene_cache_budget_bytes() -> usize {
-    crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB)
+    cad_runtime::runtime_config::RuntimeConfig::from_env().scene_cache_bytes()
 }
 
-/// Whether a cached scene with XREF dependencies may be reused: `CADPEEK_XREF_CACHE=0` turns
-/// reuse off; unset or any other value keeps it on.
+/// Whether a cached scene with XREF dependencies may be reused: `MAIYULAO_XREF_CACHE=0` / `CADPEEK_XREF_CACHE=0`
+/// turns reuse off; unset or any other value keeps it on.
 pub(crate) fn xref_scene_cache_enabled() -> bool {
-    std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0")
+    cad_runtime::runtime_config::RuntimeConfig::from_env().xref_cache_enabled
 }
 
 pub(super) fn storage<T>(items: &Vec<T>) -> usize {

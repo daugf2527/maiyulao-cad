@@ -4126,8 +4126,10 @@ pub(crate) fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    let threads = std::env::var("CADPEEK_BATCH_THREADS").ok()
-        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(cores.div_ceil(2)).clamp(1, 4);
+    let threads = cad_runtime::runtime_config::RuntimeConfig::from_env()
+        .batch_threads
+        .unwrap_or(cores.div_ceil(2))
+        .clamp(1, 4);
     let built = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(8 * 1024 * 1024)

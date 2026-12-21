@@ -24,10 +24,8 @@ pub fn stage_or_run_accore_plugin(
             .map_err(|e| format!("Invalid plugin '{}': {e}", p.display()))?;
         kinds.push(format!("{k:?}"));
     }
-    let host_bin = std::env::var("MAIYULAO_ACCORE_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let host_bin = cad_runtime::runtime_config::RuntimeConfig::from_env()
+        .accore_bin
         .map(PathBuf::from);
     let mut cfg = AccoreBridgeConfig::default();
     if let Some(ref bin) = host_bin {
@@ -73,9 +71,7 @@ pub fn stage_or_run_accore_plugin(
         drop(sandbox_temp);
         return Ok(out);
     }
-    let keep_sandbox = std::env::var("MAIYULAO_KEEP_ACCORE_SANDBOX")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false);
+    let keep_sandbox = cad_runtime::runtime_config::RuntimeConfig::from_env().keep_accore_sandbox;
     let sandbox_dir_str = if keep_sandbox {
         sandbox_temp.keep().display().to_string()
     } else {

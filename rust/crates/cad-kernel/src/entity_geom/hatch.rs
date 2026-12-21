@@ -349,7 +349,8 @@ pub fn extract_hatch_geometry(
             }
         }
         let area = if ring.len() >= 3 {
-            contour_signed_area(ring).abs()
+            let a = contour_signed_area(ring).abs();
+            if a.is_finite() { a } else { 0.0 }
         } else {
             0.0
         };
@@ -394,14 +395,12 @@ pub fn extract_hatch_geometry(
         parents[i] = best_parent.map(|(p_idx, _)| p_idx);
     }
 
-    // Among top-level (depth == 0) loops, mark the primary largest loop as "outer"
-    // and any additional non-nested regions as "disjoint".
-    let primary_outer = (0..n).filter(|&i| depths[i] == 0).max_by(|&a, &b| {
-        metas[a]
-            .area
-            .partial_cmp(&metas[b].area)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Among top-level (depth == 0) finite-area loops, mark the primary largest loop as "outer"
+    // and any additional non-nested regions as "disjoint". Filtering `is_finite()` up front
+    // prevents `+NaN` (which `f64::total_cmp` orders above `+inf`) from hijacking `primary_outer`.
+    let primary_outer = (0..n)
+        .filter(|&i| depths[i] == 0 && metas[i].area.is_finite())
+        .max_by(|&a, &b| metas[a].area.total_cmp(&metas[b].area));
 
     let boundary_loops = metas
         .into_iter()
@@ -466,5 +465,28 @@ mod tests {
         assert_eq!(geom.boundary_loops[2].parent_index, Some(1));
         assert_eq!(geom.boundary_loops[3].role, "disjoint");
         assert_eq!(geom.boundary_loops[3].parent_index, None);
+    }
+
+    #[test]
+    fn extract_hatch_with_nan_ring_does_not_panic_or_hijack_outer() {
+        let mut h = Hatch::new();
+        h.is_solid = true;
+        let bad_nan = vec![
+            [f64::NAN, 0.0],
+            [10.0, f64::NAN],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let valid_outer = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        let geom = extract_hatch_geometry(
+            &h,
+            &Mat4::IDENTITY,
+            &[bad_nan, valid_outer],
+            &[0, 1],
+        );
+        assert_eq!(geom.boundary_loops.len(), 2);
+        assert_eq!(geom.boundary_loops[0].area, 0.0);
+        assert_eq!(geom.boundary_loops[1].role, "outer");
+        assert!((geom.boundary_loops[1].area - 10_000.0).abs() < 1e-6);
     }
 }

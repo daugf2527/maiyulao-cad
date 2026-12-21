@@ -133,8 +133,30 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write(root, "rust/cadpeek_rs/src/ok.rs", "pub fn cfg(flag: bool) -> bool { flag }\n")
+            _write(
+                root,
+                "rust/crates/cad-runtime/src/runtime_config.rs",
+                "pub struct RuntimeConfig { pub ok: bool }\n"
+                "impl RuntimeConfig { pub fn from_env() -> Self { Self { ok: std::env::var_os(\"MAIYULAO_OK\").is_some() } } }\n",
+            )
             self.assertEqual(vag.check_centralized_env_config(root, {}), [])
 
+            # Arbitrary string-key pass-through wrapper inside runtime_config.rs must FAIL
+            _write(
+                root,
+                "rust/crates/cad-runtime/src/runtime_config.rs",
+                "pub fn var(k: &str) -> Option<String> { std::env::var(k).ok() }\n",
+            )
+            errs_wrap = vag.check_centralized_env_config(root, {})
+            self.assertEqual(len(errs_wrap), 1)
+            self.assertIn("pass-through", errs_wrap[0])
+
+            # Reset boundary to clean typed config and verify scattered caller fails
+            _write(
+                root,
+                "rust/crates/cad-runtime/src/runtime_config.rs",
+                "pub struct RuntimeConfig;\n",
+            )
             _write(
                 root,
                 "rust/cadpeek_rs/src/leaky.rs",
@@ -145,6 +167,61 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertEqual(len(errs), 1)
             self.assertIn("[P2-CENTRALIZED-ENV-CONFIG]", errs[0])
             self.assertIn("2 > 0", errs[0])
+
+    def test_p2_no_prod_cad_review_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                "rust/cadpeek_rs/src/clean.rs",
+                "#[cfg(test)]\nmod tests { fn t() { let _ = \"CAD_REVIEW_FILE\"; } }\n",
+            )
+            self.assertEqual(vag.check_no_prod_cad_review_env(root), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/leaky.rs",
+                "pub fn dbg() -> &'static str { \"CAD_REVIEW_RAW\" }\n",
+            )
+            errs = vag.check_no_prod_cad_review_env(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-PROD-CAD-REVIEW-ENV]", errs[0])
+
+    def test_p2_no_silent_io_swallow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Infallible fmt::Write on String and best-effort temp file cleanup must PASS
+            _write(
+                root,
+                "rust/cadpeek_rs/src/ok.rs",
+                "use std::fmt::Write;\n"
+                "pub fn fmt_and_clean(p: &std::path::Path) -> String {\n"
+                "    let mut s = String::new();\n"
+                "    let _ = write!(s, \"ok\");\n"
+                "    let _ = std::fs::remove_file(p);\n"
+                "    s\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test] fn t() { let _ = std::fs::create_dir_all(\"/tmp/x\"); }\n"
+                "}\n",
+            )
+            self.assertEqual(vag.check_no_silent_io_swallow(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/bad_io.rs",
+                "pub fn save(p: &std::path::Path, f: &mut std::fs::File, b: &mut [u8]) {\n"
+                "    let _ = std::fs::create_dir_all(p);\n"
+                "    let _ = f.read_exact(b);\n"
+                "    let _ =\n"
+                "        std::fs::write(p.join(\"a.txt\"), b\"x\");\n"
+                "}\n",
+            )
+            errs = vag.check_no_silent_io_swallow(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-SILENT-IO-SWALLOW]", errs[0])
+            self.assertIn("3 > 0", errs[0])
 
     def test_p2_no_nan_unsafe_sort(self) -> None:
         with tempfile.TemporaryDirectory() as td:

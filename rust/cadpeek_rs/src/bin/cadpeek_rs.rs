@@ -116,11 +116,9 @@ fn linux_vm_size_bytes() -> Option<u64> {
 
 /// Compute the planned Rayon thread count without spawning any OS threads.
 fn planned_rayon_threads() -> usize {
-    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
+    if let Some(n) = cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads {
+        if n > 0 {
+            return n;
         }
     }
     let cores = std::thread::available_parallelism().map_or(2, usize::from);
@@ -171,7 +169,7 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
         if force_single {
             builder = builder.num_threads(1);
-        } else if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        } else if !cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set {
             builder = builder.num_threads(planned_rayon_threads());
         }
         builder.build_global()
@@ -190,7 +188,7 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
     }
     _rust_core::cad_trace!("runtime.rayon", "threads" => rayon::current_num_threads(),
-        "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
+        "explicit" => cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set);
     Ok(())
 }
 use serde_json::{json, Value};

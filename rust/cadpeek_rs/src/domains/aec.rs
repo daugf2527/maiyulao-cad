@@ -2123,55 +2123,57 @@ pub fn overlay_check_rs_with_pack(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AecDomainAnalyzer;
 
+impl AecDomainAnalyzer {
+    fn detect_evidence(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+    ) -> cad_plugin_api::TieredDetection {
+        use cad_plugin_api::EvidenceTier;
+        let has_aec_class = scene.custom_classes.iter().any(|c| {
+            let u = c.to_ascii_uppercase();
+            u.starts_with("TCH_") || u.starts_with("AEC_")
+        });
+        let has_structural_note = scene.calibrating_dim_stats.has_seismic_grade_note
+            || scene.calibrating_dim_stats.has_concrete_grade_note;
+        let has_wall_pairs = scene
+            .zero_layer_style_histogram
+            .iter()
+            .any(|c| c.parallel_pair_ratio >= 0.45);
+        let has_doorway_gaps = scene.gap_histogram.iter().any(|b| {
+            b.count >= 2
+                && scene
+                    .median_text_height
+                    .is_some_and(|h| h > 0. && b.gap_min >= 3. * h)
+        });
+        let has_aec_layer = !cad_kernel::domain_lexicons_disabled()
+            && scene.layer_distribution.keys().any(|ly| {
+                let u = ly.to_ascii_uppercase();
+                u.contains("WALL")
+                    || u.contains("AXIS")
+                    || u.contains("DOTE")
+                    || u.contains("DOOR")
+                    || u.contains("WINDOW")
+                    || u.starts_with("A-")
+                    || u.starts_with("S-")
+                    || u.starts_with("M-")
+            });
+        cad_plugin_api::TieredDetection::from_signals(&[
+            (EvidenceTier::StrongStructural, "aec.custom_class", has_aec_class),
+            (EvidenceTier::GeometricAnnotation, "aec.wall_parallel_pairs", has_wall_pairs),
+            (EvidenceTier::GeometricAnnotation, "aec.doorway_gaps", has_doorway_gaps),
+            (EvidenceTier::GeometricAnnotation, "aec.structural_grade_note", has_structural_note),
+            (EvidenceTier::AuxiliaryMetadata, "aec.discipline_layer_lexicon", has_aec_layer),
+        ])
+    }
+}
+
 impl cad_plugin_api::DomainAnalyzer for AecDomainAnalyzer {
     fn domain_id(&self) -> &'static str {
         "aec"
     }
 
     fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
-        let mut score = 0.0_f32;
-        let has_aec_class = scene.custom_classes.iter().any(|c| {
-            let u = c.to_ascii_uppercase();
-            u.starts_with("TCH_") || u.starts_with("AEC_")
-        });
-        if has_aec_class {
-            score += 0.55;
-        }
-        let has_aec_layer = scene.layer_distribution.keys().any(|ly| {
-            let u = ly.to_ascii_uppercase();
-            u.contains("WALL")
-                || u.contains("AXIS")
-                || u.contains("DOTE")
-                || u.contains("DOOR")
-                || u.contains("WINDOW")
-                || u.starts_with("A-")
-                || u.starts_with("S-")
-                || u.starts_with("M-")
-        });
-        if has_aec_layer {
-            score += 0.35;
-        }
-        if scene.calibrating_dim_stats.has_seismic_grade_note
-            || scene.calibrating_dim_stats.has_concrete_grade_note
-        {
-            score += 0.25;
-        }
-        if scene
-            .zero_layer_style_histogram
-            .iter()
-            .any(|c| c.parallel_pair_ratio >= 0.45)
-        {
-            score += 0.20;
-        }
-        if scene
-            .gap_histogram
-            .iter()
-            .any(|b| b.count >= 2 && scene.median_text_height
-                .is_some_and(|h| h > 0. && b.gap_min >= 3. * h))
-        {
-            score += 0.15;
-        }
-        score.clamp(0.0, 1.0)
+        self.detect_evidence(scene).confidence()
     }
 
     fn analyze(
@@ -2181,12 +2183,14 @@ impl cad_plugin_api::DomainAnalyzer for AecDomainAnalyzer {
         _elicit: &mut cad_plugin_api::ElicitationCollector,
     ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("aec.domain_analyzer");
+        let evidence = self.detect_evidence(scene);
         cad_plugin_api::DomainAnalysisReport::Aec(cad_plugin_api::AecAnalysisReport {
-            score: self.auto_detect_score(scene),
+            score: evidence.confidence(),
             has_seismic_grade_note: scene.calibrating_dim_stats.has_seismic_grade_note,
             has_concrete_grade_note: scene.calibrating_dim_stats.has_concrete_grade_note,
             semantic_layers_configured: pack.semantic_layers.keys().cloned().collect(),
             zero_layer_ratio: scene.zero_layer_ratio(),
+            matched_signals: evidence.signal_names(),
         })
     }
 }

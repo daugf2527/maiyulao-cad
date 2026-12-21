@@ -256,9 +256,13 @@ const MAX_FILE_HEADER_BYTES: usize = 262_144;
 
 fn scan_file_header(path: &Path) -> (Option<String>, Vec<u8>, u64, bool) {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut buf = vec![0u8; size.min(MAX_FILE_HEADER_BYTES as u64) as usize];
-    if let Ok(mut f) = File::open(path) {
-        let _ = f.read_exact(&mut buf);
+    let cap = size.min(MAX_FILE_HEADER_BYTES as u64) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    if let Ok(f) = File::open(path) {
+        if let Err(err) = f.take(MAX_FILE_HEADER_BYTES as u64).read_to_end(&mut buf) {
+            crate::cad_trace!("doc_loader.header_read_failed", "error" => err.to_string());
+            buf.clear();
+        }
     }
     let dwg_magic_ok = is_plausible_dwg_magic(&buf);
     let version_code = if buf.len() >= 6 && &buf[0..4] == b"AC10" {
@@ -277,9 +281,8 @@ fn scan_file_header(path: &Path) -> (Option<String>, Vec<u8>, u64, bool) {
 pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 = 2_000_000;
 
 pub(crate) fn max_expanded_entities() -> u64 {
-    std::env::var("MAIYULAO_CAD_MAX_EXPANDED")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    cad_runtime::runtime_config::RuntimeConfig::from_env()
+        .max_expanded_entities
         .unwrap_or(DEFAULT_MAX_EXPANDED_ENTITIES)
 }
 
@@ -473,9 +476,8 @@ pub fn check_expansion_budget(doc: &CadDocument) -> Result<u64, String> {
 }
 
 pub(crate) fn max_ole_bytes() -> usize {
-    std::env::var("MAIYULAO_CAD_MAX_OLE_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    cad_runtime::runtime_config::RuntimeConfig::from_env()
+        .max_ole_bytes
         .unwrap_or(DEFAULT_MAX_OLE_BYTES)
 }
 
@@ -972,7 +974,9 @@ fn reconcile_block_record_owners(
             let new_h = doc.allocate_handle();
             let mut br = acadrust::tables::BlockRecord::new(canon.clone());
             br.handle = new_h;
-            let _ = doc.block_records.add(br);
+            if let Err(err) = doc.block_records.add(br) {
+                crate::cad_trace!("doc_loader.block_record_add_failed", "block" => &canon, "error" => format!("{err}"));
+            }
             indir_map.insert(src_h, canon);
         }
     }
@@ -1276,7 +1280,8 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
     let mut preserved_auxiliary_records = None;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), CadError> {
         if ext == "dwg" {
-            let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
+            let max_dwg_bytes =
+                cad_runtime::runtime_config::RuntimeConfig::from_env().max_dwg_decompressed_bytes();
             let opts = acadrust::io::dwg::DwgReadOptions::failsafe()
                 .with_max_decompressed_bytes(max_dwg_bytes);
             let mut r = DwgReader::from_file_with_options(path, opts)
@@ -1505,7 +1510,6 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
 // ---------------------------------------------------------------------------
 // Thread-safe 8-slot + byte-budgeted LRU CadDocument cache (keyed by path + mtime + size)
 // ---------------------------------------------------------------------------
-pub(crate) const DEFAULT_DOC_CACHE_MB: usize = 192;
 pub(crate) const TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -1525,11 +1529,9 @@ impl CachedCadDoc {
     }
 }
 
-pub(crate) use cad_runtime::memory_budget::parse_cache_budget_bytes;
-
-/// Document cache budget in bytes: `CADPEEK_DOC_CACHE_MB` in whole MiB (default 192).
+/// Document cache budget in bytes: `MAIYULAO_DOC_CACHE_MB` / `CADPEEK_DOC_CACHE_MB` (default 192).
 pub(crate) fn doc_cache_budget_bytes() -> usize {
-    parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB)
+    cad_runtime::runtime_config::RuntimeConfig::from_env().doc_cache_bytes()
 }
 
 /// Structural resident-memory estimate for a loaded `CadDocument`.

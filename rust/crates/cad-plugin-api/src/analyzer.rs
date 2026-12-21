@@ -189,6 +189,92 @@ impl SceneSummaryView {
     }
 }
 
+/// Strict evidence specificity tier for deterministic domain auto-detection (`#278`).
+///
+/// Confidence is mapped monotonically from `(top_tier, corroboration)` rather than summing
+/// ad-hoc floating-point magic weights, guaranteeing that no combination of weaker metadata
+/// signals can outvote a higher-specificity structural cue:
+///   - `AuxiliaryMetadata` (Tier 3): `0.25` (1 cue) .. `0.35` (2+ cues)
+///   - `GeometricAnnotation` (Tier 2): `0.60` (1 cue) .. `0.75` (corroborated)
+///   - `StrongStructural` (Tier 1): `0.85` (1 cue) .. `0.95` (1 lower tier) .. `1.00` (both lower tiers)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceTier {
+    AuxiliaryMetadata = 1,
+    GeometricAnnotation = 2,
+    StrongStructural = 3,
+}
+
+/// Explainable, deterministic tiered domain detection result (`#278`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TieredDetection {
+    pub top_tier: Option<EvidenceTier>,
+    pub matched_signals: Vec<&'static str>,
+    tier1_hits: usize,
+    tier2_hits: usize,
+    tier3_hits: usize,
+}
+
+impl TieredDetection {
+    /// Evaluate an ordered slice of `(tier, signal_id, matched)` evidence predicates.
+    pub fn from_signals(signals: &[(EvidenceTier, &'static str, bool)]) -> Self {
+        let mut top_tier: Option<EvidenceTier> = None;
+        let mut matched_signals = Vec::new();
+        let (mut tier1_hits, mut tier2_hits, mut tier3_hits) = (0usize, 0usize, 0usize);
+        for &(tier, id, matched) in signals {
+            if !matched {
+                continue;
+            }
+            matched_signals.push(id);
+            top_tier = Some(match top_tier {
+                Some(prev) if prev >= tier => prev,
+                _ => tier,
+            });
+            match tier {
+                EvidenceTier::StrongStructural => tier1_hits += 1,
+                EvidenceTier::GeometricAnnotation => tier2_hits += 1,
+                EvidenceTier::AuxiliaryMetadata => tier3_hits += 1,
+            }
+        }
+        Self {
+            top_tier,
+            matched_signals,
+            tier1_hits,
+            tier2_hits,
+            tier3_hits,
+        }
+    }
+
+    /// Deterministic non-overlapping tier-to-confidence mapping in `[0.0, 1.0]`.
+    pub fn confidence(&self) -> f32 {
+        match self.top_tier {
+            None => 0.0,
+            Some(EvidenceTier::AuxiliaryMetadata) => {
+                if self.tier3_hits >= 2 { 0.35 } else { 0.25 }
+            }
+            Some(EvidenceTier::GeometricAnnotation) => {
+                if self.tier2_hits >= 2 || self.tier3_hits >= 1 {
+                    0.75
+                } else {
+                    0.60
+                }
+            }
+            Some(EvidenceTier::StrongStructural) => {
+                match (self.tier2_hits > 0, self.tier3_hits > 0, self.tier1_hits >= 2) {
+                    (true, true, _) | (_, _, true) => 1.00,
+                    (true, false, false) | (false, true, false) => 0.95,
+                    (false, false, false) => 0.85,
+                }
+            }
+        }
+    }
+
+    /// Owned string copy of `matched_signals` for serialized analysis reports.
+    pub fn signal_names(&self) -> Vec<String> {
+        self.matched_signals.iter().map(|s| (*s).to_string()).collect()
+    }
+}
+
 /// Structured read-only report emitted by the title-block domain analyzer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TitleblockAnalysisReport {
@@ -196,6 +282,8 @@ pub struct TitleblockAnalysisReport {
     pub headerless_cells_count: usize,
     pub custom_alias_slots: Vec<String>,
     pub lexicon_ablation_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_signals: Vec<String>,
 }
 
 /// Structured read-only report emitted by the AEC domain analyzer.
@@ -206,6 +294,8 @@ pub struct AecAnalysisReport {
     pub has_concrete_grade_note: bool,
     pub semantic_layers_configured: Vec<String>,
     pub zero_layer_ratio: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_signals: Vec<String>,
 }
 
 /// Structured read-only report emitted by the MCAD domain analyzer.
@@ -216,6 +306,8 @@ pub struct McadAnalysisReport {
     pub has_untoleranced_dims: bool,
     pub general_standard_context: Option<String>,
     pub projection_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_signals: Vec<String>,
 }
 
 /// Extensible report payload for third-party / custom [`DomainAnalyzer`] plugins.
@@ -350,5 +442,51 @@ impl AnalyzerRegistry {
     ) -> Option<DomainAnalysisReport> {
         self.get(domain_id)
             .map(|analyzer| analyzer.analyze(scene, pack, elicit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiered_detection_enforces_strict_tier_dominance() {
+        // Even stacking EVERY Tier 2 + Tier 3 signal must stay strictly below a single Tier 1 cue.
+        let stacked_lower = TieredDetection::from_signals(&[
+            (EvidenceTier::StrongStructural, "t1.a", false),
+            (EvidenceTier::GeometricAnnotation, "t2.a", true),
+            (EvidenceTier::GeometricAnnotation, "t2.b", true),
+            (EvidenceTier::GeometricAnnotation, "t2.c", true),
+            (EvidenceTier::AuxiliaryMetadata, "t3.a", true),
+            (EvidenceTier::AuxiliaryMetadata, "t3.b", true),
+        ]);
+        let single_strong = TieredDetection::from_signals(&[
+            (EvidenceTier::StrongStructural, "t1.a", true),
+        ]);
+        assert!(
+            stacked_lower.confidence() < single_strong.confidence(),
+            "lower tiers ({}) must never outvote single Tier 1 cue ({})",
+            stacked_lower.confidence(),
+            single_strong.confidence()
+        );
+        assert!(single_strong.confidence() >= 0.85);
+        assert_eq!(single_strong.matched_signals, vec!["t1.a"]);
+
+        // Stacking multiple Tier 3 metadata cues must stay strictly below a single Tier 2 cue.
+        let stacked_meta = TieredDetection::from_signals(&[
+            (EvidenceTier::AuxiliaryMetadata, "t3.a", true),
+            (EvidenceTier::AuxiliaryMetadata, "t3.b", true),
+            (EvidenceTier::AuxiliaryMetadata, "t3.c", true),
+        ]);
+        let single_geom = TieredDetection::from_signals(&[
+            (EvidenceTier::GeometricAnnotation, "t2.a", true),
+        ]);
+        assert!(
+            stacked_meta.confidence() < single_geom.confidence(),
+            "metadata-only ({}) must never outvote geometric cue ({})",
+            stacked_meta.confidence(),
+            single_geom.confidence()
+        );
+        assert_eq!(TieredDetection::from_signals(&[]).confidence(), 0.0);
     }
 }

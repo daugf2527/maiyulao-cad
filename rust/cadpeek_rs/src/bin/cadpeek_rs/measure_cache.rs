@@ -17,11 +17,11 @@ pub(super) struct Entry {
 }
 
 fn base_dir() -> Option<OsString> {
-    let base = std::env::var_os("CADPEEK_MEASURE_CACHE_DIR").filter(|s| !s.is_empty())?;
-    if std::env::var_os("CADPEEK_XREF_CACHE").is_some_and(|s| s == "0") {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    if !cfg.xref_cache_enabled {
         return None;
     }
-    Some(base)
+    cfg.measure_cache_dir
 }
 
 /// Whether the cache is configured; callers then load the scene that supplies the snapshot.
@@ -41,16 +41,7 @@ impl Entry {
         let base = base_dir()?;
         let drawing = PathBuf::from(path);
         let policy = _rust_core::fidelity_ext::current_xref_sandbox_policy(&drawing);
-        let mut settings: Vec<_> = std::env::vars_os()
-            .filter(|(k, _)| {
-                let k = k.to_string_lossy();
-                (k.starts_with("CADPEEK_")
-                    || k.starts_with("MAIYULAO_")
-                    || k == "RAYON_NUM_THREADS")
-                    && k != "CADPEEK_TRACE_JSONL"
-            })
-            .collect();
-        settings.sort();
+        let settings = cad_runtime::runtime_config::RuntimeConfig::fingerprint_env_vars();
         let input = serde_json::to_vec(&(
             "measure-v2",
             _rust_core::BUILD_SRC_HASH,

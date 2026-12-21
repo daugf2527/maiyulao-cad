@@ -27,13 +27,9 @@ pub fn register_font_cache_clear_hook(hook: fn()) {
     register_cache_eviction_hook(hook);
 }
 
-/// Parse an integer MiB budget environment variable into bytes.
-pub fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
-    let mb = std::env::var(env_var)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default_mb);
-    mb.saturating_mul(1024 * 1024)
+/// Return the configured process working-set admission ceiling in bytes (`RuntimeConfig`).
+pub fn working_set_budget_bytes() -> usize {
+    crate::runtime_config::RuntimeConfig::from_env().working_set_bytes()
 }
 
 thread_local! {
@@ -246,7 +242,7 @@ fn available(configured: usize, already_reserved: usize) -> usize {
 
 /// Configured working-set budget in bytes: `CADPEEK_WORKING_SET_MB` in whole MiB (default 2048).
 pub fn configured_limit() -> usize {
-    parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048)
+    working_set_budget_bytes()
 }
 
 /// The configured budget, tightened on Linux by RLIMIT_AS, the cgroup limit and MemAvailable.

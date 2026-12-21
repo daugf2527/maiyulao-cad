@@ -1337,7 +1337,7 @@ impl<'a> RichBuildCtx<'a> {
             alpha: 255,
             lineweight_mm_x100: None,
             linetype_name: "continuous".to_string(),
-            linetype_scale_x1000: 1000,
+            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
         })
     }
 
@@ -2497,15 +2497,18 @@ impl<'a> RichBuildCtx<'a> {
         );
         // AutoCAD spec: entity linetype scale multiplies `$LTSCALE` (and PaperSpace viewport
         // scale only when `$PSLTSCALE == 0`); block `INSERT` matrix scale does NOT scale dashes.
-        let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * self.vp_lt_scale)
-            .clamp(1e-4, 1e6);
+        let world_lt_scale = if c.linetype_scale.is_finite() && c.linetype_scale.abs() > 0.0 {
+            c.linetype_scale.abs() * self.global_lt_scale * self.vp_lt_scale
+        } else {
+            self.global_lt_scale * self.vp_lt_scale
+        };
         let style_id = self.styles.intern_ref(
             eff_layer,
             eff_color,
             alpha_u8,
             lw_mm_x100,
             &lt_name,
-            (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
+            StyleEntry::encode_lt_scale(world_lt_scale),
         );
         let ctx = EmitCtx {
             e,
@@ -2640,17 +2643,18 @@ impl<'a> RichBuildCtx<'a> {
             eff_layer_states,
             self.parent_alpha,
         );
-        let world_lt_scale = (c.linetype_scale.abs().max(1e-4)
-            * self.global_lt_scale
-            * self.vp_lt_scale)
-            .clamp(1e-4, 1e6);
+        let world_lt_scale = if c.linetype_scale.is_finite() && c.linetype_scale.abs() > 0.0 {
+            c.linetype_scale.abs() * self.global_lt_scale * self.vp_lt_scale
+        } else {
+            self.global_lt_scale * self.vp_lt_scale
+        };
         let style_id = self.styles.intern_ref(
             eff_layer,
             eff_color,
             alpha_u8,
             lw_mm_x100,
             &lt_name,
-            (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
+            StyleEntry::encode_lt_scale(world_lt_scale),
         );
         let emit_ctx = EmitCtx {
             e,
@@ -2764,7 +2768,7 @@ impl<'a> RichBuildCtx<'a> {
             ),
             lineweight_mm_x100: None,
             linetype_name: "continuous".to_string(),
-            linetype_scale_x1000: 1000,
+            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
         });
         let (wx, wy) = mat.apply(ox, oy);
         let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);
@@ -3291,7 +3295,7 @@ impl<'a> RichBuildCtx<'a> {
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
                                     linetype_name: "continuous".to_string(),
-                                    linetype_scale_x1000: 1000,
+                                    linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
                                 })
                             } else if h.is_mpolygon {
                                 let mp_col = resolve_entity_color(
@@ -3306,7 +3310,7 @@ impl<'a> RichBuildCtx<'a> {
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
                                     linetype_name: "continuous".to_string(),
-                                    linetype_scale_x1000: 1000,
+                                    linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
                                 })
                             } else {
                                 style_id
@@ -4599,7 +4603,7 @@ impl<'a> RichBuildCtx<'a> {
                             ),
                             lineweight_mm_x100: None,
                             linetype_name: "continuous".to_string(),
-                            linetype_scale_x1000: 1000,
+                            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
                         });
                         let (wx, wy) = mat.apply(ox, oy);
                         let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);

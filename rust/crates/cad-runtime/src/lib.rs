@@ -13,6 +13,7 @@ pub mod cache_version;
 pub mod cad_trace;
 pub mod curve_cache;
 pub mod doc_identity;
+pub mod runtime_config;
 pub mod error_classify;
 pub mod memory_budget;
 pub mod presentation;

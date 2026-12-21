@@ -13,9 +13,9 @@ pub mod rule_pack;
 
 pub use analyzer::{
     AecAnalysisReport, AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats,
-    CustomDomainReport, DomainAnalysisReport, DomainAnalyzer, FrameSummaryBrief,
-    GapHistogramBucket, McadAnalysisReport, SceneSummaryView, TitleblockAnalysisReport,
-    ZeroLayerStyleCluster,
+    CustomDomainReport, DomainAnalysisReport, DomainAnalyzer, EvidenceTier, FrameSummaryBrief,
+    GapHistogramBucket, McadAnalysisReport, SceneSummaryView, TieredDetection,
+    TitleblockAnalysisReport, ZeroLayerStyleCluster,
 };
 pub use command_spec::{
     find_command_spec, generate_cli_schema_json, generate_command_cli_schema_json,

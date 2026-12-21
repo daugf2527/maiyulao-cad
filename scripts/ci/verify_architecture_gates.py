@@ -1192,7 +1192,20 @@ WORKSPACE_PANIC_RE = re.compile(
     r"\.unwrap\s*\(\s*\)|\.expect\s*\(|\bpanic!\s*\(|\btodo!\s*\(|\bunimplemented!\s*\("
 )
 ENV_VAR_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
+ENV_CONFIG_BOUNDARY_FILES = {
+    "rust/crates/cad-runtime/src/runtime_config.rs",
+}
+ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
+CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+SILENT_IO_SWALLOW_RE = re.compile(
+    r"\blet\s+_\s*=\s*[^;]{0,160}(?:"
+    r"\bfs::(?:write|create_dir|create_dir_all|rename|copy|set_permissions)\s*\("
+    r"|\b(?:DwgWriter|DxfWriter)::"
+    r"|\.(?:write_to_file|save_to_file|sync_all|sync_data|read_exact|add_entity|add_entity_to_layout|add_layout)\s*\("
+    r")",
+    re.S,
+)
 
 # Tracking issue #281 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {}
@@ -1200,45 +1213,27 @@ LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {}
 # Tracking issue #284 (closed: 0 files / 0 hits across all rust/crates/*/src/)
 LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {}
 
-# Tracking issue #261 (3 files / 3 hits)
+# Tracking issue #261 (3 intentional minimal infrastructure TLS carriers:
+# doc_loader snapshot, cad-kernel request_ctx, cad-runtime memory_budget test/eviction guard)
 LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/doc_loader.rs": 1,
     "rust/crates/cad-kernel/src/request_ctx.rs": 1,
     "rust/crates/cad-runtime/src/memory_budget.rs": 1,
 }
 
-# Tracking issues #283 / #282 (23 files / 50 hits)
+# Tracking issues #283 / #282 (L1..L5 centralized into strongly-typed cad-runtime/src/runtime_config.rs;
+# only 3 L0/sidecar crates that sit below/beside cad-runtime remain: 3 files / 5 hits)
 LEGACY_ENV_VAR_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/batch_frames.rs": 1,
-    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 3,
-    "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 2,
-    "rust/cadpeek_rs/src/doc_loader.rs": 2,
-    "rust/cadpeek_rs/src/fidelity_ext.rs": 2,
-    "rust/cadpeek_rs/src/mcp_stdio.rs": 2,
-    "rust/cadpeek_rs/src/native_enablers_bridge.rs": 2,
-    "rust/cadpeek_rs/src/pdf_export/layers.rs": 1,
-    "rust/cadpeek_rs/src/pyo3_bindings.rs": 1,
-    "rust/cadpeek_rs/src/render.rs": 3,
-    "rust/cadpeek_rs/src/scene_ir/cache.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/layer_probe.rs": 11,
-    "rust/cadpeek_rs/src/scene_ir/overlay_budget.rs": 5,
-    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/polygonize.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/units_fonts.rs": 1,
-    "rust/cadpeek_rs/src/sidecar_accore.rs": 2,
     "rust/crates/cad-kernel/src/ablation.rs": 1,
-    "rust/crates/cad-runtime/src/cache_version.rs": 1,
-    "rust/crates/cad-runtime/src/cad_trace.rs": 2,
-    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
     "rust/crates/cad-shx/src/lib.rs": 3,
     "rust/crates/cad-sidecar/src/stroke_ocr.rs": 1,
 }
 
-# Tracking issue #276 (2 files / 2 hits)
-LEGACY_NAN_SORT_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
-    "rust/crates/cad-kernel/src/entity_geom/hatch.rs": 1,
-}
+# Tracking issue #276 (closed: 0 files / 0 hits across the entire Rust workspace)
+LEGACY_NAN_SORT_FILES: dict[str, int] = {}
+
+# Tracking issue #285 (enforced: 0 files / 0 hits for silent filesystem/writeback `let _ =` swallows)
+LEGACY_SILENT_IO_SWALLOW_FILES: dict[str, int] = {}
 
 # Tracking issue #266 (31 files / 92 hits)
 LEGACY_TMA_FILES: dict[str, int] = {
@@ -1275,12 +1270,8 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
 }
 
-# Tracking issue #278 (3 files / 12 hits)
-LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/domains/aec.rs": 5,
-    "rust/cadpeek_rs/src/domains/mcad.rs": 4,
-    "rust/cadpeek_rs/src/domains/titleblock.rs": 3,
-}
+# Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
+LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
 # Tracking issue #266 (167 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
 LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
@@ -1588,17 +1579,65 @@ def check_centralized_env_config(
     notices: list[str] | None = None,
 ) -> list[str]:
     counts: dict[str, int] = {}
-    for p, rel in _iter_prod_rust_files(repo_root, include_layer_probe=True):
+    errors: list[str] = []
+    for p, rel in _iter_prod_rust_files(repo_root):
         blob = read_prod_blob(p)
+        if rel in ENV_CONFIG_BOUNDARY_FILES:
+            if ENV_PASSTHROUGH_RE.search(blob):
+                errors.append(
+                    f"[P2-CENTRALIZED-ENV-CONFIG] {rel} exposes an arbitrary string-key env pass-through fn (must use strongly-typed RuntimeConfig fields; #283)"
+                )
+            continue
         if "env::var" not in blob:
             continue
         c = len(ENV_VAR_RE.findall(blob))
         if c:
             counts[rel] = c
+    errors.extend(
+        _check_per_file_ratchet(
+            "P2-CENTRALIZED-ENV-CONFIG",
+            "#283",
+            "scattered env::var/var_os reads",
+            counts,
+            legacy_allowlist,
+            notices=notices,
+        )
+    )
+    return errors
+
+
+def check_no_prod_cad_review_env(repo_root: Path = REPO) -> list[str]:
+    """Forbid `CAD_REVIEW_*` offline probe env vars in non-test production Rust code (#282)."""
+    errors: list[str] = []
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "CAD_REVIEW_" not in blob:
+            continue
+        hits = sorted(set(CAD_REVIEW_ENV_RE.findall(blob)))
+        if hits:
+            errors.append(
+                f"[P2-NO-PROD-CAD-REVIEW-ENV] {rel} references offline review env vars {hits} in production code (#282)"
+            )
+    return errors
+
+
+def check_no_silent_io_swallow(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_SILENT_IO_SWALLOW_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "let _" not in blob:
+            continue
+        c = len(SILENT_IO_SWALLOW_RE.findall(blob))
+        if c:
+            counts[rel] = c
     return _check_per_file_ratchet(
-        "P2-CENTRALIZED-ENV-CONFIG",
-        "#283",
-        "scattered env::var/var_os reads",
+        "P2-NO-SILENT-IO-SWALLOW",
+        "#285",
+        "silent `let _ =` filesystem/writeback Result swallows (propagate via `?` or handle explicitly)",
         counts,
         legacy_allowlist,
         notices=notices,
@@ -1837,6 +1876,8 @@ def check_p2_standards_ratchets(
     errors.extend(check_workspace_zero_unwrap(repo_root, notices=notices))
     errors.extend(check_no_new_thread_local(repo_root, notices=notices))
     errors.extend(check_centralized_env_config(repo_root, notices=notices))
+    errors.extend(check_no_prod_cad_review_env(repo_root))
+    errors.extend(check_no_silent_io_swallow(repo_root, notices=notices))
     errors.extend(check_no_nan_unsafe_sort(repo_root, notices=notices))
     errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))

@@ -850,7 +850,8 @@ pub fn export_document_glb_file(
     let out_p = std::path::Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating GLB output directory: {e}"))?;
         }
     }
     std::fs::write(out_p, &exported.glb).map_err(|e| format!("Failed writing GLB: {e}"))?;
@@ -937,7 +938,8 @@ pub fn extract_dwg_preview_file(
     let out_p = std::path::Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating preview output directory: {e}"))?;
         }
     }
     std::fs::write(out_p, &bytes).map_err(|e| format!("Failed writing preview: {e}"))?;

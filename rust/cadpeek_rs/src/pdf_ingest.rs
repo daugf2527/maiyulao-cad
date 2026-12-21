@@ -1187,16 +1187,21 @@ fn append_decoded_page_to_doc(
     };
 
     let add_ent = |doc: &mut CadDocument, ent: EntityType| {
-        if let Some(ref lname) = layout_name {
-            let _ = doc.add_entity_to_layout(ent, lname);
+        let res = if let Some(ref lname) = layout_name {
+            doc.add_entity_to_layout(ent, lname)
         } else {
-            let _ = doc.add_entity(ent);
+            doc.add_entity(ent)
+        };
+        if let Err(err) = res {
+            crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
         }
     };
 
     for rp in decoded.paths {
         if known_layers.insert(rp.layer.clone()) {
-            let _ = doc.layers.add(Layer::new(rp.layer.clone()));
+            if let Err(err) = doc.layers.add(Layer::new(rp.layer.clone())) {
+                crate::cad_trace!("pdf_ingest.add_layer_failed", "layer" => &rp.layer, "error" => format!("{err}"));
+            }
         }
         if rp.dashed {
             *has_dashed = true;
@@ -1239,7 +1244,9 @@ fn append_decoded_page_to_doc(
 
     for rt in decoded.texts {
         if known_layers.insert(rt.layer.clone()) {
-            let _ = doc.layers.add(Layer::new(rt.layer.clone()));
+            if let Err(err) = doc.layers.add(Layer::new(rt.layer.clone())) {
+                crate::cad_trace!("pdf_ingest.add_layer_failed", "layer" => &rt.layer, "error" => format!("{err}"));
+            }
         }
         let h = (rt.height_mm * coord_scale).max(1e-3);
         let t = CadText::with_value(
@@ -1360,7 +1367,10 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
     // any page via `--layout "Page N"`.
     for page_idx in 1..total_pages {
-        let _ = doc.add_layout(&format!("Page {}", page_idx + 1));
+        let layout_name = format!("Page {}", page_idx + 1);
+        if let Err(err) = doc.add_layout(&layout_name) {
+            crate::cad_trace!("pdf_ingest.add_layout_failed", "layout" => &layout_name, "error" => format!("{err}"));
+        }
     }
 
     let mut has_dashed = false;
@@ -1414,7 +1424,9 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     };
 
     if has_dashed && !doc.line_types.contains("DASHED") {
-        let _ = doc.line_types.add(LineType::dashed());
+        if let Err(err) = doc.line_types.add(LineType::dashed()) {
+            crate::cad_trace!("pdf_ingest.add_linetype_failed", "error" => format!("{err}"));
+        }
     }
 
     let is_raster_only =

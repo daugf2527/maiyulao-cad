@@ -6,24 +6,11 @@ use std::sync::OnceLock;
 /// Deterministic work-unit conversion per configured virtual millisecond (`0` `Instant::now()`).
 pub(super) const WORK_UNITS_PER_MS: u64 = 2_000;
 
-fn parse_env_u64(primary: &str, alias: &str) -> Option<u64> {
-    std::env::var(primary)
-        .ok()
-        .or_else(|| std::env::var(alias).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-}
-
-fn parse_env_usize(primary: &str, alias: &str) -> Option<usize> {
-    std::env::var(primary)
-        .ok()
-        .or_else(|| std::env::var(alias).ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-}
-
 pub(super) fn has_custom_loop_budget() -> bool {
-    parse_env_u64("MAIYULAO_CAD_LOOP_WORK_BUDGET", "CADPEEK_LOOP_WORK_BUDGET").is_some()
-        || parse_env_u64("MAIYULAO_CAD_LOOP_BUDGET_MS", "CADPEEK_LOOP_BUDGET_MS").is_some()
-        || parse_env_usize("MAIYULAO_CAD_LOOP_MAX_CONTOURS", "CADPEEK_LOOP_MAX_CONTOURS").is_some()
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    cfg.loop_work_budget.is_some()
+        || cfg.loop_budget_ms.is_some()
+        || cfg.loop_max_contours.is_some()
 }
 
 /// Deterministic per-file closed-loop construction budget (Issue `#34`).
@@ -50,17 +37,16 @@ impl Default for LoopWorkBudget {
 
 impl LoopWorkBudget {
     pub(super) fn from_env() -> Self {
-        let budget_ms = parse_env_u64("MAIYULAO_CAD_LOOP_BUDGET_MS", "CADPEEK_LOOP_BUDGET_MS");
-        let explicit_work =
-            parse_env_u64("MAIYULAO_CAD_LOOP_WORK_BUDGET", "CADPEEK_LOOP_WORK_BUDGET");
+        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+        let budget_ms = cfg.loop_budget_ms;
+        let explicit_work = cfg.loop_work_budget;
         let work_limit = match (explicit_work, budget_ms) {
             (Some(w), Some(ms)) => Some(w.min(ms.saturating_mul(WORK_UNITS_PER_MS))),
             (Some(w), None) => Some(w),
             (None, Some(ms)) => Some(ms.saturating_mul(WORK_UNITS_PER_MS)),
             (None, None) => None,
         };
-        let max_contours =
-            parse_env_usize("MAIYULAO_CAD_LOOP_MAX_CONTOURS", "CADPEEK_LOOP_MAX_CONTOURS");
+        let max_contours = cfg.loop_max_contours;
         let budget = Self {
             budget_ms,
             work_limit,
@@ -175,9 +161,8 @@ pub(super) struct OverlayBudget {
 
 impl Default for OverlayBudget {
     fn default() -> Self {
-        let limit = std::env::var("CADPEEK_OVERLAY_POINT_BUDGET")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
+        let limit = cad_runtime::runtime_config::RuntimeConfig::from_env()
+            .overlay_point_budget
             .unwrap_or(128 * super::MAX_OVERLAY_CONIC_POINTS)
             .min(usize::MAX - 1);
         Self {

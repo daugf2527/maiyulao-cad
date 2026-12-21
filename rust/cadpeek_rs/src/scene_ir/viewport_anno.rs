@@ -85,20 +85,6 @@ fn strip_closing_dup(pts: &mut Vec<[f64; 2]>) {
     }
 }
 
-fn polygon_abs_area(pts: &[[f64; 2]]) -> f64 {
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    let n = pts.len();
-    let mut sum = 0.0;
-    for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    0.5 * sum.abs()
-}
-
 fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
     let Ok(trace) = crate::curves::trace_spline(sp, |p| p) else {
         return Vec::new();
@@ -161,7 +147,7 @@ fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
         if cand.len() < 3 {
             continue;
         }
-        let area = polygon_abs_area(&cand);
+        let area = cad_kernel::geom2d::contour_signed_area(&cand).abs();
         let len = if length_xy.is_finite() { *length_xy } else { 0.0 };
         let replace = match &best {
             None => true,
@@ -507,5 +493,40 @@ pub fn evaluate_entity_annotative_shift(
     active_scale_name: &str,
 ) -> Option<(f64, f64)> {
     evaluate_entity_annotative_mat2d(doc, e, active_scale_name).map(|m| (m.tx, m.ty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{LwPolyline, LwVertex, Viewport};
+    use acadrust::types::Vector2;
+
+    #[test]
+    fn vpclip_polygon_area_preserves_precision_under_1e7_geodetic_offset() {
+        // Two concentric clip polygons shifted to Gauss-Kruger scale (+1e7, +1e7).
+        // An unshifted shoelace sum loses ~14 digits of precision at 1e7.
+        let ox = 1.0e7_f64;
+        let oy = 2.0e7_f64;
+        let mut doc = CadDocument::new();
+        let mut pl = LwPolyline::new();
+        pl.is_closed = true;
+        for (x, y) in [
+            (ox, oy),
+            (ox + 10.0, oy),
+            (ox + 10.0, oy + 5.0),
+            (ox, oy + 5.0),
+        ] {
+            pl.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        let handle = doc.add_entity(EntityType::LwPolyline(pl)).unwrap();
+        let mut vp = Viewport::new();
+        vp.clip_boundary_handle = handle;
+        let poly = extract_viewport_clip_polygon(&doc, &vp).expect("clip polygon extracted");
+        let area = cad_kernel::geom2d::contour_signed_area(&poly).abs();
+        assert!(
+            (area - 50.0).abs() < 1e-6,
+            "expected exact 50.0 area under +1e7 geodetic offset, got {area}"
+        );
+    }
 }
 

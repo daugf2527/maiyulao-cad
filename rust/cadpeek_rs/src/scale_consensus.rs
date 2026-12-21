@@ -70,6 +70,31 @@ pub(crate) struct SceneScaleEvidence {
     pub has_cjk_text: bool,
     pub has_imperial_dim_format: bool,
     pub has_metric_range_dims: bool,
+    /// Optional physical door-leaf width range `(min_m, max_m)` injected from `RulePack`
+    /// (`takeoff.room_closure.{door_min_mm, door_max_mm}`) so industrial wide doors (`2.5..6 m`)
+    /// are not falsely judged against default residential single-leaf bounds (`0.55..1.35 m`).
+    pub door_width_range_m: Option<(f64, f64)>,
+}
+
+impl SceneScaleEvidence {
+    /// Override the physical door-leaf width sanity bounds from an explicit `RulePack`.
+    pub(crate) fn with_rule_pack(mut self, pack: Option<&cad_plugin_api::RulePack>) -> Self {
+        if let Some(rc) = pack.and_then(|p| p.takeoff.room_closure.as_ref()) {
+            let lo = rc.door_min_mm * 0.001;
+            let hi = rc.door_max_mm * 0.001;
+            if lo.is_finite() && hi.is_finite() && lo > 0.0 && hi > lo {
+                self.door_width_range_m = Some((lo, hi));
+            }
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) fn effective_door_width_range_m(&self) -> (f64, f64) {
+        self.door_width_range_m
+            .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo > 0.0 && hi > lo)
+            .unwrap_or((DOOR_MIN_M, DOOR_MAX_M))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -653,25 +678,29 @@ fn detect_fake_header_mm_override(
         _ => return None,
     };
 
-    // Filter to 90-degree arcs whose radii are plausible millimeter door leaves (550..=1350 mm),
+    let (door_min_m, door_max_m) = evidence.effective_door_width_range_m();
+    let implausible_header_m = (door_max_m * 1.85).max(DOOR_IMPLAUSIBLE_HEADER_M);
+
+    // Filter to 90-degree arcs whose radii are plausible millimeter door leaves,
     // preventing dense small MEP duct/pipe elbow arcs (e.g. r=10..200 mm) from pulling the global
-    // arc median below `DOOR_MIN_M`.
+    // arc median below `door_min_m`.
     let mut mm_door_arcs: Vec<f64> = evidence
         .door_arc_radii_cad
         .iter()
         .copied()
-        .filter(|&r| (DOOR_MIN_M..=DOOR_MAX_M).contains(&(r * 0.001)))
+        .filter(|&r| (door_min_m..=door_max_m).contains(&(r * 0.001)))
         .collect();
     if mm_door_arcs.len() < min_mm_door_arcs {
         return None;
     }
 
     // Never override if the drawing already carries a comparable or larger set of plausible door
-    // arcs in the declared header unit (protects genuine Inches/Feet/cm/Meters drawings).
+    // arcs in the declared header unit (protects genuine Inches/Feet/cm/Meters drawings and
+    // industrial wide doors configured via RulePack).
     let hdr_door_arcs = evidence
         .door_arc_radii_cad
         .iter()
-        .filter(|&&r| (DOOR_MIN_M..=DOOR_MAX_M).contains(&(r * hdr_m)))
+        .filter(|&&r| (door_min_m..=door_max_m).contains(&(r * hdr_m)))
         .count();
     if hdr_door_arcs > 0 && mm_door_arcs.len() < 2 * hdr_door_arcs {
         return None;
@@ -690,8 +719,8 @@ fn detect_fake_header_mm_override(
             || evidence.has_metric_range_dims
     };
 
-    if implied_header_m > DOOR_IMPLAUSIBLE_HEADER_M
-        && (DOOR_MIN_M..=DOOR_MAX_M).contains(&implied_mm_m)
+    if implied_header_m > implausible_header_m
+        && (door_min_m..=door_max_m).contains(&implied_mm_m)
         && has_metric_cues
     {
         Some(source_tag)
@@ -1435,5 +1464,27 @@ mod tests {
         assert_eq!(resolve_pdf_paper_scale(&slope_texts).ratio, None);
         let tagged_1to1 = [PdfScaleText { text: "SCALE 1:1", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 }];
         assert_eq!(resolve_pdf_paper_scale(&tagged_1to1).ratio, Some(1.0));
+    }
+
+    #[test]
+    fn rule_pack_industrial_wide_door_range_spares_genuine_meters_factory() {
+        let mut pack = cad_plugin_api::RulePack::default();
+        pack.takeoff.room_closure = Some(cad_plugin_api::RoomClosureRules {
+            door_min_mm: 2500.0,
+            door_max_mm: 6000.0,
+            ..Default::default()
+        });
+        // Genuine industrial plant in meters with 4.0 m sliding doors + stray 3000 mm machinery arcs.
+        let ev = SceneScaleEvidence {
+            door_arc_radii_cad: vec![4.0, 4.2, 3.8, 3000.0, 3200.0, 3500.0],
+            has_cjk_text: true,
+            has_metric_range_dims: true,
+            ..Default::default()
+        }
+        .with_rule_pack(Some(&pack));
+        assert_eq!(ev.effective_door_width_range_m(), (2.5, 6.0));
+        // Because genuine 3.8..4.2 m doors match the header unit (Meters) under the industrial RulePack,
+        // the fake-meters heuristic must abstain instead of forcing millimeters.
+        assert_eq!(detect_fake_header_mm_override(6, &ev), None);
     }
 }

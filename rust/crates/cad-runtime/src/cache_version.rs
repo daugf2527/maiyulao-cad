@@ -79,7 +79,7 @@ impl FileStamp {
 }
 
 fn force_verify_content() -> bool {
-    std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1")
+    crate::runtime_config::RuntimeConfig::from_env().verify_content
 }
 
 /// Whether every read hashes the full file content: on unix only with `CADPEEK_VERIFY_CONTENT=1`
@@ -383,7 +383,9 @@ pub fn apply_publish_permissions_nofollow(tmp_path: &Path, target: &Path) {
             .filter(|m| m.file_type().is_file())
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or_else(|| 0o666 & !process_umask_unix());
-        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(mode));
+        if let Err(err) = fs::set_permissions(tmp_path, fs::Permissions::from_mode(mode)) {
+            crate::cad_trace!("cache_version.set_permissions_failed", "error" => err.to_string());
+        }
     }
     #[cfg(not(unix))]
     {

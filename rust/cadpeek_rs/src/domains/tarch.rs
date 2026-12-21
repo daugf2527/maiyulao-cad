@@ -1387,7 +1387,7 @@ pub fn synthesize_tarch_primitives(
             } else {
                 "continuous".to_string()
             },
-            linetype_scale_x1000: 1000,
+            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
         });
         if let Some(shape) = outline(ent) {
             out.push(RichPrimitive::StrokePolyline {

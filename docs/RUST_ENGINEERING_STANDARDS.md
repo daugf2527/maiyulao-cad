@@ -25,7 +25,7 @@ Every crate in Layer `k` may depend **only** on crates in Layers `< k`. Upward b
 - **Never Blind the Compiler (`[P2-NO-BROAD-ALLOW]`)**: Adding `#![allow(clippy::all)]`, `#![allow(warnings)]`, `#![allow(unused_imports)]`, `#![allow(dead_code)]`, `#[allow(clippy::all)]`, or `#[allow(warnings)]` is strictly forbidden. Legacy files are frozen in a monotonic ratchet (`#281`).
 - **Zero Production Panics (`[P2-ZERO-PROD-UNWRAP]`, `[P2-WORKSPACE-ZERO-UNWRAP]`)**: Production code across `rust/cadpeek_rs/src/` and `rust/crates/*/src/` must never call `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()`. Handle errors explicitly with `?`, `ok_or(...)`, or deterministic fallbacks; compile static regexes without panicking or use deterministic lexers (`#279`, `#284`).
 - **NaN-Safe Total Ordering (`[P2-NO-NAN-UNSAFE-SORT]`)**: Never write `a.partial_cmp(&b).unwrap_or(Ordering::Equal)` — `NaN` violates strict weak ordering and can panic `slice::sort_by` in Rust 1.81+. Always filter `!v.is_finite()` up front and sort with `f64::total_cmp` (`#276`).
-- **No Silent Error Swallowing**: Never discard fallible `Result` values with bare `let _ = ...` when failure affects correctness, IO, or writeback integrity (`#285`). Either propagate via `?`, handle explicitly, or log/record a structured diagnostic.
+- **No Silent Error Swallowing (`[P2-NO-SILENT-IO-SWALLOW]`, `clippy::let_underscore_must_use`)**: Never discard fallible filesystem/writeback/document-insert `Result` values (`fs::write`, `fs::create_dir*`, `fs::rename`, `fs::copy`, `fs::set_permissions`, `read_exact`, `add_entity*`, `add_layout`, `DwgWriter`/`DxfWriter`, `write_to_file`, `save_to_file`, `sync_all`) with bare `let _ = ...` (`#285`). Either propagate via `?`, handle explicitly, or log a structured `cad_trace!` diagnostic.
 
 ---
 
@@ -45,8 +45,8 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
 - **Typed Structs Over Raw JSON & Wide Tuples**: Return strongly typed `Serialize` structs instead of raw `serde_json::Value` (`[P2-TYPED-DOMAIN-ANALYZERS]`, `[P2-NO-JSON-SCRAPING-IN-EVAL]`, `[P2-ZERO-JSON-PATCHING]`), and never introduce 7/8-element raw tuples (`[P2-NO-RAW-78-TUPLES]`) or raw `[f64; 6]` affine arrays (`[P2-NO-RAW-MAT6]`; use `cad_kernel::KernelMat2D`).
 - **Large-Coordinate Numerical Stability**: Before computing polygon areas, shoelace sums, or cross products on world coordinates (`~1e6..1e8` geodetic CAD drawings), translate to a local origin first (reuse `cad_kernel::geom2d`) to prevent catastrophic floating-point cancellation (`#276`).
 - **Scale-Adaptive & Exact Geometry**: Never hardcode physical CAD tolerances (`1e-6`, `1e-9`, or `1 CAD unit = 1 mm`). Normalize geometric tolerances via `ScaleContext` (`#277`), use exact orientation predicates (`robust`) for planar predicates, and route boolean/area topology through deterministic integer snap rounding (`i_overlay` via `scene_ir::overlay_ops`).
-- **Deterministic Evidence Tiers Over Magic Scores (`[P2-NO-NEW-SCORE-MAGIC]`)**: Never introduce ad-hoc `score += 0.xx` floating-point accumulation (`#278`). Use explicit ordered evidence tiers and structured `matched_signals` arrays.
-- **Centralized Configuration (`[P2-CENTRALIZED-ENV-CONFIG]`)**: Never scatter `std::env::var` / `env::var_os` inside business or geometry modules (`#283`). Inject configuration explicitly via `&RuntimeConfig` / `&RequestContext`.
+- **Deterministic Evidence Tiers Over Magic Scores (`[P2-NO-NEW-SCORE-MAGIC]`)**: Never introduce ad-hoc `score += 0.xx` floating-point accumulation (`#278`). Use `cad_plugin_api::TieredDetection` (`Tier 1 StrongStructural > Tier 2 GeometricAnnotation > Tier 3 AuxiliaryMetadata`, with strict non-overlapping confidence bands and structured `matched_signals`).
+- **Centralized Configuration (`[P2-CENTRALIZED-ENV-CONFIG]`, `[P2-NO-PROD-CAD-REVIEW-ENV]`)**: Never scatter `std::env::var` / `env::var_os` inside `L1..L5` business, rendering, caching, or geometry modules (`#283`), and never expose arbitrary string-key pass-through wrappers. Route all `L1..L5` runtime knobs through strongly-typed `cad_runtime::runtime_config::RuntimeConfig` (`MAIYULAO_*` primary + `CADPEEK_*` alias registry). Offline `CAD_REVIEW_*` probe env vars are forbidden in non-test production code (`#282`). Only lower/sibling crates below `cad-runtime` in the Pillar 1 DAG (`cad-kernel`, `cad-shx`, `cad-sidecar`) remain in the frozen boundary list.
 - **Zero New `thread_local!` (`[P2-NO-NEW-THREAD-LOCAL]`)**: Never add new production `thread_local!` state (`#261`, preventing hidden coupling and TLS exhaustion under tight `RLIMIT_AS`). Pass explicit context parameters instead.
 
 ---
@@ -71,7 +71,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
   python3 scripts/ci/verify_architecture_gates.py --phase p2
   python3 scripts/ci/sync_versions.py --check
   ```
-- **5-Platform GitHub Actions Verification**: Push your feature branch and open a PR to execute the full Linux / Windows / macOS (`arm64` + `x86_64`) / Python+PyO3 / npm CI matrix and the `<= 24.0 MiB` stripped release binary cap.
+- **5-Platform GitHub Actions Verification**: Push your feature branch and open a PR to execute the full Linux / Windows / macOS (`arm64` + `x86_64`) / Python+PyO3 / npm CI matrix and the `<= 28.0 MiB` stripped release binary cap (updated from `24.0 MiB` after integrating the pure-Rust `hayro-interpret` vector PDF engine).
 - **Zero Unapproved Gate Exemptions**: Never widen a ratchet ceiling or add a new allowlist entry in `scripts/ci/verify_architecture_gates.py` without explicit maintainer approval and a linked tracking issue.
 
 ---
@@ -85,12 +85,13 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 0 | 0 | Enforced (`#281` closed) |
 | `[P2-ZERO-PROD-UNWRAP]` | Zero production `.unwrap()` in `rust/cadpeek_rs/src/` | 0 | 0 | Enforced |
 | `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 0 | 0 | Enforced (`#284` closed) |
-| `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 files (3 hits) | 0 | `#261` |
-| `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` | 23 files (50 hits; incl. 11 in `layer_probe.rs`) | 0 (except config boundary) | `#283` / `#282` |
-| `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 2 files (2 hits) | 0 | `#276` |
+| `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 blocks (8 statics, 4 non-trivial; tracked for explicit `RequestContext`) | 0 | `#261` |
+| `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` (`L1..L5` typed `RuntimeConfig`, no pass-throughs) | 3 L0/sidecar boundary files (5 hits) | 0 (`L1..L5` = 0) | `#283` |
+| `[P2-NO-PROD-CAD-REVIEW-ENV]` | Zero `CAD_REVIEW_*` offline review env vars in non-test production code | 0 | 0 | Enforced (`#282`) |
+| `[P2-NO-SILENT-IO-SWALLOW]` | Zero silent `let _ =` filesystem/writeback/header-read/doc-insert swallows (`+ clippy::let_underscore_must_use`) | 0 | 0 | Enforced (`#285`) |
+| `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 0 | 0 | Enforced (`#276` closed) |
 | `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 31 files (92 hits) | 0 (non-FFI) | `#266` |
 | `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
-| `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators across `rust/` | 3 files (12 hits) | 0 | `#278` |
+| `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators (uses `TieredDetection` strict tiers) | 0 | 0 | Enforced (`#278` closed) |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |
 | `[P2-PUBLIC-REPO-HYGIENE]` | Zero personal home paths or GPL license headers in tracked sources/docs/tests | 0 | 0 | Enforced |
-| *(Related Debt)* | Silent `let _ =` Result swallowing & offline script cleanup | — | 0 | `#285` |

@@ -100,10 +100,7 @@ pub(crate) fn proper_line_crossing(
 }
 
 pub(crate) fn noding_budget_ms() -> u64 {
-    std::env::var("CADPEEK_NODING_BUDGET_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30_000)
+    cad_runtime::runtime_config::RuntimeConfig::from_env().noding_budget_ms
 }
 
 #[derive(Default, Clone, Copy)]
@@ -646,7 +643,7 @@ pub(crate) fn cmp_polar_dir(origin: [f64; 2], a: [f64; 2], b: [f64; 2]) -> std::
     };
     half(a).cmp(&half(b)).then_with(|| {
         let turn = orient2d_pt(a.into(), b.into(), origin.into());
-        0.0_f64.partial_cmp(&turn).unwrap_or(std::cmp::Ordering::Equal)
+        0.0_f64.total_cmp(&turn)
     })
 }
 

@@ -34,9 +34,9 @@ pub fn is_enabled() -> bool {
         return true;
     }
     *ENABLED_INIT.get_or_init(|| {
-        let on = std::env::var("CADPEEK_TRACE_JSONL")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+        let on = crate::runtime_config::RuntimeConfig::from_env()
+        .trace_jsonl
+        .is_some();
         if on {
             ENABLED_FLAG.store(true, Ordering::Relaxed);
         }
@@ -49,7 +49,7 @@ pub fn emit(node: &str, fields: Value) {
         return;
     }
     let handle = TRACE_FILE.get_or_init(|| {
-        let path = std::env::var("CADPEEK_TRACE_JSONL").ok()?;
+        let path = crate::runtime_config::RuntimeConfig::from_env().trace_jsonl?;
         let p = path.trim();
         if p.is_empty() {
             return None;

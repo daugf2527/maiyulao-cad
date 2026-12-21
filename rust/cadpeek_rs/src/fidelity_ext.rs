@@ -182,15 +182,16 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
     if allow_external_xrefs_enabled() {
         return XrefSandboxPolicy::AllowLocal;
     }
-    if let Ok(root_env) = std::env::var("CADPEEK_XREF_ROOT") {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    if let Some(root_env) = cfg.xref_root {
         let rt = root_env.trim();
         if !rt.is_empty() {
             return XrefSandboxPolicy::StrictDir(PathBuf::from(rt));
         }
     }
-    let raw = match std::env::var("CADPEEK_XREF_SANDBOX") {
-        Ok(v) => v,
-        Err(_) => return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path)),
+    let raw = match cfg.xref_sandbox {
+        Some(v) => v,
+        None => return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path)),
     };
     let trimmed = raw.trim();
     if trimmed.is_empty()

@@ -491,12 +491,13 @@ fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
 /// `$HOME/.fonts`) for a CJK TrueType/OpenType font when `fc-match` is unavailable.
 fn discover_user_cjk_font() -> Option<String> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    if let Some(xdg) = cfg.xdg_data_home {
         if !xdg.is_empty() {
             roots.push(std::path::PathBuf::from(xdg).join("fonts"));
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = cfg.home_dir {
         if !home.is_empty() {
             let h = std::path::PathBuf::from(home);
             roots.push(h.join(".local/share/fonts"));
@@ -641,13 +642,7 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             candidates.push(p.to_string());
         }
     }
-    for env_k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
-        if let Ok(v) = std::env::var(env_k) {
-            if !v.is_empty() {
-                candidates.push(v);
-            }
-        }
-    }
+    candidates.extend(cad_runtime::runtime_config::RuntimeConfig::from_env().font_paths);
     for p in [
         // Linux
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",

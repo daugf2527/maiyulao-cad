@@ -29,8 +29,9 @@ warnings = "deny"
 
 [workspace.lints.clippy]
 # Thresholds enforced via rust/cadpeek_rs/clippy.toml and P2 architecture ratchet gates;
-# broad clippy::all / unused_imports cleanup is tracked in #281.
+# broad clippy::all / unused_imports cleanup is closed (#281); silent Result swallows tracked in #285.
 dbg_macro = "warn"
+let_underscore_must_use = "warn"
 todo = "warn"
 unimplemented = "warn"
 
