@@ -1763,6 +1763,45 @@ pub(crate) fn extract_callout_clusters_from_parts(
     out
 }
 
+/// Borrow a request-scoped `InspectOutput` already computed for `(path_str, layout, auto_rotate,
+/// include_occluded)` within the active `with_request_snapshot` scope.
+pub(crate) fn request_cached_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Option<Arc<InspectOutput>> {
+    crate::doc_loader::request_cached_inspect_any::<InspectOutput>(
+        path_str,
+        crate::doc_loader::RequestInspectKey {
+            layout,
+            auto_rotate,
+            include_occluded,
+        },
+    )
+}
+
+/// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
+/// the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+    inspect: &Arc<InspectOutput>,
+) {
+    crate::doc_loader::record_request_inspect_any(
+        path_str,
+        crate::doc_loader::RequestInspectKey {
+            layout,
+            auto_rotate,
+            include_occluded,
+        },
+        &inspect.active_layout,
+        inspect,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

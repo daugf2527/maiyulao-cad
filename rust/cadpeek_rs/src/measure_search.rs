@@ -29,21 +29,7 @@ use crate::dimensions_scale::*;
 use crate::inspect_engine::*;
 use crate::titleblock_tables::*;
 
-pub(crate) fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option<f64>, String> {
-    let Some(raw) = unit else {
-        return Ok(None);
-    };
-    let u = raw.trim().to_ascii_lowercase();
-    match u.as_str() {
-        "" | "auto" => Ok(None),
-        _ => cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit")
-            .map(|factor| Some(factor.len_to_m))
-            .ok_or_else(|| format!(
-                "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
-                raw
-            )),
-    }
-}
+pub(crate) use cad_kernel::format_units::parse_explicit_unit_to_meters;
 
 /// Structured options bundle for [`stats_impl_with_opts`].
 #[derive(Debug, Clone, Copy)]

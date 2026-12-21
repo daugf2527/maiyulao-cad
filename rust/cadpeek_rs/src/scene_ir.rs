@@ -66,6 +66,7 @@ mod contour_identity;
 pub(crate) mod shallow;
 use arc_metric::ArcMetric;
 use leaf_visit::LeafVisitCtx;
+pub use cad_kernel::SortOrderIndex;
 pub use xclip::*;
 pub use layer_table::*;
 pub use mat2d::*;
@@ -96,9 +97,9 @@ struct PreparedSceneXref<'a> {
     layer_states: HashMap<String, crate::LayerState>,
     layers: LayerTable,
     xclip: XClipIndex,
-    sort_index: crate::rich_ir::SortOrderIndex<'a>,
+    sort_index: cad_kernel::SortOrderIndex<'a>,
     style_fonts: HashMap<String, String>,
-    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    proxy_banners: ProxyBannerRegistry,
     anno_active_scale_name: String,
     children: HashMap<String, PreparedSceneXref<'a>>,
 }
@@ -128,7 +129,7 @@ impl<'a> PreparedSceneXref<'a> {
                 .copied()
                 .unwrap_or(0);
             let eff_states = crate::effective_xref_layer_states(parent_layer_states, xr);
-            let sort_index = crate::rich_ir::SortOrderIndex::build(&xr.doc);
+            let sort_index = cad_kernel::SortOrderIndex::build(&xr.doc);
             let children =
                 Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id);
             out.insert(
@@ -142,7 +143,7 @@ impl<'a> PreparedSceneXref<'a> {
                     xclip: build_xclip_index(&xr.doc),
                     sort_index,
                     style_fonts: build_style_font_map(&xr.doc),
-                    proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
+                    proxy_banners: ProxyBannerRegistry::from_doc(&xr.doc),
                     anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
                     children,
                 },
@@ -196,12 +197,12 @@ struct BuildCtx<'a> {
     current_entity_inherited_parent_layer: bool,
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
-    sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
+    sort_index: &'a cad_kernel::SortOrderIndex<'a>,
     style_fonts: &'a HashMap<String, String>,
     xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
     xref_issues: &'a mut Vec<XrefIssue>,
-    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    proxy_banners: ProxyBannerRegistry,
     /// Active `$CANNOSCALE` name for annotative entity visibility & per-scale placement overrides.
     anno_active_scale_name: String,
     entities: Vec<SceneEntity>,
@@ -737,7 +738,7 @@ struct SceneIrWalkHooks<'a, 'b> {
     root_layers: &'a LayerTable,
     root_layer_states: &'a HashMap<String, crate::LayerState>,
     root_xclip: &'a XClipIndex,
-    root_sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
+    root_sort_index: &'a cad_kernel::SortOrderIndex<'a>,
     root_style_fonts: &'a HashMap<String, String>,
     root_xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     root_anno_scale: &'b str,
@@ -875,7 +876,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             xrefs: cur.map(|p| &p.children).unwrap_or(self.root_xrefs),
             xref_failures: None,
             xref_issues: &mut probe_issues,
-            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::default(),
+            proxy_banners: ProxyBannerRegistry::default(),
             anno_active_scale_name: String::new(),
             entities: Vec::new(),
             block_instances: Vec::new(),
@@ -1197,7 +1198,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                 }
             }).collect();
             let h = st.height.abs().max(1e-12);
-            let half_w = 0.5 * crate::estimate_cad_text_width(&st.text, h, 0.85).max(h * 0.5);
+            let half_w = 0.5 * cad_kernel::estimate_cad_text_width(&st.text, h, 0.85).max(h * 0.5);
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
             derived.push(SceneEntity {
                 source_document_id: src.source_document_id,
@@ -1325,7 +1326,7 @@ fn build_scene_with_diagnostics(
     let (raw_layout, br_h, ents, _summaries) =
         crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
     let doc_meta = DocDiagnosticMeta::from_doc(doc, &ents);
-    let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
+    let sort_index = cad_kernel::SortOrderIndex::build(doc);
 
     let units = resolve_space_units(doc, &raw_layout);
 
@@ -1398,7 +1399,7 @@ fn build_scene_with_diagnostics(
         xrefs: &prepared_xrefs,
         xref_failures,
         xref_issues: &mut xref_issues,
-        proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
+        proxy_banners: ProxyBannerRegistry::from_doc(doc),
         anno_active_scale_name: root_anno_scale.clone(),
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),

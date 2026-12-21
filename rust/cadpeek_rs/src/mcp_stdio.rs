@@ -3022,6 +3022,7 @@ fn tool_cad_render(
                 crate::scene_ir::source::Action::Render {
                     out,
                     max_px: opt_u32(args, "max_px", 1200),
+                    render: crate::render::render_source_entity_highlight,
                 },
             )?;
             let doc_id = crate::request_doc_id_or_derive(file);

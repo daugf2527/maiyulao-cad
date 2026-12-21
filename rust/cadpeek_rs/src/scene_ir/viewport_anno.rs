@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
@@ -45,7 +44,7 @@ pub(crate) fn viewport_placement(vp: &Viewport) -> Mat4 {
     } else {
         1.0
     };
-    let camera = crate::rich_ir::explode_bridge::OrthoCamera3D::from_viewport(vp);
+    let camera = cad_kernel::transform::OrthoCamera3D::from_viewport(vp);
     let [ux, uy, uz] = camera.right;
     let [vx, vy, vz] = camera.up;
     let dcs = Mat4([
@@ -76,12 +75,208 @@ pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
         && vp.view_height > 1e-12
 }
 
-/// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
-/// `rich_ir::raster_vpclip::extract_viewport_clip_polygon` so `render`, `pdf`, `inspect`,
-/// `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical clipping).
+fn strip_closing_dup(pts: &mut Vec<[f64; 2]>) {
+    if pts.len() >= 3 {
+        if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+                pts.pop();
+            }
+        }
+    }
+}
+
+fn polygon_abs_area(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let n = pts.len();
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
+}
+
+fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
+    let Ok(trace) = crate::curves::trace_spline(sp, |p| p) else {
+        return Vec::new();
+    };
+    let parts: Vec<(Vec<[f64; 2]>, f64)> = trace
+        .parts
+        .into_iter()
+        .filter_map(|part| {
+            let pts: Vec<[f64; 2]> = part
+                .points
+                .into_iter()
+                .filter(|p| p.x.is_finite() && p.y.is_finite())
+                .map(|p| [p.x, p.y])
+                .collect();
+            (pts.len() >= 2).then_some((pts, part.length_xy))
+        })
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        let Some((mut out, _)) = parts.into_iter().next() else {
+            return Vec::new();
+        };
+        strip_closing_dup(&mut out);
+        return out;
+    }
+    // Check whether multi-part pen-up segments form a continuous corner-split chain.
+    let is_chain = parts.windows(2).all(|w| {
+        match (w[0].0.last().copied(), w[1].0.first().copied()) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6,
+            _ => false,
+        }
+    });
+    if is_chain {
+        let mut merged: Vec<[f64; 2]> = Vec::new();
+        for (pts, _) in parts {
+            for p in pts {
+                let is_dup = merged
+                    .last()
+                    .is_some_and(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) < 1e-9);
+                if !is_dup {
+                    merged.push(p);
+                }
+            }
+        }
+        strip_closing_dup(&mut merged);
+        return merged;
+    }
+    // Disjoint pen-up parts: pick the dominant closed/polygonal contour (largest enclosed area,
+    // breaking ties by arc length) instead of silently dropping the entire viewport clip.
+    let mut best: Option<(bool, f64, f64, Vec<[f64; 2]>)> = None;
+    for (pts, length_xy) in &parts {
+        let is_closed = match (pts.first().copied(), pts.last().copied()) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6,
+            _ => false,
+        };
+        let mut cand = pts.clone();
+        strip_closing_dup(&mut cand);
+        if cand.len() < 3 {
+            continue;
+        }
+        let area = polygon_abs_area(&cand);
+        let len = if length_xy.is_finite() { *length_xy } else { 0.0 };
+        let replace = match &best {
+            None => true,
+            Some((best_closed, best_area, best_len, _)) => {
+                (is_closed, area > 1e-12) > (*best_closed, *best_area > 1e-12)
+                    || ((is_closed == *best_closed && (area > 1e-12) == (*best_area > 1e-12))
+                        && (area > *best_area + 1e-12
+                            || ((area - *best_area).abs() <= 1e-12 && len > *best_len)))
+            }
+        };
+        if replace {
+            best = Some((is_closed, area, len, cand));
+        }
+    }
+    if let Some((_, _, _, pts)) = best {
+        return pts;
+    }
+    // Fallback when individual disjoint parts each have < 3 points: merge valid contour vertices.
+    let mut merged: Vec<[f64; 2]> = Vec::new();
+    for (pts, _) in parts {
+        for p in pts {
+            let is_dup = merged
+                .last()
+                .is_some_and(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) < 1e-9);
+            if !is_dup {
+                merged.push(p);
+            }
+        }
+    }
+    strip_closing_dup(&mut merged);
+    merged
+}
+
+/// Extract non-rectangular PaperSpace `Viewport` clip polygon from `vp.clip_boundary_handle`
+/// (supporting `LwPolyline` with bulge arcs, `Polyline2D`, `Circle`, `Ellipse`, `Spline`).
+/// Returns `None` for plain rectangular viewports (`clip_boundary_handle.is_null()`).
+pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
+    if vp.clip_boundary_handle.is_null() {
+        return None;
+    }
+    let entity = doc.get_entity(vp.clip_boundary_handle)?;
+    let pts: Vec<[f64; 2]> = match entity {
+        EntityType::LwPolyline(lp) => {
+            crate::curves::viewport_bulge_poly(
+                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                lp.is_closed, lp.elevation, lp.normal,
+            )
+        }
+        EntityType::Polyline2D(pl) => {
+            crate::curves::viewport_bulge_poly(
+                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                pl.flags.is_closed(), pl.elevation, pl.normal,
+            )
+        }
+        EntityType::Circle(ci) => {
+            if !ci.radius.is_finite() || ci.radius <= 1e-9 {
+                return None;
+            }
+            // 128 segments keeps inscribed-polygon area error <= 0.04% (< 1e-3 relative tolerance).
+            let arc = cad_kernel::transform::Mat4::IDENTITY.project_circle(
+                ci.center,
+                ci.radius,
+                ci.normal,
+                0.0,
+                TAU,
+            )?;
+            arc.sample(cad_kernel::curves::ArcStepPolicy::Fixed(128), false)
+        }
+        EntityType::Ellipse(el) => {
+            let a = el.major_axis_length();
+            let b = el.minor_axis_length();
+            if !a.is_finite() || !b.is_finite() || a <= 1e-9 || b.abs() <= 1e-9 {
+                return None;
+            }
+            let arc = cad_kernel::transform::Mat4::IDENTITY.project_ellipse(el)?;
+            let is_full = arc.full();
+            let policy = if is_full {
+                cad_kernel::curves::ArcStepPolicy::Fixed(128)
+            } else {
+                cad_kernel::curves::ArcStepPolicy::MaxAngle {
+                    rad: PI / 48.0,
+                    min: 16,
+                    max: 128,
+                }
+            };
+            arc.sample(policy, !is_full)
+        }
+        EntityType::Spline(sp) => sample_spline_2d(sp),
+        EntityType::Polyline(pl) => pl
+            .vertices
+            .iter()
+            .filter(|v| v.location.x.is_finite() && v.location.y.is_finite())
+            .map(|v| [v.location.x, v.location.y])
+            .collect(),
+        EntityType::Polyline3D(pl) => pl
+            .vertices
+            .iter()
+            .filter(|v| v.position.x.is_finite() && v.position.y.is_finite())
+            .map(|v| [v.position.x, v.position.y])
+            .collect(),
+        _ => return None,
+    };
+
+    if pts.len() >= 3 {
+        Some(pts)
+    } else {
+        None
+    }
+}
+
+/// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor so `render`, `pdf`,
+/// `inspect`, `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical clipping.
 #[inline]
 pub(crate) fn extract_vp_clip_polygon_paper(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
-    crate::rich_ir::raster_vpclip::extract_viewport_clip_polygon(doc, vp)
+    extract_viewport_clip_polygon(doc, vp)
 }
 
 pub(super) fn bbox_passes_vp_clip(bb: [f64; 4], vp_box: [f64; 4], clip: Option<&ActiveClip>) -> bool {

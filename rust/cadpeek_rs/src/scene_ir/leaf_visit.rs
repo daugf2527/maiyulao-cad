@@ -516,7 +516,7 @@ impl<'a> BuildCtx<'a> {
         let (wx, wy) = leaf.mat.apply(ox, oy);
         let h = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
         let h_eff = h.max(1e-12);
-        let w = crate::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
+        let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
         let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
@@ -596,7 +596,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let h = (crate::tolerance_text_height_world(self.doc) * leaf.mat.scale_est()).max(1e-12);
-        let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
+        let est_w = cad_kernel::estimate_cad_text_width(&txt, h, 0.85).max(h);
         let rot_rad = effective_text_rotation_wcs_rad(
             &leaf.mat,
             acadrust::types::Vector3::UNIT_Z,
@@ -749,7 +749,7 @@ impl<'a> BuildCtx<'a> {
             };
             *self.projection_errors.entry(reason).or_default() += 1;
         }
-        let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::from_linear_transform(&leaf.world);
+        let cam = cad_kernel::transform::OrthoCamera3D::from_linear_transform(&leaf.world);
         let mut merged_bbox: Option<[f64; 4]> = None;
         let separate_conics = matches!(e, EntityType::Solid3D(_));
         if separate_conics {
@@ -872,7 +872,7 @@ impl<'a> BuildCtx<'a> {
                         let line_step = h * 1.5;
                         let w = lines
                             .iter()
-                            .map(|line| crate::estimate_cad_text_width(line, h.max(1e-12), 0.85))
+                            .map(|line| cad_kernel::estimate_cad_text_width(line, h.max(1e-12), 0.85))
                             .fold(0.0f64, f64::max);
                         // Keep empty-line spacing matching the render pass.
                         let last_line_idx = lines
@@ -1032,7 +1032,7 @@ impl<'a> BuildCtx<'a> {
             }
             let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
             let h_eff = h.max(1e-12);
-            let est_w = crate::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
+            let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
             let tb = [wx, wy, wx + est_w, wy + h_eff];
             merge_bb(&mut merged_bbox, tb);
             let raw_text = raw_text_if_formatted(raw_txt, &clean);

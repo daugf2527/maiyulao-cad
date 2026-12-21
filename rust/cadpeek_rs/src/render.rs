@@ -3793,6 +3793,76 @@ pub fn render_scene(
     }, labels))
 }
 
+/// Render a single isolated model/paper/viewport source entity highlight PNG for
+/// `scene_ir::source::run` so `scene_ir::source` stays free of `tiny-skia` / `render`.
+pub fn render_source_entity_highlight(
+    input: &crate::scene_ir::source::HighlightInput<'_>,
+) -> Result<serde_json::Value, String> {
+    let e = input.entity;
+    let out = input.out;
+    let max_px = input.max_px;
+    if !out.to_ascii_lowercase().ends_with(".png") || !(32..=4096).contains(&max_px) {
+        return Err("InvalidArgs: source highlight requires PNG, 32..4096 px".into());
+    }
+    if e.points.len() < 2 || !crate::scene_ir::source::is_highlightable(e) {
+        return Err("UnsupportedSource: highlight requires a native curve or polyline".into());
+    }
+    let [x, y, u, v] = e.bbox;
+    let span = (u - x).max(v - y);
+    if span <= 0. || !span.is_finite() {
+        return Err("EmptyProjection: no XY extent".into());
+    }
+    let margin = span * 0.08;
+    let bbox = [x - margin, y - margin, u + margin, v + margin];
+    let vp = Viewport::new((bbox[0], bbox[1], bbox[2], bbox[3]), max_px, 0.);
+    let (w, h) = vp.dims();
+    let _lease = crate::memory_budget::reserve("source highlight", w as usize * h as usize * 12)?;
+    let mut pix = Pixmap::new(w, h).ok_or("ResourceLimit: source highlight")?;
+    pix.fill(SkColor::WHITE);
+    let mut stroke = |points: &[[f64; 2]], closed| {
+        stroke_projected(
+            &mut pix,
+            &vp,
+            points,
+            closed,
+            (211, 55, 25),
+            255,
+            2.,
+            None,
+            None,
+        )
+    };
+    let (drawn, samples) = if let Some(paths) = input.clipped_paths {
+        (
+            paths.iter().map(|p| stroke(p, false)).sum::<usize>(),
+            paths.iter().map(Vec::len).sum::<usize>(),
+        )
+    } else if e.hatch_paths.is_some() {
+        (e.hatch_rings().map(|ring| stroke(ring, true)).sum(), e.points.len())
+    } else {
+        (stroke(&e.points, e.closed), e.points.len())
+    };
+    if drawn == 0 || !pix.pixels().iter().any(|p| p.green() < 255) {
+        return Err("EmptyProjection: no visible ink".into());
+    }
+    let bytes = encode_rgba_png(&pix)?;
+    fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    let mapping = vp.pixel_mapping(w, h);
+    Ok(serde_json::json!({
+        "scope": "isolated_model_geometry",
+        "out": out,
+        "bbox": bbox,
+        "width": w,
+        "height": h,
+        "scene_anchor": mapping.scene_anchor,
+        "pixel_anchor": mapping.pixel_anchor,
+        "pixel_basis": mapping.pixel_basis,
+        "pixel_scale": [vp.scale, -vp.scale],
+        "sample_count": samples,
+        "bytes": bytes.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

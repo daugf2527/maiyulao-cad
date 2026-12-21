@@ -1572,11 +1572,11 @@ pub(crate) fn cross_check_schedule_with_context(
 ) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     // Reuse the request-scoped inspect (audit already computed it) instead of re-running it.
-    let inspect = match crate::doc_loader::request_cached_inspect(path_str, layout_arg, auto_rotate, false) {
+    let inspect = match crate::inspect_engine::request_cached_inspect(path_str, layout_arg, auto_rotate, false) {
         Some(ins) => ins,
         None => {
             let ins = std::sync::Arc::new(inspect_impl(path_str, layout_arg, auto_rotate)?);
-            crate::doc_loader::record_request_inspect(path_str, layout_arg, auto_rotate, false, &ins);
+            crate::inspect_engine::record_request_inspect(path_str, layout_arg, auto_rotate, false, &ins);
             ins
         }
     };
@@ -2362,9 +2362,9 @@ mod tests {
         let file = p.to_str().unwrap();
         let (cached_before, first, cached_after, second) =
             crate::doc_loader::with_request_snapshot(file, || {
-                let before = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let before = crate::inspect_engine::request_cached_inspect(file, "Model", false, false);
                 let first = cross_check_schedule_rs(file, "Model", false).unwrap();
-                let after = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let after = crate::inspect_engine::request_cached_inspect(file, "Model", false, false);
                 let second = cross_check_schedule_rs(file, "Model", false).unwrap();
                 (before.is_some(), first, after, second)
             });

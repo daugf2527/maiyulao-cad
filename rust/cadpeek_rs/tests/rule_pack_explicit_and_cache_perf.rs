@@ -320,11 +320,11 @@ fn load_or_build_scene_and_count_only_do_not_eagerly_materialize_query_enrich() 
     let scene = scene_ir::load_or_build_scene(path_str, "Model").expect("load_or_build_scene");
     assert!(scene.entities.len() >= 40);
     assert!(
-        scene_ir::peek_cached_query_enrich(path_str, "Model", true).is_none(),
+        elicitation_eval::peek_cached_query_enrich(path_str, "Model", true).is_none(),
         "query_enrich MUST remain None immediately after load_or_build_scene"
     );
     assert!(
-        scene_ir::peek_cached_query_enrich_for_file(path_str).is_none(),
+        elicitation_eval::peek_cached_query_enrich_for_file(path_str).is_none(),
         "peek_cached_query_enrich_for_file MUST remain None immediately after load_or_build_scene"
     );
 
@@ -344,12 +344,12 @@ fn load_or_build_scene_and_count_only_do_not_eagerly_materialize_query_enrich() 
     .expect("count-only query");
     assert!(counts["total"].as_u64().unwrap_or(0) >= 40);
     assert!(
-        scene_ir::peek_cached_query_enrich(path_str, "Model", true).is_none(),
+        elicitation_eval::peek_cached_query_enrich(path_str, "Model", true).is_none(),
         "query --count-only MUST NOT trigger CachedQueryEnrich computation"
     );
 
     // 3. Only when query enrichment is actually requested does the OnceLock lazily fill.
-    let qe1 = scene_ir::get_or_init_cached_query_enrich(path_str, "Model", true)
+    let qe1 = elicitation_eval::get_or_init_cached_query_enrich(path_str, "Model", true)
         .expect("lazy query_enrich init");
     assert!(
         qe1.query_summary.layer_distribution.contains_key("MODEL_WALL"),
@@ -358,11 +358,11 @@ fn load_or_build_scene_and_count_only_do_not_eagerly_materialize_query_enrich() 
     );
 
     // 4. Subsequent peeks and calls return the exact same memoized Arc without recomputation.
-    let qe2 = scene_ir::peek_cached_query_enrich(path_str, "Model", true)
+    let qe2 = elicitation_eval::peek_cached_query_enrich(path_str, "Model", true)
         .expect("peek after lazy init");
-    let qe3 = scene_ir::peek_cached_query_enrich_for_file(path_str)
+    let qe3 = elicitation_eval::peek_cached_query_enrich_for_file(path_str)
         .expect("peek_for_file after lazy init");
-    let qe4 = scene_ir::get_or_init_cached_query_enrich(path_str, "Model", true)
+    let qe4 = elicitation_eval::get_or_init_cached_query_enrich(path_str, "Model", true)
         .expect("second get_or_init");
     assert!(Arc::ptr_eq(&qe1, &qe2));
     assert!(Arc::ptr_eq(&qe1, &qe3));

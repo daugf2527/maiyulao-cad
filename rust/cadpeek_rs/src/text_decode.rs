@@ -1,33 +1,13 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
-use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use acadrust::{CadDocument, EntityType, Handle};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
-};
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
-use crate::doc_loader::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
+use crate::dimensions_scale::DynamicFieldItem;
+use crate::doc_loader::entity_is_visible;
+use crate::geometry_core::{compute_smart_bbox_rs, entity_bbox_rotated_indexed};
+use crate::{LayerState, MAX_BLOCK_DEPTH};
 
 /// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
 pub const MAX_MINSERT_GRID: usize = 200;

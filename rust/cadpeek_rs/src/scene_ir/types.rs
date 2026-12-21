@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 /// The enclosing token supplies the document, layout and insertion path.
@@ -224,7 +223,7 @@ pub struct SceneEntity {
 }
 
 impl SceneEntity {
-    pub(super) fn hatch_rings(&self) -> impl Iterator<Item = &[[f64; 2]]> {
+    pub fn hatch_rings(&self) -> impl Iterator<Item = &[[f64; 2]]> {
         self.hatch_paths.iter().flat_map(|p| p.ends.iter()).scan(0, |start, &end| {
             let ring = self.points.get(*start..end)?;
             *start = end;
@@ -1135,7 +1134,7 @@ pub struct NormalizedScene {
     pub(super) projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
-    pub(super) query_enrich: Option<Arc<OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>>>,
+    pub(super) query_enrich: Option<Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_layer_loops: OnceLock<LeasedAllLoops>,
     pub(super) cached_canonical: OnceLock<LeasedCanonical>,
@@ -1219,15 +1218,36 @@ impl NormalizedScene {
             .sum()
     }
 
-    /// Non-building read of the lazily materialized query enrichment payload.
-    /// Returns `None` until a caller explicitly requests query enrichment.
-    pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::elicitation_eval::CachedQueryEnrich>> {
-        self.query_enrich.as_ref().and_then(|cell| cell.get())
+    /// Non-building typed read of the lazily materialized query enrichment payload.
+    /// Returns `None` until a caller explicitly initializes it.
+    pub fn query_enrich_any<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.query_enrich
+            .as_ref()
+            .and_then(|cell| cell.get())
+            .and_then(|slot| Arc::downcast::<T>(Arc::clone(slot)).ok())
     }
 
-    pub(crate) fn query_enrich_cell(
+    /// Lazily initialize and return the type-erased query enrichment payload on this scene.
+    pub fn get_or_init_query_enrich_any<T: Send + Sync + 'static>(
         &self,
-    ) -> Option<Arc<OnceLock<Arc<crate::elicitation_eval::CachedQueryEnrich>>>> {
+        init: impl FnOnce() -> T,
+    ) -> Option<Arc<T>> {
+        let cell = self.query_enrich.as_ref()?;
+        if let Some(existing) = cell.get() {
+            if let Ok(typed) = Arc::downcast::<T>(Arc::clone(existing)) {
+                return Some(typed);
+            }
+        }
+        let stored = cell.get_or_init(|| {
+            let val: Arc<dyn std::any::Any + Send + Sync> = Arc::new(init());
+            val
+        });
+        Arc::downcast::<T>(Arc::clone(stored)).ok()
+    }
+
+    pub(crate) fn query_enrich_cell_any(
+        &self,
+    ) -> Option<Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>> {
         self.query_enrich.as_ref().map(Arc::clone)
     }
 

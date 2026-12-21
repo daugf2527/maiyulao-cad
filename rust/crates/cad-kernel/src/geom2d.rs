@@ -290,6 +290,13 @@ pub fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]], eps: f64) -> bool 
     inside
 }
 
+/// Round a floating-point output metric to 12 significant digits (scale-invariant,
+/// preserving micro/meter-scale precision instead of fixed-decimal truncation).
+#[inline]
+pub fn round_sig12(v: f64) -> f64 {
+    crate::ScaleContext::round_sig12(v)
+}
+
 /// Boundary-inclusive point-in-polygon query using a scale-relative tolerance derived from
 /// `poly`'s extent (`ScaleContext::polygon_boundary_eps`).
 pub fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {

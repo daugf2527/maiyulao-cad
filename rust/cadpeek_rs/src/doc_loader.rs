@@ -1,34 +1,22 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, DwgReader, DxfReader, DxfReaderConfiguration, EntityType, Handle};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
-};
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
 use crate::error_classify::CadError;
-use crate::text_decode::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
+use crate::geometry_core::dxftype_name;
+use crate::text_decode::{
+    entity_has_invalid_coords, maybe_trim_heap, DrawingScaleContext, DEFAULT_MAX_OLE_BYTES,
+};
+use crate::{
+    build_layer_states, ensure_domain_hooks_registered, hatch_table, scene_ir, LayerState,
+    MAX_BLOCK_DEPTH,
+};
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
@@ -1292,7 +1280,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
             let mut invalid_entity_samples: Vec<String> = Vec::new();
             let mut degenerate_entities_dropped = 0usize;
             let mut degenerate_entity_samples: Vec<String> = Vec::new();
-            cad_trace!(
+            crate::cad_trace!(
                 "dwg.recover",
                 "ext" => &ext,
                 "skipped_records" => skipped,
@@ -1613,7 +1601,7 @@ struct RequestSnapshot {
     /// Host version given by a caller that parses the drawing itself, bypassing the cache.
     version: Option<FileVersion>,
     identity: Option<RequestIdentity>,
-    inspect_cache: HashMap<(String, bool, bool), Arc<InspectOutput>>,
+    inspect_cache: HashMap<(String, bool, bool), Arc<dyn std::any::Any + Send + Sync>>,
     scene_cache: HashMap<(String, bool), Arc<scene_ir::NormalizedScene>>,
     /// Per-layout unrotated (`ucs_deg == 0`) in-memory scenes for the loaded host document,
     /// kept separate from `scene_cache` so `parent_path = None` builds never poison callers of
@@ -1810,51 +1798,58 @@ fn normalize_request_layout_key(layout: &str) -> String {
     }
 }
 
-/// Borrow a request-scoped `InspectOutput` already computed for `(path_str, layout, auto_rotate,
-/// include_occluded)` within the active `with_request_snapshot` scope.
-pub(crate) fn request_cached_inspect(
+/// Cache key for request-scoped inspect snapshots (`(layout, auto_rotate, include_occluded)`).
+#[derive(Clone, Copy)]
+pub(crate) struct RequestInspectKey<'a> {
+    pub(crate) layout: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) include_occluded: bool,
+}
+
+/// Borrow a request-scoped typed inspect payload already computed for `key` within the active
+/// `with_request_snapshot` scope (type-erased so `doc_loader` holds zero dependency on
+/// `dimensions_scale::InspectOutput`).
+pub(crate) fn request_cached_inspect_any<T: Send + Sync + 'static>(
     path_str: &str,
-    layout: &str,
-    auto_rotate: bool,
-    include_occluded: bool,
-) -> Option<Arc<InspectOutput>> {
-    let key = (
-        normalize_request_layout_key(layout),
-        auto_rotate,
-        include_occluded,
+    key: RequestInspectKey<'_>,
+) -> Option<Arc<T>> {
+    let map_key = (
+        normalize_request_layout_key(key.layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
     REQUEST_SNAPSHOT.with_borrow(|slot| {
         slot.as_ref()
             .filter(|s| s.path == path_str)
-            .and_then(|s| s.inspect_cache.get(&key).map(Arc::clone))
+            .and_then(|s| s.inspect_cache.get(&map_key))
+            .and_then(|entry| Arc::downcast::<T>(Arc::clone(entry)).ok())
     })
 }
 
-/// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
-/// the requested layout string and its resolved `active_layout` name.
-pub(crate) fn record_request_inspect(
+/// Record a computed typed inspect payload in the active `with_request_snapshot` scope under
+/// both the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_inspect_any<T: Send + Sync + 'static>(
     path_str: &str,
-    layout: &str,
-    auto_rotate: bool,
-    include_occluded: bool,
-    inspect: &Arc<InspectOutput>,
+    key: RequestInspectKey<'_>,
+    active_layout: &str,
+    inspect: &Arc<T>,
 ) {
     let req_key = (
-        normalize_request_layout_key(layout),
-        auto_rotate,
-        include_occluded,
+        normalize_request_layout_key(key.layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
     let active_key = (
-        normalize_request_layout_key(&inspect.active_layout),
-        auto_rotate,
-        include_occluded,
+        normalize_request_layout_key(active_layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
+    let erased: Arc<dyn std::any::Any + Send + Sync> =
+        Arc::clone(inspect) as Arc<dyn std::any::Any + Send + Sync>;
     REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
         if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
-            snapshot.inspect_cache.insert(req_key, Arc::clone(inspect));
-            snapshot
-                .inspect_cache
-                .insert(active_key, Arc::clone(inspect));
+            snapshot.inspect_cache.insert(req_key, Arc::clone(&erased));
+            snapshot.inspect_cache.insert(active_key, erased);
         }
     });
 }

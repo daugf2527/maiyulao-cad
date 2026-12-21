@@ -7,7 +7,7 @@
 //! - Attribute entity parent-OCS transform: `M_att = M_parent * M_OCS(N_att)` (while constant `ATTDEF`
 //!   definitions live in block-local space and receive `M_child * M_OCS(N_attdef)`).
 
-use acadrust::entities::Insert;
+use acadrust::entities::{Insert, Viewport};
 use acadrust::types::Vector3;
 
 pub use crate::expander::WalkControl;
@@ -604,6 +604,78 @@ pub fn is_ocs_normal_standard_z(normal: Vector3) -> bool {
 pub fn ocs_to_wcs_2d(normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
     let p = Mat4::from_ocs_arbitrary_axis(normal).transform_point(Vector3::new(x, y, elevation));
     (p.x, p.y)
+}
+
+/// 3D-to-2D orthographic projection camera for non-top-view 3D viewports.
+#[derive(Debug, Clone, Copy)]
+pub struct OrthoCamera3D {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub view_dir: [f64; 3],
+    pub is_top_down: bool,
+}
+
+impl OrthoCamera3D {
+    /// Linear rows of the composed block transform. Translation is added after projection.
+    pub fn from_linear_transform(world: &Mat4) -> Self {
+        let m = &world.0;
+        Self {
+            right: [m[0], m[1], m[2]],
+            up: [m[4], m[5], m[6]],
+            view_dir: [m[8], m[9], m[10]],
+            is_top_down: false,
+        }
+    }
+
+    /// Canonical XY top-down camera (`+Z` view direction).
+    pub fn top_down() -> Self {
+        Self {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            view_dir: [0.0, 0.0, 1.0],
+            is_top_down: true,
+        }
+    }
+
+    /// Build an orthographic camera from a PaperSpace `Viewport`'s `view_direction`
+    /// using the canonical [`Mat4::from_ocs_arbitrary_axis`] DCS basis.
+    ///
+    /// Note: `vp.twist_angle` is applied in the 2D paper-space transform matrix, so it is
+    /// intentionally not baked into `right`/`up` here to avoid double rotation.
+    pub fn from_viewport(vp: &Viewport) -> Self {
+        let dir = vp.view_direction;
+        if !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+            return Self::top_down();
+        }
+        let len_sq = dir.length_squared();
+        if !len_sq.is_finite() || len_sq <= 1e-18 {
+            return Self::top_down();
+        }
+        let d = normalize_ocs_normal(dir);
+        if d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z > 0.999_999 {
+            return Self::top_down();
+        }
+
+        let basis = Mat4::from_ocs_arbitrary_axis(d);
+        Self {
+            right: [basis.0[0], basis.0[4], basis.0[8]],
+            up: [basis.0[1], basis.0[5], basis.0[9]],
+            view_dir: [d.x, d.y, d.z],
+            is_top_down: false,
+        }
+    }
+
+    /// Orthographically project a 3D world point `(x, y, z)` onto the 2D view plane.
+    #[inline]
+    pub fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        if self.is_top_down {
+            return (x, y);
+        }
+        (
+            x * self.right[0] + y * self.right[1] + z * self.right[2],
+            x * self.up[0] + y * self.up[1] + z * self.up[2],
+        )
+    }
 }
 
 #[cfg(test)]

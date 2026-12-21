@@ -307,10 +307,7 @@ pub(crate) fn effective_dim(
 
 /// Round a floating-point output metric to 12 significant digits (scale-invariant,
 /// preserving micro/meter-scale precision such as `0.00010016` instead of truncating via `r3()`).
-#[inline]
-pub(crate) fn round_sig12(v: f64) -> f64 {
-    cad_kernel::ScaleContext::round_sig12(v)
-}
+pub(crate) use cad_kernel::geom2d::round_sig12;
 
 /// Parse an explicit physical length string that MUST carry an explicit unit suffix
 /// (`10'-0"`, `1/2"`, `2000mm`, `12.5m`, `50cm`) into `(numeric_value, meters_per_unit)`.
@@ -922,34 +919,11 @@ pub struct GridTableItem {
     pub table_style: Option<&'static str>,
 }
 
-/// Clamp a CAD text style / entity `width_factor` into a safe positive drafting range (`#46`).
-#[inline]
-pub(crate) fn clamp_cad_width_factor(width_factor: f64) -> f64 {
-    cad_kernel::mtext::clamp_cad_width_factor(width_factor)
-}
-
-/// Script- and glyph-class normalized em-advance for a single Unicode character (`#46`).
-#[inline]
-pub(crate) fn cad_char_em_advance(ch: char) -> f64 {
-    cad_kernel::mtext::cad_char_em_advance(ch)
-}
-
-/// Estimate multi-line CAD text width in drawing units, optionally using a pre-measured font
-/// em-advance (`font_em_advance`) when glyph metrics are available (`#46`).
-pub(crate) fn estimate_cad_text_width_with_metrics(
-    text: &str,
-    height: f64,
-    width_factor: f64,
-    font_em_advance: Option<f64>,
-) -> f64 {
-    cad_kernel::mtext::estimate_cad_text_width_with_metrics(text, height, width_factor, font_em_advance)
-}
-
-/// Canonical 3-parameter CAD text width estimator shared across `inspect`, `scene_ir`, `render`,
-/// `batch_frames`, `titleblock_tables`, `hatch_table`, `topology`, `tiles`, and domain packs (`#46`).
-pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
-    estimate_cad_text_width_with_metrics(text, height, width_factor, None)
-}
+/// Canonical CAD text width & glyph advance estimators re-exported from `cad_kernel::mtext` (`#46`).
+pub(crate) use cad_kernel::mtext::{
+    cad_char_em_advance, clamp_cad_width_factor, estimate_cad_text_width,
+    estimate_cad_text_width_with_metrics,
+};
 
 pub(crate) fn text_entity_visual_center_ocs(
     t: &acadrust::entities::Text,

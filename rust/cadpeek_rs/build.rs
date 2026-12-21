@@ -56,20 +56,33 @@ fn parse_lock(text: &str) -> Vec<LockPackage> {
     pkgs
 }
 
-/// The package `name` resolves to: the version named by a `"<name> <version>"` entry in the
-/// root package's dependencies; for a bare `"<name>"` entry, or a package the root does not
-/// depend on directly, the only package of that name. `None` when that is not unique.
-fn lock_version<'a>(
-    pkgs: &'a [LockPackage],
-    root: &LockPackage,
-    name: &str,
-) -> Option<&'a LockPackage> {
-    let pinned = root.deps.iter().find_map(|dep| {
+fn pinned_dep_version<'a>(pkg: &'a LockPackage, name: &str) -> Option<&'a str> {
+    pkg.deps.iter().find_map(|dep| {
         let mut parts = dep.split_whitespace();
         if parts.next() != Some(name) {
             return None;
         }
         parts.next()
+    })
+}
+
+/// The package `name` resolves to: the version named by a `"<name> <version>"` entry in the
+/// root package's dependencies; if the root does not pin `name` directly, the unique version
+/// pinned across workspace member packages (packages in `Cargo.lock` without a `source` field);
+/// for a bare `"<name>"` entry or an unpinned transitive package, the only package of that name.
+/// `None` when that is not unique.
+fn lock_version<'a>(
+    pkgs: &'a [LockPackage],
+    root: &LockPackage,
+    name: &str,
+) -> Option<&'a LockPackage> {
+    let pinned = pinned_dep_version(root, name).or_else(|| {
+        let mut versions = pkgs
+            .iter()
+            .filter(|p| p.source.is_empty())
+            .filter_map(|p| pinned_dep_version(p, name));
+        let first = versions.next()?;
+        versions.all(|v| v == first).then_some(first)
     });
     let mut found = pkgs
         .iter()

@@ -31,7 +31,7 @@ pub use degradation::DegradationMeta;
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
-    signed_walk_area, union_box, MAX_SAFE_COORD,
+    round_sig12, signed_walk_area, union_box, MAX_SAFE_COORD,
 };
 pub use layer_table::{
     build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
@@ -49,7 +49,7 @@ pub use mtext::{
     preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes, MTextStackMappers,
 };
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
-pub use sort_order::SortOrderIndex;
+pub use sort_order::{canonical_traversal, SortOrderIndex};
 pub use expander::{
     as_insert, block_base_point, build_layer_states, check_block_expand, effective_child_layer,
     expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
@@ -58,10 +58,11 @@ pub use expander::{
     InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
-    detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, DeclaredUnitVote,
+    detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, parse_explicit_unit_to_meters,
+    DeclaredUnitVote,
 };
 pub use transform::{
-    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d,
+    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d, OrthoCamera3D,
 };
 
 /// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).

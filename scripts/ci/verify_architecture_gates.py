@@ -1140,6 +1140,36 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
                     f"[P2-ZERO-MCP-BACKEDGE] {rel_str} references L5 `mcp_stdio` from lower layer at lines {hits[:5]} (use cad_kernel::request_ctx)"
                 )
 
+    # 8) Workspace split Step 3 pre-cut permanent ratchet (#260):
+    # `scene_ir` must stay free of upward `tiny_skia`, `crate::render`, `elicitation_eval`,
+    # and `cad_protocol::` edges; `doc_loader` must stay free of `InspectOutput`.
+    scene_upward_re = re.compile(r"\b(?:tiny_skia|elicitation_eval)\b|crate::render\b|cad_protocol::")
+    scene_files = [SRC_ROOT / "scene_ir.rs"] + sorted((SRC_ROOT / "scene_ir").rglob("*.rs"))
+    for p in scene_files:
+        if not p.is_file() or p.name in unwrap_test_only:
+            continue
+        rel_str = p.relative_to(REPO).as_posix()
+        hits = [
+            ln
+            for ln, code in read_prod_lines(p)
+            if scene_upward_re.search(code)
+        ]
+        if hits:
+            errors.append(
+                f"[P2-SCENE-IR-NO-UPWARD-BACKEDGE] {rel_str} references upward tiny_skia/render/elicitation_eval/cad_protocol at lines {hits[:5]}"
+            )
+    doc_loader_path = SRC_ROOT / "doc_loader.rs"
+    if doc_loader_path.exists():
+        dl_hits = [
+            ln
+            for ln, code in read_prod_lines(doc_loader_path)
+            if "InspectOutput" in code
+        ]
+        if dl_hits:
+            errors.append(
+                f"[P2-SCENE-IR-NO-UPWARD-BACKEDGE] rust/cadpeek_rs/src/doc_loader.rs references InspectOutput at lines {dl_hits[:5]}"
+            )
+
     errors.extend(check_p2_standards_ratchets(REPO, notices=notices))
     return errors
 
@@ -1164,26 +1194,12 @@ WORKSPACE_PANIC_RE = re.compile(
 ENV_VAR_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
 
-# Tracking issue #281 (19 files / 19 hits)
+# Tracking issue #281 (5 files / 5 hits; reduced from 19 -> 5 in Step 3 pre-cut)
 LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
-    "rust/cadpeek_rs/src/doc_loader.rs": 1,
-    "rust/cadpeek_rs/src/geometry_core.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 1,
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/area_engine.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/cache.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/mat2d.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/query_engine.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/types.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/units_fonts.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/viewport_anno.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/wipeout.rs": 1,
-    "rust/cadpeek_rs/src/scene_ir/xclip.rs": 1,
-    "rust/cadpeek_rs/src/text_decode.rs": 1,
     "rust/cadpeek_rs/src/titleblock_tables.rs": 1,
 }
 

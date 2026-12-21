@@ -676,7 +676,7 @@ pub(crate) fn audit_with_health_and_context(
         &audit.active_layout,
         opts.auto_rotate,
     );
-    let inspect = if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+    let inspect = if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
         opts.path_str,
         &audit.active_layout,
         opts.auto_rotate,
@@ -694,7 +694,7 @@ pub(crate) fn audit_with_health_and_context(
         } else {
             inspect_impl(opts.path_str, &audit.active_layout, opts.auto_rotate)?
         });
-        crate::doc_loader::record_request_inspect(
+        crate::inspect_engine::record_request_inspect(
             opts.path_str,
             &audit.active_layout,
             opts.auto_rotate,
@@ -755,7 +755,7 @@ pub(crate) fn health_for_scope_with_precomputed(
     let owned_inspect: std::sync::Arc<InspectOutput>;
     let inspect: &InspectOutput = if let Some(ins) = opts.precomputed_inspect {
         ins
-    } else if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+    } else if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
         path_str,
         layout_arg,
         auto_rotate,
@@ -769,7 +769,7 @@ pub(crate) fn health_for_scope_with_precomputed(
         } else {
             inspect_impl(path_str, layout_arg, auto_rotate)?
         });
-        crate::doc_loader::record_request_inspect(
+        crate::inspect_engine::record_request_inspect(
             path_str,
             layout_arg,
             auto_rotate,

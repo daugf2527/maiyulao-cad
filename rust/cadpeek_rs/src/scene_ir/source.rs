@@ -1,15 +1,29 @@
 //! On-demand inspection of native model and paper entities.
 use super::{load_or_build_scene_with_rotate, spatial::Geometry, NormalizedScene, SceneEntity};
-use crate::render::{PixelProjector, Viewport};
 use curvo::prelude::{NurbsCurve3D, Split};
 use nalgebra::{Point3, Point4};
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Pure-geometry highlight descriptor passed to a caller-supplied renderer callback so
+/// `scene_ir::source` holds zero `tiny-skia` or `crate::render` dependencies.
+pub struct HighlightInput<'a> {
+    pub entity: &'a SceneEntity,
+    pub out: &'a str,
+    pub max_px: u32,
+    pub clipped_paths: Option<&'a [Vec<[f64; 2]>]>,
+}
+
+pub type HighlightRenderer = fn(&HighlightInput<'_>) -> Result<Value, String>;
+
 pub enum Action<'a> {
     Query { offset: usize, limit: usize },
     Measure,
-    Render { out: &'a str, max_px: u32 },
+    Render {
+        out: &'a str,
+        max_px: u32,
+        render: HighlightRenderer,
+    },
 }
 
 /// Source and cursor failures have the same recovery semantics in CLI and MCP.
@@ -890,8 +904,13 @@ fn viewport_action(
                 });
             }
         }
-        Action::Render { out, max_px } => {
-            result["render"] = highlight(e, out, max_px, None)?;
+        Action::Render { out, max_px, render } => {
+            result["render"] = render(&HighlightInput {
+                entity: e,
+                out,
+                max_px,
+                clipped_paths: None,
+            })?;
             result["render"]["scope"] = json!("isolated_viewport_path");
         }
     }
@@ -1056,14 +1075,19 @@ pub fn run(
                 json!("whole_model_entity_drawing_units")
             };
         }
-        Action::Render { out, max_px } => {
+        Action::Render { out, max_px, render } => {
             if e.spatial.is_none() && e.hatch_paths.is_none() {
                 return Err("UnsupportedSource: highlight requires native geometry or a hatch boundary".into());
             }
             if e.hatch_paths.is_some() && !clips.is_empty() {
                 return Err("UnsupportedSource: XCLIP hatch highlight unavailable".into());
             }
-            result["render"] = highlight(e, out, max_px, projection.as_ref())?;
+            result["render"] = render(&HighlightInput {
+                entity: e,
+                out,
+                max_px,
+                clipped_paths: projection.as_ref().map(|p| p.paths.as_slice()),
+            })?;
             if !model {
                 result["render"]["scope"] = json!("isolated_paper_geometry");
             }
@@ -1460,7 +1484,7 @@ impl<'a> ModelClipTotals<'a> {
             method: "i_overlay_i64",
             clipped_entities: self.count,
             sampled_entities: self.sampled,
-            total_linear_length: issue.is_none().then(|| crate::round_sig12(length)),
+            total_linear_length: issue.is_none().then(|| cad_kernel::round_sig12(length)),
             length_unavailable_reason: issue,
             total_net_area: None,
             error_bound: None,
@@ -1475,7 +1499,7 @@ impl<'a> ModelClipTotals<'a> {
             (Some(base), Some(Ok(view))) if base.is_reliable() => {
                 let scaled = view.net * scale * scale;
                 if scaled.is_finite() {
-                    result.total_net_area = Some(crate::round_sig12(scaled));
+                    result.total_net_area = Some(cad_kernel::round_sig12(scaled));
                     result.area_certainty = Some(base.combine(view.certainty));
                     result.area_scope_count = Some(view.scopes);
                     result.area_policy = Some("selected_loops_union_after_per_scope_clipping");
@@ -1509,7 +1533,7 @@ impl<'a> ModelClipTotals<'a> {
             method: "i_overlay_i64",
             clipped_entities: self.count,
             sampled_entities: self.sampled,
-            total_linear_length: issue.is_none().then(|| crate::round_sig12(length)),
+            total_linear_length: issue.is_none().then(|| cad_kernel::round_sig12(length)),
             length_unavailable_reason: issue,
             error_bound: None,
         })
@@ -1550,7 +1574,8 @@ pub struct ModelClipLengthReport {
     pub error_bound: Option<f64>,
 }
 
-fn highlightable(e: &SceneEntity) -> bool {
+/// Whether `e` is a native curve, polyline, or hatch entity eligible for isolated highlight rendering.
+pub fn is_highlightable(e: &SceneEntity) -> bool {
     if e.hatch_paths.is_some() {
         return true;
     }
@@ -1559,65 +1584,8 @@ fn highlightable(e: &SceneEntity) -> bool {
         "POLYLINE" | "LWPOLYLINE" | "POLYLINE3D" | "POLYLINE2D")
 }
 
-fn highlight(
-    e: &SceneEntity,
-    out: &str,
-    max_px: u32,
-    projection: Option<&ClippedProjection>,
-) -> Result<Value, String> {
-    use tiny_skia::{Color, Pixmap};
-    if !out.to_ascii_lowercase().ends_with(".png") || !(32..=4096).contains(&max_px) {
-        return Err("InvalidArgs: source highlight requires PNG, 32..4096 px".into());
-    }
-    if e.points.len() < 2 || !highlightable(e) {
-        return Err("UnsupportedSource: highlight requires a native curve or polyline".into());
-    }
-    let [x, y, u, v] = e.bbox;
-    let span = (u - x).max(v - y);
-    if span <= 0. || !span.is_finite() {
-        return Err("EmptyProjection: no XY extent".into());
-    }
-    let margin = span * 0.08;
-    let bbox = [x - margin, y - margin, u + margin, v + margin];
-    let vp = Viewport::new((bbox[0], bbox[1], bbox[2], bbox[3]), max_px, 0.);
-    let (w, h) = vp.dims();
-    let _lease = crate::memory_budget::reserve("source highlight", w as usize * h as usize * 12)?;
-    let mut pix = Pixmap::new(w, h).ok_or("ResourceLimit: source highlight")?;
-    pix.fill(Color::WHITE);
-    let mut stroke = |points: &[[f64; 2]], closed| {
-        crate::render::stroke_projected(
-            &mut pix,
-            &vp,
-            points,
-            closed,
-            (211, 55, 25),
-            255,
-            2.,
-            None,
-            None,
-        )
-    };
-    let (drawn, samples) = if let Some(view) = projection {
-        (
-            view.paths.iter().map(|p| stroke(p, false)).sum::<usize>(),
-            view.paths.iter().map(Vec::len).sum::<usize>(),
-        )
-    } else if e.hatch_paths.is_some() {
-        (e.hatch_rings().map(|ring| stroke(ring, true)).sum(), e.points.len())
-    } else {
-        (stroke(&e.points, e.closed), e.points.len())
-    };
-    if drawn == 0 || !pix.pixels().iter().any(|p| p.green() < 255) {
-        return Err("EmptyProjection: no visible ink".into());
-    }
-    let bytes = crate::render::encode_rgba_png(&pix)?;
-    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
-    let mapping = vp.pixel_mapping(w, h);
-    Ok(
-        json!({"scope":"isolated_model_geometry","out":out,"bbox":bbox,"width":w,"height":h,
-        "scene_anchor":mapping.scene_anchor,"pixel_anchor":mapping.pixel_anchor,"pixel_basis":mapping.pixel_basis,
-        "pixel_scale":[vp.scale,-vp.scale],"sample_count":samples,"bytes":bytes.len()}),
-    )
+fn highlightable(e: &SceneEntity) -> bool {
+    is_highlightable(e)
 }
 
 #[cfg(test)]

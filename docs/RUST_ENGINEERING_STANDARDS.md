@@ -82,7 +82,7 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 
 | Gate ID | Enforced Rule | Frozen Baseline (on `main`) | Target | Tracking Issue |
 |---|---|---:|---:|---|
-| `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 19 files (19 hits) | 0 | `#281` |
+| `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 5 files (5 hits; down from 19) | 0 | `#281` |
 | `[P2-ZERO-PROD-UNWRAP]` | Zero production `.unwrap()` in `rust/cadpeek_rs/src/` | 0 | 0 | Enforced |
 | `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 10 files (36 hits; `cad-shx`/`cad-render-assets`/`cad-standards` = 0) | 0 | `#284` |
 | `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 files (3 hits) | 0 | `#261` |

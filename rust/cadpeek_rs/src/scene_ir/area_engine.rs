@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 /// Share the solver between components but recompute its coordinate adapter.
@@ -2985,7 +2984,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         .map(|(layer, entities, length)| ExcludedNonplotLayer {
             layer,
             entities,
-            length: crate::round_sig12(length),
+            length: cad_kernel::round_sig12(length),
         })
         .collect();
     excluded_nonplot_layers.sort_by(|a, b| a.layer.cmp(&b.layer));
@@ -3185,9 +3184,9 @@ pub(super) fn scaled_closed_loops(
     let cont_axes = norm_bbox.map(bbox_axis_eps);
     let length_scale = scale_arg.unwrap_or(1.);
     let area_scale = length_scale * length_scale;
-    let scaled_area = |a: f64| crate::round_sig12(a * area_scale);
+    let scaled_area = |a: f64| cad_kernel::round_sig12(a * area_scale);
     let net_raw = cached.total_net_area.map(|a| a * area_scale);
-    let total_net_area_out = net_raw.map(crate::round_sig12);
+    let total_net_area_out = net_raw.map(cad_kernel::round_sig12);
     let total_gross_area_out = cached.total_gross_area.map(scaled_area);
     let total_net_area_lb_out = cached.total_net_area_lower_bound.map(scaled_area);
     let total_gross_area_lb_out = cached.total_gross_area_lower_bound.map(scaled_area);
@@ -3263,9 +3262,9 @@ pub(super) fn scaled_closed_loops(
             layer: row.layer.clone(),
             layer_kind: row.layer_kind.clone(),
             source_layers: row.source_layers.clone(),
-            area_m2: resolved_to_m.map(|m| crate::round_sig12(row.area * area_scale * m * m)),
+            area_m2: resolved_to_m.map(|m| cad_kernel::round_sig12(row.area * area_scale * m * m)),
             area: scaled_area(row.area),
-            perimeter: crate::round_sig12(row.perimeter * length_scale),
+            perimeter: cad_kernel::round_sig12(row.perimeter * length_scale),
             centroid: row.centroid,
             bbox: row.bbox,
             vertices: if include_vertices { row.vertices.clone() } else { Vec::new() },
@@ -3275,7 +3274,7 @@ pub(super) fn scaled_closed_loops(
     }
     let returned = loops.len();
     let total_net_area_m2 = match (net_raw, resolved_to_m) {
-        (Some(net), Some(m)) => Some(crate::round_sig12(net * m * m)),
+        (Some(net), Some(m)) => Some(cad_kernel::round_sig12(net * m * m)),
         _ => None,
     };
     if cached.total_net_area.is_none() {
@@ -3317,7 +3316,7 @@ pub(super) fn scaled_closed_loops(
         && area_m2_unavailable_reason.as_deref() == Some("no_calibrating_dimensions")
     {
         match (net_raw, scene.units.to_meters) {
-            (Some(net), Some(hm)) => Some(crate::round_sig12(net * hm * hm)),
+            (Some(net), Some(hm)) => Some(cad_kernel::round_sig12(net * hm * hm)),
             _ => None,
         }
     } else {
@@ -3327,7 +3326,7 @@ pub(super) fn scaled_closed_loops(
         crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
     let total_net_area_m2_declared = if emit_unit_warn {
         match (net_raw, raw_unit_mismatch.as_ref()) {
-            (Some(net), Some(w)) => Some(crate::round_sig12(net * w.suggested_area_scale_to_m2)),
+            (Some(net), Some(w)) => Some(cad_kernel::round_sig12(net * w.suggested_area_scale_to_m2)),
             _ => None,
         }
     } else {

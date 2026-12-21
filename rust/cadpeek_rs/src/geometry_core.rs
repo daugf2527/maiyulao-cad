@@ -1,33 +1,16 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::geom2d::coord_is_valid;
+use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
 
+use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
+use crate::text_decode::{iter_objects_deterministic, parse_mtext_leading_hw};
 use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
+    build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
-use crate::text_decode::*;
-use crate::doc_loader::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
 
 /// Preserve the caller's short-segment policy and the original endpoint bits.
 #[inline]
@@ -1018,7 +1001,7 @@ pub(crate) fn leaf_entity_bbox_mat4(
             if exploded.is_empty() {
                 return None;
             }
-            let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::top_down();
+            let cam = cad_kernel::transform::OrthoCamera3D::top_down();
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;

@@ -752,7 +752,11 @@ pub fn finalize_query_context_and_enrich(
         fields_filter: None,
     };
     let cached_enrich = if !opts.layout.eq_ignore_ascii_case("all") {
-        crate::scene_ir::get_or_init_cached_query_enrich(opts.file, opts.layout, opts.auto_rotate)
+        crate::elicitation_eval::get_or_init_cached_query_enrich(
+            opts.file,
+            opts.layout,
+            opts.auto_rotate,
+        )
     } else {
         None
     };
@@ -969,7 +973,12 @@ pub fn prepare_audit_layout_with_precomputed(
     precomputed: AuditLayoutPrecomputed<'_>,
 ) -> Result<PreparedAuditLayout, CadError> {
     let req_inspect = if precomputed.inspect.is_none() {
-        crate::doc_loader::request_cached_inspect(opts.file, opts.layout, opts.auto_rotate, false)
+        crate::inspect_engine::request_cached_inspect(
+            opts.file,
+            opts.layout,
+            opts.auto_rotate,
+            false,
+        )
     } else {
         None
     };

@@ -792,13 +792,13 @@ pub fn compute_audit_domain_payload(
                 if filter.precomputed_inspect.is_some() {
                     None
                 } else if let Some(ins) =
-                    crate::doc_loader::request_cached_inspect(file, layout, auto_rotate, false)
+                    crate::inspect_engine::request_cached_inspect(file, layout, auto_rotate, false)
                 {
                     Some(ins)
                 } else {
                     crate::inspect_impl(file, layout, auto_rotate).ok().map(|ins| {
                         let arc = std::sync::Arc::new(ins);
-                        crate::doc_loader::record_request_inspect(
+                        crate::inspect_engine::record_request_inspect(
                             file,
                             layout,
                             auto_rotate,

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acadrust::CadDocument;
 use cad_enablers::{extract_all_dynamic_blocks, DynamicBlockInstanceInfo};
@@ -388,6 +389,47 @@ impl CachedQueryEnrich {
         diagnose_scene_ambiguities_with_pack(VerbKind::Query, &summary, pack)
             .filter(|env| !env.questions.is_empty())
     }
+}
+
+/// Non-building lookup of [`CachedQueryEnrich`] from `SCENE_CACHE` (delegating to the
+/// type-erased slot on [`NormalizedScene`] so `scene_ir` holds zero dependency on `elicitation_eval`).
+pub fn peek_cached_query_enrich(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<CachedQueryEnrich>> {
+    crate::scene_ir::peek_cached_query_enrich_any::<CachedQueryEnrich>(
+        path_str,
+        layout,
+        auto_rotate,
+    )
+}
+
+/// Non-building lookup matching any cached scene slot for `path_str`.
+pub fn peek_cached_query_enrich_for_file(path_str: &str) -> Option<Arc<CachedQueryEnrich>> {
+    crate::scene_ir::peek_cached_query_enrich_for_file_any::<CachedQueryEnrich>(path_str)
+}
+
+/// Lazily compute and memoize [`CachedQueryEnrich`] on a matching `SCENE_CACHE` slot.
+pub fn get_or_init_cached_query_enrich(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<CachedQueryEnrich>> {
+    crate::scene_ir::get_or_init_cached_query_enrich_any(
+        path_str,
+        layout,
+        auto_rotate,
+        CachedQueryEnrich::from_scene,
+    )
+}
+
+/// Lazily compute and memoize [`CachedQueryEnrich`] on any matching `SCENE_CACHE` slot for `path_str`.
+pub fn get_or_init_cached_query_enrich_for_file(path_str: &str) -> Option<Arc<CachedQueryEnrich>> {
+    crate::scene_ir::get_or_init_cached_query_enrich_for_file_any(
+        path_str,
+        CachedQueryEnrich::from_scene,
+    )
 }
 
 /// Persist `save_context` (when requested) and build a query [`ContextEnvelope`] from a

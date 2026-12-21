@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 pub use super::array_page::{QueryCountBucket, QueryCountsOpts, QueryCountsOutput};
