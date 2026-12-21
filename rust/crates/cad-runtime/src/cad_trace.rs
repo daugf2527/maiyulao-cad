@@ -10,11 +10,17 @@
 //! record when the CLI command or MCP `tools/call` ends. Without a scope every counter call
 //! is a single thread-local read.
 
+pub use cad_kernel::request_ctx::{
+    add_identity_elapsed, child_read_scope, count_identity, enter_identity_stats,
+    identity_stats_scope, identity_timer, in_child_read, ChildReadGuard, IdentityCounter,
+    IdentityStats, IdentityStatsGuard,
+};
+
+use cad_kernel::request_ctx::elapsed_us;
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -82,130 +88,9 @@ pub fn emit(node: &str, fields: Value) {
 macro_rules! cad_trace {
     ($node:expr, $($k:tt => $v:expr),* $(,)?) => {{
         if $crate::cad_trace::is_enabled() {
-            $crate::cad_trace::emit($node, serde_json::json!({ $($k: $v),* }));
+            $crate::cad_trace::emit($node, $crate::__serde_json::json!({ $($k: $v),* }));
         }
     }};
-}
-
-/// Per-request document identity counters (see `identity.summary`).
-#[derive(Default, Debug)]
-pub struct IdentityStats {
-    identity_computes: AtomicU64,
-    identity_cold_paths: AtomicU64,
-    host_hashes: AtomicU64,
-    child_hashes: AtomicU64,
-    hashed_bytes: AtomicU64,
-    stats: AtomicU64,
-    xref_replays: AtomicU64,
-    child_parses: AtomicU64,
-    identity_us: AtomicU64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum IdentityCounter {
-    IdentityComputes,
-    IdentityColdPaths,
-    HostHashes,
-    ChildHashes,
-    HashedBytes,
-    Stats,
-    XrefReplays,
-    ChildParses,
-    IdentityUs,
-}
-
-impl IdentityStats {
-    fn slot(&self, counter: IdentityCounter) -> &AtomicU64 {
-        match counter {
-            IdentityCounter::IdentityComputes => &self.identity_computes,
-            IdentityCounter::IdentityColdPaths => &self.identity_cold_paths,
-            IdentityCounter::HostHashes => &self.host_hashes,
-            IdentityCounter::ChildHashes => &self.child_hashes,
-            IdentityCounter::HashedBytes => &self.hashed_bytes,
-            IdentityCounter::Stats => &self.stats,
-            IdentityCounter::XrefReplays => &self.xref_replays,
-            IdentityCounter::ChildParses => &self.child_parses,
-            IdentityCounter::IdentityUs => &self.identity_us,
-        }
-    }
-
-    pub fn get(&self, counter: IdentityCounter) -> u64 {
-        self.slot(counter).load(Ordering::Relaxed)
-    }
-}
-
-thread_local! {
-    static IDENTITY_STATS: RefCell<Option<Arc<IdentityStats>>> = const { RefCell::new(None) };
-    static CHILD_READ: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Add `n` to `counter` in the active request scope; no-op outside a scope.
-#[inline]
-pub fn count_identity(counter: IdentityCounter, n: u64) {
-    IDENTITY_STATS.with_borrow(|stats| {
-        if let Some(stats) = stats {
-            stats.slot(counter).fetch_add(n, Ordering::Relaxed);
-        }
-    });
-}
-
-/// Snapshot of the active scope, for propagation into Rayon tasks via `RequestContext`.
-pub fn identity_stats_scope() -> Option<Arc<IdentityStats>> {
-    IDENTITY_STATS.with_borrow(Clone::clone)
-}
-
-fn identity_scope_active() -> bool {
-    IDENTITY_STATS.with_borrow(Option::is_some)
-}
-
-/// Restores the previously installed scope on drop.
-#[must_use]
-pub struct IdentityStatsGuard(Option<Arc<IdentityStats>>);
-
-impl Drop for IdentityStatsGuard {
-    fn drop(&mut self) {
-        IDENTITY_STATS.set(self.0.take());
-    }
-}
-
-pub fn enter_identity_stats(stats: Option<Arc<IdentityStats>>) -> IdentityStatsGuard {
-    IdentityStatsGuard(IDENTITY_STATS.replace(stats))
-}
-
-/// Restores the previous child-read flag on drop; inert outside a scope.
-#[must_use]
-pub struct ChildReadGuard(Option<bool>);
-
-impl Drop for ChildReadGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0 {
-            CHILD_READ.set(previous);
-        }
-    }
-}
-
-/// Mark file reads as XREF child reads (`child_hashes` instead of `host_hashes`).
-pub fn child_read_scope() -> ChildReadGuard {
-    ChildReadGuard(identity_scope_active().then(|| CHILD_READ.replace(true)))
-}
-
-pub fn in_child_read() -> bool {
-    CHILD_READ.get()
-}
-
-/// Start time for `identity_us`; `None` (no clock read) outside a scope.
-pub fn identity_timer() -> Option<Instant> {
-    identity_scope_active().then(Instant::now)
-}
-
-pub fn add_identity_elapsed(start: Option<Instant>) {
-    if let Some(start) = start {
-        count_identity(IdentityCounter::IdentityUs, elapsed_us(start));
-    }
-}
-
-fn elapsed_us(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// One `identity.summary` record per CLI command or MCP `tools/call`, emitted on drop.

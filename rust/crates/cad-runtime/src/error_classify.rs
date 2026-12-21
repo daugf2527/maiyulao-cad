@@ -3,6 +3,22 @@
 
 use std::fmt;
 
+/// Structured error prefix classifier shared between `error_classify` and `scene_ir::source`.
+pub fn reference_error(msg: &str) -> Option<(&'static str, &'static str)> {
+    match msg.split_once(':')?.0 {
+        "InputChanged" => Some(("INPUT_CHANGED", "Reload the drawing and restart at offset 0.")),
+        "StaleSource" => Some((
+            "STALE_SOURCE",
+            "Query the handle again with the current layout and rotation.",
+        )),
+        "AmbiguousSource" => Some((
+            "AMBIGUOUS_SOURCE",
+            "Check the source document and insert path for duplicate identities.",
+        )),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClassifiedError {
     pub code: &'static str,
@@ -530,7 +546,7 @@ impl CadError {
     /// the error code.
     pub fn from_message(msg: &str) -> Self {
         let trimmed = msg.trim_start();
-        if let Some((code, _)) = crate::scene_ir::source::reference_error(trimmed) {
+        if let Some((code, _)) = reference_error(trimmed) {
             match code {
                 "INPUT_CHANGED" => return Self::InputChanged(msg.to_string()),
                 "STALE_SOURCE" => return Self::StaleSource(msg.to_string()),

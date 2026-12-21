@@ -261,7 +261,7 @@ pub(super) fn sampled_ring_bound(
         if !group[1..].iter().all(|&(_, other)| same_piece(scene, src, other)) {
             return Err("missing_or_coincident_edges");
         }
-        if budget.splines == 0 || crate::mcp_stdio::request_cancelled() {
+        if budget.splines == 0 || cad_kernel::request_ctx::request_cancelled() {
             return Err("spline_evidence_budget");
         }
         budget.splines -= 1;

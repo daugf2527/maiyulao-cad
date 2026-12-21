@@ -1,0 +1,265 @@
+"""Unit tests for the industrial Rust engineering standards P2 ratchet gates (#286).
+
+Runs purely in Python stdlib (`python3 -m unittest tests/test_architecture_gates_standards.py`)
+in <0.2s and is also collected automatically by pytest in CI.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GATE_SCRIPT = REPO_ROOT / "scripts/ci/verify_architecture_gates.py"
+
+_spec = importlib.util.spec_from_file_location("verify_architecture_gates", GATE_SCRIPT)
+assert _spec is not None and _spec.loader is not None
+vag = importlib.util.module_from_spec(_spec)
+sys.modules["verify_architecture_gates"] = vag
+_spec.loader.exec_module(vag)
+
+
+def _write(root: Path, rel: str, content: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class TestStandardsRatchetGatesP2(unittest.TestCase):
+    def test_p2_no_broad_allow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                "rust/cadpeek_rs/src/clean.rs",
+                "// #![allow(clippy::all)]\n"
+                "pub fn ok() -> i32 { 1 }\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #![allow(warnings)]\n"
+                "    #[test] fn t() {}\n"
+                "}\n",
+            )
+            self.assertEqual(vag.check_no_broad_allow(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/bad_inner.rs",
+                "#![allow(clippy::all)]\npub fn bad() {}\n",
+            )
+            _write(
+                root,
+                "rust/crates/cad-demo/src/bad_outer.rs",
+                "#[allow(warnings)]\npub fn bad2() {}\n",
+            )
+            errs = vag.check_no_broad_allow(root, {})
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(all("[P2-NO-BROAD-ALLOW]" in e for e in errs))
+
+            # Frozen allowlist passes at exact ceiling, fails if count increases, notices if cleaned to 0
+            allow = {
+                "rust/cadpeek_rs/src/bad_inner.rs": 1,
+                "rust/crates/cad-demo/src/bad_outer.rs": 1,
+                "rust/cadpeek_rs/src/clean.rs": 1,
+            }
+            notices: list[str] = []
+            self.assertEqual(vag.check_no_broad_allow(root, allow, notices=notices), [])
+            self.assertTrue(any("clean.rs" in n for n in notices))
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/bad_inner.rs",
+                "#![allow(clippy::all)]\n#![allow(dead_code)]\npub fn bad() {}\n",
+            )
+            errs_inc = vag.check_no_broad_allow(root, allow)
+            self.assertEqual(len(errs_inc), 1)
+            self.assertIn("[P2-NO-BROAD-ALLOW]", errs_inc[0])
+
+    def test_p2_workspace_zero_unwrap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                "rust/crates/cad-new/src/lib.rs",
+                "pub fn safe(v: Option<i32>) -> i32 { v.unwrap_or(0) }\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test] fn ok() { let _ = Some(1).unwrap(); panic!(\"test\"); }\n"
+                "}\n",
+            )
+            self.assertEqual(vag.check_workspace_zero_unwrap(root, {}), [])
+
+            _write(
+                root,
+                "rust/crates/cad-new/src/bad.rs",
+                "pub fn a(v: Option<i32>) -> i32 { v.unwrap() }\n"
+                "pub fn b(v: Option<i32>) -> i32 { v.expect(\"boom\") }\n"
+                "pub fn c() { todo!() }\n",
+            )
+            errs = vag.check_workspace_zero_unwrap(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-WORKSPACE-ZERO-UNWRAP]", errs[0])
+            self.assertIn("3 > 0", errs[0])
+
+            # Legacy ceiling respected
+            self.assertEqual(
+                vag.check_workspace_zero_unwrap(root, {"rust/crates/cad-new/src/bad.rs": 3}),
+                [],
+            )
+            self.assertEqual(
+                len(vag.check_workspace_zero_unwrap(root, {"rust/crates/cad-new/src/bad.rs": 2})),
+                1,
+            )
+
+    def test_p2_no_new_thread_local(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/src/ok.rs", "// thread_local! {}\npub fn x() {}\n")
+            self.assertEqual(vag.check_no_new_thread_local(root, {}), [])
+
+            _write(
+                root,
+                "rust/crates/cad-new/src/tls.rs",
+                "thread_local! { static X: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }\n",
+            )
+            errs = vag.check_no_new_thread_local(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-NEW-THREAD-LOCAL]", errs[0])
+
+    def test_p2_centralized_env_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/src/ok.rs", "pub fn cfg(flag: bool) -> bool { flag }\n")
+            self.assertEqual(vag.check_centralized_env_config(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/leaky.rs",
+                "pub fn f() -> Option<String> { std::env::var(\"FOO\").ok() }\n"
+                "pub fn g() -> Option<std::ffi::OsString> { env::var_os(\"BAR\") }\n",
+            )
+            errs = vag.check_centralized_env_config(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-CENTRALIZED-ENV-CONFIG]", errs[0])
+            self.assertIn("2 > 0", errs[0])
+
+    def test_p2_no_nan_unsafe_sort(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                "rust/cadpeek_rs/src/ok.rs",
+                "pub fn s(v: &mut [f64]) { v.sort_by(f64::total_cmp); }\n",
+            )
+            self.assertEqual(vag.check_no_nan_unsafe_sort(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/bad.rs",
+                "pub fn s1(v: &mut [f64]) { v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)); }\n"
+                "pub fn s2(v: &mut [f64]) {\n"
+                "    v.sort_by(|a, b| a.partial_cmp(b)\n"
+                "        .unwrap_or(std::cmp::Ordering::Equal));\n"
+                "}\n",
+            )
+            errs = vag.check_no_nan_unsafe_sort(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-NAN-UNSAFE-SORT]", errs[0])
+            self.assertIn("2 > 0", errs[0])
+
+    def test_p2_no_new_too_many_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/src/ok.rs", "pub fn f(a: i32) -> i32 { a }\n")
+            self.assertEqual(vag.check_no_new_too_many_args(root, {}), [])
+
+            _write(
+                root,
+                "rust/crates/cad-new/src/tma.rs",
+                "#[allow(clippy::too_many_arguments)]\npub fn f(a: i32) -> i32 { a }\n",
+            )
+            errs = vag.check_no_new_too_many_args(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-NEW-TOO-MANY-ARGS]", errs[0])
+
+    def test_p2_max_new_fn_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            body_146 = "\n".join("    x += 1;" for _ in range(146))
+            body_155 = "\n".join("    x += 1;" for _ in range(154))
+            # Exact 150-line prod fn + 158-line test fn + multiline string with '{' -> must PASS
+            _write(
+                root,
+                "rust/cadpeek_rs/src/ok.rs",
+                "pub fn short_with_multiline_str(v: i32) -> String {\n"
+                "    format!(\"hello {v} \\\n"
+                "        world {}\", v)\n"
+                "}\n"
+                f"pub fn ok_len() -> i32 {{\n    let mut x = 0;\n{body_146}\n    x\n}}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                f"    #[test] fn long_test() {{\n        let mut x = 0;\n{body_155}\n        assert!(x > 0);\n    }}\n"
+                "}\n",
+            )
+            self.assertEqual(vag.check_max_new_fn_lines(root, {}), [])
+
+            # New 157-line prod fn -> must FAIL
+            _write(
+                root,
+                "rust/cadpeek_rs/src/too_long.rs",
+                f"pub fn monster_fn() -> i32 {{\n    let mut x = 0;\n{body_155}\n    x\n}}\n",
+            )
+            errs = vag.check_max_new_fn_lines(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-MAX-NEW-FN-LINES]", errs[0])
+            self.assertIn("monster_fn", errs[0])
+
+            # Legacy fn allowed within +10 slack, fails beyond +10
+            legacy = {("rust/cadpeek_rs/src/too_long.rs", "monster_fn"): 150}
+            self.assertEqual(vag.check_max_new_fn_lines(root, legacy), [])
+            legacy_tight = {("rust/cadpeek_rs/src/too_long.rs", "monster_fn"): 145}
+            errs_grow = vag.check_max_new_fn_lines(root, legacy_tight)
+            self.assertEqual(len(errs_grow), 1)
+            self.assertIn("[P2-MAX-NEW-FN-LINES]", errs_grow[0])
+
+    def test_p2_no_new_score_magic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/src/ok.rs", "pub fn tier() -> u8 { 1 }\n")
+            self.assertEqual(vag.check_no_new_score_magic(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/bad.rs",
+                "pub fn guess() -> f64 { let mut score = 0.0; score += 0.35; score }\n",
+            )
+            errs = vag.check_no_new_score_magic(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-NO-NEW-SCORE-MAGIC]", errs[0])
+
+    def test_p2_public_repo_hygiene(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Generic placeholders must PASS
+            _write(
+                root,
+                "docs/clean.md",
+                "CI runs under /home/runner/work and test fixture /home/u/fonts/a.ttf.\n",
+            )
+            self.assertEqual(vag.check_public_repo_hygiene(root), [])
+
+            # Personal home paths & GPL header must FAIL (constructed via concatenation so this test file stays clean)
+            _write(root, "docs/leak_linux.md", "path = " + "/ho" + "me/alice/secret.dwg\n")
+            _write(root, "rust/cadpeek_rs/src/leak_mac.rs", "// " + "/Us" + "ers/bob/proj/a.dxf\n")
+            _write(root, "scripts/leak_win.py", 'P = r"' + "C:\\Us" + 'ers\\devname\\a.dwg"\n')
+            _write(root, "rust/crates/cad-new/src/gpl.rs", "// " + "GNU General " + "Public License v3\n")
+            errs = vag.check_public_repo_hygiene(root)
+            self.assertEqual(len(errs), 4)
+            self.assertTrue(all("[P2-PUBLIC-REPO-HYGIENE]" in e for e in errs))
+
+
+if __name__ == "__main__":
+    unittest.main()

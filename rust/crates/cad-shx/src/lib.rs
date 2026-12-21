@@ -9,8 +9,10 @@ use acadrust::{CadDocument, EntityType, TextStyle};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
+pub mod builtin_shx;
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_SUBSHAPE_DEPTH: usize = 8;
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
@@ -1274,9 +1276,9 @@ impl ShxFontRegistry {
     }
 
     /// Return a cached snapshot of the process SHX font registry, unified with
-    /// `render::SHX_REGISTRY_CACHE` so SHX font files are parsed and cached at most once.
+    /// `SHX_REGISTRY_CACHE` so SHX font files are parsed and cached at most once.
     pub fn global_snapshot() -> Arc<Self> {
-        crate::render::cached_shx_registry(None)
+        cached_shx_registry(None)
     }
 
     /// Build or reuse a registry that automatically discovers `.shx` files bundled in
@@ -1478,11 +1480,73 @@ impl ShxFontRegistry {
                 }
             }
         }
-        if crate::rich_ir::builtin_shx::is_builtin_single_stroke_font(font_name) {
-            return crate::rich_ir::builtin_shx::decode_builtin_char(ch, height, width_factor);
+        if crate::builtin_shx::is_builtin_single_stroke_font(font_name) {
+            return crate::builtin_shx::decode_builtin_char(ch, height, width_factor);
         }
         None
     }
+}
+
+const MAX_SHX_CACHE_ENTRIES: usize = 8;
+
+static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<ShxFontRegistry>)>>> =
+    OnceLock::new();
+
+fn lock_shx_cache(
+    m: &Mutex<Vec<(String, Arc<ShxFontRegistry>)>>,
+) -> std::sync::MutexGuard<'_, Vec<(String, Arc<ShxFontRegistry>)>> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.clear();
+        g
+    })
+}
+
+/// Return a process-cached [`ShxFontRegistry`] keyed by `(CADPEEK_SHX_DIR, extra_dir)`.
+pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
+    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
+    let extra_key = extra_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cache_key = format!("{env_key}|{extra_key}");
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut guard = lock_shx_cache(map);
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            let entry = guard.remove(pos);
+            let out = Arc::clone(&entry.1);
+            guard.push(entry);
+            return out;
+        }
+    }
+    let reg = Arc::new(match extra_dir {
+        Some(dir) => ShxFontRegistry::with_dirs([dir]),
+        None => ShxFontRegistry::new(),
+    });
+    let evicted = {
+        let mut guard = lock_shx_cache(map);
+        let mut ev = Vec::new();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            ev.push(guard.remove(pos));
+        }
+        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
+            ev.push(guard.remove(0));
+        }
+        guard.push((cache_key, Arc::clone(&reg)));
+        ev
+    };
+    drop(evicted);
+    reg
+}
+
+/// Drop all cached [`ShxFontRegistry`] snapshots (used by memory-pressure trimmers).
+pub fn clear_shx_registry_cache() {
+    let mut dropped_shx = Vec::new();
+    if let Some(m) = SHX_REGISTRY_CACHE.get() {
+        let mut g = lock_shx_cache(m);
+        dropped_shx = std::mem::take(&mut *g);
+    }
+    drop(dropped_shx);
 }
 
 fn is_known_shx_stem(stem: &str) -> bool {
@@ -2282,18 +2346,13 @@ mod tests {
         reg.register_font(f_rebar);
         reg.register_font(f_plain);
 
-        // Glyph geometry overrides filename!
-        let c1 = crate::domains::aec::classify_rebar_shx_font("custom_gb.shx", Some(&reg));
-        assert!(c1.is_rebar && !c1.inferred_by_name);
-        let c2 = crate::domains::aec::classify_rebar_shx_font("tssd_fake.shx", Some(&reg));
-        assert!(!c2.is_rebar && !c2.inferred_by_name);
-
-        // When SHX file is absent: narrowed whitelist accepts tssdeng (with inferred_by_name=true)
-        // and rejects general GB font gbenor.shx.
-        let c3 = crate::domains::aec::classify_rebar_shx_font("tssdeng.shx", Some(&reg));
-        assert!(c3.is_rebar && c3.inferred_by_name);
-        let c4 = crate::domains::aec::classify_rebar_shx_font("gbenor.shx", Some(&reg));
-        assert!(!c4.is_rebar && !c4.inferred_by_name);
+        assert!(reg
+            .get("custom_gb.shx")
+            .is_some_and(ShxFont::is_rebar_font_by_glyph_geometry));
+        assert!(reg
+            .get("tssd_fake.shx")
+            .is_some_and(|f| !f.is_rebar_font_by_glyph_geometry()));
+        assert!(reg.get("tssdeng.shx").is_none());
     }
 
     #[test]

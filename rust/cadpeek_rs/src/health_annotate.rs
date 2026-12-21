@@ -4,7 +4,8 @@
 //! DWG/DXF revision-cloud annotator powered by `acadrust`.
 
 use crate::fidelity_ext::resolve_external_image_path;
-use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
+use crate::doc_loader::load_cached_doc;
+use crate::render::compute_robust_bbox_for_doc;
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
     build_layer_states, detect_ucs_deg, entity_is_visible, inspect_impl,
@@ -675,7 +676,7 @@ pub(crate) fn audit_with_health_and_context(
         &audit.active_layout,
         opts.auto_rotate,
     );
-    let inspect = if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+    let inspect = if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
         opts.path_str,
         &audit.active_layout,
         opts.auto_rotate,
@@ -693,7 +694,7 @@ pub(crate) fn audit_with_health_and_context(
         } else {
             inspect_impl(opts.path_str, &audit.active_layout, opts.auto_rotate)?
         });
-        crate::doc_loader::record_request_inspect(
+        crate::inspect_engine::record_request_inspect(
             opts.path_str,
             &audit.active_layout,
             opts.auto_rotate,
@@ -754,7 +755,7 @@ pub(crate) fn health_for_scope_with_precomputed(
     let owned_inspect: std::sync::Arc<InspectOutput>;
     let inspect: &InspectOutput = if let Some(ins) = opts.precomputed_inspect {
         ins
-    } else if let Some(cached_ins) = crate::doc_loader::request_cached_inspect(
+    } else if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
         path_str,
         layout_arg,
         auto_rotate,
@@ -768,7 +769,7 @@ pub(crate) fn health_for_scope_with_precomputed(
         } else {
             inspect_impl(path_str, layout_arg, auto_rotate)?
         });
-        crate::doc_loader::record_request_inspect(
+        crate::inspect_engine::record_request_inspect(
             path_str,
             layout_arg,
             auto_rotate,
@@ -1885,7 +1886,7 @@ mod tests {
 
         for mode in ["partial", "invalid", "mismatch", "cancelled", "revised"] {
             let cancel = Arc::new(AtomicBool::new(false));
-            let result = crate::mcp_stdio::with_request(Some(cancel.clone()), || {
+            let result = cad_kernel::request_ctx::with_request(Some(cancel.clone()), || {
                 publish_annotation(&input, version, &output, false, |writer| {
                     if mode == "partial" || mode == "invalid" {
                         writer.write_all(b"broken").unwrap();
@@ -2816,7 +2817,7 @@ mod tests {
                 } else if idx < 6 {
                     // Pre-cancelled concurrent workers must fail cleanly without corrupting target
                     let cancel = Arc::new(AtomicBool::new(true));
-                    let res = crate::mcp_stdio::with_request(Some(cancel), || {
+                    let res = cad_kernel::request_ctx::with_request(Some(cancel), || {
                         annotate_review_dxf_with_strict_opts(
                             src.to_str().unwrap(),
                             out.to_str().unwrap(),
@@ -2935,7 +2936,7 @@ mod tests {
             severity: None,
         }];
         let cancel = Arc::new(AtomicBool::new(true));
-        let err = crate::mcp_stdio::with_request(Some(cancel), || {
+        let err = cad_kernel::request_ctx::with_request(Some(cancel), || {
             annotate_review_dxf_rs(
                 src.to_str().unwrap(),
                 dst.to_str().unwrap(),

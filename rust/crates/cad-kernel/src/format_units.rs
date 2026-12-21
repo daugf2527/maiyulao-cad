@@ -40,6 +40,11 @@ impl DeclaredUnitVote {
 }
 
 
+const UNIT_MM_ZH: &str = "毫米";
+const UNIT_CM_ZH: &str = "厘米";
+const UNIT_M_ZH: &str = "米";
+const UNIT_IMPERIAL_ZH: &str = "英寸|英尺";
+
 /// Parse an explicit length-unit suffix from AutoCAD `DIMPOST` (e.g. `"<>mm"`, `"<> cm"`, `"<>米"`).
 pub fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
     let raw = dimpost.trim();
@@ -58,14 +63,49 @@ pub fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
         .trim_matches(|c: char| matches!(c, '.' | ' ' | '\t'))
         .to_ascii_lowercase();
     match cleaned.as_str() {
-        "mm" | "毫米" => Some(0.001),
-        "cm" | "厘米" => Some(0.01),
+        "mm" | UNIT_MM_ZH => Some(0.001),
+        "cm" | UNIT_CM_ZH => Some(0.01),
         "dm" | "分米" => Some(0.1),
-        "m" | "米" => Some(1.0),
+        "m" | UNIT_M_ZH => Some(1.0),
         "km" | "千米" | "公里" => Some(1000.0),
         "in" | "inch" | "inches" | "\"" => Some(0.0254),
         "ft" | "feet" | "'" => Some(0.3048),
         _ => None,
+    }
+}
+
+/// Parse an explicit `--unit` override (`auto|mm|cm|m|in|ft` and standard long/CJK names)
+/// into meters per drawing unit (`Ok(None)` for `None`, empty, or `"auto"`).
+pub fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(raw) = unit else {
+        return Ok(None);
+    };
+    let u = raw.trim().to_ascii_lowercase();
+    match u.as_str() {
+        "" | "auto" => Ok(None),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" | UNIT_MM_ZH => {
+            Ok(Some(0.001))
+        }
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" | UNIT_CM_ZH => {
+            Ok(Some(0.01))
+        }
+        "m" | "meter" | "meters" | "metre" | "metres" | UNIT_M_ZH => Ok(Some(1.0)),
+        "in" | "inch" | "inches" => Ok(Some(0.0254)),
+        "ft" | "foot" | "feet" => Ok(Some(0.3048)),
+        other => {
+            if let Some((in_zh, ft_zh)) = UNIT_IMPERIAL_ZH.split_once('|') {
+                if other == in_zh {
+                    return Ok(Some(0.0254));
+                }
+                if other == ft_zh {
+                    return Ok(Some(0.3048));
+                }
+            }
+            Err(format!(
+                "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
+                raw
+            ))
+        }
     }
 }
 
@@ -424,5 +464,20 @@ mod tests {
         }
         assert!(!is_standard_dim_annotation_token("1200"));
         assert!(!is_standard_dim_annotation_token("CUSTOM"));
+    }
+
+    #[test]
+    fn explicit_unit_parser_handles_ascii_and_cjk() {
+        assert_eq!(parse_explicit_unit_to_meters(None), Ok(None));
+        assert_eq!(parse_explicit_unit_to_meters(Some("auto")), Ok(None));
+        assert_eq!(parse_explicit_unit_to_meters(Some("mm")), Ok(Some(0.001)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("cm")), Ok(Some(0.01)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("m")), Ok(Some(1.0)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("in")), Ok(Some(0.0254)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("ft")), Ok(Some(0.3048)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("毫米")), Ok(Some(0.001)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("英寸")), Ok(Some(0.0254)));
+        assert_eq!(parse_explicit_unit_to_meters(Some("英尺")), Ok(Some(0.3048)));
+        assert!(parse_explicit_unit_to_meters(Some("lightyear")).is_err());
     }
 }

@@ -62,7 +62,7 @@ fn compute(
     py.detach(move || {
         check_process()?;
         let pool = python_pool()?;
-        let context = crate::mcp_stdio::RequestContext::capture();
+        let context = cad_kernel::request_ctx::RequestContext::capture();
         pool.install(move || context.run(run))
     })
 }
@@ -74,7 +74,7 @@ fn compute_typed(
     py.detach(move || {
         check_process().map_err(CadError::runtime)?;
         let pool = python_pool().map_err(CadError::runtime)?;
-        let context = crate::mcp_stdio::RequestContext::capture();
+        let context = cad_kernel::request_ctx::RequestContext::capture();
         pool.install(move || context.run(run))
     })
 }

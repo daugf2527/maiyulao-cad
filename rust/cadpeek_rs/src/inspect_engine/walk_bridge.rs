@@ -31,7 +31,7 @@ pub(crate) enum InspectWalkRootKind {
 /// Read-only policy bridge implementing [`cad_kernel::expander::WalkHooks`] for `inspect_engine`.
 ///
 /// Supplies:
-/// - Cooperative cancellation (`crate::mcp_stdio::request_cancelled`)
+/// - Cooperative cancellation (`cad_kernel::request_ctx::request_cancelled`)
 /// - Full 2D affine Annotative evaluation across top-level, nested blocks, PaperSpace & Viewports
 /// - Per-cell polygonal `XCLIP` resolution
 /// - AutoCAD `V6-06` PaperSpace `VIEWPORT` ModelSpace projection specs
@@ -58,7 +58,7 @@ impl<'ctx, 'doc> InspectWalkHooks<'ctx, 'doc> {
 impl<'doc> WalkHooks<'doc> for InspectWalkHooks<'_, 'doc> {
     #[inline]
     fn is_cancelled(&mut self) -> bool {
-        crate::mcp_stdio::request_cancelled()
+        cad_kernel::request_ctx::request_cancelled()
     }
 
     #[inline]

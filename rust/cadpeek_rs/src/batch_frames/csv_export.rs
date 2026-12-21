@@ -184,7 +184,7 @@ mod tests {
         let out = dir.path().join("layers.csv");
         fs::write(&out, b"original").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = crate::mcp_stdio::with_request(Some(cancel.clone()), || {
+        let result = cad_kernel::request_ctx::with_request(Some(cancel.clone()), || {
             stage_stats(dir.path(), "layers.csv", |writer| {
                 writer.write_all(b"updated")?;
                 cancel.store(true, Ordering::Release);

@@ -2759,7 +2759,7 @@ fn transient_loop_failures_do_not_poison_scene_cache() {
         assert!(extract().degraded_reasons.iter().any(|r| r.contains("ResourceLimitExceeded")));
     });
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    crate::mcp_stdio::with_request(Some(flag), || {
+    cad_kernel::request_ctx::with_request(Some(flag), || {
         assert!(extract().degraded_reasons.iter().any(|r| r.contains("Cancelled")));
     });
     assert!(scene.cached_all_loops.get().is_none());

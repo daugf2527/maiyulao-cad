@@ -15,7 +15,7 @@ pub(super) fn recover(
 ) {
     let mut budget = 16384;
     for group in groups {
-        if budget == 0 || crate::mcp_stdio::request_cancelled() {
+        if budget == 0 || cad_kernel::request_ctx::request_cancelled() {
             crate::cad_trace!("topo.lens_skip", "reason"=>"budget_or_cancelled");
             break;
         }

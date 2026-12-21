@@ -22,7 +22,7 @@ use _rust_core::command_dispatch::{
     self, Pyo3BlockInstancesOpts, Pyo3QueryOpts, Pyo3StatsOpts, QueryFinalizeOpts,
 };
 use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
-use _rust_core::{clear_cad_doc_cache, scene_ir};
+use _rust_core::{clear_cad_doc_cache, elicitation_eval, scene_ir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
 
@@ -365,7 +365,7 @@ fn drift2_query_aggregate_and_source_apply_context_without_scene_summary_slow_pa
     .unwrap();
     assert_eq!(py_cnt["context_applied"]["context"]["base_unit"], "mm");
     assert!(
-        scene_ir::peek_cached_query_enrich(file, "Model", true).is_none(),
+        elicitation_eval::peek_cached_query_enrich(file, "Model", true).is_none(),
         "count_only MUST NOT materialize slow scene_summary query_enrich"
     );
 
@@ -519,8 +519,8 @@ fn drift5_query_enrich_cache_key_is_exact_per_layout_and_rotation() {
     // Populate BOTH Model and Layout1 scenes in SCENE_CACHE
     let _ = scene_ir::load_or_build_scene_with_rotate(file, "Model", true).expect("Model scene");
     let _ = scene_ir::load_or_build_scene_with_rotate(file, "Layout1", true).expect("Layout1 scene");
-    assert!(scene_ir::peek_cached_query_enrich(file, "Model", true).is_none());
-    assert!(scene_ir::peek_cached_query_enrich(file, "Layout1", true).is_none());
+    assert!(elicitation_eval::peek_cached_query_enrich(file, "Model", true).is_none());
+    assert!(elicitation_eval::peek_cached_query_enrich(file, "Layout1", true).is_none());
 
     // Finalize query enrichment specifically for Layout1
     let pack = cad_plugin_api::RulePack::default();
@@ -538,7 +538,7 @@ fn drift5_query_enrich_cache_key_is_exact_per_layout_and_rotation() {
     )
     .expect("finalize Layout1 query enrich");
 
-    let ps_qe = scene_ir::peek_cached_query_enrich(file, "Layout1", true)
+    let ps_qe = elicitation_eval::peek_cached_query_enrich(file, "Layout1", true)
         .expect("Layout1 query_enrich must be cached");
     assert_eq!(
         ps_qe.query_summary.layer_distribution.get("PAPER_ONLY").copied(),
@@ -549,7 +549,7 @@ fn drift5_query_enrich_cache_key_is_exact_per_layout_and_rotation() {
         "Layout1 query_enrich must NOT alias Model slot"
     );
     assert!(
-        scene_ir::peek_cached_query_enrich(file, "Model", true).is_none(),
+        elicitation_eval::peek_cached_query_enrich(file, "Model", true).is_none(),
         "Model query_enrich slot must remain untouched when querying Layout1"
     );
 }

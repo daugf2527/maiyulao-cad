@@ -8,26 +8,12 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
-
-thread_local! {
-    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
-}
 
 /// Bind cancellation to a synchronous request, restoring any outer request on unwind.
 pub fn with_cancellation<T>(flag: Option<Arc<AtomicBool>>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CANCEL.set(self.0.take());
-        }
-    }
-    let _restore = Restore(CANCEL.replace(flag));
-    run()
+    cad_kernel::request_ctx::with_request(flag, run)
 }
 
 /// Shared by spawning, all three pipes, waiting and result decoding.
@@ -46,7 +32,7 @@ impl Deadline {
     }
 
     pub(crate) fn remaining(self) -> io::Result<Duration> {
-        if CANCEL.with_borrow(|flag| flag.as_ref().is_some_and(|v| v.load(Ordering::Acquire))) {
+        if cad_kernel::request_ctx::request_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "sidecar request cancelled",
@@ -552,7 +538,7 @@ mod tests {
         let signal = flag.clone();
         let cancel = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            signal.store(true, Ordering::Release);
+            signal.store(true, std::sync::atomic::Ordering::Release);
         });
         let start = Instant::now();
         let err = with_cancellation(Some(flag), || run("exec sleep 5", 0, 4000)).unwrap_err();

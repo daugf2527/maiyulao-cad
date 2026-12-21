@@ -1,6 +1,7 @@
 # Maiyulao CAD (`maiyulao-cad`) Engineering Guidelines
 
 ## 1. Architecture Boundaries (v10.0.0)
+- **Industrial Rust Engineering Constitution**: All human and AI contributors MUST follow [docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md) and [docs/WORKSPACE_ARCHITECTURE.md](docs/WORKSPACE_ARCHITECTURE.md) (workspace lints `warnings = "deny"`, zero prod panics, `<= 150`-line functions, `<= 5` params, typed `CadError`, NaN-safe `total_cmp`, zero new `thread_local!`/scattered `env::var`/broad `#![allow(...)]`). All rules are mechanically enforced by `scripts/ci/verify_architecture_gates.py --phase p2`.
 - **Single-Binary Pure-Rust Core**: The runtime core lives in `rust/cadpeek_rs/` (`acadrust`, `tiny-skia`, `fontdue`, `krilla`, `rstar`, `i_overlay`). Python (`src/cadpeek/__init__.py`) is strictly a thin PyO3 JSON forwarding layer (`<= 200` lines); do NOT reintroduce legacy Python parsers (`ezdxf`/`PyMuPDF`/`Shapely` runtime fallbacks) or `cadpeek-mcp`/`cadpeek-serve` Python daemons.
 - **7 Orthogonal Agent Primitives**: Primary CLI (`src/bin/cadpeek_rs.rs`) and default MCP (`src/mcp_stdio.rs`, `--profile core`) expose 7 orthogonal verbs: `inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate` (plus `doctor`, `schema`, `mcp`). Keep legacy subcommands hidden (`#[command(hide = true)]`) for backward compatibility.
 - **Unidirectional Kernel Isolation**:
@@ -19,7 +20,7 @@
 ## 3. Verification & CI/CD Policy (Strict: Async GitHub Actions Only — No Local CI Runs)
 - **STRICT RULE — All CI/CD and heavy build/test jobs MUST run asynchronously on GitHub Actions servers, NOT locally.**
   - **Do NOT run local CI suites or heavy builds** (`cargo build`, `cargo build --release`, `cargo test`, `maturin develop`, `pytest`, cross-platform packaging, or concurrent Rust compilations) as part of routine development, PR review, or patrol loops. Offload all heavy compilation, full Rust/Python/PyO3/npm test matrices, binary-size gates (`<= 24 MiB`), and cross-platform builds to `.github/workflows/ci.yml` on GitHub runners.
-  - **Allowed local checks (`< 1s` lightweight static gates only)**:
+  - **Allowed local checks (`< 1s` lightweight static gates only; enforces [docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md))**:
     ```bash
     python3 scripts/ci/verify_architecture_gates.py --phase p2
     python3 scripts/ci/sync_versions.py --check

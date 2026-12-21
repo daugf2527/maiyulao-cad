@@ -3,21 +3,46 @@
 //! Third-party allocations still need OS isolation for a hard bound.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error_classify::CadError;
 
 const MIB: usize = 1 << 20;
 static TOTAL_RESERVED: AtomicUsize = AtomicUsize::new(0);
 static SHARED_LIVE: AtomicUsize = AtomicUsize::new(0);
+static CACHE_EVICTION_HOOKS: OnceLock<Mutex<Vec<fn()>>> = OnceLock::new();
+
+/// Register a process-global idle-cache eviction callback invoked when working-set budget is
+/// exceeded. Idempotent: duplicate function pointers are ignored.
+pub fn register_cache_eviction_hook(hook: fn()) {
+    let hooks = CACHE_EVICTION_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = hooks.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|&existing| std::ptr::fn_addr_eq(existing, hook)) {
+        guard.push(hook);
+    }
+}
+
+/// Register the font/typeface/SHX cache eviction hook (breaks Back-Edge C: `memory_budget -> render`).
+pub fn register_font_cache_clear_hook(hook: fn()) {
+    register_cache_eviction_hook(hook);
+}
+
+/// Parse an integer MiB budget environment variable into bytes.
+pub fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
+    let mb = std::env::var(env_var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default_mb);
+    mb.saturating_mul(1024 * 1024)
+}
 
 thread_local! {
     static EVICTING_CACHES: Cell<bool> = const { Cell::new(false) };
-    #[cfg(test)]
     static TEST_LIMIT_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn with_test_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+#[doc(hidden)]
+pub fn with_test_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<usize>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -31,7 +56,7 @@ pub(crate) fn with_test_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Reservation<'a> {
+pub struct Reservation<'a> {
     counter: &'a AtomicUsize,
     bytes: usize,
 }
@@ -46,7 +71,7 @@ impl Drop for Reservation<'_> {
 /// `NormalizedScene`, lazy views). Bytes remain charged until the final strong reference drops.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Lease {
+pub struct Lease {
     total: &'static AtomicUsize,
     shared: &'static AtomicUsize,
     bytes: usize,
@@ -67,7 +92,7 @@ fn atomic_try_add(counter: &AtomicUsize, bytes: usize, limit: usize) -> Result<(
 
 impl Lease {
     #[inline]
-    pub(crate) const fn zero() -> Self {
+    pub const fn zero() -> Self {
         Self {
             total: &TOTAL_RESERVED,
             shared: &SHARED_LIVE,
@@ -90,9 +115,8 @@ impl Lease {
         })
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.bytes
     }
 }
@@ -106,15 +130,13 @@ impl Drop for Lease {
     }
 }
 
-#[cfg(test)]
 #[inline]
-pub(crate) fn current_total_reserved() -> usize {
+pub fn current_total_reserved() -> usize {
     TOTAL_RESERVED.load(Relaxed)
 }
 
-#[cfg(test)]
 #[inline]
-pub(crate) fn current_shared_live() -> usize {
+pub fn current_shared_live() -> usize {
     SHARED_LIVE.load(Relaxed)
 }
 
@@ -129,16 +151,31 @@ fn try_claim_total(bytes: usize, limit: usize) -> Result<(), usize> {
 }
 
 fn evict_idle_caches_once() {
-    EVICTING_CACHES.with(|flag| {
-        if flag.get() {
-            return;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EVICTING_CACHES.with(|flag| flag.set(false));
         }
-        flag.set(true);
-        crate::scene_ir::clear_scene_cache();
-        crate::doc_loader::clear_cad_doc_cache();
-        crate::render::clear_font_caches();
-        flag.set(false);
+    }
+    let entered = EVICTING_CACHES.with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
     });
+    if !entered {
+        return;
+    }
+    let _reset = Reset;
+    let hooks: Vec<fn()> = CACHE_EVICTION_HOOKS
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default();
+    for hook in hooks {
+        hook();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -208,13 +245,12 @@ fn available(configured: usize, already_reserved: usize) -> usize {
 }
 
 /// Configured working-set budget in bytes: `CADPEEK_WORKING_SET_MB` in whole MiB (default 2048).
-pub(crate) fn configured_limit() -> usize {
-    crate::parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048)
+pub fn configured_limit() -> usize {
+    parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048)
 }
 
 /// The configured budget, tightened on Linux by RLIMIT_AS, the cgroup limit and MemAvailable.
-pub(crate) fn effective_limit() -> usize {
-    #[cfg(test)]
+pub fn effective_limit() -> usize {
     if let Some(override_limit) = TEST_LIMIT_OVERRIDE.with(|c| c.get()) {
         return override_limit;
     }
@@ -252,23 +288,23 @@ fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), CadError> {
 }
 
 /// Charge an optional scene view without evicting its own scene or other documents.
-pub(crate) fn try_shared(bytes: usize) -> Option<Lease> {
-    if crate::mcp_stdio::request_cancelled() {
+pub fn try_shared(bytes: usize) -> Option<Lease> {
+    if cad_kernel::request_ctx::request_cancelled() {
         return None;
     }
     Lease::try_new_on(&TOTAL_RESERVED, &SHARED_LIVE, bytes, effective_limit()).ok()
 }
 
 /// Optional acceleration must not evict shared documents or fonts.
-pub(crate) fn try_scratch(bytes: usize) -> Option<Reservation<'static>> {
-    if crate::mcp_stdio::request_cancelled() {
+pub fn try_scratch(bytes: usize) -> Option<Reservation<'static>> {
+    if cad_kernel::request_ctx::request_cancelled() {
         return None;
     }
     try_claim_total(bytes, effective_limit()).ok()?;
     Some(Reservation { counter: &TOTAL_RESERVED, bytes })
 }
 
-pub(crate) fn reserve_typed(stage: &str, bytes: usize) -> Result<Reservation<'static>, CadError> {
+pub fn reserve_typed(stage: &str, bytes: usize) -> Result<Reservation<'static>, CadError> {
     claim_with_eviction(stage, bytes)?;
     Ok(Reservation {
         counter: &TOTAL_RESERVED,
@@ -276,13 +312,13 @@ pub(crate) fn reserve_typed(stage: &str, bytes: usize) -> Result<Reservation<'st
     })
 }
 
-pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
+pub fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
     reserve_typed(stage, bytes).map_err(String::from)
 }
 
 /// Reserve working-set bytes for a shared `Arc`-owned object. Stays billed until the final
 /// reference drops the returned [`Lease`].
-pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, CadError> {
+pub fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, CadError> {
     if bytes == 0 {
         return Ok(Lease::zero());
     }
@@ -295,7 +331,7 @@ pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, CadErro
     })
 }
 
-pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadError> {
+pub fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadError> {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
     // Reader-phase working-set bound before `CadDocument` materialization; once decoded,
     // `estimate_doc_bytes_for_doc` and scene reservations enforce exact structural budgets.

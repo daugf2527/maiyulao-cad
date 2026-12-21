@@ -17,7 +17,7 @@ struct Job<'a> {
 
 impl Job<'_> {
     fn solve(&self) -> Option<Outcome> {
-        if crate::mcp_stdio::request_cancelled() {
+        if cad_kernel::request_ctx::request_cancelled() {
             return None;
         }
         let members = &self.members[..];
@@ -136,7 +136,7 @@ pub(super) fn evaluate(
     let mut work = groups.into_iter().peekable();
     let mut jobs = Vec::new();
     while work.peek().is_some() {
-        if crate::mcp_stdio::request_cancelled() || budget.loop_work.is_exceeded() {
+        if cad_kernel::request_ctx::request_cancelled() || budget.loop_work.is_exceeded() {
             return None;
         }
         jobs.clear();
@@ -214,7 +214,7 @@ pub(super) fn evaluate(
             .flatten();
         let results: Vec<_> = if room.is_some() {
             crate::cad_trace!("area.parallel_groups", "unions"=>unions, "points"=>points);
-            let request = crate::mcp_stdio::RequestContext::capture();
+            let request = cad_kernel::request_ctx::RequestContext::capture();
             jobs.par_iter()
                 .map(|job| request.run(|| job.solve()))
                 .collect()

@@ -2,10 +2,15 @@
 <!-- Briefly describe what this PR changes and why. -->
 
 ## Related Issue
-<!-- Closes #... -->
+<!-- Closes #... / Refs #... -->
 
-## Verification
-- [ ] `cd rust/cadpeek_rs && cargo test --no-default-features --features cli`
-- [ ] `python3 scripts/ci/verify_architecture_gates.py --phase p2`
-- [ ] `python3 scripts/ci/sync_versions.py --check`
-- [ ] Any added test fixtures are MIT/permissive public samples (no GPL or proprietary drawings)
+## Engineering Standards Checklist (`docs/RUST_ENGINEERING_STANDARDS.md`)
+- [ ] **1. Workspace DAG**: Respects unidirectional 6-layer boundaries (`docs/WORKSPACE_ARCHITECTURE.md`); zero lower-layer back-edges to `mcp_stdio`, `render`, or `domains::`.
+- [ ] **2. Compiler & Panic Discipline**: Zero new broad `#![allow(...)]`/`#[allow(clippy::all)]`, zero prod `.unwrap()`/`.expect()`/`panic!()`/`todo!()`, NaN-safe `f64::total_cmp` (no `partial_cmp().unwrap_or()`), no silent `let _ =` swallowing fallible `Result`.
+- [ ] **3. Function & Module Size**: New/refactored files `<= 1,000` LOC, new prod functions `<= 150` lines, params `<= 5` (typed `*Opts`/`*Request` structs), zero new `#[allow(clippy::too_many_arguments)]`.
+- [ ] **4. Types, Math & Config**: Typed `CadError` & structs (no new `Result<_, String>` or raw `Value`), local-origin translation for large coordinates, `ScaleContext` / exact predicates (no raw physical `1e-N`), zero new `score +=`, zero new `thread_local!`, no new scattered `env::var`.
+- [ ] **5. Invariant Tests & MIT Hygiene**: Minimal synthetic in-memory `acadrust` regression test included (where applicable); no proprietary/GPL fixtures, personal home paths, or internal identifiers.
+- [ ] **6. Async Cloud CI & Local Static Gates (`< 1s`)**:
+  - [ ] `python3 scripts/ci/verify_architecture_gates.py --phase p2` passed locally with 0 violations and no unapproved ratchet increases.
+  - [ ] `python3 scripts/ci/sync_versions.py --check` passed locally.
+  - [ ] Waiting for full 5-platform GitHub Actions CI + `<= 24.0 MiB` release binary gate to turn green before merge.

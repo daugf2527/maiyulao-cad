@@ -21,7 +21,7 @@ use crate::domains::takeoff_defaults::{
     is_segment_in_excluded_box, is_segment_on_axis_grid, EntityRole,
 };
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
 use crate::rot_xy;
 use crate::scene_ir::{
     contour_signed_area as poly_signed_area, polygon_centroid,
@@ -3580,7 +3580,7 @@ mod tests {
             "WALL",
         );
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let err = crate::mcp_stdio::with_request(Some(flag), || {
+        let err = cad_kernel::request_ctx::with_request(Some(flag), || {
             extract_virtual_rooms_from_doc(&doc, "cancel.dxf", "Model", false, None)
         })
         .expect_err("pre-cancelled request must abort cleanly");

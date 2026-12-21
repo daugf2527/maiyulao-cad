@@ -1,6 +1,6 @@
 [package]
 name = "cad-sidecar"
-version = "11.6.0"
+version = "11.7.0"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
@@ -17,5 +17,5 @@ walkdir = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["event", "fs", "process"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
