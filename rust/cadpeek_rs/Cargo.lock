@@ -1498,6 +1498,7 @@ dependencies = [
  "kurbo",
  "lopdf",
  "memchr",
+ "memmap2",
  "mimalloc",
  "nalgebra",
  "petgraph",

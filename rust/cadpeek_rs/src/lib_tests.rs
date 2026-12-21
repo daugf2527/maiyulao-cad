@@ -672,6 +672,7 @@ fn test_doc_cache_byte_budget_lru_eviction() {
             canon_path: name.to_string(),
             raw_path: name.to_string(),
             version: crate::cache_version::FileVersion::sample(42),
+            pdf_scope: crate::pdf_ingest::PdfLoadScope::AllPages,
             est_bytes,
             cached: Arc::new(CachedCadDoc {
                 doc: Arc::new(CadDocument::new()),
@@ -706,8 +707,9 @@ fn test_doc_cache_byte_budget_lru_eviction() {
 
     // L1 stat hit, L2 CAS utime immunity (matching full hash), and L2 content-change invalidation
     let version = crate::cache_version::FileVersion::sample;
-    assert!(cache.get_matching("b", "b", version(42)).is_some());
-    assert!(cache.get_matching("b", "b", version(43)).is_none());
+    let all_pages = crate::pdf_ingest::PdfLoadScope::AllPages;
+    assert!(cache.get_matching("b", "b", version(42), all_pages).is_some());
+    assert!(cache.get_matching("b", "b", version(43), all_pages).is_none());
 
     // Zero budget disables caching and drains existing entries
     let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
@@ -723,16 +725,16 @@ fn test_doc_cache_byte_budget_lru_eviction() {
     let discarded = cache.insert_with_budget(moved, budget);
     assert_eq!(discarded.len(), 2);
     assert_eq!(cache.total_bytes(), 40);
-    assert!(cache.get_matching("link", "old", version(42)).is_none());
-    assert!(cache.get_matching("target", "target", version(42)).is_none());
-    assert!(cache.get_matching("link", "target", version(42)).is_some());
+    assert!(cache.get_matching("link", "old", version(42), all_pages).is_none());
+    assert!(cache.get_matching("target", "target", version(42), all_pages).is_none());
+    assert!(cache.get_matching("link", "target", version(42), all_pages).is_some());
     assert_eq!(cache.clear().len(), 1);
     assert_eq!(cache.generation, 1);
 
     for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
         assert!(cache.insert_with_budget(make_entry(name, 1), budget).is_empty());
     }
-    assert!(cache.get_matching("a", "a", version(42)).is_some());
+    assert!(cache.get_matching("a", "a", version(42), all_pages).is_some());
     let discarded = cache.insert_with_budget(make_entry("i", 1), budget);
     assert_eq!(discarded.len(), 1);
     assert_eq!(discarded[0].raw_path, "b");

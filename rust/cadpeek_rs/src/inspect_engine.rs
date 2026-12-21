@@ -66,7 +66,7 @@ pub fn inspect_impl_with_opts(
     auto_rotate: bool,
     include_occluded: bool,
 ) -> Result<InspectOutput, String> {
-    let cached = load_cad_doc_cached(path_str)?;
+    let cached = crate::doc_loader::load_cad_doc_for_layout_cached(path_str, layout_arg)?;
     inspect_doc_rs_with_opts(
         path_str,
         &cached.doc,

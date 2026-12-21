@@ -271,7 +271,8 @@ pub(super) fn load_snapshot(
             }
             (Arc::clone(doc), version)
         } else {
-            let (doc, _, version) = crate::doc_loader::load_versioned_doc(path_str, known)?;
+            let (doc, _, version) =
+                crate::doc_loader::load_versioned_doc_for_layout(path_str, layout, known)?;
             (doc, version)
         };
         let mut deps = crate::fidelity_ext::XrefDependencies::default();

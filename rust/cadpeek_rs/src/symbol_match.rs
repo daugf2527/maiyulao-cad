@@ -22,8 +22,47 @@ const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
 const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
-const MAX_PROPOSAL_EVALS: usize = 50_000;
+const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
+
+/// Deterministic geometric evaluation budget shared across one or more template matching calls,
+/// replacing ad-hoc per-density magic thresholds.
+#[derive(Debug, Clone)]
+pub(crate) struct MatchWorkBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl Default for MatchWorkBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MATCH_WORK_BUDGET)
+    }
+}
+
+impl MatchWorkBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            exhausted: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    #[inline]
+    fn try_consume(&mut self, units: usize) -> bool {
+        if self.exhausted || self.remaining < units {
+            self.remaining = 0;
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= units;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SymbolTemplateStats {
@@ -689,17 +728,19 @@ pub(crate) fn match_bbox_in_index(
         .copied()
         .filter(|c| circ_inside_bbox(c, sb, pad))
         .collect();
-    match_template_from_geoms(index, sb, tpl_segs, tpl_circs, opts)
+    let mut budget = MatchWorkBudget::default();
+    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &mut budget)
 }
 
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
-/// against a pre-indexed [`SceneGeomIndex`] (reused across all legend/auto-clustered templates).
-pub(crate) fn match_template_from_geoms(
+/// against a pre-indexed [`SceneGeomIndex`] with an explicit shared [`MatchWorkBudget`].
+pub(crate) fn match_template_from_geoms_with_budget(
     index: &SceneGeomIndex,
     sample_bbox: [f64; 4],
     mut tpl_segs: Vec<Seg2>,
     mut tpl_circs: Vec<Circ2>,
     opts: MatchOptions<'_>,
+    budget: &mut MatchWorkBudget,
 ) -> Result<SymbolMatchOutcome, String> {
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),
@@ -821,8 +862,7 @@ pub(crate) fn match_template_from_geoms(
         rot_rad: 0.0,
     });
 
-    let mut proposal_evals: usize = 0;
-    let capped = 'propose: {
+    let mut capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
@@ -840,8 +880,7 @@ pub(crate) fn match_template_from_geoms(
                 );
                 let expected_len = aseg.len * s;
                 for node in seg_tree.locate_in_envelope_intersecting(env) {
-                    proposal_evals += 1;
-                    if proposal_evals > MAX_PROPOSAL_EVALS {
+                    if !budget.try_consume(1) {
                         break 'propose true;
                     }
                     let ds = all_segs[node.data];
@@ -926,8 +965,7 @@ pub(crate) fn match_template_from_geoms(
             }
             for &mir in mirror_modes {
                 for &(qa, qb) in &[(ds.a, ds.b), (ds.b, ds.a)] {
-                    proposal_evals += 1;
-                    if proposal_evals > MAX_PROPOSAL_EVALS {
+                    if !budget.try_consume(1) {
                         break 'propose true;
                     }
                     let Some(sim) = Sim2D::from_segment_pair(anchor_s.a, anchor_s.b, qa, qb, mir)
@@ -963,6 +1001,10 @@ pub(crate) fn match_template_from_geoms(
     // Score every hypothesis via symmetric nearest-neighbor verification
     let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
     for sim in hypotheses {
+        if !budget.try_consume(8) {
+            capped = true;
+            break;
+        }
         let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
         let tol_sq = tol * tol;
 

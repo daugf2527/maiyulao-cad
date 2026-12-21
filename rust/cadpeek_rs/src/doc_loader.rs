@@ -1160,6 +1160,13 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
 }
 
 pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadError> {
+    load_cad_doc_typed_with_pdf_scope(path, crate::pdf_ingest::PdfLoadScope::AllPages)
+}
+
+pub(crate) fn load_cad_doc_typed_with_pdf_scope(
+    path: &Path,
+    pdf_scope: crate::pdf_ingest::PdfLoadScope,
+) -> Result<(CadDocument, ProbeInfo), CadError> {
     if !path.exists() {
         return Err(CadError::file_not_found(path.display().to_string()));
     }
@@ -1209,7 +1216,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
     )> = None;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), CadError> {
         if ext == "pdf" {
-            let outcome = crate::pdf_ingest::load_pdf_as_cad_document(path)?;
+            let outcome = crate::pdf_ingest::load_pdf_as_cad_document_scoped(path, pdf_scope)?;
             pdf_meta = Some((
                 outcome.pdf_version,
                 outcome.page_count,
@@ -1516,10 +1523,25 @@ pub(crate) fn doc_cache_budget_bytes() -> usize {
 /// Accounts for tables, entities, text/attribute strings, dense hatches, polyline vertices,
 /// proxy/raw payloads, objects, and handle/stream indices without inflating large low-density DWGs by 20x.
 pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument) -> usize {
+    estimate_doc_bytes_inner(file_size_bytes, doc, false)
+}
+
+pub(crate) fn estimate_doc_bytes_for_probe(probe: &ProbeInfo, doc: &CadDocument) -> usize {
+    estimate_doc_bytes_inner(probe.file_size_bytes, doc, probe.pdf_page_count > 0)
+}
+
+fn estimate_doc_bytes_inner(file_size_bytes: u64, doc: &CadDocument, is_pdf: bool) -> usize {
     let is_dwg = doc.dwg_source_version.is_some();
-    let by_file_floor = usize::try_from(file_size_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(if is_dwg { 3 } else { 2 });
+    // PDF files are zero-copy mmap'd and decoded per-page on demand: the on-disk file size
+    // (e.g. 234 MiB of embedded scan images) is not resident in `CadDocument`, so use pure
+    // structural accounting with a lightweight 1 MiB floor.
+    let by_file_floor = if is_pdf {
+        1024 * 1024
+    } else {
+        usize::try_from(file_size_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(if is_dwg { 3 } else { 2 })
+    };
     let mut structural = doc
         .entities()
         .count()
@@ -1602,6 +1624,7 @@ pub(crate) struct DocCacheEntry {
     pub(crate) canon_path: String,
     pub(crate) raw_path: String,
     pub(crate) version: FileVersion,
+    pub(crate) pdf_scope: crate::pdf_ingest::PdfLoadScope,
     pub(crate) est_bytes: usize,
     pub(crate) cached: Arc<CachedCadDoc>,
 }
@@ -1610,7 +1633,12 @@ pub(crate) type DocLruCache = crate::cache_version::BudgetCache<DocCacheEntry>;
 
 impl crate::cache_version::CacheEntry for DocCacheEntry {
     fn conflicts(&self, other: &Self) -> bool {
-        self.canon_path == other.canon_path || self.raw_path == other.raw_path
+        let same_file = self.canon_path == other.canon_path || self.raw_path == other.raw_path;
+        if !same_file {
+            return false;
+        }
+        self.pdf_scope == other.pdf_scope
+            || other.pdf_scope == crate::pdf_ingest::PdfLoadScope::AllPages
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -1624,10 +1652,15 @@ impl DocLruCache {
         raw_path: &str,
         canon_path: &str,
         version: FileVersion,
+        pdf_scope: crate::pdf_ingest::PdfLoadScope,
     ) -> Option<Arc<CachedCadDoc>> {
         // Decode context can depend on the directory used to open a symlink.
         let entry = self.promote(|e| {
-            e.canon_path == canon_path && e.raw_path == raw_path && e.version.same_content(version)
+            e.canon_path == canon_path
+                && e.raw_path == raw_path
+                && e.version.same_content(version)
+                && (e.pdf_scope == pdf_scope
+                    || e.pdf_scope == crate::pdf_ingest::PdfLoadScope::AllPages)
         })?;
         entry.version = version;
         Some(Arc::clone(&entry.cached))
@@ -1680,6 +1713,7 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
 
 struct RequestSnapshot {
     path: String,
+    pdf_scope: crate::pdf_ingest::PdfLoadScope,
     loaded: Option<(Arc<CachedCadDoc>, FileVersion)>,
     /// Host version given by a caller that parses the drawing itself, bypassing the cache.
     version: Option<FileVersion>,
@@ -1707,16 +1741,37 @@ thread_local! {
 /// Reuse one host document during synchronous layout selection, query, measurement and
 /// result enrichment. XREFs and other requests retain normal LRU semantics.
 pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
-    with_request_scope(path, None, run)
+    with_request_scope(path, None, crate::pdf_ingest::PdfLoadScope::SinglePage(0), run)
+}
+
+/// Layout-aware variant of [`with_request_snapshot`] so multi-page PDF inputs decode only the
+/// requested page on demand (`SinglePage`) or stream all pages in parallel (`--layout all`).
+pub fn with_request_layout_snapshot<T>(path: &str, layout: &str, run: impl FnOnce() -> T) -> T {
+    with_request_scope(
+        path,
+        None,
+        crate::pdf_ingest::PdfLoadScope::from_layout_arg(layout),
+        run,
+    )
 }
 
 /// Request scope for a drawing the caller parsed itself without the document cache:
 /// `version` is the host version read before and re-checked after that parse.
 pub(crate) fn with_request_version<T>(path: &str, version: FileVersion, run: impl FnOnce() -> T) -> T {
-    with_request_scope(path, Some(version), run)
+    with_request_scope(
+        path,
+        Some(version),
+        crate::pdf_ingest::PdfLoadScope::SinglePage(0),
+        run,
+    )
 }
 
-fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnOnce() -> T) -> T {
+fn with_request_scope<T>(
+    path: &str,
+    version: Option<FileVersion>,
+    pdf_scope: crate::pdf_ingest::PdfLoadScope,
+    run: impl FnOnce() -> T,
+) -> T {
     struct Restore(Option<RequestSnapshot>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1725,6 +1780,7 @@ fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnO
     }
     let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
         path: path.to_owned(),
+        pdf_scope,
         loaded: None,
         version,
         identity: None,
@@ -2060,16 +2116,30 @@ pub(crate) fn load_versioned_doc(
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let scoped = REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref().filter(|s| s.path == path_str).map(|s| s.loaded.clone())
+        slot.as_ref()
+            .filter(|s| s.path == path_str)
+            .map(|s| (s.loaded.clone(), s.pdf_scope))
     });
-    if let Some(Some((doc, version))) = scoped {
+    if let Some((Some((doc, version)), _)) = scoped {
         crate::cache_version::check_cancelled_typed()?;
         if !version.unchanged(Path::new(path_str)) {
             return Err(CadError::input_changed("drawing changed during request"));
         }
         return Ok((doc, true, version));
     }
-    let result = load_versioned_doc_inner(path_str, known)?;
+    let is_pdf = Path::new(path_str)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let pdf_scope = if is_pdf {
+        scoped
+            .as_ref()
+            .map(|(_, sc)| *sc)
+            .unwrap_or(crate::pdf_ingest::PdfLoadScope::SinglePage(0))
+    } else {
+        crate::pdf_ingest::PdfLoadScope::AllPages
+    };
+    let result = load_versioned_doc_inner(path_str, known, pdf_scope)?;
     if scoped.is_some() {
         REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
             if let Some(s) = slot {
@@ -2080,9 +2150,46 @@ pub(crate) fn load_versioned_doc(
     Ok(result)
 }
 
+/// Load a versioned document with an explicit layout hint (used by `scene_ir` when invoked
+/// outside an outer `with_request_layout_snapshot` scope so PDFs still decode only the requested
+/// page on demand).
+pub(crate) fn load_versioned_doc_for_layout(
+    path_str: &str,
+    layout: &str,
+    known: Option<FileVersion>,
+) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
+    let has_active_scope = REQUEST_SNAPSHOT
+        .with_borrow(|slot| slot.as_ref().is_some_and(|s| s.path == path_str));
+    if has_active_scope {
+        return load_versioned_doc(path_str, known);
+    }
+    let is_pdf = Path::new(path_str)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let pdf_scope = if is_pdf {
+        crate::pdf_ingest::PdfLoadScope::from_layout_arg(layout)
+    } else {
+        crate::pdf_ingest::PdfLoadScope::AllPages
+    };
+    load_versioned_doc_inner(path_str, known, pdf_scope)
+}
+
+/// Load a cached document with an explicit layout hint (for direct/PyO3 callers outside a
+/// [`with_request_layout_snapshot`] scope).
+pub(crate) fn load_cad_doc_for_layout_cached(
+    path_str: &str,
+    layout: &str,
+) -> Result<Arc<CachedCadDoc>, String> {
+    load_versioned_doc_for_layout(path_str, layout, None)
+        .map(|(c, _, _)| c)
+        .map_err(String::from)
+}
+
 fn load_versioned_doc_inner(
     path_str: &str,
     known: Option<FileVersion>,
+    pdf_scope: crate::pdf_ingest::PdfLoadScope,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let path = Path::new(path_str);
     let budget = doc_cache_budget_bytes();
@@ -2104,18 +2211,18 @@ fn load_versioned_doc_inner(
         let version = FileVersion::read(path, known.or(previous))?;
         if budget != 0 {
             let mut lru = lock_doc_cache(cache);
-            if let Some(hit) = lru.get_matching(path_str, &canon_path, version) {
+            if let Some(hit) = lru.get_matching(path_str, &canon_path, version, pdf_scope) {
                 return Ok((hit, true, version));
             }
         }
 
-        let loaded = load_cad_doc_typed(path);
+        let loaded = load_cad_doc_typed_with_pdf_scope(path, pdf_scope);
         crate::cache_version::check_cancelled_typed()?;
         if !version.unchanged(path) || fs::canonicalize(path).ok().as_ref() != Some(&canonical) {
             continue;
         }
         let (doc, probe) = loaded?;
-        let est_bytes = estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc);
+        let est_bytes = estimate_doc_bytes_for_probe(&probe, &doc);
         let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
         let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
         if non_pageable_model_expanded > 0 {
@@ -2148,6 +2255,7 @@ fn load_versioned_doc_inner(
                     canon_path,
                     raw_path: path_str.to_owned(),
                     version,
+                    pdf_scope,
                     est_bytes,
                     cached: Arc::clone(&cached),
                 }, budget)

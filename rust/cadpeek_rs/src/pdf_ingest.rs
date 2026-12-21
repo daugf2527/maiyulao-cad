@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use acadrust::entities::{
@@ -35,16 +36,60 @@ use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps,
 };
+use rayon::prelude::*;
 
 use crate::error_classify::CadError;
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
 const UNITS_PER_EM_F64: f64 = 1000.0;
-const MAX_PDF_PAGES: usize = 100;
-const MAX_PDF_ENTITIES_PER_PAGE: usize = 150_000;
-const MAX_PDF_ENTITIES_TOTAL: usize = 250_000;
 const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
+/// Physical paper-space stroke span (mm) characteristic of stroked CAD/SHX lettering.
+const GLYPH_STROKE_MIN_MM: f64 = 0.05;
+const GLYPH_STROKE_MAX_MM: f64 = 8.0;
+/// Dimensionless readable-text-runs per glyph-sized stroke threshold below which a vector
+/// drawing is suspected of having its annotations outlined as raw vector strokes.
+const STROKED_TEXT_MAX_RATIO: f64 = 0.002;
+
+/// Controls whether PDF ingestion decodes only the requested page on demand or streams all pages
+/// in parallel `rayon` batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PdfLoadScope {
+    /// Decode only the single 0-based page index while still indexing the full page directory.
+    SinglePage(usize),
+    /// Decode all pages in streaming `rayon` parallel batches governed by repository budgets.
+    AllPages,
+}
+
+impl PdfLoadScope {
+    /// Resolve a CLI/MCP `--layout` argument into the minimal PDF decoding scope.
+    pub(crate) fn from_layout_arg(layout: &str) -> Self {
+        let trimmed = layout.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("auto")
+            || trimmed.eq_ignore_ascii_case("model")
+        {
+            return Self::SinglePage(0);
+        }
+        if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+            return Self::AllPages;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("page") {
+            let digits = rest.trim_start_matches([' ', '_', '-']);
+            if let Ok(n) = digits.parse::<usize>() {
+                if n >= 1 {
+                    return Self::SinglePage(n - 1);
+                }
+            }
+        } else if let Ok(n) = lower.parse::<usize>() {
+            if n >= 1 {
+                return Self::SinglePage(n - 1);
+            }
+        }
+        Self::SinglePage(0)
+    }
+}
 
 /// Structured outcome from vector PDF ingestion.
 #[derive(Debug)]
@@ -124,21 +169,28 @@ struct RawTextEntity {
     rgb: Option<[u8; 3]>,
 }
 
-struct PdfVectorCollector {
+struct PdfVectorCollector<'b> {
     page_bbox_mm: Rect,
     page_area_mm2: f64,
-    max_paths: usize,
+    local_budget_remaining: usize,
+    shared_budget: Option<&'b AtomicUsize>,
     prop_ocg_names: HashMap<Vec<u8>, String>,
     ocg_stack: Vec<Option<String>>,
     clip_stack: Vec<Rect>,
     paths: Vec<RawPathEntity>,
     glyphs: Vec<RawGlyph>,
+    short_strokes: usize,
     raster_images: usize,
     truncated_entities: bool,
 }
 
-impl PdfVectorCollector {
-    fn new(page_bbox_mm: Rect, page: &Page<'_>, max_paths: usize) -> Self {
+impl<'b> PdfVectorCollector<'b> {
+    fn new(
+        page_bbox_mm: Rect,
+        page: &Page<'_>,
+        max_paths: usize,
+        shared_budget: Option<&'b AtomicUsize>,
+    ) -> Self {
         let mut prop_ocg_names = HashMap::new();
         let props = &page.resources().properties;
         for key in props.keys() {
@@ -149,18 +201,68 @@ impl PdfVectorCollector {
             }
         }
         let area = (page_bbox_mm.width().abs() * page_bbox_mm.height().abs()).max(1.0);
+        let initial_local = if shared_budget.is_some() { 0 } else { max_paths };
         Self {
             page_bbox_mm,
             page_area_mm2: area,
-            max_paths,
+            local_budget_remaining: initial_local,
+            shared_budget,
             prop_ocg_names,
             ocg_stack: Vec::new(),
             clip_stack: Vec::new(),
             paths: Vec::new(),
             glyphs: Vec::new(),
+            short_strokes: 0,
             raster_images: 0,
             truncated_entities: false,
         }
+    }
+
+    /// Atomically claim a small chunk from the shared multi-page entity budget so parallel
+    /// `rayon` workers stop cooperatively the instant the document budget is reached.
+    #[inline]
+    fn try_claim_entity(&mut self) -> bool {
+        if self.local_budget_remaining > 0 {
+            self.local_budget_remaining -= 1;
+            return true;
+        }
+        let Some(shared) = self.shared_budget else {
+            self.truncated_entities = true;
+            return false;
+        };
+        const CLAIM_CHUNK: usize = 256;
+        let mut cur = shared.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                self.truncated_entities = true;
+                return false;
+            }
+            let take = cur.min(CLAIM_CHUNK);
+            match shared.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.local_budget_remaining = take - 1;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_budget_exhausted(&self) -> bool {
+        if self.truncated_entities {
+            return true;
+        }
+        if self.local_budget_remaining > 0 {
+            return false;
+        }
+        self.shared_budget
+            .is_some_and(|s| s.load(Ordering::Relaxed) == 0)
     }
 
     fn current_layer(&self) -> String {
@@ -190,10 +292,10 @@ impl PdfVectorCollector {
         lineweight_mm: Option<f64>,
         dashed: bool,
     ) {
-        if self.paths.len() >= self.max_paths {
-            self.truncated_entities = true;
+        if !self.try_claim_entity() {
             return;
         }
+        self.short_strokes = self.short_strokes.saturating_add(count_glyph_sized_strokes(&geom));
         self.paths.push(RawPathEntity {
             geom,
             layer: self.current_layer(),
@@ -201,6 +303,43 @@ impl PdfVectorCollector {
             lineweight_mm,
             dashed,
         });
+    }
+}
+
+/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
+    match geom {
+        RawGeom::Line { p0, p1 } => {
+            let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            usize::from((GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&len))
+        }
+        RawGeom::Polyline { pts, closed } => {
+            let mut count = 0usize;
+            for w in pts.windows(2) {
+                let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                if (GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&len) {
+                    count += 1;
+                }
+            }
+            if *closed && pts.len() >= 3 {
+                let first = pts[0];
+                let last = pts[pts.len() - 1];
+                let len = (first[0] - last[0]).hypot(first[1] - last[1]);
+                if (GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&len) {
+                    count += 1;
+                }
+            }
+            count
+        }
+        RawGeom::Circle { radius, .. } => {
+            let diam = 2.0 * *radius;
+            usize::from((GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&diam))
+        }
+        RawGeom::Arc { radius, start_rad, end_rad, .. } => {
+            let sweep = (end_rad - start_rad).rem_euclid(TAU);
+            let arc_len = radius * sweep;
+            usize::from((GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&arc_len))
+        }
     }
 }
 
@@ -517,9 +656,9 @@ fn circumcircle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Option<(f64, f64, f
     Some((ux, uy, r))
 }
 
-impl Device<'_> for PdfVectorCollector {
+impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
-        if self.paths.len() >= self.max_paths {
+        if self.is_budget_exhausted() {
             self.truncated_entities = true;
             return;
         }
@@ -886,30 +1025,249 @@ fn read_page_user_unit(page: &Page<'_>) -> f64 {
     }
 }
 
-/// Load a vector PDF file via `hayro-interpret` and project it into an in-memory `CadDocument`.
-pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| CadError::runtime(format!("Failed to read PDF {}: {e}", path.display())))?;
-    if bytes.is_empty() {
+/// Compact, thread-transferable decoded payload for one PDF page.
+/// The per-page `InterpreterCache` and raw glyphs are dropped inside the worker thread before
+/// returning this struct so peak resident memory stays bounded across large multi-page books.
+struct DecodedPdfPage {
+    page_idx: usize,
+    paths: Vec<RawPathEntity>,
+    texts: Vec<RawTextEntity>,
+    short_strokes: usize,
+    raster_images: usize,
+    truncated_entities: bool,
+    scale: PdfScaleResolution,
+}
+
+/// Derive the total decoded-entity ceiling directly from repository-wide budgets
+/// (`CADPEEK_MAX_EXPANDED_ENTITIES` and `CADPEEK_WORKING_SET_MB`) instead of private constants.
+fn pdf_entity_budget_from_repo() -> usize {
+    // Reserve at most 12.5% of the effective working-set budget for raw PDF entity ingestion
+    // (~1 KiB/entity across `CadDocument` + downstream `NormalizedScene` + R-trees + multi-worker
+    // transient buffers) so parallel multi-page runs never trigger swap thrashing.
+    let mem_cap = (crate::memory_budget::effective_limit() / 8 / 1024).max(16_384);
+    let expanded = crate::doc_loader::max_expanded_entities();
+    if expanded == 0 {
+        mem_cap
+    } else {
+        usize::try_from(expanded).unwrap_or(usize::MAX).min(mem_cap)
+    }
+}
+
+/// Open a PDF with zero-copy `memmap2` file mapping so multi-hundred-megabyte books demand-page
+/// only their xref table and target page streams from the OS page cache. Falls back to `fs::read`
+/// only when `mmap` is unavailable (e.g., special filesystems or empty/non-mappable descriptors).
+fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| CadError::runtime(format!("Failed to open PDF {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| CadError::runtime(format!("Failed to stat PDF {}: {e}", path.display())))?;
+    if meta.len() == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
     }
-    let pdf_version = parse_pdf_header_version(&bytes);
-    if pdf_version.is_none() {
-        return Err(CadError::parse_error(
-            "Invalid PDF header (expected %PDF-x.y signature)",
-        ));
+
+    // SAFETY: `doc_loader` verifies `FileVersion::unchanged(path)` before and after parsing, and
+    // the `Pdf` + `Mmap` handle is dropped immediately when `load_pdf_as_cad_document_scoped`
+    // returns its owned `CadDocument`.
+    let mmap_res = unsafe { memmap2::MmapOptions::new().map(&file) };
+    match mmap_res {
+        Ok(mmap) => {
+            let pdf_version = parse_pdf_header_version(&mmap);
+            if pdf_version.is_none() {
+                return Err(CadError::parse_error(
+                    "Invalid PDF header (expected %PDF-x.y signature)",
+                ));
+            }
+            let pdf = Pdf::new(Arc::new(mmap))
+                .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
+            Ok((pdf, pdf_version))
+        }
+        Err(_) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                CadError::runtime(format!("Failed to read PDF {}: {e}", path.display()))
+            })?;
+            let pdf_version = parse_pdf_header_version(&bytes);
+            if pdf_version.is_none() {
+                return Err(CadError::parse_error(
+                    "Invalid PDF header (expected %PDF-x.y signature)",
+                ));
+            }
+            let pdf = Pdf::new(Arc::new(bytes))
+                .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
+            Ok((pdf, pdf_version))
+        }
+    }
+}
+
+/// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
+fn decode_single_pdf_page(
+    pdf: &Pdf,
+    page: &Page<'_>,
+    page_idx: usize,
+    page_entity_budget: usize,
+    shared_budget: Option<&AtomicUsize>,
+    settings: &InterpreterSettings,
+) -> DecodedPdfPage {
+    let user_unit = read_page_user_unit(page);
+    let pt_to_mm = PT_TO_MM * user_unit;
+    let (w_pt, h_pt) = page.render_dimensions();
+    let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+    let init_aff =
+        Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
+
+    let page_cache = InterpreterCache::new();
+    let mut context = Context::new(
+        init_aff,
+        page_bbox_mm,
+        &page_cache,
+        pdf.xref(),
+        settings.clone(),
+    );
+    let mut collector =
+        PdfVectorCollector::new(page_bbox_mm, page, page_entity_budget, shared_budget);
+    interpret_page(page, &mut context, &mut collector);
+
+    let texts = merge_glyphs_into_texts(&collector.glyphs);
+    let scale_inputs: Vec<PdfScaleText<'_>> = texts
+        .iter()
+        .map(|t| PdfScaleText {
+            text: t.text.as_str(),
+            cx_mm: t.cx_mm,
+            cy_mm: t.cy_mm,
+            height_mm: t.height_mm,
+        })
+        .collect();
+    let scale = resolve_pdf_paper_scale(&scale_inputs);
+
+    DecodedPdfPage {
+        page_idx,
+        paths: collector.paths,
+        texts,
+        short_strokes: collector.short_strokes,
+        raster_images: collector.raster_images,
+        truncated_entities: collector.truncated_entities,
+        scale,
+    }
+}
+
+/// Dimensionless stroked-text detector: flags vector blueprints whose readable text density per
+/// glyph-sized paper stroke (`0.05..=8.0 mm`) falls far below normal CAD-exported PDFs, catching
+/// both pure zero-text sheets and hybrid sheets whose title block has a few real strings while
+/// drawing annotations were outlined as strokes.
+fn is_stroked_text_suspected(
+    is_raster_only: bool,
+    scale_ratio: Option<f64>,
+    text_entities: usize,
+    short_strokes: usize,
+) -> bool {
+    if is_raster_only || scale_ratio.is_some() {
+        return false;
+    }
+    if text_entities == 0 && short_strokes >= 200 {
+        return true;
+    }
+    if short_strokes >= 1_000 {
+        let ratio = (text_entities as f64) / (short_strokes as f64);
+        return ratio < STROKED_TEXT_MAX_RATIO;
+    }
+    false
+}
+
+fn append_decoded_page_to_doc(
+    doc: &mut CadDocument,
+    known_layers: &mut HashSet<String>,
+    has_dashed: &mut bool,
+    decoded: DecodedPdfPage,
+) {
+    let coord_scale = decoded.scale.ratio.unwrap_or(1.0);
+    let layout_name = if decoded.page_idx == 0 {
+        None
+    } else {
+        Some(format!("Page {}", decoded.page_idx + 1))
+    };
+
+    let add_ent = |doc: &mut CadDocument, ent: EntityType| {
+        if let Some(ref lname) = layout_name {
+            let _ = doc.add_entity_to_layout(ent, lname);
+        } else {
+            let _ = doc.add_entity(ent);
+        }
+    };
+
+    for rp in decoded.paths {
+        if known_layers.insert(rp.layer.clone()) {
+            let _ = doc.layers.add(Layer::new(rp.layer.clone()));
+        }
+        if rp.dashed {
+            *has_dashed = true;
+        }
+        let mut ent = match rp.geom {
+            RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
+                Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
+                Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
+            )),
+            RawGeom::Polyline { pts, closed } => {
+                let mut poly = LwPolyline::from_points(
+                    pts.into_iter()
+                        .map(|pt| Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale))
+                        .collect(),
+                );
+                poly.is_closed = closed;
+                EntityType::LwPolyline(poly)
+            }
+            RawGeom::Circle { center, radius } => EntityType::Circle(
+                CadCircle::from_center_radius(
+                    Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                    radius * coord_scale,
+                ),
+            ),
+            RawGeom::Arc {
+                center,
+                radius,
+                start_rad,
+                end_rad,
+            } => EntityType::Arc(CadArc::from_center_radius_angles(
+                Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                radius * coord_scale,
+                start_rad,
+                end_rad,
+            )),
+        };
+        apply_common_style(&mut ent, &rp.layer, rp.rgb, rp.lineweight_mm, rp.dashed);
+        add_ent(doc, ent);
     }
 
-    let pdf = Pdf::new(Arc::new(bytes))
-        .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
+    for rt in decoded.texts {
+        if known_layers.insert(rt.layer.clone()) {
+            let _ = doc.layers.add(Layer::new(rt.layer.clone()));
+        }
+        let h = (rt.height_mm * coord_scale).max(1e-3);
+        let t = CadText::with_value(
+            rt.text,
+            Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
+        )
+        .with_height(h)
+        .with_rotation(rt.angle_rad.rem_euclid(TAU));
+        let mut ent = EntityType::Text(t);
+        apply_common_style(&mut ent, &rt.layer, rt.rgb, None, false);
+        add_ent(doc, ent);
+    }
+}
+
+/// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
+/// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
+pub(crate) fn load_pdf_as_cad_document_scoped(
+    path: &Path,
+    scope: PdfLoadScope,
+) -> Result<PdfIngestOutcome, CadError> {
+    let (pdf, pdf_version) = open_pdf_zero_copy(path)?;
     let pages = pdf.pages();
     let total_pages = pages.len();
     if total_pages == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
     }
 
-    let mut truncated_pages = total_pages > MAX_PDF_PAGES;
-    let process_pages = total_pages.min(MAX_PDF_PAGES);
+    let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
 
     let mut doc = CadDocument::new();
@@ -919,13 +1277,22 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         std_style.font_file.clear();
         std_style.big_font_file.clear();
     }
+    // Index the complete page directory (`Model` + `Page 2` .. `Page N`) upfront with zero
+    // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
+    // any page via `--layout "Page N"`.
+    for page_idx in 1..total_pages {
+        let _ = doc.add_layout(&format!("Page {}", page_idx + 1));
+    }
+
     let mut has_dashed = false;
     let mut known_layers: HashSet<String> = HashSet::new();
     known_layers.insert("0".to_string());
 
     let mut total_vectors = 0usize;
     let mut total_texts = 0usize;
+    let mut total_short_strokes = 0usize;
     let mut total_rasters = 0usize;
+    let mut truncated_pages = false;
     let mut truncated_entities = false;
     let mut primary_scale = PdfScaleResolution {
         ratio: None,
@@ -933,130 +1300,80 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         source: "uncalibrated",
     };
 
-    for (page_idx, page) in pages.iter().take(process_pages).enumerate() {
-        let emitted_so_far = total_vectors.saturating_add(total_texts);
-        if page_idx > 0 && emitted_so_far >= MAX_PDF_ENTITIES_TOTAL {
-            truncated_pages = true;
-            truncated_entities = true;
-            break;
+    match scope {
+        PdfLoadScope::SinglePage(target_idx) => {
+            if let Some(page) = pages.get(target_idx) {
+                crate::cache_version::check_cancelled_typed()?;
+                let decoded = decode_single_pdf_page(
+                    &pdf,
+                    page,
+                    target_idx,
+                    entity_budget,
+                    None,
+                    &settings,
+                );
+                total_vectors = decoded.paths.len();
+                total_texts = decoded.texts.len();
+                total_short_strokes = decoded.short_strokes;
+                total_rasters = decoded.raster_images;
+                truncated_entities = decoded.truncated_entities;
+                primary_scale = decoded.scale.clone();
+                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded);
+            }
         }
-        let page_budget = MAX_PDF_ENTITIES_TOTAL
-            .saturating_sub(emitted_so_far)
-            .min(MAX_PDF_ENTITIES_PER_PAGE);
-        let user_unit = read_page_user_unit(page);
-        let pt_to_mm = PT_TO_MM * user_unit;
-        let (w_pt, h_pt) = page.render_dimensions();
-        let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
-        let init_aff =
-            Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
-
-        // Use a fresh per-page cache so huge multi-page engineering PDFs with thousands of
-        // embedded image/form XObjects never accumulate gigabytes of cached objects across pages.
-        let page_cache = InterpreterCache::new();
-        let mut context = Context::new(
-            init_aff,
-            page_bbox_mm,
-            &page_cache,
-            pdf.xref(),
-            settings.clone(),
-        );
-        let mut collector = PdfVectorCollector::new(page_bbox_mm, page, page_budget);
-        interpret_page(page, &mut context, &mut collector);
-
-        let texts = merge_glyphs_into_texts(&collector.glyphs);
-        let scale_inputs: Vec<PdfScaleText<'_>> = texts
-            .iter()
-            .map(|t| PdfScaleText {
-                text: t.text.as_str(),
-                cx_mm: t.cx_mm,
-                cy_mm: t.cy_mm,
-                height_mm: t.height_mm,
-            })
-            .collect();
-        let page_scale = resolve_pdf_paper_scale(&scale_inputs);
-        if page_idx == 0 {
-            primary_scale = page_scale.clone();
-        }
-        let coord_scale = page_scale.ratio.unwrap_or(1.0);
-
-        total_vectors = total_vectors.saturating_add(collector.paths.len());
-        total_texts = total_texts.saturating_add(texts.len());
-        total_rasters = total_rasters.saturating_add(collector.raster_images);
-        truncated_entities |= collector.truncated_entities;
-
-        let layout_name = if page_idx == 0 {
-            None
-        } else {
-            let name = format!("Page {}", page_idx + 1);
-            let _ = doc.add_layout(&name);
-            Some(name)
-        };
-
-        let add_ent = |doc: &mut CadDocument, ent: EntityType| {
-            if let Some(ref lname) = layout_name {
-                let _ = doc.add_entity_to_layout(ent, lname);
-            } else {
-                let _ = doc.add_entity(ent);
-            }
-        };
-
-        for rp in collector.paths {
-            if known_layers.insert(rp.layer.clone()) {
-                let _ = doc.layers.add(Layer::new(rp.layer.clone()));
-            }
-            if rp.dashed {
-                has_dashed = true;
-            }
-            let mut ent = match rp.geom {
-                RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
-                    Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
-                    Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
-                )),
-                RawGeom::Polyline { pts, closed } => {
-                    let mut poly = LwPolyline::from_points(
-                        pts.into_iter()
-                            .map(|pt| Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale))
-                            .collect(),
-                    );
-                    poly.is_closed = closed;
-                    EntityType::LwPolyline(poly)
+        PdfLoadScope::AllPages => {
+            // Process multi-page books in streaming `rayon` parallel waves coordinated by a single
+            // shared atomic entity budget so workers stop cooperatively the moment the working-set
+            // entity cap is reached (preventing 32-way overshoot and swap thrashing).
+            let batch_size = rayon::current_num_threads().clamp(2, 8);
+            let shared_budget = AtomicUsize::new(entity_budget);
+            let mut page_start = 0usize;
+            while page_start < total_pages {
+                crate::cache_version::check_cancelled_typed()?;
+                if shared_budget.load(Ordering::Relaxed) == 0 {
+                    truncated_pages = true;
+                    truncated_entities = true;
+                    break;
                 }
-                RawGeom::Circle { center, radius } => EntityType::Circle(
-                    CadCircle::from_center_radius(
-                        Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
-                        radius * coord_scale,
-                    ),
-                ),
-                RawGeom::Arc {
-                    center,
-                    radius,
-                    start_rad,
-                    end_rad,
-                } => EntityType::Arc(CadArc::from_center_radius_angles(
-                    Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
-                    radius * coord_scale,
-                    start_rad,
-                    end_rad,
-                )),
-            };
-            apply_common_style(&mut ent, &rp.layer, rp.rgb, rp.lineweight_mm, rp.dashed);
-            add_ent(&mut doc, ent);
-        }
+                let page_end = (page_start + batch_size).min(total_pages);
 
-        for rt in texts {
-            if known_layers.insert(rt.layer.clone()) {
-                let _ = doc.layers.add(Layer::new(rt.layer.clone()));
+                let batch_decoded: Vec<DecodedPdfPage> = (page_start..page_end)
+                    .into_par_iter()
+                    .map(|idx| {
+                        decode_single_pdf_page(
+                            &pdf,
+                            &pages[idx],
+                            idx,
+                            entity_budget,
+                            Some(&shared_budget),
+                            &settings,
+                        )
+                    })
+                    .collect();
+
+                for decoded in batch_decoded {
+                    if decoded.page_idx == 0 {
+                        primary_scale = decoded.scale.clone();
+                    }
+                    total_vectors = total_vectors.saturating_add(decoded.paths.len());
+                    total_texts = total_texts.saturating_add(decoded.texts.len());
+                    total_short_strokes =
+                        total_short_strokes.saturating_add(decoded.short_strokes);
+                    total_rasters = total_rasters.saturating_add(decoded.raster_images);
+                    truncated_entities |= decoded.truncated_entities;
+                    append_decoded_page_to_doc(
+                        &mut doc,
+                        &mut known_layers,
+                        &mut has_dashed,
+                        decoded,
+                    );
+                }
+                page_start = page_end;
             }
-            let h = (rt.height_mm * coord_scale).max(1e-3);
-            let t = CadText::with_value(
-                rt.text,
-                Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
-            )
-            .with_height(h)
-            .with_rotation(rt.angle_rad.rem_euclid(TAU));
-            let mut ent = EntityType::Text(t);
-            apply_common_style(&mut ent, &rt.layer, rt.rgb, None, false);
-            add_ent(&mut doc, ent);
+            if shared_budget.load(Ordering::Relaxed) == 0 && page_start < total_pages {
+                truncated_pages = true;
+                truncated_entities = true;
+            }
         }
     }
 
@@ -1065,8 +1382,12 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
     }
 
     let is_raster_only = total_vectors == 0 && total_texts == 0 && total_rasters > 0;
-    let stroked_text_suspected =
-        !is_raster_only && primary_scale.ratio.is_none() && total_vectors >= 200 && total_texts < 10;
+    let stroked_text_suspected = is_stroked_text_suspected(
+        is_raster_only,
+        primary_scale.ratio,
+        total_texts,
+        total_short_strokes,
+    );
     // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
     // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
     doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
@@ -1090,6 +1411,12 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         truncated_pages,
         truncated_entities,
     })
+}
+
+/// Convenience entry point decoding all pages (used by standalone callers and unit tests).
+#[allow(dead_code)]
+pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
+    load_pdf_as_cad_document_scoped(path, PdfLoadScope::AllPages)
 }
 
 #[cfg(test)]
@@ -1417,5 +1744,114 @@ mod tests {
         let c_raster = cad_plugin_api::reason_codes::classify("raster_only_pdf(3)");
         assert_eq!(c_raster.as_str(), "raster_only_pdf");
         assert!(c_raster.message().contains("VLM"));
+    }
+
+    #[test]
+    fn pdf_ingest_hybrid_stroked_text_with_titleblock_strings_is_detected_by_ratio() {
+        // Simulate a real-world hybrid stroked-text sheet: 1,200 glyph-sized vector strokes
+        // alongside 2 titleblock strings (`< 0.002` text-per-stroke ratio, no scale note).
+        let mut stream = String::from("0 0 0 RG 0.4 w\n");
+        for i in 0..1_200 {
+            let x = 10.0 + (i % 40) as f64 * 3.0;
+            let y = 10.0 + (i / 40) as f64 * 3.0;
+            stream.push_str(&format!("{x:.1} {y:.1} m {:.1} {y:.1} l S\n", x + 2.0));
+        }
+        stream.push_str("BT /F1 8 Tf 15 15 Td (PROJECT A) Tj ET\n");
+        stream.push_str("BT /F1 8 Tf 15 25 Td (REV 01) Tj ET\n");
+        let pdf_bytes = build_minimal_pdf(200.0, 200.0, 0, &stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hybrid_stroked.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::SinglePage(0))
+            .expect("load hybrid stroked PDF");
+        assert!(out.stroked_text_suspected);
+        assert_eq!(out.doc.header.insertion_units, 0);
+    }
+
+    #[test]
+    fn pdf_ingest_on_demand_single_page_jumps_past_100_and_all_pages_runs_in_parallel() {
+        // Build a 150-page synthetic PDF where page 120 carries a unique marker and scale.
+        // Verifies: (1) full 150-page catalog with zero 100-page truncation, (2) SinglePage(119)
+        // decodes ONLY Page 120 on demand, (3) AllPages streams cleanly in parallel via rayon.
+        let total_pages = 150usize;
+        let mut objs: Vec<String> = Vec::new();
+        objs.push("<< /Type /Catalog /Pages 2 0 R >>".to_string()); // 1
+        let kids: String = (0..total_pages)
+            .map(|i| format!("{} 0 R", 4 + i * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count {total_pages} >>")); // 2
+        objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()); // 3
+        for i in 0..total_pages {
+            let page_obj = 4 + i * 2;
+            let content_obj = page_obj + 1;
+            let stream = if i == 119 {
+                "0 0 0 RG 1 w 10 10 m 50 10 l S\nBT /F1 9 Tf 15 20 Td (PAGE120_MARKER) Tj ET\nBT /F1 9 Tf 15 35 Td (SCALE 1:50) Tj ET\n".to_string()
+            } else {
+                format!("0 0 0 RG 1 w 10 10 m 20 10 l S\nBT /F1 9 Tf 15 20 Td (P{}) Tj ET\n", i + 1)
+            };
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj} 0 R >>"
+            ));
+            objs.push(format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                stream.len(),
+                stream
+            ));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets: Vec<usize> = vec![0];
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{}\nendobj", idx + 1, body);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}", objs.len() + 1);
+        let _ = writeln!(buf, "0000000000 65535 f ");
+        for off in offsets.iter().skip(1) {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
+            objs.len() + 1,
+            xref_pos
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book_150p.pdf");
+        std::fs::write(&path, buf).unwrap();
+
+        // 1. On-demand jump straight to Page 120 (0-based index 119)
+        let scope = PdfLoadScope::from_layout_arg("Page 120");
+        assert_eq!(scope, PdfLoadScope::SinglePage(119));
+        let single = load_pdf_as_cad_document_scoped(&path, scope).expect("load Page 120");
+        assert_eq!(single.page_count, 150);
+        assert!(!single.truncated_pages);
+        assert_eq!(single.scale_ratio, Some(50.0));
+        // Only Page 120's entities were decoded (1 line + 2 texts), NOT all 150 pages!
+        assert_eq!(single.vector_entities, 1);
+        assert_eq!(single.text_entities, 2);
+        assert!(single.doc.entities().any(|e| matches!(
+            e,
+            EntityType::Text(t) if t.value.contains("PAGE120_MARKER")
+        )));
+        assert!(!single.doc.entities().any(|e| matches!(
+            e,
+            EntityType::Text(t) if t.value == "P1"
+        )));
+
+        // 2. Parallel AllPages decodes all 150 pages cleanly via rayon
+        let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages)
+            .expect("load all 150 pages");
+        assert_eq!(all.page_count, 150);
+        assert!(!all.truncated_pages);
+        assert_eq!(all.vector_entities, 150);
+        assert!(all.doc.entities().any(|e| matches!(
+            e,
+            EntityType::Text(t) if t.value.contains("PAGE120_MARKER")
+        )));
     }
 }

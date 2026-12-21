@@ -21,7 +21,8 @@
 use crate::dimensions_scale::{GridTableItem, NativeTableItem};
 use crate::scene_ir::NormalizedScene;
 use crate::symbol_match::{
-    match_template_from_geoms, Circ2, MatchOptions, SceneGeomIndex, Seg2, SymbolMatchItem,
+    match_template_from_geoms_with_budget, Circ2, MatchOptions, MatchWorkBudget, SceneGeomIndex,
+    Seg2, SymbolMatchItem,
 };
 use cad_plugin_api::{RulePack, SymbolTakeoffRules};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -1029,15 +1030,25 @@ pub fn extract_exploded_symbols_from_scene(
         field_matches: Vec<SymbolMatchItem>,
         legend_excluded: usize,
     }
+    let mut work_budget = MatchWorkBudget::default();
     let mut raw_legend_results: Vec<RawLegendResult> = Vec::with_capacity(legend_templates.len());
     for tpl in &legend_templates {
         crate::cache_version::check_cancelled()?;
-        let outcome = match_template_from_geoms(
+        if work_budget.is_exhausted() {
+            degradation.push("hypothesis_cap_reached");
+            raw_legend_results.push(RawLegendResult {
+                field_matches: Vec::new(),
+                legend_excluded: 0,
+            });
+            continue;
+        }
+        let outcome = match_template_from_geoms_with_budget(
             &index,
             tpl.tpl_bbox,
             tpl.tpl_segs.clone(),
             tpl.tpl_circs.clone(),
             match_opts,
+            &mut work_budget,
         );
         match outcome {
             Ok(res) => {
@@ -1137,19 +1148,10 @@ pub fn extract_exploded_symbols_from_scene(
             max_symbol_cad,
             &mut degradation,
         );
-        // Scale unsupervised probe count inversely with scene density so dense SHX-stroked
-        // blueprints never spend O(N^2) time probing tens of thousands of tiny glyph strokes.
-        let effective_max_probes = if index.segs.len() > 20_000 {
-            6
-        } else if index.segs.len() > 8_000 {
-            16
-        } else {
-            MAX_AUTO_CLUSTER_PROBES
-        };
         let mut probes = 0usize;
         for cl in clusters {
             crate::cache_version::check_cancelled()?;
-            if probes >= effective_max_probes {
+            if probes >= MAX_AUTO_CLUSTER_PROBES || work_budget.is_exhausted() {
                 degradation.push("hypothesis_cap_reached");
                 break;
             }
@@ -1167,15 +1169,19 @@ pub fn extract_exploded_symbols_from_scene(
             }
             probes += 1;
 
-            let Ok(res) = match_template_from_geoms(
+            let Ok(res) = match_template_from_geoms_with_budget(
                 &index,
                 cl.bbox,
                 cl.segs,
                 cl.circs,
                 match_opts,
+                &mut work_budget,
             ) else {
                 continue;
             };
+            for r in &res.degraded_reasons {
+                degradation.push((*r).to_string());
+            }
 
             let mut field_insts: Vec<SymbolMatchItem> = Vec::new();
             let mut legend_excl = 0usize;

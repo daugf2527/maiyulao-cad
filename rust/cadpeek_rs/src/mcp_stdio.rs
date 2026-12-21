@@ -1433,7 +1433,7 @@ fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
         | command_dispatch::InspectTarget::FileSingleLayout => {}
     }
 
-    crate::with_request_snapshot(req.file, || -> Result<Value, CadError> {
+    crate::with_request_layout_snapshot(req.file, req.layout, || -> Result<Value, CadError> {
         let cached = crate::doc_loader::load_cad_doc_cached_typed(req.file)?;
         if req.layout.eq_ignore_ascii_case("all") {
             let (_primary_res, top_val) = command_dispatch::inspect_all_layouts_enriched(
@@ -1530,7 +1530,8 @@ fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> R
 
 fn tool_cad_query(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    crate::with_request_snapshot(file, || query_with_context(args, file))
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    crate::with_request_layout_snapshot(file, layout, || query_with_context(args, file))
 }
 
 #[derive(serde::Serialize)]
@@ -2198,7 +2199,8 @@ fn tool_cad_loops(args: &Value) -> Result<Value, CadError> {
 
 fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
-    crate::with_measure_snapshot(file, || measure_with_context(args, file, config))
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    crate::with_request_layout_snapshot(file, layout, || measure_with_context(args, file, config))
 }
 
 fn build_measure_faces_extra(
@@ -3062,7 +3064,7 @@ fn tool_cad_render(
         },
     };
     let route = render_req.validate_and_route()?;
-    crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), CadError> {
+    crate::with_request_layout_snapshot(file, render_req.layout, || -> Result<(Value, Option<Vec<u8>>), CadError> {
         if route == RenderRoute::Source {
             let out = req_str(args, "out")?;
             policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
@@ -3316,7 +3318,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
             });
     }
 
-    crate::with_request_snapshot(file, || -> Result<Value, CadError> {
+    let audit_layout = opt_str(args, "layout").unwrap_or("auto");
+    crate::with_request_layout_snapshot(file, audit_layout, || -> Result<Value, CadError> {
         let domain = rule_pack_ctx::resolve_audit_domain(raw_domain, &pack);
         let mut layers = opt_string_list(args, "layers");
         if layers.is_empty() {

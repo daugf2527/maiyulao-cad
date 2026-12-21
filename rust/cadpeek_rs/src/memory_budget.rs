@@ -329,15 +329,17 @@ pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadE
     reserve_typed("drawing read", estimate)
 }
 
-/// Reader-phase working-set bound for PDF inputs. Unlike binary DWG streams (which can expand
-/// 12x on decompression), a vector PDF holds ~1x raw file bytes plus a strictly capped vector
-/// extraction budget (`MAX_PDF_ENTITIES_TOTAL`), and ignores embedded raster pixel payloads.
+/// Reader-phase working-set bound for zero-copy mmap PDF inputs. Raw PDF bytes stay backed by
+/// the OS page cache rather than heap-duplicated, and decoded entities are governed directly by
+/// `CADPEEK_MAX_EXPANDED_ENTITIES` + `CADPEEK_WORKING_SET_MB` (`effective_limit()`).
 pub(crate) fn reading_pdf(size: u64) -> Result<Reservation<'static>, CadError> {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
-    let estimate = size.saturating_mul(2).saturating_add(64 * MIB);
+    // Reserve lightweight xref / single-page interpretation workspace (capped to 32 MiB) plus
+    // virtual address space check for the mmap mapping itself on Linux RLIMIT_AS sandboxes.
+    let estimate = size.min(16 * MIB).saturating_add(16 * MIB);
     #[cfg(target_os = "linux")]
     if let Some(max) = rustix::process::getrlimit(rustix::process::Resource::As).current {
-        let virtual_bytes = size.saturating_mul(2).saturating_add(64 * MIB);
+        let virtual_bytes = size.saturating_add(32 * MIB);
         let used = kb_field("/proc/self/status", "VmSize:").unwrap_or(0);
         let left_as = usize::try_from(max)
             .unwrap_or(usize::MAX)
