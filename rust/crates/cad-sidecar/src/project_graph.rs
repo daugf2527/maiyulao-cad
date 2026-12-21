@@ -776,18 +776,19 @@ fn collect_sheet_items(doc: &CadDocument) -> SheetItems {
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                insert_block_names.push(ins.block_name.clone());
-                for attr in &ins.attributes {
-                    let clean = attr.value.trim().to_string();
-                    if !clean.is_empty() {
-                        texts.push(SheetText {
-                            text: clean,
-                            x: attr.insertion_point.x,
-                            y: attr.insertion_point.y,
-                            height: attr.height.abs(),
-                            layer: attr.common.layer.clone(),
-                        });
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    insert_block_names.push(ins.block_name.clone());
+                    for attr in &ins.attributes {
+                        let clean = attr.value.trim().to_string();
+                        if !clean.is_empty() {
+                            texts.push(SheetText {
+                                text: clean,
+                                x: attr.insertion_point.x,
+                                y: attr.insertion_point.y,
+                                height: attr.height.abs(),
+                                layer: attr.common.layer.clone(),
+                            });
+                        }
                     }
                 }
             }

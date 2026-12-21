@@ -124,11 +124,11 @@ impl SplineMap {
             let start = map
                 .spans
                 .first()?
-                .with_controls_xyw(|p| Point::new(p[0][0], p[0][1]))?;
-            let end = map.spans.last()?.with_controls_xyw(|p| {
-                let q = p.last().unwrap();
-                Point::new(q[0], q[1])
-            })?;
+                .with_controls_xyw(|p| p.first().map(|q| Point::new(q[0], q[1])))??;
+            let end = map
+                .spans
+                .last()?
+                .with_controls_xyw(|p| p.last().map(|q| Point::new(q[0], q[1])))??;
             Some([start, end])
         };
         let [origin, end] = endpoints(self)?;

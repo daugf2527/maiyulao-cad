@@ -159,7 +159,7 @@ pub fn doc_id_v2(host_token: &str, policy: PolicyKind, edges: &[ClosureEdge], in
         .collect();
     tuples.sort_unstable();
     let bytes = serde_json::to_vec(&(DOC_ID_V2_DOMAIN, host_token, policy.as_str(), &tuples, incomplete))
-        .expect("a tuple of strings, options and booleans always serializes");
+        .unwrap_or_default();
     format!("{DOC_ID_V2_PREFIX}{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes))
 }
 

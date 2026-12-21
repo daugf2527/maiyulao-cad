@@ -1,14 +1,16 @@
-#![allow(unused_imports)]
-use acadrust::{CadDocument, EntityType};
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::Arc;
 
+use crate::doc_loader::{self, clear_cad_doc_cache};
 use crate::error_classify::{CadError, CadErrorCode};
-use crate::*;
+use crate::text_decode::maybe_trim_heap;
+use crate::{
+    batch_frames, command_dispatch, domains, health_annotate, pdf_export, render, scene_ir,
+    svg_labels, symbol_match, tiles, topology, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH,
+    CORE_VERSION,
+};
 
 // Do not configure or implicitly initialize the embedding application's global
 // Rayon pool. Child processes created by fork cannot reuse the parent's threads.

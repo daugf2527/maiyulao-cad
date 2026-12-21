@@ -929,29 +929,29 @@ pub fn collect_scene_ambiguities_into(
                     }
                 })
                 .collect();
-            let rec_opt = options.iter().find(|o| o.recommended).cloned().unwrap();
+            if let Some(rec_opt) = options.iter().find(|o| o.recommended).cloned() {
+                let evidence_summary = format!(
+                    "Open-segment gap histogram detected {micro_gap_count} micro-gaps (<=2.5mm) and {doorway_gap_count} parallel-wall doorway openings (600..1500mm)"
+                );
+                let schema = build_flat_enum_schema(
+                    "closure_policy",
+                    &enum_vals,
+                    rec_val,
+                    "Policy for closing open gaps/doorways when computing planar loop areas",
+                );
 
-            let evidence_summary = format!(
-                "Open-segment gap histogram detected {micro_gap_count} micro-gaps (<=2.5mm) and {doorway_gap_count} parallel-wall doorway openings (600..1500mm)"
-            );
-            let schema = build_flat_enum_schema(
-                "closure_policy",
-                &enum_vals,
-                rec_val,
-                "Policy for closing open gaps/doorways when computing planar loop areas",
-            );
-
-            collector.push(ElicitationQuestion {
-                id: "closure_policy".to_string(),
-                question_zh: "检测到未闭合线段微缝或平行双线门洞缺口，请确认面积闭合统计口径：".to_string(),
-                question_en: "Open drafting micro-gaps or doorway openings detected. Select the loop closure policy:".to_string(),
-                evidence_summary,
-                recommended_option: rec_opt,
-                options,
-                resolution_hint: ResolutionHint::AgentCheckContextOrCrop,
-                priority_score: 95.0,
-                requested_schema: schema,
-            });
+                collector.push(ElicitationQuestion {
+                    id: "closure_policy".to_string(),
+                    question_zh: "检测到未闭合线段微缝或平行双线门洞缺口，请确认面积闭合统计口径：".to_string(),
+                    question_en: "Open drafting micro-gaps or doorway openings detected. Select the loop closure policy:".to_string(),
+                    evidence_summary,
+                    recommended_option: rec_opt,
+                    options,
+                    resolution_hint: ResolutionHint::AgentCheckContextOrCrop,
+                    priority_score: 95.0,
+                    requested_schema: schema,
+                });
+            }
         }
     }
 

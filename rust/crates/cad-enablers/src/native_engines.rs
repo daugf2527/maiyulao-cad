@@ -1289,24 +1289,24 @@ fn extract_epsg_code(definition: &str) -> Option<u32> {
     if definition.trim().is_empty() {
         return None;
     }
-    static RE_EPSG_KV: OnceLock<Regex> = OnceLock::new();
-    static RE_EPSG_XML: OnceLock<Regex> = OnceLock::new();
-    static RE_EPSG_WKT: OnceLock<Regex> = OnceLock::new();
+    static RE_EPSG_KV: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_EPSG_XML: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_EPSG_WKT: OnceLock<Option<Regex>> = OnceLock::new();
 
     let regexes = [
-        RE_EPSG_KV.get_or_init(|| {
-            Regex::new(r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#).expect("valid EPSG KV regex")
-        }),
-        RE_EPSG_XML.get_or_init(|| {
-            Regex::new(r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#)
-                .expect("valid EPSG XML regex")
-        }),
-        RE_EPSG_WKT.get_or_init(|| {
-            Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#)
-                .expect("valid EPSG WKT regex")
-        }),
+        RE_EPSG_KV
+            .get_or_init(|| Regex::new(r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#).ok())
+            .as_ref(),
+        RE_EPSG_XML
+            .get_or_init(|| Regex::new(r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#).ok())
+            .as_ref(),
+        RE_EPSG_WKT
+            .get_or_init(|| {
+                Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#).ok()
+            })
+            .as_ref(),
     ];
-    for re in regexes {
+    for re in regexes.into_iter().flatten() {
         if let Some(caps) = re.captures(definition) {
             if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
                 return Some(code);
@@ -1329,42 +1329,60 @@ fn parse_crs_metadata(def: &str) -> ParsedCrsMeta {
     if def.trim().is_empty() {
         return ParsedCrsMeta::default();
     }
-    static RE_CS_ID: OnceLock<Regex> = OnceLock::new();
-    static RE_NAME: OnceLock<Regex> = OnceLock::new();
-    static RE_DATUM: OnceLock<Regex> = OnceLock::new();
-    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
-    static RE_UNIT: OnceLock<Regex> = OnceLock::new();
-    static RE_WKT_NAME: OnceLock<Regex> = OnceLock::new();
+    static RE_CS_ID: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_NAME: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_DATUM: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_PROJ: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_UNIT: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_WKT_NAME: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let cap1 = |re: &Regex| -> Option<String> {
-        re.captures(def)
+    let cap1 = |re: Option<&Regex>| -> Option<String> {
+        re?
+            .captures(def)
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let crs_id = cap1(RE_CS_ID.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Projected|Geographic)CoordinateSystem\s+[^>]*id="([^"]+)""#)
-            .expect("valid CRS id regex")
-    }));
-    let crs_name = cap1(RE_NAME.get_or_init(|| {
-        Regex::new(r#"(?i)<Name>\s*([^<]+?)\s*</Name>"#).expect("valid XML Name regex")
-    }))
+    let crs_id = cap1(
+        RE_CS_ID
+            .get_or_init(|| {
+                Regex::new(r#"(?i)<(?:Projected|Geographic)CoordinateSystem\s+[^>]*id="([^"]+)""#)
+                    .ok()
+            })
+            .as_ref(),
+    );
+    let crs_name = cap1(
+        RE_NAME
+            .get_or_init(|| Regex::new(r#"(?i)<Name>\s*([^<]+?)\s*</Name>"#).ok())
+            .as_ref(),
+    )
     .or_else(|| {
-        cap1(RE_WKT_NAME.get_or_init(|| {
-            Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).expect("valid WKT CS regex")
-        }))
+        cap1(
+            RE_WKT_NAME
+                .get_or_init(|| Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
+                .as_ref(),
+        )
     });
-    let datum_id = cap1(RE_DATUM.get_or_init(|| {
-        Regex::new(r#"(?i)<DatumId>\s*([^<]+?)\s*</DatumId>"#).expect("valid DatumId regex")
-    }));
-    let projection = cap1(RE_PROJ.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Projection|OperationMethodId)>\s*([^<]+?)\s*</(?:Projection|OperationMethodId)>"#)
-            .expect("valid Projection regex")
-    }));
-    let crs_units = cap1(RE_UNIT.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Unit|LinearUnit)>\s*([^<]+?)\s*</(?:Unit|LinearUnit)>"#)
-            .expect("valid Unit regex")
-    }));
+    let datum_id = cap1(
+        RE_DATUM
+            .get_or_init(|| Regex::new(r#"(?i)<DatumId>\s*([^<]+?)\s*</DatumId>"#).ok())
+            .as_ref(),
+    );
+    let projection = cap1(
+        RE_PROJ
+            .get_or_init(|| {
+                Regex::new(r#"(?i)<(?:Projection|OperationMethodId)>\s*([^<]+?)\s*</(?:Projection|OperationMethodId)>"#)
+                    .ok()
+            })
+            .as_ref(),
+    );
+    let crs_units = cap1(
+        RE_UNIT
+            .get_or_init(|| {
+                Regex::new(r#"(?i)<(?:Unit|LinearUnit)>\s*([^<]+?)\s*</(?:Unit|LinearUnit)>"#).ok()
+            })
+            .as_ref(),
+    );
 
     ParsedCrsMeta {
         crs_id,

@@ -1,33 +1,25 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
-use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
+use acadrust::{CadDocument, EntityType, Handle};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
+use crate::dimensions_scale::{
+    bind_dim_targets_rs, estimate_cad_text_width, CalloutClusterItem, DesignNoteBlock,
+    GridTableItem, InspectOutput, NativeTableItem, PaperLayoutSummary, TextRowItem,
+    TitleBlockInfo, VerticalLabelItem,
 };
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
+use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, CachedCadDoc, ProbeInfo};
+use crate::geometry_core::{
+    compute_smart_bbox_rs, detect_ucs_deg, layout_entities, resolve_active_layout_with_reason,
+    BBoxDict, LayoutSummary, TextItem,
 };
-use crate::text_decode::*;
-use crate::doc_loader::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
+use crate::titleblock_tables::{
+    extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_with_aliases_rs,
+    TitleBlockLayeredInput,
+};
+use crate::{
+    batch_frames, cad_protocol, fidelity_ext, rich_ir, scene_ir, LayerState, MAX_BLOCK_DEPTH,
+};
 
 mod context;
 mod diagnostics;
@@ -1807,6 +1799,7 @@ mod tests {
     use super::*;
     use super::context::mat2d_to_array;
     use acadrust::tables::TextStyle;
+    use std::collections::BTreeMap;
     use diagnostics::{
         build_other_layout_hints, collect_missing_shx_fonts, compute_3d_solid_dominance,
         resolve_oda_fallback, Solid3DDominance,

@@ -67,7 +67,7 @@ pub(crate) fn run_bounded(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut guard = ProcessTreeGuard::spawn(cmd, deadline)?;
-    let child = guard.inner_mut();
+    let child = guard.inner_mut()?;
     // Do not reap the group leader while a descendant might still hold a pipe.
     // On Unix this also keeps the process-group ID from being recycled.
     let (stdout, stderr, write_result) = exchange(child, input, limit, deadline)?;
@@ -426,8 +426,10 @@ impl ProcessTreeGuard {
         }
     }
 
-    pub(crate) fn inner_mut(&mut self) -> &mut Child {
-        self.child.as_mut().expect("child guard already consumed")
+    pub(crate) fn inner_mut(&mut self) -> io::Result<&mut Child> {
+        self.child.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "child guard already consumed")
+        })
     }
 
     pub(crate) fn disarm_on_exit(&mut self) {

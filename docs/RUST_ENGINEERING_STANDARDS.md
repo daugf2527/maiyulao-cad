@@ -82,9 +82,9 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 
 | Gate ID | Enforced Rule | Frozen Baseline (on `main`) | Target | Tracking Issue |
 |---|---|---:|---:|---|
-| `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 5 files (5 hits; down from 19) | 0 | `#281` |
+| `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 0 | 0 | Enforced (`#281` closed) |
 | `[P2-ZERO-PROD-UNWRAP]` | Zero production `.unwrap()` in `rust/cadpeek_rs/src/` | 0 | 0 | Enforced |
-| `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 10 files (36 hits; `cad-shx`/`cad-render-assets`/`cad-standards` = 0) | 0 | `#284` |
+| `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 0 | 0 | Enforced (`#284` closed) |
 | `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 files (3 hits) | 0 | `#261` |
 | `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` | 23 files (50 hits; incl. 11 in `layer_probe.rs`) | 0 (except config boundary) | `#283` / `#282` |
 | `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 2 files (2 hits) | 0 | `#276` |

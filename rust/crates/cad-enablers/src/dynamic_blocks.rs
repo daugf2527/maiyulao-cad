@@ -459,10 +459,10 @@ pub fn merge_legacy_multiline_attribs(
     attribs: &[AttributeEntity],
     doc: &CadDocument,
 ) -> BTreeMap<String, String> {
-    static SEQ_RE: OnceLock<Regex> = OnceLock::new();
-    let seq_re = SEQ_RE.get_or_init(|| {
-        Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").expect("valid multiline sequence regex")
-    });
+    static SEQ_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let seq_re = SEQ_RE
+        .get_or_init(|| Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").ok())
+        .as_ref();
 
     // Pass 1: record unsuffixed tags, ACAD_MLATT markers, and 3-digit `_001` chains.
     let mut unsuffixed_tags: HashSet<String> = HashSet::new();
@@ -476,7 +476,7 @@ pub fn merge_legacy_multiline_attribs(
         let has_mlatt = attrib_has_acad_mlatt(attrib, doc);
         attrib_mlatt.push(has_mlatt);
 
-        if let Some(caps) = seq_re.captures(tag_trimmed) {
+        if let Some(caps) = seq_re.and_then(|re| re.captures(tag_trimmed)) {
             let base = caps
                 .name("base")
                 .map(|m| m.as_str())
@@ -523,7 +523,7 @@ pub fn merge_legacy_multiline_attribs(
         let raw_text = extract_single_attrib_text(attrib, doc);
         let tag_trimmed = attrib.tag.trim();
 
-        if let Some(caps) = seq_re.captures(tag_trimmed) {
+        if let Some(caps) = seq_re.and_then(|re| re.captures(tag_trimmed)) {
             let base = caps.name("base").map(|m| m.as_str()).unwrap_or(tag_trimmed);
             let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
             let seq: u32 = seq_str.parse::<u32>().unwrap_or(0);

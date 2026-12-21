@@ -1,33 +1,15 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use acadrust::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::{CadDocument, EntityType, Handle};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::doc_loader::{rot_xy, ProbeInfo};
+use crate::geometry_core::{round_bbox4_like_inspect, BBoxDict, LayoutSummary, TextItem};
+use crate::text_decode::{parse_mtext_leading_hw, resolve_style_wf_h};
 use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
+    advanced_tables, build_layer_states, detect_declared_unit_vote_from_texts, fidelity_ext,
+    parse_dimpost_unit_to_m, tiles, DeclaredUnitVote, LayerState, MAX_BLOCK_DEPTH,
 };
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
-use crate::text_decode::*;
-use crate::doc_loader::*;
-use crate::geometry_core::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
 
 #[derive(Serialize, Clone, Default)]
 pub struct DimBoundTarget {
@@ -1841,7 +1823,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         if let Some(ref mut cal) = cal_opt {
             cal.confidence = "low";
         }
-        cad_trace!(
+        crate::cad_trace!(
             "scale.calibration",
             "status" => "rejected",
             "reason" => conflict_reason,
@@ -1898,7 +1880,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         } else {
             format!("dim_scale_spread_gt_5pct({:.1}%)", spread_pct)
         };
-        cad_trace!("scale.calibration", "status" => "rejected", "reason" => &reason, "n_modes" => n_modes, "spread" => cal.spread);
+        crate::cad_trace!("scale.calibration", "status" => "rejected", "reason" => &reason, "n_modes" => n_modes, "spread" => cal.spread);
         return (None, cal_opt, "uncalibrated".to_string(), Some(reason), warn);
     }
 
@@ -1946,7 +1928,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                     }
                 }
                 cal.confidence = "high";
-                cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
+                crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                 return (Some(hm), cal_opt, "insunits".to_string(), None, false);
             }
             // Check independent corroboration (unit note, explicit unit-bearing dim text)
@@ -1965,14 +1947,14 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                         }
                     }
                     cal.confidence = "high";
-                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
+                    crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
                 // Explicit drawing unit note overrides template default $INSUNITS unless unit-bearing dims contradict the note
                 if let Some(em) = explicit_em {
                     if (em - nm).abs() / nm <= 0.02 {
                         cal.confidence = "high";
-                        cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
+                        crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
                         return (Some(nm), cal_opt, "note".to_string(), None, false);
                     }
                     cal.confidence = "low";
@@ -1985,13 +1967,13 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                     );
                 }
                 cal.confidence = "medium";
-                cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
+                crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
                 return (Some(nm), cal_opt, "note".to_string(), None, false);
             }
             if let Some(em) = explicit_em {
                 if (em - hm).abs() / hm <= 0.02 {
                     cal.confidence = "high";
-                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
+                    crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
                 cal.confidence = "low";
@@ -2005,7 +1987,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
             }
             // Single source ($INSUNITS + DIMLFAC=1 without second independent corroborating source)
             cal.confidence = "medium";
-            cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
+            crate::cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
             return (Some(hm), cal_opt, "insunits".to_string(), None, false);
         }
 
@@ -3550,6 +3532,7 @@ mod tests {
     use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionLinear};
     use acadrust::tables::DimStyle;
     use acadrust::types::Vector3;
+    use crate::text_decode::strip_mtext_formatting;
 
     #[test]
     fn inspect_mtext_center_preserves_explicit_paragraphs() {

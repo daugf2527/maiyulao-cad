@@ -1194,28 +1194,11 @@ WORKSPACE_PANIC_RE = re.compile(
 ENV_VAR_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
 
-# Tracking issue #281 (5 files / 5 hits; reduced from 19 -> 5 in Step 3 pre-cut)
-LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
-    "rust/cadpeek_rs/src/inspect_engine.rs": 1,
-    "rust/cadpeek_rs/src/measure_search.rs": 1,
-    "rust/cadpeek_rs/src/pyo3_bindings.rs": 1,
-    "rust/cadpeek_rs/src/titleblock_tables.rs": 1,
-}
+# Tracking issue #281 (closed: 0 files / 0 hits across the entire Rust workspace)
+LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {}
 
-# Tracking issue #284 (10 files / 36 hits; cad-shx, cad-render-assets, cad-standards & all future crates == 0)
-LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {
-    "rust/crates/cad-enablers/src/dynamic_blocks.rs": 1,
-    "rust/crates/cad-enablers/src/native_engines.rs": 9,
-    "rust/crates/cad-kernel/src/curves.rs": 15,
-    "rust/crates/cad-kernel/src/curves/graph.rs": 1,
-    "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
-    "rust/crates/cad-runtime/src/doc_identity.rs": 1,
-    "rust/crates/cad-sidecar/src/lisp_probe.rs": 5,
-    "rust/crates/cad-sidecar/src/process_tree.rs": 1,
-    "rust/crates/cad-sidecar/src/project_graph.rs": 1,
-    "rust/crates/cad-sidecar/src/stroke_ocr.rs": 1,
-}
+# Tracking issue #284 (closed: 0 files / 0 hits across all rust/crates/*/src/)
+LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {}
 
 # Tracking issue #261 (3 files / 3 hits)
 LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {

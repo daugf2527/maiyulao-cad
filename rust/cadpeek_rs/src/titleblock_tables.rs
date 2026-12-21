@@ -1,33 +1,17 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
-use serde::Serialize;
+use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
+use crate::dimensions_scale::{
+    emit_entity_straight_segs, estimate_cad_text_width, find_table_title_rs,
+    for_each_scene_straight_seg, infer_layout_name_for_ents, is_strict_calendar_date,
+    is_valid_date_field, rule_telemetry, validate_title_drawing_no, validate_title_scale,
+    DesignNoteBlock, GridCellItem, GridTableItem, NativeTableItem, RejectedTitleField,
+    TitleBlockInfo, TitleCandidate,
 };
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
-use crate::text_decode::*;
-use crate::doc_loader::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::measure_search::*;
+use crate::doc_loader::rot_xy;
+use crate::geometry_core::{BBoxDict, TextItem};
+use crate::inspect_engine::build_text_rows_rs;
+use crate::{advanced_tables, LayerState, MAX_BLOCK_DEPTH};
 
 /// Cell-face orthogonal grid table extractor (1-to-1 aligned with Old `geometry.py`,
 /// working on >=3 MB big drawings too and preserving merged-cell `rowspan`/`colspan`!).
@@ -3101,7 +3085,10 @@ pub(crate) fn extract_design_notes_rs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acadrust::objects::ObjectType;
+    use crate::build_layer_states;
     use crate::cad_protocol::TitleBlockGridCell;
+    use crate::geometry_core::resolve_active_layout;
 
     fn mk_text(x: f64, y: f64, h: f64, s: &str) -> TextItem {
         TextItem {

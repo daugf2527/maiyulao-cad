@@ -194,8 +194,8 @@ impl Clone for LispValue {
                     }
                 },
                 Task::BuildCons => {
-                    let tail = results.pop().expect("tail");
-                    let head = results.pop().expect("head");
+                    let tail = results.pop().unwrap_or(Self::Nil);
+                    let head = results.pop().unwrap_or(Self::Nil);
                     results.push(Self::Cons(Box::new(head), Box::new(tail)));
                 }
                 Task::BuildLambda {
@@ -214,7 +214,7 @@ impl Clone for LispValue {
             }
         }
 
-        results.pop().expect("root result")
+        results.pop().unwrap_or(Self::Nil)
     }
 }
 
@@ -2031,33 +2031,34 @@ fn entity_to_dxf_alist(ent: &EntityType) -> LispValue {
             ));
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            pairs.push(LispValue::dotted(
-                LispValue::Int(2),
-                LispValue::Str(ins.block_name.clone()),
-            ));
-            pairs.push(point3_dxf(
-                10,
-                ins.insert_point.x,
-                ins.insert_point.y,
-                ins.insert_point.z,
-            ));
-            pairs.push(LispValue::dotted(
-                LispValue::Int(41),
-                LispValue::Real(ins.x_scale()),
-            ));
-            pairs.push(LispValue::dotted(
-                LispValue::Int(42),
-                LispValue::Real(ins.y_scale()),
-            ));
-            pairs.push(LispValue::dotted(
-                LispValue::Int(43),
-                LispValue::Real(ins.z_scale()),
-            ));
-            pairs.push(LispValue::dotted(
-                LispValue::Int(50),
-                LispValue::Real(ins.rotation),
-            ));
+            if let Some(ins) = cad_kernel::as_insert(other) {
+                pairs.push(LispValue::dotted(
+                    LispValue::Int(2),
+                    LispValue::Str(ins.block_name.clone()),
+                ));
+                pairs.push(point3_dxf(
+                    10,
+                    ins.insert_point.x,
+                    ins.insert_point.y,
+                    ins.insert_point.z,
+                ));
+                pairs.push(LispValue::dotted(
+                    LispValue::Int(41),
+                    LispValue::Real(ins.x_scale()),
+                ));
+                pairs.push(LispValue::dotted(
+                    LispValue::Int(42),
+                    LispValue::Real(ins.y_scale()),
+                ));
+                pairs.push(LispValue::dotted(
+                    LispValue::Int(43),
+                    LispValue::Real(ins.z_scale()),
+                ));
+                pairs.push(LispValue::dotted(
+                    LispValue::Int(50),
+                    LispValue::Real(ins.rotation),
+                ));
+            }
         }
         EntityType::Text(t) => {
             pairs.push(LispValue::dotted(
@@ -2174,9 +2175,9 @@ fn parse_filter_seq(
                     nodes.push(FilterNode::And(sub));
                 }
                 "<NOT" => {
-                    let sub = parse_filter_seq(entries, idx, Some("NOT>"), depth + 1)?;
+                    let mut sub = parse_filter_seq(entries, idx, Some("NOT>"), depth + 1)?;
                     let inner = if sub.len() == 1 {
-                        sub.into_iter().next().expect("len == 1")
+                        sub.pop().unwrap_or_else(|| FilterNode::And(Vec::new()))
                     } else {
                         FilterNode::And(sub)
                     };

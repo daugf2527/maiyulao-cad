@@ -255,7 +255,7 @@ impl SplineTrace {
         if !finite(point) {
             return Err("spline_nonfinite");
         }
-        let part = self.parts.last_mut().unwrap();
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
         if !self.display_only && !part.points.is_empty() {
             part.parameters.ends.push(t);
             part.parameters.projected.push(projected);
@@ -294,7 +294,7 @@ impl SplineTrace {
             } else {
                 seg
             };
-            self.parts.last_mut().unwrap().length_xy += metric.arclen(accuracy);
+            self.parts.last_mut().ok_or("spline_missing_part")?.length_xy += metric.arclen(accuracy);
         }
         if self.metric_only {
             return Ok(());
@@ -362,8 +362,8 @@ impl SplineTrace {
     ) -> CurveResult<()> {
         self.max_depth = self.max_depth.max(depth);
         self.spend(controls.len().pow(2))?;
-        let a = controls[0].0;
-        let b = controls.last().unwrap().0;
+        let a = controls.first().ok_or("spline_empty_controls")?.0;
+        let b = controls.last().ok_or("spline_empty_controls")?.0;
         let polygon = controls
             .windows(2)
             .map(|w| (w[1].0 - w[0].0).length())
@@ -391,7 +391,7 @@ impl SplineTrace {
         if polygon - (b - a).length() <= limit.max(polygon * 1e-6)
             && polygon_xy - chord_xy <= limit.max(polygon_xy * 1e-6)
         {
-            self.parts.last_mut().unwrap().length_xy += (polygon_xy + chord_xy) * 0.5;
+            self.parts.last_mut().ok_or("spline_missing_part")?.length_xy += (polygon_xy + chord_xy) * 0.5;
             // Flat enough for length does not imply containment in the
             // endpoint box. Keep extrema in both the display and scene walk.
             if !self.metric_only && (3..=4).contains(&controls.len())
@@ -479,7 +479,7 @@ impl SplineTrace {
             let scale = controls.iter().map(|p| p.1).fold(0.0, f64::max);
             parts
                 .last_mut()
-                .unwrap()
+                .ok_or("spline_missing_controls")?
                 .extend(controls.iter().map(|p| [p.0.x, p.0.y, p.0.z, p.1 / scale]));
             if !self.project_xy {
                 return Ok(());
@@ -494,7 +494,7 @@ impl SplineTrace {
         if split || self.parts.is_empty() {
             self.start(first.0)?;
         }
-        let part = self.parts.last_mut().unwrap();
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
         let map = &mut part.parameters;
         let a = xy(first.0);
         let b = xy(controls[controls.len()-1].0);
@@ -523,14 +523,14 @@ impl SplineTrace {
                 };
                 let metrics = span.measure_piece(0., 1.);
                 if !self.metric_only {
-                    *map.spans.last_mut().unwrap() = span;
+                    *map.spans.last_mut().ok_or("spline_missing_span")? = span;
                 }
                 metrics
             } else { None };
             // Keep subdivision and its limits unchanged. Only replace the
             // chord/polygon estimate when both quadratures agreed.
             self.rational(controls, 0, 0.0, [0., 1.])?;
-            let part = self.parts.last_mut().unwrap();
+            let part = self.parts.last_mut().ok_or("spline_missing_part")?;
             if let Some((_, delta, length)) = verified {
                 part.length_xy = previous + length;
                 let o = self.integral_origin;
@@ -548,7 +548,7 @@ impl SplineTrace {
             return Err("spline_nonfinite");
         }
         if scale <= f64::MIN_POSITIVE {
-            return self.append(controls.last().unwrap().0, 1., false);
+            return self.append(controls.last().ok_or("spline_empty_controls")?.0, 1., false);
         }
         let seg = match controls {
             [a, b] => PathSeg::Line(Line::new(xy(a.0), xy(b.0))),
@@ -564,16 +564,16 @@ impl SplineTrace {
             return self.polynomial(seg, first.0.z, scale);
         }
         if !self.display_only {
-            map.spans.last_mut().unwrap().geometry = SpanGeometry::Polynomial(seg);
+            map.spans.last_mut().ok_or("spline_missing_span")?.geometry = SpanGeometry::Polynomial(seg);
         }
-        let start = self.parts.last().unwrap().points.len();
+        let start = self.parts.last().ok_or("spline_missing_part")?.points.len();
         self.polynomial(seg, first.0.z, scale)?;
         // A constant Bezier coordinate is exact. One ulp of flattening drift
         // can turn a returning line into a nonzero-area ring after placement.
         let fixed_x = controls.iter().all(|p| p.0.x == first.0.x);
         let fixed_y = controls.iter().all(|p| p.0.y == first.0.y);
         if fixed_x || fixed_y {
-            for p in &mut self.parts.last_mut().unwrap().points[start..] {
+            for p in &mut self.parts.last_mut().ok_or("spline_missing_part")?.points[start..] {
                 if fixed_x {
                     p.x = first.0.x;
                 }
@@ -587,7 +587,11 @@ impl SplineTrace {
 
     fn single(self) -> Vec<Vector3> {
         if self.parts.len() == 1 {
-            self.parts.into_iter().next().unwrap().points
+            self.parts
+                .into_iter()
+                .next()
+                .map(|part| part.points)
+                .unwrap_or_default()
         } else {
             // A flat point list cannot represent pen-up moves.
             Vec::new()
@@ -739,7 +743,9 @@ pub fn spline_controls(
         controls: Some(Vec::new()),
         ..Default::default()
     };
-    Ok(trace_spline_into(sp, map, sink)?.controls.unwrap())
+    trace_spline_into(sp, map, sink)?
+        .controls
+        .ok_or("missing_spline_controls")
 }
 
 fn trace_spline_into(
@@ -1035,7 +1041,7 @@ fn fit_points(
         return Err("spline_invalid_fit");
     }
     let first = pts[0];
-    let last = *pts.last().unwrap();
+    let last = *pts.last().ok_or("spline_invalid_fit")?;
     let is_periodic =
         closed_flag && pts.len() >= 3 && start_tangent.is_none() && end_tangent.is_none();
     if is_periodic && first != last {
