@@ -646,7 +646,7 @@ impl XrefDependencies {
     ///
     /// Legacy v1 form over absolute paths: used only to accept cursors issued before
     /// `doc_id` v2, never reported.
-    fn legacy_v1_token(
+    pub fn legacy_v1_token(
         &self,
         main_version: crate::cache_version::FileVersion,
         policy: &XrefSandboxPolicy,
