@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- CLI `inspect --json` no longer repeats `elicitation` / `context_applied` at the top level; both appear only under `.inspect`, matching the MCP `cad_inspect` and PyO3 response roots (#273). Callers that read the top-level copies should read `.inspect.elicitation` / `.inspect.context_applied` instead.
+
 ## [12.0.0] - 2026-12-21
 
 **开源协议升级为 `AGPL-3.0-only`、内嵌纯 Rust JS/TS CAD 编译器（`cad_eval` / `cad-vm` / `ezpz` / 原生偏移布尔与两段式标注排版）、无损 XREF 叠加批注、`vello_cpu 0.5.0` 多线程双引擎渲染、`proj4rs` 工业级 GIS 投影、纯 Rust 矢量 PDF 算量与 6 层内核拆包 · License Change to `AGPL-3.0-only`, Embedded Pure-Rust JS/TS CAD Compiler, Non-Destructive XREF Overlay Markup, Multi-Threaded `vello_cpu 0.5.0` Dual-Engine Rendering, `proj4rs` GIS Engine, Vector PDF Takeoff & Core Modularization**

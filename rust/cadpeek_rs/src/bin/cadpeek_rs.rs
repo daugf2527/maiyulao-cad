@@ -1686,8 +1686,6 @@ fn format_inspect_json(
         doc_id: res.doc_id.as_deref(),
         inspect: &val,
         preview: preview_out,
-        elicitation: None,
-        context_applied: None,
     })
     .unwrap_or_else(|_| json!({}))
 }
@@ -1765,8 +1763,6 @@ fn emit_inspect_all_layouts_cli(
             doc_id: doc_id.as_deref(),
             inspect: &wrapped,
             preview: preview_out,
-            elicitation: None,
-            context_applied: None,
         };
         if req.full || req.fields.is_some() {
             print_json_pretty(&cli_env)?;
@@ -1785,8 +1781,6 @@ fn emit_inspect_all_layouts_cli(
             doc_id: doc_id.as_deref(),
             inspect: &wrapped,
             preview: preview_out,
-            elicitation: None,
-            context_applied: None,
         };
         if req.full || req.fields.is_some() {
             print_json_pretty(&cli_env)?;
@@ -1829,8 +1823,6 @@ fn print_inspect_streaming(
         doc_id: doc_id.as_deref(),
         inspect: &inspect_env,
         preview: preview_out,
-        elicitation: inspect_env.context.elicitation.as_ref(),
-        context_applied: inspect_env.context.context_applied.as_ref(),
     };
     if opts.full {
         print_json_pretty(&cli_env)
@@ -2935,8 +2927,6 @@ fn run() -> Result<(), CadError> {
                             doc_id: doc_id.as_deref(),
                             inspect: &inspect_val,
                             preview: preview_out.as_ref(),
-                            elicitation: None,
-                            context_applied: None,
                         };
                         if full || fields.is_some() {
                             print_json_pretty(&cli_env)?;

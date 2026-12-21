@@ -265,7 +265,7 @@ def test_5_13_inspect_elicitation_surfaces_missing_xrefs(tmp_path: Path) -> None
     insp = out.get("inspect", out)
     missing_xrefs = [x["block_name"] for x in insp.get("xref_status", []) if not x.get("found")]
     assert "MISSING_GRID_XR" in missing_xrefs, f"Expected MISSING_GRID_XR in {insp.get('xref_status')}"
-    questions = out.get("elicitation", {}).get("questions", [])
+    questions = insp.get("elicitation", {}).get("questions", [])
     asset_q = next((q for q in questions if q.get("id") == "missing_assets_or_encoding"), None)
     assert asset_q is not None, f"Expected missing_assets_or_encoding in {questions}"
     ev = asset_q.get("evidence_summary", "")

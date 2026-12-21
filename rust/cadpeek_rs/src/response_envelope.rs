@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use cad_enablers::DynamicBlockInstanceInfo;
-use cad_plugin_api::ElicitationEnvelope;
 use serde::ser::{
     self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
     SerializeTupleStruct,
@@ -39,7 +38,6 @@ use crate::native_enablers_bridge::{
     AuditNativeEnrichments, InspectNativeEnrichments, MeasureNativeEnrichments,
 };
 use crate::render::RenderOutcome;
-use crate::rule_pack_ctx::ContextAppliedOut;
 use crate::scene_ir::{
     AreaCertainty, BlockInstancesResult, DrawingUnits, ExcludedNonplotLayer, NetAreaError,
     PaperSpaceMeasureBreakdown, QueryResult,
@@ -558,19 +556,16 @@ impl<'a> InspectProjectedBody<'a> {
     }
 }
 
-/// Top-level CLI `inspect --json` envelope (`{doc_id, inspect, preview, elicitation?, context_applied?}`).
+/// Top-level CLI `inspect --json` envelope (`{doc_id, inspect, preview}`).
 ///
-/// Mirrors `doc_id` as the first key (always serialized, including `null`) and borrows
-/// `elicitation` / `context_applied` directly without secondary `serde_json::to_value` clones.
+/// Mirrors `doc_id` as the first key (always serialized, including `null`).
+/// `elicitation` / `context_applied` live only inside `inspect` (same shape as the
+/// MCP `cad_inspect` and PyO3 response roots), never duplicated at this level.
 #[derive(Serialize)]
 pub struct InspectCliEnvelope<'a, I: Serialize> {
     pub doc_id: Option<&'a str>,
     pub inspect: I,
     pub preview: Option<&'a RenderOutcome>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elicitation: Option<&'a ElicitationEnvelope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_applied: Option<&'a ContextAppliedOut>,
 }
 
 /// Strongly-typed body for `--layout all` multi-layout `inspect` responses inside [`ResponseEnvelope`].
@@ -2461,8 +2456,6 @@ mod tests {
             doc_id: None,
             inspect: &inner,
             preview: None,
-            elicitation: None,
-            context_applied: None,
         };
         let val = serde_json::to_value(&cli).expect("serialize cli envelope");
         let keys: Vec<&str> = val
