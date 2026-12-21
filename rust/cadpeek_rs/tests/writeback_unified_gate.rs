@@ -1018,3 +1018,246 @@ fn concurrent_create_same_target_allows_exactly_one_winner() {
         .collect();
     assert!(stray.is_empty(), "leftover temp files: {stray:?}");
 }
+
+#[test]
+fn annotate_xref_overlay_bypasses_lossy_dwg_refusal_for_dwg_dxf_and_mcp() {
+    use _rust_core::fidelity_ext::{collect_xref_status_rs, resolve_xrefs_rs};
+    use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
+    use acadrust::{DwgReader, DxfReader};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(dir.path().join(".git")).expect("create .git boundary");
+    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/sample_AC1015.dwg");
+    let base_dwg = dir.path().join("sample_AC1015.dwg");
+    fs::copy(&fixture_src, &base_dwg).expect("stage sample_AC1015.dwg");
+
+    let orig_bytes = fs::read(&base_dwg).expect("read original base dwg");
+    let orig_sha256 = Sha256::digest(&orig_bytes);
+    let orig_size = orig_bytes.len();
+    assert!(orig_size > 100_000, "fixture should be a substantial DWG");
+
+    // 1. Sanity check: non-overlay DWG writeback on sample_AC1015 still refuses lossy write.
+    let direct_out = dir.path().join("direct_refused.dwg");
+    let direct_err = annotate_review_dxf_with_strict_opts(
+        base_dwg.to_str().expect("utf8"),
+        direct_out.to_str().expect("utf8"),
+        &[ReviewAnnotation {
+            x: 100.0,
+            y: 200.0,
+            message: "Direct write check".to_string(),
+            radius: None,
+            severity: Some("error".to_string()),
+        }],
+        false,
+        None,
+        "auto",
+        true,
+        false,
+        false,
+    )
+    .expect_err("non-overlay DWG writeback on lossy AC1015 must still fail");
+    assert!(
+        direct_err.contains("LOSSY_DWG_WRITE_REFUSED"),
+        "expected LOSSY_DWG_WRITE_REFUSED, got: {direct_err}"
+    );
+
+    // 2. CLI --overlay -> .dwg (same directory)
+    let out_dwg = dir.path().join("review_overlay.dwg");
+    let cli_dwg = hermetic_cmd()
+        .args([
+            "annotate",
+            base_dwg.to_str().expect("utf8"),
+            "-o",
+            out_dwg.to_str().expect("utf8"),
+            "--overlay",
+            "--note",
+            "100,200,复核防火门净宽",
+            "--include-audit",
+            "--json",
+        ])
+        .output()
+        .expect("run cli annotate --overlay dwg");
+    assert!(
+        cli_dwg.status.success(),
+        "CLI annotate --overlay dwg failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&cli_dwg.stdout),
+        String::from_utf8_lossy(&cli_dwg.stderr)
+    );
+    let dwg_json: Value = serde_json::from_slice(&cli_dwg.stdout).expect("parse dwg json");
+    assert_eq!(dwg_json["ok"], true);
+    assert_eq!(dwg_json["degraded"], false, "overlay must not degrade: {dwg_json}");
+    assert_eq!(dwg_json["overlay_mode"], true);
+    assert_eq!(dwg_json["xref_type"], "overlay");
+    assert_eq!(dwg_json["xref_base_path"], "sample_AC1015.dwg");
+    assert_eq!(dwg_json["xref_block_name"], "sample_AC1015");
+    assert!(dwg_json["annotations_added"].as_u64().unwrap_or(0) >= 1);
+
+    // Source DWG SHA-256 must be 100% unchanged.
+    assert_eq!(
+        Sha256::digest(fs::read(&base_dwg).expect("reread base")),
+        orig_sha256
+    );
+    let overlay_dwg_size = fs::metadata(&out_dwg).expect("overlay dwg meta").len() as usize;
+    assert!(
+        overlay_dwg_size < orig_size / 10,
+        "overlay DWG ({overlay_dwg_size} B) should be far smaller than source ({orig_size} B)"
+    );
+
+    // Read back generated overlay DWG with native acadrust::DwgReader.
+    let reread_dwg = DwgReader::from_file(&out_dwg)
+        .expect("open overlay dwg")
+        .read()
+        .expect("parse overlay dwg");
+    let br = reread_dwg
+        .block_records
+        .get("sample_AC1015")
+        .expect("XREF BlockRecord must exist in overlay DWG");
+    assert!(br.flags.is_xref, "is_xref must be true");
+    assert!(br.flags.is_xref_overlay, "is_xref_overlay must be true");
+    assert_eq!(br.xref_path, "sample_AC1015.dwg");
+
+    let ms_record = reread_dwg
+        .block_records
+        .get("*Model_Space")
+        .expect("*Model_Space record");
+    let ms_insert = ms_record
+        .entity_handles
+        .iter()
+        .find_map(|h| match reread_dwg.get_entity(*h) {
+            Some(EntityType::Insert(ins)) if ins.block_name == "sample_AC1015" => Some(ins),
+            _ => None,
+        })
+        .expect("ModelSpace must hold Insert referencing sample_AC1015");
+    assert_eq!(ms_insert.insert_point, Vector3::ZERO);
+    assert!((ms_insert.x_scale() - 1.0).abs() < 1e-9);
+    assert!((ms_insert.y_scale() - 1.0).abs() < 1e-9);
+    assert!((ms_insert.z_scale() - 1.0).abs() < 1e-9);
+    assert!(ms_insert.rotation.abs() < 1e-9);
+
+    let has_cloud = reread_dwg.entities().any(|e| {
+        matches!(e, EntityType::LwPolyline(lp) if lp.is_closed && e.common().layer == "AI_REVIEW_NOTES")
+    });
+    let has_note_text = reread_dwg.entities().any(|e| {
+        matches!(e, EntityType::Text(t) if e.common().layer == "AI_REVIEW_NOTES" && t.value.contains("复核防火门净宽"))
+    });
+    assert!(has_cloud, "overlay DWG must contain revision cloud on AI_REVIEW_NOTES");
+    assert!(has_note_text, "overlay DWG must contain review text on AI_REVIEW_NOTES");
+
+    // Closed-loop check via our own XREF resolver.
+    let xref_status = collect_xref_status_rs(&reread_dwg, &out_dwg);
+    assert_eq!(xref_status.len(), 1);
+    assert!(xref_status[0].found && xref_status[0].is_overlay);
+    let resolved_xrefs = resolve_xrefs_rs(&reread_dwg, &out_dwg, 2);
+    assert_eq!(resolved_xrefs.len(), 1);
+    assert!(resolved_xrefs[0].is_overlay);
+    assert!(resolved_xrefs[0].doc.entities().count() > 0);
+
+    // 3. CLI --xref-overlay alias -> .dxf in subdirectory (relative path ../sample_AC1015.dwg)
+    let sub_dir = dir.path().join("reviews");
+    fs::create_dir_all(&sub_dir).expect("mkdir reviews");
+    let out_dxf = sub_dir.join("review_overlay.dxf");
+    let cli_dxf = hermetic_cmd()
+        .args([
+            "annotate",
+            base_dwg.to_str().expect("utf8"),
+            "-o",
+            out_dxf.to_str().expect("utf8"),
+            "--xref-overlay",
+            "--note",
+            "250,350,核对柱截面尺寸",
+            "--json",
+        ])
+        .output()
+        .expect("run cli annotate --xref-overlay dxf");
+    assert!(
+        cli_dxf.status.success(),
+        "CLI annotate --xref-overlay dxf failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&cli_dxf.stdout),
+        String::from_utf8_lossy(&cli_dxf.stderr)
+    );
+    let dxf_json: Value = serde_json::from_slice(&cli_dxf.stdout).expect("parse dxf json");
+    assert_eq!(dxf_json["ok"], true);
+    assert_eq!(dxf_json["degraded"], false);
+    assert_eq!(dxf_json["overlay_mode"], true);
+    assert_eq!(dxf_json["xref_type"], "overlay");
+    assert_eq!(dxf_json["xref_base_path"], "../sample_AC1015.dwg");
+    assert_eq!(dxf_json["xref_block_name"], "sample_AC1015");
+
+    let reread_dxf = DxfReader::from_file(&out_dxf)
+        .expect("open overlay dxf")
+        .read()
+        .expect("parse overlay dxf");
+    let br_dxf = reread_dxf
+        .block_records
+        .get("sample_AC1015")
+        .expect("XREF BlockRecord must exist in overlay DXF");
+    assert!(br_dxf.flags.is_xref && br_dxf.flags.is_xref_overlay);
+    assert_eq!(br_dxf.xref_path, "../sample_AC1015.dwg");
+    assert!(reread_dxf.entities().any(|e| matches!(
+        e,
+        EntityType::Insert(ins) if ins.block_name == "sample_AC1015" && ins.insert_point == Vector3::ZERO
+    )));
+    assert!(reread_dxf.entities().any(|e| matches!(
+        e,
+        EntityType::Text(t) if e.common().layer == "AI_REVIEW_NOTES" && t.value.contains("核对柱截面尺寸")
+    )));
+
+    // 4. MCP `cad_annotate` with `overlay: true`
+    let mcp_out_dwg = dir.path().join("mcp_overlay.dwg");
+    let cfg = McpServerConfig {
+        profile: "full".to_string(),
+        workspace: Some(dir.path().to_path_buf()),
+        allow_external_output: false,
+        allow_external_xrefs: false,
+        ..Default::default()
+    };
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "cad_annotate",
+            "arguments": {
+                "file": base_dwg.to_str().expect("utf8"),
+                "out": mcp_out_dwg.to_str().expect("utf8"),
+                "overlay": true,
+                "notes": [{"x": 120.0, "y": 240.0, "message": "MCP overlay check"}]
+            }
+        }
+    });
+    let mcp_raw = handle_mcp_message_with_config(&mcp_req.to_string(), &cfg)
+        .expect("mcp cad_annotate reply");
+    let mcp_resp: Value = serde_json::from_str(&mcp_raw).expect("parse mcp resp");
+    assert!(
+        !mcp_resp["result"]["isError"].as_bool().unwrap_or(false),
+        "MCP cad_annotate overlay returned error: {mcp_resp}"
+    );
+    let overlay_dxf_size = fs::metadata(&out_dxf).expect("overlay dxf meta").len() as usize;
+    eprintln!(
+        "[XREF_OVERLAY_BENCH] source_ac1015={} B, overlay_dwg={} B ({:.2}%), overlay_dxf={} B ({:.2}%)",
+        orig_size,
+        overlay_dwg_size,
+        (overlay_dwg_size as f64) * 100.0 / (orig_size as f64),
+        overlay_dxf_size,
+        (overlay_dxf_size as f64) * 100.0 / (orig_size as f64),
+    );
+    let mcp_body: Value = serde_json::from_str(
+        mcp_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp text"),
+    )
+    .expect("parse mcp body");
+    assert_eq!(mcp_body["ok"], true);
+    assert_eq!(mcp_body["degraded"], false);
+    assert_eq!(mcp_body["overlay_mode"], true);
+    assert_eq!(mcp_body["xref_type"], "overlay");
+    assert_eq!(mcp_body["xref_base_path"], "sample_AC1015.dwg");
+
+    // Final SHA-256 guarantee: source file was never modified across all 3 runs.
+    assert_eq!(
+        Sha256::digest(fs::read(&base_dwg).expect("reread base final")),
+        orig_sha256
+    );
+}

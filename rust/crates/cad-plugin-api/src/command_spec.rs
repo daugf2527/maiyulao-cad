@@ -1098,6 +1098,7 @@ const ANNOTATE_ARGS: &[ArgSpec] = &[
     ARG_NO_ROTATE,
     flg("allow_lossy_dwg", "--allow-lossy-dwg", None, ArgType::Boolean, false, Some("false"), &[], "Explicitly allow lossy DWG/DXF writeback (version upgrade or omitting/substituting unsupported custom/proxy records; CLI alias: --allow-lossy)"),
     flg("strict_lossless", "--strict-lossless", None, ArgType::Boolean, false, Some("false"), &[], "Refuse publishing output (.dxf or .dwg) with LOSSY_WRITE_REFUSED if readback detects any metadata, XDATA, handle, custom-record, or version loss"),
+    flg("overlay", "--overlay", None, ArgType::Boolean, false, Some("false"), &[], "Emit a lightweight non-destructive XREF Overlay drawing referencing the untouched source file (CLI alias: --xref-overlay)"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -1238,12 +1239,14 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "input_snapshot_version", "snapshot_version", "entities", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
             "published", "impact", "assertions_checked", "closed_world",
+            "overlay_mode", "xref_base_path", "xref_type", "xref_block_name",
             "executed",
         ],
         examples: &[
             "maiyulao-cad annotate --create plan.json -o plan.dwg --json",
             "maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json",
             "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Verify clearance\" --include-audit --json",
+            "maiyulao-cad annotate drawing.dwg -o review_overlay.dwg --overlay --note \"1200,850,Verify clearance\" --json",
         ],
     },
 ];
@@ -2237,6 +2240,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
                 &[
                     "input_path", "out_dxf_path", "layer", "mode", "format",
                     "input_snapshot_version", "scope", "target_layout",
+                    "xref_base_path", "xref_type", "xref_block_name",
                 ],
             );
             // An annotate edit with dry_run publishes nothing and reports out_path null.
@@ -2249,7 +2253,10 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
                     "layouts_created", "viewports_created", "omitted_arch_records",
                 ],
             );
-            put(json!({ "type": "boolean" }), &["readback_verified", "associations_updated", "published"]);
+            put(
+                json!({ "type": "boolean" }),
+                &["readback_verified", "associations_updated", "published", "overlay_mode"],
+            );
             put(json!({ "type": "integer" }), &["assertions_checked"]);
             put(json!({ "type": "array" }), &["changes", "write_warnings"]);
         }

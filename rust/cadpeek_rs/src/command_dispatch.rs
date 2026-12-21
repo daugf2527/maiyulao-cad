@@ -38,7 +38,7 @@ use crate::elicitation_eval::{
 };
 use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
-    annotate_review_dxf_with_strict_opts, compute_health_rs, AnnotateReviewOutcome,
+    annotate_review_dxf_typed, compute_health_rs, AnnotateReviewOpts, AnnotateReviewOutcome,
     DrawingHealthReport, ReviewAnnotation,
 };
 use crate::native_enablers_bridge::{
@@ -2992,6 +2992,7 @@ pub struct AnnotateRequest<'a> {
     pub auto_rotate: bool,
     pub allow_lossy_dwg: bool,
     pub strict_lossless: bool,
+    pub overlay: bool,
     pub ctx: ContextOpts<'a>,
 }
 
@@ -3012,16 +3013,19 @@ pub fn execute_annotate_with_status(
         let target = Path::new(req.file);
         let (source_file, pack) =
             rule_pack_ctx::resolve_rule_pack_readonly(target, req.ctx.context)?;
-        let res = annotate_review_dxf_with_strict_opts(
+        let res = annotate_review_dxf_typed(
             req.file,
             req.out,
             req.notes,
-            req.include_audit,
-            req.layer,
-            req.layout,
-            req.auto_rotate,
-            req.allow_lossy_dwg,
-            req.strict_lossless,
+            &AnnotateReviewOpts {
+                include_audit_anomalies: req.include_audit,
+                layer_name: req.layer,
+                layout: req.layout,
+                auto_rotate: req.auto_rotate,
+                allow_lossy_dwg: req.allow_lossy_dwg,
+                strict_lossless: req.strict_lossless,
+                overlay: req.overlay,
+            },
         )?;
         published = true;
         let envelope = finalize_command_context_envelope(

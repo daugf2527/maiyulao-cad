@@ -1494,8 +1494,10 @@ EXAMPLES:
   maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
+  maiyulao-cad annotate drawing.dwg -o review_overlay.dwg --overlay --note \"1200,850,Check beam depth\" --json
 AI AGENT NOTES:
   * --create takes JSON, see maiyulao-cad schema annotate for drawing_schema. The output must be new.
+  * --overlay creates a lightweight standalone XREF Overlay (.dwg/.dxf) referencing the untouched source file.
   * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
   * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
   * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
@@ -1504,10 +1506,10 @@ AI AGENT NOTES:
         /// Path to source .dwg or .dxf file
         file: Option<String>,
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
-        #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         create: Option<String>,
         /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
-        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
@@ -1536,6 +1538,9 @@ AI AGENT NOTES:
         /// Refuse publishing output (.dxf or .dwg) if readback detects any metadata, XDATA, handle, custom-record, or version loss
         #[arg(long)]
         strict_lossless: bool,
+        /// Emit a lightweight non-destructive XREF Overlay drawing referencing the untouched source file
+        #[arg(long, alias = "xref-overlay")]
+        overlay: bool,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -5573,6 +5578,7 @@ fn run() -> Result<(), CadError> {
             no_rotate,
             allow_lossy_dwg,
             strict_lossless,
+            overlay,
             context,
             save_context,
             json,
@@ -5614,6 +5620,7 @@ fn run() -> Result<(), CadError> {
                     auto_rotate: !no_rotate,
                     allow_lossy_dwg,
                     strict_lossless,
+                    overlay,
                     ctx: _rust_core::command_dispatch::ContextOpts {
                         context: context.as_deref(),
                         save_context,
@@ -5623,18 +5630,33 @@ fn run() -> Result<(), CadError> {
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
-                    res.out_dxf_path,
-                    res.layer,
-                    res.annotations_added,
-                    res.audit_anomalies_added
-                );
+                print_annotate_human_summary(&res);
             }
         }
     }
     _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
+}
+
+fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateReviewOutcome) {
+    if res.overlay_mode {
+        println!(
+            "Annotated XREF overlay -> {} (base={}, layer={}, added={}, audit_anomalies={})",
+            res.out_dxf_path,
+            res.xref_base_path.as_deref().unwrap_or(""),
+            res.layer,
+            res.annotations_added,
+            res.audit_anomalies_added
+        );
+    } else {
+        println!(
+            "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
+            res.out_dxf_path,
+            res.layer,
+            res.annotations_added,
+            res.audit_anomalies_added
+        );
+    }
 }
 
 fn query_all_layouts_to_value(

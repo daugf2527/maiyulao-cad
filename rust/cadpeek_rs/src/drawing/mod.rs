@@ -21,6 +21,7 @@ mod suggestions;
 mod transaction;
 mod transforms;
 mod validation;
+pub mod xref_overlay;
 use document::build;
 use schema::Drawing;
 use serde::Deserialize;

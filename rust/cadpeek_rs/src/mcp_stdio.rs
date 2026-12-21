@@ -3863,6 +3863,7 @@ fn annotate_inner(
     let allow_lossy_dwg =
         opt_bool(args, "allow_lossy_dwg", false) || opt_bool(args, "allow_lossy", false);
     let strict_lossless = opt_bool(args, "strict_lossless", false);
+    let overlay = opt_bool(args, "overlay", false) || opt_bool(args, "xref_overlay", false);
     let layer = opt_str(args, "layer");
 
     let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
@@ -3898,6 +3899,7 @@ fn annotate_inner(
             auto_rotate: !no_rotate,
             allow_lossy_dwg,
             strict_lossless,
+            overlay,
             ctx: crate::command_dispatch::ContextOpts {
                 context: context_arg.as_deref(),
                 save_context,

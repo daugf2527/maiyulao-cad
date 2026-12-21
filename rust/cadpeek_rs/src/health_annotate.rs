@@ -1017,6 +1017,14 @@ pub struct AnnotateReviewOutcome {
     pub degraded: bool,
     #[serde(default)]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_block_name: Option<String>,
 }
 
 
@@ -1294,6 +1302,7 @@ pub struct AnnotateReviewOpts<'a> {
     pub auto_rotate: bool,
     pub allow_lossy_dwg: bool,
     pub strict_lossless: bool,
+    pub overlay: bool,
 }
 
 impl Default for AnnotateReviewOpts<'_> {
@@ -1305,6 +1314,7 @@ impl Default for AnnotateReviewOpts<'_> {
             auto_rotate: true,
             allow_lossy_dwg: false,
             strict_lossless: false,
+            overlay: false,
         }
     }
 }
@@ -1335,6 +1345,7 @@ pub fn annotate_review_dxf_with_opts(
             auto_rotate,
             allow_lossy_dwg: false,
             strict_lossless: false,
+            overlay: false,
         },
     )
     .map_err(String::from)
@@ -1363,108 +1374,61 @@ pub fn annotate_review_dxf_with_strict_opts(
             auto_rotate,
             allow_lossy_dwg,
             strict_lossless,
+            overlay: false,
         },
     )
     .map_err(String::from)
 }
 
-/// Strongly-typed core implementation of AI revision-cloud annotation writeback.
-pub fn annotate_review_dxf_typed(
-    input_path: &str,
-    out_dxf_path: &str,
+fn map_annotate_publish_error(
+    err: crate::CadError,
+    strict_lossless: bool,
+    is_dwg_out: bool,
+    allow_lossy_dwg: bool,
+) -> crate::CadError {
+    match err {
+        crate::CadError::LossyWriteRefused(_) => err,
+        other => {
+            let msg = other.to_string();
+            let is_readback_or_writer = msg.starts_with("DWG writer")
+                || msg.starts_with("DXF writer")
+                || msg.starts_with("Readback")
+                || msg.starts_with("Review ")
+                || msg.starts_with("Annotated layout")
+                || msg.starts_with("Annotation readback")
+                || msg.starts_with("XREF overlay ");
+            if strict_lossless && is_readback_or_writer {
+                crate::CadError::lossy_write_refused(msg)
+            } else if is_dwg_out && !allow_lossy_dwg && is_readback_or_writer && !msg.starts_with("DXF writer") {
+                crate::CadError::lossy_dwg_write_refused(msg)
+            } else {
+                other
+            }
+        }
+    }
+}
+
+struct PlacementContext<'a> {
+    source_doc: &'a CadDocument,
+    raw_layout: &'a str,
+    ucs_deg: f64,
+    robust_bbox: (f64, f64, f64, f64),
+    include_audit_anomalies: bool,
+}
+
+fn build_review_placements(
     notes: &[ReviewAnnotation],
-    opts: &AnnotateReviewOpts<'_>,
-) -> Result<AnnotateReviewOutcome, crate::CadError> {
-    let AnnotateReviewOpts {
-        include_audit_anomalies,
-        layer_name,
-        layout,
-        auto_rotate,
-        allow_lossy_dwg,
-        strict_lossless,
-    } = *opts;
-    if strict_lossless && allow_lossy_dwg {
-        return Err(crate::CadError::lossy_write_refused(
-            "strict_lossless cannot be combined with allow_lossy_dwg",
-        ));
-    }
-    if out_dxf_path.trim().is_empty() {
-        return Err(crate::CadError::runtime(
-            "Output DXF path must not be empty",
-        ));
-    }
-    let in_p = Path::new(input_path);
-    if in_p
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-    {
-        return Err(crate::CadError::unsupported_format(
-            "PDF input is read-only; annotate requires .dwg or .dxf",
-        ));
-    }
-    let out_p = Path::new(out_dxf_path);
-    if same_target_path(in_p, out_p) {
-        return Err(crate::CadError::runtime(
-            "Refusing to overwrite original CAD file; specify a distinct output .dxf path",
-        ));
-    }
-
-    let is_dwg_out = out_p
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("dwg"))
-        .unwrap_or(false);
-
-    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
-    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
-    let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
-        .saturating_mul(2);
-    let _annotate_budget =
-        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
-    let mut doc = (*doc_arc).clone();
-
-    let layout_arg = if layout.trim().is_empty() {
-        "auto"
-    } else {
-        layout.trim()
-    };
-    let (raw_layout, ucs_deg) = {
-        let layer_states = build_layer_states(&doc);
-        let (rl, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
-        let deg = if auto_rotate {
-            detect_ucs_deg(&doc, &rl, &ents, &layer_states)
-        } else {
-            0.0
-        };
-        (rl, deg)
-    };
-    let do_inv_rot = ucs_deg.abs() > 1.0;
-    let inv_rad = ucs_deg.to_radians();
+    ctx: &PlacementContext<'_>,
+) -> (Vec<CalloutPlacement>, usize) {
+    let do_inv_rot = ctx.ucs_deg.abs() > 1.0;
+    let inv_rad = ctx.ucs_deg.to_radians();
     let (inv_cos, inv_sin) = (inv_rad.cos(), inv_rad.sin());
-
-    let target_layer = layer_name
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("AI_REVIEW_NOTES")
-        .to_string();
-
-    if !doc.layers.contains(&target_layer) {
-        let layer = Layer::with_color(target_layer.clone(), Color::RED);
-        doc.layers
-            .add(layer)
-            .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
-    }
-
-    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
-        .unwrap_or((0.0, 0.0, 100.0, 100.0));
-    let span = (robust_bbox.2 - robust_bbox.0)
+    let span = (ctx.robust_bbox.2 - ctx.robust_bbox.0)
         .abs()
-        .max((robust_bbox.3 - robust_bbox.1).abs())
+        .max((ctx.robust_bbox.3 - ctx.robust_bbox.1).abs())
         .max(1e-6);
-    let fallback_x = robust_bbox.0 + span * 0.04;
-    let fallback_y = robust_bbox.3 - span * 0.04;
+    let fallback_x = ctx.robust_bbox.0 + span * 0.04;
+    let fallback_y = ctx.robust_bbox.3 - span * 0.04;
 
     let mut placements: Vec<CalloutPlacement> = notes
         .iter()
@@ -1491,8 +1455,8 @@ pub fn annotate_review_dxf_typed(
         .collect();
 
     let mut audit_anomalies_added = 0usize;
-    if include_audit_anomalies {
-        if let Ok(audit) = audit_doc(&doc, &raw_layout, false) {
+    if ctx.include_audit_anomalies {
+        if let Ok(audit) = audit_doc(ctx.source_doc, ctx.raw_layout, false) {
             const MAX_AUDIT_CALLOUTS: usize = 10;
             let total_anom = audit.dim_anomalies.len();
             let emit_count = if total_anom > MAX_AUDIT_CALLOUTS {
@@ -1506,7 +1470,7 @@ pub fn annotate_review_dxf_typed(
                     "medium" => "warning",
                     _ => "info",
                 };
-                let exact = coord_near_bbox(anom.x, anom.y, robust_bbox, span);
+                let exact = coord_near_bbox(anom.x, anom.y, ctx.robust_bbox, span);
                 let (ax, ay) = if exact {
                     (anom.x, anom.y)
                 } else {
@@ -1546,7 +1510,329 @@ pub fn annotate_review_dxf_typed(
         }
     }
 
-    stagger_overlapping_callouts(&mut placements, robust_bbox);
+    stagger_overlapping_callouts(&mut placements, ctx.robust_bbox);
+    (placements, audit_anomalies_added)
+}
+
+fn verify_overlay_xref_readback(
+    reread: &CadDocument,
+    block_name: &str,
+    expected_path: &str,
+    insert_handle: acadrust::Handle,
+) -> Result<(), String> {
+    let Some(br) = reread.block_records.get(block_name) else {
+        return Err(format!(
+            "XREF overlay block record '{block_name}' missing on readback"
+        ));
+    };
+    if !br.flags.is_xref || !br.flags.is_xref_overlay {
+        return Err(format!(
+            "XREF overlay block record '{block_name}' lost overlay flags on readback"
+        ));
+    }
+    if br.xref_path != expected_path {
+        return Err(format!(
+            "XREF overlay path mismatch on readback (expected '{expected_path}', got '{}')",
+            br.xref_path
+        ));
+    }
+    let Some(ins) = reread
+        .get_entity(insert_handle)
+        .and_then(cad_kernel::as_insert)
+    else {
+        return Err(format!(
+            "XREF overlay Insert entity missing on readback at handle {insert_handle}"
+        ));
+    };
+    if ins.block_name != block_name {
+        return Err(format!(
+            "XREF overlay Insert block mismatch on readback (expected '{block_name}', got '{}')",
+            ins.block_name
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_review_layer(doc: &mut CadDocument, layer_name: Option<&str>) -> Result<String, String> {
+    let target_layer = layer_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AI_REVIEW_NOTES")
+        .to_string();
+    if !doc.layers.contains(&target_layer) {
+        let mut layer = Layer::with_color(target_layer.clone(), Color::RED);
+        layer.handle = doc.allocate_handle();
+        doc.layers
+            .add(layer)
+            .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
+    }
+    Ok(target_layer)
+}
+
+struct SourceOverlayAnalysis {
+    robust_bbox: (f64, f64, f64, f64),
+    placements: Vec<CalloutPlacement>,
+    audit_anomalies_added: usize,
+}
+
+fn analyze_source_for_overlay(
+    source_doc: &CadDocument,
+    in_p: &Path,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<SourceOverlayAnalysis, crate::CadError> {
+    let layout_arg = if opts.layout.trim().is_empty() {
+        "auto"
+    } else {
+        opts.layout.trim()
+    };
+    let layer_states = build_layer_states(source_doc);
+    let (analysis_layout, _br_h, ents, _) =
+        resolve_active_layout(source_doc, layout_arg, &layer_states)?;
+    let ucs_deg = if opts.auto_rotate {
+        detect_ucs_deg(source_doc, &analysis_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let robust_bbox = compute_robust_bbox_for_doc(source_doc, in_p, &analysis_layout, false)
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let (placements, audit_anomalies_added) = build_review_placements(
+        notes,
+        &PlacementContext {
+            source_doc,
+            raw_layout: &analysis_layout,
+            ucs_deg,
+            robust_bbox,
+            include_audit_anomalies: opts.include_audit_anomalies,
+        },
+    );
+    Ok(SourceOverlayAnalysis {
+        robust_bbox,
+        placements,
+        audit_anomalies_added,
+    })
+}
+
+fn annotate_xref_overlay_typed(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
+    let in_p = Path::new(input_path);
+    let out_p = Path::new(out_dxf_path);
+    let is_dwg_out = out_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("dwg"));
+
+    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
+    let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
+    let source_doc = doc_arc.as_ref();
+    let analysis = analyze_source_for_overlay(source_doc, in_p, notes, opts)?;
+    let robust_bbox = analysis.robust_bbox;
+    let placements = analysis.placements;
+    let audit_anomalies_added = analysis.audit_anomalies_added;
+
+    let bundle = crate::drawing::xref_overlay::build_xref_overlay_bundle(
+        source_doc, in_p, out_p, None,
+    )?;
+    let mut overlay_doc = bundle.doc;
+    let target_layer = ensure_review_layer(&mut overlay_doc, opts.layer_name)?;
+
+    let overlay_layout = "Model";
+    let text_style = pick_text_style(&overlay_doc);
+    let mut review_handles = Vec::new();
+    for p in &placements {
+        crate::cache_version::check_cancelled()?;
+        review_handles.extend(add_revcloud_callout(
+            &mut overlay_doc,
+            overlay_layout,
+            &target_layer,
+            &text_style,
+            robust_bbox,
+            p,
+        )?);
+    }
+
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let has_non_ascii_note = !target_layer.is_ascii()
+        || !bundle.xref_block_name.is_ascii()
+        || !bundle.xref_base_path.is_ascii()
+        || placements.iter().any(|p| !p.message.is_ascii());
+    let preflight = prepare_document_for_write(
+        &mut overlay_doc,
+        out_p,
+        PreflightOptions {
+            is_dwg_out,
+            has_non_ascii_additions: has_non_ascii_note,
+            allow_lossy_dwg: opts.allow_lossy_dwg,
+            strict_lossless: opts.strict_lossless,
+        },
+        &mut degraded_reasons,
+    )?;
+    let omitted_arch_records = preflight.omitted_arch_records;
+    let mut write_warnings = preflight.write_warnings;
+    let mut lossy_entities_count = preflight.omitted_entities_count;
+
+    publish_document_checked_typed(
+        out_p,
+        is_dwg_out,
+        PublishMode::Replace,
+        Some(SourceGuard {
+            path: in_p,
+            version: Some(source_version),
+        }),
+        &overlay_doc,
+        |reread| {
+            verify_review_entities(
+                &overlay_doc,
+                reread,
+                &review_handles,
+                &target_layer,
+                overlay_layout,
+            )?;
+            verify_overlay_xref_readback(
+                reread,
+                &bundle.xref_block_name,
+                &bundle.xref_base_path,
+                bundle.insert_handle,
+            )?;
+            let fidelity = writeback_fidelity_report(&overlay_doc, reread);
+            let mut issues = fidelity.issues;
+            lossy_entities_count = preflight
+                .omitted_entities_count
+                .saturating_add(fidelity.lossy_entities_count);
+            if let Err(setting_err) = verify_doc_settings(&overlay_doc, reread) {
+                issues.push(format!("doc_settings({setting_err})"));
+            }
+            if !issues.is_empty() {
+                degraded_reasons.push("writeback_metadata_changed".into());
+                write_warnings.extend(issues.iter().cloned());
+            }
+            enforce_writeback_publication_gate(
+                out_p,
+                opts.strict_lossless,
+                is_dwg_out,
+                opts.allow_lossy_dwg,
+                &degraded_reasons,
+                &issues,
+            )
+        },
+    )
+    .map_err(|e| {
+        map_annotate_publish_error(e, opts.strict_lossless, is_dwg_out, opts.allow_lossy_dwg)
+    })?;
+
+    Ok(AnnotateReviewOutcome {
+        ok: true,
+        input_path: input_path.to_string(),
+        out_dxf_path: out_dxf_path.to_string(),
+        layer: target_layer,
+        annotations_added: placements.len(),
+        audit_anomalies_added,
+        target_layout: overlay_layout.to_string(),
+        omitted_arch_records,
+        lossy_entities_count,
+        write_warnings,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
+        overlay_mode: true,
+        xref_base_path: Some(bundle.xref_base_path),
+        xref_type: Some("overlay".to_string()),
+        xref_block_name: Some(bundle.xref_block_name),
+    })
+}
+
+/// Strongly-typed core implementation of AI revision-cloud annotation writeback.
+pub fn annotate_review_dxf_typed(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
+    let AnnotateReviewOpts {
+        include_audit_anomalies,
+        layer_name,
+        layout,
+        auto_rotate,
+        allow_lossy_dwg,
+        strict_lossless,
+        overlay,
+    } = *opts;
+    if strict_lossless && allow_lossy_dwg {
+        return Err(crate::CadError::lossy_write_refused(
+            "strict_lossless cannot be combined with allow_lossy_dwg",
+        ));
+    }
+    if out_dxf_path.trim().is_empty() {
+        return Err(crate::CadError::runtime(
+            "Output DXF path must not be empty",
+        ));
+    }
+    let in_p = Path::new(input_path);
+    if in_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return Err(crate::CadError::unsupported_format(
+            "PDF input is read-only; annotate requires .dwg or .dxf",
+        ));
+    }
+    let out_p = Path::new(out_dxf_path);
+    if same_target_path(in_p, out_p) {
+        return Err(crate::CadError::runtime(
+            "Refusing to overwrite original CAD file; specify a distinct output .dxf path",
+        ));
+    }
+    if overlay {
+        return annotate_xref_overlay_typed(input_path, out_dxf_path, notes, opts);
+    }
+
+    let is_dwg_out = out_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("dwg"))
+        .unwrap_or(false);
+
+    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
+    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
+        .saturating_mul(2);
+    let _annotate_budget =
+        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
+    let mut doc = (*doc_arc).clone();
+
+    let layout_arg = if layout.trim().is_empty() {
+        "auto"
+    } else {
+        layout.trim()
+    };
+    let (raw_layout, ucs_deg) = {
+        let layer_states = build_layer_states(&doc);
+        let (rl, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
+        let deg = if auto_rotate {
+            detect_ucs_deg(&doc, &rl, &ents, &layer_states)
+        } else {
+            0.0
+        };
+        (rl, deg)
+    };
+    let target_layer = ensure_review_layer(&mut doc, layer_name)?;
+    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let (placements, audit_anomalies_added) = build_review_placements(
+        notes,
+        &PlacementContext {
+            source_doc: &doc,
+            raw_layout: &raw_layout,
+            ucs_deg,
+            robust_bbox,
+            include_audit_anomalies,
+        },
+    );
     let text_style = pick_text_style(&doc);
     let mut review_handles = Vec::new();
     for p in &placements {
@@ -1631,33 +1917,7 @@ pub fn annotate_review_dxf_typed(
             )
         },
     )
-    .map_err(|e| match e {
-        crate::CadError::LossyWriteRefused(_) => e,
-        other => {
-            let msg = other.to_string();
-            if strict_lossless
-                && (msg.starts_with("DWG writer")
-                    || msg.starts_with("DXF writer")
-                    || msg.starts_with("Readback")
-                    || msg.starts_with("Review ")
-                    || msg.starts_with("Annotated layout")
-                    || msg.starts_with("Annotation readback"))
-            {
-                crate::CadError::lossy_write_refused(msg)
-            } else if is_dwg_out
-                && !allow_lossy_dwg
-                && (msg.starts_with("DWG writer")
-                    || msg.starts_with("Readback")
-                    || msg.starts_with("Review ")
-                    || msg.starts_with("Annotated layout")
-                    || msg.starts_with("Annotation readback"))
-            {
-                crate::CadError::lossy_dwg_write_refused(msg)
-            } else {
-                other
-            }
-        }
-    })?;
+    .map_err(|e| map_annotate_publish_error(e, strict_lossless, is_dwg_out, allow_lossy_dwg))?;
     Ok(AnnotateReviewOutcome {
         ok: true,
         input_path: input_path.to_string(),
@@ -1671,6 +1931,10 @@ pub fn annotate_review_dxf_typed(
         write_warnings,
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
+        overlay_mode: false,
+        xref_base_path: None,
+        xref_type: None,
+        xref_block_name: None,
     })
 }
 
