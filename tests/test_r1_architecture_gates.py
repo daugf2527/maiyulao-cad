@@ -39,23 +39,24 @@ def test_area_path_guard_rejects_bypasses(tmp_path):
     import runpy
 
     guard = runpy.run_path(str(ROOT / "scripts/ci/verify_architecture_gates.py"))["check_area_paths"]
-    src = ROOT / "rust/cadpeek_rs/src"
+    app_src = ROOT / "rust/cadpeek_rs/src"
+    scene_src = ROOT / "rust/crates/cad-scene-ir/src"
     (tmp_path / "scene_ir").mkdir()
     for name in (
         "scene_ir.rs",
         "scene_ir/area_engine.rs",
         "scene_ir/paperspace_measure.rs",
         "scene_ir/stitch.rs",
-        "topology.rs",
-        "measure_search.rs",
     ):
-        (tmp_path / name).write_bytes((src / name).read_bytes())
-    assert not guard(tmp_path)
+        (tmp_path / name).write_bytes((scene_src / name).read_bytes())
+    for name in ("topology.rs", "measure_search.rs"):
+        (tmp_path / name).write_bytes((app_src / name).read_bytes())
+    assert not guard(tmp_path, tmp_path)
     stitch = tmp_path / "scene_ir/stitch.rs"
     original = stitch.read_text()
     for suffix in ("", "_with_limits"):
         stitch.write_text(original + f"\nfn duplicate() {{ extract_cycles_from_open_segments_local{suffix}(); }}\n")
-        assert any("AREA-STITCH" in error for error in guard(tmp_path))
+        assert any("AREA-STITCH" in error for error in guard(tmp_path, tmp_path))
     stitch.write_text(original)
     ps_measure = tmp_path / "scene_ir/paperspace_measure.rs"
     ps_measure.write_text(ps_measure.read_text().replace(
@@ -63,6 +64,6 @@ def test_area_path_guard_rejects_bypasses(tmp_path):
         "let stitched = extract_cycles_from_open_segments_local(",
     ))
     (tmp_path / "measure_search.rs").write_text("use i_overlay::core::fill_rule::FillRule;")
-    errors = guard(tmp_path)
+    errors = guard(tmp_path, tmp_path)
     for code in ("AREA-PATH", "AREA-STITCH", "AREA-ADAPTER"):
         assert any(code in error for error in errors), errors
