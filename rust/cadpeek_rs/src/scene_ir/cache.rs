@@ -110,7 +110,24 @@ pub(super) struct CachedSceneSlot {
     pub(super) source_doc: std::sync::Weak<acadrust::CadDocument>,
 }
 
-pub(super) type SceneLruCache = crate::cache_version::BudgetCache<CachedSceneSlot>;
+#[derive(Default)]
+pub(super) struct SceneLruCache(crate::cache_version::BudgetCache<CachedSceneSlot>);
+
+impl std::ops::Deref for SceneLruCache {
+    type Target = crate::cache_version::BudgetCache<CachedSceneSlot>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SceneLruCache {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 impl crate::cache_version::CacheEntry for CachedSceneSlot {
     fn conflicts(&self, other: &Self) -> bool {
@@ -123,6 +140,10 @@ impl crate::cache_version::CacheEntry for CachedSceneSlot {
 }
 
 impl SceneLruCache {
+    pub(super) fn new() -> Self {
+        Self(crate::cache_version::BudgetCache::new())
+    }
+
     pub(super) fn charge(&mut self, scene: &NormalizedScene, bytes: usize, budget: usize) -> Option<CachedSceneSlot> {
         let index = self.entries.iter().position(|s| std::ptr::eq(s.scene.as_ref(), scene))?;
         let slot = &mut self.entries[index];

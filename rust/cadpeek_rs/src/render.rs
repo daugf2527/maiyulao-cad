@@ -11,7 +11,7 @@ use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::{rot_xy, ProbeInfo};
+use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;

@@ -1514,7 +1514,24 @@ pub(crate) struct DocCacheEntry {
     pub(crate) cached: Arc<CachedCadDoc>,
 }
 
-pub(crate) type DocLruCache = crate::cache_version::BudgetCache<DocCacheEntry>;
+#[derive(Default)]
+pub(crate) struct DocLruCache(crate::cache_version::BudgetCache<DocCacheEntry>);
+
+impl std::ops::Deref for DocLruCache {
+    type Target = crate::cache_version::BudgetCache<DocCacheEntry>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DocLruCache {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 impl crate::cache_version::CacheEntry for DocCacheEntry {
     fn conflicts(&self, other: &Self) -> bool {
@@ -1527,6 +1544,10 @@ impl crate::cache_version::CacheEntry for DocCacheEntry {
 }
 
 impl DocLruCache {
+    pub(crate) fn new() -> Self {
+        Self(crate::cache_version::BudgetCache::new())
+    }
+
     pub(crate) fn get_matching(
         &mut self,
         raw_path: &str,
