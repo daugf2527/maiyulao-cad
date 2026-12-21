@@ -170,7 +170,6 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
         "new-office-layout-with-xref.dwg": "objects(1)",
     }
     expected_dwg_loss = {
-        "sample_AC1018.dwg": "entity_attributes(2:",
         "sample_AC1014.dwg": "objects(",
         "sample_AC1015.dwg": "objects(",
     }
@@ -217,7 +216,7 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
             assert (js_w or {}).get("error_code") == "LOSSY_DWG_WRITE_REFUSED", js_w
             assert token in ((js_w or {}).get("error") or (js_w or {}).get("message") or "")
             assert not out_dwg.exists()
-            if dwg.name == "sample_AC1018.dwg":
+            if dwg.name == "sample_AC1015.dwg":
                 rc_opt, opt, _ = _run_cli(
                     "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX",
                     "--allow-lossy-dwg", "--json",

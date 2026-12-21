@@ -151,7 +151,7 @@ def test_preserve_native_xdata(tmp_path):
 
 @pytest.mark.parametrize("sample,block,refusal", [
     ("blocks_and_tables_-_metric.dwg", "Lighting fixture", None),
-    ("sample_AC1018.dwg", "my_block_v2", "LOSSY_WRITE_REFUSED.*entity_attributes"),
+    ("sample_AC1018.dwg", "my_block_v2", None),
     ("xref_office/new-office-layout-with-xref.dwg", "PLANT", "external references"),
 ])
 def test_public_dwg_publication_gate(tmp_path, sample, block, refusal):

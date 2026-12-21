@@ -558,7 +558,32 @@ fn drawing_edit_native_ac1018_dwg_reaches_reactor_and_readback_gates() {
     );
     assert!(!out_reactor.exists());
 
-    // 2. Moving my_block_v2 must reach readback conservation and report entity_attributes.
+    // 2. Moving my_block_v2 on sample_AC1018.dwg now passes lossless readback conservation
+    //    (upstream acadrust #1590/#1591 fixed pre-R2018 attribute writeback).
+    let collect_insert_attribs = |doc: &CadDocument| -> Vec<(u64, u64, String, String)> {
+        let mut rows = Vec::new();
+        for entity in doc.entities() {
+            if let EntityType::Insert(ins) = entity {
+                for attr in &ins.attributes {
+                    rows.push((
+                        ins.common.handle.value(),
+                        attr.common.handle.value(),
+                        attr.tag.clone(),
+                        attr.value.clone(),
+                    ));
+                }
+            }
+        }
+        rows.sort();
+        rows
+    };
+    let (src_doc, _) = load_cad_doc(&sample).expect("load sample_AC1018");
+    let before_attribs = collect_insert_attribs(&src_doc);
+    assert!(
+        !before_attribs.is_empty(),
+        "sample_AC1018.dwg must contain real ATTRIB entities before edit"
+    );
+
     let instances = q_json["instances"].as_array().expect("instances array");
     let selected = instances
         .iter()
@@ -573,24 +598,77 @@ fn drawing_edit_native_ac1018_dwg_reaches_reactor_and_readback_gates() {
         })
         .expect("my_block_v2 instance");
     let handle_hex = selected["handle_hex"].as_str().expect("handle_hex");
-    let out_attr = dir.path().join("attr_loss.dwg");
+    let before_x = selected["x"].as_f64().expect("selected x");
+    let before_y = selected["y"].as_f64().expect("selected y");
+    let out_attr = dir.path().join("attr_lossless.dwg");
     let attr_spec = json!({
         "snapshot_version": snap,
         "operations": [
             {"op": "move_insert", "handle_hex": handle_hex, "block": "my_block_v2", "delta": [1.0, 0.0]}
         ]
     });
-    let err_attr = drawing::edit(
+    let edit_ok = drawing::edit(
         sample.to_str().expect("utf8"),
         &attr_spec,
         out_attr.to_str().expect("utf8"),
     )
-    .expect_err("moving my_block_v2 must be refused by readback conservation");
-    assert!(
-        err_attr.contains("LOSSY_WRITE_REFUSED") && err_attr.contains("entity_attributes"),
-        "expected LOSSY_WRITE_REFUSED.*entity_attributes, got: {err_attr}"
+    .expect("moving my_block_v2 on sample_AC1018.dwg should now succeed losslessly");
+    assert_eq!(
+        edit_ok["readback_verified"].as_bool(),
+        Some(true),
+        "expected readback_verified=true, got: {edit_ok}"
     );
-    assert!(!out_attr.exists());
+    assert!(out_attr.is_file());
+
+    let (after_doc, _) = load_cad_doc(&out_attr).expect("reload edited AC1018");
+    let after_attribs = collect_insert_attribs(&after_doc);
+    assert_eq!(
+        after_attribs, before_attribs,
+        "all ATTRIB entities in sample_AC1018.dwg must be preserved losslessly across DWG writeback"
+    );
+    let moved_handle = u64::from_str_radix(handle_hex, 16).expect("hex handle");
+    let moved_ins = after_doc
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Insert(ins) if ins.common.handle.value() == moved_handle => Some(ins),
+            _ => None,
+        })
+        .expect("moved my_block_v2 insert in saved DWG");
+    assert!((moved_ins.insert_point.x - (before_x + 1.0)).abs() < 1e-8);
+    assert!((moved_ins.insert_point.y - before_y).abs() < 1e-8);
+}
+
+#[test]
+fn annotate_native_ac1015_dwg_refused_by_strict_dwg_gate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Preserve native DWG strict refusal coverage via sample_AC1015.dwg (known lossy objects).
+    let sample_ac1015 = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/sample_AC1015.dwg");
+    let out_ac1015 = dir.path().join("ac1015_refused.dwg");
+    let notes = vec![ReviewAnnotation {
+        x: 0.0,
+        y: 0.0,
+        message: "GATE".to_string(),
+        radius: Some(4.0),
+        severity: None,
+    }];
+    let err_ac1015 = annotate_review_dxf_with_strict_opts(
+        sample_ac1015.to_str().expect("utf8"),
+        out_ac1015.to_str().expect("utf8"),
+        &notes,
+        false,
+        None,
+        "Model",
+        false,
+        false,
+        false,
+    )
+    .expect_err("lossy AC1015 DWG write must be refused by strict DWG gate");
+    assert!(
+        err_ac1015.contains("LOSSY_DWG_WRITE_REFUSED") && err_ac1015.contains("objects("),
+        "expected LOSSY_DWG_WRITE_REFUSED.*objects(, got: {err_ac1015}"
+    );
+    assert!(!out_ac1015.exists());
 }
 
 #[test]
