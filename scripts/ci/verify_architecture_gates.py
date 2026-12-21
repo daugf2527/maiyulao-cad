@@ -27,6 +27,16 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
    10. Production `EntityType::Insert(` expansion confined to <= 1 kernel module (`expander.rs`).
    11. `rust/cadpeek_rs/src/lib.rs <= 6000` lines.
    12. Model and viewport area paths use shared preparation and stitching.
+   13. Industrial Rust engineering standards mechanical ratchets (#286):
+       - `[P2-NO-BROAD-ALLOW]` (#281)
+       - `[P2-WORKSPACE-ZERO-UNWRAP]` (#284)
+       - `[P2-NO-NEW-THREAD-LOCAL]` (#261)
+       - `[P2-CENTRALIZED-ENV-CONFIG]` (#283)
+       - `[P2-NO-NAN-UNSAFE-SORT]` (#276)
+       - `[P2-NO-NEW-TOO-MANY-ARGS]` (#266)
+       - `[P2-MAX-NEW-FN-LINES]` (#266)
+       - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
+       - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
 """
 from __future__ import annotations
 
@@ -128,98 +138,108 @@ STRICT_ZERO_VENDOR_KERNEL = [
 VENDOR_RE = re.compile(r'"[^"]*(?<![A-Za-z0-9])(?:TCH_|TIANZHENG|TARCH|AECC_)[^"]*"')
 STR_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_LINE_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//.*$')
+_STR_LIT_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_TEST_ATTR_RE = re.compile(r"^#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]$")
+_RUST_LIT_RE = re.compile(
+    r'r(#+)"[\s\S]*?"\1|r"[^"]*"|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\''
+)
+_FN_DECL_RE = re.compile(
+    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
+    r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+_PROD_LINES_CACHE: dict[Path, tuple[int, int, list[tuple[int, str]], str]] = {}
+
+
+def _strip_line_comment(line: str) -> str:
+    if "//" not in line:
+        return line
+    if '"' not in line:
+        return line.split("//", 1)[0]
+    return _LINE_COMMENT_OR_STR_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else "", line
+    )
+
+
+def _brace_delta(line: str) -> tuple[int, int]:
+    if "{" not in line and "}" not in line:
+        return 0, 0
+    s = _STR_LIT_STRIP_RE.sub("", line) if '"' in line else line
+    return s.count("{"), s.count("}")
+
 
 def strip_tests_and_comments(text: str) -> list[tuple[int, str]]:
     """Return production `(lineno, code)` pairs excluding `#[cfg(test)]`/`#[test]` items and comments."""
-    # Strip /* ... */ block comments while preserving newline count
-    def _blank_block(match: re.Match[str]) -> str:
-        return "\n" * match.group(0).count("\n")
-
-    cleaned = re.sub(r"/\*.*?\*/", _blank_block, text, flags=re.S)
-    code_lines: list[tuple[int, str]] = []
-    for idx, raw in enumerate(cleaned.splitlines(), 1):
-        # Strip `//` line comments outside string literals
-        in_str = False
-        esc = False
-        cut = len(raw)
-        for i, ch in enumerate(raw):
-            if esc:
-                esc = False
-                continue
-            if ch == "\\" and in_str:
-                esc = True
-                continue
-            if ch == '"':
-                in_str = not in_str
-                continue
-            if not in_str and ch == "/" and i + 1 < len(raw) and raw[i + 1] == "/":
-                cut = i
-                break
-        code_lines.append((idx, raw[:cut]))
-
-    # Skip any item annotated with `#[cfg(test)]` or `#[test]` (both `mod tests { ... }`
-    # and standalone `#[cfg(test)]` / `#[test]` functions placed mid-file).
+    cleaned = (
+        _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        if "/*" in text
+        else text
+    )
     out: list[tuple[int, str]] = []
     in_test_attr = False
     skip_brace_depth = 0
-    for idx, line in code_lines:
-        s = line.strip()
+    for idx, raw in enumerate(cleaned.splitlines(), 1):
+        if "//" in raw:
+            line = (
+                raw.split("//", 1)[0]
+                if '"' not in raw
+                else _LINE_COMMENT_OR_STR_RE.sub(
+                    lambda m: m.group(0) if m.group(0).startswith('"') else "", raw
+                )
+            )
+        else:
+            line = raw
         if skip_brace_depth > 0:
-            in_str = False
-            esc = False
-            for ch in line:
-                if esc:
-                    esc = False
-                    continue
-                if ch == "\\" and in_str:
-                    esc = True
-                    continue
-                if ch == '"':
-                    in_str = not in_str
-                    continue
-                if not in_str:
-                    if ch == "{":
-                        skip_brace_depth += 1
-                    elif ch == "}":
-                        skip_brace_depth -= 1
-            continue
-        if re.match(r"^#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]$", s):
-            in_test_attr = True
+            if "{" in line or "}" in line:
+                opened, closed = _brace_delta(line)
+                skip_brace_depth += opened - closed
             continue
         if in_test_attr:
+            s = line.strip()
             if not s or s.startswith("#["):
                 continue
-            in_str = False
-            esc = False
-            opened = 0
-            closed = 0
-            for ch in line:
-                if esc:
-                    esc = False
-                    continue
-                if ch == "\\" and in_str:
-                    esc = True
-                    continue
-                if ch == '"':
-                    in_str = not in_str
-                    continue
-                if not in_str:
-                    if ch == "{":
-                        opened += 1
-                    elif ch == "}":
-                        closed += 1
+            opened, closed = _brace_delta(line)
             if opened > 0:
                 skip_brace_depth = opened - closed
                 in_test_attr = False
             elif s.endswith(";"):
                 in_test_attr = False
             continue
+        if "#[" in line and _TEST_ATTR_RE.match(line.strip()):
+            in_test_attr = True
+            continue
         out.append((idx, line))
     return out
 
 
+def _read_prod_entry(path: Path) -> tuple[list[tuple[int, str]], str]:
+    st = path.stat()
+    cached = _PROD_LINES_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3]
+    lines = strip_tests_and_comments(path.read_text(encoding="utf-8"))
+    blob = "\n".join(code for _, code in lines)
+    _PROD_LINES_CACHE[path] = (st.st_mtime_ns, st.st_size, lines, blob)
+    return lines, blob
+
+
+def read_prod_lines(path: Path) -> list[tuple[int, str]]:
+    """Read and strip a Rust source file with `(mtime_ns, size)` memoization."""
+    return _read_prod_entry(path)[0]
+
+
+def read_prod_blob(path: Path) -> str:
+    """Return joined production code text for `path` (memoized alongside `read_prod_lines`)."""
+    return _read_prod_entry(path)[1]
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
 def has_cjk(s: str) -> bool:
-    return any("\u4e00" <= c <= "\u9fff" for c in s)
+    return not s.isascii() and bool(_CJK_RE.search(s))
 
 
 def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
@@ -230,31 +250,34 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+        for ln, code in read_prod_lines(p):
             if "domains::" in code:
                 errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
     if (KERNEL_CRATE_ROOT / "src").is_dir():
         for p in sorted((KERNEL_CRATE_ROOT / "src").rglob("*.rs")):
             rel = p.relative_to(REPO).as_posix()
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            check_cjk = p.name != "format_units.rs"
+            for ln, code in read_prod_lines(p):
                 if "domains::" in code:
                     errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
-                if VENDOR_RE.search(code):
-                    errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
-                if p.name != "format_units.rs":
-                    for lit in STR_LIT_RE.findall(code):
-                        if has_cjk(lit):
-                            errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
+                if '"' in code:
+                    if VENDOR_RE.search(code):
+                        errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
+                    if check_cjk and not code.isascii():
+                        for lit in STR_LIT_RE.findall(code):
+                            if has_cjk(lit):
+                                errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
     # 2. Strict zero CJK literals in pure kernel modules
     for rel in STRICT_ZERO_CJK_KERNEL:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            for lit in STR_LIT_RE.findall(code):
-                if has_cjk(lit):
-                    errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
+        for ln, code in read_prod_lines(p):
+            if '"' in code and not code.isascii():
+                for lit in STR_LIT_RE.findall(code):
+                    if has_cjk(lit):
+                        errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
     # 2a. Sidecar project graph holds no lexicon: 0 CJK literals and 0 regex construction
     if SIDECAR_PROJECT_GRAPH.exists():
@@ -277,7 +300,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
     ):
         if not p.exists():
             continue
-        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+        for _, code in read_prod_lines(p):
             for lit in STR_LIT_RE.findall(code):
                 if has_cjk(lit):
                     fmt_cjk += 1
@@ -338,7 +361,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+        for ln, code in read_prod_lines(p):
             if "domains::" in code:
                 errors.append(
                     f"[KERNEL-DOMAIN] {rel}:{ln} bypasses hook registry to call domains:: directly: {code.strip()[:100]}"
@@ -352,7 +375,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+        for ln, code in read_prod_lines(p):
             if raw_ocs_re.search(code):
                 errors.append(
                     f"[DOMAIN-NO-RAW-OCS] {rel}:{ln} accesses raw OCS field/helper directly instead of crate::wcs_view: {code.strip()[:100]}"
@@ -363,8 +386,8 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            if VENDOR_RE.search(code):
+        for ln, code in read_prod_lines(p):
+            if '"' in code and VENDOR_RE.search(code):
                 errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
 
     # 3. Single ablation source check (only cad-kernel/src/ablation.rs may read ablation env vars)
@@ -382,7 +405,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                 "rust/cadpeek_rs/src/lib_tests.rs",
             ):
                 continue
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            for ln, code in read_prod_lines(p):
                 if any(tok in code for tok in ablation_env_tokens):
                     errors.append(
                         f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of the cad_kernel ablation helpers"
@@ -428,10 +451,10 @@ def check_p1() -> list[str]:
         sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or p.name == "lib_tests.rs":
             continue
-        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            if re.search(r"\bimpl\b.*\bCustomObjectEnabler\b", code):
+        for _, code in read_prod_lines(p):
+            if "CustomObjectEnabler" in code and re.search(r"\bimpl\b.*\bCustomObjectEnabler\b", code):
                 enablers += 1
-            if re.search(r"\bimpl\b.*\bDomainAnalyzer\b", code):
+            if "DomainAnalyzer" in code and re.search(r"\bimpl\b.*\bDomainAnalyzer\b", code):
                 analyzers += 1
     if enablers < 4:
         errors.append(f"[P1-TRAITS] production impl CustomObjectEnabler = {enablers} < 4")
@@ -440,17 +463,19 @@ def check_p1() -> list[str]:
     for rel in ("scene_ir.rs", "batch_frames.rs", "cad_protocol.rs"):
         p = SRC_ROOT / rel
         if p.exists():
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            for ln, code in read_prod_lines(p):
                 if "Instant::now" in code:
                     errors.append(f"[P1-WALLCLOCK] {rel}:{ln} uses Instant::now() in deterministic kernel")
     # 9. Heuristic rule_telemetry coverage (>= 25 distinct rule IDs)
     telemetry_ids: set[str] = set()
+    telemetry_re = re.compile(r'rule_telemetry::record_hit\("([^"]+)"\)')
     for p in sorted(SRC_ROOT.rglob("*.rs")):
         if p.name == "lib_tests.rs":
             continue
-        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            for rid in re.findall(r'rule_telemetry::record_hit\("([^"]+)"\)', code):
-                telemetry_ids.add(rid)
+        for _, code in read_prod_lines(p):
+            if "record_hit" in code:
+                for rid in telemetry_re.findall(code):
+                    telemetry_ids.add(rid)
     if len(telemetry_ids) < 25:
         errors.append(f"[P1-TELEMETRY] distinct rule_telemetry::record_hit IDs = {len(telemetry_ids)} < 25")
     return errors
@@ -488,7 +513,7 @@ def check_area_paths(source: Path) -> list[str]:
     return errors
 
 
-def check_p2() -> list[str]:
+def check_p2(notices: list[str] | None = None) -> list[str]:
     errors = check_area_paths(SRC_ROOT)
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
@@ -509,7 +534,7 @@ def check_p2() -> list[str]:
         sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
-        if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
+        if any("EntityType::Insert(" in code for _, code in read_prod_lines(p)):
             insert_files.append(p.relative_to(REPO).as_posix())
     if len(insert_files) > 1:
         errors.append(f"[P2-INSERT] EntityType::Insert( found in {len(insert_files)} prod files (>1): {insert_files}")
@@ -527,18 +552,18 @@ def check_p2() -> list[str]:
         if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = p.relative_to(REPO).as_posix()
-        prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
+        prod_lines = read_prod_lines(p)
         is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
         is_block_create_validator = rel == "rust/cadpeek_rs/src/drawing/document.rs"
         for ln, code in prod_lines:
             if not is_expander:
-                if minsert_loop_re.search(code):
+                if "_count" in code and minsert_loop_re.search(code):
                     errors.append(f"[P2-MINSERT-LOOP] {rel}:{ln} hand-rolls clamped MINSERT loop outside expander.rs")
-                if raw_blk_lookup_re.search(code):
+                if "block_records.get(" in code and raw_blk_lookup_re.search(code):
                     errors.append(f"[P2-INSERT-BLOCK-LOOKUP] {rel}:{ln} bypasses cad_kernel::resolve_insert_block")
-                if handrolled_mat_re.search(code):
+                if "eff_rot" in code and handrolled_mat_re.search(code):
                     errors.append(f"[P2-HANDROLLED-INSERT-MAT] {rel}:{ln} hand-rolls 2D INSERT affine matrix outside cad-kernel")
-                if not is_block_create_validator and handrolled_depth_re.search(code):
+                if not is_block_create_validator and "MAX_BLOCK_DEPTH" in code and handrolled_depth_re.search(code):
                     errors.append(f"[P2-BLOCK-DEPTH-GUARD] {rel}:{ln} hand-rolls block depth guard instead of cad_kernel::check_block_expand (#76)")
             if not rel.startswith("rust/crates/cad-kernel/") and "CanonicalScene" in code:
                 canonical_callers.add(rel)
@@ -552,7 +577,7 @@ def check_p2() -> list[str]:
     for rel in ("rich_ir/normalize.rs", "inspect_engine.rs"):
         p = SRC_ROOT / rel
         if p.exists():
-            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            prod_text = "\n".join(code for _, code in read_prod_lines(p))
             if "evaluate_entity_annotative_mat2d" not in prod_text and "evaluate_entity_annotative_shift" not in prod_text:
                 errors.append(f"[P2-PARITY-ANNO] {rel} must consume scene_ir::evaluate_entity_annotative_mat2d")
             if ".world_polygon_for_insert(" in prod_text:
@@ -573,20 +598,21 @@ def check_p2() -> list[str]:
                 errors.append(f"[P2-PARITY-XCLIP] {rel} missing per-cell XClipPoly::placed via {transform}")
 
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
+    xclipmap_re = re.compile(r"\bstruct\s+XClipMap\b")
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = p.as_posix()
         if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = p.relative_to(REPO).as_posix()
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            if re.search(r"\bstruct\s+XClipMap\b", code):
+        for ln, code in read_prod_lines(p):
+            if "XClipMap" in code and xclipmap_re.search(code):
                 errors.append(f"[P2-NO-XCLIPMAP] {rel}:{ln} resurrects legacy XClipMap (must use scene_ir::XClipIndex)")
             if rel != "rust/cadpeek_rs/src/scene_ir/viewport_anno.rs" and "vp.view_target.x + vp.view_center.x" in code:
                 errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir/viewport_anno.rs")
 
     # Anti-bypass plugin-wiring guard: all 6 core plugin capabilities must be invoked in production cadpeek_rs
     prod_cadpeek_blob = "\n".join(
-        "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+        "\n".join(code for _, code in read_prod_lines(p))
         for p in sorted(SRC_ROOT.rglob("*.rs"))
         if p.name != "lib_tests.rs"
     )
@@ -606,7 +632,7 @@ def check_p2() -> list[str]:
     for rel in ("scene_ir.rs", "geometry_core.rs", "rich_ir/normalize.rs", "domains/arrow_attr.rs"):
         p = SRC_ROOT / rel
         if p.exists():
-            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            prod_text = "\n".join(code for _, code in read_prod_lines(p))
             if "entity_geom::leader::extract_multileader" not in prod_text:
                 errors.append(
                     f"[P2-SINGLE-MULTILEADER] {rel} must consume crate::entity_geom::leader::extract_multileader"
@@ -617,7 +643,7 @@ def check_p2() -> list[str]:
     for rel in ("dimensions_scale.rs", "scene_ir.rs"):
         p = SRC_ROOT / rel
         if p.exists():
-            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            prod_text = "\n".join(code for _, code in read_prod_lines(p))
             if "entity_geom::dimension::extract_dimension_geometry" not in prod_text:
                 errors.append(
                     f"[P2-SINGLE-DIMENSION-GEOM] {rel} must consume crate::entity_geom::dimension::extract_dimension_geometry"
@@ -641,7 +667,7 @@ def check_p2() -> list[str]:
         for rel in ("scene_ir.rs", "rich_ir/normalize.rs"):
             p = SRC_ROOT / rel
             if p.exists():
-                prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+                prod_text = "\n".join(code for _, code in read_prod_lines(p))
                 if needle not in prod_text:
                     errors.append(
                         f"[P2-SINGLE-ENTITY-GEOM] {rel} must consume crate::{needle}*"
@@ -704,8 +730,8 @@ def check_p2() -> list[str]:
     for p in sorted(SRC_ROOT.rglob("*.rs")):
         if p.name in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"):
             continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            if mat_struct_re.search(code):
+        for ln, code in read_prod_lines(p):
+            if "Mat2D" in code and mat_struct_re.search(code):
                 mat_defs.append(f"{p.relative_to(SRC_ROOT).as_posix()}:{ln}")
     if mat_defs:
         errors.append(
@@ -783,8 +809,8 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-            if raw_tuple_re.search(code)
+            for ln, code in read_prod_lines(p)
+            if ("(String," in code or "(usize," in code) and raw_tuple_re.search(code)
         ]
         if hits:
             errors.append(
@@ -798,7 +824,7 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            for ln, code in read_prod_lines(p)
             if ".unwrap()" in code
         ]
         if hits:
@@ -814,8 +840,8 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-            if tls_ban_re.search(code)
+            for ln, code in read_prod_lines(p)
+            if ("RULE_PACK" in code or "rule_pack" in code or "RulePackGuard" in code) and tls_ban_re.search(code)
         ]
         if hits:
             errors.append(
@@ -830,8 +856,8 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-            if writer_re.search(code)
+            for ln, code in read_prod_lines(p)
+            if "write_to" in code and writer_re.search(code)
         ]
         if hits:
             errors.append(
@@ -863,7 +889,7 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            for ln, code in read_prod_lines(p)
             if "v7_bridge" in code
         ]
         if hits:
@@ -876,7 +902,7 @@ def check_p2() -> list[str]:
     for p in sorted((SRC_ROOT / "domains").rglob("*.rs")):
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            for ln, code in read_prod_lines(p)
             if ioverlay_re.search(code)
         ]
         if hits:
@@ -905,7 +931,7 @@ def check_p2() -> list[str]:
         if p.exists():
             hits = [
                 ln
-                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                for ln, code in read_prod_lines(p)
                 if re.search(r"\bfn\s+", code) and scrape_re.search(code)
             ]
             if hits:
@@ -935,7 +961,7 @@ def check_p2() -> list[str]:
         p = SRC_ROOT / rel
         if not p.exists():
             continue
-        prod = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+        prod = "\n".join(code for _, code in read_prod_lines(p))
         m = analyze_fn_re.search(prod)
         if not m:
             errors.append(f"[P2-TYPED-DOMAIN-ANALYZERS] {rel} missing DomainAnalyzer::analyze implementation")
@@ -953,7 +979,7 @@ def check_p2() -> list[str]:
     for p in sorted(SRC_ROOT.rglob("*.rs")):
         if p.name in unwrap_test_only:
             continue
-        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+        for _, code in read_prod_lines(p):
             if "clippy::too_many_arguments" in code:
                 tma_count += 1
     if tma_count > max_tma_budget:
@@ -975,7 +1001,7 @@ def check_p2() -> list[str]:
             continue
         hits = [
             ln
-            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+            for ln, code in read_prod_lines(p)
             if ".as_object_mut(" in code
         ]
         if hits:
@@ -1011,8 +1037,8 @@ def check_p2() -> list[str]:
                 continue
             hits = [
                 ln
-                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-                if raw_mat6_re.search(code) and not const_mat6_re.search(code)
+                for ln, code in read_prod_lines(p)
+                if "[f64;" in code and raw_mat6_re.search(code) and not const_mat6_re.search(code)
             ]
             if hits:
                 errors.append(
@@ -1033,10 +1059,17 @@ def check_p2() -> list[str]:
             p = Path(dirpath) / fname
             rel_str = p.relative_to(REPO).as_posix()
             # Strip comments only (scan both production and test code so deleted walkers never return).
+            src_txt = p.read_text(encoding="utf-8")
+            if (
+                "walk_entity_dag" not in src_txt
+                and "walk_insert_entities_rec" not in src_txt
+                and "DagWalkOpts" not in src_txt
+            ):
+                continue
             raw_text = re.sub(
                 r"/\*.*?\*/",
                 lambda m: "\n" * m.group(0).count("\n"),
-                p.read_text(encoding="utf-8"),
+                src_txt,
                 flags=re.S,
             )
             hits = []
@@ -1063,7 +1096,7 @@ def check_p2() -> list[str]:
             rel_str = p.relative_to(REPO).as_posix()
             hits = [
                 ln
-                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                for ln, code in read_prod_lines(p)
                 if domain_raw_doc_re.search(code)
             ]
             if hits:
@@ -1099,14 +1132,717 @@ def check_p2() -> list[str]:
                 continue
             hits = [
                 ln
-                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
-                if mcp_tok_re.search(code)
+                for ln, code in read_prod_lines(p)
+                if "mcp_stdio" in code and mcp_tok_re.search(code)
             ]
             if hits:
                 errors.append(
                     f"[P2-ZERO-MCP-BACKEDGE] {rel_str} references L5 `mcp_stdio` from lower layer at lines {hits[:5]} (use cad_kernel::request_ctx)"
                 )
 
+    errors.extend(check_p2_standards_ratchets(REPO, notices=notices))
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Industrial Rust Engineering Standards Mechanical Ratchet Gates (#286)
+# ---------------------------------------------------------------------------
+# Every legacy allowlist below is frozen monotonically downward on `main`:
+#   - New files MUST start at 0 violations.
+#   - Listed legacy files may NEVER exceed their frozen ceiling.
+#   - Once a tracking issue burns a file down to 0, remove it from the dict.
+
+STANDARDS_TEST_ONLY_FILES = {"lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs"}
+
+BROAD_ALLOW_RE = re.compile(
+    r"#!\[\s*allow\s*\([^)]*\b(?:clippy::all|warnings|unused_imports|dead_code)\b[^)]*\)\s*\]"
+    r"|#\[\s*allow\s*\([^)]*\b(?:clippy::all|warnings)\b[^)]*\)\s*\]"
+)
+WORKSPACE_PANIC_RE = re.compile(
+    r"\.unwrap\s*\(\s*\)|\.expect\s*\(|\bpanic!\s*\(|\btodo!\s*\(|\bunimplemented!\s*\("
+)
+ENV_VAR_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
+SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+
+# Tracking issue #281 (19 files / 19 hits)
+LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
+    "rust/cadpeek_rs/src/doc_loader.rs": 1,
+    "rust/cadpeek_rs/src/geometry_core.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine.rs": 1,
+    "rust/cadpeek_rs/src/measure_search.rs": 1,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/area_engine.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/cache.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/mat2d.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/query_engine.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/types.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/units_fonts.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/viewport_anno.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/wipeout.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/xclip.rs": 1,
+    "rust/cadpeek_rs/src/text_decode.rs": 1,
+    "rust/cadpeek_rs/src/titleblock_tables.rs": 1,
+}
+
+# Tracking issue #284 (10 files / 36 hits; cad-shx, cad-render-assets, cad-standards & all future crates == 0)
+LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {
+    "rust/crates/cad-enablers/src/dynamic_blocks.rs": 1,
+    "rust/crates/cad-enablers/src/native_engines.rs": 9,
+    "rust/crates/cad-kernel/src/curves.rs": 15,
+    "rust/crates/cad-kernel/src/curves/graph.rs": 1,
+    "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
+    "rust/crates/cad-runtime/src/doc_identity.rs": 1,
+    "rust/crates/cad-sidecar/src/lisp_probe.rs": 5,
+    "rust/crates/cad-sidecar/src/process_tree.rs": 1,
+    "rust/crates/cad-sidecar/src/project_graph.rs": 1,
+    "rust/crates/cad-sidecar/src/stroke_ocr.rs": 1,
+}
+
+# Tracking issue #261 (3 files / 3 hits)
+LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/doc_loader.rs": 1,
+    "rust/crates/cad-kernel/src/request_ctx.rs": 1,
+    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
+}
+
+# Tracking issues #283 / #282 (23 files / 50 hits)
+LEGACY_ENV_VAR_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 3,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 2,
+    "rust/cadpeek_rs/src/doc_loader.rs": 2,
+    "rust/cadpeek_rs/src/fidelity_ext.rs": 2,
+    "rust/cadpeek_rs/src/mcp_stdio.rs": 2,
+    "rust/cadpeek_rs/src/native_enablers_bridge.rs": 2,
+    "rust/cadpeek_rs/src/pdf_export/layers.rs": 1,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 1,
+    "rust/cadpeek_rs/src/render.rs": 3,
+    "rust/cadpeek_rs/src/scene_ir/cache.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/layer_probe.rs": 11,
+    "rust/cadpeek_rs/src/scene_ir/overlay_budget.rs": 5,
+    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/polygonize.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/units_fonts.rs": 1,
+    "rust/cadpeek_rs/src/sidecar_accore.rs": 2,
+    "rust/crates/cad-kernel/src/ablation.rs": 1,
+    "rust/crates/cad-runtime/src/cache_version.rs": 1,
+    "rust/crates/cad-runtime/src/cad_trace.rs": 2,
+    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
+    "rust/crates/cad-shx/src/lib.rs": 3,
+    "rust/crates/cad-sidecar/src/stroke_ocr.rs": 1,
+}
+
+# Tracking issue #276 (2 files / 2 hits)
+LEGACY_NAN_SORT_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 1,
+    "rust/crates/cad-kernel/src/entity_geom/hatch.rs": 1,
+}
+
+# Tracking issue #266 (31 files / 92 hits)
+LEGACY_TMA_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 5,
+    "rust/cadpeek_rs/src/cad_protocol.rs": 2,
+    "rust/cadpeek_rs/src/dimensions_scale.rs": 2,
+    "rust/cadpeek_rs/src/domains/aec_rooms_bridges.rs": 1,
+    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
+    "rust/cadpeek_rs/src/fidelity_ext.rs": 1,
+    "rust/cadpeek_rs/src/geometry_core.rs": 6,
+    "rust/cadpeek_rs/src/health_annotate.rs": 1,
+    "rust/cadpeek_rs/src/measure_search.rs": 3,
+    "rust/cadpeek_rs/src/pdf_export.rs": 4,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 12,
+    "rust/cadpeek_rs/src/render.rs": 5,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 2,
+    "rust/cadpeek_rs/src/scale_consensus.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir.rs": 1,
+    "rust/cadpeek_rs/src/scene_ir/area_engine.rs": 4,
+    "rust/cadpeek_rs/src/scene_ir/array_page.rs": 2,
+    "rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs": 2,
+    "rust/cadpeek_rs/src/scene_ir/planar_cycles.rs": 5,
+    "rust/cadpeek_rs/src/scene_ir/polygonize.rs": 2,
+    "rust/cadpeek_rs/src/scene_ir/query_engine.rs": 2,
+    "rust/cadpeek_rs/src/scene_ir/stitch.rs": 3,
+    "rust/cadpeek_rs/src/svg_labels.rs": 1,
+    "rust/cadpeek_rs/src/symbol_match.rs": 2,
+    "rust/cadpeek_rs/src/tiles.rs": 4,
+    "rust/cadpeek_rs/src/titleblock_tables.rs": 3,
+    "rust/cadpeek_rs/src/topology.rs": 6,
+    "rust/crates/cad-enablers/src/dynamic_blocks.rs": 1,
+    "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
+    "rust/crates/cad-kernel/src/expander.rs": 4,
+    "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
+}
+
+# Tracking issue #278 (3 files / 12 hits)
+LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/domains/aec.rs": 5,
+    "rust/cadpeek_rs/src/domains/mcad.rs": 4,
+    "rust/cadpeek_rs/src/domains/titleblock.rs": 3,
+}
+
+# Tracking issue #266 (167 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
+LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
+    ("rust/cadpeek_rs/src/advanced_tables.rs", "detect_diagonal_header_from_segments"): 160,
+    ("rust/cadpeek_rs/src/advanced_tables.rs", "parse_emf_bytes"): 274,
+    ("rust/cadpeek_rs/src/advanced_tables.rs", "parse_wmf_bytes"): 281,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "backfill_corner_drawing_nos_from_tables"): 203,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "block_looks_like_border"): 154,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "catalog_impl"): 211,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "collect_raw_frame_candidates"): 343,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "detect_frames_from_loaded"): 600,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "export_frames_unified_with_cad_rs"): 245,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "process_single_catalog_file"): 188,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "search_catalog_paged_rs"): 246,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "search_dir_or_catalog_paged_rs"): 285,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "split_frames_export_impl"): 189,
+    ("rust/cadpeek_rs/src/batch_frames.rs", "tiled_multi_sheet_container_members"): 244,
+    ("rust/cadpeek_rs/src/bin/cadpeek_rs.rs", "run"): 3074,
+    ("rust/cadpeek_rs/src/cad_protocol.rs", "extract_native_table_title_block_with_aliases"): 180,
+    ("rust/cadpeek_rs/src/cad_protocol.rs", "extract_protocol_title_block"): 541,
+    ("rust/cadpeek_rs/src/cad_protocol.rs", "extract_pslg_title_block_with_aliases"): 1427,
+    ("rust/cadpeek_rs/src/cad_protocol.rs", "parse_scale_bnf"): 155,
+    ("rust/cadpeek_rs/src/command_dispatch.rs", "pyo3_query_json"): 166,
+    ("rust/cadpeek_rs/src/dim_audit.rs", "audit_dim_chains"): 300,
+    ("rust/cadpeek_rs/src/dimensions_scale.rs", "detect_dominant_text_angle_with_samples"): 243,
+    ("rust/cadpeek_rs/src/dimensions_scale.rs", "resolve_m_per_cad_with_vote"): 474,
+    ("rust/cadpeek_rs/src/doc_loader.rs", "estimate_expanded_entities_with_clamped"): 158,
+    ("rust/cadpeek_rs/src/doc_loader.rs", "load_cad_doc_typed"): 258,
+    ("rust/cadpeek_rs/src/doc_loader.rs", "reconcile_block_record_owners"): 215,
+    ("rust/cadpeek_rs/src/doc_loader.rs", "scan_dxf_preflight"): 291,
+    ("rust/cadpeek_rs/src/domains/aec.rs", "cross_check_schedule_with_context"): 222,
+    ("rust/cadpeek_rs/src/domains/aec.rs", "overlay_check_rs_with_pack"): 165,
+    ("rust/cadpeek_rs/src/domains/aec_rooms.rs", "extract_rooms_on_layers_with_budget"): 2701,
+    ("rust/cadpeek_rs/src/domains/arrow_attr.rs", "extract_arrow_attributions_from_scene"): 847,
+    ("rust/cadpeek_rs/src/domains/mcad.rs", "collect_mcad_space_from_scene"): 447,
+    ("rust/cadpeek_rs/src/domains/mcad.rs", "extract_pmi_from_scene_with_harvester"): 710,
+    ("rust/cadpeek_rs/src/domains/mod.rs", "compute_audit_domain_payload"): 445,
+    ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
+    ("rust/cadpeek_rs/src/domains/project_lexicon.rs", "extract_schedule_definitions"): 178,
+    ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
+    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_binary_tarch_fields"): 504,
+    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
+    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_tarch_entities"): 157,
+    ("rust/cadpeek_rs/src/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
+    ("rust/cadpeek_rs/src/drawing/derive.rs", "apply"): 382,
+    ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
+    ("rust/cadpeek_rs/src/drawing/document.rs", "build"): 271,
+    ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
+    ("rust/cadpeek_rs/src/drawing/snap.rs", "resolve"): 153,
+    ("rust/cadpeek_rs/src/drawing/suggestions.rs", "match_geometry"): 173,
+    ("rust/cadpeek_rs/src/drawing/transaction.rs", "edit_typed"): 185,
+    ("rust/cadpeek_rs/src/elicitation_eval.rs", "build_scene_summary_from_scene"): 212,
+    ("rust/cadpeek_rs/src/elicitation_eval.rs", "collect_scene_summary_state"): 158,
+    ("rust/cadpeek_rs/src/fidelity_ext.rs", "extract_proxy_fallback_with_ctx"): 192,
+    ("rust/cadpeek_rs/src/fidelity_ext.rs", "parse_acgi_proxy_stream_with_ctx"): 240,
+    ("rust/cadpeek_rs/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
+    ("rust/cadpeek_rs/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
+    ("rust/cadpeek_rs/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
+    ("rust/cadpeek_rs/src/geometry_core.rs", "expand_insert_boxes_rec"): 155,
+    ("rust/cadpeek_rs/src/geometry_core.rs", "leaf_entity_bbox_mat4"): 196,
+    ("rust/cadpeek_rs/src/hatch_table.rs", "build_var_width_quads"): 160,
+    ("rust/cadpeek_rs/src/health_annotate.rs", "annotate_review_dxf_typed"): 295,
+    ("rust/cadpeek_rs/src/health_annotate.rs", "evaluate_health_inputs"): 228,
+    ("rust/cadpeek_rs/src/health_annotate.rs", "health_for_scope_with_precomputed"): 226,
+    ("rust/cadpeek_rs/src/inspect_engine.rs", "collect_stitched_with"): 224,
+    ("rust/cadpeek_rs/src/inspect_engine.rs", "extract_callout_clusters_from_parts"): 260,
+    ("rust/cadpeek_rs/src/inspect_engine.rs", "inspect_with_rows_inner"): 227,
+    ("rust/cadpeek_rs/src/inspect_engine/diagnostics.rs", "collect_inspect_diagnostics"): 296,
+    ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "analyze_layout_semantics"): 267,
+    ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "apply_wipeout_and_xref_texts"): 151,
+    ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
+    ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
+    ("rust/cadpeek_rs/src/json_projection.rs", "apply_inspect_token_budget_map"): 491,
+    ("rust/cadpeek_rs/src/mcp_stdio.rs", "measure_with_context"): 484,
+    ("rust/cadpeek_rs/src/mcp_stdio.rs", "query_with_context"): 466,
+    ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
+    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_audit"): 227,
+    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_render"): 198,
+    ("rust/cadpeek_rs/src/measure_search.rs", "collect_quantities"): 162,
+    ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
+    ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
+    ("rust/cadpeek_rs/src/pdf_export.rs", "emit_all"): 412,
+    ("rust/cadpeek_rs/src/pdf_export.rs", "export_pdf"): 217,
+    ("rust/cadpeek_rs/src/pdf_export.rs", "render_prepared_into_pdf_doc"): 175,
+    ("rust/cadpeek_rs/src/render.rs", "draw_text_styled_u"): 303,
+    ("rust/cadpeek_rs/src/render.rs", "emit_primitive"): 217,
+    ("rust/cadpeek_rs/src/render.rs", "render_scene"): 273,
+    ("rust/cadpeek_rs/src/rich_ir/explode_bridge.rs", "expand_checked"): 195,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "collect_prepared_xref_insert_boxes"): 203,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_dimension_or_table"): 226,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_hatch_entity"): 246,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_insert_entity"): 209,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_linear_or_polyline"): 192,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_misc_or_proxy"): 287,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_ole2frame_fallback"): 309,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tarch_dxf_fallback"): 173,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_text_or_attrib"): 320,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tolerance_entity"): 332,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "normalize_layout"): 465,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "prepare_for_block"): 180,
+    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "visit_block"): 161,
+    ("rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs", "decode_raster_image_from_bytes"): 157,
+    ("rust/cadpeek_rs/src/rich_ir/text_layout.rs", "layout"): 154,
+    ("rust/cadpeek_rs/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
+    ("rust/cadpeek_rs/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
+    ("rust/cadpeek_rs/src/scene_ir.rs", "build_scene_with_diagnostics"): 622,
+    ("rust/cadpeek_rs/src/scene_ir/area_engine.rs", "collect_scene_area_inputs"): 236,
+    ("rust/cadpeek_rs/src/scene_ir/curve_nodes.rs", "recover_lenses"): 238,
+    ("rust/cadpeek_rs/src/scene_ir/mixed_faces.rs", "partition_in"): 217,
+    ("rust/cadpeek_rs/src/scene_ir/mixed_faces.rs", "solve_intersections"): 215,
+    ("rust/cadpeek_rs/src/scene_ir/model_vp_cache.rs", "conservative_leaf_bounds"): 255,
+    ("rust/cadpeek_rs/src/scene_ir/model_vp_cache.rs", "finalize_viewport_suffix"): 158,
+    ("rust/cadpeek_rs/src/scene_ir/model_vp_cache.rs", "transform_scene_entity_similarity"): 196,
+    ("rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs", "extract_closed_loops_with_opts"): 151,
+    ("rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs", "paperspace_measure_with_opts"): 510,
+    ("rust/cadpeek_rs/src/scene_ir/paperspace_measure.rs", "prepare_model_region_contours"): 186,
+    ("rust/cadpeek_rs/src/scene_ir/planar_cycles.rs", "extract_cycles_from_open_segments_local_with_limits"): 743,
+    ("rust/cadpeek_rs/src/scene_ir/planar_cycles.rs", "node_open_segments_local_with_limits"): 355,
+    ("rust/cadpeek_rs/src/scene_ir/planar_cycles.rs", "snap_open_segments_with_tol_local"): 256,
+    ("rust/cadpeek_rs/src/scene_ir/query_engine.rs", "entity_page"): 183,
+    ("rust/cadpeek_rs/src/scene_ir/source.rs", "run"): 173,
+    ("rust/cadpeek_rs/src/scene_ir/spline_nodes/lenses.rs", "partition"): 227,
+    ("rust/cadpeek_rs/src/scene_ir/spline_nodes/line_contacts.rs", "line_contacts"): 528,
+    ("rust/cadpeek_rs/src/scene_ir/spline_nodes/line_contacts.rs", "prepare"): 177,
+    ("rust/cadpeek_rs/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
+    ("rust/cadpeek_rs/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
+    ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
+    ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
+    ("rust/cadpeek_rs/src/svg_labels.rs", "export_svg"): 218,
+    ("rust/cadpeek_rs/src/svg_labels.rs", "measure_line_screen_bbox"): 177,
+    ("rust/cadpeek_rs/src/symbol_takeoff.rs", "extract_exploded_symbols_from_scene"): 298,
+    ("rust/cadpeek_rs/src/tiles.rs", "build_leaflet_html"): 218,
+    ("rust/cadpeek_rs/src/tiles.rs", "export_ir_to_geojson"): 337,
+    ("rust/cadpeek_rs/src/tiles.rs", "generate_tiles_with_opts_and_layers_rs"): 687,
+    ("rust/cadpeek_rs/src/tiles.rs", "parse_crs_from_definition"): 224,
+    ("rust/cadpeek_rs/src/tiles.rs", "resolve_crs_kind"): 191,
+    ("rust/cadpeek_rs/src/tiles.rs", "scan_dxf_geodata_reader"): 182,
+    ("rust/cadpeek_rs/src/titleblock_tables.rs", "build_from_ortho"): 689,
+    ("rust/cadpeek_rs/src/titleblock_tables.rs", "extract_design_notes_rs"): 343,
+    ("rust/cadpeek_rs/src/titleblock_tables.rs", "extract_grid_tables_rs"): 1274,
+    ("rust/cadpeek_rs/src/titleblock_tables.rs", "extract_title_block_rs_with_aliases"): 491,
+    ("rust/cadpeek_rs/src/topology.rs", "diff_geom_within_tol"): 220,
+    ("rust/cadpeek_rs/src/topology.rs", "diff_impl_opts_with_theme"): 571,
+    ("rust/cadpeek_rs/src/topology.rs", "estimate_diff_alignment_ransac"): 186,
+    ("rust/cadpeek_rs/src/topology.rs", "extract_diff_entities_aligned"): 372,
+    ("rust/cadpeek_rs/src/topology.rs", "hash_entity_local_content"): 232,
+    ("rust/cadpeek_rs/src/writeback/conservation.rs", "same_payload"): 264,
+    ("rust/cadpeek_rs/src/writeback/fidelity.rs", "writeback_fidelity_report"): 307,
+    ("rust/crates/cad-enablers/src/dynamic_blocks.rs", "extract_dynamic_block_instance"): 229,
+    ("rust/crates/cad-enablers/src/enablers_impl.rs", "decode_document_custom_entities_with_registry"): 405,
+    ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
+    ("rust/crates/cad-enablers/src/native_engines.rs", "evaluate_document_fields_with_context"): 152,
+    ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
+    ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
+    ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
+    ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
+    ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
+    ("rust/crates/cad-kernel/src/format_units.rs", "detect_declared_unit_vote_from_texts"): 232,
+    ("rust/crates/cad-plugin-api/src/command_spec.rs", "typed_output_properties"): 169,
+    ("rust/crates/cad-plugin-api/src/command_spec.rs", "verify_single_spec_parity"): 178,
+    ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
+    ("rust/crates/cad-runtime/src/block_defs.rs", "collect_block_def_postorder"): 234,
+    ("rust/crates/cad-shx/src/lib.rs", "exec_special"): 235,
+    ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
+    ("rust/crates/cad-sidecar/src/lisp_probe.rs", "call_by_name"): 541,
+    ("rust/crates/cad-sidecar/src/lisp_probe.rs", "eval_inner"): 350,
+    ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 306,
+    ("rust/crates/cad-standards/src/dws_importer.rs", "check_document_against_standards_with_metrics"): 342,
+    ("rust/crates/cad-standards/src/dws_importer.rs", "evaluate_single_compliance_rule"): 183,
+    ("rust/crates/cad-standards/src/las_layer_state.rs", "parse_las_str"): 158,
+}
+
+
+def _iter_prod_rust_files(
+    repo_root: Path,
+    *,
+    include_main: bool = True,
+    include_crates: bool = True,
+    include_layer_probe: bool = False,
+) -> list[tuple[Path, str]]:
+    roots: list[Path] = []
+    main_src = repo_root / "rust/cadpeek_rs/src"
+    if include_main and main_src.is_dir():
+        roots.append(main_src)
+    crates_dir = repo_root / "rust/crates"
+    if include_crates and crates_dir.is_dir():
+        for d in sorted(crates_dir.iterdir()):
+            if d.is_dir() and d.name != "geo-compat" and (d / "src").is_dir():
+                roots.append(d / "src")
+    files: list[tuple[Path, str]] = []
+    for root in roots:
+        for p in sorted(root.rglob("*.rs")):
+            rel = p.relative_to(repo_root).as_posix()
+            if "/tests/" in rel or "/target/" in rel:
+                continue
+            if p.name in STANDARDS_TEST_ONLY_FILES and not (include_layer_probe and p.name == "layer_probe.rs"):
+                continue
+            files.append((p, rel))
+    return files
+
+
+def _check_per_file_ratchet(
+    gate_id: str,
+    issue_ref: str,
+    description: str,
+    counts: dict[str, int],
+    legacy_allowlist: dict[str, int],
+    notices: list[str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    for rel, count in sorted(counts.items()):
+        limit = legacy_allowlist.get(rel, 0)
+        if count > limit:
+            errors.append(
+                f"[{gate_id}] {rel} has {count} > {limit} {description} (ratchet locked; see {issue_ref})"
+            )
+    if notices is not None:
+        for rel, limit in sorted(legacy_allowlist.items()):
+            cur = counts.get(rel, 0)
+            if cur == 0 and limit > 0:
+                notices.append(
+                    f"[RATCHET-CLEANUP] [{gate_id}] {rel} is now 0 (was {limit}); remove from allowlist ({issue_ref})"
+                )
+    return errors
+
+
+def check_no_broad_allow(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_BROAD_ALLOW_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root, include_layer_probe=True):
+        blob = read_prod_blob(p)
+        if "allow" not in blob:
+            continue
+        c = len(BROAD_ALLOW_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-BROAD-ALLOW",
+        "#281",
+        "broad allow attributes (#![allow(clippy::all|warnings|unused_imports|dead_code)] / #[allow(clippy::all|warnings)])",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_workspace_zero_unwrap(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_WORKSPACE_UNWRAP_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root, include_main=False, include_crates=True):
+        blob = read_prod_blob(p)
+        if (
+            "unwrap" not in blob
+            and "expect" not in blob
+            and "panic!" not in blob
+            and "todo!" not in blob
+            and "unimplemented!" not in blob
+        ):
+            continue
+        c = len(WORKSPACE_PANIC_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-WORKSPACE-ZERO-UNWRAP",
+        "#284",
+        "production unwrap/expect/panic!/todo!/unimplemented! calls in rust/crates/",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_thread_local(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_THREAD_LOCAL_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "thread_local!" not in blob:
+            continue
+        c = blob.count("thread_local!")
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-THREAD-LOCAL",
+        "#261",
+        "production thread_local! declarations",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_centralized_env_config(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_ENV_VAR_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root, include_layer_probe=True):
+        blob = read_prod_blob(p)
+        if "env::var" not in blob:
+            continue
+        c = len(ENV_VAR_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-CENTRALIZED-ENV-CONFIG",
+        "#283",
+        "scattered env::var/var_os reads",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_nan_unsafe_sort(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_NAN_SORT_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        lines, blob = _read_prod_entry(p)
+        if "partial_cmp(" not in blob:
+            continue
+        c = 0
+        for i, (_, code) in enumerate(lines):
+            if "partial_cmp(" in code:
+                window = " ".join(x[1] for x in lines[i : i + 3])
+                if "unwrap_or" in window:
+                    c += 1
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NAN-UNSAFE-SORT",
+        "#276",
+        "NaN-unsafe partial_cmp().unwrap_or(...) calls (use f64::total_cmp)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_too_many_args(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_TMA_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "clippy::too_many_arguments" not in blob:
+            continue
+        c = blob.count("clippy::too_many_arguments")
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-TOO-MANY-ARGS",
+        "#266",
+        "#[allow(clippy::too_many_arguments)] attributes (use typed *Opts/*Request structs)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def scan_long_prod_fns(
+    prod_lines: list[tuple[int, str]],
+    threshold: int = 150,
+    *,
+    joined: str | None = None,
+) -> list[tuple[str, int, int]]:
+    """Brace-balanced scanner returning `(fn_name, start_lineno, line_span)` for prod fns > threshold."""
+    if not prod_lines:
+        return []
+    if joined is None:
+        joined = "\n".join(code for _, code in prod_lines)
+    stripped = (
+        _RUST_LIT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), joined)
+        if ('"' in joined or "'" in joined)
+        else joined
+    )
+    clean_lines = stripped.split("\n")
+    results: list[tuple[str, int, int]] = []
+    depth = 0
+    pending: tuple[str, int, int] | None = None
+    active: list[tuple[str, int, int]] = []
+    for (ln, _), clean in zip(prod_lines, clean_lines):
+        if pending is None and "fn " in clean:
+            m = _FN_DECL_RE.match(clean)
+            if m:
+                pending = (m.group(1), ln, depth)
+        has_open = "{" in clean
+        has_close = "}" in clean
+        if not has_open and not has_close and (pending is None or ";" not in clean):
+            continue
+        if pending is None:
+            o = clean.count("{") if has_open else 0
+            c = clean.count("}") if has_close else 0
+            if not active or (depth - c > active[-1][2]):
+                depth = max(0, depth + o - c)
+                continue
+        for ch in clean:
+            if ch == "{":
+                if pending is not None and depth == pending[2]:
+                    active.append((pending[0], pending[1], depth))
+                    pending = None
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                while active and depth == active[-1][2]:
+                    fn_name, start_ln, _ = active.pop()
+                    span = ln - start_ln + 1
+                    if span > threshold:
+                        results.append((fn_name, start_ln, span))
+            elif ch == ";" and pending is not None and depth == pending[2]:
+                pending = None
+    return results
+
+
+def check_max_new_fn_lines(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[tuple[str, str], int] = LEGACY_LONG_FN_LINES,
+    *,
+    max_lines: int = 150,
+    growth_slack: int = 10,
+    notices: list[str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for p, rel in _iter_prod_rust_files(repo_root):
+        prod, blob = _read_prod_entry(p)
+        if len(prod) <= max_lines:
+            continue
+        for fn_name, start_ln, span in scan_long_prod_fns(prod, threshold=max_lines, joined=blob):
+            key = (rel, fn_name)
+            seen_keys.add(key)
+            baseline = legacy_allowlist.get(key)
+            if baseline is None:
+                errors.append(
+                    f"[P2-MAX-NEW-FN-LINES] {rel}:{start_ln} fn `{fn_name}` is {span} lines > {max_lines} (new prod fn cap; #266)"
+                )
+            elif span > baseline + growth_slack:
+                errors.append(
+                    f"[P2-MAX-NEW-FN-LINES] {rel}:{start_ln} legacy fn `{fn_name}` grew to {span} lines > {baseline + growth_slack} (frozen baseline {baseline} + {growth_slack}; #266)"
+                )
+    if notices is not None:
+        for key in sorted(legacy_allowlist):
+            if key not in seen_keys:
+                notices.append(
+                    f"[RATCHET-CLEANUP] [P2-MAX-NEW-FN-LINES] {key[0]}::{key[1]} is now <= {max_lines} lines; remove from allowlist (#266)"
+                )
+    return errors
+
+
+def check_no_new_score_magic(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_SCORE_MAGIC_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "score" not in blob:
+            continue
+        c = len(SCORE_MAGIC_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-SCORE-MAGIC",
+        "#278",
+        "heuristic `score +=` float accumulators (use deterministic evidence tiers)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+_HYGIENE_HOME_RE = re.compile(
+    r"(?:/home/([A-Za-z0-9._-]+)/|/Users/([A-Za-z0-9._-]+)/|[A-Za-z]:\\\\Users\\\\([A-Za-z0-9._-]+)\\\\|[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)\\)"
+)
+_HYGIENE_GPL_RE = re.compile(r"GNU General Public License", re.I)
+_HYGIENE_PLACEHOLDER_USERS = {"u", "user", "runner", "yourname", "username", "example"}
+_HYGIENE_TEXT_EXTS = {
+    ".rs", ".py", ".toml", ".md", ".yml", ".yaml", ".json",
+    ".js", ".ts", ".sh", ".ps1", ".txt", ".cfg", ".ini",
+}
+_HYGIENE_SKIP_DIRS = {
+    "target", ".venv", "__pycache__", ".git", "node_modules",
+    ".pytest_cache", "dist", "build", "fixtures",
+}
+_HYGIENE_SKIP_FILES = {
+    "scripts/ci/verify_architecture_gates.py",
+    "tests/test_architecture_gates_standards.py",
+}
+
+
+def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
+    errors: list[str] = []
+    for top in ("rust", "src", "tests", "scripts", "docs", ".github"):
+        base = repo_root / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in _HYGIENE_SKIP_DIRS)
+            for fname in sorted(filenames):
+                p = Path(dirpath) / fname
+                if p.suffix.lower() not in _HYGIENE_TEXT_EXTS:
+                    continue
+                rel = p.relative_to(repo_root).as_posix()
+                if rel in _HYGIENE_SKIP_FILES:
+                    continue
+                try:
+                    txt = p.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if (
+                    "/home/" not in txt
+                    and "/Users/" not in txt
+                    and "Users\\" not in txt
+                    and "general public license" not in txt.lower()
+                ):
+                    continue
+                for ln, line in enumerate(txt.splitlines(), 1):
+                    for m in _HYGIENE_HOME_RE.finditer(line):
+                        uname = next(g for g in m.groups() if g is not None)
+                        if uname.lower() in _HYGIENE_PLACEHOLDER_USERS:
+                            continue
+                        errors.append(
+                            f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains personal home path `{m.group(0)}`"
+                        )
+                    if _HYGIENE_GPL_RE.search(line):
+                        errors.append(
+                            f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains GPL license header reference"
+                        )
+    return errors
+
+
+def check_p2_standards_ratchets(
+    repo_root: Path = REPO,
+    notices: list[str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    errors.extend(check_no_broad_allow(repo_root, notices=notices))
+    errors.extend(check_workspace_zero_unwrap(repo_root, notices=notices))
+    errors.extend(check_no_new_thread_local(repo_root, notices=notices))
+    errors.extend(check_centralized_env_config(repo_root, notices=notices))
+    errors.extend(check_no_nan_unsafe_sort(repo_root, notices=notices))
+    errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
+    errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
+    errors.extend(check_no_new_score_magic(repo_root, notices=notices))
+    errors.extend(check_public_repo_hygiene(repo_root))
     return errors
 
 
@@ -1117,11 +1853,15 @@ def main() -> int:
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 
+    notices: list[str] = []
     errors = check_p0(args.check_binary, args.binary)
     if args.phase in ("p1", "p2"):
         errors.extend(check_p1())
     if args.phase == "p2":
-        errors.extend(check_p2())
+        errors.extend(check_p2(notices=notices))
+
+    for n in notices:
+        print(n)
 
     if errors:
         print(f"ARCHITECTURE GATE ({args.phase.upper()}) FAILED ({len(errors)} violations):", file=sys.stderr)

@@ -17,5 +17,5 @@ tiny-skia = "0.12"
 ttf-parser = "0.25"
 yoke = { version = "0.8", features = ["derive"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

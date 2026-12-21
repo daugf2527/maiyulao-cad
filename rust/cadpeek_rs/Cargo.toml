@@ -24,6 +24,16 @@ tempfile = "3"
 walkdir = "3.1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+# Thresholds enforced via rust/cadpeek_rs/clippy.toml and P2 architecture ratchet gates;
+# broad clippy::all / unused_imports cleanup is tracked in #281.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [package]
 name = "maiyulao-cad"
 version = "11.7.0"
@@ -121,8 +131,8 @@ mimalloc = { version = "0.1", default-features = false, features = ["extended"] 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [profile.dev]
 debug = 0

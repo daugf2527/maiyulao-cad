@@ -19,5 +19,5 @@ xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

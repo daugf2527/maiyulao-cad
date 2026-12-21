@@ -1,0 +1,96 @@
+# Maiyulao CAD Industrial Rust Engineering Standards
+
+> **Scope**: Mandatory engineering constitution for all human contributors and AI coding agents working on `maiyulao-cad` (`rust/cadpeek_rs/` and `rust/crates/*`).
+> **Enforcement**: Rules in this document are **mechanically enforced** by `rustc` (`[workspace.lints]`), `clippy.toml`, and `<1s` static CI gates in `scripts/ci/verify_architecture_gates.py --phase p2`.
+> **Architecture Companion**: See [WORKSPACE_ARCHITECTURE.md](WORKSPACE_ARCHITECTURE.md) for the 6-layer crate dependency DAG and migration roadmap (`#260`).
+
+---
+
+## Pillar 1: Unidirectional 6-Layer Workspace DAG (分层单向依赖架构)
+
+Every crate in Layer `k` may depend **only** on crates in Layers `< k`. Upward back-edges and circular module dependencies are forbidden and progressively enforced by Cargo itself:
+
+1. **L0 — Foundations** (`cad-kernel`, `cad-plugin-api`, `cad-shx`): Pure domain-agnostic geometry, SE(3) transforms, analytic curves, unit dimensional analysis, `CanonicalScene`, `RequestContext`, plugin trait bus, SHX vector fonts. Zero `domains::` references, zero vendor class tokens (`TCH_`, `TIANZHENG`, `AECC_`), zero CJK business lexicons, zero IO in geometry primitives.
+2. **L1 — Runtime & Assets** (`cad-runtime`, `cad-standards`, `cad-enablers`, `cad-render-assets`): Tracing, typed error classification, memory budgets, curve cache, standards compliance, native AutoCAD enablers, `.ctb`/`.stb` & zero-copy font rasterization.
+3. **L2 — Unified Scene & Geometry** (`cad-scene-ir`, `cad-rich-ir`): Scale-adaptive normalized scene IR, spatial indices, planar topology, polygonal XCLIP, annotative scale evaluation, and rich presentation IR.
+4. **L3 — Parallel Consumers** (`cad-inspect`, `cad-sidecar`, `cad-render`, `cad-pdf`, `cad-tiles`, `cad-drawing`): Read-only inspection/BOM/tables, visual render/PDF/tile backends, and transactional writeback (`writeback/` is the sole `DwgWriter`/`DxfWriter` gate).
+5. **L4 — Vertical Domain Packs** (`cad-domains`): AEC, TianZheng, MCAD, titleblock/project lexicons. Consumes `NormalizedScene` read-only (`[P2-DOMAINS-NO-RAW-CADDOC]`), never imports `i_overlay` directly (`[P2-NO-DOMAIN-IOVERLAY]`), and never depends on `render`, `mcp_stdio`, or `cli`.
+6. **L5 — Thin Surface Shell** (`maiyulao-cad`: CLI / MCP / PyO3): 7 orthogonal verbs (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) routed through `command_dispatch` + `ResponseEnvelope<T>`. Lower layers (`L0..L4`) must **never** reference `mcp_stdio` (`[P2-ZERO-MCP-BACKEDGE]`).
+
+---
+
+## Pillar 2: Compiler & Panic Discipline (编译器与零生产 Panic 铁律)
+
+- **Workspace Lints Single Source of Truth**: Every workspace member inherits `[workspace.lints]` via `[lints] workspace = true` (`rust/cadpeek_rs/Cargo.toml`), enforcing `warnings = "deny"` and Clippy warnings (`dbg_macro`, `todo`, `unimplemented`).
+- **Never Blind the Compiler (`[P2-NO-BROAD-ALLOW]`)**: Adding `#![allow(clippy::all)]`, `#![allow(warnings)]`, `#![allow(unused_imports)]`, `#![allow(dead_code)]`, `#[allow(clippy::all)]`, or `#[allow(warnings)]` is strictly forbidden. Legacy files are frozen in a monotonic ratchet (`#281`).
+- **Zero Production Panics (`[P2-ZERO-PROD-UNWRAP]`, `[P2-WORKSPACE-ZERO-UNWRAP]`)**: Production code across `rust/cadpeek_rs/src/` and `rust/crates/*/src/` must never call `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()`. Handle errors explicitly with `?`, `ok_or(...)`, or deterministic fallbacks; compile static regexes without panicking or use deterministic lexers (`#279`, `#284`).
+- **NaN-Safe Total Ordering (`[P2-NO-NAN-UNSAFE-SORT]`)**: Never write `a.partial_cmp(&b).unwrap_or(Ordering::Equal)` — `NaN` violates strict weak ordering and can panic `slice::sort_by` in Rust 1.81+. Always filter `!v.is_finite()` up front and sort with `f64::total_cmp` (`#276`).
+- **No Silent Error Swallowing**: Never discard fallible `Result` values with bare `let _ = ...` when failure affects correctness, IO, or writeback integrity (`#285`). Either propagate via `?`, handle explicitly, or log/record a structured diagnostic.
+
+---
+
+## Pillar 3: Anti-God-File & Anti-God-Function Limits (反上帝文件与反上帝函数红线)
+
+Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI ratchets:
+
+- **Module Size Soft Cap**: New or refactored Rust source files must stay **`<= 1,000` LOC**. Split cohesive responsibilities into submodules rather than appending to legacy monoliths (`lib.rs <= 6,000`, `scene_ir.rs <= 2,000`).
+- **Production Function Hard Cap (`[P2-MAX-NEW-FN-LINES]`)**: Every new production function must stay **`<= 150` lines** (`too-many-lines-threshold = 150`). Structure pipelines cleanly as **input validation -> pure algorithmic stage -> structured typed output**. Legacy functions `> 150` lines are frozen in a ratchet (`#266`) and may not grow by more than `+10` lines.
+- **Parameter Count Hard Cap (`[P2-NO-NEW-TOO-MANY-ARGS]`)**: Every new function must take **`<= 5` parameters** (`too-many-arguments-threshold = 5`). Group related options into strongly typed `*Opts`, `*Request`, or `*Context` structs. Adding `#[allow(clippy::too_many_arguments)]` anywhere in production code fails CI immediately (`#266`).
+
+---
+
+## Pillar 4: Type-Driven Design, Math Rigor & Config Discipline (类型驱动与数学严谨性)
+
+- **Typed Errors Over `String`**: New internal and dispatch functions must return `Result<T, CadError>` (`[P2-TYPED-DISPATCH-ERROR]`), never `Result<_, String>`. Do not add string-prefix heuristics to `error_classify.rs` (`#263`).
+- **Typed Structs Over Raw JSON & Wide Tuples**: Return strongly typed `Serialize` structs instead of raw `serde_json::Value` (`[P2-TYPED-DOMAIN-ANALYZERS]`, `[P2-NO-JSON-SCRAPING-IN-EVAL]`, `[P2-ZERO-JSON-PATCHING]`), and never introduce 7/8-element raw tuples (`[P2-NO-RAW-78-TUPLES]`) or raw `[f64; 6]` affine arrays (`[P2-NO-RAW-MAT6]`; use `cad_kernel::KernelMat2D`).
+- **Large-Coordinate Numerical Stability**: Before computing polygon areas, shoelace sums, or cross products on world coordinates (`~1e6..1e8` geodetic CAD drawings), translate to a local origin first (reuse `cad_kernel::geom2d`) to prevent catastrophic floating-point cancellation (`#276`).
+- **Scale-Adaptive & Exact Geometry**: Never hardcode physical CAD tolerances (`1e-6`, `1e-9`, or `1 CAD unit = 1 mm`). Normalize geometric tolerances via `ScaleContext` (`#277`), use exact orientation predicates (`robust`) for planar predicates, and route boolean/area topology through deterministic integer snap rounding (`i_overlay` via `scene_ir::overlay_ops`).
+- **Deterministic Evidence Tiers Over Magic Scores (`[P2-NO-NEW-SCORE-MAGIC]`)**: Never introduce ad-hoc `score += 0.xx` floating-point accumulation (`#278`). Use explicit ordered evidence tiers and structured `matched_signals` arrays.
+- **Centralized Configuration (`[P2-CENTRALIZED-ENV-CONFIG]`)**: Never scatter `std::env::var` / `env::var_os` inside business or geometry modules (`#283`). Inject configuration explicitly via `&RuntimeConfig` / `&RequestContext`.
+- **Zero New `thread_local!` (`[P2-NO-NEW-THREAD-LOCAL]`)**: Never add new production `thread_local!` state (`#261`, preventing hidden coupling and TLS exhaustion under tight `RLIMIT_AS`). Pass explicit context parameters instead.
+
+---
+
+## Pillar 5: Invariant-Driven Testing & MIT Hygiene (不变量驱动测试与公共卫生)
+
+- **Red-First Synthetic Regression Tests**: Every bug-fix PR must include a minimal, self-contained synthetic test constructed in memory via `acadrust` (zero private/external fixture dependency) that fails before the fix and passes after.
+- **Geometric & Cross-Pipeline Invariants**: Changes touching entity extraction, transforms, or topology must verify:
+  - Cross-pipeline conservation (`inspect.bbox == render.bbox == pdf.bbox`, `measure == loops == audit`).
+  - Large-coordinate translation invariance (`+1e7` offset).
+  - Non-uniform scaling and negative-determinant mirroring.
+  - `WIPEOUT` masking, polygonal `XCLIP`, PaperSpace viewports, and large `MINSERT` grids (`400+` cells).
+  - Zero-lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`).
+- **MIT Public Repository Hygiene (`[P2-PUBLIC-REPO-HYGIENE]`)**: Never commit proprietary/customer drawings, GPL-licensed assets or headers, personal home directory paths (`/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\`), or internal workspace identifiers.
+
+---
+
+## Pillar 6: Cloud-Only Async CI & PR Review Discipline (云端异步 CI 与评审纪律)
+
+- **Local Pre-Push Checks (`< 1s` only)**: Do **not** run heavy local `cargo build` / `cargo test` / `maturin` / `pytest` loops during routine development (see [AGENTS.md](../AGENTS.md) §3). Locally run only:
+  ```bash
+  python3 scripts/ci/verify_architecture_gates.py --phase p2
+  python3 scripts/ci/sync_versions.py --check
+  ```
+- **5-Platform GitHub Actions Verification**: Push your feature branch and open a PR to execute the full Linux / Windows / macOS (`arm64` + `x86_64`) / Python+PyO3 / npm CI matrix and the `<= 24.0 MiB` stripped release binary cap.
+- **Zero Unapproved Gate Exemptions**: Never widen a ratchet ceiling or add a new allowlist entry in `scripts/ci/verify_architecture_gates.py` without explicit maintainer approval and a linked tracking issue.
+
+---
+
+## 7. Automated Standards Ratchet Table (`verify_architecture_gates.py --phase p2`)
+
+Every standards gate below locks existing debt **strictly downward** (new files must start at `0`; legacy files may only decrease until their tracking issue burns the ceiling down to `0`):
+
+| Gate ID | Enforced Rule | Frozen Baseline (on `main`) | Target | Tracking Issue |
+|---|---|---:|---:|---|
+| `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 19 files (19 hits) | 0 | `#281` |
+| `[P2-ZERO-PROD-UNWRAP]` | Zero production `.unwrap()` in `rust/cadpeek_rs/src/` | 0 | 0 | Enforced |
+| `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 10 files (36 hits; `cad-shx`/`cad-render-assets`/`cad-standards` = 0) | 0 | `#284` |
+| `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 files (3 hits) | 0 | `#261` |
+| `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` | 23 files (50 hits; incl. 11 in `layer_probe.rs`) | 0 (except config boundary) | `#283` / `#282` |
+| `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 2 files (2 hits) | 0 | `#276` |
+| `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 31 files (92 hits) | 0 (non-FFI) | `#266` |
+| `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
+| `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators across `rust/` | 3 files (12 hits) | 0 | `#278` |
+| `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |
+| `[P2-PUBLIC-REPO-HYGIENE]` | Zero personal home paths or GPL license headers in tracked sources/docs/tests | 0 | 0 | Enforced |
+| *(Related Debt)* | Silent `let _ =` Result swallowing & offline script cleanup | — | 0 | `#285` |
