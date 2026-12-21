@@ -3845,7 +3845,8 @@ fn annotate_inner(
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
-    let allow_lossy_dwg = opt_bool(args, "allow_lossy_dwg", false);
+    let allow_lossy_dwg =
+        opt_bool(args, "allow_lossy_dwg", false) || opt_bool(args, "allow_lossy", false);
     let strict_lossless = opt_bool(args, "strict_lossless", false);
     let layer = opt_str(args, "layer");
 

@@ -564,10 +564,180 @@ pub(crate) struct PreflightOutcome {
     pub write_warnings: Vec<String>,
 }
 
+fn format_dwg_lossy_refusal(
+    out_p: &Path,
+    loss_reasons: &[String],
+    dxf_omitted: usize,
+    dxf_proxy_subs: usize,
+) -> String {
+    if dxf_omitted == 0 && dxf_proxy_subs == 0 {
+        format!(
+            "writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy (or --allow-lossy-dwg) to explicitly opt into degraded DWG output.",
+            out_p.display(),
+            loss_reasons.join(", ")
+        )
+    } else {
+        let mut dxf_losses = Vec::new();
+        if dxf_omitted > 0 {
+            dxf_losses.push(format!("dxf_omitted_custom_records({dxf_omitted})"));
+        }
+        if dxf_proxy_subs > 0 {
+            dxf_losses.push(format!("dxf_proxy_format_substitutions({dxf_proxy_subs})"));
+        }
+        format!(
+            "writing '{}' as .dwg would be lossy ({}), and .dxf would also lose unsupported custom/proxy records ({}). Pass --allow-lossy (or --allow-lossy-dwg) to explicitly opt into degraded output, or keep the source drawing read-only and export visual/JSON review overlays.",
+            out_p.display(),
+            loss_reasons.join(", "),
+            dxf_losses.join(", ")
+        )
+    }
+}
+
+fn preflight_dwg_write(
+    doc: &mut CadDocument,
+    out_p: &Path,
+    opts: PreflightOptions,
+    degraded_reasons: &mut Vec<String>,
+) -> Result<(usize, usize, Vec<String>), crate::CadError> {
+    let orig_version = doc.version;
+    let needs_version_upgrade = doc.version == DxfVersion::Unknown
+        || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
+    let target_ver = if needs_version_upgrade {
+        DxfVersion::AC1027
+    } else {
+        doc.version
+    };
+    let (bad_ents, bad_objs) = inspect_dwg_write_losses(doc, target_ver);
+    let bad_ent_cnt = bad_ents.len();
+    let would_omit = bad_ent_cnt + bad_objs.len();
+    let mut loss_reasons: Vec<String> = Vec::new();
+    if needs_version_upgrade {
+        loss_reasons.push(format!(
+            "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
+        ));
+    }
+    if would_omit > 0 {
+        loss_reasons.push(format!("dwg_omitted_custom_records({would_omit})"));
+    }
+    if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
+        let dxf_probe = DxfWriter::new(doc);
+        let dxf_omitted = dxf_probe.omitted_architecture_records().len();
+        let dxf_proxy_subs = dxf_probe.proxy_format_substitutions().len();
+        let detail =
+            format_dwg_lossy_refusal(out_p, &loss_reasons, dxf_omitted, dxf_proxy_subs);
+        return Err(if opts.strict_lossless {
+            crate::CadError::lossy_write_refused(detail)
+        } else {
+            crate::CadError::lossy_dwg_write_refused(detail)
+        });
+    }
+    if needs_version_upgrade {
+        doc.version = target_ver;
+    }
+    let (omitted_cnt, warnings) = if would_omit > 0 {
+        sanitize_doc_for_dwg_write(doc)
+    } else {
+        (0, Vec::new())
+    };
+    if !loss_reasons.is_empty() {
+        degraded_reasons.extend(loss_reasons);
+    }
+    Ok((omitted_cnt, bad_ent_cnt, warnings))
+}
+
+fn preflight_dxf_write(
+    doc: &mut CadDocument,
+    out_p: &Path,
+    opts: PreflightOptions,
+    degraded_reasons: &mut Vec<String>,
+) -> Result<(usize, usize, Vec<String>), crate::CadError> {
+    let orig_version = doc.version;
+    let needs_version_upgrade = doc.version == DxfVersion::Unknown
+        || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
+    if needs_version_upgrade {
+        if opts.strict_lossless {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
+                out_p.display()
+            )));
+        }
+        doc.version = DxfVersion::AC1027;
+    }
+    let writer = DxfWriter::new(doc);
+    let omissions = writer.omitted_architecture_records();
+    let proxy_subs = writer.proxy_format_substitutions();
+    let omitted_count = omissions.len();
+    if (omitted_count > 0 || !proxy_subs.is_empty())
+        && (opts.strict_lossless || !opts.allow_lossy_dwg)
+    {
+        let mut loss_reasons = Vec::new();
+        if omitted_count > 0 {
+            loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
+        }
+        if !proxy_subs.is_empty() {
+            loss_reasons.push(format!(
+                "dxf_proxy_format_substitutions({})",
+                proxy_subs.len()
+            ));
+        }
+        let sample: Vec<String> = omissions
+            .iter()
+            .chain(proxy_subs.iter())
+            .take(3)
+            .map(|om| format!("{}({})", om.name, om.handle))
+            .collect();
+        let sample_suffix = if sample.is_empty() {
+            String::new()
+        } else {
+            format!(" [e.g. {}]", sample.join(", "))
+        };
+        let guidance = if opts.strict_lossless {
+            ""
+        } else {
+            " Pass --allow-lossy (or --allow-lossy-dwg) to explicitly opt into degraded DXF output, or keep the source drawing read-only and export review overlays."
+        };
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "writing '{}' as .dxf would lose unsupported custom/proxy records ({}){}.{}",
+            out_p.display(),
+            loss_reasons.join(", "),
+            sample_suffix,
+            guidance
+        )));
+    }
+    let mut warnings: Vec<String> = omissions
+        .iter()
+        .take(20)
+        .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
+        .collect();
+    if omitted_count > 20 {
+        warnings.push(format!(
+            "... and {} more omitted architecture/custom record(s)",
+            omitted_count - 20
+        ));
+    }
+    if !proxy_subs.is_empty() {
+        degraded_reasons.push(format!(
+            "dxf_proxy_format_substitutions({})",
+            proxy_subs.len()
+        ));
+        warnings.extend(proxy_subs.iter().take(20).map(|om| {
+            format!(
+                "Substituted {} (handle {}): {}",
+                om.name, om.handle, om.reason
+            )
+        }));
+    }
+    let omitted_entities = omissions
+        .iter()
+        .filter(|om| doc.get_entity(om.handle).is_some())
+        .count();
+    Ok((omitted_count, omitted_entities, warnings))
+}
+
 /// Centralized pre-write flight check shared by native CAD writers.
 /// Handles legacy version upgrade detection, DWG non-encodable record sanitization,
 /// `DwgWriter::write_diagnostics`, `DxfWriter::omitted_architecture_records` /
-/// `proxy_format_substitutions`, and pre-write `--strict-lossless` / `--allow-lossy-dwg` refusal.
+/// `proxy_format_substitutions`, and unified `--strict-lossless` / `--allow-lossy` refusal.
 pub(crate) fn prepare_document_for_write(
     doc: &mut CadDocument,
     out_p: &Path,
@@ -575,110 +745,10 @@ pub(crate) fn prepare_document_for_write(
     degraded_reasons: &mut Vec<String>,
 ) -> Result<PreflightOutcome, crate::CadError> {
     let orig_version = doc.version;
-    let needs_version_upgrade = doc.version == DxfVersion::Unknown
-        || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
-
     let (omitted_arch_records, omitted_entities_count, mut write_warnings) = if opts.is_dwg_out {
-        let target_ver = if needs_version_upgrade {
-            DxfVersion::AC1027
-        } else {
-            doc.version
-        };
-        let (bad_ents, bad_objs) = inspect_dwg_write_losses(doc, target_ver);
-        let bad_ent_cnt = bad_ents.len();
-        let would_omit = bad_ent_cnt + bad_objs.len();
-        let mut loss_reasons: Vec<String> = Vec::new();
-        if needs_version_upgrade {
-            loss_reasons.push(format!(
-                "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
-            ));
-        }
-        if would_omit > 0 {
-            loss_reasons.push(format!("dwg_omitted_custom_records({would_omit})"));
-        }
-        if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
-            let detail = format!(
-                "writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
-                out_p.display(),
-                loss_reasons.join(", ")
-            );
-            return Err(if opts.strict_lossless {
-                crate::CadError::lossy_write_refused(detail)
-            } else {
-                crate::CadError::lossy_dwg_write_refused(detail)
-            });
-        }
-        if needs_version_upgrade {
-            doc.version = target_ver;
-        }
-        let (omitted_cnt, warnings) = if would_omit > 0 {
-            sanitize_doc_for_dwg_write(doc)
-        } else {
-            (0, Vec::new())
-        };
-        if !loss_reasons.is_empty() {
-            degraded_reasons.extend(loss_reasons);
-        }
-        (omitted_cnt, bad_ent_cnt, warnings)
+        preflight_dwg_write(doc, out_p, opts, degraded_reasons)?
     } else {
-        if needs_version_upgrade {
-            if opts.strict_lossless {
-                return Err(crate::CadError::lossy_write_refused(format!(
-                    "writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
-                    out_p.display()
-                )));
-            }
-            doc.version = DxfVersion::AC1027;
-        }
-        let writer = DxfWriter::new(doc);
-        let omissions = writer.omitted_architecture_records();
-        let proxy_subs = writer.proxy_format_substitutions();
-        let omitted_count = omissions.len();
-        if opts.strict_lossless && (omitted_count > 0 || !proxy_subs.is_empty()) {
-            let mut loss_reasons = Vec::new();
-            if omitted_count > 0 {
-                loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
-            }
-            if !proxy_subs.is_empty() {
-                loss_reasons.push(format!(
-                    "dxf_proxy_format_substitutions({})",
-                    proxy_subs.len()
-                ));
-            }
-            return Err(crate::CadError::lossy_write_refused(format!(
-                "writing '{}' as .dxf would be lossy ({}).",
-                out_p.display(),
-                loss_reasons.join(", ")
-            )));
-        }
-        let mut warnings: Vec<String> = omissions
-            .iter()
-            .take(20)
-            .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
-            .collect();
-        if omitted_count > 20 {
-            warnings.push(format!(
-                "... and {} more omitted architecture/custom record(s)",
-                omitted_count - 20
-            ));
-        }
-        if !proxy_subs.is_empty() {
-            degraded_reasons.push(format!(
-                "dxf_proxy_format_substitutions({})",
-                proxy_subs.len()
-            ));
-            warnings.extend(proxy_subs.iter().take(20).map(|om| {
-                format!(
-                    "Substituted {} (handle {}): {}",
-                    om.name, om.handle, om.reason
-                )
-            }));
-        }
-        let omitted_entities = omissions
-            .iter()
-            .filter(|om| doc.get_entity(om.handle).is_some())
-            .count();
-        (omitted_count, omitted_entities, warnings)
+        preflight_dxf_write(doc, out_p, opts, degraded_reasons)?
     };
 
     if !opts.is_dwg_out && doc.version != orig_version {
@@ -715,4 +785,130 @@ pub(crate) fn prepare_document_for_write(
         omitted_entities_count,
         write_warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::classes::arch::ArchObject;
+    use std::path::Path;
+
+    fn doc_with_unsupported_arch_object() -> CadDocument {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        let arch = ArchObject::new("AEC_WALL_STYLE", Handle::new(0x900), Handle::new(0x0C));
+        doc.objects.insert(arch.handle, ObjectType::Arch(arch));
+        doc
+    }
+
+    #[test]
+    fn preflight_default_dxf_refuses_omitted_custom_records_and_allows_explicit_opt_in() {
+        let mut doc = doc_with_unsupported_arch_object();
+        let mut degraded = Vec::new();
+        let err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out.dxf"),
+            PreflightOptions {
+                is_dwg_out: false,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: false,
+                strict_lossless: false,
+            },
+            &mut degraded,
+        )
+        .expect_err("default DXF write must refuse silent omission of custom/proxy records");
+        let msg = err.to_string();
+        assert!(matches!(err, crate::CadError::LossyWriteRefused(_)), "{msg}");
+        assert!(msg.contains("dxf_omitted_custom_records(1)"), "{msg}");
+        assert!(msg.contains("--allow-lossy"), "{msg}");
+
+        // Explicit opt-in succeeds and reports exact loss details.
+        let mut degraded_opt = Vec::new();
+        let outcome = prepare_document_for_write(
+            &mut doc,
+            Path::new("out.dxf"),
+            PreflightOptions {
+                is_dwg_out: false,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: true,
+                strict_lossless: false,
+            },
+            &mut degraded_opt,
+        )
+        .expect("explicit --allow-lossy opt-in must permit degraded DXF output");
+        assert_eq!(outcome.omitted_arch_records, 1);
+        assert!(degraded_opt
+            .iter()
+            .any(|r| r == "dxf_omitted_custom_records(1)"));
+        assert!(outcome
+            .write_warnings
+            .iter()
+            .any(|w| w.contains("AEC_WALL_STYLE")));
+
+        // strict_lossless always refuses even if allow_lossy_dwg is true.
+        let mut degraded_strict = Vec::new();
+        let strict_err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out.dxf"),
+            PreflightOptions {
+                is_dwg_out: false,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: true,
+                strict_lossless: true,
+            },
+            &mut degraded_strict,
+        )
+        .expect_err("strict_lossless must refuse DXF omissions");
+        assert!(matches!(strict_err, crate::CadError::LossyWriteRefused(_)));
+    }
+
+    #[test]
+    fn preflight_dwg_refusal_does_not_recommend_dxf_when_dxf_also_loses_records() {
+        let mut doc = doc_with_unsupported_arch_object();
+        let mut degraded = Vec::new();
+        let err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: false,
+                strict_lossless: false,
+            },
+            &mut degraded,
+        )
+        .expect_err("default DWG write must refuse unsupported arch records");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, crate::CadError::LossyDwgWriteRefused(_)),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("Write to a .dxf output path instead"),
+            "must not mislead user to save as DXF when DXF also drops records: {msg}"
+        );
+        assert!(msg.contains("dxf_omitted_custom_records(1)"), "{msg}");
+    }
+
+    #[test]
+    fn preflight_dwg_refusal_still_recommends_dxf_when_dxf_is_lossless() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1018);
+        let mut degraded = Vec::new();
+        let err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: true,
+                allow_lossy_dwg: false,
+                strict_lossless: false,
+            },
+            &mut degraded,
+        )
+        .expect_err("AC1018 DWG with non-ASCII additions requires version upgrade");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Write to a .dxf output path instead (recommended)"),
+            "clean DXF path should remain recommended: {msg}"
+        );
+    }
 }

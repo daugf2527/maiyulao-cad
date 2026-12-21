@@ -1,8 +1,7 @@
 //! Non-blocking admission estimates for both transient work (`Reservation`) and
 //! reference-counted shared objects (`Lease`, released only when the last `Arc` drops).
 //! Third-party allocations still need OS isolation for a hard bound.
-use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Mutex, OnceLock};
 
 use crate::error_classify::CadError;
@@ -10,6 +9,7 @@ use crate::error_classify::CadError;
 const MIB: usize = 1 << 20;
 static TOTAL_RESERVED: AtomicUsize = AtomicUsize::new(0);
 static SHARED_LIVE: AtomicUsize = AtomicUsize::new(0);
+static EVICTING_CACHES: AtomicBool = AtomicBool::new(false);
 static CACHE_EVICTION_HOOKS: OnceLock<Mutex<Vec<fn()>>> = OnceLock::new();
 
 /// Register a process-global idle-cache eviction callback invoked when working-set budget is
@@ -32,22 +32,9 @@ pub fn working_set_budget_bytes() -> usize {
     crate::runtime_config::RuntimeConfig::from_env().working_set_bytes()
 }
 
-thread_local! {
-    static EVICTING_CACHES: Cell<bool> = const { Cell::new(false) };
-    static TEST_LIMIT_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
 #[doc(hidden)]
 pub fn with_test_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<usize>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_LIMIT_OVERRIDE.with(|c| c.set(self.0));
-        }
-    }
-    let prev = TEST_LIMIT_OVERRIDE.with(|c| c.replace(Some(limit)));
-    let _reset = Reset(prev);
-    f()
+    cad_kernel::request_ctx::with_memory_limit_override(limit, f)
 }
 
 #[derive(Debug)]
@@ -150,18 +137,13 @@ fn evict_idle_caches_once() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            EVICTING_CACHES.with(|flag| flag.set(false));
+            EVICTING_CACHES.store(false, Release);
         }
     }
-    let entered = EVICTING_CACHES.with(|flag| {
-        if flag.get() {
-            false
-        } else {
-            flag.set(true);
-            true
-        }
-    });
-    if !entered {
+    if EVICTING_CACHES
+        .compare_exchange(false, true, AcqRel, Acquire)
+        .is_err()
+    {
         return;
     }
     let _reset = Reset;
@@ -247,7 +229,7 @@ pub fn configured_limit() -> usize {
 
 /// The configured budget, tightened on Linux by RLIMIT_AS, the cgroup limit and MemAvailable.
 pub fn effective_limit() -> usize {
-    if let Some(override_limit) = TEST_LIMIT_OVERRIDE.with(|c| c.get()) {
+    if let Some(override_limit) = cad_kernel::request_ctx::memory_limit_override() {
         return override_limit;
     }
     let limit = configured_limit();

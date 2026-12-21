@@ -85,7 +85,7 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-BROAD-ALLOW]` | Forbid `#![allow(clippy::all\|warnings\|unused_imports\|dead_code)]` & `#[allow(clippy::all\|warnings)]` | 0 | 0 | Enforced (`#281` closed) |
 | `[P2-ZERO-PROD-UNWRAP]` | Zero production `.unwrap()` in `rust/cadpeek_rs/src/` | 0 | 0 | Enforced |
 | `[P2-WORKSPACE-ZERO-UNWRAP]` | Zero prod `.unwrap()`/`.expect()`/`panic!`/`todo!`/`unimplemented!` across `rust/crates/*/src/` | 0 | 0 | Enforced (`#284` closed) |
-| `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 blocks (8 statics, 4 non-trivial; tracked for explicit `RequestContext`) | 0 | `#261` |
+| `[P2-NO-NEW-THREAD-LOCAL]` | Zero production `thread_local!` across `rust/` (explicit `RequestContext` + `ScopedThreadSlot`, zero glibc TLS destructors) | 0 | 0 | Enforced (`#261` closed) |
 | `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` (`L1..L5` typed `RuntimeConfig`, no pass-throughs) | 3 L0/sidecar boundary files (5 hits) | 0 (`L1..L5` = 0) | `#283` |
 | `[P2-NO-PROD-CAD-REVIEW-ENV]` | Zero `CAD_REVIEW_*` offline review env vars in non-test production code | 0 | 0 | Enforced (`#282`) |
 | `[P2-NO-SILENT-IO-SWALLOW]` | Zero silent `let _ =` filesystem/writeback/header-read/doc-insert swallows (`+ clippy::let_underscore_must_use`) | 0 | 0 | Enforced (`#285`) |

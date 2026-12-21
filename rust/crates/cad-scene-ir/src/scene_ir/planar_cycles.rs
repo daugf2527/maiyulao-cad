@@ -141,6 +141,18 @@ pub fn local_roundoff(tol: f64) -> f64 {
     tol * 1e6 * (512.0 * f64::EPSILON)
 }
 
+#[inline]
+fn check_noding_cancelled(
+    flag: Option<&cad_kernel::request_ctx::CancelFlag>,
+    tripped: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+        tripped.store(true, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Node local segments with scale-relative tolerances and robust orientation tests.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn node_open_segments_local_with_limits(
@@ -363,15 +375,19 @@ pub(super) fn node_open_segments_local_with_limits(
         let cap = usize::try_from(eff_max_pair_checks).unwrap_or(usize::MAX).saturating_add(1);
         pair_candidates(i).filter(|&j| j > i).take(cap).count() as u64
     };
+    let cancel_flag = cad_kernel::request_ctx::current_request();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
     let gather = |(i, sp): (usize, &mut Vec<f64>)| -> Result<(), String> {
+        if check_noding_cancelled(cancel_flag.as_ref(), &cancelled) { return Err("cancelled".to_string()); }
         if seg_lens[i] <= min_seg { return Ok(()); }
-        let mut checks = 0;
+        let mut checks = 0u64;
         for j in pair_candidates(i) {
             if j > i {
                 checks += 1;
-                if checks > eff_max_pair_checks {
-                    break;
+                if checks.is_multiple_of(256) && check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
+                    return Err("cancelled".to_string());
                 }
+                if checks > eff_max_pair_checks { break; }
             }
             check_pair(i, j, sp);
         }
@@ -413,6 +429,9 @@ pub(super) fn node_open_segments_local_with_limits(
             "pairs" => pairs.into_inner());
     }
     if collected.is_err() {
+        if cancelled.load(Ordering::Relaxed) || check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
+            return (Vec::new(), Some("cancelled".to_string()));
+        }
         // Which budget a worker hit first depends on scheduling. Decide from the
         // input instead: gather's pair count never exceeds this capped sum, so a
         // sum over the budget means the pair budget overflowed (it wins when both
@@ -1376,6 +1395,9 @@ pub(super) fn extract_cycles_from_open_segments_local_with_limits(
     let mut raw_faces: Vec<RawPlanarFace> = Vec::new();
 
     for start_he in 0..num_he {
+        if start_he.is_multiple_of(512) && cad_kernel::request_ctx::request_cancelled() {
+            return (Vec::new(), false, Some("cancelled".to_string()));
+        }
         if next_he[start_he] == usize::MAX {
             continue;
         }
@@ -1722,6 +1744,9 @@ pub fn snap_open_segments_with_tol_local(
     let conn_tol = (gap_tol * 0.05).max(eps_len);
     let mut connected = vec![false; n * 2];
     for (ei, &p) in eps.iter().enumerate() {
+        if ei.is_multiple_of(256) && cad_kernel::request_ctx::request_cancelled() {
+            return (segments.to_vec(), 0, Some("cancelled".to_string()));
+        }
         snap_steps += 1;
         if snap_steps > step_budget {
             return (

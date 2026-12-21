@@ -6,6 +6,11 @@ use std::sync::OnceLock;
 /// Deterministic work-unit conversion per configured virtual millisecond (`0` `Instant::now()`).
 pub(super) const WORK_UNITS_PER_MS: u64 = 2_000;
 
+/// Default deterministic safety ceiling across containment nesting and overlay work (`#272`).
+/// High enough that normal drawings (up to ~10k loops) run at full fidelity in parallel,
+/// while 30k+ dense overlapping loop drawings degrade cleanly instead of hanging 90–120s+.
+pub(super) const DEFAULT_LOOP_WORK_BUDGET: u64 = 16_000_000;
+
 pub(super) fn has_custom_loop_budget() -> bool {
     let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
     cfg.loop_work_budget.is_some()
@@ -13,19 +18,22 @@ pub(super) fn has_custom_loop_budget() -> bool {
         || cfg.loop_max_contours.is_some()
 }
 
-/// Deterministic per-file closed-loop construction budget (Issue `#34`).
+/// Deterministic per-file closed-loop construction budget (Issue `#34`, `#272`).
 ///
 /// Never calls `Instant::now()` so results remain 100% deterministic across runs and platforms:
 /// - `MAIYULAO_CAD_LOOP_WORK_BUDGET` / `CADPEEK_LOOP_WORK_BUDGET`: direct work-unit cap.
 /// - `MAIYULAO_CAD_LOOP_BUDGET_MS` / `CADPEEK_LOOP_BUDGET_MS`: deterministic `ms * WORK_UNITS_PER_MS` cap.
 /// - `MAIYULAO_CAD_LOOP_MAX_CONTOURS` / `CADPEEK_LOOP_MAX_CONTOURS`: max closed-contour cap.
-/// - Unset (default): unlimited cumulative work budget so normal corpus drawings run at full fidelity.
+/// - Unset (default): applies [`DEFAULT_LOOP_WORK_BUDGET`] as a safety guard while preserving
+///   parallel component evaluation and periodic cooperative cancellation checks.
 pub(super) struct LoopWorkBudget {
+    custom_active: bool,
     budget_ms: Option<u64>,
     work_limit: Option<u64>,
     max_contours: Option<usize>,
     used: AtomicU64,
     exceeded: AtomicBool,
+    cancelled: AtomicBool,
     first_stage: OnceLock<&'static str>,
 }
 
@@ -40,19 +48,23 @@ impl LoopWorkBudget {
         let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
         let budget_ms = cfg.loop_budget_ms;
         let explicit_work = cfg.loop_work_budget;
+        let max_contours = cfg.loop_max_contours;
+        let custom_active =
+            explicit_work.is_some() || budget_ms.is_some() || max_contours.is_some();
         let work_limit = match (explicit_work, budget_ms) {
             (Some(w), Some(ms)) => Some(w.min(ms.saturating_mul(WORK_UNITS_PER_MS))),
             (Some(w), None) => Some(w),
             (None, Some(ms)) => Some(ms.saturating_mul(WORK_UNITS_PER_MS)),
-            (None, None) => None,
+            (None, None) => Some(DEFAULT_LOOP_WORK_BUDGET),
         };
-        let max_contours = cfg.loop_max_contours;
         let budget = Self {
+            custom_active,
             budget_ms,
             work_limit,
             max_contours,
             used: AtomicU64::new(0),
             exceeded: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             first_stage: OnceLock::new(),
         };
         if work_limit == Some(0) || max_contours == Some(0) {
@@ -63,12 +75,22 @@ impl LoopWorkBudget {
 
     #[inline]
     pub(super) fn is_active(&self) -> bool {
-        self.work_limit.is_some() || self.max_contours.is_some()
+        self.custom_active
     }
 
     #[inline]
     pub(super) fn is_exceeded(&self) -> bool {
         self.exceeded.load(Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn mark_cancelled(&self) {
+        self.cancelled.store(true, Relaxed);
     }
 
     #[inline]
@@ -93,7 +115,7 @@ impl LoopWorkBudget {
     #[inline]
     pub(super) fn remaining_work(&self) -> Option<u64> {
         let limit = self.work_limit?;
-        if self.is_exceeded() {
+        if self.is_exceeded() || self.is_cancelled() {
             return Some(0);
         }
         Some(limit.saturating_sub(self.used.load(Relaxed)))
@@ -105,10 +127,17 @@ impl LoopWorkBudget {
     }
 
     pub(super) fn charge_work(&self, units: u64, stage: &'static str) -> bool {
-        if self.is_exceeded() {
+        if self.is_exceeded() || self.is_cancelled() {
             return false;
         }
         let before = self.used.fetch_add(units, Relaxed);
+        let after = before.saturating_add(units);
+        if (units >= 256 || (before >> 8) != (after >> 8))
+            && cad_kernel::request_ctx::request_cancelled()
+        {
+            self.mark_cancelled();
+            return false;
+        }
         if let Some(limit) = self.work_limit {
             if before > limit || units > limit.saturating_sub(before) {
                 self.trip(stage);
@@ -119,7 +148,11 @@ impl LoopWorkBudget {
     }
 
     pub(super) fn check_contour_count(&self, count: usize, stage: &'static str) -> bool {
-        if self.is_exceeded() {
+        if self.is_exceeded() || self.is_cancelled() {
+            return false;
+        }
+        if cad_kernel::request_ctx::request_cancelled() {
+            self.mark_cancelled();
             return false;
         }
         if let Some(max_c) = self.max_contours {
@@ -132,7 +165,7 @@ impl LoopWorkBudget {
     }
 
     pub(super) fn format_exceeded_reason(&self) -> Option<String> {
-        if !self.is_exceeded() {
+        if !self.is_exceeded() || self.is_cancelled() {
             return None;
         }
         let stage = self.first_stage.get().copied().unwrap_or("loop_solver");

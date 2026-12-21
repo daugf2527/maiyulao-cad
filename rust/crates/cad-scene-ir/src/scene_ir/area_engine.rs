@@ -527,6 +527,12 @@ pub(super) fn compute_strict_containment_depths_budgeted(
     let mut tested = 0usize;
     let mut visits = 0usize;
     for (rank, &i) in order.iter().enumerate() {
+        if rank.is_multiple_of(128) && cad_kernel::request_ctx::request_cancelled() {
+            if let Some(lb) = loop_budget {
+                lb.mark_cancelled();
+            }
+            return None;
+        }
         if rank > 0 && rank % 10000 == 0 {
             crate::cad_trace!("area.nesting_progress", "done" => rank, "total" => k,
                 "visits" => visits, "candidates" => candidates, "tested" => tested);
@@ -563,6 +569,12 @@ pub(super) fn compute_strict_containment_depths_budgeted(
         }
         for &j in &cands {
             tested += 1;
+            if tested.is_multiple_of(32) && cad_kernel::request_ctx::request_cancelled() {
+                if let Some(lb) = loop_budget {
+                    lb.mark_cancelled();
+                }
+                return None;
+            }
             if let Some(lb) = loop_budget {
                 let test_cost = if nodes[j].is_axis_aligned_rect {
                     4
@@ -2754,7 +2766,11 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 trace_overlay_calls += entries.len();
                 let evaluate = |(key, indices): (String, Vec<usize>)| {
-                    if overlay_budget.loop_work.is_exceeded() {
+                    if overlay_budget.loop_work.is_exceeded()
+                        || overlay_budget.loop_work.is_cancelled()
+                        || cad_kernel::request_ctx::request_cancelled()
+                    {
+                        overlay_budget.loop_work.mark_cancelled();
                         return (key, 0.0, true, false, false);
                     }
                     let mut error = OverlayError::default();
@@ -2790,7 +2806,13 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         if incomplete {
             any_incomplete = true;
             any_area_degraded = true;
-            if let Some(lb_reason) = overlay_budget.loop_work.format_exceeded_reason() {
+            if overlay_budget.loop_work.is_cancelled()
+                || cad_kernel::request_ctx::request_cancelled()
+            {
+                if !degraded_reasons.iter().any(|r| r == "cancelled") {
+                    degraded_reasons.push("cancelled".into());
+                }
+            } else if let Some(lb_reason) = overlay_budget.loop_work.format_exceeded_reason() {
                 if !degraded_reasons.contains(&lb_reason) {
                     degraded_reasons.push(lb_reason);
                 }
@@ -2807,7 +2829,14 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         // Publish the same representatives as the overlay. Split contours
         // must agree on intrinsic holes too, not just on the outer boundary.
         let mut published: FxHashMap<(usize, usize), (usize, usize)> = FxHashMap::default();
-        for mut rl in raw_loops {
+        for (rl_idx, mut rl) in raw_loops.into_iter().enumerate() {
+            if rl_idx.is_multiple_of(256)
+                && (overlay_budget.loop_work.is_cancelled()
+                    || cad_kernel::request_ctx::request_cancelled())
+            {
+                overlay_budget.loop_work.mark_cancelled();
+                break;
+            }
             let outer = rl.inputs.start;
             #[cfg(any(test, feature = "test-probes"))]
             rl.origins.area_inputs.extend(rl.inputs.clone().map(|i| (traces.len() - 1, i)));

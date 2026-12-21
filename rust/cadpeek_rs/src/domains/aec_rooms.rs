@@ -400,8 +400,16 @@ fn extract_planar_minimal_faces(
     segs_world: &[([f64; 2], [f64; 2], bool)],
     snap_tol: f64,
     min_seg_len: f64,
-) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
-    crate::scene_ir::extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len)
+) -> Result<(Vec<(Vec<[f64; 2]>, usize)>, Option<String>), String> {
+    let (faces, abort) =
+        crate::scene_ir::extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len);
+    if abort
+        .as_deref()
+        .is_some_and(|r| r == "cancelled" || r.starts_with("Cancelled:"))
+    {
+        crate::cache_version::check_cancelled()?;
+    }
+    Ok((faces, abort))
 }
 
 fn format_room_axis_location(
@@ -1696,7 +1704,12 @@ fn extract_rooms_on_layers_with_budget(
                 }
                 false
             };
-        for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in short_pair_cands {
+        for (sc_idx, (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off)) in
+            short_pair_cands.into_iter().enumerate()
+        {
+            if sc_idx.is_multiple_of(256) {
+                crate::cache_version::check_cancelled()?;
+            }
             if is_comb_hatch[i] || is_comb_hatch[j] || pair_below_heavy_pen_cutoff(heavy_pair_min_lw, &cand_segs[i], &cand_segs[j]) { continue; }
             if let Some(ref allowed) = allowed_geo_wall_layers {
                 if !allowed.contains(&cand_segs[i].layer.to_ascii_lowercase()) {
@@ -2696,7 +2709,7 @@ fn extract_rooms_on_layers_with_budget(
         }
         let col_graph: Vec<([f64; 2], [f64; 2], bool)> =
             col_segs.iter().map(|&(a, b)| (a, b, false)).collect();
-        let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len);
+        let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len)?;
         if let Some(reason) = col_abort {
             degradation.push(format!("virtual_rooms_column_faces_aborted({reason})"));
         }
@@ -2727,7 +2740,7 @@ fn extract_rooms_on_layers_with_budget(
             .map(|(a, b)| (a, b, false))
             .collect();
         let (unconf_faces, unconf_abort) =
-            extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len);
+            extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len)?;
         if let Some(reason) = unconf_abort {
             degradation.push(format!("virtual_rooms_island_faces_aborted({reason})"));
         }
@@ -2784,7 +2797,7 @@ fn extract_rooms_on_layers_with_budget(
         ));
     }
 
-    let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
+    let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len)?;
     if let Some(reason) = face_abort {
         degradation.push(format!("virtual_rooms_face_extraction_aborted({reason})"));
     }
@@ -2890,6 +2903,9 @@ fn extract_rooms_on_layers_with_budget(
     }
     let mut direct_children: Vec<Vec<usize>> = vec![Vec::new(); nf];
     'tr_loop: for c in 0..nf {
+        if c.is_multiple_of(256) {
+            crate::cache_version::check_cancelled()?;
+        }
         if ancestors[c].is_empty() {
             continue;
         }

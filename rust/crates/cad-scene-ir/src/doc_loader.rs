@@ -1839,10 +1839,12 @@ struct RequestIdentity {
     children: Option<crate::fidelity_ext::XrefChildSnapshot>,
 }
 
-thread_local! {
-    static REQUEST_SNAPSHOT: std::cell::RefCell<Option<RequestSnapshot>> = const { std::cell::RefCell::new(None) };
-    static ACTIVE_DOC_SCENES: std::cell::RefCell<Option<(usize, HashMap<String, Arc<scene_ir::NormalizedScene>>)>> = const { std::cell::RefCell::new(None) };
-}
+type DocSceneScopeEntry = (usize, HashMap<String, Arc<scene_ir::NormalizedScene>>);
+
+static REQUEST_SNAPSHOT: cad_kernel::request_ctx::ScopedThreadSlot<RequestSnapshot> =
+    cad_kernel::request_ctx::ScopedThreadSlot::new();
+static ACTIVE_DOC_SCENES: cad_kernel::request_ctx::ScopedThreadSlot<DocSceneScopeEntry> =
+    cad_kernel::request_ctx::ScopedThreadSlot::new();
 
 /// Reuse one host document during synchronous layout selection, query, measurement and
 /// result enrichment. XREFs and other requests retain normal LRU semantics.
@@ -1876,7 +1878,7 @@ fn with_request_scope<T>(
     struct Restore(Option<RequestSnapshot>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            REQUEST_SNAPSHOT.replace(self.0.take());
+            let _ = REQUEST_SNAPSHOT.replace(self.0.take());
         }
     }
     let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
@@ -1898,14 +1900,14 @@ fn with_request_scope<T>(
 pub fn with_doc_scene_scope<T>(doc: &CadDocument, run: impl FnOnce() -> T) -> T {
     let doc_ptr = std::ptr::from_ref(doc) as usize;
     let already_active = ACTIVE_DOC_SCENES
-        .with_borrow(|slot| slot.as_ref().is_some_and(|(p, _)| *p == doc_ptr));
+        .with(|slot| slot.is_some_and(|(p, _)| *p == doc_ptr));
     if already_active {
         return run();
     }
-    struct Restore(Option<(usize, HashMap<String, Arc<scene_ir::NormalizedScene>>)>);
+    struct Restore(Option<DocSceneScopeEntry>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ACTIVE_DOC_SCENES.replace(self.0.take());
+            let _ = ACTIVE_DOC_SCENES.replace(self.0.take());
         }
     }
     let _restore = Restore(ACTIVE_DOC_SCENES.replace(Some((doc_ptr, HashMap::new()))));
@@ -1921,8 +1923,8 @@ pub fn record_request_identity(
     doc_id: &str,
     legacy_v1: Option<&str>,
 ) -> Result<(), CadError> {
-    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
-        let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) else {
+    REQUEST_SNAPSHOT.with_mut(|slot| {
+        let Some(snapshot) = slot.filter(|s| s.path == path_str) else {
             return Ok(());
         };
         match &snapshot.identity {
@@ -1944,8 +1946,8 @@ pub fn record_request_identity(
 
 /// The `(doc_id, legacy_v1)` recorded for `path_str` in the current request, if any.
 pub fn request_identity(path_str: &str) -> Option<(String, Option<String>)> {
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        let identity = slot.as_ref().filter(|s| s.path == path_str)?.identity.as_ref()?;
+    REQUEST_SNAPSHOT.with(|slot| {
+        let identity = slot.filter(|s| s.path == path_str)?.identity.as_ref()?;
         Some((identity.doc_id.to_string(), identity.legacy_v1.as_deref().map(str::to_owned)))
     })
 }
@@ -1983,9 +1985,8 @@ fn recorded_identity_with_children(
     path_str: &str,
     children: &crate::fidelity_ext::XrefChildSnapshot,
 ) -> Result<Option<(String, Option<String>)>, CadError> {
-    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+    REQUEST_SNAPSHOT.with_mut(|slot| {
         let Some(identity) = slot
-            .as_mut()
             .filter(|s| s.path == path_str)
             .and_then(|s| s.identity.as_mut())
         else {
@@ -2001,9 +2002,8 @@ fn recorded_identity_with_children(
 /// The host `CachedCadDoc` already loaded and version-verified in the current
 /// `with_request_snapshot` scope, borrowed without re-hashing the file on disk.
 pub fn request_loaded_doc(path_str: &str) -> Option<Arc<CachedCadDoc>> {
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|s| s.path == path_str)
+    REQUEST_SNAPSHOT.with(|slot| {
+        slot.filter(|s| s.path == path_str)
             .and_then(|s| s.loaded.as_ref().map(|(doc, _)| Arc::clone(doc)))
     })
 }
@@ -2012,19 +2012,18 @@ pub fn request_loaded_doc(path_str: &str) -> Option<Arc<CachedCadDoc>> {
 /// like `load_versioned_doc`), else the version its scope was opened with by
 /// `with_request_version`; `None` outside a request or before the host is loaded.
 pub fn request_host_version(path_str: &str) -> Option<FileVersion> {
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        let snapshot = slot.as_ref().filter(|s| s.path == path_str)?;
+    REQUEST_SNAPSHOT.with(|slot| {
+        let snapshot = slot.filter(|s| s.path == path_str)?;
         snapshot.loaded.as_ref().map(|(_, version)| *version).or(snapshot.version)
     })
 }
 
-/// Whether the current request is for `path_str` (exact path string, like
+/// Whether the current request is for `path_str` (exact path string match, like
 /// `load_versioned_doc`) and has not recorded its identity yet. Outside a request nothing
 /// reads the identity, so callers skip deriving it.
 pub fn request_identity_pending(path_str: &str) -> bool {
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|s| s.path == path_str && s.identity.is_none())
+    REQUEST_SNAPSHOT.with(|slot| {
+        slot.is_some_and(|s| s.path == path_str && s.identity.is_none())
     })
 }
 
@@ -2058,9 +2057,8 @@ pub fn request_cached_inspect_any<T: Send + Sync + 'static>(
         key.auto_rotate,
         key.include_occluded,
     );
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|s| s.path == path_str)
+    REQUEST_SNAPSHOT.with(|slot| {
+        slot.filter(|s| s.path == path_str)
             .and_then(|s| s.inspect_cache.get(&map_key))
             .and_then(|entry| Arc::downcast::<T>(Arc::clone(entry)).ok())
     })
@@ -2086,8 +2084,8 @@ pub fn record_request_inspect_any<T: Send + Sync + 'static>(
     );
     let erased: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(inspect) as Arc<dyn std::any::Any + Send + Sync>;
-    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
-        if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
+    REQUEST_SNAPSHOT.with_mut(|slot| {
+        if let Some(snapshot) = slot.filter(|s| s.path == path_str) {
             snapshot.inspect_cache.insert(req_key, Arc::clone(&erased));
             snapshot.inspect_cache.insert(active_key, erased);
         }
@@ -2102,9 +2100,8 @@ pub fn request_cached_scene(
     auto_rotate: bool,
 ) -> Option<Arc<scene_ir::NormalizedScene>> {
     let key = (normalize_request_layout_key(layout), auto_rotate);
-    REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|s| s.path == path_str)
+    REQUEST_SNAPSHOT.with(|slot| {
+        slot.filter(|s| s.path == path_str)
             .and_then(|s| s.scene_cache.get(&key).map(Arc::clone))
     })
 }
@@ -2119,8 +2116,8 @@ pub fn record_request_scene(
 ) {
     let req_key = (normalize_request_layout_key(layout), auto_rotate);
     let active_key = (normalize_request_layout_key(&scene.active_layout), auto_rotate);
-    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
-        if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
+    REQUEST_SNAPSHOT.with_mut(|slot| {
+        if let Some(snapshot) = slot.filter(|s| s.path == path_str) {
             snapshot.scene_cache.insert(req_key, Arc::clone(scene));
             snapshot.scene_cache.insert(active_key, Arc::clone(scene));
         }
@@ -2141,8 +2138,8 @@ pub fn record_request_doc_scene(
     let req_key = normalize_request_layout_key(layout_name);
     let active_key = normalize_request_layout_key(&scene.active_layout);
     let doc_ptr = std::ptr::from_ref(doc) as usize;
-    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
-        if let Some(snapshot) = slot.as_mut().filter(|s| {
+    REQUEST_SNAPSHOT.with_mut(|slot| {
+        if let Some(snapshot) = slot.filter(|s| {
             s.loaded
                 .as_ref()
                 .is_some_and(|(loaded, _)| std::ptr::eq(loaded.doc.as_ref(), doc))
@@ -2155,8 +2152,8 @@ pub fn record_request_doc_scene(
                 .insert(active_key.clone(), Arc::clone(scene));
         }
     });
-    ACTIVE_DOC_SCENES.with_borrow_mut(|slot| {
-        if let Some((cur_ptr, map)) = slot.as_mut() {
+    ACTIVE_DOC_SCENES.with_mut(|slot| {
+        if let Some((cur_ptr, map)) = slot {
             if *cur_ptr == doc_ptr {
                 map.insert(req_key, Arc::clone(scene));
                 map.insert(active_key, Arc::clone(scene));
@@ -2178,8 +2175,8 @@ pub fn request_or_build_unrotated_scene(
 ) -> Result<Arc<scene_ir::NormalizedScene>, String> {
     let key = normalize_request_layout_key(layout_name);
     let doc_ptr = std::ptr::from_ref(doc) as usize;
-    if let Some(hit) = REQUEST_SNAPSHOT.with_borrow(|slot| {
-        let snapshot = slot.as_ref()?;
+    if let Some(hit) = REQUEST_SNAPSHOT.with(|slot| {
+        let snapshot = slot?;
         let matches_host = snapshot
             .loaded
             .as_ref()
@@ -2201,9 +2198,8 @@ pub fn request_or_build_unrotated_scene(
     }) {
         return Ok(hit);
     }
-    if let Some(hit) = ACTIVE_DOC_SCENES.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|(p, _)| *p == doc_ptr)
+    if let Some(hit) = ACTIVE_DOC_SCENES.with(|slot| {
+        slot.filter(|(p, _)| *p == doc_ptr)
             .and_then(|(_, map)| map.get(&key).map(Arc::clone))
     }) {
         return Ok(hit);
@@ -2223,9 +2219,8 @@ pub fn load_versioned_doc(
     path_str: &str,
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
-    let scoped = REQUEST_SNAPSHOT.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|s| s.path == path_str)
+    let scoped = REQUEST_SNAPSHOT.with(|slot| {
+        slot.filter(|s| s.path == path_str)
             .map(|s| (s.loaded.clone(), s.pdf_scope))
     });
     if let Some((Some((doc, version)), _)) = scoped {
@@ -2272,7 +2267,7 @@ pub fn load_versioned_doc(
         )
     );
     if scoped.is_some() {
-        REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        REQUEST_SNAPSHOT.with_mut(|slot| {
             if let Some(s) = slot {
                 s.loaded = Some((Arc::clone(&result.0), result.2));
             }
@@ -2290,7 +2285,7 @@ pub fn load_versioned_doc_for_layout(
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let has_active_scope = REQUEST_SNAPSHOT
-        .with_borrow(|slot| slot.as_ref().is_some_and(|s| s.path == path_str));
+        .with(|slot| slot.is_some_and(|s| s.path == path_str));
     if has_active_scope {
         return load_versioned_doc(path_str, known);
     }
@@ -2843,5 +2838,53 @@ mod tests {
         assert_eq!(non_pageable, 260_000);
         assert_eq!(clamped, 0);
         assert_eq!(check_expansion_budget(&doc).unwrap(), 260_000);
+    }
+
+    #[test]
+    fn request_context_propagates_cancel_and_memory_budget_across_rayon_workers() {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let ctx = crate::memory_budget::with_test_limit(64, || {
+            cad_kernel::request_ctx::with_request(
+                Some(Arc::clone(&flag)),
+                cad_kernel::request_ctx::RequestContext::capture,
+            )
+        });
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build test rayon pool");
+
+        let budget_hits: usize = pool.install(|| {
+            (0..16usize)
+                .into_par_iter()
+                .map(|_| {
+                    ctx.run(|| {
+                        assert!(!cad_kernel::request_ctx::request_cancelled());
+                        let denied = crate::memory_budget::reserve("rayon_test", 128).is_err();
+                        usize::from(denied)
+                    })
+                })
+                .sum()
+        });
+        assert_eq!(budget_hits, 16, "memory budget must propagate to every Rayon task");
+
+        flag.store(true, Ordering::Release);
+        let cancel_hits: usize = pool.install(|| {
+            (0..16usize)
+                .into_par_iter()
+                .map(|_| {
+                    ctx.run(|| {
+                        let cancelled = cad_kernel::request_ctx::request_cancelled()
+                            && crate::cache_version::check_cancelled_typed().is_err();
+                        usize::from(cancelled)
+                    })
+                })
+                .sum()
+        });
+        assert_eq!(cancel_hits, 16, "cancellation flag must propagate to every Rayon task");
     }
 }

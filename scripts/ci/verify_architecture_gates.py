@@ -1232,13 +1232,8 @@ LEGACY_BROAD_ALLOW_FILES: dict[str, int] = {}
 # Tracking issue #284 (closed: 0 files / 0 hits across all rust/crates/*/src/)
 LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {}
 
-# Tracking issue #261 (3 intentional minimal infrastructure TLS carriers:
-# doc_loader snapshot, cad-kernel request_ctx, cad-runtime memory_budget test/eviction guard)
-LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {
-    "rust/crates/cad-kernel/src/request_ctx.rs": 1,
-    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
-    "rust/crates/cad-scene-ir/src/doc_loader.rs": 1,
-}
+# Tracking issue #261 (closed: 0 production `thread_local!` blocks across the entire Rust workspace)
+LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {}
 
 # Tracking issues #283 / #282 (L1..L5 centralized into strongly-typed cad-runtime/src/runtime_config.rs;
 # only 3 L0/sidecar crates that sit below/beside cad-runtime remain: 3 files / 5 hits)

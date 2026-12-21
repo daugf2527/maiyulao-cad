@@ -2931,3 +2931,164 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
     assert_eq!(scene.doc_meta.underlay_paths, vec!["ref_sheet.pdf"]);
     assert!(scene.doc_meta.r14_high_byte_suspicion);
 }
+
+#[test]
+fn loop_containment_30k_dense_loops_is_bounded_by_default_budget() {
+    let budget = overlay_budget::LoopWorkBudget::from_env();
+    assert!(
+        !budget.is_active(),
+        "default budget must keep parallel component execution enabled"
+    );
+    assert_eq!(
+        budget.work_limit(),
+        Some(overlay_budget::DEFAULT_LOOP_WORK_BUDGET)
+    );
+
+    // 30,000 concentric nested squares: O(n^2) candidate pairs (~450M) would hang 90s+ without a ceiling.
+    let n = 30_000usize;
+    let mut ring_buf = RingBuffer::default();
+    let nodes: Vec<area_engine::ContourNode> = (0..n)
+        .map(|i| {
+            let half = (i + 1) as f64;
+            let pts = vec![[-half, -half], [half, -half], [half, half], [-half, half]];
+            area_engine::ContourNode::from_ring(
+                pts,
+                [-half, -half, half, half],
+                4.0 * half * half,
+                None,
+                1e-4,
+                &mut ring_buf,
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let res = area_engine::compute_strict_containment_depths_budgeted(&nodes, 1e-4, Some(&budget));
+    assert!(res.is_none(), "30k concentric squares must trip default safety ceiling");
+    assert!(budget.is_exceeded(), "budget must record exceeded");
+    assert!(
+        budget
+            .format_exceeded_reason()
+            .as_deref()
+            .is_some_and(|r| r.starts_with("loop_budget_exceeded(")),
+        "must emit structured loop_budget_exceeded reason"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "30k loop safety guard took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn planar_noding_and_containment_abort_promptly_on_cancel() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    // 1. Dense intersecting grid (2,400 segments, triggers Rayon parallel path >= 2048).
+    let mut segs = Vec::with_capacity(2400);
+    for i in 0..1200 {
+        let p = i as f64;
+        segs.push(planar_cycles::OpenSeg::straight(
+            (0.0, p),
+            (1200.0, p),
+            "0".to_string(),
+        ));
+        segs.push(planar_cycles::OpenSeg::straight(
+            (p, 0.0),
+            (p, 1200.0),
+            "0".to_string(),
+        ));
+    }
+    let flag = Arc::new(AtomicBool::new(true));
+    let started = std::time::Instant::now();
+    let (_, reason) = cad_kernel::request_ctx::with_request(Some(Arc::clone(&flag)), || {
+        planar_cycles::node_open_segments_local_with_limits(
+            &segs,
+            1e-4,
+            1e-6,
+            Some(5_000),
+            2_000_000,
+            None,
+            None,
+            false,
+        )
+    });
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r == "cancelled" || r.starts_with("Cancelled:")),
+        "expected cancellation reason, got {reason:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "planar noding cancellation took {:?}",
+        started.elapsed()
+    );
+
+    // 1b. Mid-flight cancellation inside the Rayon gather loop aborts within <200ms.
+    let mid_flag = Arc::new(AtomicBool::new(false));
+    let mid_flag_bg = Arc::clone(&mid_flag);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mid_flag_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let started_mid = std::time::Instant::now();
+    let (_, mid_reason) =
+        cad_kernel::request_ctx::with_request(Some(Arc::clone(&mid_flag)), || {
+            planar_cycles::node_open_segments_local_with_limits(
+                &segs,
+                1e-4,
+                1e-6,
+                Some(5_000),
+                2_000_000,
+                None,
+                None,
+                false,
+            )
+        });
+    let _ = stopper.join();
+    assert!(
+        mid_reason
+            .as_deref()
+            .is_some_and(|r| r == "cancelled" || r.starts_with("Cancelled:")),
+        "expected mid-flight cancellation reason, got {mid_reason:?}"
+    );
+    assert!(
+        started_mid.elapsed() < std::time::Duration::from_millis(200),
+        "mid-flight planar noding cancellation took {:?}",
+        started_mid.elapsed()
+    );
+
+    // 2. Containment nesting respects cooperative cancellation without misreporting budget exhaustion.
+    let mut ring_buf = RingBuffer::default();
+    let nodes: Vec<area_engine::ContourNode> = (0..1024usize)
+        .map(|i| {
+            let half = (i + 1) as f64;
+            let pts = vec![[-half, -half], [half, -half], [half, half], [-half, half]];
+            area_engine::ContourNode::from_ring(
+                pts,
+                [-half, -half, half, half],
+                4.0 * half * half,
+                None,
+                1e-4,
+                &mut ring_buf,
+            )
+        })
+        .collect();
+    let budget = overlay_budget::LoopWorkBudget::from_env();
+    let started2 = std::time::Instant::now();
+    let res = cad_kernel::request_ctx::with_request(Some(Arc::clone(&flag)), || {
+        area_engine::compute_strict_containment_depths_budgeted(&nodes, 1e-4, Some(&budget))
+    });
+    assert!(res.is_none());
+    assert!(budget.is_cancelled());
+    assert!(
+        budget.format_exceeded_reason().is_none(),
+        "cancelled work must not masquerade as loop_budget_exceeded"
+    );
+    assert!(
+        started2.elapsed() < std::time::Duration::from_millis(200),
+        "containment cancellation took {:?}",
+        started2.elapsed()
+    );
+}

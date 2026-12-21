@@ -1095,7 +1095,7 @@ const ANNOTATE_ARGS: &[ArgSpec] = &[
     flg("layer", "--layer", None, ArgType::String, false, Some("\"AI_REVIEW_NOTES\""), &[], "Target DXF/DWG layer for AI review annotations"),
     ARG_LAYOUT,
     ARG_NO_ROTATE,
-    flg("allow_lossy_dwg", "--allow-lossy-dwg", None, ArgType::Boolean, false, Some("false"), &[], "Explicitly allow lossy DWG version upgrade or omitting non-encodable custom records when writing .dwg"),
+    flg("allow_lossy_dwg", "--allow-lossy-dwg", None, ArgType::Boolean, false, Some("false"), &[], "Explicitly allow lossy DWG/DXF writeback (version upgrade or omitting/substituting unsupported custom/proxy records; CLI alias: --allow-lossy)"),
     flg("strict_lossless", "--strict-lossless", None, ArgType::Boolean, false, Some("false"), &[], "Refuse publishing output (.dxf or .dwg) with LOSSY_WRITE_REFUSED if readback detects any metadata, XDATA, handle, custom-record, or version loss"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,

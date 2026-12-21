@@ -1527,8 +1527,8 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
-        /// Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg
-        #[arg(long)]
+        /// Explicitly allow lossy DWG/DXF writeback (version upgrade or omitting/substituting unsupported custom/proxy records)
+        #[arg(long, alias = "allow-lossy")]
         allow_lossy_dwg: bool,
         /// Refuse publishing output (.dxf or .dwg) if readback detects any metadata, XDATA, handle, custom-record, or version loss
         #[arg(long)]
