@@ -329,6 +329,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-scene-ir"
+version = "11.7.0"
+dependencies = [
+ "acadrust",
+ "cad-enablers",
+ "cad-kernel",
+ "cad-plugin-api",
+ "cad-runtime",
+ "cad-shx",
+ "curvo",
+ "encoding_rs",
+ "geo 0.33.1",
+ "geo-polygonize-core",
+ "hex",
+ "i_overlay 9.3.0",
+ "kurbo",
+ "nalgebra",
+ "petgraph",
+ "rayon",
+ "regex",
+ "robust",
+ "rstar 0.14.0",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "cad-shx"
 version = "11.7.0"
 dependencies = [
@@ -1518,6 +1548,7 @@ dependencies = [
  "cad-plugin-api",
  "cad-render-assets",
  "cad-runtime",
+ "cad-scene-ir",
  "cad-shx",
  "cad-sidecar",
  "cad-standards",
@@ -1528,10 +1559,8 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "geo 0.33.1",
- "geo-polygonize-core",
  "hayro-interpret",
  "hex",
- "i_overlay 9.3.0",
  "image",
  "krilla",
  "kurbo",
@@ -1540,12 +1569,10 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "nalgebra",
- "petgraph",
  "pyo3",
  "quick-xml",
  "rayon",
  "regex",
- "robust",
  "rstar 0.14.0",
  "rustc-hash",
  "rustix",

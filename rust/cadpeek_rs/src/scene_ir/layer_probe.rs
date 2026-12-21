@@ -2,15 +2,28 @@
 use super::*;
 use crate::fidelity_ext::ResolvedXref;
 use acadrust::types::{Matrix3, Transform, Vector3};
-use acadrust::{SemanticNodeV1 as Node, SemanticPartV1 as Part, SemanticReferenceV1 as Ref};
+use acadrust::{CadDocument, EntityType, SemanticNodeV1 as Node, SemanticPartV1 as Part, SemanticReferenceV1 as Ref};
+use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufWriter;
+use std::path::Path;
+
+fn install_review_hooks() {
+    review_hooks::register_review_hooks(review_hooks::ReviewProbeHooks {
+        review_option,
+        selected_inputs,
+        spline_cuts,
+        strict_ends,
+    });
+}
 
 // One immutable list per drawing. Use a separate test process per policy so
 // review switches and the trace writer cannot leak between trials.
 #[test]
 #[ignore = "requires a frozen mixed partition manifest and CADPEEK_TRACE_JSONL"]
 fn trace_partitions() {
+    install_review_hooks();
     let file = std::env::var("CAD_REVIEW_FILE").unwrap();
     let scene = load_or_build_scene_with_rotate(&file, "Model", false).unwrap();
     assert!(!scene.truncated && crate::cad_trace::is_enabled());
@@ -37,7 +50,7 @@ fn trace_partitions() {
         });
         crate::cad_trace!("partition.begin", "rows" => rows, "gap" => gap,
             "sources" => rows.iter().map(|&i| source::identity(&scene.entities[i])).collect::<Vec<_>>());
-        let result = stitch::stitch(&scene, segments, scale, med, gap, false, false, None, None);
+        let result = stitch::stitch_for_probe(&scene, segments, scale, med, gap);
         assert!(!result.any_step_trunc && result.reasons.is_empty());
         assert_eq!(result.processed, segments.len());
         crate::cad_trace!("partition.end", "snapped" => result.gap_snapped,
@@ -491,6 +504,10 @@ pub(super) fn selected_inputs(space: &str) -> BTreeMap<usize, String> {
     requested.remove(space).unwrap_or_default()
 }
 
+fn create_review_raw() -> std::fs::File {
+    std::fs::File::create_new(std::env::var_os("CAD_REVIEW_RAW").unwrap()).unwrap()
+}
+
 fn export_selected_rings(path: &Path, rows: &str) {
     let ids: Vec<usize> = serde_json::from_str(rows).unwrap();
     assert!(!ids.is_empty());
@@ -524,7 +541,7 @@ fn export_selected_rings(path: &Path, rows: &str) {
         })).is_none());
     }
     crate::verify_file_snapshot_version(path, Some(&version)).unwrap();
-    let out = std::fs::File::create_new(std::env::var_os("CAD_REVIEW_RAW").unwrap()).unwrap();
+    let out = create_review_raw();
     let mut writer = BufWriter::new(out);
     serde_json::to_writer(&mut writer, &json!({
         "version":version, "total":summary.rows.len(), "rings":rings, "sources":sources,
@@ -547,8 +564,7 @@ fn export_boundaries(path: &Path) {
             (row, json!([e.source_document_id, e.space, e.insert_handle_path, e.handle_hex,
                          e.etype, e.sub_id, e.layer]))
         }).collect();
-    let mut writer = BufWriter::new(std::fs::File::create_new(
-        std::env::var_os("CAD_REVIEW_RAW").unwrap()).unwrap());
+    let mut writer = BufWriter::new(create_review_raw());
     let mut state = xxhash_rust::xxh3::Xxh3::new();
     let mut buffer = Vec::new();
     for entity in &scene.entities {
@@ -640,15 +656,21 @@ fn export_spline_stages(path: &Path) {
     }
     assert!(!rows.is_empty());
     crate::verify_file_snapshot_version(path, Some(&version)).unwrap();
-    let out = std::fs::File::create_new(std::env::var_os("CAD_REVIEW_RAW").unwrap()).unwrap();
+    let out = create_review_raw();
     serde_json::to_writer(out, &json!({"version":version, "rows":rows})).unwrap();
 }
 
 #[test]
 #[ignore = "invoked by scripts/eval/layer_review.py"]
 fn export_layers() {
-    if std::env::var_os("CAD_REVIEW_PAIRS").is_some() {
-        return spline_nodes::replay_pairs();
+    install_review_hooks();
+    if let Ok(raw_pairs) = std::env::var("CAD_REVIEW_PAIRS") {
+        type Input = (Vec<[f64; 3]>, [f64; 2]);
+        let cases: Vec<[Input; 2]> = serde_json::from_str(&raw_pairs).unwrap();
+        let rows = spline_nodes::replay_pair_cases(&cases).unwrap();
+        let out = create_review_raw();
+        serde_json::to_writer(out, &rows).unwrap();
+        return;
     }
     let file = std::env::var("CAD_REVIEW_FILE").unwrap();
     let path = Path::new(&file);

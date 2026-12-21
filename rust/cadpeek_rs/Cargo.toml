@@ -10,6 +10,7 @@ members = [
     "../crates/cad-standards",
     "../crates/cad-enablers",
     "../crates/cad-sidecar",
+    "../crates/cad-scene-ir",
 ]
 default-members = ["."]
 
@@ -71,8 +72,8 @@ source-audit = ["cli", "acadrust/serde"]
 default = ["python"]
 python = ["dep:pyo3"]
 cli = ["dep:clap", "dep:sha2"]
-engine-eval = []
-polygonize-eval = ["engine-eval"]
+engine-eval = ["cad-scene-ir/engine-eval"]
+polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
 # MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf without bloating default releases.
 embedded-cjk-font = []
@@ -88,6 +89,7 @@ cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
 cad-render-assets = { path = "../crates/cad-render-assets" }
 cad-runtime = { path = "../crates/cad-runtime" }
+cad-scene-ir = { path = "../crates/cad-scene-ir" }
 cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
@@ -95,7 +97,6 @@ base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
-i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 krilla = "0.8.2"
 hayro-interpret = "0.10.0"
@@ -107,25 +108,23 @@ quick-xml = { version = "0.42", features = ["encoding"] }
 rayon = "1.10"
 regex = { workspace = true }
 rstar = "0.14"
-robust = "1.2.0"
 geo = { version = "0.33.1", default-features = false }
-geo-polygonize-core = { version = "=1.3.0", default-features = false }
-petgraph = { version = "0.8.3", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 hex = { version = "0.4.3", default-features = false }
 tempfile = { workspace = true }
 tiny-skia = "0.12"
-curvo = { version = "=0.3.3", default-features = false }
 kurbo = "0.13.1"
 cavalier_contours = "0.9.0"
-nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
+curvo = { version = "=0.3.3", default-features = false }
 flate2 = "1"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false, features = ["extended"] }

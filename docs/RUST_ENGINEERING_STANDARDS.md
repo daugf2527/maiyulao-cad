@@ -88,8 +88,8 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-NEW-THREAD-LOCAL]` | Zero new production `thread_local!` across `rust/` | 3 files (3 hits) | 0 | `#261` |
 | `[P2-CENTRALIZED-ENV-CONFIG]` | Zero new scattered `env::var` / `env::var_os` across `rust/` | 23 files (50 hits; incl. 11 in `layer_probe.rs`) | 0 (except config boundary) | `#283` / `#282` |
 | `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 2 files (2 hits) | 0 | `#276` |
-| `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 31 files (92 hits) | 0 (non-FFI) | `#266` |
-| `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
+| `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 32 files (92 hits) | 0 (non-FFI) | `#266` |
+| `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 166 legacy fns | 0 | `#266` |
 | `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators across `rust/` | 3 files (12 hits) | 0 | `#278` |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |
 | `[P2-PUBLIC-REPO-HYGIENE]` | Zero personal home paths or GPL license headers in tracked sources/docs/tests | 0 | 0 | Enforced |

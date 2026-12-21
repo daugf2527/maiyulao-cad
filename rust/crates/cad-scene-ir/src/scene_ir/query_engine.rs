@@ -1,0 +1,959 @@
+//! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
+use super::*;
+
+pub use super::array_page::{QueryCountBucket, QueryCountsOpts, QueryCountsOutput};
+
+/// Compositional entity filter (`bbox ∧ layers ∧ etypes ∧ block_name ∧ text_filter ∧ include_occluded`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SceneQueryFilter<'a> {
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub etypes: &'a [String],
+    pub block_name: Option<&'a str>,
+    pub text_filter: Option<(&'a str, bool)>,
+    pub include_occluded: bool,
+}
+
+/// Deterministic cursor window (`limit == 0` means unbounded).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageCursor {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// Lower-case entity type names a `--type` filter accepts even when the drawing has none of them:
+/// DXF entity types (`cad_kernel::dxftype_name`), synthetic scene rows and filter aliases.
+const KNOWN_ENTITY_TYPES: &[&str] = &[
+    "point", "line", "circle", "arc", "ellipse", "polyline", "lwpolyline", "text", "mtext", "spline",
+    "helix", "dimension", "hatch", "solid", "trace", "3dface", "insert", "minsert", "ray", "xline",
+    "viewport", "attdef", "attrib", "leader", "multileader", "mline", "mesh", "image", "3dsolid",
+    "region", "body", "surface", "acad_table", "tolerance", "polyface", "wipeout", "shape", "underlay",
+    "ole2frame", "polygonmesh", "acad_proxy_entity", "unknown", "other",
+    // synthetic scene rows
+    "acad_table_cell", "acad_table_field", "acad_proxy_text", "vertical_label", "callout_cluster",
+    "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
+    "table", "linetype",
+    // aliases understood by the type filter
+    "any_text", "dim", "mleader", "native_table",
+];
+
+/// Requested `--type` values that are neither known entity types nor present in `observed`
+/// (lower-case etypes of the loaded scene).
+fn unknown_entity_types<'t>(etypes: &'t [String], observed: &HashSet<String>) -> Vec<&'t str> {
+    etypes
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            let low = t.to_ascii_lowercase();
+            let canon = crate::canonical_entity_type(&low);
+            !KNOWN_ENTITY_TYPES.contains(&low.as_str())
+                && !KNOWN_ENTITY_TYPES.contains(&canon)
+                && !observed.contains(&low)
+                && !observed.contains(canon)
+        })
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Closest known entity type within a small edit distance (`TXT` -> `TEXT`, `LWPOLYLIN` -> `LWPOLYLINE`).
+fn closest_entity_type(raw: &str) -> Option<&'static str> {
+    let low = raw.to_ascii_lowercase();
+    KNOWN_ENTITY_TYPES
+        .iter()
+        .map(|k| (edit_distance(&low, k), *k))
+        .filter(|(d, k)| *d <= 2usize.max(k.len() / 4))
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+/// Reject `--type` values that cannot match anything instead of silently returning zero rows (#258).
+pub fn validate_entity_types(scene: &NormalizedScene, etypes: &[String]) -> Result<(), String> {
+    if etypes.is_empty() {
+        return Ok(());
+    }
+    let observed: HashSet<String> = scene.entities.iter().map(|e| e.etype.to_ascii_lowercase()).collect();
+    let unknown = unknown_entity_types(etypes, &observed);
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let listed = unknown.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>().join(", ");
+    let guesses: Vec<String> = unknown
+        .iter()
+        .filter_map(|u| closest_entity_type(u).map(|k| format!("'{}'", k.to_ascii_uppercase())))
+        .collect();
+    let did_you_mean = if guesses.is_empty() {
+        String::new()
+    } else {
+        format!(" (did you mean {}?)", guesses.join(", "))
+    };
+    Err(format!(
+        "InvalidArgs: unknown entity type {listed}{did_you_mean}; valid --type values include LINE, \
+         LWPOLYLINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, DIMENSION, HATCH, LEADER, MULTILEADER, \
+         and ANY_TEXT for every text entity; run `maiyulao-cad schema query` for the full list"
+    ))
+}
+
+impl PageCursor {
+    pub const fn new(offset: usize, limit: usize) -> Self {
+        Self { offset, limit }
+    }
+}
+
+/// Full execution options for single-layout or multi-layout scene queries.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryExecOpts<'a> {
+    pub auto_rotate: bool,
+    pub filter: SceneQueryFilter<'a>,
+    pub cursor: PageCursor,
+    pub include_points: bool,
+    pub instances: bool,
+}
+
+impl Default for QueryExecOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            filter: SceneQueryFilter::default(),
+            cursor: PageCursor::default(),
+            include_points: false,
+            instances: false,
+        }
+    }
+}
+
+/// Filter + cursor options for block instance queries.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockInstanceQueryOpts<'a> {
+    pub auto_rotate: bool,
+    pub block_filter: Option<&'a str>,
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub cursor: PageCursor,
+}
+
+impl Default for BlockInstanceQueryOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            block_filter: None,
+            bbox: None,
+            layers: &[],
+            cursor: PageCursor::default(),
+        }
+    }
+}
+
+/// Owned entity row preserving `include_points` and viewport `source_ref` fidelity
+/// without allocating an intermediate `serde_json::Value`.
+#[derive(Debug, Clone)]
+pub struct OwnedQueryEntity {
+    pub entity: SceneEntity,
+    pub include_points: bool,
+    pub viewport_ref: Option<(usize, u128)>,
+}
+
+impl Serialize for OwnedQueryEntity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        QueryEntity {
+            entity: &self.entity,
+            include_points: self.include_points,
+            viewport_ref: self.viewport_ref,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Layout-tagged row flattened directly during serialization (zero per-row `to_value` heap copy).
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutTaggedRow<T> {
+    #[serde(flatten)]
+    pub row: T,
+    pub layout: String,
+}
+
+/// Per-layout completeness/degradation diagnostics for multi-layout queries.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutQueryDiagnostic {
+    pub layout: String,
+    pub scene_truncated: bool,
+    pub cycle_refs_count: usize,
+    pub depth_truncated_count: usize,
+    pub invalid_entities_skipped: usize,
+    pub missing_shx_fonts: Vec<String>,
+    pub missing_xrefs_count: usize,
+    pub degraded_reasons: Vec<String>,
+}
+
+/// Payload section of [`MultiLayoutQueryPage`] matching exact CLI/MCP wire schema.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum MultiLayoutQueryPayload {
+    Entities {
+        entities: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+    },
+    TextEntities {
+        hits: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+        entities: Vec<LayoutTaggedRow<OwnedQueryEntity>>,
+    },
+    Instances {
+        instances: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+    },
+    TextInstances {
+        hits: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+        instances: Vec<LayoutTaggedRow<BlockInstanceRow>>,
+    },
+}
+
+/// Strongly-typed response for multi-layout (`--layout all`) paged queries.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiLayoutQueryPage {
+    pub ok: bool,
+    pub multi_layout: bool,
+    pub active_layout: &'static str,
+    pub layout_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_hits: Option<usize>,
+    pub total: usize,
+    pub offset: usize,
+    pub returned: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout_diagnostics: Vec<LayoutQueryDiagnostic>,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub payload: MultiLayoutQueryPayload,
+}
+
+/// Query entities inside an already-built `NormalizedScene` using the full compositional
+/// predicate intersection: `bbox ∧ layer ∧ type ∧ block ∧ text`, with deterministic cursor
+/// pagination and optional `WIPEOUT` occlusion inclusion (`filter.include_occluded`).
+pub fn query_scene_entities_in_scene_with_opts(
+    scene: &NormalizedScene,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
+    include_points: bool,
+) -> Result<QueryResult, String> {
+    entity_page(scene, filter, cursor, |_| {}, owned_query_row(include_points))
+}
+
+pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> SceneEntity {
+    move |_, src| {
+        if include_points {
+            src.clone()
+        } else {
+            SceneEntity {
+                representation: src.representation,
+                source_document_id: src.source_document_id,
+                handle: src.handle,
+                handle_hex: src.handle_hex.clone(),
+                etype: src.etype.clone(),
+                layer: src.layer.clone(),
+                aci: src.aci,
+                rgb: src.rgb,
+                lineweight_mm: src.lineweight_mm,
+                linetype: src.linetype.clone(),
+                inherited_parent_layer: src.inherited_parent_layer,
+                space: src.space.clone(),
+                block_path: src.block_path.clone(),
+                insert_handle_path: src.insert_handle_path.clone(),
+                sub_id: src.sub_id.clone(),
+                contributors: src.contributors.clone(),
+                bbox: src.bbox,
+                text: src.text.clone(),
+                raw_text: src.raw_text.clone(),
+                points: Vec::new(),
+                hatch_paths: None,
+                hatch: None,
+                multileader: None,
+                dimension: None,
+                length: src.length,
+                area: src.area,
+                closed: src.closed,
+                height: src.height,
+                rotation_deg: src.rotation_deg,
+                custom_decoded_text: src.custom_decoded_text,
+                occluded_by_wipeout: src.occluded_by_wipeout,
+                nonplot_in_source: src.nonplot_in_source,
+                seg_curvatures: Vec::new(),
+                projected_arc: None,
+                spline_map: None,
+                curve_segments: None,
+                // The shared planar definition carries width evidence even
+                // when the owned compatibility path omits scene points.
+                spatial: src
+                    .spatial
+                    .as_ref()
+                    .filter(|s| matches!(s.geometry.as_ref(), spatial::Geometry::Planar { .. }))
+                    .cloned(),
+            }
+        }
+    }
+}
+
+/// Serialize a query without copying geometry or per-instance metadata.
+pub fn query_entity_view<'a>(
+    scene: &'a NormalizedScene,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
+    include_points: bool,
+) -> Result<QueryResult<QueryEntity<'a>>, String> {
+    entity_page(
+        scene,
+        filter,
+        cursor,
+        |_| {},
+        |index, entity| QueryEntity {
+            entity,
+            include_points,
+            viewport_ref: source::viewport_ref(scene, index),
+        },
+    )
+}
+
+pub fn entity_page<'a, Row>(
+    scene: &'a NormalizedScene,
+    filter: &SceneQueryFilter<'_>,
+    cursor: PageCursor,
+    mut observe: impl FnMut(&'a SceneEntity),
+    project: impl Fn(usize, &'a SceneEntity) -> Row,
+) -> Result<QueryResult<Row>, String> {
+    let SceneQueryFilter {
+        bbox,
+        layers,
+        etypes,
+        block_name,
+        text_filter,
+        include_occluded,
+    } = *filter;
+    let PageCursor { offset, limit } = cursor;
+    let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
+    let compiled_re = match text_filter {
+        Some((pat, true)) => {
+            if pat.len() > 2048 {
+                return Err("Regex pattern exceeds maximum length of 2048 bytes".to_string());
+            }
+            Some(
+                regex::RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
+                    .map_err(|e| format!("Invalid regex '{pat}': {e}"))?,
+            )
+        }
+        _ => None,
+    };
+    let needle_lower = match text_filter {
+        Some((pat, false)) => Some(pat.to_lowercase()),
+        _ => None,
+    };
+
+    let mut total = 0;
+    let mut matched_indices = Vec::new();
+    let mut visit = |idx: usize| {
+        let ent = &scene.entities[idx];
+        if !include_occluded && ent.occluded_by_wipeout {
+            return;
+        }
+        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
+            return;
+        }
+        let type_filter_name = if ent.custom_decoded_text
+            && etype_set.contains("any_text")
+            && ent.text.as_ref().is_some_and(|t| !t.trim().is_empty())
+        {
+            "TEXT"
+        } else {
+            ent.etype.as_str()
+        };
+        if !crate::entity_matches_type_filter_with_text(
+            type_filter_name,
+            ent.text.as_deref(),
+            &etype_set,
+        ) {
+            return;
+        }
+        if let Some(ref bn) = blk_filter {
+            if !ent
+                .block_path
+                .iter()
+                .any(|p| p.to_ascii_lowercase() == *bn)
+            {
+                return;
+            }
+        }
+        if text_filter.is_some() {
+            let Some(txt) = ent.text.as_deref() else {
+                return;
+            };
+            if txt.trim().is_empty() {
+                return;
+            }
+            let matched = if let Some(ref re) = compiled_re {
+                re.is_match(txt)
+            } else if let Some(ref needle) = needle_lower {
+                txt.to_lowercase().contains(needle)
+            } else {
+                false
+            };
+            if !matched {
+                return;
+            }
+        }
+        observe(ent);
+        total += 1;
+        if offset < scene.entities.len() {
+            matched_indices.push(idx);
+        }
+    };
+    if let Some(b) = bbox {
+        let nb = normalize_bbox(b);
+        let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
+        for hit in scene.entity_rtree.locate_in_envelope_intersecting(env) {
+            visit(hit.data);
+        }
+    } else {
+        (0..scene.entities.len()).for_each(visit);
+    }
+
+    let anchor_xy = |e: &SceneEntity| -> (f64, f64) {
+        if let Some(c) = e.multileader.as_deref().and_then(|m| m.content_at) {
+            (c[0], c[1])
+        } else if let Some(p) = e.points.first() {
+            (p[0], p[1])
+        } else {
+            (e.bbox[0], e.bbox[1])
+        }
+    };
+    let cmp_indices = |&ia: &usize, &ib: &usize| {
+        let ea = &scene.entities[ia];
+        let eb = &scene.entities[ib];
+        let (ax, ay) = anchor_xy(ea);
+        let (bx, by) = anchor_xy(eb);
+        // Preserve the historical anchor tie-breaker without claiming a physical handle.
+        fn sort_handle(e: &SceneEntity) -> &str {
+            e.contributors
+                .as_ref()
+                .and_then(|v| v.first())
+                .map_or(&e.handle_hex, |p| &p.handle_hex)
+        }
+        // Full ties (e.g. one block inserted twice at one point) keep scene order, i.e. the draw-order
+        // traversal that inspect.texts keeps with its stable sort, so `--offset` pages match inspect.
+        crate::protocol::anchor_order((ax, ay, sort_handle(ea)), (bx, by, sort_handle(eb)))
+            .then_with(|| ia.cmp(&ib))
+    };
+
+    let slice_start = offset.min(total);
+    let remain = total - slice_start;
+    let cap = if limit == 0 {
+        remain
+    } else {
+        limit.min(remain)
+    };
+    let need_prefix = slice_start + cap;
+    if cap > 0 && need_prefix < total / 4 {
+        matched_indices.select_nth_unstable_by(need_prefix - 1, cmp_indices);
+        matched_indices[..need_prefix].sort_by(cmp_indices);
+    } else if cap > 0 {
+        matched_indices.sort_by(cmp_indices);
+    }
+
+    let entities: Vec<_> = matched_indices
+        .iter()
+        .skip(slice_start)
+        .take(cap)
+        .map(|&idx| project(idx, &scene.entities[idx]))
+        .collect();
+    let returned = entities.len();
+    let has_more = slice_start + returned < total;
+    let degraded_reasons = query_input_reasons(scene);
+    Ok(QueryResult {
+        snapshot_version: scene.doc_id().map(str::to_owned),
+        ok: true,
+        active_layout: scene.active_layout.clone(),
+        units: scene.units.clone(),
+        missing_shx_fonts: scene.missing_shx_fonts.clone(),
+        total,
+        offset: slice_start,
+        returned,
+        truncated: has_more || scene.truncated,
+        next_offset: if has_more {
+            Some(slice_start + returned)
+        } else {
+            None
+        },
+        depth_truncated_count: scene.depth_truncated_count,
+        cycle_refs_count: scene.cycle_refs_count,
+        invalid_entities_skipped: scene.invalid_entities_skipped,
+        occluded_entities_count: scene.occluded_entities_count,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
+        entities,
+    })
+}
+
+/// Query entities from disk with full structured options (`SceneQueryFilter` + `PageCursor`).
+pub fn query_scene_entities_with_opts(
+    path: &str,
+    layout: &str,
+    opts: &QueryExecOpts<'_>,
+) -> Result<QueryResult, String> {
+    QueryPage::load_with_opts(path, layout, opts.auto_rotate, &opts.filter, opts.cursor, false)?
+        .entity_rows(
+            opts.filter.include_occluded,
+            owned_query_row(opts.include_points),
+        )
+}
+
+/// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
+pub fn query_scene_entities_rs(
+    path: &str,
+    layout: &str,
+    filter: &SceneQueryFilter<'_>,
+    include_points: bool,
+    limit: usize,
+) -> Result<QueryResult, String> {
+    query_scene_entities_with_opts(
+        path,
+        layout,
+        &QueryExecOpts {
+            auto_rotate: true,
+            filter: *filter,
+            cursor: PageCursor::new(0, limit),
+            include_points,
+            instances: false,
+        },
+    )
+}
+
+/// Strongly-typed multi-layout (`--layout all`) paged query preserving per-layout ordering
+/// and counting all matches even after a page fills, with zero per-row `to_value` allocation.
+pub fn query_layouts_paged_typed(
+    path: &str,
+    layouts: &[String],
+    opts: &QueryExecOpts<'_>,
+    mut bounds: impl FnMut(&str) -> Result<Option<[f64; 4]>, crate::CadError>,
+) -> Result<MultiLayoutQueryPage, crate::CadError> {
+    let mut entity_items: Vec<LayoutTaggedRow<OwnedQueryEntity>> = Vec::new();
+    let mut instance_items: Vec<LayoutTaggedRow<BlockInstanceRow>> = Vec::new();
+    let mut total = 0usize;
+    let mut diagnostics: Vec<LayoutQueryDiagnostic> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut scene_truncated = false;
+    let offset = opts.cursor.offset;
+    let limit = opts.cursor.limit;
+    let project_entity = owned_query_row(opts.include_points);
+
+    for layout in layouts {
+        let bbox = bounds(layout)?;
+        let collected_len = if opts.instances {
+            instance_items.len()
+        } else {
+            entity_items.len()
+        };
+        let remaining = limit.saturating_sub(collected_len);
+        // Zero means unbounded. For count-only layouts use the clamped end cursor.
+        let start = if limit != 0 && remaining == 0 {
+            usize::MAX
+        } else {
+            offset.saturating_sub(total)
+        };
+        let filter = SceneQueryFilter {
+            bbox,
+            ..opts.filter
+        };
+        let page = QueryPage::load_with_opts(
+            path,
+            layout,
+            opts.auto_rotate,
+            &filter,
+            PageCursor::new(start, remaining),
+            opts.instances,
+        )?;
+        let scene = &page.scene;
+        let issues = if opts.instances {
+            let result = page.instance_rows(Clone::clone)?;
+            total += result.total;
+            let active = result.active_layout;
+            for row in result.instances {
+                instance_items.push(LayoutTaggedRow {
+                    row,
+                    layout: active.clone(),
+                });
+            }
+            result.degraded_reasons
+        } else {
+            let result = page.entity_rows(opts.filter.include_occluded, |index, entity| {
+                OwnedQueryEntity {
+                    entity: project_entity(index, entity),
+                    include_points: opts.include_points,
+                    viewport_ref: source::viewport_ref(scene, index),
+                }
+            })?;
+            total += result.total;
+            let active = result.active_layout;
+            for row in result.entities {
+                entity_items.push(LayoutTaggedRow {
+                    row,
+                    layout: active.clone(),
+                });
+            }
+            result.degraded_reasons
+        };
+        scene_truncated |= scene.truncated;
+        if !issues.is_empty()
+            || scene.invalid_entities_skipped > 0
+            || !scene.missing_shx_fonts.is_empty()
+        {
+            diagnostics.push(LayoutQueryDiagnostic {
+                layout: scene.active_layout.clone(),
+                scene_truncated: scene.truncated,
+                cycle_refs_count: scene.cycle_refs_count,
+                depth_truncated_count: scene.depth_truncated_count,
+                invalid_entities_skipped: scene.invalid_entities_skipped,
+                missing_shx_fonts: scene.missing_shx_fonts.clone(),
+                missing_xrefs_count: scene.missing_xrefs_count,
+                degraded_reasons: issues.clone(),
+            });
+            for issue in issues {
+                if !reasons.contains(&issue) {
+                    reasons.push(issue);
+                }
+            }
+        }
+    }
+
+    let returned = if opts.instances {
+        instance_items.len()
+    } else {
+        entity_items.len()
+    };
+    let start = offset.min(total);
+    let end = start + returned;
+    let has_text = opts.filter.text_filter.is_some();
+    let payload = match (opts.instances, has_text) {
+        (true, true) => MultiLayoutQueryPayload::TextInstances {
+            hits: instance_items.clone(),
+            instances: instance_items,
+        },
+        (true, false) => MultiLayoutQueryPayload::Instances {
+            instances: instance_items,
+        },
+        (false, true) => MultiLayoutQueryPayload::TextEntities {
+            hits: entity_items.clone(),
+            entities: entity_items,
+        },
+        (false, false) => MultiLayoutQueryPayload::Entities {
+            entities: entity_items,
+        },
+    };
+    let (query, hit_count, returned_hits) = match opts.filter.text_filter {
+        Some((pattern, _)) => (Some(pattern.to_string()), Some(total), Some(returned)),
+        None => (None, None, None),
+    };
+    Ok(MultiLayoutQueryPage {
+        ok: true,
+        multi_layout: true,
+        active_layout: "all",
+        layout_count: layouts.len(),
+        query,
+        hit_count,
+        returned_hits,
+        total,
+        offset: start,
+        returned,
+        truncated: end < total || scene_truncated,
+        next_offset: (end < total).then_some(end),
+        layout_diagnostics: diagnostics,
+        degraded: !reasons.is_empty(),
+        degraded_reasons: reasons,
+        payload,
+    })
+}
+
+/// Compatibility JSON-Value wrapper for untouched CLI/MCP callers; delegates to
+/// [`query_layouts_paged_typed`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_layouts_paged(
+    path: &str,
+    layouts: &[String],
+    auto_rotate: bool,
+    layers: &[String],
+    types: &[String],
+    block: Option<&str>,
+    text_filter: Option<(&str, bool)>,
+    instances: bool,
+    include_points: bool,
+    include_occluded: bool,
+    offset: usize,
+    limit: usize,
+    mut bounds: impl FnMut(&str) -> Result<Option<[f64; 4]>, String>,
+) -> Result<serde_json::Value, String> {
+    let typed = query_layouts_paged_typed(
+        path,
+        layouts,
+        &QueryExecOpts {
+            auto_rotate,
+            filter: SceneQueryFilter {
+                bbox: None,
+                layers,
+                etypes: types,
+                block_name: block,
+                text_filter,
+                include_occluded,
+            },
+            cursor: PageCursor::new(offset, limit),
+            include_points,
+            instances,
+        },
+        |lay| bounds(lay).map_err(crate::CadError::from),
+    )?;
+    serde_json::to_value(typed).map_err(|e| e.to_string())
+}
+
+/// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) with cursor pagination.
+pub fn list_block_instances_in_scene_paged(
+    scene: &NormalizedScene,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> BlockInstancesResult {
+    block_instance_page(
+        scene,
+        block_filter,
+        bbox,
+        layer_filter.as_slice(),
+        PageCursor::new(offset, limit),
+        |_| {},
+        Clone::clone,
+    )
+}
+
+/// Borrow placement paths and attributes from the same snapshot used for filtering.
+pub fn block_instance_view<'a>(
+    scene: &'a NormalizedScene,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    offset: usize,
+    limit: usize,
+) -> BlockInstancesResult<&'a BlockInstanceRow> {
+    block_instance_page(
+        scene,
+        block_filter,
+        bbox,
+        layers,
+        PageCursor::new(offset, limit),
+        |_| {},
+        std::convert::identity,
+    )
+}
+
+pub fn block_instance_page<'a, Row>(
+    scene: &'a NormalizedScene,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layers: &[impl AsRef<str>],
+    cursor: PageCursor,
+    mut observe: impl FnMut(&'a BlockInstanceRow),
+    project: impl Fn(&'a BlockInstanceRow) -> Row,
+) -> BlockInstancesResult<Row> {
+    let PageCursor { offset, limit } = cursor;
+    let blk_pat = block_filter.map(str::to_ascii_lowercase);
+    let wanted: HashSet<_> = layers
+        .iter()
+        .map(|s| s.as_ref().to_ascii_lowercase())
+        .collect();
+    let mut instances = Vec::new();
+    let mut total = 0;
+    let mut visit = |inst: &'a BlockInstanceRow| {
+        if let Some(pat) = &blk_pat {
+            if !inst.block_name.to_ascii_lowercase().contains(pat)
+                && !inst.raw_block_name.to_ascii_lowercase().contains(pat)
+            {
+                return;
+            }
+        }
+        if !wanted.is_empty() && !wanted.contains(&inst.layer.to_ascii_lowercase()) {
+            return;
+        }
+        observe(inst);
+        if total >= offset && (limit == 0 || instances.len() < limit) {
+            instances.push(project(inst));
+        }
+        total += 1;
+    };
+    if let Some(b) = bbox {
+        let nb = normalize_bbox(b);
+        let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
+        let mut idxs: Vec<_> = scene
+            .block_rtree
+            .locate_in_envelope_intersecting(env)
+            .map(|item| item.data)
+            .collect();
+        idxs.sort_unstable();
+        for i in idxs {
+            visit(&scene.block_instances[i]);
+        }
+    } else {
+        scene.block_instances.iter().for_each(visit);
+    }
+    let slice_start = offset.min(total);
+    let returned = instances.len();
+    let has_more = slice_start + returned < total;
+    let degraded_reasons = query_input_reasons(scene);
+    BlockInstancesResult {
+        snapshot_version: scene.doc_id().map(str::to_owned),
+        ok: true,
+        active_layout: scene.active_layout.clone(),
+        units: scene.units.clone(),
+        total,
+        offset: slice_start,
+        returned,
+        truncated: has_more || scene.truncated,
+        next_offset: if has_more {
+            Some(slice_start + returned)
+        } else {
+            None
+        },
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
+        instances,
+        blocks: None,
+        dynamic_blocks: None,
+    }
+}
+
+/// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) in an already-built scene.
+pub fn list_block_instances_in_scene(
+    scene: &NormalizedScene,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    limit: usize,
+) -> BlockInstancesResult {
+    list_block_instances_in_scene_paged(scene, block_filter, bbox, layer_filter, 0, limit)
+}
+
+/// List expanded block instances from disk using [`BlockInstanceQueryOpts`].
+pub fn list_block_instances_with_opts(
+    path: &str,
+    layout: &str,
+    opts: &BlockInstanceQueryOpts<'_>,
+) -> Result<BlockInstancesResult, String> {
+    let filter = SceneQueryFilter {
+        bbox: opts.bbox,
+        layers: opts.layers,
+        etypes: &[],
+        block_name: opts.block_filter,
+        text_filter: None,
+        include_occluded: false,
+    };
+    QueryPage::load_with_opts(path, layout, opts.auto_rotate, &filter, opts.cursor, true)?
+        .instance_rows(Clone::clone)
+}
+
+/// Compatibility wrapper for untouched callers; delegates to [`list_block_instances_with_opts`].
+#[allow(clippy::too_many_arguments)]
+pub fn list_block_instances_rs_paged(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    let layers = layer_filter.map(str::to_owned);
+    list_block_instances_with_opts(
+        path,
+        layout,
+        &BlockInstanceQueryOpts {
+            auto_rotate,
+            block_filter,
+            bbox,
+            layers: layers.as_slice(),
+            cursor: PageCursor::new(offset, limit),
+        },
+    )
+}
+
+pub fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
+    scene.degraded_reasons()
+}
+
+/// Public API 2: List expanded block instances (`auto_rotate = true`).
+pub fn list_block_instances_rs(
+    path: &str,
+    layout: &str,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    let layers = layer_filter.map(str::to_owned);
+    list_block_instances_with_opts(
+        path,
+        layout,
+        &BlockInstanceQueryOpts {
+            auto_rotate: true,
+            block_filter,
+            bbox,
+            layers: layers.as_slice(),
+            cursor: PageCursor::new(0, limit),
+        },
+    )
+}
+
+#[cfg(test)]
+mod type_filter_tests {
+    use super::{closest_entity_type, edit_distance, unknown_entity_types};
+    use std::collections::HashSet;
+
+    fn types(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn known_aliases_and_observed_types_pass() {
+        let observed: HashSet<String> = ["custom_row".to_string()].into_iter().collect();
+        let ok = types(&["LINE", "any_text", "DIM", "mleader", "STITCHED_TOKEN", "3DSOLID", "custom_row"]);
+        assert!(unknown_entity_types(&ok, &observed).is_empty());
+    }
+
+    #[test]
+    fn unknown_types_are_reported_with_suggestions() {
+        let observed = HashSet::new();
+        let req = types(&["TEXT", "TXT", "NOPE_TYPE", "LWPOLYLIN"]);
+        assert_eq!(unknown_entity_types(&req, &observed), vec!["TXT", "NOPE_TYPE", "LWPOLYLIN"]);
+        assert_eq!(closest_entity_type("TXT"), Some("text"));
+        assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
+        assert_eq!(closest_entity_type("NOPE_TYPE"), None);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+}

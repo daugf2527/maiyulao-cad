@@ -1,75 +1,10 @@
-use super::*;
+//! Render-coupled mixed-face concentric gap replay test (kept in `maiyulao-cad` so
+//! `cad-scene-ir` carries zero dependency on `render` or `tiny-skia`).
+
+use super::mixed_faces::partition;
+use super::{bbox_from_points, conic_geometry, load_or_build_scene_with_rotate, spatial, SceneEntity};
 use crate::transform::Mat4;
 use acadrust::types::Vector3;
-
-#[test]
-fn frame_checks_every_bound_and_uses_the_nearest_origin() {
-    let e = |bbox| SceneEntity { bbox, ..Default::default() };
-    let a = e([-3., -9., 2., -7.]);
-    let b = e([-1., -8., 3., -1.]);
-    let frame = PartitionFrame::new([&a, &b].into_iter()).unwrap();
-    assert_eq!(frame.offset, [0., -1.]);
-    assert_eq!(frame.diag, 10.);
-    for invalid in [f64::NAN, f64::INFINITY, 1e16] {
-        let bad = e([invalid, -2., 4., -1.]);
-        assert_eq!(PartitionFrame::new([&a, &bad].into_iter()).err(), Some("bbox"));
-    }
-    assert_eq!(PartitionFrame::new([&e([0.; 4])].into_iter()).err(), Some("scale"));
-}
-
-#[cfg(feature = "engine-eval")]
-#[test]
-fn framed_children_keep_the_parent_scale_and_reject_foreign_rows() {
-    use acadrust::{entities::Line, CadDocument, EntityType};
-    let mut doc = CadDocument::new();
-    for (x, y, u, v) in [(4., 5., 6., 7.), (4., 7., 6., 5.),
-                          (-4., 1., 100., 4.), (4., 10., 20., 2.)] {
-        doc.add_entity(EntityType::Line(Line::from_coords(x, y, 0., u, v, 0.))).unwrap();
-    }
-    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
-    let audit = audit_partition(&scene, &[0, 1, 2]).unwrap();
-    let g = &audit(&[0, 1]).unwrap()["geometry"];
-    assert_eq!(g["offset"], json!([0., 1.]));
-    assert_eq!(g["vertex_tolerance"], json!(512. * f64::EPSILON * 104_f64.hypot(6.)));
-    assert_eq!(g["hits"].as_array().unwrap().len(), 1);
-    assert_eq!(audit(&[1, 3]).unwrap_err(), "foreign_group");
-    assert_eq!(audit(&[1, 1]).unwrap_err(), "invalid_group");
-    assert_eq!(audit(&[usize::MAX]).unwrap_err(), "invalid_group");
-}
-
-#[test]
-fn quadratic_contacts_across_units() {
-    // y = 2t(1-t) and y = 3/8 meet at t = 1/4 and 3/4.
-    for scale in [1., 1e-3, 1e-6, 1e3, 1e6] {
-        let piece = |row, heights: [f64; 3]| {
-            let points = heights.into_iter().enumerate()
-                .map(|(i, h)| Point3::new(i as f64 * scale / 2., h * scale, 1.))
-                .collect();
-            Piece {
-                row,
-                span: 0,
-                curve: Curve::try_new(2, points, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
-                domain: [0., 1.],
-                conic: None,
-                cuts: vec![],
-            }
-        };
-        let mut parts = [piece(0, [0., 1., 0.]), piece(1, [0.375; 3])];
-        let count = solve_intersections(
-            &mut parts, scale * 1e-10, scale * 512. * f64::EPSILON, &mut vec![], None,
-        ).unwrap();
-        assert_eq!(count, 2);
-        assert!(parts.iter().all(|p| p.cuts.is_empty()));
-        let hits = intersections(&mut parts, scale * 1e-10, scale * 512. * f64::EPSILON,
-            &mut vec![]).unwrap_or_else(|e| panic!("{scale}: {e}"));
-        assert_eq!(hits.len(), 2, "scale={scale}: {hits:?}");
-        for (h, expected) in hits.iter().zip([0.25, 0.75]) {
-            for t in h["parameters"].as_array().unwrap() {
-                assert!((t.as_f64().unwrap() - expected).abs() < 1e-10);
-            }
-        }
-    }
-}
 
 // Reapply the transform to native data. Subtracting the INSERT translation
 // from world points would leave coincident centers coincident.

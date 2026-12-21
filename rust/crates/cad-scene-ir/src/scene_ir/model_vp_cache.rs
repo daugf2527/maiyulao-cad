@@ -1,0 +1,2146 @@
+//! Multi-viewport ModelSpace spatial pruning & same-signature expansion cache (Wave 3 B9).
+//!
+//! Eliminates the `O(V * N)` redundant ModelSpace expansion when a PaperSpace layout contains
+//! multiple `VIEWPORT`s (`V >= 2`), while guaranteeing 100% geometric, layer (`VPFROZEN`),
+//! annotative-scale, `VPCLIP`, and 3D-camera conservation:
+//!
+//! 1. **Layer 1 (`ModelBBoxIndex` + `ViewportSpatialFilter`)**:
+//!    Precomputes mathematically conservative local AABBs for every `BlockRecord` and top-level
+//!    entity once per layout (O(N), zero `i_overlay`, zero SHX decoding). For every planar 2D
+//!    viewport, inverse-projects `vp_box` into ModelSpace (`vp_model_aabb`) and prunes any
+//!    entity or entire `INSERT`/`MINSERT` subtree guaranteed disjoint from `vp_model_aabb`
+//!    **before** entering leaf tessellation or block recursion. Uncertain/unbounded entities
+//!    (`Ray`, `XLine`, `Spline`, `Dimension`, `Solid3D`, `Unknown`, XREFs, FIELD texts,
+//!    truncated MINSERTs, cyclic blocks, and 3D non-planar viewports) are **never** pruned.
+//! 2. **Layer 2 (`VpExpandSignature` + `CachedViewportModelSnapshot`)**:
+//!    When `>= 2` viewports share the exact same `(vp_frozen_sorted, anno_scale, vp_mat_linear_bits)`
+//!    (differing only by a pure 2D PaperSpace translation `(dx, dy)`), expands `*Model_Space`
+//!    **once** against the union of their `vp_model_aabb`s and materializes each viewport's
+//!    entities/blocks/dim-samples via exact `(dx, dy)` translation prior to per-viewport
+//!    `VPCLIP` and Jacobian rescaling.
+
+use super::*;
+use acadrust::entities::BoundaryEdge;
+use cad_kernel::expander::{
+    as_insert, block_base_point, check_block_expand, expand_insert_corner_cells_se3,
+    minsert_grid_dims, resolve_block_record, BlockExpandGuard, LayerState,
+};
+use std::collections::HashMap;
+
+/// Conservative 2D AABB classification for an entity or block definition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConservativeBounds {
+    /// Guaranteed to emit zero geometry/instances (e.g. hidden by annotative scale or empty poly).
+    Empty,
+    /// Guaranteed superset `[min_x, min_y, max_x, max_y]` of all emitted geometry, text & attribs.
+    Finite([f64; 4]),
+    /// Uncertain, infinite, or diagnostic-bearing (XREF, cycle, Spline, Dimension, 3D, Proxy):
+    /// MUST NEVER be spatially pruned.
+    Unbounded,
+}
+
+impl ConservativeBounds {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unbounded, _) | (_, Self::Unbounded) => Self::Unbounded,
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Finite(a), Self::Finite(b)) => Self::Finite(union_box(a, b)),
+        }
+    }
+}
+
+#[inline]
+fn extend_bb(bb: &mut Option<[f64; 4]>, x: f64, y: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    *bb = Some(match *bb {
+        Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        None => [x, y, x, y],
+    });
+    true
+}
+
+#[inline]
+fn extend_bb_rect(bb: &mut Option<[f64; 4]>, rect: [f64; 4]) -> bool {
+    if !rect.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    *bb = Some(match *bb {
+        Some(cur) => union_box(cur, rect),
+        None => rect,
+    });
+    true
+}
+
+/// True iff `vp_mat` is a finite planar 2D projection (zero Z-to-XY coupling) with invertible 2x2 part.
+#[inline]
+pub fn is_planar_2d_viewport(vp_mat: &Mat4) -> bool {
+    if !vp_mat.0.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if vp_mat.0[2].abs() > 1e-12 || vp_mat.0[6].abs() > 1e-12 {
+        return false;
+    }
+    let m = SceneMat2D::projected(*vp_mat);
+    let det = m.det();
+    det.is_finite() && det.abs() > 1e-18
+}
+
+/// Active ModelSpace spatial filter attached to a [`cad_kernel::expander::WalkHooks`] pass.
+///
+/// Represents one or more PaperSpace clip AABBs (`paper_boxes`, in the walker's current
+/// `vp_mat` coordinate frame) or inverse-projected ModelSpace AABBs. When an entity's
+/// conservative PaperSpace AABB (transformed by the current `mat`) is disjoint from ALL
+/// target boxes, the entity and its entire subtree are skipped in O(1).
+#[derive(Clone, Debug)]
+pub struct PaperSpaceCullBoxes {
+    pub boxes: Vec<[f64; 4]>,
+}
+
+impl PaperSpaceCullBoxes {
+    pub fn single(vp_box: [f64; 4]) -> Self {
+        let diag = (vp_box[2] - vp_box[0]).hypot(vp_box[3] - vp_box[1]);
+        let pad = (diag * 1e-5).max(1e-5);
+        Self {
+            boxes: vec![[
+                vp_box[0] - pad,
+                vp_box[1] - pad,
+                vp_box[2] + pad,
+                vp_box[3] + pad,
+            ]],
+        }
+    }
+
+    pub fn from_boxes(raw_boxes: Vec<[f64; 4]>) -> Self {
+        let boxes = raw_boxes
+            .into_iter()
+            .map(|b| {
+                let diag = (b[2] - b[0]).hypot(b[3] - b[1]);
+                let pad = (diag * 1e-5).max(1e-5);
+                [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+            })
+            .collect();
+        Self { boxes }
+    }
+
+    #[inline]
+    pub fn intersects(&self, bb: [f64; 4]) -> bool {
+        self.boxes.iter().any(|&tb| boxes_intersect(bb, tb))
+    }
+}
+
+/// Precomputed conservative local bounding boxes for all non-space `BlockRecord`s in a document.
+///
+/// Built once per PaperSpace layout in O(N) arithmetic (zero `i_overlay`, zero font decoding)
+/// and shared read-only across all viewports in both `scene_ir` and `rich_ir`.
+pub struct ModelBBoxIndex {
+    block_bounds: HashMap<String, ConservativeBounds>,
+}
+
+impl ModelBBoxIndex {
+    /// Build the conservative block-bounds table once for `doc`.
+    pub fn build(
+        doc: &CadDocument,
+        layer_states: &HashMap<String, LayerState>,
+        anno_scale_name: &str,
+    ) -> Self {
+        let mut memo: HashMap<String, ConservativeBounds> =
+            HashMap::with_capacity(doc.block_records.len());
+        let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+        for br in doc.block_records.iter() {
+            let low = br.name.to_ascii_lowercase();
+            if low.starts_with("*model_space") || low.starts_with("*paper_space") {
+                continue;
+            }
+            if !memo.contains_key(&low) {
+                compute_block_bounds_rec(
+                    doc,
+                    layer_states,
+                    anno_scale_name,
+                    &br.name,
+                    0,
+                    &mut stack,
+                    &mut memo,
+                );
+            }
+        }
+        Self { block_bounds: memo }
+    }
+
+    /// Evaluate a guaranteed-conservative XY AABB for `entity` under `parent_mat` (e.g. `vp_mat`
+    /// composed with any enclosing block transforms).
+    ///
+    /// Returns [`ConservativeBounds::Unbounded`] whenever an exact superset cannot be proven
+    /// cheaply in O(1)/O(V) (ensuring **zero** false culls).
+    pub fn entity_bounds_under(
+        &self,
+        doc: &CadDocument,
+        entity: &EntityType,
+        parent_mat: &Mat4,
+        anno_scale_name: &str,
+    ) -> ConservativeBounds {
+        if !parent_mat.0.iter().all(|v| v.is_finite()) {
+            return ConservativeBounds::Unbounded;
+        }
+        // Only prune under planar 2D-compatible matrices (no Z-to-XY projection coupling).
+        if parent_mat.0[2].abs() > 1e-12 || parent_mat.0[6].abs() > 1e-12 {
+            return ConservativeBounds::Unbounded;
+        }
+        let c = entity.common();
+        let eff_mat = if c.xdictionary_handle.is_some() {
+            // Text-like entities with xdictionary may host FIELD text whose resolved string
+            // differs in length from raw `value`: never risk pruning them.
+            if matches!(
+                entity,
+                EntityType::Text(_)
+                    | EntityType::MText(_)
+                    | EntityType::AttributeEntity(_)
+                    | EntityType::AttributeDefinition(_)
+            ) {
+                return ConservativeBounds::Unbounded;
+            }
+            let Some(anno_mat) = evaluate_entity_annotative_mat2d(doc, entity, anno_scale_name)
+            else {
+                return ConservativeBounds::Empty;
+            };
+            if anno_mat.is_identity() {
+                *parent_mat
+            } else {
+                parent_mat.mul(&anno_mat.embedded())
+            }
+        } else {
+            *parent_mat
+        };
+        conservative_entity_bounds_mat(doc, entity, &eff_mat, &self.block_bounds)
+    }
+
+    /// Return `false` ONLY when `entity` is mathematically guaranteed to fall completely outside
+    /// every target box in `cull_boxes` under `parent_mat`.
+    #[inline]
+    pub fn should_visit_under(
+        &self,
+        doc: &CadDocument,
+        entity: &EntityType,
+        parent_mat: &Mat4,
+        anno_scale_name: &str,
+        cull_boxes: &PaperSpaceCullBoxes,
+    ) -> bool {
+        match self.entity_bounds_under(doc, entity, parent_mat, anno_scale_name) {
+            ConservativeBounds::Unbounded => true,
+            ConservativeBounds::Empty => false,
+            ConservativeBounds::Finite(bb) => cull_boxes.intersects(bb),
+        }
+    }
+}
+
+fn compute_block_bounds_rec(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    anno_scale_name: &str,
+    block_name: &str,
+    depth: usize,
+    stack: &mut Vec<String>,
+    memo: &mut HashMap<String, ConservativeBounds>,
+) -> ConservativeBounds {
+    let key = block_name.to_ascii_lowercase();
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    match check_block_expand(depth, block_name, stack) {
+        BlockExpandGuard::Allow => {}
+        BlockExpandGuard::EmptyName => return ConservativeBounds::Empty,
+        BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
+            return ConservativeBounds::Unbounded;
+        }
+    }
+    let Some(br) = resolve_block_record(doc, block_name) else {
+        return ConservativeBounds::Unbounded;
+    };
+    if br.flags.is_xref || br.flags.is_xref_overlay {
+        memo.insert(key, ConservativeBounds::Unbounded);
+        return ConservativeBounds::Unbounded;
+    }
+    if br.entity_handles.is_empty() {
+        memo.insert(key, ConservativeBounds::Empty);
+        return ConservativeBounds::Empty;
+    }
+
+    stack.push(block_name.to_string());
+    let mut acc = ConservativeBounds::Empty;
+    for &eh in &br.entity_handles {
+        let Some(child) = doc.get_entity(eh) else {
+            continue;
+        };
+        let cc = child.common();
+        if cc.invisible {
+            continue;
+        }
+        // Globally hidden non-"0" layers are invisible in EVERY viewport regardless of VPFROZEN.
+        if !cc.layer.is_empty() && cc.layer != "0" {
+            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer)
+                .is_some_and(|ls| !ls.visible)
+            {
+                continue;
+            }
+        }
+        let child_mat = if cc.xdictionary_handle.is_some() {
+            // Text-like entities with xdictionary may contain FIELD expressions whose resolved
+            // string length differs from raw `value`.
+            if matches!(
+                child,
+                EntityType::Text(_)
+                    | EntityType::MText(_)
+                    | EntityType::AttributeEntity(_)
+                    | EntityType::AttributeDefinition(_)
+            ) {
+                acc = ConservativeBounds::Unbounded;
+                break;
+            }
+            match evaluate_entity_annotative_mat2d(doc, child, anno_scale_name) {
+                None => continue,
+                Some(am) if am.is_identity() => Mat4::IDENTITY,
+                Some(am) => am.embedded(),
+            }
+        } else {
+            Mat4::IDENTITY
+        };
+        let child_bounds = if let Some(sub_ins) = as_insert(child) {
+            let (_, _, grid_trunc) = minsert_grid_dims(sub_ins, MAX_MINSERT_DIM);
+            if grid_trunc {
+                ConservativeBounds::Unbounded
+            } else {
+                let sub_b = compute_block_bounds_rec(
+                    doc,
+                    layer_states,
+                    anno_scale_name,
+                    &sub_ins.block_name,
+                    depth + 1,
+                    stack,
+                    memo,
+                );
+                transform_insert_conservative(doc, sub_ins, &child_mat, sub_b)
+            }
+        } else {
+            conservative_leaf_bounds(child, &child_mat)
+        };
+        acc = acc.merge(child_bounds);
+        if matches!(acc, ConservativeBounds::Unbounded) {
+            break;
+        }
+    }
+    stack.pop();
+    memo.insert(key, acc);
+    acc
+}
+
+fn conservative_entity_bounds_mat(
+    doc: &CadDocument,
+    entity: &EntityType,
+    mat: &Mat4,
+    block_bounds: &HashMap<String, ConservativeBounds>,
+) -> ConservativeBounds {
+    if let Some(ins) = as_insert(entity) {
+        let (_, _, grid_trunc) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
+        if grid_trunc {
+            return ConservativeBounds::Unbounded;
+        }
+        let key = ins.block_name.to_ascii_lowercase();
+        let Some(&sub_b) = block_bounds.get(&key) else {
+            return ConservativeBounds::Unbounded;
+        };
+        return transform_insert_conservative(doc, ins, mat, sub_b);
+    }
+    conservative_leaf_bounds(entity, mat)
+}
+
+fn transform_insert_conservative(
+    doc: &CadDocument,
+    ins: &Insert,
+    parent_mat: &Mat4,
+    block_local: ConservativeBounds,
+) -> ConservativeBounds {
+    if matches!(block_local, ConservativeBounds::Unbounded) {
+        return ConservativeBounds::Unbounded;
+    }
+    let base_pt = block_base_point(doc, &ins.block_name);
+    let (corners, truncated) = expand_insert_corner_cells_se3(ins, base_pt, None, MAX_MINSERT_DIM);
+    if truncated || corners.is_empty() {
+        return ConservativeBounds::Unbounded;
+    }
+    let mut bb: Option<[f64; 4]> = None;
+    for cell in &corners {
+        let child_world = parent_mat.mul(&cell.mat4);
+        // Always include cell origin so BlockInstanceRow for an empty block is never falsely pruned.
+        let (ox, oy) = child_world.apply_xyz_xy(base_pt.x, base_pt.y, base_pt.z);
+        if !extend_bb(&mut bb, ox, oy) {
+            return ConservativeBounds::Unbounded;
+        }
+        if let ConservativeBounds::Finite(lbb) = block_local {
+            for &(lx, ly) in &[
+                (lbb[0], lbb[1]),
+                (lbb[2], lbb[1]),
+                (lbb[2], lbb[3]),
+                (lbb[0], lbb[3]),
+            ] {
+                let (wx, wy) = child_world.apply_xy(lx, ly);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+        }
+    }
+    // Attached ATTRIB entities live in parent coordinates and may lie outside the block body.
+    for att in &ins.attributes {
+        if att.flags.invisible || att.common.invisible {
+            continue;
+        }
+        if att.common.xdictionary_handle.is_some() {
+            return ConservativeBounds::Unbounded;
+        }
+        match conservative_attrib_bounds(att, parent_mat) {
+            ConservativeBounds::Unbounded => return ConservativeBounds::Unbounded,
+            ConservativeBounds::Empty => {}
+            ConservativeBounds::Finite(abb) => {
+                if !extend_bb_rect(&mut bb, abb) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+        }
+    }
+    match bb {
+        Some(rect) => ConservativeBounds::Finite(rect),
+        None => ConservativeBounds::Empty,
+    }
+}
+
+#[inline]
+fn mat_xy_l1_norms(m: &Mat4) -> (f64, f64) {
+    let sx = m.0[0].abs() + m.0[1].abs();
+    let sy = m.0[4].abs() + m.0[5].abs();
+    (sx, sy)
+}
+
+#[inline]
+fn mat_xyz_l1_norms(m: &Mat4) -> (f64, f64) {
+    let sx = m.0[0].abs() + m.0[1].abs() + m.0[2].abs();
+    let sy = m.0[4].abs() + m.0[5].abs() + m.0[6].abs();
+    (sx, sy)
+}
+
+/// Conservative O(V) bulge-aware polyline bounding box under `plane`.
+///
+/// For any circular arc segment with half-chord `h` and bulge `b`, every point on the arc
+/// lies within Euclidean distance `R = h * max(1.0, |b|)` of the chord midpoint.
+fn conservative_bulge_poly_bounds<I>(
+    verts: I,
+    closed: bool,
+    plane: &Mat4,
+    extra_pad_local: f64,
+) -> ConservativeBounds
+where
+    I: ExactSizeIterator<Item = (f64, f64, f64, f64)>,
+{
+    let n = verts.len();
+    if n == 0 {
+        return ConservativeBounds::Empty;
+    }
+    let pts: Vec<(f64, f64, f64, f64)> = verts.collect();
+    let (sx, sy) = mat_xy_l1_norms(plane);
+    if !sx.is_finite() || !sy.is_finite() || !extra_pad_local.is_finite() {
+        return ConservativeBounds::Unbounded;
+    }
+    let mut bb: Option<[f64; 4]> = None;
+    for &(x, y, z, _) in &pts {
+        let (wx, wy) = plane.apply_xyz_xy(x, y, z);
+        if !extend_bb(&mut bb, wx, wy) {
+            return ConservativeBounds::Unbounded;
+        }
+    }
+    let segs = if closed && n >= 2 { n } else { n.saturating_sub(1) };
+    for i in 0..segs {
+        let (x0, y0, z0, b0) = pts[i];
+        if b0 == 0.0 {
+            continue;
+        }
+        if !b0.is_finite() {
+            return ConservativeBounds::Unbounded;
+        }
+        let (x1, y1, z1, _) = pts[(i + 1) % n];
+        let h = 0.5 * (x1 - x0).hypot(y1 - y0);
+        if !h.is_finite() {
+            return ConservativeBounds::Unbounded;
+        }
+        let rad = h * b0.abs().max(1.0);
+        let (mx, my) = plane.apply_xyz_xy(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
+        let rx = rad * sx;
+        let ry = rad * sy;
+        if !extend_bb_rect(&mut bb, [mx - rx, my - ry, mx + rx, my + ry]) {
+            return ConservativeBounds::Unbounded;
+        }
+    }
+    match bb {
+        Some([x0, y0, x1, y1]) => {
+            if extra_pad_local > 0.0 {
+                let px = extra_pad_local * sx;
+                let py = extra_pad_local * sy;
+                let padded = [x0 - px, y0 - py, x1 + px, y1 + py];
+                if padded.iter().all(|v| v.is_finite()) {
+                    ConservativeBounds::Finite(padded)
+                } else {
+                    ConservativeBounds::Unbounded
+                }
+            } else {
+                ConservativeBounds::Finite([x0, y0, x1, y1])
+            }
+        }
+        None => ConservativeBounds::Empty,
+    }
+}
+
+fn conservative_attrib_bounds(
+    att: &acadrust::entities::AttributeEntity,
+    mat: &Mat4,
+) -> ConservativeBounds {
+    if !att.height.is_finite() || !att.width_factor.is_finite() {
+        return ConservativeBounds::Unbounded;
+    }
+    let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(att.normal));
+    let (sx, sy) = mat_xy_l1_norms(&ocs);
+    let mut bb: Option<[f64; 4]> = None;
+    let (ix, iy) = ocs.apply_xyz_xy(
+        att.insertion_point.x,
+        att.insertion_point.y,
+        att.insertion_point.z,
+    );
+    if !extend_bb(&mut bb, ix, iy) {
+        return ConservativeBounds::Unbounded;
+    }
+    if att.alignment_point.x.is_finite()
+        && att.alignment_point.y.is_finite()
+        && att.alignment_point.z.is_finite()
+        && (att.alignment_point.x.abs() > 1e-9 || att.alignment_point.y.abs() > 1e-9)
+    {
+        let (ax, ay) = ocs.apply_xyz_xy(
+            att.alignment_point.x,
+            att.alignment_point.y,
+            att.alignment_point.z,
+        );
+        if !extend_bb(&mut bb, ax, ay) {
+            return ConservativeBounds::Unbounded;
+        }
+    }
+    let h = att.height.abs();
+    let max_chars = att.value.len().max(1) as f64;
+    let span = max_chars * h * att.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
+    let Some([x0, y0, x1, y1]) = bb else {
+        return ConservativeBounds::Empty;
+    };
+    let rx = span * sx;
+    let ry = span * sy;
+    let out = [x0 - rx, y0 - ry, x1 + rx, y1 + ry];
+    if out.iter().all(|v| v.is_finite()) {
+        ConservativeBounds::Finite(out)
+    } else {
+        ConservativeBounds::Unbounded
+    }
+}
+
+fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBounds {
+    match entity {
+        EntityType::Line(ln) => {
+            let mut bb = None;
+            let (x0, y0) = mat.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
+            let (x1, y1) = mat.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
+            if extend_bb(&mut bb, x0, y0) && extend_bb(&mut bb, x1, y1) {
+                bb.map_or(ConservativeBounds::Empty, ConservativeBounds::Finite)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::Point(pt) => {
+            let (x, y) = mat.apply_xyz_xy(pt.location.x, pt.location.y, pt.location.z);
+            if x.is_finite() && y.is_finite() {
+                ConservativeBounds::Finite([x, y, x, y])
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::Circle(c) => {
+            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(c.normal));
+            let (cx, cy) = ocs.apply_xyz_xy(c.center.x, c.center.y, c.center.z);
+            let r = c.radius.abs();
+            let (sx, sy) = mat_xy_l1_norms(&ocs);
+            let rx = r * sx;
+            let ry = r * sy;
+            let out = [cx - rx, cy - ry, cx + rx, cy + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::Arc(a) => {
+            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(a.normal));
+            let (cx, cy) = ocs.apply_xyz_xy(a.center.x, a.center.y, a.center.z);
+            let r = a.radius.abs();
+            let (sx, sy) = mat_xy_l1_norms(&ocs);
+            let rx = r * sx;
+            let ry = r * sy;
+            let out = [cx - rx, cy - ry, cx + rx, cy + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::Ellipse(el) => {
+            let (cx, cy) = mat.apply_xyz_xy(el.center.x, el.center.y, el.center.z);
+            let major = el.major_axis.x.hypot(el.major_axis.y).hypot(el.major_axis.z);
+            let r = major * el.minor_axis_ratio.abs().max(1.0);
+            let (sx, sy) = mat_xyz_l1_norms(mat);
+            let rx = r * sx;
+            let ry = r * sy;
+            let out = [cx - rx, cy - ry, cx + rx, cy + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::LwPolyline(lp) => {
+            let plane = mat.mul(&Mat4::from_ocs_arbitrary_axis(lp.normal));
+            let max_w = lp
+                .vertices
+                .iter()
+                .fold(lp.constant_width.abs(), |acc, v| {
+                    acc.max(v.start_width.abs()).max(v.end_width.abs())
+                });
+            // Pad by 2x max vertex width so filled wide polylines & miter joins in rich_ir
+            // are also 100% enclosed.
+            conservative_bulge_poly_bounds(
+                lp.vertices
+                    .iter()
+                    .map(|v| (v.location.x, v.location.y, lp.elevation, v.bulge)),
+                lp.is_closed,
+                &plane,
+                max_w * 2.0,
+            )
+        }
+        EntityType::Polyline2D(p2) => {
+            let plane = mat.mul(&Mat4::from_ocs_arbitrary_axis(p2.normal));
+            let max_w = p2.vertices.iter().fold(0.0_f64, |acc, v| {
+                acc.max(v.start_width.abs()).max(v.end_width.abs())
+            });
+            conservative_bulge_poly_bounds(
+                p2.vertices
+                    .iter()
+                    .map(|v| (v.location.x, v.location.y, p2.elevation, v.bulge)),
+                p2.flags.is_closed(),
+                &plane,
+                max_w * 2.0,
+            )
+        }
+        EntityType::Polyline(p) => {
+            if p.vertices.is_empty() {
+                return ConservativeBounds::Empty;
+            }
+            let mut bb = None;
+            for v in &p.vertices {
+                let (wx, wy) = mat.apply_xy(v.location.x, v.location.y);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+            bb.map_or(ConservativeBounds::Empty, ConservativeBounds::Finite)
+        }
+        EntityType::Polyline3D(p3) => {
+            if p3.vertices.is_empty() {
+                return ConservativeBounds::Empty;
+            }
+            let mut bb = None;
+            for v in &p3.vertices {
+                let (wx, wy) = mat.apply_xyz_xy(v.position.x, v.position.y, v.position.z);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+            bb.map_or(ConservativeBounds::Empty, ConservativeBounds::Finite)
+        }
+        EntityType::Leader(ld) => {
+            if ld.vertices.is_empty() {
+                return ConservativeBounds::Empty;
+            }
+            let mut bb = None;
+            for v in &ld.vertices {
+                let (wx, wy) = mat.apply_xyz_xy(v.x, v.y, v.z);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+            bb.map_or(ConservativeBounds::Empty, ConservativeBounds::Finite)
+        }
+        EntityType::Solid(so) => {
+            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(so.normal));
+            let mut bb = None;
+            for pt in [
+                so.first_corner,
+                so.second_corner,
+                so.third_corner,
+                so.fourth_corner,
+            ] {
+                let (wx, wy) = ocs.apply_xyz_xy(pt.x, pt.y, pt.z);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return ConservativeBounds::Unbounded;
+                }
+            }
+            bb.map_or(ConservativeBounds::Empty, ConservativeBounds::Finite)
+        }
+        EntityType::Hatch(h) => conservative_hatch_bounds(h, mat),
+        EntityType::Text(t) => {
+            if !t.height.is_finite() || !t.width_factor.is_finite() {
+                return ConservativeBounds::Unbounded;
+            }
+            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(t.normal));
+            let (sx, sy) = mat_xy_l1_norms(&ocs);
+            let mut bb = None;
+            let (ix, iy) = ocs.apply_xyz_xy(
+                t.insertion_point.x,
+                t.insertion_point.y,
+                t.insertion_point.z,
+            );
+            if !extend_bb(&mut bb, ix, iy) {
+                return ConservativeBounds::Unbounded;
+            }
+            if let Some(ap) = t.alignment_point {
+                if ap.x.is_finite()
+                    && ap.y.is_finite()
+                    && ap.z.is_finite()
+                    && (ap.x.abs() > 1e-9 || ap.y.abs() > 1e-9)
+                {
+                    let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
+                    if !extend_bb(&mut bb, ax, ay) {
+                        return ConservativeBounds::Unbounded;
+                    }
+                }
+            }
+            let h = t.height.abs();
+            let max_chars = t.value.len().max(1) as f64;
+            let span = max_chars * h * t.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
+            let Some([x0, y0, x1, y1]) = bb else {
+                return ConservativeBounds::Empty;
+            };
+            let rx = span * sx;
+            let ry = span * sy;
+            let out = [x0 - rx, y0 - ry, x1 + rx, y1 + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::MText(m) => {
+            if !m.height.is_finite() {
+                return ConservativeBounds::Unbounded;
+            }
+            let (ix, iy) = mat.apply_xyz_xy(
+                m.insertion_point.x,
+                m.insertion_point.y,
+                m.insertion_point.z,
+            );
+            let (sx, sy) = mat_xyz_l1_norms(mat);
+            let h = m.height.abs();
+            let max_chars = m.value.len().max(1) as f64;
+            let rw = if m.rectangle_width.is_finite() {
+                m.rectangle_width.abs()
+            } else {
+                0.0
+            };
+            let rh = m
+                .rectangle_height
+                .filter(|v| v.is_finite())
+                .map(|v| v.abs())
+                .unwrap_or(0.0);
+            let span = (max_chars * h * 2.5).max(rw * 2.0).max(rh * 2.0) + h * 6.0;
+            let rx = span * sx;
+            let ry = span * sy;
+            let out = [ix - rx, iy - ry, ix + rx, iy + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        EntityType::AttributeEntity(att) => conservative_attrib_bounds(att, mat),
+        EntityType::AttributeDefinition(def) => {
+            if !def.height.is_finite() || !def.width_factor.is_finite() {
+                return ConservativeBounds::Unbounded;
+            }
+            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(def.normal));
+            let (ix, iy) = ocs.apply_xyz_xy(
+                def.insertion_point.x,
+                def.insertion_point.y,
+                def.insertion_point.z,
+            );
+            let (sx, sy) = mat_xy_l1_norms(&ocs);
+            let h = def.height.abs();
+            let max_chars = def.default_value.len().max(def.tag.len()).max(1) as f64;
+            let span = max_chars * h * def.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
+            let rx = span * sx;
+            let ry = span * sy;
+            let out = [ix - rx, iy - ry, ix + rx, iy + ry];
+            if out.iter().all(|v| v.is_finite()) {
+                ConservativeBounds::Finite(out)
+            } else {
+                ConservativeBounds::Unbounded
+            }
+        }
+        // All other entity types (Spline, Dimension, MultiLeader, Table, Ray, XLine, Wipeout,
+        // Helix, Solid3D, Region, Surface, Body, MLine, Tolerance, Shape, RasterImage, Ole2Frame,
+        // Underlay, Unknown/Proxy) stay Unbounded so they are NEVER falsely pruned.
+        _ => ConservativeBounds::Unbounded,
+    }
+}
+
+fn conservative_hatch_bounds(h: &acadrust::entities::Hatch, mat: &Mat4) -> ConservativeBounds {
+    if h.paths.is_empty() {
+        return ConservativeBounds::Empty;
+    }
+    let plane = crate::hatch_plane(h, mat);
+    let (sx, sy) = mat_xy_l1_norms(&plane);
+    if !sx.is_finite() || !sy.is_finite() {
+        return ConservativeBounds::Unbounded;
+    }
+    let mut bb: Option<[f64; 4]> = None;
+    for path in &h.paths {
+        if path.edges.is_empty() {
+            return ConservativeBounds::Unbounded;
+        }
+        for edge in &path.edges {
+            match edge {
+                BoundaryEdge::Polyline(hp) => {
+                    match conservative_bulge_poly_bounds(
+                        hp.vertices.iter().map(|v| (v.x, v.y, 0.0, v.z)),
+                        hp.is_closed,
+                        &plane,
+                        0.0,
+                    ) {
+                        ConservativeBounds::Unbounded => return ConservativeBounds::Unbounded,
+                        ConservativeBounds::Empty => {}
+                        ConservativeBounds::Finite(pbb) => {
+                            if !extend_bb_rect(&mut bb, pbb) {
+                                return ConservativeBounds::Unbounded;
+                            }
+                        }
+                    }
+                }
+                BoundaryEdge::Line(l) => {
+                    let (x0, y0) = plane.apply_xy(l.start.x, l.start.y);
+                    let (x1, y1) = plane.apply_xy(l.end.x, l.end.y);
+                    if !extend_bb(&mut bb, x0, y0) || !extend_bb(&mut bb, x1, y1) {
+                        return ConservativeBounds::Unbounded;
+                    }
+                }
+                BoundaryEdge::CircularArc(a) => {
+                    let (cx, cy) = plane.apply_xy(a.center.x, a.center.y);
+                    let r = a.radius.abs();
+                    let rx = r * sx;
+                    let ry = r * sy;
+                    if !extend_bb_rect(&mut bb, [cx - rx, cy - ry, cx + rx, cy + ry]) {
+                        return ConservativeBounds::Unbounded;
+                    }
+                }
+                BoundaryEdge::EllipticArc(el) => {
+                    let (cx, cy) = plane.apply_xy(el.center.x, el.center.y);
+                    let major = el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y);
+                    let r = major * el.minor_axis_ratio.abs().max(1.0);
+                    let rx = r * sx;
+                    let ry = r * sy;
+                    if !extend_bb_rect(&mut bb, [cx - rx, cy - ry, cx + rx, cy + ry]) {
+                        return ConservativeBounds::Unbounded;
+                    }
+                }
+                BoundaryEdge::Spline(sp) => {
+                    if sp.control_points.is_empty() {
+                        return ConservativeBounds::Unbounded;
+                    }
+                    // Rational NURBS with non-positive weights can leave the control-point convex hull.
+                    if sp.rational && sp.control_points.iter().any(|p| !p.z.is_finite() || p.z <= 0.0) {
+                        return ConservativeBounds::Unbounded;
+                    }
+                    for cp in &sp.control_points {
+                        let (wx, wy) = plane.apply_xy(cp.x, cp.y);
+                        if !extend_bb(&mut bb, wx, wy) {
+                            return ConservativeBounds::Unbounded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match bb {
+        Some(rect) => ConservativeBounds::Finite(rect),
+        None => ConservativeBounds::Empty,
+    }
+}
+
+// ===========================================================================
+// Layer 2: Same-Signature Multi-Viewport Expansion Snapshot Cache
+// ===========================================================================
+
+/// Canonical expansion signature grouping PaperSpace viewports that share the exact same
+/// `VPFROZEN` layer set, active annotative scale, and planar 2D camera orientation.
+///
+/// - When `axis_aligned_top_view == true` (`m00 == m11 > 0`, `m01 == m10 == 0`, `m02 == m12 == 0`),
+///   ALL axis-aligned top-down viewports with the same `(vp_frozen, anno_scale)` share ONE group
+///   even across different `vp_scale` zoom levels (re-projected via exact positive uniform scale
+///   + translation `(s, dx, dy)` when the snapshot contains no scale-sensitive `Dimension`/
+///   `Spline`/`Exploded` entities, or exact pure translation when `s == 1.0`).
+/// - For rotated/twisted planar viewports, groups by exact normalized orientation bits so
+///   identical-orientation viewports still share via pure translation `(dx, dy)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VpExpandSignature {
+    vp_frozen: Vec<String>,
+    anno_scale: String,
+    /// `None` for axis-aligned positive-scale top-down planar views; `Some(linear_bits)` for
+    /// rotated/twisted/non-uniform planar views (exact pure-translation reuse only).
+    exact_linear_bits: Option<[u64; 6]>,
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn is_axis_aligned_positive_planar(vp_mat: &Mat4) -> bool {
+    let a = vp_mat.0[0];
+    let b = vp_mat.0[1];
+    let z0 = vp_mat.0[2];
+    let c = vp_mat.0[4];
+    let d = vp_mat.0[5];
+    let z1 = vp_mat.0[6];
+    a.is_finite()
+        && d.is_finite()
+        && a > 1e-12
+        && (a - d).abs() <= a * 1e-12
+        && b.abs() <= 1e-12
+        && c.abs() <= 1e-12
+        && z0.abs() <= 1e-12
+        && z1.abs() <= 1e-12
+}
+
+impl VpExpandSignature {
+    pub fn from_viewport(
+        vp_frozen: &HashSet<String>,
+        anno_scale: &str,
+        vp_mat: &Mat4,
+    ) -> Option<Self> {
+        if !is_planar_2d_viewport(vp_mat) {
+            return None;
+        }
+        let mut frozen_sorted: Vec<String> = vp_frozen.iter().cloned().collect();
+        frozen_sorted.sort_unstable();
+        let exact_linear_bits = if is_axis_aligned_positive_planar(vp_mat) {
+            None
+        } else {
+            Some([
+                canonical_f64_bits(vp_mat.0[0]),
+                canonical_f64_bits(vp_mat.0[1]),
+                canonical_f64_bits(vp_mat.0[2]),
+                canonical_f64_bits(vp_mat.0[4]),
+                canonical_f64_bits(vp_mat.0[5]),
+                canonical_f64_bits(vp_mat.0[6]),
+            ])
+        };
+        Some(Self {
+            vp_frozen: frozen_sorted,
+            anno_scale: anno_scale.to_string(),
+            exact_linear_bits,
+        })
+    }
+}
+
+/// Pre-clipped ModelSpace expansion snapshot shared across viewports with an identical
+/// [`VpExpandSignature`].
+pub struct CachedViewportModelSnapshot {
+    pub origin_scale: f64,
+    pub origin_tx: f64,
+    pub origin_ty: f64,
+    pub entities: Vec<SceneEntity>,
+    pub block_instances: Vec<BlockInstanceRow>,
+    pub dim_samples: Vec<crate::DimScaleSample>,
+    pub ole_frames: Vec<OleFrameRef>,
+    /// True when pure translation `(s == 1.0)` is 100% exact (`!has_spline_map`).
+    pub can_translate_exact: bool,
+    /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
+    /// (`!has_spline_map && !has_dimension && !has_exploded`).
+    pub can_uniform_scale_exact: bool,
+}
+
+#[inline]
+fn scale_shift_bbox(b: [f64; 4], s: f64, tx: f64, ty: f64) -> [f64; 4] {
+    [
+        b[0] * s + tx,
+        b[1] * s + ty,
+        b[2] * s + tx,
+        b[3] * s + ty,
+    ]
+}
+
+/// Compute `(scale_ratio, tx, ty)` mapping points from `origin` viewport PaperSpace into
+/// `target` viewport PaperSpace: `p_target = scale_ratio * p_origin + (tx, ty)`.
+#[inline]
+pub fn relative_similarity_2d(
+    origin_scale: f64,
+    origin_tx: f64,
+    origin_ty: f64,
+    target_mat: &Mat4,
+) -> Option<(f64, f64, f64, bool)> {
+    let target_scale = target_mat.0[0];
+    if !origin_scale.is_finite()
+        || !target_scale.is_finite()
+        || origin_scale.abs() <= 1e-18
+        || target_scale.abs() <= 1e-18
+    {
+        return None;
+    }
+    let is_pure_translation = (target_scale - origin_scale).abs() <= origin_scale.abs() * 1e-12;
+    let s = if is_pure_translation {
+        1.0
+    } else {
+        target_scale / origin_scale
+    };
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let tx = target_mat.0[3] - s * origin_tx;
+    let ty = target_mat.0[7] - s * origin_ty;
+    (tx.is_finite() && ty.is_finite()).then_some((s, tx, ty, is_pure_translation))
+}
+
+/// Apply an exact positive uniform similarity `p' = s * p + (tx, ty)` and target `space` tag
+/// to a cached `SceneEntity`.
+pub fn transform_scene_entity_similarity(
+    src: &SceneEntity,
+    s: f64,
+    tx: f64,
+    ty: f64,
+    vp_space: &str,
+) -> SceneEntity {
+    let mut ent = src.clone();
+    ent.space.clear();
+    ent.space.push_str(vp_space);
+    ent.bbox = scale_shift_bbox(ent.bbox, s, tx, ty);
+    let is_scale = (s - 1.0).abs() > 1e-12;
+    let is_shift = tx != 0.0 || ty != 0.0;
+    if is_scale {
+        let s2 = s * s;
+        if ent.etype != "DIMENSION" {
+            ent.length *= s;
+        }
+        ent.area *= s2;
+        ent.height *= s;
+        for (delta, len) in &mut ent.seg_curvatures {
+            *delta *= s2;
+            *len *= s;
+        }
+    }
+    if is_scale || is_shift {
+        let s2 = s * s;
+        for p in &mut ent.points {
+            p[0] = p[0] * s + tx;
+            p[1] = p[1] * s + ty;
+        }
+        if let Some(ref mut hp) = ent.hatch_paths {
+            if let Some(ref mut metric) = hp.metric {
+                if is_scale {
+                    metric.sampled *= s2;
+                    metric.xy.a *= s;
+                    metric.xy.b *= s;
+                    metric.xy.c *= s;
+                    metric.xy.d *= s;
+                }
+                metric.xy.tx = metric.xy.tx * s + tx;
+                metric.xy.ty = metric.xy.ty * s + ty;
+            }
+        }
+        if let Some(ref mut hg) = ent.hatch {
+            if let Some(ref mut org) = hg.pattern.origin {
+                org[0] = org[0] * s + tx;
+                org[1] = org[1] * s + ty;
+            }
+            for lp in &mut hg.boundary_loops {
+                lp.bbox = scale_shift_bbox(lp.bbox, s, tx, ty);
+                if is_scale {
+                    lp.area *= s2;
+                }
+                for p in &mut lp.points {
+                    p[0] = p[0] * s + tx;
+                    p[1] = p[1] * s + ty;
+                }
+            }
+        }
+        if let Some(ref mut ml) = ent.multileader {
+            if is_scale {
+                ml.text_height *= s;
+                ml.arrowhead_size *= s;
+            }
+            for poly in &mut ml.leaders {
+                for p in poly {
+                    p[0] = p[0] * s + tx;
+                    p[1] = p[1] * s + ty;
+                }
+            }
+            for root in &mut ml.roots {
+                if is_scale {
+                    root.landing_distance *= s;
+                }
+                root.connection_point[0] = root.connection_point[0] * s + tx;
+                root.connection_point[1] = root.connection_point[1] * s + ty;
+                if let Some(ref mut le) = root.landing_end {
+                    le[0] = le[0] * s + tx;
+                    le[1] = le[1] * s + ty;
+                }
+                for line in &mut root.lines {
+                    for p in line {
+                        p[0] = p[0] * s + tx;
+                        p[1] = p[1] * s + ty;
+                    }
+                }
+            }
+            for ah in &mut ml.arrowheads {
+                ah.tip[0] = ah.tip[0] * s + tx;
+                ah.tip[1] = ah.tip[1] * s + ty;
+                if is_scale {
+                    ah.size *= s;
+                }
+            }
+            if let Some(ref mut ca) = ml.content_at {
+                ca[0] = ca[0] * s + tx;
+                ca[1] = ca[1] * s + ty;
+            }
+        }
+        if let Some(ref mut dim) = ent.dimension {
+            if let Some(ref mut p) = dim.defpoint1 {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.defpoint2 {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.angle_vertex {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.defpoint3 {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.dim_line_point {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut p) = dim.text_middle_point {
+                p[0] = p[0] * s + tx;
+                p[1] = p[1] * s + ty;
+            }
+            if let Some(ref mut gfx) = dim.graphics {
+                for seg in &mut gfx.lines {
+                    seg[0][0] = seg[0][0] * s + tx;
+                    seg[0][1] = seg[0][1] * s + ty;
+                    seg[1][0] = seg[1][0] * s + tx;
+                    seg[1][1] = seg[1][1] * s + ty;
+                }
+                for solid in &mut gfx.solids {
+                    for p in solid {
+                        p[0] = p[0] * s + tx;
+                        p[1] = p[1] * s + ty;
+                    }
+                }
+                for arc in &mut gfx.arcs {
+                    arc.center[0] = arc.center[0] * s + tx;
+                    arc.center[1] = arc.center[1] * s + ty;
+                    if is_scale {
+                        arc.radius *= s;
+                    }
+                }
+            }
+        }
+        if let Some(ref mut arc) = ent.projected_arc {
+            arc.center.0 = arc.center.0 * s + tx;
+            arc.center.1 = arc.center.1 * s + ty;
+            if is_scale {
+                arc.u.0 *= s;
+                arc.u.1 *= s;
+                arc.v.0 *= s;
+                arc.v.1 *= s;
+            }
+        }
+        if let Some(ref mut segs) = ent.curve_segments {
+            for seg in segs.iter_mut() {
+                match seg {
+                    PolyCurveSeg::Line(a, b) => {
+                        a[0] = a[0] * s + tx;
+                        a[1] = a[1] * s + ty;
+                        b[0] = b[0] * s + tx;
+                        b[1] = b[1] * s + ty;
+                    }
+                    PolyCurveSeg::Arc(arc) => {
+                        arc.center.0 = arc.center.0 * s + tx;
+                        arc.center.1 = arc.center.1 * s + ty;
+                        if is_scale {
+                            arc.u.0 *= s;
+                            arc.u.1 *= s;
+                            arc.v.0 *= s;
+                            arc.v.1 *= s;
+                        }
+                    }
+                    PolyCurveSeg::Shallow(arc, [a, b]) => {
+                        arc.center.0 = arc.center.0 * s + tx;
+                        arc.center.1 = arc.center.1 * s + ty;
+                        if is_scale {
+                            arc.u.0 *= s;
+                            arc.u.1 *= s;
+                            arc.v.0 *= s;
+                            arc.v.1 *= s;
+                        }
+                        a[0] = a[0] * s + tx;
+                        a[1] = a[1] * s + ty;
+                        b[0] = b[0] * s + tx;
+                        b[1] = b[1] * s + ty;
+                    }
+                }
+            }
+        }
+    }
+    ent
+}
+
+/// Materialize entities, block instances, and dim samples for a viewport sharing `snap`'s
+/// [`VpExpandSignature`], pre-filtering against `vp_box` before cloning.
+///
+/// Returns `true` if materialized from cache, or `false` if the target viewport requires a
+/// direct walk fallback (e.g. cross-scale snapshot containing a `Dimension` or `Spline`).
+pub(super) fn try_materialize_from_snapshot(
+    snap: &CachedViewportModelSnapshot,
+    vp_mat: &Mat4,
+    vp_box: [f64; 4],
+    vp_space: &str,
+    ctx: &mut BuildCtx<'_>,
+) -> bool {
+    let Some((s, tx, ty, is_pure_translation)) =
+        relative_similarity_2d(snap.origin_scale, snap.origin_tx, snap.origin_ty, vp_mat)
+    else {
+        return false;
+    };
+    if is_pure_translation {
+        if !snap.can_translate_exact {
+            return false;
+        }
+    } else if !snap.can_uniform_scale_exact {
+        return false;
+    }
+    for ent in &snap.entities {
+        let shifted_bb = scale_shift_bbox(ent.bbox, s, tx, ty);
+        if !boxes_intersect(shifted_bb, vp_box) {
+            continue;
+        }
+        ctx.entities
+            .push(transform_scene_entity_similarity(ent, s, tx, ty, vp_space));
+    }
+    let mut def_remap: HashMap<usize, Arc<InsertFields>> = HashMap::new();
+    for blk in &snap.block_instances {
+        let shifted_bb = scale_shift_bbox(blk.bbox, s, tx, ty);
+        if !boxes_intersect(shifted_bb, vp_box) {
+            continue;
+        }
+        let ptr = Arc::as_ptr(&blk.definition) as usize;
+        let def = def_remap
+            .entry(ptr)
+            .or_insert_with(|| {
+                let src = &blk.definition;
+                Arc::new(InsertFields {
+                    handle: src.handle,
+                    handle_hex: src.handle_hex.clone(),
+                    block_name: src.block_name.clone(),
+                    canonical_block: src.canonical_block.clone(),
+                    raw_block_name: src.raw_block_name.clone(),
+                    is_dynamic_block: src.is_dynamic_block,
+                    layer: src.layer.clone(),
+                    space: vp_space.to_string(),
+                })
+            })
+            .clone();
+        ctx.block_instances.push(BlockInstanceRow {
+            source_document_id: blk.source_document_id,
+            referenced_document_id: blk.referenced_document_id,
+            insert_handle_path: Arc::clone(&blk.insert_handle_path),
+            definition: def,
+            x: blk.x * s + tx,
+            y: blk.y * s + ty,
+            scale_x: blk.scale_x * s,
+            scale_y: blk.scale_y * s,
+            rotation_deg: blk.rotation_deg,
+            minsert_row: blk.minsert_row,
+            minsert_col: blk.minsert_col,
+            bbox: shifted_bb,
+            attribs: Arc::clone(&blk.attribs),
+        });
+    }
+    for sample in &snap.dim_samples {
+        let shifted_bb = scale_shift_bbox(sample.bbox, s, tx, ty);
+        if !boxes_intersect(shifted_bb, vp_box) {
+            continue;
+        }
+        ctx.dim_samples.push(crate::DimScaleSample {
+            bbox: shifted_bb,
+            dimlfac: sample.dimlfac,
+            dimpost_unit_to_m: sample.dimpost_unit_to_m,
+            explicit_m_per_cad: sample.explicit_m_per_cad,
+        });
+    }
+    for ole in &snap.ole_frames {
+        let shifted_bb = scale_shift_bbox(ole.bbox, s, tx, ty);
+        if !boxes_intersect(shifted_bb, vp_box) {
+            continue;
+        }
+        ctx.ole_frames.push(OleFrameRef {
+            source_document_id: ole.source_document_id,
+            handle: ole.handle,
+            handle_hex: ole.handle_hex.clone(),
+            layer: ole.layer.clone(),
+            space: vp_space.to_string(),
+            insert_handle_path: Arc::clone(&ole.insert_handle_path),
+            bbox: shifted_bb,
+            source_application: ole.source_application.clone(),
+        });
+    }
+    true
+}
+
+/// Map a member viewport's PaperSpace `vp_box` into the group anchor's PaperSpace frame so the
+/// anchor's single `*Model_Space` expansion covers the union of all viewports in the group.
+pub fn map_member_box_to_anchor(
+    anchor_mat: &Mat4,
+    member_mat: &Mat4,
+    member_box: [f64; 4],
+) -> Option<[f64; 4]> {
+    let (s, tx, ty, _) =
+        relative_similarity_2d(anchor_mat.0[0], anchor_mat.0[3], anchor_mat.0[7], member_mat)?;
+    let inv_s = 1.0 / s;
+    let out = [
+        (member_box[0] - tx) * inv_s,
+        (member_box[1] - ty) * inv_s,
+        (member_box[2] - tx) * inv_s,
+        (member_box[3] - ty) * inv_s,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+
+// ===========================================================================
+// Push-Based SceneWalker Sink & PaperSpace Viewport Finalizer for `scene_ir`
+// ===========================================================================
+
+struct ActiveInsertFrame {
+    definition: Arc<InsertFields>,
+    attribs_map: Arc<BTreeMap<String, String>>,
+    block_path: Arc<[String]>,
+    referenced_document_id: Option<usize>,
+    overall_bb: Option<[f64; 4]>,
+    prev_nonplot: bool,
+}
+
+struct ActiveCellFrame {
+    inst_bb: Option<[f64; 4]>,
+    prev_insert_handle_stack: Arc<[String]>,
+}
+
+struct SavedXrefCtx<'a> {
+    prev_prep_id: usize,
+    doc: &'a CadDocument,
+    source_document_id: usize,
+    decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
+    layers: &'a LayerTable,
+    layer_states: &'a HashMap<String, crate::LayerState>,
+    xclip: &'a XClipIndex,
+    sort_index: &'a cad_kernel::SortOrderIndex<'a>,
+    style_fonts: &'a HashMap<String, String>,
+    xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
+    xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
+    proxy_banners: super::ProxyBannerRegistry,
+    anno_active_scale_name: String,
+    window: Option<&'a QueryWindow>,
+}
+
+/// Push-based [`cad_kernel::expander::SceneSink`] materializing normalized [`SceneEntity`] rows,
+/// [`BlockInstanceRow`] entries, and [`crate::DimScaleSample`]s directly from [`SceneWalker`].
+pub(super) struct SceneIrWalkSink<'a, 'b> {
+    ctx: &'b mut BuildCtx<'a>,
+    xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
+    active_prep: &'b std::cell::Cell<usize>,
+    clip_depth: &'b std::cell::Cell<usize>,
+    clips: Vec<ActiveClip>,
+    root_block_path: Arc<[String]>,
+    insert_frames: Vec<ActiveInsertFrame>,
+    cell_frames: Vec<ActiveCellFrame>,
+    xref_stack: Vec<SavedXrefCtx<'a>>,
+    active_space_is_native: bool,
+    suppress_viewport_entity: bool,
+}
+
+impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
+    pub(super) fn new(
+        ctx: &'b mut BuildCtx<'a>,
+        xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
+        active_prep: &'b std::cell::Cell<usize>,
+        clip_depth: &'b std::cell::Cell<usize>,
+        active_space_is_native: bool,
+        suppress_viewport_entity: bool,
+    ) -> Self {
+        Self {
+            ctx,
+            xref_by_id,
+            active_prep,
+            clip_depth,
+            clips: Vec::new(),
+            root_block_path: Arc::default(),
+            insert_frames: Vec::new(),
+            cell_frames: Vec::new(),
+            xref_stack: Vec::new(),
+            active_space_is_native,
+            suppress_viewport_entity,
+        }
+    }
+
+    #[inline]
+    fn current_block_path(&self) -> &Arc<[String]> {
+        self.insert_frames
+            .last()
+            .map(|f| &f.block_path)
+            .unwrap_or(&self.root_block_path)
+    }
+
+    #[inline]
+    fn note_child_bounds(&mut self, bb: [f64; 4]) {
+        if let Some(cell) = self.cell_frames.last_mut() {
+            cell.inst_bb = Some(match cell.inst_bb {
+                Some(cur) => union_box(cur, bb),
+                None => bb,
+            });
+        }
+    }
+}
+
+impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
+    fn on_push_xclip(&mut self, clip: cad_kernel::expander::WalkXClip) {
+        let placed = ActiveClip::new(clip.polygon, clip.inverted);
+        if self.active_space_is_native {
+            self.ctx
+                .model_clips
+                .insert(self.ctx.insert_handle_stack.clone(), placed.clone());
+        }
+        self.clips.push(placed);
+        self.clip_depth.set(self.clips.len());
+    }
+
+    fn on_pop_xclip(&mut self) {
+        self.clips.pop();
+        self.clip_depth.set(self.clips.len());
+    }
+
+    fn on_xref_enter(&mut self, prep_id: usize, block_name: &str) {
+        let Some(prep) = self.xref_by_id.get(prep_id).copied().flatten() else {
+            return;
+        };
+        let prev_prep_id = self.active_prep.replace(prep_id);
+        let child_failures = self
+            .ctx
+            .xref_failures
+            .and_then(|f| f.child(&block_name.to_ascii_lowercase()));
+        let child_window = self.ctx.window.filter(|w| !w.instances && w.bounds.is_some());
+        let saved = SavedXrefCtx {
+            prev_prep_id,
+            doc: std::mem::replace(&mut self.ctx.doc, &prep.xref.doc),
+            source_document_id: std::mem::replace(
+                &mut self.ctx.source_document_id,
+                prep.source_document_id,
+            ),
+            decode_ctx: std::mem::replace(
+                &mut self.ctx.decode_ctx,
+                Arc::clone(&prep.xref.decode_ctx),
+            ),
+            layers: std::mem::replace(&mut self.ctx.layers, &prep.layers),
+            layer_states: std::mem::replace(&mut self.ctx.layer_states, &prep.layer_states),
+            xclip: std::mem::replace(&mut self.ctx.xclip, &prep.xclip),
+            sort_index: std::mem::replace(&mut self.ctx.sort_index, &prep.sort_index),
+            style_fonts: std::mem::replace(&mut self.ctx.style_fonts, &prep.style_fonts),
+            xrefs: std::mem::replace(&mut self.ctx.xrefs, &prep.children),
+            xref_failures: std::mem::replace(&mut self.ctx.xref_failures, child_failures),
+            proxy_banners: std::mem::replace(
+                &mut self.ctx.proxy_banners,
+                prep.proxy_banners.clone(),
+            ),
+            anno_active_scale_name: std::mem::replace(
+                &mut self.ctx.anno_active_scale_name,
+                prep.anno_active_scale_name.clone(),
+            ),
+            window: std::mem::replace(&mut self.ctx.window, child_window),
+        };
+        self.xref_stack.push(saved);
+    }
+
+    fn on_xref_leave(&mut self, _prep_id: usize) {
+        let Some(saved) = self.xref_stack.pop() else {
+            return;
+        };
+        let child_decode = std::mem::replace(&mut self.ctx.decode_ctx, saved.decode_ctx);
+        self.ctx.decode_ctx.merge_telemetry_from(&child_decode);
+        self.ctx.doc = saved.doc;
+        self.ctx.source_document_id = saved.source_document_id;
+        self.ctx.layers = saved.layers;
+        self.ctx.layer_states = saved.layer_states;
+        self.ctx.xclip = saved.xclip;
+        self.ctx.sort_index = saved.sort_index;
+        self.ctx.style_fonts = saved.style_fonts;
+        self.ctx.xrefs = saved.xrefs;
+        self.ctx.xref_failures = saved.xref_failures;
+        self.ctx.proxy_banners = saved.proxy_banners;
+        self.ctx.anno_active_scale_name = saved.anno_active_scale_name;
+        self.ctx.window = saved.window;
+        self.active_prep.set(saved.prev_prep_id);
+    }
+
+    fn on_insert_enter(
+        &mut self,
+        visit: &cad_kernel::expander::InsertVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let ins = visit.insert;
+        let eff_layer = if visit.effective_layer.is_empty() {
+            "0"
+        } else {
+            visit.effective_layer
+        };
+        let prev_nonplot = self.ctx.parent_nonplot;
+        self.ctx.parent_nonplot = if visit.inherited_parent_layer {
+            prev_nonplot
+        } else {
+            !self.ctx.layers.is_plottable(eff_layer)
+        };
+
+        let name = ins.block_name.to_ascii_lowercase();
+        let matched_xref = self.ctx.xrefs.get(&name);
+        let referenced_document_id = matched_xref.map(|p| p.source_document_id);
+        if check_block_expand(visit.depth, &ins.block_name, &[]) == BlockExpandGuard::Allow {
+            if let Some(br) = cad_kernel::resolve_insert_block(visit.doc, ins) {
+                if (br.flags.is_xref || br.flags.is_xref_overlay) && matched_xref.is_none() {
+                    self.ctx.skipped(
+                        ins.common.handle.value(),
+                        "INSERT",
+                        visit.space,
+                        "unresolved_xref",
+                    );
+                    self.ctx.missing_xrefs_count += 1;
+                    if !self.ctx.missing_xref_blocks.contains(&name) {
+                        self.ctx.missing_xref_blocks.push(name.clone());
+                    }
+                    let reason = self
+                        .ctx
+                        .xref_failures
+                        .and_then(|f| f.reason(&name))
+                        .unwrap_or("unknown");
+                    if let Some(issue) = self.ctx.xref_issues.iter_mut().find(|i| {
+                        i.source_document_id == self.ctx.source_document_id
+                            && i.block_name == name
+                            && i.reason == reason
+                    }) {
+                        issue.count += 1;
+                    } else {
+                        let mut path = self.ctx.insert_handle_stack.to_vec();
+                        path.push(cad_kernel::expander::instance_key(ins, 0, 0));
+                        self.ctx.xref_issues.push(XrefIssue {
+                            source_document_id: self.ctx.source_document_id,
+                            block_name: name,
+                            reason,
+                            count: 1,
+                            first_insert_handle_path: path,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
+        for att in &ins.attributes {
+            let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
+            let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
+            let tag = att.tag.trim().to_string();
+            if !tag.is_empty() {
+                attribs_map.insert(tag, val);
+            }
+        }
+        if ins.attributes.len() >= 2 {
+            for (merged_tag, merged_val) in
+                cad_enablers::merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
+            {
+                if !merged_tag.is_empty() && !attribs_map.contains_key(&merged_tag) {
+                    let decoded = self.ctx.decode_ctx.decode_text(&merged_val, "");
+                    attribs_map.insert(merged_tag, decoded);
+                }
+            }
+        }
+        let attribs_map = if attribs_map.is_empty() {
+            static EMPTY: OnceLock<Arc<BTreeMap<String, String>>> = OnceLock::new();
+            Arc::clone(EMPTY.get_or_init(Default::default))
+        } else {
+            Arc::new(attribs_map)
+        };
+        let handle = ins.common.handle.value();
+        let (block_name, is_dynamic_block) =
+            crate::resolve_effective_block_name_rs(visit.doc, ins);
+        let definition = Arc::new(InsertFields {
+            handle,
+            handle_hex: format!("{handle:X}"),
+            canonical_block: (is_dynamic_block || block_name != ins.block_name)
+                .then(|| block_name.clone()),
+            block_name,
+            raw_block_name: ins.block_name.clone(),
+            is_dynamic_block,
+            layer: eff_layer.to_string(),
+            space: visit.space.to_string(),
+        });
+        let next_block_path: Arc<[String]> = self
+            .current_block_path()
+            .iter()
+            .cloned()
+            .chain(std::iter::once(ins.block_name.clone()))
+            .collect();
+        self.insert_frames.push(ActiveInsertFrame {
+            definition,
+            attribs_map,
+            block_path: next_block_path,
+            referenced_document_id,
+            overall_bb: None,
+            prev_nonplot,
+        });
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_insert_cell_enter(
+        &mut self,
+        visit: &cad_kernel::expander::InsertCellVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let cell_path: Arc<[String]> = visit.insert_handle_path.iter().cloned().collect();
+        let prev = std::mem::replace(&mut self.ctx.insert_handle_stack, cell_path);
+        self.cell_frames.push(ActiveCellFrame {
+            inst_bb: None,
+            prev_insert_handle_stack: prev,
+        });
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_insert_attrib(&mut self, visit: &cad_kernel::expander::AttribVisit<'a, '_>) {
+        let att = visit.attrib;
+        let a_layer = if visit.effective_layer.is_empty() {
+            "0".to_string()
+        } else {
+            visit.effective_layer.to_string()
+        };
+        let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
+        let prev_np = self.ctx.parent_nonplot;
+        if !att_inherited {
+            self.ctx.parent_nonplot = !self.ctx.layers.is_plottable(&a_layer);
+        }
+        let prev_ec = self.ctx.current_entity_color;
+        self.ctx.current_entity_color = visit.color;
+        let (lw_mm, lt) = self.ctx.resolve_entity_line_style(&att.common, &a_layer);
+        let prev_lw = std::mem::replace(&mut self.ctx.current_entity_lineweight_mm, lw_mm);
+        let prev_lt = std::mem::replace(&mut self.ctx.current_entity_linetype, lt);
+        let prev_inh = std::mem::replace(
+            &mut self.ctx.current_entity_inherited_parent_layer,
+            att_inherited,
+        );
+        let ah = att.common.handle.value();
+        let block_path = Arc::clone(self.current_block_path());
+        let att_leaf = LeafVisitCtx {
+            world: visit.world_mat,
+            mat: SceneMat2D::from(visit.mat2d),
+            layer: a_layer,
+            space: visit.space,
+            block_path: &block_path,
+            clips: &self.clips,
+            handle: ah,
+            handle_hex: format!("{ah:X}"),
+            etype: "ATTRIB".to_string(),
+        };
+        if let Some(abb) = self.ctx.visit_attrib(att, att_leaf) {
+            self.note_child_bounds(abb);
+        } else {
+            self.ctx
+                .skipped(ah, "ATTRIB", visit.space, "empty_text_or_invalid_anchor");
+        }
+        self.ctx.current_entity_inherited_parent_layer = prev_inh;
+        self.ctx.current_entity_linetype = prev_lt;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_color = prev_ec;
+        self.ctx.parent_nonplot = prev_np;
+    }
+
+    fn on_insert_cell_leave(&mut self, visit: &cad_kernel::expander::InsertCellVisit<'a, '_>) {
+        let Some(cell_frame) = self.cell_frames.pop() else {
+            return;
+        };
+        let origin = visit.child_world.transform_point(visit.base_point);
+        let (wx, wy) = (origin.x, origin.y);
+        if !self.clips.is_empty()
+            && cell_frame.inst_bb.is_none()
+            && !self.ctx.point_passes_clips(&self.clips, wx, wy)
+        {
+            self.ctx.insert_handle_stack = cell_frame.prev_insert_handle_stack;
+            return;
+        }
+        let final_bb = cell_frame.inst_bb.unwrap_or([wx, wy, wx, wy]);
+        if let Some(ins_frame) = self.insert_frames.last_mut() {
+            ins_frame.overall_bb = Some(match ins_frame.overall_bb {
+                Some(cur) => union_box(cur, final_bb),
+                None => final_bb,
+            });
+            let sub_mat = SceneMat2D::projected(visit.child_world);
+            let sx = sub_mat.a.hypot(sub_mat.c);
+            let sy = sub_mat.b.hypot(sub_mat.d);
+            let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
+            self.ctx.block_instances.push(BlockInstanceRow {
+                source_document_id: self.ctx.source_document_id,
+                referenced_document_id: ins_frame.referenced_document_id,
+                insert_handle_path: self.ctx.insert_handle_stack.clone(),
+                definition: Arc::clone(&ins_frame.definition),
+                x: wx,
+                y: wy,
+                scale_x: signed_sx,
+                scale_y: sy,
+                rotation_deg: sub_mat.rotation_rad().to_degrees(),
+                minsert_row: visit.cell.row,
+                minsert_col: visit.cell.col,
+                bbox: final_bb,
+                attribs: Arc::clone(&ins_frame.attribs_map),
+            });
+        }
+        self.ctx.insert_handle_stack = cell_frame.prev_insert_handle_stack;
+    }
+
+    fn on_insert_leave(&mut self, _insert: &'a Insert, _depth: usize) {
+        let Some(frame) = self.insert_frames.pop() else {
+            return;
+        };
+        self.ctx.parent_nonplot = frame.prev_nonplot;
+        if let Some(obb) = frame.overall_bb {
+            self.note_child_bounds(obb);
+        }
+    }
+
+    fn on_entity(
+        &mut self,
+        visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+    ) -> cad_kernel::expander::WalkControl {
+        let e = visit.entity;
+        if self.suppress_viewport_entity && matches!(e, EntityType::Viewport(_)) {
+            return cad_kernel::expander::WalkControl::Continue;
+        }
+        let eff_layer = if visit.effective_layer.is_empty() {
+            "0".to_string()
+        } else {
+            visit.effective_layer.to_string()
+        };
+        let prev_nonplot = self.ctx.parent_nonplot;
+        self.ctx.parent_nonplot = if visit.inherited_parent_layer {
+            prev_nonplot
+        } else {
+            !self.ctx.layers.is_plottable(&eff_layer)
+        };
+        let prev_ec = self.ctx.current_entity_color;
+        self.ctx.current_entity_color = visit.color;
+        let (lw_mm, lt) = self.ctx.resolve_entity_line_style(e.common(), &eff_layer);
+        let prev_lw = std::mem::replace(&mut self.ctx.current_entity_lineweight_mm, lw_mm);
+        let prev_lt = std::mem::replace(&mut self.ctx.current_entity_linetype, lt);
+        let prev_inh = std::mem::replace(
+            &mut self.ctx.current_entity_inherited_parent_layer,
+            visit.inherited_parent_layer,
+        );
+
+        let handle = e.common().handle.value();
+        let handle_hex = format!("{handle:X}");
+        let etype = dxftype_name(e).to_string();
+        let block_path = Arc::clone(self.current_block_path());
+        let first = self.ctx.entities.len();
+        let mut placed_parts = None;
+        let leaf = LeafVisitCtx {
+            world: visit.world_mat,
+            mat: SceneMat2D::from(visit.mat2d),
+            layer: eff_layer,
+            space: visit.space,
+            block_path: &block_path,
+            clips: &self.clips,
+            handle,
+            handle_hex,
+            etype,
+        };
+        let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
+        self.ctx.parent_nonplot = prev_nonplot;
+        self.ctx.current_entity_inherited_parent_layer = prev_inh;
+        self.ctx.current_entity_linetype = prev_lt;
+        self.ctx.current_entity_lineweight_mm = prev_lw;
+        self.ctx.current_entity_color = prev_ec;
+
+        if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
+            let reason = match e {
+                EntityType::AttributeDefinition(a) => {
+                    attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
+                }
+                EntityType::AttributeEntity(a) if a.flags.invisible => "attribute_hidden",
+                EntityType::Text(_) | EntityType::MText(_) | EntityType::AttributeEntity(_) => {
+                    "empty_text_or_invalid_anchor"
+                }
+                EntityType::Line(_) | EntityType::Point(_) => "nonfinite_projection",
+                EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
+                    "invalid_conic"
+                }
+                EntityType::LwPolyline(_)
+                | EntityType::Polyline2D(_)
+                | EntityType::Polyline(_)
+                | EntityType::Polyline3D(_) => "insufficient_polyline_geometry",
+                EntityType::Hatch(_) => "no_hatch_boundary",
+                EntityType::Wipeout(_) => "invalid_mask_boundary",
+                EntityType::Spline(_) => "no_spline_projection",
+                EntityType::Leader(_) | EntityType::MultiLeader(_) => "no_leader_geometry",
+                EntityType::Solid3D(_)
+                | EntityType::Region(_)
+                | EntityType::Surface(_)
+                | EntityType::Body(_)
+                | EntityType::MLine(_) => "no_projected_fragments",
+                EntityType::Unknown(_) | EntityType::Extended(_) => "no_proxy_geometry",
+                _ => "no_usable_bounds",
+            };
+            self.ctx
+                .skipped(handle, dxftype_name(e), visit.space, reason);
+        }
+
+        if visit.space == self.ctx.native_space && self.ctx.entities.len() > first {
+            if let Some(source) = spatial::SpatialSource::capture(
+                e,
+                visit.world_mat,
+                &mut self.ctx.placements,
+                self.ctx.definitions,
+                visit.depth > 0,
+                placed_parts,
+            ) {
+                for row in &mut self.ctx.entities[first + 1..] {
+                    row.spatial = Some(source.clone());
+                }
+                self.ctx.entities[first].spatial = Some(source);
+            } else if !visit.world_mat.0.iter().all(|v| v.is_finite()) {
+                for row in &mut self.ctx.entities[first..] {
+                    row.representation = Representation::InvalidPlacement;
+                }
+            }
+        }
+        if let Some(bb) = bounds {
+            self.note_child_bounds(bb);
+        }
+        cad_kernel::expander::WalkControl::Continue
+    }
+
+    fn on_minsert_truncated(&mut self, insert: &'a Insert, _depth: usize) {
+        self.ctx.truncated = true;
+        self.ctx
+            .skipped(insert.common.handle.value(), "INSERT", "", "array_limit");
+    }
+
+    fn on_insert_attrib_skip(
+        &mut self,
+        attrib: &'a acadrust::entities::AttributeEntity,
+        _depth: usize,
+        space: &str,
+        reason: cad_kernel::expander::WalkSkipReason,
+    ) {
+        use cad_kernel::expander::WalkSkipReason;
+        let tag = match reason {
+            WalkSkipReason::AttributeHidden => "attribute_hidden",
+            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::LayerHidden => "layer_hidden",
+            _ => "attribute_hidden",
+        };
+        self.ctx
+            .skipped(attrib.common.handle.value(), "ATTRIB", space, tag);
+    }
+
+    fn on_skip(
+        &mut self,
+        entity: &'a EntityType,
+        _depth: usize,
+        space: &str,
+        reason: cad_kernel::expander::WalkSkipReason,
+    ) {
+        use cad_kernel::expander::WalkSkipReason;
+        let tag = match reason {
+            WalkSkipReason::Cancelled => "cancelled",
+            WalkSkipReason::EntityHidden => "entity_hidden",
+            WalkSkipReason::AttributeHidden => "attribute_hidden",
+            WalkSkipReason::LayerHidden => "layer_hidden",
+            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::SpatialCulled => "viewport_spatial_cull",
+            WalkSkipReason::AnnotationScale => "annotation_scale",
+            WalkSkipReason::BlockDepthExceeded => {
+                self.ctx.truncated = true;
+                self.ctx.depth_truncated_count += 1;
+                "block_depth"
+            }
+            WalkSkipReason::BlockCycleDetected => {
+                self.ctx.truncated = true;
+                self.ctx.cycle_refs_count += 1;
+                "block_cycle"
+            }
+            WalkSkipReason::EmptyBlockName => "empty_block_name",
+            WalkSkipReason::UnresolvedBlock => "unresolved_block",
+            WalkSkipReason::BlockEntityCapExceeded
+            | WalkSkipReason::VisitBudgetExhausted
+            | WalkSkipReason::EntityBudgetExhausted => {
+                self.ctx.truncated = true;
+                "budget_exhausted"
+            }
+        };
+        self.ctx
+            .skipped(entity.common().handle.value(), dxftype_name(entity), space, tag);
+    }
+}
+
+/// Apply the exact PaperSpace viewport clipping operator `C_vp` uniformly to the emitted
+/// suffix of entities, `block_instances`, and `dim_samples`, restoring ModelSpace metrics
+/// via the Jacobian `(1 / vp_scale, 1 / vp_scale^2)` and appending the active `VIEWPORT` frame.
+pub(super) struct ViewportFinalizeSpec<'a> {
+    pub(super) vp: &'a Viewport,
+    pub(super) vp_scale: f64,
+    pub(super) vp_box: [f64; 4],
+    pub(super) vp_clip_poly: Option<&'a [[f64; 2]]>,
+    pub(super) before_len: usize,
+    pub(super) before_blk_len: usize,
+    pub(super) before_dim_len: usize,
+    pub(super) before_ole_len: usize,
+}
+
+pub(super) fn finalize_viewport_suffix(
+    ctx: &mut BuildCtx<'_>,
+    viewport_rows: &mut Vec<ViewportRows>,
+    spec: ViewportFinalizeSpec<'_>,
+) {
+    let vp_clip = spec
+        .vp_clip_poly
+        .map(|p| ActiveClip::from_slice(p, false));
+    let vp_box = spec.vp_box;
+    let inv_vp_scale = if spec.vp_scale.is_finite() && spec.vp_scale > 1e-12 {
+        1.0 / spec.vp_scale
+    } else {
+        1.0
+    };
+    let inv_vp_scale2 = inv_vp_scale * inv_vp_scale;
+    let rescale_vp_entity = |ent: &mut SceneEntity| {
+        if ent.etype != "DIMENSION" {
+            ent.length *= inv_vp_scale;
+        }
+        ent.area *= inv_vp_scale2;
+    };
+    let visible = |bbox| bbox_passes_vp_clip(bbox, vp_box, vp_clip.as_ref());
+    ctx.block_instances
+        .extract_if(spec.before_blk_len.., |blk| {
+            if !visible(blk.bbox) {
+                return true;
+            }
+            blk.bbox = [
+                blk.bbox[0].max(vp_box[0]),
+                blk.bbox[1].max(vp_box[1]),
+                blk.bbox[2].min(vp_box[2]),
+                blk.bbox[3].min(vp_box[3]),
+            ];
+            false
+        })
+        .for_each(drop);
+    ctx.dim_samples
+        .extract_if(spec.before_dim_len.., |sample| !visible(sample.bbox))
+        .for_each(drop);
+    ctx.ole_frames
+        .extract_if(spec.before_ole_len.., |ole| !visible(ole.bbox))
+        .for_each(drop);
+    let vp_rect_contour: [[f64; 2]; 4] = [
+        [vp_box[0], vp_box[1]],
+        [vp_box[2], vp_box[1]],
+        [vp_box[2], vp_box[3]],
+        [vp_box[0], vp_box[3]],
+    ];
+    let mut effective_vp_clips = match spec.vp_clip_poly {
+        Some(poly) if poly.len() >= 3 => {
+            let intersected = clip_polygon_by_contour(poly, &vp_rect_contour);
+            if intersected.is_empty() {
+                vec![poly.to_vec()]
+            } else {
+                intersected
+            }
+        }
+        _ => vec![vp_rect_contour.to_vec()],
+    };
+    for ring in &mut effective_vp_clips {
+        if contour_signed_area(ring) < 0.0 {
+            ring.reverse();
+        }
+    }
+    let masks: Vec<_> = effective_vp_clips.iter().map(Vec::as_slice).collect();
+    let inside = |ent: &SceneEntity| {
+        vp_clip.is_none()
+            && ent.bbox[0] >= vp_box[0]
+            && ent.bbox[1] >= vp_box[1]
+            && ent.bbox[2] <= vp_box[2]
+            && ent.bbox[3] <= vp_box[3]
+    };
+    compact_viewport_rows(&mut ctx.entities, spec.before_len, |ent, extra| {
+        if !visible(ent.bbox) {
+            return false;
+        }
+        if inside(ent) || ent.points.is_empty() {
+            rescale_vp_entity(ent);
+            return true;
+        }
+        let before = extra.len();
+        let pt_in_vp = |p: [f64; 2]| {
+            p[0] >= vp_box[0]
+                && p[0] <= vp_box[2]
+                && p[1] >= vp_box[1]
+                && p[1] <= vp_box[3]
+                && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
+        };
+        if ent.representation == Representation::TextAnchor {
+            let any_ok = ent.points.iter().copied().any(pt_in_vp);
+            if any_ok {
+                rescale_vp_entity(ent);
+            }
+            return any_ok;
+        }
+        if ent.points.len() == 1 {
+            let pt_ok = pt_in_vp(ent.points[0]);
+            if pt_ok {
+                rescale_vp_entity(ent);
+            }
+            return pt_ok;
+        } else if let Some(paths) = ent.hatch_paths.as_deref() {
+            let filled = ent.filled_rings(paths);
+            if filled.is_empty() {
+                return false;
+            }
+            let shapes = filled.overlay_as::<i64>(&masks, OverlayRule::Intersect, FillRule::NonZero);
+            if shapes.is_empty() {
+                return false;
+            }
+            ent.area = shapes_net_area_local(&shapes) * inv_vp_scale2;
+            let rings: Vec<_> = shapes.into_iter().flatten().collect();
+            ent.length = rings
+                .iter()
+                .map(|r| polyline_perimeter(r, true))
+                .sum::<f64>()
+                * inv_vp_scale;
+            let (points, paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+            let Some(bounds) = bbox_from_points(&points) else {
+                return false;
+            };
+            ent.points = points;
+            ent.hatch_paths = Some(paths);
+            ent.bbox = bounds;
+            return true;
+        } else if ent.closed && ent.points.len() >= 3 {
+            let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);
+            let fragments = shapes.into_iter().filter_map(|shape| {
+                let perimeter: f64 = shape.iter().map(|c| polyline_perimeter(c, true)).sum();
+                let mut rings = shape.into_iter();
+                let outer = rings.next()?;
+                let holes: f64 = rings.map(|h| contour_signed_area(&h).abs()).sum();
+                let area = (contour_signed_area(&outer).abs() - holes).max(0.0);
+                Some((outer, perimeter * inv_vp_scale, area * inv_vp_scale2))
+            });
+            append_viewport_fragments(extra, std::mem::take(ent), fragments);
+        } else {
+            let paths = clip_open_polyline_by_contours(&ent.points, &masks);
+            let fragments = paths.into_iter().map(|path| {
+                let length = polyline_perimeter(&path, false) * inv_vp_scale;
+                (path, length, 0.0)
+            });
+            append_viewport_fragments(extra, std::mem::take(ent), fragments);
+        }
+        if extra.len() == before {
+            return false;
+        }
+        let Some(last) = extra.pop() else {
+            return false;
+        };
+        *ent = last;
+        true
+    });
+    if spec.before_len < ctx.entities.len() {
+        viewport_rows.push(ViewportRows {
+            rows: spec.before_len..ctx.entities.len(),
+            handle: spec.vp.common.handle.value(),
+            scale: spec.vp_scale,
+        });
+    }
+}
+
+pub(super) fn push_viewport_frame_entity(ctx: &mut BuildCtx<'_>, vp: &Viewport, raw_layout: &str) {
+    let h = vp.common.handle.value();
+    let rect_box = [
+        vp.center.x - 0.5 * vp.width,
+        vp.center.y - 0.5 * vp.height,
+        vp.center.x + 0.5 * vp.width,
+        vp.center.y + 0.5 * vp.height,
+    ];
+    let (vp_aci, vp_rgb) = match vp.common.color {
+        acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+        acadrust::Color::ByLayer | acadrust::Color::None => ctx
+            .layers
+            .get(&vp.common.layer)
+            .map(|ls| {
+                (
+                    ls.aci.clamp(1, 255) as u16,
+                    ls.true_color.map(|(r, g, b)| [r, g, b]),
+                )
+            })
+            .unwrap_or((7, None)),
+        acadrust::Color::Index(idx) if idx > 0 => (u16::from(idx), None),
+        _ => (7, None),
+    };
+    ctx.entities.push(SceneEntity {
+        handle: h,
+        handle_hex: format!("{h:X}"),
+        etype: "VIEWPORT".to_string(),
+        layer: vp.common.layer.clone(),
+        aci: vp_aci,
+        rgb: vp_rgb,
+        space: raw_layout.to_string(),
+        block_path: Arc::default(),
+        bbox: rect_box,
+        text: None,
+        points: vec![
+            [rect_box[0], rect_box[1]],
+            [rect_box[2], rect_box[1]],
+            [rect_box[2], rect_box[3]],
+            [rect_box[0], rect_box[3]],
+        ],
+        length: 0.0,
+        area: 0.0,
+        closed: false,
+        height: 0.0,
+        rotation_deg: 0.0,
+        ..Default::default()
+    });
+}

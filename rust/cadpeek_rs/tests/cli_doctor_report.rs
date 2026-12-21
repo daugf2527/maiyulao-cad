@@ -197,15 +197,24 @@ fn locked_packages() -> Vec<LockedPackage> {
 /// 根包（maiyulao-cad 当前版本）依赖条目写成 "<name> <version>" 时取该版本；裸名称条目或根包不直接依赖
 /// （如 fontdue）时要求锁文件中同名包唯一
 fn locked<'a>(packages: &'a [LockedPackage], name: &str) -> &'a LockedPackage {
+    let pinned_in = |pkg: &'a LockedPackage| -> Option<&'a str> {
+        pkg.dependencies
+            .iter()
+            .find_map(|dep| dep.strip_prefix(name)?.strip_prefix(' '))
+            .map(|rest| rest.split(' ').next().unwrap_or(rest))
+    };
     let root = packages
         .iter()
         .find(|p| p.name == env!("CARGO_PKG_NAME") && p.version == env!("CARGO_PKG_VERSION"))
         .expect("Cargo.lock has the root package");
-    let pinned = root
-        .dependencies
-        .iter()
-        .find_map(|dep| dep.strip_prefix(name)?.strip_prefix(' '))
-        .map(|rest| rest.split(' ').next().unwrap_or(rest));
+    let pinned = pinned_in(root).or_else(|| {
+        let mut versions = packages
+            .iter()
+            .filter(|p| p.source.is_empty())
+            .filter_map(pinned_in);
+        let first = versions.next()?;
+        versions.all(|v| v == first).then_some(first)
+    });
     let candidates: Vec<&LockedPackage> = packages
         .iter()
         .filter(|p| p.name == name && pinned.is_none_or(|v| p.version == v))

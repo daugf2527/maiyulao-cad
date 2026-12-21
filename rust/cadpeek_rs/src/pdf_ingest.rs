@@ -51,65 +51,7 @@ const GLYPH_STROKE_MAX_MM: f64 = 8.0;
 /// drawing is suspected of having its annotations outlined as raw vector strokes.
 const STROKED_TEXT_MAX_RATIO: f64 = 0.002;
 
-/// Controls whether PDF ingestion decodes only the requested page on demand or streams all pages
-/// in parallel `rayon` batches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PdfLoadScope {
-    /// Decode only the single 0-based page index while still indexing the full page directory.
-    SinglePage(usize),
-    /// Decode all pages in streaming `rayon` parallel batches governed by repository budgets.
-    AllPages,
-}
-
-impl PdfLoadScope {
-    /// Resolve a CLI/MCP `--layout` argument into the minimal PDF decoding scope.
-    pub(crate) fn from_layout_arg(layout: &str) -> Self {
-        let trimmed = layout.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("auto")
-            || trimmed.eq_ignore_ascii_case("model")
-        {
-            return Self::SinglePage(0);
-        }
-        if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
-            return Self::AllPages;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("page") {
-            let digits = rest.trim_start_matches([' ', '_', '-']);
-            if let Ok(n) = digits.parse::<usize>() {
-                if n >= 1 {
-                    return Self::SinglePage(n - 1);
-                }
-            }
-        } else if let Ok(n) = lower.parse::<usize>() {
-            if n >= 1 {
-                return Self::SinglePage(n - 1);
-            }
-        }
-        Self::SinglePage(0)
-    }
-}
-
-/// Structured outcome from vector PDF ingestion.
-#[derive(Debug)]
-pub(crate) struct PdfIngestOutcome {
-    pub doc: CadDocument,
-    pub pdf_version: Option<String>,
-    pub page_count: usize,
-    #[allow(dead_code)]
-    pub vector_entities: usize,
-    #[allow(dead_code)]
-    pub text_entities: usize,
-    pub raster_images: usize,
-    pub is_raster_only: bool,
-    pub stroked_text_suspected: bool,
-    pub scale_ratio: Option<f64>,
-    pub scale_source: &'static str,
-    pub is_nts: bool,
-    pub truncated_pages: bool,
-    pub truncated_entities: bool,
-}
+pub(crate) use cad_scene_ir::doc_loader::{PdfIngestOutcome, PdfLoadScope};
 
 #[derive(Debug, Clone)]
 enum RawGeom {

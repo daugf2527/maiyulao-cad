@@ -1,0 +1,331 @@
+//! Cross-layer parity tests spanning `cad_scene_ir`, `rich_ir`, and `inspect_engine`
+//! (kept in `maiyulao-cad` so `cad-scene-ir` carries zero dependency on `rich_ir` or `inspect_engine`).
+
+use crate::cache_version::FileVersion;
+use crate::fidelity_ext::{
+    current_xref_sandbox_policy, resolve_xrefs_tracked, XrefDependencies, XrefSandboxPolicy,
+    DEFAULT_XREF_MAX_DEPTH,
+};
+use crate::load_cad_doc;
+use crate::scene_ir::build_normalized_scene_with_opts;
+use acadrust::entities::{
+    ExtendedEntity, ExtendedEntityData, Insert, Line, RemoteTextData, Text,
+};
+use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
+use acadrust::tables::BlockRecord;
+use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::{CadDocument, DxfWriter, EntityType};
+use cad_kernel::request_ctx::{enter_identity_stats, IdentityCounter, IdentityStats};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn add_xclip_to_insert(
+    doc: &mut CadDocument,
+    ins_handle: Handle,
+    pts: Vec<Vector2>,
+    inverted: bool,
+) {
+    let sf_h = doc.allocate_handle();
+    let mut sf = SpatialFilter::new();
+    sf.handle = sf_h;
+    sf.boundary_points = pts;
+    sf.display_enabled = true;
+
+    let filter_h = doc.allocate_handle();
+    let mut filter_dic = Dictionary::new();
+    filter_dic.handle = filter_h;
+    filter_dic.add_entry("SPATIAL", sf_h);
+
+    let root_h = doc.allocate_handle();
+    let mut root_dic = Dictionary::new();
+    root_dic.handle = root_h;
+    root_dic.owner = ins_handle;
+    root_dic.add_entry("ACAD_FILTER", filter_h);
+
+    sf.owner = filter_h;
+    filter_dic.owner = root_h;
+
+    if inverted {
+        let inv_h = doc.allocate_handle();
+        let mut inv_dic = Dictionary::new();
+        inv_dic.handle = inv_h;
+        inv_dic.owner = sf_h;
+        let mut xr = acadrust::objects::XRecord::new();
+        xr.handle = doc.allocate_handle();
+        xr.owner = inv_h;
+        xr.add_int16(70, 1);
+        inv_dic.add_entry("ACAD_XREC_ROUNDTRIP", xr.handle);
+        doc.objects.insert(xr.handle, ObjectType::XRecord(xr));
+        doc.objects.insert(inv_h, ObjectType::Dictionary(inv_dic));
+    }
+
+    doc.objects
+        .insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
+    doc.objects
+        .insert(filter_h, ObjectType::Dictionary(filter_dic));
+    doc.objects
+        .insert(root_h, ObjectType::Dictionary(root_dic));
+}
+
+#[test]
+fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
+    let mut doc = CadDocument::new();
+
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("PARITY_BLK");
+    blk.handle = br_h;
+    blk.base_point = Vector3::new(10.0, 20.0, 0.0);
+    doc.block_records.add(blk).unwrap();
+    let mut t1 = Text::default();
+    t1.common.owner_handle = br_h;
+    t1.common.layer = "0".to_string();
+    t1.value = "KEEP_IN".to_string();
+    t1.insertion_point = Vector3::new(15.0, 25.0, 0.0);
+    t1.height = 3.0;
+    let mut t_out = Text::default();
+    t_out.common.owner_handle = br_h;
+    t_out.common.layer = "0".to_string();
+    t_out.value = "CLIP_OUT".to_string();
+    t_out.insertion_point = Vector3::new(60.0, 60.0, 0.0);
+    t_out.height = 3.0;
+    let mut l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
+    l_in.common.owner_handle = br_h;
+    let _ = doc.add_entity(EntityType::Text(t1)).unwrap();
+    let _ = doc.add_entity(EntityType::Text(t_out)).unwrap();
+    let _ = doc.add_entity(EntityType::Line(l_in)).unwrap();
+
+    let mut ins = Insert::new("PARITY_BLK", Vector3::new(100.0, 200.0, 0.0));
+    ins.common.layer = "ANNO".to_string();
+    ins.normal = Vector3::new(0.0, 0.0, -1.0);
+    ins.row_count = 2;
+    ins.column_count = 2;
+    ins.row_spacing = 50.0;
+    ins.column_spacing = 40.0;
+    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+    add_xclip_to_insert(
+        &mut doc,
+        ins_h,
+        vec![Vector2::new(0.0, 0.0), Vector2::new(40.0, 40.0)],
+        true,
+    );
+
+    // 1. NormalizedScene (`scene_ir`) + CanonicalScene (`cad-kernel`)
+    let norm = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let norm_canon = norm.canonical_scene();
+    assert!(std::sync::Arc::ptr_eq(&norm.entity_rtree, &norm_canon.entity_rtree));
+    let norm_texts: Vec<&str> = norm
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert!(
+        norm_texts.contains(&"CLIP_OUT"),
+        "scene_ir must keep inverted-XCLIP outer text; got {:?}",
+        norm_texts
+    );
+    assert!(
+        norm_canon.entities.len() == norm.entities.len() && norm_canon.extents_bbox.is_some(),
+        "CanonicalScene projection must preserve entity count and finite extents_bbox"
+    );
+    assert!(
+        norm.entities
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("CLIP_OUT"))
+            .all(|e| e.layer == "ANNO"),
+        "Layer 0 entity must inherit parent INSERT layer ANNO"
+    );
+
+    // 2. RichSceneIR (`rich_ir`) + CanonicalScene (`cad-kernel`)
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    let rich_canon = rich.to_canonical_scene();
+    let cells = |view: &cad_kernel::CanonicalScene| {
+        let mut keys: Vec<_> = view
+            .entities
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("CLIP_OUT"))
+            .map(|e| (e.handle, e.insert_handle_path.clone()))
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(cells(norm_canon), cells(&rich_canon));
+    assert_eq!(cells(norm_canon).len(), 4);
+    assert!(
+        rich.clips.iter().any(|c| c.inverted),
+        "rich_ir MUST preserve inverted XCLIP flag in ClipRegion (parity with scene_ir)"
+    );
+    assert!(
+        rich_canon.clip_regions.iter().any(|c| c.inverted),
+        "RichSceneIR::to_canonical_scene must carry inverted clip region"
+    );
+    let rich_clip_out_cnt = rich
+        .primitives
+        .iter()
+        .filter(|p| matches!(p, crate::rich_ir::RichPrimitive::PositionedText(d) if d.text == "CLIP_OUT"))
+        .count();
+    assert_eq!(rich_clip_out_cnt, 4, "rich_ir must expand all 2x2 MINSERT cells");
+
+    // 3. InspectOutput (`inspect_engine`)
+    let insp = crate::inspect_doc_rs("", &doc, crate::ProbeInfo::default(), "Model", false)
+        .expect("inspect_doc_rs");
+    let insp_texts: Vec<&str> = insp.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(
+        insp_texts.contains(&"CLIP_OUT"),
+        "inspect_engine must keep inverted-XCLIP outer text; got {:?}",
+        insp_texts
+    );
+    let mut norm_pts: Vec<(i64, i64)> = norm
+        .entities
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("CLIP_OUT"))
+        .map(|e| ((e.points[0][0] * 100.0).round() as i64, (e.points[0][1] * 100.0).round() as i64))
+        .collect();
+    let mut rich_pts: Vec<(i64, i64)> = rich
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            crate::rich_ir::RichPrimitive::PositionedText(d) if d.text == "CLIP_OUT" => {
+                let anchor_world = &d.anchor_world;
+                Some((
+                    (anchor_world[0] * 100.0).round() as i64,
+                    (anchor_world[1] * 100.0).round() as i64,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut insp_pts: Vec<(i64, i64)> = insp
+        .texts
+        .iter()
+        .filter(|t| t.text == "CLIP_OUT")
+        .map(|t| ((t.x * 100.0).round() as i64, (t.y * 100.0).round() as i64))
+        .collect();
+    norm_pts.sort_unstable();
+    rich_pts.sort_unstable();
+    insp_pts.sort_unstable();
+    assert_eq!(norm_pts.len(), 4, "scene_ir must emit all 4 flipped-OCS MINSERT cells");
+    assert_eq!(
+        norm_pts, rich_pts,
+        "scene_ir and rich_ir must produce identical flipped-OCS MINSERT anchors"
+    );
+    assert_eq!(
+        norm_pts, insp_pts,
+        "scene_ir and inspect_engine must produce identical flipped-OCS MINSERT anchors"
+    );
+}
+
+#[test]
+fn structured_proxy_rich_ir_positions_rtext_anchor() {
+    let e = EntityType::Extended(
+        ExtendedEntity {
+            common: Default::default(),
+            data: ExtendedEntityData::RemoteText(RemoteTextData {
+                position: Vector3::new(21., 34., 55.),
+                normal: Vector3::new(0., 1., 0.),
+                rotation: 0.375,
+                height: 0.25,
+                text: "label".into(),
+                style_name: "sample".into(),
+                style_handle: Default::default(),
+                flags: 0,
+            }),
+        }
+        .into(),
+    );
+    let mut doc = CadDocument::new();
+    doc.add_entity(e).unwrap();
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+    assert!(rich.primitives.iter().any(|p| matches!(
+        p,
+        crate::rich_ir::RichPrimitive::PositionedText(t)
+            if t.anchor_world == [21., 34.] && t.rotation_rad == 0. && t.text == "label"
+    )));
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cadpeek_cross_{tag}_{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_dxf_with_xref(path: &Path, block_name: &str, xref_path: &str) {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new(block_name);
+    br.flags.is_xref = true;
+    br.xref_path = xref_path.to_string();
+    doc.block_records.add(br).unwrap();
+    DxfWriter::new(&doc).write_to_file(path).unwrap();
+}
+
+fn write_closure(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    DxfWriter::new(&CadDocument::new())
+        .write_to_file(dir.join("child.dxf"))
+        .unwrap();
+    let host = dir.join("host.dxf");
+    write_dxf_with_xref(&host, "Child", "child.dxf");
+    host
+}
+
+fn tracked_deps(host_path: &Path, policy: &XrefSandboxPolicy) -> XrefDependencies {
+    let (doc, _) = load_cad_doc(host_path).unwrap();
+    let mut deps = XrefDependencies::default();
+    resolve_xrefs_tracked(&doc, host_path, DEFAULT_XREF_MAX_DEPTH, policy, Some(&mut deps), None);
+    deps
+}
+
+fn closure_identity(host: &Path) -> (String, String) {
+    let host_path = crate::scene_ir::scene_host_path(host);
+    let policy = current_xref_sandbox_policy(&host_path);
+    let deps = tracked_deps(&host_path, &policy);
+    let version = FileVersion::read(&host_path, None).unwrap();
+    (
+        deps.doc_id(version, &policy, &host_path),
+        deps.legacy_v1_token(version, &policy),
+    )
+}
+
+#[test]
+fn prepared_layout_tracks_only_in_request_scope() {
+    use crate::rich_ir::PreparedLayout;
+    let dir = fs::canonicalize(make_temp_dir("prepared_layout")).unwrap();
+    let host = write_closure(&dir);
+    let host_str = host.to_string_lossy().into_owned();
+    let (expected, _) = closure_identity(&host);
+    assert!(expected.starts_with("v2:"), "{expected}");
+
+    let stats = Arc::new(IdentityStats::default());
+    let scope = enter_identity_stats(Some(stats.clone()));
+    let (doc, _) = load_cad_doc(&host).unwrap();
+    let prepared = PreparedLayout::prepare(&doc, &host, "Model", false, false).unwrap();
+    drop(scope);
+    assert_eq!(prepared.resolved_xrefs.len(), 1);
+    assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
+    assert_eq!(stats.get(IdentityCounter::ChildHashes), 0);
+    assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+
+    let stats = Arc::new(IdentityStats::default());
+    let scope = enter_identity_stats(Some(stats.clone()));
+    let (resolved, recorded) = crate::doc_loader::with_request_snapshot(&host_str, || {
+        let cached = crate::doc_loader::load_cad_doc_cached(&host_str).unwrap();
+        let first =
+            PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false)
+                .unwrap();
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false).unwrap();
+        (first.resolved_xrefs.len(), crate::doc_loader::request_doc_id(&host_str))
+    });
+    drop(scope);
+    assert_eq!(resolved, 1);
+    assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+    assert_eq!(recorded, Some(expected));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -540,6 +540,7 @@ pub fn run_mcp_stdio_with_rw_config<R: BufRead, W: Write + Send>(
     writer: &mut W,
     config: McpServerConfig,
 ) -> Result<(), String> {
+    crate::ensure_domain_hooks_registered();
     let profile = config.profile.clone();
     runtime::serve(
         reader,
