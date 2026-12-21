@@ -1,0 +1,21 @@
+[package]
+name = "cad-render-assets"
+version = "11.7.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+workspace = "../../cadpeek_rs"
+description = "Pure-Rust CAD rendering assets: .ctb/.stb plot style table adapter and zero-copy on-demand OpenType/TrueType/TTC font rasterizer"
+
+[dependencies]
+acadrust = { workspace = true }
+adler2 = "2"
+flate2 = "1"
+krilla = "0.8.2"
+memchr = "2"
+tiny-skia = "0.12"
+ttf-parser = "0.25"
+yoke = { version = "0.8", features = ["derive"] }
+
+[lints.rust]
+warnings = "deny"

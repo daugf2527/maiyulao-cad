@@ -1071,6 +1071,42 @@ def check_p2() -> list[str]:
                     f"[P2-DOMAINS-NO-RAW-CADDOC] {rel_str} bypasses NormalizedScene via raw CadDocument traversal at lines {hits[:5]}"
                 )
 
+    # 7) Workspace split Step 2 permanent ratchet (#260):
+    # Lower layers (L0..L4) must NEVER reference L5 `mcp_stdio` (request cancellation & context
+    # live in `cad_kernel::request_ctx`). Only L5 surface modules may reference `mcp_stdio`.
+    mcp_allowed_l5 = {
+        "rust/cadpeek_rs/src/lib.rs",
+        "rust/cadpeek_rs/src/mcp_stdio.rs",
+        "rust/cadpeek_rs/src/cli_schema.rs",
+        "rust/cadpeek_rs/src/runtime_report.rs",
+        "rust/cadpeek_rs/src/command_dispatch.rs",
+        "rust/cadpeek_rs/src/pyo3_bindings.rs",
+        "rust/cadpeek_rs/src/lib_tests.rs",
+    }
+    mcp_tok_re = re.compile(r"\bmcp_stdio\b")
+    for scan_root in (SRC_ROOT, REPO / "rust/crates"):
+        if not scan_root.is_dir():
+            continue
+        for p in sorted(scan_root.rglob("*.rs")):
+            rel_str = p.relative_to(REPO).as_posix()
+            if (
+                rel_str in mcp_allowed_l5
+                or rel_str.startswith("rust/cadpeek_rs/src/mcp_stdio/")
+                or rel_str.startswith("rust/cadpeek_rs/src/bin/")
+                or "/tests/" in rel_str
+                or "/target/" in rel_str
+            ):
+                continue
+            hits = [
+                ln
+                for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))
+                if mcp_tok_re.search(code)
+            ]
+            if hits:
+                errors.append(
+                    f"[P2-ZERO-MCP-BACKEDGE] {rel_str} references L5 `mcp_stdio` from lower layer at lines {hits[:5]} (use cad_kernel::request_ctx)"
+                )
+
     return errors
 
 

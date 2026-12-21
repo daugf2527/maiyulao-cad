@@ -755,7 +755,7 @@ impl<'a> BuildCtx<'a> {
         if separate_conics {
             let m = leaf.world;
             for (part, el) in exploded.conics() {
-                if crate::mcp_stdio::request_cancelled() {
+                if cad_kernel::request_ctx::request_cancelled() {
                     return None;
                 }
                 let Some(geometry) = m
@@ -786,7 +786,7 @@ impl<'a> BuildCtx<'a> {
         for (part, fragment, (mut world_pts, sub_closed)) in
             exploded.projected(&cam, separate_conics)
         {
-            if crate::mcp_stdio::request_cancelled() {
+            if cad_kernel::request_ctx::request_cancelled() {
                 return None;
             }
             world_pts.retain_mut(|p| {

@@ -265,6 +265,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-render-assets"
+version = "11.7.0"
+dependencies = [
+ "acadrust",
+ "adler2",
+ "flate2",
+ "krilla",
+ "memchr",
+ "tiny-skia",
+ "ttf-parser",
+ "yoke",
+]
+
+[[package]]
+name = "cad-runtime"
+version = "11.7.0"
+dependencies = [
+ "acadrust",
+ "cad-kernel",
+ "cad-plugin-api",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "cad-shx"
 version = "11.7.0"
 dependencies = [
@@ -1341,11 +1369,12 @@ name = "maiyulao-cad"
 version = "11.7.0"
 dependencies = [
  "acadrust",
- "adler2",
  "base64",
  "cad-enablers",
  "cad-kernel",
  "cad-plugin-api",
+ "cad-render-assets",
+ "cad-runtime",
  "cad-shx",
  "cad-sidecar",
  "cad-standards",
@@ -1380,9 +1409,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tiny-skia",
- "ttf-parser",
  "xxhash-rust",
- "yoke",
  "zip",
 ]
 

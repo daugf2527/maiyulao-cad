@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
+    expander, format_units, hatch_table, health_annotate, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
     transform,
 };

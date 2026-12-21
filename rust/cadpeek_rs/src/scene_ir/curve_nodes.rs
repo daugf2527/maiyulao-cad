@@ -177,7 +177,7 @@ pub(super) fn recover_lenses(
         }
         let mut height = None;
         for (i, span) in map.spans.iter().enumerate() {
-            if crate::mcp_stdio::request_cancelled() {
+            if cad_kernel::request_ctx::request_cancelled() {
                 return;
             }
             let start = span.first_chord;
@@ -195,7 +195,7 @@ pub(super) fn recover_lenses(
             };
             for hit in scene.entity_rtree.locate_in_envelope_intersecting(bounds) {
                 visits += 1;
-                if visits > 1_500_000 || crate::mcp_stdio::request_cancelled() {
+                if visits > 1_500_000 || cad_kernel::request_ctx::request_cancelled() {
                     crate::cad_trace!("topo.lens_fallback","reason"=>"index_budget_or_cancelled");
                     return;
                 }

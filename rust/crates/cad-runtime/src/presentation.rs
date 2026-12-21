@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 /// numbers on readback, without comparing rounded JSON or the label.
 #[derive(Serialize, PartialEq)]
 #[serde(untagged)]
-pub(crate) enum DimensionGeometry<N> {
+pub enum DimensionGeometry<N> {
     Linear {
         first_point: [N; 3],
         second_point: [N; 3],
@@ -56,7 +56,7 @@ pub(crate) enum DimensionGeometry<N> {
     },
 }
 
-pub(crate) fn dimension_geometry<N>(
+pub fn dimension_geometry<N>(
     d: &Dimension,
     number: impl Fn(f64) -> N,
 ) -> DimensionGeometry<N> {
@@ -116,7 +116,7 @@ pub(crate) fn dimension_geometry<N>(
 
 #[derive(Serialize, Hash, PartialEq)]
 #[serde(tag = "kind", rename_all = "UPPERCASE")]
-pub(crate) enum Presentation<'a, N> {
+pub enum Presentation<'a, N> {
     Text {
         style: &'a str,
         width_factor: N,
@@ -155,19 +155,19 @@ pub(crate) enum Presentation<'a, N> {
 
 // These are decoded OCS families, not a synthesized fallback from a PAT
 // file. They already include pattern rotation and scale.
-pub(crate) fn pattern_lines(hatch: &Hatch) -> &[HatchPatternLine] {
+pub fn pattern_lines(hatch: &Hatch) -> &[HatchPatternLine] {
     &hatch.pattern.lines
 }
 
 #[derive(Serialize, PartialEq, Hash)]
-pub(crate) struct PatternLine<N> {
+pub struct PatternLine<N> {
     angle_rad: N,
     base_point: [N; 2],
     offset: [N; 2],
     dash_lengths: Vec<N>,
 }
 
-pub(crate) fn pattern_line<N>(
+pub fn pattern_line<N>(
     line: &HatchPatternLine,
     number: impl Fn(Unit, f64) -> N,
 ) -> PatternLine<N> {
@@ -180,13 +180,13 @@ pub(crate) fn pattern_line<N>(
     }
 }
 
-pub(crate) enum Unit {
+pub enum Unit {
     Length,
     Ratio,
     Angle,
 }
 
-pub(crate) fn read<N>(
+pub fn read<N>(
     entity: &EntityType,
     number: impl Fn(Unit, f64) -> N,
 ) -> Option<Presentation<'_, N>> {
@@ -245,7 +245,7 @@ pub(crate) fn read<N>(
 }
 
 #[derive(Serialize, Hash)]
-pub(crate) struct TextStyle<'a, N> {
+pub struct TextStyle<'a, N> {
     font_file: &'a str,
     big_font_file: &'a str,
     true_type_font: &'a str,
@@ -255,7 +255,7 @@ pub(crate) struct TextStyle<'a, N> {
     vertical: bool,
 }
 
-pub(crate) fn text_style<'a, N>(
+pub fn text_style<'a, N>(
     doc: &'a CadDocument,
     entity: &EntityType,
     number: impl Fn(Unit, f64) -> N,
@@ -277,7 +277,7 @@ pub(crate) fn text_style<'a, N>(
     })
 }
 
-pub(crate) fn digest(doc: &CadDocument, entity: &EntityType, scale: f64, grid: f64) -> Option<u64> {
+pub fn digest(doc: &CadDocument, entity: &EntityType, scale: f64, grid: f64) -> Option<u64> {
     let number = |unit, v: f64| {
         let quantize = |x: f64| (x * 1e9).round() as i64;
         match unit {

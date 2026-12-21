@@ -7,7 +7,8 @@
 //! - `krilla 0.8` + `tiny-skia 0.12` for batch frame exports and redline diff PDFs/JPEGs
 
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
-use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
+use crate::doc_loader::load_cached_doc;
+use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,

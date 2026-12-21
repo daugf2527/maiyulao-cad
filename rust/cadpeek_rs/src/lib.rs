@@ -8,24 +8,24 @@ pub mod advanced_tables;
 pub mod batch_frames;
 mod cache_version;
 mod components;
-mod curve_cache;
-mod memory_budget;
+pub(crate) use cad_runtime::curve_cache;
+pub(crate) use cad_runtime::memory_budget;
 pub mod cad_protocol;
-pub mod cad_trace;
+pub use cad_runtime::cad_trace;
 #[cfg(feature = "cli")]
 pub mod cli_schema;
-pub mod ctb;
+pub use cad_render_assets::ctb;
 pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
 pub mod decode_ctx;
-pub mod doc_identity;
-pub mod agent_hints;
+pub use cad_runtime::doc_identity;
+pub use cad_runtime::agent_hints;
 pub mod dim_audit;
 pub mod domains;
 pub(crate) mod entity_geom;
 pub mod command_dispatch;
-pub mod error_classify;
-pub use error_classify::{CadError, CadErrorCode};
+pub use cad_runtime::error_classify;
+pub use cad_runtime::error_classify::{CadError, CadErrorCode};
 pub use cad_kernel::expander;
 pub mod fidelity_ext;
 pub use cad_kernel::format_units;
@@ -34,16 +34,16 @@ pub mod drawing;
 mod writeback;
 pub mod health_annotate;
 pub mod json_projection;
-pub mod lazy_font;
+pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
 pub mod project_audit;
 pub mod protocol;
-mod presentation;
+pub(crate) use cad_runtime::presentation;
 pub mod render;
 pub mod response_envelope;
 pub mod rich_ir;
-pub mod rule_pack_ctx;
+pub use cad_runtime::rule_pack_ctx;
 pub mod runtime_report;
 pub(crate) mod scale_consensus;
 pub mod scene_ir;
@@ -54,7 +54,7 @@ pub mod symbol_match;
 pub mod symbol_takeoff;
 pub mod tiles;
 pub mod topology;
-pub mod block_defs;
+pub use cad_runtime::block_defs;
 pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
@@ -67,9 +67,27 @@ pub use cad_kernel::{
     parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote, LayerState, MAX_BLOCK_DEPTH,
 };
 
+/// Register all process-level idle-cache eviction hooks into `cad_runtime::memory_budget`
+/// so `memory_budget` holds zero upward imports into `scene_ir`, `doc_loader`, or `render`.
+pub(crate) fn ensure_cache_eviction_hooks_registered() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        cad_runtime::memory_budget::register_cache_eviction_hook(
+            crate::scene_ir::clear_scene_cache,
+        );
+        cad_runtime::memory_budget::register_cache_eviction_hook(
+            crate::doc_loader::clear_cad_doc_cache,
+        );
+        cad_runtime::memory_budget::register_font_cache_clear_hook(
+            crate::render::clear_font_caches,
+        );
+    });
+}
+
 /// Register all domain-layer hooks once into pure-kernel modules (`decode_ctx`, `protocol`,
 /// `render`, `batch_frames`, `cad_protocol`) so kernel modules hold zero `domains::*` imports.
 pub(crate) fn ensure_domain_hooks_registered() {
+    ensure_cache_eviction_hooks_registered();
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         crate::decode_ctx::register_private_pua_decoder(

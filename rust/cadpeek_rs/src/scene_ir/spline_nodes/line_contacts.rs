@@ -414,7 +414,7 @@ pub(in crate::scene_ir) fn line_contacts(
                     return BTreeMap::new();
                 }
                 remaining -= 1;
-                if crate::mcp_stdio::request_cancelled() {
+                if cad_kernel::request_ctx::request_cancelled() {
                     return BTreeMap::new();
                 }
                 let Some(ids) = lines.get(&hit.data) else {
@@ -427,7 +427,7 @@ pub(in crate::scene_ir) fn line_contacts(
                     .as_deref()
                     .map(|p| open_poly_intervals(p).enumerate());
                 for line_id in ids.clone() {
-                    if edge_budget == 0 || crate::mcp_stdio::request_cancelled() {
+                    if edge_budget == 0 || cad_kernel::request_ctx::request_cancelled() {
                         crate::cad_trace!("topo.line_spline_fallback","reason"=>"edge_budget");
                         return BTreeMap::new();
                     }

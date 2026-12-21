@@ -129,61 +129,7 @@ pub(crate) fn is_seismic_grade_note_via_hook(raw: &str) -> bool {
     tb_hooks().is_some_and(|h| (h.is_seismic_grade_note)(raw))
 }
 
-/// Pre-normalized custom title-block label aliases compiled from a `RulePack`
-/// (zero-external-dependency value type passed explicitly instead of TLS).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TitleBlockAliasMap {
-    /// `(alias_norm_upper, alias_compact_upper, (canonical_key, is_date_field))`
-    entries: Vec<(String, String, (&'static str, bool))>,
-}
-
-impl TitleBlockAliasMap {
-    pub fn from_entries(entries: Vec<(String, String, (&'static str, bool))>) -> Self {
-        Self { entries }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Match a raw title-block cell label against pre-normalized alias entries.
-    pub fn match_raw(&self, raw: &str) -> Option<(&'static str, bool)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let norm_upper: String = raw
-            .trim()
-            .trim_end_matches([':', '：', ';', '；', '.'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase();
-        if norm_upper.is_empty() {
-            return None;
-        }
-        let compact: String = norm_upper
-            .chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
-            .collect();
-        if compact.is_empty() {
-            return None;
-        }
-        for (alias_norm, alias_compact, canon) in &self.entries {
-            if (!alias_norm.is_empty() && norm_upper == *alias_norm)
-                || (!alias_compact.is_empty() && compact == *alias_compact)
-            {
-                return Some(*canon);
-            }
-        }
-        None
-    }
-}
+pub use cad_runtime::rule_pack_ctx::TitleBlockAliasMap;
 
 /// Count title-block label hits across cell texts via the registered domain hook
 /// and optional explicit [`TitleBlockAliasMap`] (returns `0` for built-in lexicons under ablation).
@@ -4264,5 +4210,27 @@ mod tests {
             assert_eq!(tb.drawing_no.as_deref(), Some("M-01"), "k={k}");
             assert_eq!(tb.scale.as_deref(), Some("1:50"), "k={k}");
         }
+    }
+
+    #[test]
+    fn exact_tb_label_honors_compiled_rulepack_aliases() {
+        let pack = cad_plugin_api::RulePack::from_json_str(
+            r#"{
+                "titleblock_aliases": {
+                    "drawing_no": ["卷册检索号", "ARCHIVE CODE"]
+                }
+            }"#,
+        )
+        .expect("parse custom rulepack");
+        let aliases = crate::rule_pack_ctx::compile_titleblock_aliases(&pack);
+        assert!(exact_tb_label_with_aliases("卷册检索号", None).is_none());
+        assert_eq!(
+            exact_tb_label_with_aliases("卷册检索号", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
+        assert_eq!(
+            exact_tb_label_with_aliases("Archive Code:", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
     }
 }

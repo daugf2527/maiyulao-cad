@@ -1,11 +1,12 @@
 //! One optional cache per scene/render build, released before publication.
-use crate::{curves::SplinePlans, memory_budget, transform::ProjectedArc};
+use crate::memory_budget;
+use cad_kernel::{curves::SplinePlans, transform::ProjectedArc};
 use std::collections::HashMap;
 
 type ArcMetrics = (f64, f64, Vec<(f64, f64)>);
 
 #[derive(Default)]
-pub(crate) struct CurveCache {
+pub struct CurveCache {
     plans: Option<SplinePlans>,
     reservation: Option<memory_budget::Reservation<'static>>,
     attempted: bool,
@@ -30,14 +31,14 @@ impl CurveCache {
         }
     }
 
-    pub(crate) fn splines(&mut self) -> &mut SplinePlans {
+    pub fn splines(&mut self) -> &mut SplinePlans {
         self.prepare();
         self.plans.get_or_insert_with(SplinePlans::default)
     }
 
     /// Translation changes the world vertices but never the integral or the
     /// per-chord correction. Keep exact axes, handedness and traversal in the key.
-    pub(crate) fn metrics(
+    pub fn metrics(
         &mut self,
         arc: ProjectedArc,
         steps: usize,
@@ -61,7 +62,7 @@ impl CurveCache {
         result
     }
 
-    pub(crate) fn samples(&mut self, arc: ProjectedArc, steps: usize, end: bool) -> Vec<[f64; 2]> {
+    pub fn samples(&mut self, arc: ProjectedArc, steps: usize, end: bool) -> Vec<[f64; 2]> {
         self.prepare();
         let n = steps.max(1);
         let key = (arc.start.to_bits(), arc.sweep.to_bits(), n);

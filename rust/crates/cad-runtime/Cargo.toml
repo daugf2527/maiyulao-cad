@@ -1,0 +1,23 @@
+[package]
+name = "cad-runtime"
+version = "11.7.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+workspace = "../../cadpeek_rs"
+description = "L1 runtime foundation for maiyulao-cad: JSONL decision tracing, typed error classification, working-set memory budgets, curve scratch cache, document identity & agent hints, content-verified file versioning, block definitions, entity presentation digests, and explicit RulePack context"
+
+[dependencies]
+acadrust = { workspace = true }
+cad-kernel = { path = "../cad-kernel" }
+cad-plugin-api = { path = "../cad-plugin-api" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[lints.rust]
+warnings = "deny"

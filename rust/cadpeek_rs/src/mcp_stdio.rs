@@ -508,58 +508,9 @@ pub fn write_mcp_response<W: Write>(
         .map_err(|e| format!("MCP stdout flush failed: {e}"))
 }
 
-type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
-
-thread_local! {
-    static ACTIVE_REQUEST: std::cell::RefCell<Option<CancelFlag>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Shared checkpoint for CPU and I/O stages. Outside a tool invocation it is a no-op.
-pub(crate) fn request_cancelled() -> bool {
-    ACTIVE_REQUEST.with_borrow(|flag| flag.as_ref().is_some_and(|flag| {
-        flag.load(std::sync::atomic::Ordering::Acquire)
-    }))
-}
-
-pub(crate) fn current_request() -> Option<CancelFlag> {
-    ACTIVE_REQUEST.with_borrow(Clone::clone)
-}
-
-pub(crate) fn with_request<T>(flag: Option<CancelFlag>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<CancelFlag>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE_REQUEST.set(self.0.take());
-        }
-    }
-    let _restore = Restore(ACTIVE_REQUEST.replace(flag.clone()));
-    cad_sidecar::stroke_ocr::with_cancellation(flag, run)
-}
-
-/// Snapshot before scheduling. Install inside *each* Rayon task since workers
-/// can steal tasks from a caller with a different request context.
-#[derive(Clone)]
-pub(crate) struct RequestContext {
-    cancellation: Option<CancelFlag>,
-    allow_external_xrefs: bool,
-    identity: Option<Arc<crate::cad_trace::IdentityStats>>,
-}
-
-impl RequestContext {
-    pub(crate) fn capture() -> Self {
-        Self {
-            cancellation: current_request(),
-            allow_external_xrefs: crate::fidelity_ext::allow_external_xrefs_enabled(),
-            identity: crate::cad_trace::identity_stats_scope(),
-        }
-    }
-
-    pub(crate) fn run<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _identity = crate::cad_trace::enter_identity_stats(self.identity.clone());
-        let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
-        with_request(self.cancellation.clone(), run)
-    }
-}
+pub(crate) use cad_kernel::request_ctx::{
+    current_request, request_cancelled, with_request, CancelFlag, RequestContext,
+};
 
 mod output;
 mod policy;

@@ -1266,7 +1266,7 @@ pub(super) fn partitioned_area_with_identity(
         (result, local, duplicates, #[cfg(test)] detail)
     };
     let results: Vec<_> = if !budget.loop_work.is_active() && comps.len() >= 2 && input_count >= 128 {
-        let request = crate::mcp_stdio::RequestContext::capture();
+        let request = cad_kernel::request_ctx::RequestContext::capture();
         comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
     } else {
         comps.into_iter().map(eval_comp).collect()
@@ -2765,7 +2765,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 };
                 let layer_nets: Vec<_> =
                     if !overlay_budget.loop_work.is_active() && entries.len() >= 2 && whole_len >= 128 {
-                        let request = crate::mcp_stdio::RequestContext::capture();
+                        let request = cad_kernel::request_ctx::RequestContext::capture();
                         entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
                     } else {
                         entries.into_iter().map(evaluate).collect()

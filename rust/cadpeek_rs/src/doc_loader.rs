@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
+    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
     transform,
 };
@@ -1413,13 +1413,7 @@ impl CachedCadDoc {
     }
 }
 
-pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
-    let mb = std::env::var(env_var)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default_mb);
-    mb.saturating_mul(1024 * 1024)
-}
+pub(crate) use cad_runtime::memory_budget::parse_cache_budget_bytes;
 
 /// Document cache budget in bytes: `CADPEEK_DOC_CACHE_MB` in whole MiB (default 192).
 pub(crate) fn doc_cache_budget_bytes() -> usize {
@@ -2000,7 +1994,10 @@ fn load_versioned_doc_inner(
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let path = Path::new(path_str);
     let budget = doc_cache_budget_bytes();
-    let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
+    let cache = CORE_DOC_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(DocLruCache::new())
+    });
     let generation = lock_doc_cache(cache).generation;
 
     for _ in 0..MAX_LOAD_ATTEMPTS {
@@ -2082,6 +2079,12 @@ fn load_versioned_doc_inner(
 
 pub fn load_cad_doc_cached_typed(path: &str) -> Result<Arc<CachedCadDoc>, CadError> {
     load_versioned_doc(path, None).map(|(c, _, _)| c)
+}
+
+pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
+    let key_path = path.to_string_lossy();
+    let (cached, hit) = load_cad_doc_cached_with_hit(&key_path)?;
+    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
 }
 
 pub fn load_cad_doc_cached(path: &str) -> Result<Arc<CachedCadDoc>, String> {

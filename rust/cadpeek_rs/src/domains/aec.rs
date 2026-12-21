@@ -18,7 +18,7 @@ pub use crate::domains::aec_rooms::{
     extract_virtual_rooms_from_doc, extract_virtual_rooms_rs, VirtualRoom, VirtualRoomsReport,
 };
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };

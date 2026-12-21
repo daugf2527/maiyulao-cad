@@ -10,7 +10,8 @@
 //! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
 
 use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
-use crate::render::{load_cached_doc, render_file_with_options};
+use crate::doc_loader::load_cached_doc;
+use crate::render::render_file_with_options;
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
@@ -4110,7 +4111,7 @@ fn catalog_impl(
     let search_tmp = NamedTempFile::new_in(out_root)
         .map_err(|e| format!("Failed creating temp catalog_search.jsonl: {e}"))?;
     let mut search_out = BufWriter::with_capacity(64 * 1024, search_tmp.as_file());
-    let request = crate::mcp_stdio::RequestContext::capture();
+    let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = batch_rayon_pool();
     let batch_size = pool.as_ref().map_or(1, |pool| pool.current_num_threads());
     let mut entries = Vec::with_capacity(files.len());
@@ -5126,7 +5127,7 @@ pub fn search_dir_or_catalog_paged_rs(
             .map(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
             .unwrap_or(false)
     });
-    let request = crate::mcp_stdio::RequestContext::capture();
+    let request = cad_kernel::request_ctx::RequestContext::capture();
 
     let search_one = |(rel_path, p): &(String, PathBuf)|
         -> Result<Option<(String, PathBuf, crate::SearchOutput)>, FailedSearchFile> {

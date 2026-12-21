@@ -238,11 +238,7 @@ pub fn clear_font_caches() {
     cad_shx::clear_shx_registry_cache();
 }
 
-pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
-    let key_path = path.to_string_lossy();
-    let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
-    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
-}
+pub use crate::doc_loader::load_cached_doc;
 
 pub(crate) fn load_font_with_source_checked(
     font_path: Option<&str>,
@@ -267,7 +263,10 @@ pub(crate) fn load_font_with_source_checked(
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
     use crate::cache_version::{FileVersion, MAX_LOAD_ATTEMPTS};
-    let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = FONT_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(Vec::new())
+    });
     // Resolve again so a newly installed, higher-priority font replaces a fallback.
     for _ in 0..MAX_LOAD_ATTEMPTS {
         let source = select_font_source(font_path)?;

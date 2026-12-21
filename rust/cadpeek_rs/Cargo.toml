@@ -5,6 +5,8 @@ members = [
     "../crates/cad-kernel",
     "../crates/cad-plugin-api",
     "../crates/cad-shx",
+    "../crates/cad-render-assets",
+    "../crates/cad-runtime",
     "../crates/cad-standards",
     "../crates/cad-enablers",
     "../crates/cad-sidecar",
@@ -74,6 +76,8 @@ acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
+cad-render-assets = { path = "../crates/cad-render-assets" }
+cad-runtime = { path = "../crates/cad-runtime" }
 cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
@@ -81,9 +85,6 @@ base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
-flate2 = "1"
-adler2 = "2"
-ttf-parser = "0.25"
 i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 krilla = "0.8.2"
@@ -109,8 +110,10 @@ kurbo = "0.13.1"
 cavalier_contours = "0.9.0"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
-yoke = { version = "0.8", features = ["derive"] }
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+flate2 = "1"
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false, features = ["extended"] }

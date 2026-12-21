@@ -86,7 +86,7 @@ impl LazyFont {
     }
 
     /// Use the exact face and backing bytes that produced the glyph metrics.
-    pub(crate) fn pdf_font(&self) -> Option<krilla::text::Font> {
+    pub fn pdf_font(&self) -> Option<krilla::text::Font> {
         self.pdf
             .get_or_init(|| krilla::text::Font::new(self.krilla_data(), self.face_index()))
             .clone()

@@ -1,26 +1,28 @@
 # Maiyulao CAD 6-Layer Workspace Split Architecture (#260)
 
-> **Status**: Step 1 landed (`cad-shx` extracted, 2,785 LOC); Steps 2–6 planned as incremental, zero-breakage PRs.
+> **Status**: Steps 1–2 landed (`cad-shx` 2,785 LOC; `cad-render-assets` 644 LOC; `cad-runtime` 4,924 LOC; `cad-kernel::request_ctx` 300 LOC); Steps 3–6 planned as incremental, zero-breakage PRs.
 > **Scope**: Compile-time & structural acceleration for the pure-Rust workspace rooted at `rust/cadpeek_rs/Cargo.toml` (`v11.7.0`, Rust `1.92+`, resolver `2`).
 
 ---
 
 ## 1. Current State & Static Dependency Audit
 
-### 1.1 Workspace Size Distribution (Post-Step 1)
+### 1.1 Workspace Size Distribution (Post-Step 2)
 
 | Crate | Path | Source LOC | Role |
 |---|---|---:|---|
-| `cad-kernel` | `rust/crates/cad-kernel` | 12,284 | Domain-agnostic geometry, SE(3) transforms, analytic curves, units, `CanonicalScene`, single INSERT/MINSERT expander |
+| `cad-kernel` | `rust/crates/cad-kernel` | 12,584 | Domain-agnostic geometry, SE(3) transforms, analytic curves, units, `CanonicalScene`, single INSERT/MINSERT expander, **`request_ctx` (Step 2: cancellation, XREF scope, identity stats, `RequestContext`)** |
 | `cad-plugin-api` | `rust/crates/cad-plugin-api` | 6,688 | Dual plugin trait bus, epistemic elicitation, rule packs, declarative `CommandSpec` |
-| `cad-sidecar` | `rust/crates/cad-sidecar` | 6,021 | Multi-sheet `ProjectIR`, stroke-OCR client, `accoreconsole` bridge, read-only AutoLISP probe |
+| `cad-sidecar` | `rust/crates/cad-sidecar` | 6,007 | Multi-sheet `ProjectIR`, stroke-OCR client, `accoreconsole` bridge, read-only AutoLISP probe |
 | `cad-enablers` | `rust/crates/cad-enablers` | 5,613 | Native AutoCAD enablers (dynamic blocks, annotative scales, DIESEL fields, DB audit, GIS/vertical classes) |
+| **`cad-runtime`** *(Step 2)* | `rust/crates/cad-runtime` | **4,924** | **L1 runtime foundation: `cad_trace`, `error_classify`, `memory_budget` (hook-based eviction), `curve_cache`, `agent_hints`, `doc_identity`, `cache_version` core, `block_defs`, `presentation`, `rule_pack_ctx` (`TitleBlockAliasMap`)** |
 | **`cad-shx`** *(Step 1)* | `rust/crates/cad-shx` | **2,785** | **SHX binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, process-level SHX registry cache** |
 | `cad-standards` | `rust/crates/cad-standards` | 2,304 | `.dws`/`.dwt`/`.toml` CHECKSTANDARDS, `.dst` sheet sets, `.las` layer states |
+| **`cad-render-assets`** *(Step 2)* | `rust/crates/cad-render-assets` | **644** | **Pure-Rust `.ctb`/`.stb` plot style table adapter + zero-copy `LazyFont` rasterizer (`ttf-parser` + `yoke` + `flate2` + `adler2` isolated here)** |
 | `geo` (`geo-compat`) | `rust/crates/geo-compat` | 3 | Patch facade aligning `geo-polygonize-core 1.3` with `geo 0.33.1` |
-| **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **183,309** | Remaining core IR, geometry/topology, inspection, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
+| **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **177,683** | Remaining core IR, geometry/topology, inspection, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
 
-The six sibling crates account for **35.7k LOC (16.3%)**, while `maiyulao-cad` still compiles as a **183.3k LOC single compilation unit** (`cdylib` + `rlib` + CLI binary). Any 1-line edit in `mcp_stdio`, `domains`, or `pdf_export` invalidates the entire 183k-line `rustc` codegen unit and delays incremental rebuilds and release LTO.
+The eight sibling crates now account for **41.6k LOC (19.0%)**, reducing `maiyulao-cad` from 183.3k LOC to **177.7k LOC** while permanently eliminating Back-Edge A (`mcp_stdio`) and the `memory_budget -> render` / `domains -> render::load_cached_doc` back-edges from Edge C.
 
 ### 1.2 Tarjan SCC Audit & Root Cause of Monolithic Coupling
 
@@ -33,9 +35,9 @@ Crucially, the giant SCC is **not** caused by deep domain entanglement; it is he
 
 | Back-Edge | Offending Calls | Affected Lower Modules | Surgical Cut |
 |---|---|---|---|
-| **Edge A: Lower layers -> `mcp_stdio`** | `mcp_stdio::{RequestContext, current_request, request_cancelled, with_request}` | `cache_version`, `memory_budget`, `fidelity_ext`, `scene_ir/*`, `rich_ir/*`, `batch_frames`, `inspect_engine`, `tiles`, `domains/aec_rooms`, `health_annotate` | Sink `RequestContext` & cancellation token into `cad-kernel::request_ctx` (or `cad-runtime`). Eliminates all 11 upward edges into `mcp_stdio`. |
+| **Edge A: Lower layers -> `mcp_stdio`** *(Fixed in Step 2)* | `mcp_stdio::{RequestContext, current_request, request_cancelled, with_request}` | `cache_version`, `memory_budget`, `fidelity_ext`, `scene_ir/*`, `rich_ir/*`, `batch_frames`, `inspect_engine`, `tiles`, `domains/aec_rooms`, `health_annotate` | **Resolved in Step 2 (`cad-kernel::request_ctx`)**: sunk `RequestContext`, cancellation token, external-XREF TLS scope, and `IdentityStats` into `cad-kernel::request_ctx` (also unifying `cad-sidecar::process_tree`). Enforced permanently by `[P2-ZERO-MCP-BACKEDGE]` in `verify_architecture_gates.py`. |
 | **Edge B: `shx_font` <-> `render` / `rich_ir`** *(Fixed in Step 1)* | `shx_font` -> `render::cached_shx_registry` & `rich_ir::builtin_shx` | `shx_font` (2,333L), `rich_ir/builtin_shx` (393L) | **Resolved in Step 1 (`cad-shx`)**: moved `SHX_REGISTRY_CACHE` + `builtin_shx` into `cad-shx`; `render` and `rich_ir` now re-export downward from `cad_shx`. |
-| **Edge C: Non-render core -> `render`** | `render::load_cached_doc` (4-line wrapper), `render::build_text_style_font_map` (8-line helper), `render::is_renderable_ps_viewport`, `render::clear_font_caches` | `domains/*`, `cad_protocol`, `inspect_engine`, `memory_budget`, `symbol_match` | Move `build_text_style_font_map` and `is_renderable_ps_viewport` to `cad-scene-ir` / `cad-runtime`; call `doc_loader::load_cad_doc_cached_with_hit` directly; invert `clear_font_caches` via a callback registration hook in `memory_budget`. |
+| **Edge C: Non-render core -> `render`** *(Partially fixed in Step 2; remainder Step 3)* | `render::load_cached_doc` *(Fixed in Step 2)*, `render::clear_font_caches` *(Fixed in Step 2)*; remaining: `render::build_text_style_font_map` (2 sites), `render::is_renderable_ps_viewport` (1 site) | Remaining: `cad_protocol`, `inspect_engine/{context,walk_bridge}` | **Step 2**: inverted `memory_budget -> render::clear_font_caches` via `register_cache_eviction_hook` / `register_font_cache_clear_hook` and moved `load_cached_doc` into `doc_loader` (all 7 non-render callers updated). **Step 3**: move `build_text_style_font_map` and `is_renderable_ps_viewport` to `cad-scene-ir`. |
 
 ---
 
@@ -76,13 +78,13 @@ flowchart TD
 
 | Layer | Crate | Status | Owned Modules (`rust/cadpeek_rs/src/` origin) | Est. LOC | Allowed Workspace Deps |
 |---|---|---|---|---:|---|
-| **L0** | `cad-kernel` | Existing | `geom2d`, `mat2d`, `transform`, `curves`, `expander`, `canonical_scene`, `format_units`, `layer_table`, `sort_order`, `ablation`, *(+ future `request_ctx`, `cad_trace`, `components`, `presentation`)* | ~13.0k | *(none)* |
+| **L0** | `cad-kernel` | Existing *(+Step 2)* | `geom2d`, `mat2d`, `transform`, `curves`, `expander`, `canonical_scene`, `format_units`, `layer_table`, `sort_order`, `ablation`, **`request_ctx` (Step 2)**, *(+ future `components`)* | **12.6k** | *(none)* |
 | **L0** | `cad-plugin-api` | Existing | Trait bus, `DomainAnalyzer`, `CustomObjectEnabler`, `CommandSpec`, rule packs, *(+ future `json_projection`)* | ~7.5k | *(none)* |
 | **L0** | **`cad-shx`** | **Landed (Step 1)** | `shx_font.rs`, `rich_ir/builtin_shx.rs`, `SHX_REGISTRY_CACHE` | **2.8k** | *(none)* |
 | **L1** | `cad-standards` | Existing | `.dws`/`.dwt`/`.toml` compliance, `.dst`, `.las` | 2.3k | *(none)* |
 | **L1** | `cad-enablers` | Existing | Dynamic blocks, annotative scales, DIESEL fields, smart count, DB audit, vertical classes | 5.6k | `cad-kernel`, `cad-plugin-api` |
-| **L1** | `cad-runtime` | Planned (Step 2) | `cad_trace`, `doc_identity`, `cache_version`, `memory_budget`, `curve_cache`, `error_classify`, `doc_loader`, `decode_ctx`, `text_decode`, `protocol`, `fidelity_ext`, `block_defs`, `rule_pack_ctx` | ~11.0k | `cad-kernel`, `cad-plugin-api`, `cad-shx`, `cad-enablers` |
-| **L1** | `cad-render-assets` | Planned (Step 2) | `ctb`, `lazy_font` | ~0.7k | *(none; pure asset/font decoders)* |
+| **L1** | **`cad-runtime`** | **Landed (Step 2)** | `cad_trace`, `error_classify`, `memory_budget`, `curve_cache`, `agent_hints`, `doc_identity`, `cache_version` (core), `block_defs`, `presentation`, `rule_pack_ctx` (`TitleBlockAliasMap`). *(Deferred to Step 3: `doc_loader` -> `scene_ir::build_normalized_scene_with_opts`, `fidelity_ext` -> `doc_loader`/`scene_ir` tests, `text_decode` -> `geometry_core`/`dimensions_scale`, `decode_ctx` & `protocol` -> `text_decode` + L5 domain-hook bootstrap)* | **4.9k** | `cad-kernel`, `cad-plugin-api` |
+| **L1** | **`cad-render-assets`** | **Landed (Step 2)** | `ctb`, `lazy_font` | **0.6k** | *(none; pure asset/font decoders)* |
 | **L2** | `cad-scene-ir` | Planned (Step 3) | `scene_ir/*`, `entity_geom/*`, `geometry_core`, `hatch_table`, `wcs_view`, `scale_consensus` | ~40.0k | `cad-kernel`, `cad-plugin-api`, `cad-shx`, `cad-enablers`, `cad-runtime` |
 | **L2** | `cad-rich-ir` | Planned (Step 3) | `rich_ir/*` (normalizer, style table, complex linetypes, raster/VPCLIP, explode bridge, text layout) | ~10.1k | `cad-kernel`, `cad-shx`, `cad-enablers`, `cad-runtime`, `cad-render-assets`, `cad-scene-ir` |
 | **L3a** | `cad-inspect` | Planned (Step 4) | `inspect_engine/*`, `dimensions_scale`, `titleblock_tables`, `advanced_tables`, `cad_protocol`, `batch_frames/*`, `topology`, `dim_audit`, `measure_search`, `symbol_match`, `symbol_takeoff`, `health_annotate`, `project_audit`, `elicitation_eval`, `agent_hints`, `native_enablers_bridge`, `sidecar_accore` | ~45.5k | `L0..L2`, `cad-standards`, `cad-sidecar` |
@@ -208,7 +210,7 @@ Enable `cargo-hakari` right after **Step 3 (`cad-scene-ir` + `cad-rich-ir` extra
 | Step | Target Crate(s) | Pre-Cut Back-Edges to Break | Net LOC Extracted | Heavy Deps Isolated Out of Core | Static / CI Verification Gate |
 |---|---|---|---:|---|---|
 | **Step 1** *(Done)* | **`cad-shx`** | Move `SHX_REGISTRY_CACHE` from `render.rs` + merge `rich_ir/builtin_shx.rs`; move domain-specific rebar classifier test to `domains/aec.rs` | **2,785** | Breaks `shx_font <-> render` & `shx_font <-> rich_ir` cycles; standalone SHX + CJK BigFont unit | `sync_versions.py --check`, `verify_architecture_gates.py --phase p2`, `cargo test --workspace`, `cargo build --locked` |
-| **Step 2** | **`cad-render-assets`** (`ctb`, `lazy_font`) + **`cad-runtime`** (`request_ctx`, `cad_trace`, `doc_identity`, `cache_version`, `memory_budget`, `error_classify`, `doc_loader`, `decode_ctx`, `text_decode`, `protocol`, `fidelity_ext`, `block_defs`, `rule_pack_ctx`) | Sink `mcp_stdio::{RequestContext, request_cancelled, with_request}` into `cad-kernel::request_ctx`; remove `#![allow(unused_imports)]` wildcard preludes in `doc_loader`/`text_decode`; invert `memory_budget -> render::clear_font_caches` via hook | ~11,700 | Isolates `ttf-parser`, `yoke`, `flate2`, `adler2` into `cad-render-assets` | Zero `mcp_stdio::` refs outside L5; `verify_architecture_gates.py --phase p2` |
+| **Step 2** *(Done)* | **`cad-render-assets`** (`ctb`, `lazy_font`) + **`cad-runtime`** (`cad_trace`, `error_classify`, `memory_budget`, `curve_cache`, `agent_hints`, `doc_identity`, `cache_version` core, `block_defs`, `presentation`, `rule_pack_ctx`) + **`cad-kernel::request_ctx`** | Sunk `mcp_stdio::{RequestContext, request_cancelled, current_request, with_request}`, `allow_external_xrefs`, and `IdentityStats` into `cad-kernel::request_ctx`; unified `cad-sidecar::process_tree`; inverted `memory_budget -> {scene_ir, doc_loader, render}` via `register_cache_eviction_hook`; moved `load_cached_doc` to `doc_loader` (7 non-render callers cleaned). Deferred cyclic modules (`doc_loader`, `fidelity_ext`, `text_decode`, `decode_ctx`, `protocol`) to Step 3 cleanly without trait hacks. | **5,868** | Drops `ttf-parser`, `yoke`, `adler2` from `maiyulao-cad` `[dependencies]` (and demotes `flate2` to `[dev-dependencies]`); isolates them in `cad-render-assets` | `[P2-ZERO-MCP-BACKEDGE]` gate added; `sync_versions.py --check`, `verify_architecture_gates.py --phase p2`, `cargo test --workspace`, `cargo build --locked` |
 | **Step 3** | **`cad-scene-ir`** (`scene_ir/*`, `entity_geom/*`, `geometry_core`, `hatch_table`, `wcs_view`, `scale_consensus`) + **`cad-rich-ir`** (`rich_ir/*`) | Remove wildcard preludes in `geometry_core`; move `build_text_style_font_map` & `is_renderable_ps_viewport` out of `render.rs`; move `scene_ir/source.rs` debug PNG helper out of `scene_ir` | ~50,100 | Isolates `curvo`, `nalgebra`, `geo-polygonize-core`, `robust`, `i_overlay`, `petgraph` into `cad-scene-ir`; `image`/`tiny-skia` stays above `cad-scene-ir` | All area/curve parity & oracle gates green; **enable `cargo-hakari` here** |
 | **Step 4** | **`cad-render`** (`render`, `svg_labels`, `tiles`) + **`cad-pdf`** (`pdf_export/*`) + **`cad-drawing`** (`drawing/*`, `writeback/*`) + **`cad-inspect`** (`inspect_engine/*`, `dimensions_scale`, `titleblock_tables`, `advanced_tables`, `batch_frames/*`, `topology`, `dim_audit`, `measure_search`, `symbol_*`, `health_annotate`, `project_audit`, `elicitation_eval`, `agent_hints`) | Replace `domains -> render::load_cached_doc` with `cad_runtime::load_cad_doc_cached_with_hit`; narrow `drawing -> topology` & `batch_frames -> pdf_export` boundaries via traits or L5 orchestration | ~69,000 | Isolates `lopdf` + `krilla` into `cad-pdf`; `cavalier_contours` into `cad-drawing`; `calamine` + `zip` + `quick-xml` into `cad-inspect`/`cad-render`; L3a/L3b/L3c build in parallel | Full 5-platform CI matrix + `<= 24 MiB` binary gate + Python/PyO3 suite |
 | **Step 5** | **`cad-domains`** (`domains/*`) | Route `domains/aec_rooms.rs` polygon helpers through `cad-scene-ir`; wire hook registration cleanly in L5 `lib.rs` | ~24,200 | Removes `geo` from `cad-domains`; enforces kernel/domain isolation at **compile time** via Cargo DAG instead of Python regex alone | `[KERNEL-DOMAIN]` + `[P2-DOMAINS-NO-RAW-CADDOC]` guaranteed by `rustc` |

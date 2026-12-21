@@ -16,6 +16,7 @@ pub mod geom2d;
 pub mod layer_table;
 pub mod mat2d;
 pub mod mtext;
+pub mod request_ctx;
 pub mod scale_context;
 pub mod sort_order;
 pub mod transform;

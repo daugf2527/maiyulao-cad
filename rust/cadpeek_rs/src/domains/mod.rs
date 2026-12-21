@@ -45,7 +45,7 @@ pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
     reg
 }
 
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};

@@ -398,11 +398,7 @@ pub(crate) fn join_project_graph(summaries: Vec<SheetSummary>, dst_sheets: &[Dst
 }
 
 /// Check whether a path has the `.dst` extension (case-insensitive).
-pub fn is_dst_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dst"))
-}
+pub use cad_runtime::agent_hints::is_dst_path;
 
 /// Inspect an AutoCAD `.dst` Sheet Set directly, returning its sheet tree & `ProjectGraph`.
 pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {

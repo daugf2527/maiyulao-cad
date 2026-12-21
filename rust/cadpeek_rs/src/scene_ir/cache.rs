@@ -221,7 +221,10 @@ pub(super) fn load_snapshot(
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
     let budget = scene_cache_budget_bytes();
-    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let cache = SCENE_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(SceneLruCache::new())
+    });
     let generation = lock_scene_cache(cache).generation;
     let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
     let _guard = crate::cache_version::wait_for_key(&key_lock)?;
@@ -473,7 +476,10 @@ pub(crate) fn drawing_identity(path: &Path) -> Result<(String, Option<String>), 
     let policy = crate::fidelity_ext::current_xref_sandbox_policy(path);
     let path_str = path.to_string_lossy();
 
-    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let cache = SCENE_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(SceneLruCache::new())
+    });
     let cached_hint = {
         let lru = lock_scene_cache(cache);
         lru.entries

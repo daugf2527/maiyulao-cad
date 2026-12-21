@@ -13,14 +13,7 @@ pub enum Action<'a> {
 }
 
 /// Source and cursor failures have the same recovery semantics in CLI and MCP.
-pub fn reference_error(msg: &str) -> Option<(&'static str, &'static str)> {
-    match msg.split_once(':')?.0 {
-        "InputChanged" => Some(("INPUT_CHANGED", "Reload the drawing and restart at offset 0.")),
-        "StaleSource" => Some(("STALE_SOURCE", "Query the handle again with the current layout and rotation.")),
-        "AmbiguousSource" => Some(("AMBIGUOUS_SOURCE", "Check the source document and insert path for duplicate identities.")),
-        _ => None,
-    }
-}
+pub use cad_runtime::error_classify::reference_error;
 
 fn source_hash(version: &str, scene: &NormalizedScene, row: &SceneEntity) -> xxhash_rust::xxh3::Xxh3 {
     let mut hash = xxhash_rust::xxh3::Xxh3::new();

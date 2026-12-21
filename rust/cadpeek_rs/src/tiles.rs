@@ -3314,7 +3314,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
     let transparent_bg = is_geo && fmt == "png";
 
-    let request = crate::mcp_stdio::RequestContext::capture();
+    let request = cad_kernel::request_ctx::RequestContext::capture();
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
     let results: Result<Vec<_>, String> = jobs
@@ -3472,7 +3472,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                         MAX_TILE_CLIP_MASKS,
                     );
                     for (i, &idx) in job.indices.iter().enumerate() {
-                        if i % 256 == 0 && crate::mcp_stdio::request_cancelled() {
+                        if i % 256 == 0 && cad_kernel::request_ctx::request_cancelled() {
                             return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
                         }
                         if let Some(prim) = ir.primitives.get(idx) {
