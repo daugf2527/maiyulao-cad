@@ -3,7 +3,7 @@
 const { execFileSync, spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { Writable } = require("stream");
+const { Readable, Writable } = require("stream");
 const { pipeline } = require("stream/promises");
 
 const maxBuffer = 64 * 1024 * 1024;
@@ -188,8 +188,11 @@ async function runAsync(args, opts = {}) {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
     throw new RangeError("Invalid CADPEEK_NODE_CONCURRENCY");
   }
-  const { cwd, env, signal, stdout, maxBuffer: limit = maxBuffer } = opts;
+  const { cwd, env, signal, input, stdout, maxBuffer: limit = maxBuffer } = opts;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Invalid maxBuffer");
+  if (input !== undefined && typeof input !== "string" && !Buffer.isBuffer(input)) {
+    throw new TypeError("input must be a string or Buffer");
+  }
   if (stdout !== undefined && !(stdout instanceof Writable)) {
     throw new TypeError("stdout must be a Writable stream");
   }
@@ -205,7 +208,7 @@ async function runAsync(args, opts = {}) {
     let child;
     try {
       child = spawn(getBinaryPath(env || process.env), args, {
-        cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        cwd, env, windowsHide: true, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         signal, killSignal: "SIGKILL",
       });
     } catch (error) {
@@ -233,10 +236,18 @@ async function runAsync(args, opts = {}) {
     const closed = new Promise((resolve) => {
       child.once("close", (code, killedBy) => resolve({ code, killedBy }));
     });
+    let inputError;
+    const sent = child.stdin && pipeline(Readable.from([input]), child.stdin, { signal: streams.signal })
+      .catch((error) => {
+        // The CLI may reject its arguments before reading stdin. Preserve its exit diagnostics.
+        if (error.code === "EPIPE" || error.code === "ERR_STREAM_PREMATURE_CLOSE") inputError = error;
+        else fail(error);
+      });
     const [{ code, killedBy }] = await Promise.all([
       closed,
       pipeline(child.stdout, stdout || out.stream, { signal: streams.signal }).catch(fail),
       pipeline(child.stderr, err.stream, { signal: streams.signal }).catch(fail),
+      sent,
     ]);
     if (failure) throw failure;
     if (code !== 0) {
@@ -244,6 +255,7 @@ async function runAsync(args, opts = {}) {
         code, signal: killedBy, stderr: err.text(), stdout: out?.text(),
       });
     }
+    if (inputError) throw inputError;
     return out?.text();
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);

@@ -44,6 +44,8 @@ CLI 初始化全局 Rayon 池失败会返回错误，`doctor --json` 的 `rayon_
 
 保留已有同步方法。新增 `await inspectAsync(file, extraArgs, opts)`、`await runJsonAsync(args, opts)` 和 `await runAsync(args, opts)`。加载模块前可设置正整数 `CADPEEK_NODE_CONCURRENCY`，默认同一模块实例内最多 2 个异步子进程，超过返回 `CADPEEK_BUSY`。同步接口不参与异步限流。子进程经 spawn 直接传参，使用 `opts.signal` 取消。stdout、stderr 并行排空，默认各限 64 MiB，可用 `maxBuffer` 指定字节数。需要大输出时将独占的 Writable 传给 `runAsync` 的 `stdout`，管道负责背压和结束输出流，此时 stdout 不缓存在内存中。失败时流目标可能仅包含部分内容，发布文件前务必检查 Promise 成功。两种 JSON 方法在 CLI 成功退出且收齐输出后才解析。
 
+异步调用可用 `opts.input` 将 UTF-8 字符串或 Buffer 写入标准输入，例如 `await runJsonAsync(["eval", "-", "--json"], { input: "return 6 * 7;" })`。省略 `input` 时子进程的标准输入仍然关闭。
+
 Node 22.22.2 用 `node --test --experimental-test-isolation=none tests/node_runtime.test.js` 通过 4 项，覆盖双管道各 400,000 字节、背压、截断 JSON、非零退出、写入失败、限流、取消和启动失败。此处隔离参数用于本机受限运行环境，测试自身仍启动独立子进程。另用上述 Rust 构建验证 `inspectAsync` 对 sample_AC1018.dwg 返回的 bbox 与同步 CLI 一致。
 
 ## R10 MCP 在途容量

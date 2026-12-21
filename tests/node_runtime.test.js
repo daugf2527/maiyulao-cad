@@ -20,7 +20,10 @@ fs.writeFileSync(binary, `#!/usr/bin/env node
 const write = require("fs").writeSync;
 const arg = process.argv[2];
 if (arg === "wait") setTimeout(() => {}, 6000);
-else if (arg === "fail") { write(2, "bad input"); process.exitCode = 2; }
+else if (arg === "stdin") {
+  const bytes = require("fs").readFileSync(0);
+  write(1, JSON.stringify(bytes.toString("base64")));
+} else if (arg === "fail") { write(2, "bad input"); process.exitCode = 2; }
 else if (arg === "short") write(1, '{"ok":');
 else if (arg === "out") write(1, "x".repeat(400000));
 else if (arg === "err") write(2, "y".repeat(400000));
@@ -40,6 +43,35 @@ test("sync API and async JSON preserve CLI arguments and reject truncated output
   assert.deepEqual(JSON.parse(cad.run(args, { stdio: ["ignore", "pipe", "pipe"] })), args);
   await assert.rejects(cad.runJsonAsync(["short"]), SyntaxError);
   await assert.rejects(cad.runJsonAsync(["fail"]), { code: 2, stderr: "bad input" });
+});
+
+test("async input reaches native stdin without changing args or stdout ownership", async () => {
+  const text = 'return "图纸";\n';
+  assert.equal(await cad.runJsonAsync(["stdin"], { input: text }), Buffer.from(text).toString("base64"));
+  const bytes = Buffer.from([0, 255, 10]);
+  const chunks = [];
+  const stdout = new Writable({ write(chunk, enc, done) { chunks.push(chunk); done(); } });
+  assert.equal(await cad.runAsync(["stdin"], { input: bytes, stdout }), undefined);
+  assert.equal(JSON.parse(Buffer.concat(chunks).toString()), bytes.toString("base64"));
+  assert.equal(stdout.writableFinished, true);
+  assert.equal(await cad.runJsonAsync(["stdin"]), "");
+  await assert.rejects(cad.runAsync(["stdin"], { input: 123 }), TypeError);
+});
+
+test("early stdin closure preserves native failure and releases the slot", async () => {
+  // This command reports bad input and exits without reading stdin.
+  await assert.rejects(cad.runAsync(["fail"], { input: Buffer.alloc(1024 * 1024) }), {
+    code: 2, stderr: "bad input",
+  });
+  // A successful exit cannot certify input that was not delivered.
+  await assert.rejects(cad.runAsync(["ok"], { input: Buffer.alloc(4 * 1024 * 1024) }), err =>
+    ["EPIPE", "ERR_STREAM_PREMATURE_CLOSE"].includes(err.code)
+  );
+  const controller = new AbortController();
+  const pending = cad.runAsync(["wait"], { input: Buffer.alloc(1024 * 1024), signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await Promise.all([cad.runJsonAsync(["ok"]), cad.runJsonAsync(["ok"])]);
 });
 
 test("search treats a leading dash in CAD label text as a literal pattern", () => {
