@@ -1,0 +1,557 @@
+//! Native 2D polygon/polyline offset and Boolean geometry operators for `compiler_host`.
+//!
+//! - Closed-polygon offsetting and polygon Boolean ops route through `cad-scene-ir`'s
+//!   `i_overlay 9.4` `i64` integer-snap engine (`scene_ir::overlay_ops`), eliminating
+//!   self-intersection bowties and preserving precision on large coordinates.
+//! - Open-polyline parallel offsetting routes through `cavalier_contours 0.9` with
+//!   self-intersection trimming and adaptive arc-bulge sampling.
+
+use crate::scene_ir::{
+    boolean_polygons_i_overlay, offset_closed_polygon_i_overlay, OffsetJoinStyle, OverlayPolygon,
+    PolygonBoolOp, PolygonOffsetOptions,
+};
+use crate::CadError;
+use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
+use serde_json::{json, Value};
+
+const MAX_COORD_ABS: f64 = 1e12;
+const DEFAULT_OPEN_ARC_STEP_RAD: f64 = std::f64::consts::PI / 16.0;
+
+/// Entry point for `__cad_native.offsetPolygon(points, delta, opts?)`.
+pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
+    let raw_pts = args.first().ok_or_else(|| {
+        CadError::invalid_args("offsetPolygon(points, delta, opts?) requires a points array")
+    })?;
+    let pts = parse_point_ring(raw_pts, "points")?;
+    let delta = args
+        .get(1)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && v.abs() <= MAX_COORD_ABS)
+        .ok_or_else(|| {
+            CadError::invalid_args(
+                "offsetPolygon(points, delta, opts?) requires a finite numeric delta",
+            )
+        })?;
+    let opts_obj = args.get(2).and_then(Value::as_object);
+    let closed = opts_obj
+        .and_then(|o| o.get("closed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    if closed {
+        if pts.len() < 3 {
+            return Err(CadError::invalid_args(
+                "offsetPolygon with closed=true requires at least 3 points",
+            ));
+        }
+        let offset_opts = parse_offset_options(opts_obj)?;
+        let out = offset_closed_polygon_i_overlay(&pts, delta, &offset_opts)?;
+        let polys: Vec<Value> = out
+            .polygons
+            .into_iter()
+            .map(|p| json!({ "exterior": p.exterior, "holes": p.holes }))
+            .collect();
+        return Ok(json!({
+            "contours": out.contours,
+            "polygons": polys,
+            "area": out.area,
+            "closed": true,
+        }));
+    }
+
+    if pts.len() < 2 {
+        return Err(CadError::invalid_args(
+            "offsetPolygon with closed=false requires at least 2 points",
+        ));
+    }
+    let contours = offset_open_polyline(&pts, delta)?;
+    Ok(json!({
+        "contours": contours,
+        "polygons": [],
+        "area": 0.0,
+        "closed": false,
+    }))
+}
+
+/// Entry point for `__cad_native.booleanPolygons(op, subject, clip)`.
+pub(super) fn eval_boolean_polygons(args: &[Value]) -> Result<Value, CadError> {
+    let op_str = args
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CadError::invalid_args(
+                "booleanPolygons(op, subject, clip) requires op in union|difference|intersection|xor",
+            )
+        })?;
+    let op = parse_bool_op(op_str)?;
+    let subj_val = args.get(1).ok_or_else(|| {
+        CadError::invalid_args("booleanPolygons(op, subject, clip) requires subject rings")
+    })?;
+    let clip_val = args.get(2).ok_or_else(|| {
+        CadError::invalid_args("booleanPolygons(op, subject, clip) requires clip rings")
+    })?;
+    let subjects = parse_polygon_collection(subj_val, "subject")?;
+    let clips = parse_polygon_collection(clip_val, "clip")?;
+    let out = boolean_polygons_i_overlay(op, &subjects, &clips)?;
+    let polys: Vec<Value> = out
+        .polygons
+        .into_iter()
+        .map(|p| json!({ "exterior": p.exterior, "holes": p.holes }))
+        .collect();
+    Ok(json!({
+        "polygons": polys,
+        "area": out.area,
+    }))
+}
+
+fn parse_bool_op(raw: &str) -> Result<PolygonBoolOp, CadError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "union" => Ok(PolygonBoolOp::Union),
+        "difference" | "diff" => Ok(PolygonBoolOp::Difference),
+        "intersection" | "intersect" => Ok(PolygonBoolOp::Intersection),
+        "xor" => Ok(PolygonBoolOp::Xor),
+        other => Err(CadError::invalid_args(format!(
+            "unsupported boolean op '{other}'; expected union, difference, intersection, or xor"
+        ))),
+    }
+}
+
+fn parse_offset_options(
+    opts: Option<&serde_json::Map<String, Value>>,
+) -> Result<PolygonOffsetOptions, CadError> {
+    let mut out = PolygonOffsetOptions::default();
+    let Some(o) = opts else {
+        return Ok(out);
+    };
+    if let Some(join_str) = o.get("join").and_then(Value::as_str) {
+        out.join = match join_str.trim().to_ascii_lowercase().as_str() {
+            "miter" => OffsetJoinStyle::Miter,
+            "round" => OffsetJoinStyle::Round,
+            "bevel" => OffsetJoinStyle::Bevel,
+            other => {
+                return Err(CadError::invalid_args(format!(
+                    "unsupported offset join '{other}'; expected miter, round, or bevel"
+                )));
+            }
+        };
+    }
+    if let Some(ml) = o
+        .get("miter_limit")
+        .or_else(|| o.get("miterLimit"))
+        .and_then(Value::as_f64)
+    {
+        if !ml.is_finite() || ml < 1.0 {
+            return Err(CadError::invalid_args(
+                "offsetPolygon miter_limit must be a finite number >= 1.0",
+            ));
+        }
+        out.miter_limit = ml;
+    }
+    if let Some(step_deg) = o
+        .get("round_step_deg")
+        .or_else(|| o.get("roundStepDeg"))
+        .and_then(Value::as_f64)
+    {
+        if !step_deg.is_finite() || step_deg <= 0.0 {
+            return Err(CadError::invalid_args(
+                "offsetPolygon round_step_deg must be a positive finite number",
+            ));
+        }
+        out.round_step_rad = step_deg.to_radians();
+    }
+    Ok(out)
+}
+
+fn parse_point(val: &Value, label: &str) -> Result<[f64; 2], CadError> {
+    let Some(arr) = val.as_array() else {
+        return Err(CadError::invalid_point(format!(
+            "{label} must be a finite [x, y] pair"
+        )));
+    };
+    if arr.len() < 2 {
+        return Err(CadError::invalid_point(format!(
+            "{label} must have at least 2 numeric coordinates"
+        )));
+    }
+    let Some(x) = arr[0].as_f64() else {
+        return Err(CadError::invalid_point(format!("{label}[0] must be numeric")));
+    };
+    let Some(y) = arr[1].as_f64() else {
+        return Err(CadError::invalid_point(format!("{label}[1] must be numeric")));
+    };
+    if !x.is_finite() || !y.is_finite() || x.abs() > MAX_COORD_ABS || y.abs() > MAX_COORD_ABS {
+        return Err(CadError::invalid_point(format!(
+            "{label} coordinates must be finite and within +/-{MAX_COORD_ABS:.0e}"
+        )));
+    }
+    Ok([x, y])
+}
+
+fn parse_point_ring(val: &Value, label: &str) -> Result<Vec<[f64; 2]>, CadError> {
+    let Some(arr) = val.as_array() else {
+        return Err(CadError::invalid_args(format!(
+            "{label} must be an array of [x, y] points"
+        )));
+    };
+    let mut pts = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        pts.push(parse_point(item, &format!("{label}[{idx}]"))?);
+    }
+    Ok(pts)
+}
+
+fn parse_polygon_object(
+    obj: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<OverlayPolygon, CadError> {
+    let ext_val = obj.get("exterior").ok_or_else(|| {
+        CadError::invalid_args(format!("{label} object must contain an 'exterior' ring"))
+    })?;
+    let exterior = parse_point_ring(ext_val, &format!("{label}.exterior"))?;
+    let mut holes = Vec::new();
+    if let Some(holes_val) = obj.get("holes") {
+        let Some(holes_arr) = holes_val.as_array() else {
+            return Err(CadError::invalid_args(format!(
+                "{label}.holes must be an array of rings"
+            )));
+        };
+        for (i, h) in holes_arr.iter().enumerate() {
+            holes.push(parse_point_ring(h, &format!("{label}.holes[{i}]"))?);
+        }
+    }
+    Ok(OverlayPolygon { exterior, holes })
+}
+
+/// Accepts:
+/// - `[[x, y], ...]` (single ring)
+/// - `[[[x, y], ...], ...]` (list of rings)
+/// - `{ exterior: [[x, y], ...], holes?: [...] }` (single polygon with holes)
+/// - `[{ exterior, holes? }, ...]` (list of polygons with holes)
+/// - `{ polygons: [...] }` (direct chaining from a prior `booleanPolygons` result)
+fn parse_polygon_collection(val: &Value, label: &str) -> Result<Vec<OverlayPolygon>, CadError> {
+    if let Some(obj) = val.as_object() {
+        if let Some(polys_val) = obj.get("polygons") {
+            return parse_polygon_collection(polys_val, &format!("{label}.polygons"));
+        }
+        return Ok(vec![parse_polygon_object(obj, label)?]);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(CadError::invalid_args(format!(
+            "{label} must be a ring, ring array, or polygon object"
+        )));
+    };
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if is_point_pair(&arr[0]) {
+        let ring = parse_point_ring(val, label)?;
+        return Ok(vec![OverlayPolygon {
+            exterior: ring,
+            holes: Vec::new(),
+        }]);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let item_label = format!("{label}[{idx}]");
+        if let Some(obj) = item.as_object() {
+            out.push(parse_polygon_object(obj, &item_label)?);
+        } else {
+            let ring = parse_point_ring(item, &item_label)?;
+            out.push(OverlayPolygon {
+                exterior: ring,
+                holes: Vec::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn is_point_pair(val: &Value) -> bool {
+    val.as_array()
+        .is_some_and(|a| a.len() >= 2 && a[0].is_number() && a[1].is_number())
+}
+
+/// Parallel offset for open polylines via `cavalier_contours 0.9` with local-origin shift
+/// and automatic self-intersection trimming.
+///
+/// Sign convention matches closed CCW outer normals and legacy `Drawing.offsetPolyline`:
+/// `delta > 0` offsets to the right of travel direction `(dy, -dx)`; `delta < 0` to the left.
+fn offset_open_polyline(pts: &[[f64; 2]], delta: f64) -> Result<Vec<Vec<[f64; 2]>>, CadError> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let ox = 0.5 * (min_x + max_x);
+    let oy = 0.5 * (min_y + max_y);
+    let diag = (max_x - min_x).hypot(max_y - min_y).max(delta.abs());
+    let eps = (diag * 1e-9).max(1e-9);
+
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &[x, y] in pts {
+        let lp = [x - ox, y - oy];
+        if let Some(prev) = clean.last() {
+            if (lp[0] - prev[0]).hypot(lp[1] - prev[1]) <= eps {
+                continue;
+            }
+        }
+        clean.push(lp);
+    }
+    if clean.len() < 2 {
+        return Ok(Vec::new());
+    }
+    if delta.abs() <= eps {
+        let world: Vec<[f64; 2]> = clean.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
+        return Ok(vec![world]);
+    }
+
+    let mut pline = Polyline::new();
+    pline.set_is_closed(false);
+    for &[x, y] in &clean {
+        pline.add(x, y, 0.0);
+    }
+    // `cavalier_contours` uses positive = left of tangent; negate so positive = right of tangent.
+    let offsets = pline.parallel_offset_opt(
+        -delta,
+        &PlineOffsetOptions {
+            handle_self_intersects: true,
+            pos_equal_eps: eps,
+            offset_dist_eps: eps * 16.0,
+            ..Default::default()
+        },
+    );
+    let mut contours = Vec::with_capacity(offsets.len());
+    for off in offsets {
+        let sampled = sample_cavalier_polyline(&off, [ox, oy]);
+        if sampled.len() >= 2 {
+            contours.push(sampled);
+        }
+    }
+    Ok(contours)
+}
+
+fn sample_cavalier_polyline(pline: &Polyline<f64>, origin: [f64; 2]) -> Vec<[f64; 2]> {
+    let n = pline.vertex_count();
+    if n < 2 {
+        return Vec::new();
+    }
+    let [ox, oy] = origin;
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for i in 0..(n - 1) {
+        let v0 = pline.at(i);
+        let v1 = pline.at(i + 1);
+        out.push([v0.x + ox, v0.y + oy]);
+        if v0.bulge.abs() > 1e-6 {
+            append_bulge_arc_points(&mut out, [v0.x, v0.y], [v1.x, v1.y], v0.bulge, origin);
+        }
+    }
+    let last = pline.at(n - 1);
+    out.push([last.x + ox, last.y + oy]);
+    out
+}
+
+fn append_bulge_arc_points(
+    out: &mut Vec<[f64; 2]>,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    bulge: f64,
+    origin: [f64; 2],
+) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let chord = dx.hypot(dy);
+    if chord <= 1e-12 {
+        return;
+    }
+    let sweep = 4.0 * bulge.atan();
+    let steps = (sweep.abs() / DEFAULT_OPEN_ARC_STEP_RAD).ceil() as usize;
+    if steps <= 1 {
+        return;
+    }
+    let half_sweep = 0.5 * sweep;
+    let sin_half = half_sweep.sin();
+    if sin_half.abs() <= 1e-12 {
+        return;
+    }
+    let radius = (0.5 * chord) / sin_half.abs();
+    let apothem = (0.5 * chord) / half_sweep.tan();
+    let mx = 0.5 * (p0[0] + p1[0]);
+    let my = 0.5 * (p0[1] + p1[1]);
+    // Unit left normal of chord p0 -> p1.
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let cx = mx + nx * apothem;
+    let cy = my + ny * apothem;
+    let start_angle = (p0[1] - cy).atan2(p0[0] - cx);
+    let [ox, oy] = origin;
+    for s in 1..steps {
+        let t = (s as f64) / (steps as f64);
+        let ang = start_angle + sweep * t;
+        out.push([cx + radius * ang.cos() + ox, cy + radius * ang.sin() + oy]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn concave_l_shape() -> Value {
+        json!([
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 40.0],
+            [40.0, 40.0],
+            [40.0, 100.0],
+            [0.0, 100.0]
+        ])
+    }
+
+    fn dumbbell_shape() -> Value {
+        // Two 40x40 squares connected by a thin 10-tall bridge (y in [15, 25]).
+        json!([
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 15.0],
+            [70.0, 15.0],
+            [70.0, 0.0],
+            [110.0, 0.0],
+            [110.0, 40.0],
+            [70.0, 40.0],
+            [70.0, 25.0],
+            [40.0, 25.0],
+            [40.0, 40.0],
+            [0.0, 40.0]
+        ])
+    }
+
+    #[test]
+    fn offset_concave_l_positive_negative_and_vanish() {
+        // Base L area = 100*40 + 40*60 = 6400.
+        let l = concave_l_shape();
+
+        let expanded = eval_offset_polygon(&[l.clone(), json!(10.0), json!({ "join": "miter" })])
+            .expect("expand L");
+        let exp_contours = expanded["contours"].as_array().expect("contours");
+        assert_eq!(exp_contours.len(), 1);
+        let exp_area = expanded["area"].as_f64().expect("area");
+        // Exact miter expansion of 100x100 L-shape with 40 legs by +10:
+        // outer box becomes [-10,110]x[-10,110] minus cutout [50,110]x[50,110] = 120^2 - 60^2 = 10800?
+        // Actually cutout corner shifts from (40,40) to (50,50): [50,110]x[50,110] = 60*60 = 3600; 14400 - 3600 = 10800.
+        assert!(
+            (exp_area - 10800.0).abs() < 1e-2,
+            "expected expanded L area ~10800, got {exp_area}"
+        );
+
+        let inset = eval_offset_polygon(&[l.clone(), json!(-10.0), json!({ "join": "miter" })])
+            .expect("inset L");
+        let in_contours = inset["contours"].as_array().expect("contours");
+        assert_eq!(in_contours.len(), 1);
+        let in_area = inset["area"].as_f64().expect("area");
+        // Inset by 10: [10,90]x[10,90] minus [30,90]x[30,90] = 80^2 - 60^2 = 2800.
+        assert!(
+            (in_area - 2800.0).abs() < 1e-2,
+            "expected inset L area ~2800, got {in_area}"
+        );
+
+        // Over-inset by -25 (> half of 40-wide leg): vanishes cleanly to empty contours.
+        let vanished =
+            eval_offset_polygon(&[l, json!(-25.0), json!({ "join": "miter" })]).expect("vanish L");
+        assert_eq!(
+            vanished["contours"].as_array().expect("contours").len(),
+            0
+        );
+        assert_eq!(vanished["area"].as_f64().expect("area"), 0.0);
+    }
+
+    #[test]
+    fn offset_dumbbell_negative_splits_into_two_islands() {
+        let shape = dumbbell_shape();
+        // Bridge half-thickness is 5; offsetting by -8 cleanly severs the bridge into two 24x24 squares.
+        let split = eval_offset_polygon(&[shape, json!(-8.0), json!({ "join": "miter" })])
+            .expect("split dumbbell");
+        let contours = split["contours"].as_array().expect("contours");
+        assert_eq!(contours.len(), 2, "expected 2 split islands, got {contours:?}");
+        let area = split["area"].as_f64().expect("area");
+        // Two 24x24 squares = 2 * 576 = 1152.
+        assert!(
+            (area - 1152.0).abs() < 1.0,
+            "expected split area ~1152, got {area}"
+        );
+    }
+
+    #[test]
+    fn offset_join_styles_miter_bevel_round() {
+        let sq = json!([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]);
+        let miter =
+            eval_offset_polygon(&[sq.clone(), json!(10.0), json!({ "join": "miter" })]).expect("m");
+        let bevel =
+            eval_offset_polygon(&[sq.clone(), json!(10.0), json!({ "join": "bevel" })]).expect("b");
+        let round =
+            eval_offset_polygon(&[sq, json!(10.0), json!({ "join": "round" })]).expect("r");
+
+        assert_eq!(miter["contours"][0].as_array().expect("m").len(), 4);
+        assert_eq!(bevel["contours"][0].as_array().expect("b").len(), 8);
+        assert!(round["contours"][0].as_array().expect("r").len() > 8);
+
+        let a_miter = miter["area"].as_f64().expect("am");
+        let a_round = round["area"].as_f64().expect("ar");
+        let a_bevel = bevel["area"].as_f64().expect("ab");
+        // Miter: 120*120 = 14400; Round: 10000 + 4000 + pi*100 ≈ 14314; Bevel: 14400 - 4*(0.5*10*10) = 14200.
+        assert!((a_miter - 14400.0).abs() < 1e-2);
+        assert!((a_bevel - 14200.0).abs() < 1e-2);
+        assert!(a_round > a_bevel && a_round < a_miter);
+    }
+
+    #[test]
+    fn boolean_polygons_union_difference_intersection_xor_exact_areas() {
+        let a = json!([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]);
+        let b = json!([[50.0, 0.0], [150.0, 0.0], [150.0, 100.0], [50.0, 100.0]]);
+
+        let u = eval_boolean_polygons(&[json!("union"), a.clone(), b.clone()]).expect("union");
+        let d = eval_boolean_polygons(&[json!("difference"), a.clone(), b.clone()]).expect("diff");
+        let i =
+            eval_boolean_polygons(&[json!("intersection"), a.clone(), b.clone()]).expect("inter");
+        let x = eval_boolean_polygons(&[json!("xor"), a.clone(), b]).expect("xor");
+
+        assert!((u["area"].as_f64().expect("u") - 15000.0).abs() < 1e-3);
+        assert!((d["area"].as_f64().expect("d") - 5000.0).abs() < 1e-3);
+        assert!((i["area"].as_f64().expect("i") - 5000.0).abs() < 1e-3);
+        assert!((x["area"].as_f64().expect("x") - 10000.0).abs() < 1e-3);
+
+        // Punch an interior hole and chain the result directly into another difference.
+        let hole = json!([[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]]);
+        let punched = eval_boolean_polygons(&[json!("difference"), a, hole]).expect("punch");
+        assert!((punched["area"].as_f64().expect("p") - 6400.0).abs() < 1e-3);
+        assert_eq!(
+            punched["polygons"][0]["holes"].as_array().expect("holes").len(),
+            1
+        );
+
+        let cut = json!([[0.0, 0.0], [50.0, 0.0], [50.0, 100.0], [0.0, 100.0]]);
+        let chained = eval_boolean_polygons(&[json!("difference"), punched, cut]).expect("chain");
+        // Right half of punched square: 6400 / 2 = 3200.
+        assert!((chained["area"].as_f64().expect("c") - 3200.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn open_polyline_offset_right_and_left() {
+        let line = json!([[0.0, 0.0], [100.0, 0.0]]);
+        let right = eval_offset_polygon(&[line.clone(), json!(10.0), json!({ "closed": false })])
+            .expect("open right");
+        let pts = right["contours"][0].as_array().expect("pts");
+        assert_eq!(pts.len(), 2);
+        assert!((pts[0][1].as_f64().expect("y0") + 10.0).abs() < 1e-4);
+        assert!((pts[1][1].as_f64().expect("y1") + 10.0).abs() < 1e-4);
+
+        let left = eval_offset_polygon(&[line, json!(-10.0), json!({ "closed": false })])
+            .expect("open left");
+        let lpts = left["contours"][0].as_array().expect("lpts");
+        assert!((lpts[0][1].as_f64().expect("y0") - 10.0).abs() < 1e-4);
+    }
+}

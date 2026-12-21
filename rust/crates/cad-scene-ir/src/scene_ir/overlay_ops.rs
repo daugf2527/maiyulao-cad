@@ -4,11 +4,80 @@
 //! coordinate translation inside `scene_ir`, so domain modules never import `i_overlay`
 //! directly.
 
+use crate::CadError;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
+use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
 
 use super::{contour_signed_area, SINGLE_THREAD_OVERLAY_SOLVER};
+
+/// Safe coordinate magnitude ceiling before invoking `i_overlay` integer adapters.
+const MAX_OVERLAY_ABS_COORD: f64 = 1e12;
+
+/// Supported 2D polygon Boolean operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolygonBoolOp {
+    Union,
+    Difference,
+    Intersection,
+    Xor,
+}
+
+/// Join corner style for closed-polygon offsetting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetJoinStyle {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// Options for closed-polygon offsetting via `i_overlay 9.4`.
+#[derive(Debug, Clone, Copy)]
+pub struct PolygonOffsetOptions {
+    pub join: OffsetJoinStyle,
+    /// Classic miter ratio limit (`>= 1.0`, default `10.0`).
+    pub miter_limit: f64,
+    /// Maximum arc step angle in radians for `Round` joins (default `PI / 16`).
+    pub round_step_rad: f64,
+}
+
+impl Default for PolygonOffsetOptions {
+    fn default() -> Self {
+        Self {
+            join: OffsetJoinStyle::Miter,
+            miter_limit: 10.0,
+            round_step_rad: std::f64::consts::PI / 16.0,
+        }
+    }
+}
+
+/// One 2D polygon with an oriented CCW exterior ring and zero or more CW hole rings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayPolygon {
+    pub exterior: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
+
+/// Result of offsetting a closed polygon via `i_overlay 9.4`.
+#[derive(Debug, Clone)]
+pub struct OffsetContoursResult {
+    /// Resulting closed contours (CCW exterior rings and any CW interior holes).
+    pub contours: Vec<Vec<[f64; 2]>>,
+    /// Resulting polygons grouped into exterior + holes.
+    pub polygons: Vec<OverlayPolygon>,
+    /// Total net positive area in CAD drawing units squared.
+    pub area: f64,
+}
+
+/// Result of a 2D polygon Boolean operation via `i_overlay 9.4`.
+#[derive(Debug, Clone)]
+pub struct BooleanPolygonsResult {
+    /// Resulting polygons (each has CCW `exterior` and CW `holes`).
+    pub polygons: Vec<OverlayPolygon>,
+    /// Total net positive area in CAD drawing units squared.
+    pub area: f64,
+}
 
 /// Outcome of a 2D polygon Boolean difference `subject \ (⋃ clips)`.
 #[derive(Debug, Clone)]
@@ -122,6 +191,320 @@ pub fn polygon_difference_net_and_largest_shell(
     }
 }
 
+fn validate_ring_coords(ring: &[[f64; 2]], label: &str) -> Result<(), CadError> {
+    for (idx, p) in ring.iter().enumerate() {
+        if !p[0].is_finite()
+            || !p[1].is_finite()
+            || p[0].abs() > MAX_OVERLAY_ABS_COORD
+            || p[1].abs() > MAX_OVERLAY_ABS_COORD
+        {
+            return Err(CadError::invalid_point(format!(
+                "{label}[{idx}] must be finite and within +/-{MAX_OVERLAY_ABS_COORD:.0e}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn bbox_center_of_points<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<([f64; 2], f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    for &[x, y] in pts {
+        any = true;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if !any {
+        return None;
+    }
+    let origin = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
+    let diag = (max_x - min_x).hypot(max_y - min_y);
+    Some((origin, diag))
+}
+
+fn clean_local_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64, want_ccw: bool) -> Vec<[f64; 2]> {
+    let [ox, oy] = origin;
+    let mut local: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for &[x, y] in ring {
+        let lp = [x - ox, y - oy];
+        if let Some(prev) = local.last() {
+            if (lp[0] - prev[0]).hypot(lp[1] - prev[1]) <= eps {
+                continue;
+            }
+        }
+        local.push(lp);
+    }
+    while local.len() >= 2 {
+        let first = local[0];
+        let Some(last) = local.last().copied() else {
+            break;
+        };
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= eps {
+            local.pop();
+        } else {
+            break;
+        }
+    }
+    if local.len() < 3 {
+        return Vec::new();
+    }
+    let signed = contour_signed_area(&local);
+    if want_ccw && signed < 0.0 {
+        local.reverse();
+    } else if !want_ccw && signed > 0.0 {
+        local.reverse();
+    }
+    local
+}
+
+fn shapes_to_overlay_polygons(
+    shapes: Vec<Vec<Vec<[f64; 2]>>>,
+    origin: [f64; 2],
+) -> (Vec<OverlayPolygon>, f64) {
+    let [ox, oy] = origin;
+    let mut scored: Vec<(f64, OverlayPolygon)> = Vec::with_capacity(shapes.len());
+    let mut total_area = 0.0_f64;
+    for shape in shapes {
+        let Some(first_ring) = shape.first() else {
+            continue;
+        };
+        if first_ring.len() < 3 {
+            continue;
+        }
+        let mut net = contour_signed_area(first_ring).abs();
+        for hole in &shape[1..] {
+            if hole.len() >= 3 {
+                net -= contour_signed_area(hole).abs();
+            }
+        }
+        let net_pos = net.max(0.0);
+        if net_pos <= 0.0 || !net_pos.is_finite() {
+            continue;
+        }
+        total_area += net_pos;
+
+        let mut ext: Vec<[f64; 2]> = first_ring.iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
+        if contour_signed_area(first_ring) < 0.0 {
+            ext.reverse();
+        }
+        let mut holes: Vec<Vec<[f64; 2]>> = Vec::with_capacity(shape.len().saturating_sub(1));
+        for hole in &shape[1..] {
+            if hole.len() < 3 {
+                continue;
+            }
+            let mut h: Vec<[f64; 2]> = hole.iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
+            if contour_signed_area(hole) > 0.0 {
+                h.reverse();
+            }
+            holes.push(h);
+        }
+        scored.push((net_pos, OverlayPolygon { exterior: ext, holes }));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let polygons = scored.into_iter().map(|(_, p)| p).collect();
+    (polygons, total_area)
+}
+
+fn build_outline_style(delta: f64, opts: &PolygonOffsetOptions) -> OutlineStyle<f64> {
+    let join = match opts.join {
+        OffsetJoinStyle::Bevel => LineJoin::Bevel,
+        OffsetJoinStyle::Round => LineJoin::Round(
+            opts.round_step_rad
+                .clamp(0.02 * std::f64::consts::PI, 0.25 * std::f64::consts::PI),
+        ),
+        OffsetJoinStyle::Miter => {
+            let ml = if opts.miter_limit.is_finite() {
+                opts.miter_limit.max(1.0)
+            } else {
+                10.0
+            };
+            let min_angle = (2.0 * (1.0 / ml).asin()).clamp(0.05, 0.95 * std::f64::consts::PI);
+            LineJoin::Miter(min_angle)
+        }
+    };
+    OutlineStyle::new(delta).line_join(join)
+}
+
+/// Offset a closed 2D polygon using `i_overlay 9.4` (`i64` integer-snap engine) in a
+/// local-origin coordinate frame.
+///
+/// Handles concave polygons, self-intersecting inputs, negative inset splitting into
+/// multiple disconnected islands, and complete collapse to an empty contour list.
+pub fn offset_closed_polygon_i_overlay(
+    ring: &[[f64; 2]],
+    delta: f64,
+    opts: &PolygonOffsetOptions,
+) -> Result<OffsetContoursResult, CadError> {
+    if ring.len() < 3 {
+        return Err(CadError::invalid_args(
+            "offset_closed_polygon requires at least 3 vertices",
+        ));
+    }
+    if !delta.is_finite() || delta.abs() > MAX_OVERLAY_ABS_COORD * 0.1 {
+        return Err(CadError::invalid_args(
+            "offset delta must be finite and within safe geometric bounds",
+        ));
+    }
+    validate_ring_coords(ring, "ring")?;
+
+    let Some((origin, diag)) = bbox_center_of_points(ring.iter()) else {
+        return Ok(OffsetContoursResult {
+            contours: Vec::new(),
+            polygons: Vec::new(),
+            area: 0.0,
+        });
+    };
+    let eps = (diag * 1e-11).max(1e-12);
+    let local = clean_local_ring(ring, origin, eps, true);
+    if local.len() < 3 {
+        return Ok(OffsetContoursResult {
+            contours: Vec::new(),
+            polygons: Vec::new(),
+            area: 0.0,
+        });
+    }
+
+    // Normalize & remove input self-intersections via i_overlay before offsetting.
+    let mut clean_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
+        Default::default(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    let subj = vec![local];
+    clean_overlay.reinit_with_subj(&subj);
+    let cleaned_shapes = clean_overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
+    if cleaned_shapes.is_empty() {
+        return Ok(OffsetContoursResult {
+            contours: Vec::new(),
+            polygons: Vec::new(),
+            area: 0.0,
+        });
+    }
+
+    let result_shapes = if delta.abs() <= eps {
+        cleaned_shapes
+    } else {
+        let style = build_outline_style(delta, opts);
+        let mut out_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
+            Default::default(),
+            SINGLE_THREAD_OVERLAY_SOLVER,
+            0,
+        );
+        out_overlay.outline(&cleaned_shapes, &style)
+    };
+
+    let (polygons, area) = shapes_to_overlay_polygons(result_shapes, origin);
+    let mut contours = Vec::with_capacity(polygons.len());
+    for poly in &polygons {
+        contours.push(poly.exterior.clone());
+        for hole in &poly.holes {
+            contours.push(hole.clone());
+        }
+    }
+    Ok(OffsetContoursResult {
+        contours,
+        polygons,
+        area,
+    })
+}
+
+/// Run a 2D polygon Boolean operation (`Union`, `Difference`, `Intersection`, `Xor`) via
+/// `i_overlay 9.4` (`i64` integer-snap engine) in a shared local-origin coordinate frame.
+pub fn boolean_polygons_i_overlay(
+    op: PolygonBoolOp,
+    subjects: &[OverlayPolygon],
+    clips: &[OverlayPolygon],
+) -> Result<BooleanPolygonsResult, CadError> {
+    for (i, p) in subjects.iter().enumerate() {
+        validate_ring_coords(&p.exterior, &format!("subject[{i}].exterior"))?;
+        for (h_idx, h) in p.holes.iter().enumerate() {
+            validate_ring_coords(h, &format!("subject[{i}].holes[{h_idx}]"))?;
+        }
+    }
+    for (i, p) in clips.iter().enumerate() {
+        validate_ring_coords(&p.exterior, &format!("clip[{i}].exterior"))?;
+        for (h_idx, h) in p.holes.iter().enumerate() {
+            validate_ring_coords(h, &format!("clip[{i}].holes[{h_idx}]"))?;
+        }
+    }
+
+    let all_pts = subjects
+        .iter()
+        .chain(clips.iter())
+        .flat_map(|p| {
+            p.exterior
+                .iter()
+                .chain(p.holes.iter().flat_map(|h| h.iter()))
+        });
+    let Some((origin, diag)) = bbox_center_of_points(all_pts) else {
+        return Ok(BooleanPolygonsResult {
+            polygons: Vec::new(),
+            area: 0.0,
+        });
+    };
+    let eps = (diag * 1e-11).max(1e-12);
+
+    let mut subj_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+    for p in subjects {
+        let ext = clean_local_ring(&p.exterior, origin, eps, true);
+        if ext.len() >= 3 {
+            subj_rings.push(ext);
+            for h in &p.holes {
+                let hole = clean_local_ring(h, origin, eps, false);
+                if hole.len() >= 3 {
+                    subj_rings.push(hole);
+                }
+            }
+        }
+    }
+    let mut clip_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+    for p in clips {
+        let ext = clean_local_ring(&p.exterior, origin, eps, true);
+        if ext.len() >= 3 {
+            clip_rings.push(ext);
+            for h in &p.holes {
+                let hole = clean_local_ring(h, origin, eps, false);
+                if hole.len() >= 3 {
+                    clip_rings.push(hole);
+                }
+            }
+        }
+    }
+
+    let empty = match op {
+        PolygonBoolOp::Intersection => subj_rings.is_empty() || clip_rings.is_empty(),
+        PolygonBoolOp::Difference => subj_rings.is_empty(),
+        PolygonBoolOp::Union | PolygonBoolOp::Xor => subj_rings.is_empty() && clip_rings.is_empty(),
+    };
+    if empty {
+        return Ok(BooleanPolygonsResult {
+            polygons: Vec::new(),
+            area: 0.0,
+        });
+    }
+
+    let rule = match op {
+        PolygonBoolOp::Union => OverlayRule::Union,
+        PolygonBoolOp::Difference => OverlayRule::Difference,
+        PolygonBoolOp::Intersection => OverlayRule::Intersect,
+        PolygonBoolOp::Xor => OverlayRule::Xor,
+    };
+    let mut overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
+        Default::default(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    overlay.reinit_with_subj_and_clip(&subj_rings, &clip_rings);
+    let shapes = overlay.overlay(rule, FillRule::NonZero);
+    let (polygons, area) = shapes_to_overlay_polygons(shapes, origin);
+    Ok(BooleanPolygonsResult { polygons, area })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +540,46 @@ mod tests {
         let wiped = polygon_difference_net_and_largest_shell(&sq, &[&full_cover], [0.0, 0.0]);
         assert_eq!(wiped.net_area, 0.0);
         assert!(wiped.largest_shell.is_none());
+    }
+
+    #[test]
+    fn offset_and_boolean_preserve_large_coordinates_and_handle_collapse() {
+        let shift = 1e8_f64;
+        let rect = [
+            [shift, shift],
+            [shift + 100.0, shift],
+            [shift + 100.0, shift + 60.0],
+            [shift, shift + 60.0],
+        ];
+        let exp = offset_closed_polygon_i_overlay(&rect, 10.0, &PolygonOffsetOptions::default())
+            .expect("expand shifted rect");
+        assert_eq!(exp.contours.len(), 1);
+        assert!((exp.area - 120.0 * 80.0).abs() < 1e-2, "area={}", exp.area);
+
+        let vanished =
+            offset_closed_polygon_i_overlay(&rect, -40.0, &PolygonOffsetOptions::default())
+                .expect("collapse shifted rect");
+        assert!(vanished.contours.is_empty());
+        assert_eq!(vanished.area, 0.0);
+
+        let a = OverlayPolygon {
+            exterior: rect.to_vec(),
+            holes: Vec::new(),
+        };
+        let b = OverlayPolygon {
+            exterior: vec![
+                [shift + 50.0, shift],
+                [shift + 150.0, shift],
+                [shift + 150.0, shift + 60.0],
+                [shift + 50.0, shift + 60.0],
+            ],
+            holes: Vec::new(),
+        };
+        let u = boolean_polygons_i_overlay(PolygonBoolOp::Union, &[a.clone()], &[b.clone()])
+            .expect("union");
+        assert!((u.area - 150.0 * 60.0).abs() < 1e-2);
+        let inter = boolean_polygons_i_overlay(PolygonBoolOp::Intersection, &[a], &[b])
+            .expect("intersection");
+        assert!((inter.area - 50.0 * 60.0).abs() < 1e-2);
     }
 }

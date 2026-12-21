@@ -5,6 +5,8 @@ mod construction_ir;
 mod decompiler;
 mod doc_handle;
 mod geometry_audit;
+mod geometry_ops;
+mod label_layout;
 mod log_guard;
 mod sketch_solver;
 
@@ -53,6 +55,9 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "solveSketch",
     "ir",
     "loadIR",
+    "offsetPolygon",
+    "booleanPolygons",
+    "layoutLabels",
     "dts",
     "help",
 ];
@@ -73,6 +78,9 @@ const NATIVE_METHODS: &[&str] = &[
     "solveSketch",
     "irCreate",
     "irLoad",
+    "offsetPolygon",
+    "booleanPolygons",
+    "layoutLabels",
     "dts",
 ];
 
@@ -422,6 +430,15 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
+            "offsetPolygon" => geometry_ops::eval_offset_polygon(args)
+                .map(HostReturn::Json)
+                .map_err(|e| e.to_string()),
+            "booleanPolygons" => geometry_ops::eval_boolean_polygons(args)
+                .map(HostReturn::Json)
+                .map_err(|e| e.to_string()),
+            "layoutLabels" => label_layout::eval_layout_labels(args)
+                .map(HostReturn::Json)
+                .map_err(|e| e.to_string()),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"

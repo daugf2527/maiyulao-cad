@@ -449,6 +449,53 @@ fn summarize_measure_output(val: &Value) -> TraceOutput {
     TraceOutput::Text("ok".to_owned())
 }
 
+fn summarize_module_output(
+    method: &str,
+    json_out: Option<&Value>,
+    open_summary: Option<String>,
+    err: Option<&str>,
+) -> TraceOutput {
+    if let Some(err_msg) = err {
+        return TraceOutput::Err(extract_err_tag(err_msg));
+    }
+    if method == "open" {
+        return TraceOutput::Text(open_summary.unwrap_or_else(|| "ok".to_owned()));
+    }
+    let Some(val) = json_out else {
+        return TraceOutput::Text("ok".to_owned());
+    };
+    match method {
+        "audit" => summarize_audit_output(val),
+        "inspect" => summarize_inspect_output(val),
+        "query" => summarize_query_output(val),
+        "measure" => summarize_measure_output(val),
+        "solveSketch" => TraceOutput::Text(super::sketch_solver::solve_sketch_summary(val)),
+        "offsetPolygon" => {
+            let c = val
+                .get("contours")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            TraceOutput::Text(format!("contours={c}"))
+        }
+        "booleanPolygons" => {
+            let p = val
+                .get("polygons")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            TraceOutput::Text(format!("polys={p}"))
+        }
+        "layoutLabels" => {
+            let free = val
+                .get("placed_conflict_free")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tot = val.get("total").and_then(Value::as_u64).unwrap_or(0);
+            TraceOutput::Text(format!("free={free}/{tot}"))
+        }
+        _ => TraceOutput::Text("ok".to_owned()),
+    }
+}
+
 /// Build an execution-step data-flow trace entry for a `__cad_native` module call.
 pub(super) fn build_module_trace(
     method: &str,
@@ -562,26 +609,28 @@ pub(super) fn build_module_trace(
             ("ir.create", format!("ir.create({})", truncate_chars(units, 8)))
         }
         "irLoad" => ("ir.load", "ir.load()".to_owned()),
+        "offsetPolygon" => {
+            let n = args.first().and_then(Value::as_array).map_or(0, Vec::len);
+            let d = args.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+            ("offsetPolygon", format!("offsetPolygon(n={n},d={d:.2})"))
+        }
+        "booleanPolygons" => {
+            let op = args.first().and_then(Value::as_str).unwrap_or("op");
+            ("booleanPolygons", format!("booleanPolygons({op})"))
+        }
+        "layoutLabels" => {
+            let n = args.first().and_then(Value::as_array).map_or(0, Vec::len);
+            let mode = args
+                .get(2)
+                .and_then(|v| v.get("mode"))
+                .and_then(Value::as_str)
+                .unwrap_or("interior");
+            ("layoutLabels", format!("layoutLabels({mode},n={n})"))
+        }
         other => (other, format!("{other}()")),
     };
 
-    let output = if let Some(err_msg) = err {
-        TraceOutput::Err(extract_err_tag(err_msg))
-    } else if method == "open" {
-        TraceOutput::Text(open_summary.unwrap_or_else(|| "ok".to_owned()))
-    } else if let Some(val) = json_out {
-        match method {
-            "audit" => summarize_audit_output(val),
-            "inspect" => summarize_inspect_output(val),
-            "query" => summarize_query_output(val),
-            "measure" => summarize_measure_output(val),
-            "solveSketch" => TraceOutput::Text(super::sketch_solver::solve_sketch_summary(val)),
-            _ => TraceOutput::Text("ok".to_owned()),
-        }
-    } else {
-        TraceOutput::Text("ok".to_owned())
-    };
-
+    let output = summarize_module_output(method, json_out, open_summary, err);
     TraceStep {
         op_key: op_key.to_owned(),
         input_label,
@@ -647,6 +696,28 @@ pub(super) fn build_handle_trace(
             "inspect" => summarize_inspect_output(val),
             "query" => summarize_query_output(val),
             "measure" => summarize_measure_output(val),
+            "offsetPolygon" => {
+                let c = val
+                    .get("contours")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                TraceOutput::Text(format!("contours={c}"))
+            }
+            "booleanPolygons" => {
+                let p = val
+                    .get("polygons")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                TraceOutput::Text(format!("polys={p}"))
+            }
+            "layoutLabels" => {
+                let free = val
+                    .get("placed_conflict_free")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let tot = val.get("total").and_then(Value::as_u64).unwrap_or(0);
+                TraceOutput::Text(format!("free={free}/{tot}"))
+            }
             _ => TraceOutput::Text("ok".to_owned()),
         }
     } else {

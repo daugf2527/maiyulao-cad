@@ -132,75 +132,81 @@ function axisGrid(opts) {
   };
 }
 
-function __offsetPolygonPoints(rawPts, delta, closed) {
-  const pts = rawPts.map(function (p, idx) {
-    return __checkPt(p, "points[" + idx + "]");
-  });
-  const n = pts.length;
-  if (n < 2) {
-    throw new CoachError("COACH_INVALID_POLYLINE", "offsetPolyline requires at least 2 points", {
-      actual: n,
+function offsetPolygon(points, delta, opts) {
+  if (!Array.isArray(points) || points.length < 2) {
+    throw new CoachError("COACH_INVALID_POLYLINE", "offsetPolygon requires at least 2 points", {
+      actual: points ? points.length : 0,
       expected: ">= 2",
     });
   }
+  const clean = points.map(function (p, idx) {
+    return __checkPt(p, "points[" + idx + "]");
+  });
   if (!__isFiniteNum(delta)) {
     throw new CoachError("COACH_INVALID_OFFSET", "offset delta must be finite", { actual: delta });
   }
-  if (delta === 0) {
-    return pts.slice();
+  const o = opts || {};
+  const nativeOpts = { closed: o.closed !== undefined ? !!o.closed : true };
+  if (o.join !== undefined) nativeOpts.join = o.join;
+  if (__isFiniteNum(o.miter_limit)) nativeOpts.miter_limit = o.miter_limit;
+  if (__isFiniteNum(o.miterLimit)) nativeOpts.miter_limit = o.miterLimit;
+  if (__isFiniteNum(o.round_step_deg)) nativeOpts.round_step_deg = o.round_step_deg;
+  if (__isFiniteNum(o.roundStepDeg)) nativeOpts.round_step_deg = o.roundStepDeg;
+  return __native.offsetPolygon(clean, delta, nativeOpts);
+}
+
+function booleanPolygons(op, subject, clip) {
+  if (typeof op !== "string" || !op.trim()) {
+    throw new CoachError(
+      "COACH_INVALID_BOOLEAN_OP",
+      "booleanPolygons requires op in union|difference|intersection|xor",
+      { actual: op }
+    );
   }
-  let signedArea2 = 0;
-  if (closed && n >= 3) {
-    for (let i = 0; i < n; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % n];
-      signedArea2 += a[0] * b[1] - b[0] * a[1];
-    }
+  return __native.booleanPolygons(op, subject, clip);
+}
+
+function layoutLabels(labels, obstacles, opts) {
+  if (!Array.isArray(labels)) {
+    throw new CoachError("COACH_INVALID_LABELS", "layoutLabels requires a labels array");
   }
-  // Outward normal for CCW polygon is (dy, -dx)/len; for CW polygon is (-dy, dx)/len.
-  const sign = signedArea2 < 0 ? -1 : 1;
-  const edgeNormal = function (a, b) {
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const len = Math.hypot(dx, dy);
-    if (len <= 1e-12) return [0, 0];
-    return [(sign * dy) / len, (-sign * dx) / len];
-  };
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    const prevIdx = i === 0 ? (closed ? n - 1 : 0) : i - 1;
-    const nextIdx = i === n - 1 ? (closed ? 0 : n - 1) : i + 1;
-    if (!closed && i === 0) {
-      const nr = edgeNormal(pts[0], pts[1]);
-      out.push([pts[0][0] + nr[0] * delta, pts[0][1] + nr[1] * delta]);
-      continue;
-    }
-    if (!closed && i === n - 1) {
-      const nr = edgeNormal(pts[n - 2], pts[n - 1]);
-      out.push([pts[n - 1][0] + nr[0] * delta, pts[n - 1][1] + nr[1] * delta]);
-      continue;
-    }
-    const a = pts[prevIdx];
-    const b = pts[i];
-    const c = pts[nextIdx];
-    const n1 = edgeNormal(a, b);
-    const n2 = edgeNormal(b, c);
-    const p1 = [a[0] + n1[0] * delta, a[1] + n1[1] * delta];
-    const d1 = [b[0] - a[0], b[1] - a[1]];
-    const p2 = [b[0] + n2[0] * delta, b[1] + n2[1] * delta];
-    const d2 = [c[0] - b[0], c[1] - b[1]];
-    const cross = d1[0] * d2[1] - d1[1] * d2[0];
-    if (Math.abs(cross) > 1e-9) {
-      const t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / cross;
-      out.push([p1[0] + t * d1[0], p1[1] + t * d1[1]]);
-    } else {
-      const bx = n1[0] + n2[0];
-      const by = n1[1] + n2[1];
-      const bl = Math.hypot(bx, by) || 1;
-      out.push([b[0] + (bx / bl) * delta, b[1] + (by / bl) * delta]);
-    }
+  return __native.layoutLabels(labels, obstacles || [], opts || {});
+}
+
+function __entityObstacleBox(ent) {
+  if (!ent || typeof ent !== "object") return null;
+  if (ent.type === "line" && Array.isArray(ent.from) && Array.isArray(ent.to)) {
+    return [
+      Math.min(ent.from[0], ent.to[0]),
+      Math.min(ent.from[1], ent.to[1]),
+      Math.max(ent.from[0], ent.to[0]),
+      Math.max(ent.from[1], ent.to[1]),
+    ];
   }
-  return out;
+  if (ent.type === "circle" && Array.isArray(ent.center) && __isFiniteNum(ent.radius)) {
+    const r = ent.radius;
+    return [ent.center[0] - r, ent.center[1] - r, ent.center[0] + r, ent.center[1] + r];
+  }
+  if (ent.type === "polyline" && Array.isArray(ent.points) && ent.points.length > 0) {
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (let i = 0; i < ent.points.length; i++) {
+      const p = ent.points[i];
+      if (p[0] < x0) x0 = p[0];
+      if (p[1] < y0) y0 = p[1];
+      if (p[0] > x1) x1 = p[0];
+      if (p[1] > y1) y1 = p[1];
+    }
+    return [x0, y0, x1, y1];
+  }
+  if (ent.type === "text" && Array.isArray(ent.at) && __isFiniteNum(ent.height)) {
+    const h = ent.height;
+    const w = Math.max(h, String(ent.value || "").length * h * 0.65);
+    return [ent.at[0], ent.at[1], ent.at[0] + w, ent.at[1] + h];
+  }
+  return null;
 }
 
 class Drawing {
@@ -389,8 +395,82 @@ class Drawing {
   offsetPolyline(points, delta, opts) {
     const o = opts || {};
     const closed = o.closed !== undefined ? !!o.closed : true;
-    const offsetPts = __offsetPolygonPoints(points, delta, closed);
-    return this.polyline(offsetPts, Object.assign({}, o, { closed: closed }));
+    const res = offsetPolygon(points, delta, Object.assign({}, o, { closed: closed }));
+    for (let i = 0; i < res.contours.length; i++) {
+      this.polyline(res.contours[i], Object.assign({}, o, { closed: closed }));
+    }
+    return this;
+  }
+
+  offsetPolygon(points, delta, opts) {
+    const o = opts || {};
+    const closed = o.closed !== undefined ? !!o.closed : true;
+    const res = offsetPolygon(points, delta, Object.assign({}, o, { closed: closed }));
+    if (o.draw !== false) {
+      for (let i = 0; i < res.contours.length; i++) {
+        this.polyline(res.contours[i], Object.assign({}, o, { closed: closed }));
+      }
+    }
+    return res;
+  }
+
+  booleanPolygons(op, subject, clip, opts) {
+    const o = opts || {};
+    const res = booleanPolygons(op, subject, clip);
+    if (o.draw !== false && (o.draw === true || o.layer !== undefined || o.color !== undefined)) {
+      for (let i = 0; i < res.polygons.length; i++) {
+        const poly = res.polygons[i];
+        this.polyline(poly.exterior, Object.assign({}, o, { closed: true }));
+        for (let h = 0; h < poly.holes.length; h++) {
+          this.polyline(poly.holes[h], Object.assign({}, o, { closed: true }));
+        }
+      }
+    }
+    return res;
+  }
+
+  autoLayoutLabels(labels, opts) {
+    const o = opts || {};
+    const obstacles = [];
+    if (o.include_entities !== false) {
+      for (let i = 0; i < this._entities.length; i++) {
+        const box = __entityObstacleBox(this._entities[i]);
+        if (box) obstacles.push(box);
+      }
+    }
+    if (Array.isArray(o.obstacles)) {
+      for (let i = 0; i < o.obstacles.length; i++) {
+        obstacles.push(o.obstacles[i]);
+      }
+    }
+    const res = layoutLabels(labels, obstacles, o);
+    if (o.draw !== false) {
+      const textLayer = o.layer || "LABELS";
+      const leaderLayer = o.leader_layer || o.leaderLayer || textLayer;
+      for (let i = 0; i < res.placements.length; i++) {
+        const p = res.placements[i];
+        const src = labels[i] || {};
+        const labelText = src.text !== undefined ? String(src.text) : String(p.id);
+        const textHeight = __isFiniteNum(src.text_height)
+          ? src.text_height
+          : __isFiniteNum(o.text_height)
+            ? o.text_height
+            : Math.max(0.5, (p.box[3] - p.box[1]) * 0.75);
+        this.text(p.pos[0], p.pos[1], labelText, {
+          height: textHeight,
+          layer: src.layer || textLayer,
+          color: o.color,
+        });
+        if (Array.isArray(p.leader) && p.leader.length >= 2 && o.draw_leaders !== false) {
+          this.polyline(p.leader, {
+            closed: false,
+            layer: leaderLayer,
+            color: o.leader_color !== undefined ? o.leader_color : o.color,
+          });
+        }
+      }
+    }
+    return res;
   }
 
   text(x, y, value, opts) {
@@ -1166,6 +1246,9 @@ return {
   solveSketch: function (spec) { return __native.solveSketch(spec); },
   ir: function (opts) { return new ConstructionIR(opts); },
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
+  offsetPolygon: offsetPolygon,
+  booleanPolygons: booleanPolygons,
+  layoutLabels: layoutLabels,
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },
 };

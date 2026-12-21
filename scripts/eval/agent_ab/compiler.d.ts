@@ -6,8 +6,79 @@
 
 declare namespace cad {
   type Pt = [number, number];
+  type BBox4 = [number, number, number, number];
   type Opts = Record<string, any>;
   type Result = { ok: true; [k: string]: any };
+
+  type OffsetJoin = "miter" | "round" | "bevel";
+  type BooleanOp = "union" | "difference" | "intersection" | "xor";
+  type PreferredSide = "auto" | "top" | "bottom" | "left" | "right";
+  type LabelLayoutMode = "interior" | "boundary";
+
+  interface OffsetPolygonOpts {
+    closed?: boolean;
+    join?: OffsetJoin;
+    miter_limit?: number;
+    round_step_deg?: number;
+    layer?: string;
+    color?: number;
+    draw?: boolean;
+  }
+  interface BooleanPolygon { exterior: Pt[]; holes: Pt[][]; }
+  type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | { polygons: BooleanPolygon[] };
+  interface OffsetPolygonResult { contours: Pt[][]; polygons: BooleanPolygon[]; area: number; closed: boolean; }
+  interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; }
+
+  interface LabelLayoutInput {
+    id?: string;
+    text?: string;
+    anchor: Pt;
+    width: number;
+    height: number;
+    priority?: number;
+    preferred_side?: PreferredSide;
+    layer?: string;
+    text_height?: number;
+  }
+  interface LabelLayoutOpts {
+    mode?: LabelLayoutMode;
+    bounds?: BBox4;
+    margin?: number;
+    seed?: number;
+    max_iterations?: number;
+    leader_threshold?: number;
+    obstacles?: BBox4[];
+    include_entities?: boolean;
+    draw?: boolean;
+    draw_leaders?: boolean;
+    layer?: string;
+    leader_layer?: string;
+    color?: number;
+    leader_color?: number;
+    text_height?: number;
+  }
+  interface LabelPlacement {
+    id: string;
+    anchor: Pt;
+    pos: Pt;
+    center: Pt;
+    box: BBox4;
+    side: string;
+    overlaps_label: boolean;
+    overlaps_obstacle: boolean;
+    leader: Pt[] | null;
+  }
+  interface LabelLayoutResult {
+    mode: LabelLayoutMode;
+    seed: number;
+    placements: LabelPlacement[];
+    total: number;
+    placed_conflict_free: number;
+    remaining_overlaps: number;
+    remaining_label_overlaps: number;
+    remaining_obstacle_overlaps: number;
+    iterations: number;
+  }
 
   interface HiddenLayerSummary { hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>; }
   interface DocSummary {
@@ -79,7 +150,13 @@ declare namespace cad {
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
     polyline(points: Pt[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
-    offsetPolyline(points: Pt[], delta: number, opts?: { closed?: boolean; layer?: string; color?: number }): this;
+    offsetPolyline(points: Pt[], delta: number, opts?: OffsetPolygonOpts): this;
+    /** Native i_overlay 9.4 polygon offset (or cavalier_contours when closed=false); draws contours unless opts.draw === false. */
+    offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
+    /** Native i_overlay 9.4 polygon Boolean op; draws resulting rings when opts.draw === true or opts.layer is provided. */
+    booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput, opts?: { draw?: boolean; layer?: string; color?: number }): BooleanPolygonsResult;
+    /** Two-stage pure-Rust 2D non-overlapping label layout (interior rstar+SA or boundary Bekos+PAVA) with optional auto-drawing. */
+    autoLayoutLabels(labels: LabelLayoutInput[], opts?: LabelLayoutOpts): LabelLayoutResult;
     text(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string }): this;
     mtext(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string }): this;
     linearDim(p1: Pt | number, p2: Pt | number, optsOrX2?: Opts | number, y2?: number, opts?: { offset?: number; layer?: string; text?: string; axis?: "x" | "y" }): this;
@@ -200,6 +277,12 @@ declare namespace cad {
   function assertProtected(beforePath: string, afterPath: string, opts: { layers?: string[]; handles?: string[]; tol?: number }): Result;
   function polarPoints(count: number, radius: number, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
   function axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): ReturnType<Drawing["axisGrid"]>;
+  /** Native i_overlay 9.4 closed-polygon offset (self-intersection safe, handles inset splitting/collapse) & cavalier_contours open-polyline offset. */
+  function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
+  /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
+  function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
+  /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
+  function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
   /** Alias for `cad.dts()`. */

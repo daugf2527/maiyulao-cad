@@ -984,3 +984,124 @@ fn e2e_p2_construction_ir_parametric_flange_and_decompile_roundtrip() {
         "expected ERR:COACH_IR_PROTECTED_VIOLATION trace, got {cps:?}"
     );
 }
+
+#[test]
+fn e2e_native_offset_boolean_and_two_stage_label_layout() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+
+    let script = r#"
+        // 1. Concave L-shape offset (expand, inset, vanish) & dumbbell inset split via native i_overlay 9.4
+        const lPoly = [[0, 0], [100, 0], [100, 40], [40, 40], [40, 100], [0, 100]];
+        const lExp = cad.offsetPolygon(lPoly, 10, { join: "miter" });
+        const lIn = cad.offsetPolygon(lPoly, -10, { join: "miter" });
+        const lVanish = cad.offsetPolygon(lPoly, -25, { join: "miter" });
+
+        const dumbbell = [
+            [0, 0], [40, 0], [40, 15], [70, 15], [70, 0], [110, 0],
+            [110, 40], [70, 40], [70, 25], [40, 25], [40, 40], [0, 40],
+        ];
+        const dbSplit = cad.offsetPolygon(dumbbell, -8, { join: "miter" });
+
+        // 2. Boolean operations (union, difference, intersection, xor)
+        const sqA = [[0, 0], [100, 0], [100, 100], [0, 100]];
+        const sqB = [[50, 0], [150, 0], [150, 100], [50, 100]];
+        const bUnion = cad.booleanPolygons("union", sqA, sqB);
+        const bDiff = cad.booleanPolygons("difference", sqA, sqB);
+        const bInter = cad.booleanPolygons("intersection", sqA, sqB);
+        const bXor = cad.booleanPolygons("xor", sqA, sqB);
+
+        // 3. Drawing.offsetPolyline + Drawing.autoLayoutLabels compile to real DXF & verify loops/texts
+        const d = new cad.Drawing({ units: "mm" });
+        d.offsetPolyline(lPoly, 10, { layer: "WALL_OUT", join: "miter" });
+        d.offsetPolyline(lPoly, -10, { layer: "WALL_IN", join: "miter" });
+        d.booleanPolygons("union", sqA, sqB, { layer: "BOOL_U", draw: true });
+
+        // 4. Deterministic two-stage label layout (interior + boundary)
+        const clusterLabels = [];
+        for (let i = 0; i < 16; i++) {
+            clusterLabels.push({
+                id: "P" + i,
+                text: "ROOM-" + i,
+                anchor: [200 + (i % 4) * 18, 200 + Math.floor(i / 4) * 14],
+                width: 30,
+                height: 10,
+                priority: 1 + (i % 3),
+            });
+        }
+        const obstacles = [[210, 210, 235, 240]];
+        const intA = cad.layoutLabels(clusterLabels, obstacles, {
+            mode: "interior",
+            bounds: [80, 80, 420, 380],
+            margin: 2,
+            seed: 42,
+            max_iterations: 2000,
+        });
+        const intB = cad.layoutLabels(clusterLabels, obstacles, {
+            mode: "interior",
+            bounds: [80, 80, 420, 380],
+            margin: 2,
+            seed: 42,
+            max_iterations: 2000,
+        });
+        const bnd = d.autoLayoutLabels(clusterLabels.slice(0, 8), {
+            mode: "boundary",
+            bounds: [150, 150, 320, 290],
+            margin: 5,
+            layer: "CALLOUT",
+            leader_layer: "LEADERS",
+        });
+        d.save("geom_layout.dxf");
+
+        const doc = cad.open("geom_layout.dxf");
+        const outLoops = doc.loops({ layer: "WALL_OUT" });
+        const inLoops = doc.loops({ layer: "WALL_IN" });
+        const calloutTexts = doc.texts({ layer: "CALLOUT" });
+
+        return {
+            l_exp_area: Math.round(lExp.area),
+            l_in_area: Math.round(lIn.area),
+            l_vanish_cnt: lVanish.contours.length,
+            db_split_cnt: dbSplit.contours.length,
+            db_split_area: Math.round(dbSplit.area),
+            union_area: Math.round(bUnion.area),
+            diff_area: Math.round(bDiff.area),
+            inter_area: Math.round(bInter.area),
+            xor_area: Math.round(bXor.area),
+            int_deterministic: JSON.stringify(intA) === JSON.stringify(intB),
+            int_remaining: intA.remaining_overlaps,
+            bnd_remaining: bnd.remaining_label_overlaps,
+            bnd_total: bnd.total,
+            dxf_out_area: outLoops[0] ? Math.round(outLoops[0].area) : 0,
+            dxf_in_area: inLoops[0] ? Math.round(inLoops[0].area) : 0,
+            dxf_callouts: calloutTexts.length,
+            dts_has_new_apis:
+                cad.dts().includes("function offsetPolygon(") &&
+                cad.dts().includes("function booleanPolygons(") &&
+                cad.dts().includes("function layoutLabels("),
+        };
+    "#;
+    let out = eval_ok_or_panic("native offset/boolean/layout e2e", script, &opts);
+    let r = &out["result"];
+    assert_eq!(r["l_exp_area"], 10800);
+    assert_eq!(r["l_in_area"], 2800);
+    assert_eq!(r["l_vanish_cnt"], 0);
+    assert_eq!(r["db_split_cnt"], 2);
+    assert_eq!(r["db_split_area"], 1152);
+    assert_eq!(r["union_area"], 15000);
+    assert_eq!(r["diff_area"], 5000);
+    assert_eq!(r["inter_area"], 5000);
+    assert_eq!(r["xor_area"], 10000);
+    assert_eq!(r["int_deterministic"], true);
+    assert!(
+        r["int_remaining"].as_u64().unwrap_or(99) <= 1,
+        "expected <=1 interior overlaps, got {}",
+        r["int_remaining"]
+    );
+    assert_eq!(r["bnd_remaining"], 0);
+    assert_eq!(r["bnd_total"], 8);
+    assert_eq!(r["dxf_out_area"], 10800);
+    assert_eq!(r["dxf_in_area"], 2800);
+    assert_eq!(r["dxf_callouts"], 8);
+    assert_eq!(r["dts_has_new_apis"], true);
+}
