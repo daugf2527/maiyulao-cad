@@ -28,7 +28,7 @@ mod layout_analysis;
 mod table_extract;
 mod walk_bridge;
 
-pub(crate) use context::{resolve_primary_style_font, DocViewContext, EntityRow, Rotation2D};
+pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D};
 use context::ExtractionAccum;
 use diagnostics::{collect_inspect_diagnostics, DiagnosticsInput};
 use layout_analysis::{
@@ -1797,7 +1797,7 @@ pub(crate) fn record_request_inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::context::mat2d_to_array;
+    use super::context::{mat2d_to_array, EntityRow};
     use acadrust::tables::TextStyle;
     use std::collections::BTreeMap;
     use diagnostics::{

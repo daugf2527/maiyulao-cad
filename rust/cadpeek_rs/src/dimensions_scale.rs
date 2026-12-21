@@ -904,7 +904,6 @@ pub struct GridTableItem {
 /// Canonical CAD text width & glyph advance estimators re-exported from `cad_kernel::mtext` (`#46`).
 pub(crate) use cad_kernel::mtext::{
     cad_char_em_advance, clamp_cad_width_factor, estimate_cad_text_width,
-    estimate_cad_text_width_with_metrics,
 };
 
 pub(crate) fn text_entity_visual_center_ocs(
