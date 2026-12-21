@@ -58,7 +58,7 @@ impl Breakdown {
                     reason,
                     LengthReasonTotals {
                         count,
-                        length: crate::round_sig12(sum * factor),
+                        length: cad_kernel::round_sig12(sum * factor),
                     },
                 )
             })

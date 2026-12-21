@@ -6,7 +6,7 @@
 //! pass a single example `--like-bbox xmin,ymin,xmax,ymax` and locate every matching instance
 //! across the entire drawing with exact center, bbox, rotation, scale, mirror flag, and score.
 
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };

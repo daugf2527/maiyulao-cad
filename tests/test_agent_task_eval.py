@@ -250,3 +250,131 @@ def test_not_wired_into_ci():
     assert workflows
     for path in workflows:
         assert "agent_task_eval" not in path.read_text(encoding="utf-8"), path.name
+
+
+# --- code_js arm (exp/agent-compiler A/B) -------------------------------------------------
+
+
+def test_code_arm_requires_live_backend(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--arm", "code_js",
+                  "--out", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "--arm code_js requires the claude-cli backend" in capsys.readouterr().err
+
+
+def test_score_run_code_arm_counts_only_code_tools_as_acceptable():
+    parsed = {"tool_calls": ["Read", "Write", "Bash", "WebFetch"], "is_error_calls": 0,
+              "input_tokens": 10, "output_tokens": 5, "final_text": "ANSWER: 1", "result_is_error": False}
+    run = ate.score_run(_task("L4-DEV-001"), parsed, True, 200000, arm=ate.CODE_ARM)
+    assert run["arm"] == "code_js" and run["wrong_tool_calls"] == 2 and run["correct"] is True
+    assert ate.score_run(_task("L4-DEV-001"), parsed, True, 200000)["arm"] == "mcp_core"
+    bypassed = ate.score_run(_task("L4-DEV-001"), dict(parsed, bypass_calls=1), True, 200000, arm=ate.CODE_ARM)
+    assert bypassed["correct"] is False and bypassed["bypass_calls"] == 1
+    # bypass is a code_js notion: the MCP arm has no file access at all
+    assert ate.score_run(_task("L4-DEV-001"), dict(parsed, bypass_calls=1), True, 200000)["correct"] is True
+
+
+def test_count_bypass_flags_direct_drawing_reads():
+    assert ate.count_bypass([("Read", {"file_path": "/w/torture_master.dxf"})]) == 1
+    assert ate.count_bypass([("Bash", {"command": "grep -c TEXT torture_master.dxf"})]) == 1
+    assert ate.count_bypass([("Write", {"file_path": "/w/a.mjs",
+                                        "content": "fs.readFileSync('x.dxf','utf8')"})]) == 1
+    assert ate.count_bypass([("Bash", {"command": "node a.mjs"}),
+                             ("Write", {"file_path": "/w/a.mjs", "content": "cad.query('x.dxf', {type: 'TEXT'})"}),
+                             ("mcp__maiyulao-cad__cad_query", {"path": "x.dxf"})]) == 0
+    # `cd ws && node -e "...cad.query('x.dxf')..."` is legitimate API use (DeepSeek writes it this way)
+    assert ate.count_bypass([("bash", {"command": "cd /w && node -e \"import('./cad.mjs').then(c=>c.query('/w/x.dxf'))\""})]) == 0
+    assert ate.count_bypass([("bash", {"command": "cd /w && grep -c TEXT x.dxf"})]) == 1
+    assert ate.count_bypass([("bash", {"command": "$CAD_AB_BIN query x --json"})]) == 1
+
+
+def test_code_arm_builds_command_without_mcp(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "\n".join(_transcript("L4-DEV-001", 0)) + "\n", "")
+
+    monkeypatch.setenv("MAIYULAO_PROBE", "1")
+    monkeypatch.setattr(ate.subprocess, "run", fake_run)
+    parsed, error = ate.run_claude_code("提示", tmp_path, "/opt/cad", "model-x", 30, None)
+    assert error is None and parsed["final_text"]
+    (argv, kwargs), = calls
+    flag = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+    assert flag("--tools") == "Bash,Write" and flag("--allowedTools") == "Bash(node:*)"
+    assert flag("--permission-mode") == "dontAsk" and "--bare" not in argv
+    assert "--strict-mcp-config" in argv and "--max-budget-usd" not in argv
+    assert json.loads(Path(flag("--mcp-config")).read_text(encoding="utf-8")) == {"mcpServers": {}}
+    assert flag("--append-system-prompt") == ate.CODE_SYSTEM_PROMPT
+    assert all((tmp_path / name).is_file() for name in ate.CODE_API_FILES)
+    assert kwargs["env"]["CAD_AB_BIN"] == str(Path("/opt/cad").resolve())
+    assert not [k for k in kwargs["env"] if k.startswith(("CADPEEK_", "MAIYULAO_"))]
+    assert len(ate.code_api_sha256()) == 64
+
+
+# --- pi-cli backend ------------------------------------------------------------------------------
+
+
+def _pi_events(final: str = "ANSWER: 4") -> list[str]:
+    """Hand-written events shaped like ``pi -p --mode json`` output (not model output)."""
+    usage = lambda i, o: {"input": i, "output": o, "cacheRead": 0, "cacheWrite": 0,  # noqa: E731
+                          "cost": {"total": 0}}
+    events = [
+        {"type": "session", "version": 3},
+        {"type": "message_end", "message": {"role": "system", "content": ""}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "q"}]}},
+        {"type": "message_end", "message": {"role": "assistant", "model": "deepseek-x", "stopReason": "toolUse",
+                                            "usage": usage(1000, 20), "content": [
+            {"type": "toolCall", "name": "mcp__maiyulao_cad__cad_inspect", "arguments": {"file": "a.dxf"}}]}},
+        {"type": "message_end", "message": {"role": "toolResult", "toolName": "mcp__maiyulao_cad__cad_inspect",
+                                            "isError": True, "content": [{"type": "text", "text": "bad"}]}},
+        {"type": "message_end", "message": {"role": "assistant", "model": "deepseek-x", "stopReason": "stop",
+                                            "usage": usage(3000, 10), "content": [{"type": "text", "text": final}]}},
+        {"type": "agent_settled", "aborted": False},
+    ]
+    return [json.dumps(e) for e in events]
+
+
+def test_parse_pi_stream_maps_to_common_shape():
+    parsed = ate.parse_pi_stream(_pi_events())
+    assert parsed["tool_calls"] == ["cad_inspect"] and parsed["is_error_calls"] == 1
+    assert parsed["input_tokens"] == 4000 and parsed["output_tokens"] == 30
+    assert parsed["peak_context_tokens"] == 3000 and parsed["served_models"] == ["deepseek-x"]
+    assert parsed["cost_usd"] is None and parsed["bypass_calls"] == 0 and parsed["result_is_error"] is False
+    assert ate.extract_answer(parsed["final_text"]) == 4
+    with pytest.raises(ValueError, match="no assistant message"):
+        ate.parse_pi_stream(_pi_events()[:3])
+
+
+def test_pi_backend_isolates_agent_dir(tmp_path, monkeypatch):
+    models = tmp_path / "models.json"
+    models.write_text('{"providers": {}}', encoding="utf-8")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        agent_dir = Path(argv[argv.index("--agent-dir") + 1])
+        seen["argv"], seen["kwargs"] = argv, kwargs
+        seen["files"] = sorted(p.name for p in agent_dir.iterdir())
+        seen["mcp"] = json.loads((agent_dir / "mcp.json").read_text()) if (agent_dir / "mcp.json").exists() else None
+        seen["agent_dir"] = agent_dir
+        return subprocess.CompletedProcess(argv, 0, "\n".join(_pi_events()) + "\n", "")
+
+    monkeypatch.setattr(ate.subprocess, "run", fake_run)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    parsed, error = ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models)
+    assert error is None and parsed["tool_calls"] == ["cad_inspect"]
+    argv = seen["argv"]
+    assert argv[:2] == ["pi", "-p"] and argv[-2:] == ["--", "提示"]
+    for flag in ("--no-session", "--no-skills", "--no-context-files", "--no-builtin-tools"):
+        assert flag in argv
+    assert seen["files"] == ["mcp.json", "models.json", "settings.json"]
+    assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["exposure"] == "direct"
+    assert not seen["agent_dir"].exists()  # throwaway agent dir is removed
+
+    ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models, arm=ate.CODE_ARM)
+    argv = seen["argv"]
+    assert "--no-mcp" in argv and argv[argv.index("--tools") + 1] == "bash,write" and seen["mcp"] is None
+    assert seen["kwargs"]["env"]["CAD_AB_BIN"] == str(Path("/opt/cad").resolve())
+    assert all((ws / name).is_file() for name in ate.CODE_API_FILES)

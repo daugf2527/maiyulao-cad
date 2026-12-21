@@ -1,34 +1,22 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, DwgReader, DxfReader, DxfReaderConfiguration, EntityType, Handle};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform,
-};
-
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
 use crate::error_classify::CadError;
-use crate::text_decode::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
-use crate::measure_search::*;
+use crate::geometry_core::dxftype_name;
+use crate::text_decode::{
+    entity_has_invalid_coords, maybe_trim_heap, DrawingScaleContext, DEFAULT_MAX_OLE_BYTES,
+};
+use crate::{
+    build_layer_states, ensure_domain_hooks_registered, hatch_table, scene_ir, LayerState,
+    MAX_BLOCK_DEPTH,
+};
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
@@ -1159,27 +1147,115 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     load_cad_doc_typed(path).map_err(String::from)
 }
 
-pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadError> {
-    load_cad_doc_typed_with_pdf_scope(path, crate::pdf_ingest::PdfLoadScope::AllPages)
+pub(crate) fn load_cad_doc_typed_with_pdf_scope(
+    path: &Path,
+    pdf_scope: crate::pdf_ingest::PdfLoadScope,
+) -> Result<(CadDocument, ProbeInfo), CadError> {
+    let is_pdf = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if is_pdf {
+        return load_pdf_cad_doc_typed(path, pdf_scope);
+    }
+    load_cad_doc_typed(path)
 }
 
-pub(crate) fn load_cad_doc_typed_with_pdf_scope(
+fn load_pdf_cad_doc_typed(
     path: &Path,
     pdf_scope: crate::pdf_ingest::PdfLoadScope,
 ) -> Result<(CadDocument, ProbeInfo), CadError> {
     if !path.exists() {
         return Err(CadError::file_not_found(path.display().to_string()));
     }
-    let (ver, mut header, size, dwg_magic_ok) = scan_file_header(path);
-    let header_markers = scan_header_markers_via_hook(&header);
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+    let _reading = crate::memory_budget::reading_pdf(size)?;
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        crate::pdf_ingest::load_pdf_as_cad_document_scoped(path, pdf_scope)
+    }));
+    let outcome = match res {
+        Err(p) => {
+            let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            return Err(CadError::dwg_read_error(format!(
+                "internal panic while parsing {}: {}",
+                path.display(),
+                msg
+            )));
+        }
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(o)) => o,
+    };
+    let doc = outcome.doc;
+    let mut invalid_entities = 0usize;
+    let mut invalid_entity_samples = Vec::new();
+    let mut degenerate_entities_dropped = 0usize;
+    let mut degenerate_entity_samples = Vec::new();
+    for e in doc.entities() {
+        if entity_has_invalid_coords(e) {
+            invalid_entities += 1;
+            if invalid_entity_samples.len() < 16 {
+                invalid_entity_samples.push(format!("{:X}:{}", e.common().handle.value(), dxftype_name(e)));
+            }
+        } else if entity_is_degenerate_dropped(e) {
+            degenerate_entities_dropped += 1;
+            if degenerate_entity_samples.len() < 16 {
+                degenerate_entity_samples.push(format!("{:X}:{}", e.common().handle.value(), dxftype_name(e)));
+            }
+        }
+    }
+    let mut probe = ProbeInfo {
+        version_code: outcome.pdf_version,
+        file_size_bytes: size,
+        invalid_entities,
+        invalid_entity_samples,
+        pdf_page_count: outcome.page_count,
+        pdf_raster_images: outcome.raster_images,
+        pdf_is_raster_only: outcome.is_raster_only,
+        pdf_stroked_text_suspected: outcome.stroked_text_suspected,
+        pdf_scale_ratio: outcome.scale_ratio,
+        pdf_scale_source: Some(outcome.scale_source),
+        pdf_is_nts: outcome.is_nts,
+        pdf_truncated_pages: outcome.truncated_pages,
+        pdf_truncated_entities: outcome.truncated_entities,
+        ..Default::default()
+    };
+    probe.attach_extra(ProbeExtra {
+        degenerate_entities_dropped,
+        degenerate_entity_samples,
+        unresolved_block_records: 0,
+    });
+    if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
+        crate::maybe_trim_heap(60_000);
+    }
+    Ok((doc, probe))
+}
+
+pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadError> {
+    if !path.exists() {
+        return Err(CadError::file_not_found(path.display().to_string()));
     }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if ext == "pdf" {
+        return load_pdf_cad_doc_typed(path, crate::pdf_ingest::PdfLoadScope::AllPages);
+    }
+    let (ver, mut header, size, dwg_magic_ok) = scan_file_header(path);
+    let header_markers = scan_header_markers_via_hook(&header);
+    if size == 0 {
+        return Err(CadError::empty_drawing(path.display().to_string()));
+    }
 
     if ext == "dwg" && !dwg_magic_ok {
         return Err(CadError::dwg_read_error(
@@ -1196,41 +1272,9 @@ pub(crate) fn load_cad_doc_typed_with_pdf_scope(
         .as_ref()
         .is_some_and(|pf| pf.saw_geodata);
 
-    let _reading = if ext == "pdf" {
-        crate::memory_budget::reading_pdf(size)?
-    } else {
-        crate::memory_budget::reading(size, ext == "dwg")?
-    };
+    let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
     let mut preserved_auxiliary_records = None;
-    let mut pdf_meta: Option<(
-        Option<String>,
-        usize,
-        usize,
-        bool,
-        bool,
-        Option<f64>,
-        &'static str,
-        bool,
-        bool,
-        bool,
-    )> = None;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), CadError> {
-        if ext == "pdf" {
-            let outcome = crate::pdf_ingest::load_pdf_as_cad_document_scoped(path, pdf_scope)?;
-            pdf_meta = Some((
-                outcome.pdf_version,
-                outcome.page_count,
-                outcome.raster_images,
-                outcome.is_raster_only,
-                outcome.stroked_text_suspected,
-                outcome.scale_ratio,
-                outcome.scale_source,
-                outcome.is_nts,
-                outcome.truncated_pages,
-                outcome.truncated_entities,
-            ));
-            return Ok((outcome.doc, 0, 0, 0));
-        }
         if ext == "dwg" {
             let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
             let opts = acadrust::io::dwg::DwgReadOptions::failsafe()
@@ -1359,7 +1403,7 @@ pub(crate) fn load_cad_doc_typed_with_pdf_scope(
             let mut invalid_entity_samples: Vec<String> = Vec::new();
             let mut degenerate_entities_dropped = 0usize;
             let mut degenerate_entity_samples: Vec<String> = Vec::new();
-            cad_trace!(
+            crate::cad_trace!(
                 "dwg.recover",
                 "ext" => &ext,
                 "skipped_records" => skipped,
@@ -1427,25 +1471,8 @@ pub(crate) fn load_cad_doc_typed_with_pdf_scope(
                      Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
                 )));
             }
-            let (
-                pdf_ver,
-                pdf_page_count,
-                pdf_raster_images,
-                pdf_is_raster_only,
-                pdf_stroked_text_suspected,
-                pdf_scale_ratio,
-                pdf_scale_source,
-                pdf_is_nts,
-                pdf_truncated_pages,
-                pdf_truncated_entities,
-            ) = match pdf_meta {
-                Some((v, pc, ri, ro, st, sr, ss, nts, tp, te)) => {
-                    (v, pc, ri, ro, st, sr, Some(ss), nts, tp, te)
-                }
-                None => (None, 0, 0, false, false, None, None, false, false, false),
-            };
             let mut probe = ProbeInfo {
-                version_code: pdf_ver.or(ver),
+                version_code: ver,
                 tianzheng_suspected: tz,
                 tianzheng_markers: markers,
                 file_size_bytes: size,
@@ -1459,15 +1486,7 @@ pub(crate) fn load_cad_doc_typed_with_pdf_scope(
                 invalid_entity_samples,
                 minsert_clamped_count,
                 dxf_has_geodata_marker,
-                pdf_page_count,
-                pdf_raster_images,
-                pdf_is_raster_only,
-                pdf_stroked_text_suspected,
-                pdf_scale_ratio,
-                pdf_scale_source,
-                pdf_is_nts,
-                pdf_truncated_pages,
-                pdf_truncated_entities,
+                ..Default::default()
             };
             probe.attach_extra(ProbeExtra {
                 degenerate_entities_dropped,
@@ -1506,13 +1525,7 @@ impl CachedCadDoc {
     }
 }
 
-pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
-    let mb = std::env::var(env_var)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default_mb);
-    mb.saturating_mul(1024 * 1024)
-}
+pub(crate) use cad_runtime::memory_budget::parse_cache_budget_bytes;
 
 /// Document cache budget in bytes: `CADPEEK_DOC_CACHE_MB` in whole MiB (default 192).
 pub(crate) fn doc_cache_budget_bytes() -> usize {
@@ -1629,7 +1642,24 @@ pub(crate) struct DocCacheEntry {
     pub(crate) cached: Arc<CachedCadDoc>,
 }
 
-pub(crate) type DocLruCache = crate::cache_version::BudgetCache<DocCacheEntry>;
+#[derive(Default)]
+pub(crate) struct DocLruCache(crate::cache_version::BudgetCache<DocCacheEntry>);
+
+impl std::ops::Deref for DocLruCache {
+    type Target = crate::cache_version::BudgetCache<DocCacheEntry>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DocLruCache {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 impl crate::cache_version::CacheEntry for DocCacheEntry {
     fn conflicts(&self, other: &Self) -> bool {
@@ -1647,6 +1677,10 @@ impl crate::cache_version::CacheEntry for DocCacheEntry {
 }
 
 impl DocLruCache {
+    pub(crate) fn new() -> Self {
+        Self(crate::cache_version::BudgetCache::new())
+    }
+
     pub(crate) fn get_matching(
         &mut self,
         raw_path: &str,
@@ -1718,7 +1752,7 @@ struct RequestSnapshot {
     /// Host version given by a caller that parses the drawing itself, bypassing the cache.
     version: Option<FileVersion>,
     identity: Option<RequestIdentity>,
-    inspect_cache: HashMap<(String, bool, bool), Arc<InspectOutput>>,
+    inspect_cache: HashMap<(String, bool, bool), Arc<dyn std::any::Any + Send + Sync>>,
     scene_cache: HashMap<(String, bool), Arc<scene_ir::NormalizedScene>>,
     /// Per-layout unrotated (`ucs_deg == 0`) in-memory scenes for the loaded host document,
     /// kept separate from `scene_cache` so `parent_path = None` builds never poison callers of
@@ -1937,51 +1971,58 @@ fn normalize_request_layout_key(layout: &str) -> String {
     }
 }
 
-/// Borrow a request-scoped `InspectOutput` already computed for `(path_str, layout, auto_rotate,
-/// include_occluded)` within the active `with_request_snapshot` scope.
-pub(crate) fn request_cached_inspect(
+/// Cache key for request-scoped inspect snapshots (`(layout, auto_rotate, include_occluded)`).
+#[derive(Clone, Copy)]
+pub(crate) struct RequestInspectKey<'a> {
+    pub(crate) layout: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) include_occluded: bool,
+}
+
+/// Borrow a request-scoped typed inspect payload already computed for `key` within the active
+/// `with_request_snapshot` scope (type-erased so `doc_loader` holds zero dependency on
+/// `dimensions_scale::InspectOutput`).
+pub(crate) fn request_cached_inspect_any<T: Send + Sync + 'static>(
     path_str: &str,
-    layout: &str,
-    auto_rotate: bool,
-    include_occluded: bool,
-) -> Option<Arc<InspectOutput>> {
-    let key = (
-        normalize_request_layout_key(layout),
-        auto_rotate,
-        include_occluded,
+    key: RequestInspectKey<'_>,
+) -> Option<Arc<T>> {
+    let map_key = (
+        normalize_request_layout_key(key.layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
     REQUEST_SNAPSHOT.with_borrow(|slot| {
         slot.as_ref()
             .filter(|s| s.path == path_str)
-            .and_then(|s| s.inspect_cache.get(&key).map(Arc::clone))
+            .and_then(|s| s.inspect_cache.get(&map_key))
+            .and_then(|entry| Arc::downcast::<T>(Arc::clone(entry)).ok())
     })
 }
 
-/// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
-/// the requested layout string and its resolved `active_layout` name.
-pub(crate) fn record_request_inspect(
+/// Record a computed typed inspect payload in the active `with_request_snapshot` scope under
+/// both the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_inspect_any<T: Send + Sync + 'static>(
     path_str: &str,
-    layout: &str,
-    auto_rotate: bool,
-    include_occluded: bool,
-    inspect: &Arc<InspectOutput>,
+    key: RequestInspectKey<'_>,
+    active_layout: &str,
+    inspect: &Arc<T>,
 ) {
     let req_key = (
-        normalize_request_layout_key(layout),
-        auto_rotate,
-        include_occluded,
+        normalize_request_layout_key(key.layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
     let active_key = (
-        normalize_request_layout_key(&inspect.active_layout),
-        auto_rotate,
-        include_occluded,
+        normalize_request_layout_key(active_layout),
+        key.auto_rotate,
+        key.include_occluded,
     );
+    let erased: Arc<dyn std::any::Any + Send + Sync> =
+        Arc::clone(inspect) as Arc<dyn std::any::Any + Send + Sync>;
     REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
         if let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) {
-            snapshot.inspect_cache.insert(req_key, Arc::clone(inspect));
-            snapshot
-                .inspect_cache
-                .insert(active_key, Arc::clone(inspect));
+            snapshot.inspect_cache.insert(req_key, Arc::clone(&erased));
+            snapshot.inspect_cache.insert(active_key, erased);
         }
     });
 }
@@ -2193,7 +2234,10 @@ fn load_versioned_doc_inner(
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let path = Path::new(path_str);
     let budget = doc_cache_budget_bytes();
-    let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
+    let cache = CORE_DOC_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(DocLruCache::new())
+    });
     let generation = lock_doc_cache(cache).generation;
 
     for _ in 0..MAX_LOAD_ATTEMPTS {
@@ -2276,6 +2320,12 @@ fn load_versioned_doc_inner(
 
 pub fn load_cad_doc_cached_typed(path: &str) -> Result<Arc<CachedCadDoc>, CadError> {
     load_versioned_doc(path, None).map(|(c, _, _)| c)
+}
+
+pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
+    let key_path = path.to_string_lossy();
+    let (cached, hit) = load_cad_doc_cached_with_hit(&key_path)?;
+    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
 }
 
 pub fn load_cad_doc_cached(path: &str) -> Result<Arc<CachedCadDoc>, String> {

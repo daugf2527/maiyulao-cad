@@ -14,8 +14,57 @@ permissions:
   contents: read
 
 jobs:
-  rust-cli:
-    name: Rust CLI Build & Smoke
+  static-gates:
+    name: Static Architecture & Version Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check version sync & kernel boundaries
+        run: |
+          python3 scripts/ci/sync_versions.py --check
+          python3 scripts/ci/verify_architecture_gates.py --phase p2
+
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust }}
+      python: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.python }}
+      npm: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.npm }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          token: ''
+          filters: |
+            rust:
+              - 'rust/**'
+              - 'pyproject.toml'
+              - '.github/workflows/ci.yml'
+              - 'scripts/ci/**'
+            python:
+              - 'src/**'
+              - 'tests/**'
+              - 'scripts/**'
+              - 'pyproject.toml'
+              - 'install.sh'
+              - 'install.ps1'
+              - '.github/workflows/ci.yml'
+            npm:
+              - 'npm/**'
+              - 'package.json'
+              - 'tests/node_runtime.test.js'
+              - '.github/workflows/ci.yml'
+
+  rust-tests:
+    name: Rust Unit & Integration Tests
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -23,12 +72,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Run Rust unit tests
+          shared-key: rust-tests-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cargo-nextest
+      - name: Run Rust unit & integration tests
         working-directory: rust/cadpeek_rs
         run: |
-          cargo test -p maiyulao-cad --no-default-features --features cli
-          cargo test --workspace --exclude maiyulao-cad
-      - name: Build standalone CLI
+          cargo nextest run --no-tests=pass -p maiyulao-cad --no-default-features --features cli
+          cargo nextest run --no-tests=pass --workspace --exclude maiyulao-cad
+
+  rust-cli:
+    name: Rust CLI Build & Smoke
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: rust-cli-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build standalone CLI (release)
         working-directory: rust/cadpeek_rs
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check version sync, kernel boundaries & release binary size (<= 24 MiB)
@@ -40,9 +107,17 @@ jobs:
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
           python3 scripts/ci/verify_standalone.py rust/cadpeek_rs/target/release/maiyulao-cad
+      - name: Upload Linux release CLI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cli-release
+          path: rust/cadpeek_rs/target/release/maiyulao-cad
+          retention-days: 1
 
   standalone-windows:
     name: Standalone CLI (x86_64-pc-windows-msvc)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -60,49 +135,67 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: standalone-x86_64-pc-windows-msvc
+          shared-key: standalone-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build standalone CLI
         working-directory: rust/cadpeek_rs
+        shell: bash
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
+        run: cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
       - name: Verify copied CLI on DXF and DWG
-        run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/release/maiyulao-cad.exe"
+        shell: bash
+        run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/ci/maiyulao-cad.exe"
 
   standalone-macos:
-    name: Standalone CLI (macOS x86_64 + arm64)
-    runs-on: macos-15-intel
+    name: Standalone CLI (macOS ${{ matrix.arch }})
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            run_standalone: true
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            run_standalone: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
-          targets: x86_64-apple-darwin, aarch64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: standalone-macos-dual
-      - name: Build & verify macOS x86_64 + arm64 standalone CLIs
+          shared-key: standalone-macos-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build & verify macOS ${{ matrix.arch }} standalone CLI
         shell: bash
         run: |
           set -euo pipefail
           (
             cd rust/cadpeek_rs
-            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
-            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
+            cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad --target "${{ matrix.target }}"
           )
-          lipo "rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad" -verify_arch x86_64
-          python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad" --max-minos 11.0
-          python3 scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad"
-          lipo "rust/cadpeek_rs/target/aarch64-apple-darwin/release/maiyulao-cad" -verify_arch arm64
-          python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/aarch64-apple-darwin/release/maiyulao-cad" --max-minos 11.0
+          BIN="rust/cadpeek_rs/target/${{ matrix.target }}/ci/maiyulao-cad"
+          lipo "${BIN}" -verify_arch "${{ matrix.arch }}"
+          python3 scripts/ci/verify_platform_compat.py --macos-bin "${BIN}" --max-minos 11.0
+          if [ "${{ matrix.run_standalone }}" = "true" ]; then
+            python3 scripts/ci/verify_standalone.py "${BIN}"
+          fi
 
-  python-suite:
-    name: Python + PyO3 Suite
+  python-pytest:
+    name: Python + PyO3 Pytest Suite
+    needs: [changes, rust-cli]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -110,21 +203,101 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-pytest-${{ runner.os }}-
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
+          shared-key: python-pyo3-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clear stale cached CLI binaries before artifact download
+        run: rm -f rust/cadpeek_rs/target/debug/maiyulao-cad rust/cadpeek_rs/target/release/maiyulao-cad
+      - name: Download Linux release CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-release
+          path: rust/cadpeek_rs/target/release
+      - name: Verify downloaded CLI artifact
+        run: |
+          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
+          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+      - name: Install system CJK fonts & Python dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+      - name: Build & install PyO3 extension into .venv
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
+      - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
+        run: |
+          set -euo pipefail
+          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
+          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/release/maiyulao-cad"
+          export CAD_BIN="$MAIYULAO_CAD_BIN"
+          export CADPEEK_CLI_BIN="$MAIYULAO_CAD_BIN"
+          SERIAL_TESTS=(
+            tests/test_python_runtime.py
+            tests/test_runtime_stress.py
+            tests/test_resource_budget_p0.py
+            tests/test_mcp_transport.py
+            tests/test_layer_contracts.py
+            tests/test_wave5_loader_inspect_degradation.py
+          )
+          IGNORE_ARGS=()
+          for t in "${SERIAL_TESTS[@]}"; do
+            IGNORE_ARGS+=(--ignore="$t")
+          done
+          .venv/bin/pytest -n auto -q -rs -m "not needs_local_fixture" "${IGNORE_ARGS[@]}" tests/
+          .venv/bin/pytest -q -rs -m "not needs_local_fixture" "${SERIAL_TESTS[@]}"
+
+  python-verify-layers:
+    name: Python Oracles & Layer Verification
+    needs: [changes, rust-cli]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-verify-${{ runner.os }}-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: python-pyo3-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clear stale cached CLI binaries before artifact download
+        run: rm -f rust/cadpeek_rs/target/debug/maiyulao-cad rust/cadpeek_rs/target/release/maiyulao-cad
+      - name: Download Linux release CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-release
+          path: rust/cadpeek_rs/target/release
+      - name: Verify downloaded CLI artifact
+        run: |
+          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
+          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
-      - name: Build standalone CLI for CLI/agent integration tests
-        working-directory: rust/cadpeek_rs
-        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check curve topology, area, elapsed time and peak memory
         run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Build & install PyO3 extension into .venv
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
       - name: Check paired geometry and rendered fill oracles
         timeout-minutes: 5
         run: .venv/bin/python scripts/eval/geometry_oracle.py --count 36 --out verification/geometry
@@ -141,20 +314,51 @@ jobs:
             verification/**/*.json
             verification/geometry/**
           if-no-files-found: warn
-      - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
+
+  python-eval-gates:
+    name: Python Eval & Refactor Gates (CLI-only)
+    needs: [changes, rust-cli]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-eval-${{ runner.os }}-
+      - name: Download Linux release CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-release
+          path: rust/cadpeek_rs/target/release
+      - name: Verify downloaded CLI artifact
         run: |
-          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
-          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/release/maiyulao-cad"
-          export CAD_BIN="$MAIYULAO_CAD_BIN"
-          .venv/bin/pytest -q -rs -m "not needs_local_fixture" tests/
+          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
+          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+      - name: Install system CJK fonts & lightweight Python dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' pyyaml
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
-        run: |
-          .venv/bin/python scripts/eval/ci_gate.py
+        env:
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Check synthetic geometry, PDF, catalog and XREF regressions
         run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/release/maiyulao-cad
 
   npm-pack:
     name: npm Package Check
+    needs: [changes]
+    if: needs.changes.outputs.npm == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -24,6 +24,13 @@ const DEFAULT_MAX_ANOMALIES: u64 = 150;
 /// Approximate JSON bytes per inspect budget token.
 const BYTES_PER_TOKEN: u128 = 4;
 
+/// Return whether `path` has a `.dst` AutoCAD Sheet Set extension (case-insensitive).
+pub fn is_dst_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dst"))
+}
+
 /// A narrower call for a read-only result that exceeded the MCP result limit, built from the
 /// request alone: `{tool, arguments}`, where `arguments` is a copy of `args` with one
 /// narrowing key replaced in place or appended. Counts are taken from what the result
@@ -45,7 +52,7 @@ pub fn output_too_large_call(
     let is_dst = args
         .get("file")
         .and_then(Value::as_str)
-        .is_some_and(|f| crate::project_audit::is_dst_path(Path::new(f.trim())));
+        .is_some_and(|f| is_dst_path(Path::new(f.trim())));
     // A scaled count only narrows when it ends up below the current one.
     let narrower = |cur: u64| Some(scale(cur, limit_bytes, result_bytes)).filter(|&n| n < cur);
     // The rows in effect: `limit` 0 means unlimited and the result's `returned` count stands
@@ -167,7 +174,7 @@ pub fn attach_degraded_hints(value: &mut Value) {
 
 /// Rebuild the hints of one object from its `degraded_reasons` array and place them directly
 /// after it; an object without a reasons array keeps no hints.
-pub(crate) fn attach_degraded_hints_map(obj: &mut Map<String, Value>) {
+pub fn attach_degraded_hints_map(obj: &mut Map<String, Value>) {
     obj.shift_remove(HINTS_FIELD);
     let Some(at) = obj.keys().position(|k| k == REASONS_FIELD) else {
         return;

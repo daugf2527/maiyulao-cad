@@ -1,6 +1,6 @@
 [package]
 name = "cad-standards"
-version = "11.6.0"
+version = "11.7.0"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"
@@ -16,5 +16,5 @@ toml = "1.2"
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

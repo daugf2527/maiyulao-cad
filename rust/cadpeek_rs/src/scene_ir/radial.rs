@@ -16,7 +16,7 @@ pub(super) fn align(
     let mut pending = Vec::new();
     let mut left = 65536usize;
     for (s, base, a, ab) in candidates {
-        if crate::mcp_stdio::request_cancelled() {
+        if cad_kernel::request_ctx::request_cancelled() {
             return;
         }
         let Some(map) = &scene.entities[s].spline_map else {

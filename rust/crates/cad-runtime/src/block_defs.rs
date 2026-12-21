@@ -131,7 +131,7 @@ pub fn extract_referenced_block_definitions(
     referenced_names: &[String],
 ) -> Vec<BlockDefinitionOut> {
     let mut visited: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = Vec::with_capacity(crate::MAX_BLOCK_DEPTH + 1);
+    let mut stack: Vec<String> = Vec::with_capacity(cad_kernel::MAX_BLOCK_DEPTH + 1);
     let mut out: Vec<BlockDefinitionOut> = Vec::new();
     for raw_name in referenced_names {
         collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
@@ -152,7 +152,7 @@ fn collect_block_def_postorder(
     {
         return;
     }
-    let Some(br) = crate::expander::resolve_block_record(doc, raw_name) else {
+    let Some(br) = cad_kernel::expander::resolve_block_record(doc, raw_name) else {
         return;
     };
     let upper = br.name.to_ascii_uppercase();
@@ -167,7 +167,7 @@ fn collect_block_def_postorder(
     // Recurse into nested INSERTs first so child definitions precede parents in `blocks[]`.
     for &h in &br.entity_handles {
         if let Some(ent) = doc.get_entity(h) {
-            if let Some(ins) = crate::expander::as_insert(ent) {
+            if let Some(ins) = cad_kernel::expander::as_insert(ent) {
                 collect_block_def_postorder(
                     doc,
                     &ins.block_name,
@@ -333,7 +333,7 @@ fn collect_block_def_postorder(
                 });
             }
             other => {
-                if let Some(ins) = crate::expander::as_insert(other) {
+                if let Some(ins) = cad_kernel::expander::as_insert(other) {
                     let mut attributes = BTreeMap::new();
                     for a in &ins.attributes {
                         attributes.insert(a.tag.clone(), a.value.clone());

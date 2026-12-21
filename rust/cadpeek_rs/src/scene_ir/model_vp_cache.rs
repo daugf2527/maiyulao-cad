@@ -1371,11 +1371,11 @@ struct SavedXrefCtx<'a> {
     layers: &'a LayerTable,
     layer_states: &'a HashMap<String, crate::LayerState>,
     xclip: &'a XClipIndex,
-    sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
+    sort_index: &'a cad_kernel::SortOrderIndex<'a>,
     style_fonts: &'a HashMap<String, String>,
     xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
-    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    proxy_banners: super::ProxyBannerRegistry,
     anno_active_scale_name: String,
     window: Option<&'a QueryWindow>,
 }

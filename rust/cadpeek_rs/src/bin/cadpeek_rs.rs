@@ -4252,7 +4252,17 @@ fn run() -> Result<(), CadError> {
             if route == RenderRoute::Source {
                 let id = source.expect("route Source");
                 use _rust_core::scene_ir::source::{run, Action};
-                let val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
+                let val = run(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    &id,
+                    Action::Render {
+                        out: &out,
+                        max_px,
+                        render: _rust_core::render::render_source_entity_highlight,
+                    },
+                )?;
                 let doc_id = _rust_core::request_doc_id_or_derive(&file);
                 print_json_pretty(&TypedAgentEnvelope::with_doc_id(
                     &val,

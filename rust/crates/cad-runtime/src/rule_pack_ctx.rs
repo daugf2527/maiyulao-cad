@@ -11,8 +11,63 @@ use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, P
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::cad_protocol::TitleBlockAliasMap;
 use crate::error_classify::CadError;
+
+/// Pre-normalized custom title-block label aliases compiled from a `RulePack`
+/// (zero-external-dependency value type passed explicitly instead of TLS).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleBlockAliasMap {
+    /// `(alias_norm_upper, alias_compact_upper, (canonical_key, is_date_field))`
+    entries: Vec<(String, String, (&'static str, bool))>,
+}
+
+impl TitleBlockAliasMap {
+    pub fn from_entries(entries: Vec<(String, String, (&'static str, bool))>) -> Self {
+        Self { entries }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Match a raw title-block cell label against pre-normalized alias entries.
+    pub fn match_raw(&self, raw: &str) -> Option<(&'static str, bool)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let norm_upper: String = raw
+            .trim()
+            .trim_end_matches([':', '：', ';', '；', '.'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        if norm_upper.is_empty() {
+            return None;
+        }
+        let compact: String = norm_upper
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
+            .collect();
+        if compact.is_empty() {
+            return None;
+        }
+        for (alias_norm, alias_compact, canon) in &self.entries {
+            if (!alias_norm.is_empty() && norm_upper == *alias_norm)
+                || (!alias_compact.is_empty() && compact == *alias_compact)
+            {
+                return Some(*canon);
+            }
+        }
+        None
+    }
+}
 
 /// Strongly-typed `"context_applied"` envelope payload emitted whenever `pack.context`
 /// is non-empty, explicitly separating runtime-consumed `effective_fields` from
@@ -31,7 +86,7 @@ pub struct ContextAppliedOut {
 pub fn model_unit_mm(pack: Option<&RulePack>, insunits: i16) -> Option<f64> {
     pack.and_then(|p| p.context.unit_conversion())
         .map(|u| u.len_to_m * 1000.0)
-        .or_else(|| crate::DrawingScaleContext::insunits_scale_to_mm(insunits))
+        .or_else(|| cad_plugin_api::rule_pack::insertion_unit(insunits).map(|(_, _, m)| m * 1000.0))
 }
 
 /// Resolve an explicit unit override from a [`ProjectContext`] into millimeters per CAD unit.
@@ -410,15 +465,6 @@ mod tests {
         .expect("parse custom rulepack");
 
         let aliases = compile_titleblock_aliases(&pack);
-        assert!(crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", None).is_none());
-        assert_eq!(
-            crate::cad_protocol::exact_tb_label_with_aliases("卷册检索号", Some(&aliases)),
-            Some(("DRAWING NO", false))
-        );
-        assert_eq!(
-            crate::cad_protocol::exact_tb_label_with_aliases("Archive Code:", Some(&aliases)),
-            Some(("DRAWING NO", false))
-        );
         assert_eq!(aliases.match_raw("卷册检索号"), Some(("DRAWING NO", false)));
         assert_eq!(aliases.match_raw("Archive Code:"), Some(("DRAWING NO", false)));
         assert_eq!(aliases.match_raw("UNKNOWN LABEL"), None);

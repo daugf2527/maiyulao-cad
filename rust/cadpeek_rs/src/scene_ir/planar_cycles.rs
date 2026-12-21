@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -2160,7 +2159,7 @@ pub(crate) fn canonical_contour_signature(local_pts: &[[f64; 2]], dedup_eps: f64
         return (0, 0);
     }
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    for p in crate::topology::canonical_traversal(n, true, |i| q[i], |i| q[n - 1 - i]) {
+    for p in cad_kernel::sort_order::canonical_traversal(n, true, |i| q[i], |i| q[n - 1 - i]) {
         hasher.update(&p[0].to_le_bytes());
         hasher.update(&p[1].to_le_bytes());
     }

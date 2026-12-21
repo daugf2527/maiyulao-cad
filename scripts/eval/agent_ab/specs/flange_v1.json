@@ -1,0 +1,109 @@
+{
+ "units": "mm",
+ "layers": [
+  {
+   "name": "OUTER",
+   "color": 7
+  },
+  {
+   "name": "BORE",
+   "color": 1
+  },
+  {
+   "name": "HOLES",
+   "color": 3
+  }
+ ],
+ "entities": [
+  {
+   "type": "circle",
+   "center": [
+    0,
+    0
+   ],
+   "radius": 100,
+   "layer": "OUTER"
+  },
+  {
+   "type": "circle",
+   "center": [
+    0,
+    0
+   ],
+   "radius": 40,
+   "layer": "BORE"
+  },
+  {
+   "type": "circle",
+   "center": [
+    80.0,
+    0.0
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    56.568542,
+    56.568542
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    0.0,
+    80.0
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    -56.568542,
+    56.568542
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    -80.0,
+    0.0
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    -56.568542,
+    -56.568542
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    -0.0,
+    -80.0
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  },
+  {
+   "type": "circle",
+   "center": [
+    56.568542,
+    -56.568542
+   ],
+   "radius": 9,
+   "layer": "HOLES"
+  }
+ ]
+}

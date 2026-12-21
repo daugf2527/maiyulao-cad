@@ -1137,102 +1137,25 @@ pub fn extract_exploded_symbols_from_scene(
     }
 
     // Pass 3: Unsupervised 0-layer exploded-symbol discovery outside blocks, tables & legend hits
-    let mut unlabeled_clusters_count = 0usize;
-    if rules.discover_unlabeled {
-        let min_cluster_count = rules.min_cluster_count.max(2);
-        let clusters = cluster_loose_exploded_primitives(
-            &index,
-            &all_table_bboxes,
-            &covered_bboxes,
-            min_symbol_cad,
-            max_symbol_cad,
-            &mut degradation,
-        );
-        let mut probes = 0usize;
-        for cl in clusters {
-            crate::cache_version::check_cancelled()?;
-            if probes >= MAX_AUTO_CLUSTER_PROBES || work_budget.is_exhausted() {
-                degradation.push("hypothesis_cap_reached");
-                break;
-            }
-            let cl_center = [
-                0.5 * (cl.bbox[0] + cl.bbox[2]),
-                0.5 * (cl.bbox[1] + cl.bbox[3]),
-            ];
-            let already_covered = covered_bboxes.iter().any(|&bb| {
-                let d = (cl_center[0] - 0.5 * (bb[0] + bb[2]))
-                    .hypot(cl_center[1] - 0.5 * (bb[1] + bb[3]));
-                d < cl.diag * 0.45 || bbox_iou(cl.bbox, bb) > 0.35
-            });
-            if already_covered {
-                continue;
-            }
-            probes += 1;
-
-            let Ok(res) = match_template_from_geoms_with_budget(
-                &index,
-                cl.bbox,
-                cl.segs,
-                cl.circs,
+    let unlabeled_clusters_count = if rules.discover_unlabeled {
+        discover_unlabeled_exploded_clusters(
+            &UnlabeledClusterOpts {
+                index: &index,
+                all_table_bboxes: &all_table_bboxes,
+                min_symbol_cad,
+                max_symbol_cad,
+                min_cluster_count: rules.min_cluster_count.max(2),
                 match_opts,
-                &mut work_budget,
-            ) else {
-                continue;
-            };
-            for r in &res.degraded_reasons {
-                degradation.push((*r).to_string());
-            }
-
-            let mut field_insts: Vec<SymbolMatchItem> = Vec::new();
-            let mut legend_excl = 0usize;
-            for m in res.matches {
-                if m.in_legend
-                    || all_table_bboxes
-                        .iter()
-                        .any(|&tb| point_in_bbox_padded(m.center, tb, 0.02))
-                {
-                    legend_excl += 1;
-                    continue;
-                }
-                if bbox_filter.is_some_and(|(x0, y0, x1, y1)| {
-                    m.center[0] < x0 || m.center[0] > x1 || m.center[1] < y0 || m.center[1] > y1
-                }) {
-                    continue;
-                }
-                let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-                let overlaps_cov = covered_bboxes.iter().any(|&bb| {
-                    let d = (m.center[0] - 0.5 * (bb[0] + bb[2]))
-                        .hypot(m.center[1] - 0.5 * (bb[1] + bb[3]));
-                    d < diag_m * 0.45 || bbox_iou(m.bbox, bb) > 0.35
-                });
-                if !overlaps_cov {
-                    field_insts.push(m);
-                }
-            }
-
-            if field_insts.len() >= min_cluster_count {
-                unlabeled_clusters_count += 1;
-                for (k, item) in field_insts.iter_mut().enumerate() {
-                    item.index = k + 1;
-                    covered_bboxes.push(item.bbox);
-                }
-                symbols.push(ExplodedSymbolGroup {
-                    label: format!("exploded_symbol_{unlabeled_clusters_count}"),
-                    source: "auto_cluster",
-                    field_count: field_insts.len(),
-                    legend_excluded_count: legend_excl,
-                    template_bbox: [
-                        r3(cl.bbox[0]),
-                        r3(cl.bbox[1]),
-                        r3(cl.bbox[2]),
-                        r3(cl.bbox[3]),
-                    ],
-                    template_handles: cl.handles,
-                    instances: field_insts,
-                });
-            }
-        }
-    }
+                bbox_filter,
+            },
+            &mut covered_bboxes,
+            &mut work_budget,
+            &mut degradation,
+            &mut symbols,
+        )?
+    } else {
+        0
+    };
 
     let total_symbol_groups = symbols.len();
     let total_field_instances: usize = symbols.iter().map(|s| s.field_count).sum();
@@ -1251,6 +1174,120 @@ pub fn extract_exploded_symbols_from_scene(
         symbols,
         degradation,
     })
+}
+
+struct UnlabeledClusterOpts<'a> {
+    index: &'a SceneGeomIndex,
+    all_table_bboxes: &'a [[f64; 4]],
+    min_symbol_cad: f64,
+    max_symbol_cad: f64,
+    min_cluster_count: usize,
+    match_opts: MatchOptions<'a>,
+    bbox_filter: Option<(f64, f64, f64, f64)>,
+}
+
+fn discover_unlabeled_exploded_clusters(
+    opts: &UnlabeledClusterOpts<'_>,
+    covered_bboxes: &mut Vec<[f64; 4]>,
+    work_budget: &mut MatchWorkBudget,
+    degradation: &mut cad_kernel::DegradationMeta,
+    symbols: &mut Vec<ExplodedSymbolGroup>,
+) -> Result<usize, String> {
+    let clusters = cluster_loose_exploded_primitives(
+        opts.index,
+        opts.all_table_bboxes,
+        covered_bboxes,
+        opts.min_symbol_cad,
+        opts.max_symbol_cad,
+        degradation,
+    );
+    let mut unlabeled_clusters_count = 0usize;
+    let mut probes = 0usize;
+    for cl in clusters {
+        crate::cache_version::check_cancelled()?;
+        if probes >= MAX_AUTO_CLUSTER_PROBES || work_budget.is_exhausted() {
+            degradation.push("hypothesis_cap_reached");
+            break;
+        }
+        let cl_center = [
+            0.5 * (cl.bbox[0] + cl.bbox[2]),
+            0.5 * (cl.bbox[1] + cl.bbox[3]),
+        ];
+        let already_covered = covered_bboxes.iter().any(|&bb| {
+            let d = (cl_center[0] - 0.5 * (bb[0] + bb[2]))
+                .hypot(cl_center[1] - 0.5 * (bb[1] + bb[3]));
+            d < cl.diag * 0.45 || bbox_iou(cl.bbox, bb) > 0.35
+        });
+        if already_covered {
+            continue;
+        }
+        probes += 1;
+
+        let Ok(res) = match_template_from_geoms_with_budget(
+            opts.index,
+            cl.bbox,
+            cl.segs,
+            cl.circs,
+            opts.match_opts,
+            work_budget,
+        ) else {
+            continue;
+        };
+        for r in &res.degraded_reasons {
+            degradation.push((*r).to_string());
+        }
+
+        let mut field_insts: Vec<SymbolMatchItem> = Vec::new();
+        let mut legend_excl = 0usize;
+        for m in res.matches {
+            if m.in_legend
+                || opts
+                    .all_table_bboxes
+                    .iter()
+                    .any(|&tb| point_in_bbox_padded(m.center, tb, 0.02))
+            {
+                legend_excl += 1;
+                continue;
+            }
+            if opts.bbox_filter.is_some_and(|(x0, y0, x1, y1)| {
+                m.center[0] < x0 || m.center[0] > x1 || m.center[1] < y0 || m.center[1] > y1
+            }) {
+                continue;
+            }
+            let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
+            let overlaps_cov = covered_bboxes.iter().any(|&bb| {
+                let d = (m.center[0] - 0.5 * (bb[0] + bb[2]))
+                    .hypot(m.center[1] - 0.5 * (bb[1] + bb[3]));
+                d < diag_m * 0.45 || bbox_iou(m.bbox, bb) > 0.35
+            });
+            if !overlaps_cov {
+                field_insts.push(m);
+            }
+        }
+
+        if field_insts.len() >= opts.min_cluster_count {
+            unlabeled_clusters_count += 1;
+            for (k, item) in field_insts.iter_mut().enumerate() {
+                item.index = k + 1;
+                covered_bboxes.push(item.bbox);
+            }
+            symbols.push(ExplodedSymbolGroup {
+                label: format!("exploded_symbol_{unlabeled_clusters_count}"),
+                source: "auto_cluster",
+                field_count: field_insts.len(),
+                legend_excluded_count: legend_excl,
+                template_bbox: [
+                    r3(cl.bbox[0]),
+                    r3(cl.bbox[1]),
+                    r3(cl.bbox[2]),
+                    r3(cl.bbox[3]),
+                ],
+                template_handles: cl.handles,
+                instances: field_insts,
+            });
+        }
+    }
+    Ok(unlabeled_clusters_count)
 }
 
 #[cfg(test)]

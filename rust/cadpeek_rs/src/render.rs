@@ -11,7 +11,7 @@ use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::{rot_xy, ProbeInfo};
+use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
@@ -198,10 +198,6 @@ pub(crate) fn scan_ir_missing_glyphs(
 }
 
 const MAX_FONT_CACHE_ENTRIES: usize = 4;
-const MAX_SHX_CACHE_ENTRIES: usize = 8;
-
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<crate::shx_font::ShxFontRegistry>)>>> =
-    OnceLock::new();
 
 fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     m.lock().unwrap_or_else(|e| {
@@ -211,41 +207,7 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
-pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_font::ShxFontRegistry> {
-    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
-    let extra_key = extra_dir
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cache_key = format!("{env_key}|{extra_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut guard = lock_vec_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
-            guard.push(entry);
-            return out;
-        }
-    }
-    let reg = Arc::new(match extra_dir {
-        Some(dir) => crate::shx_font::ShxFontRegistry::with_dirs([dir]),
-        None => crate::shx_font::ShxFontRegistry::new(),
-    });
-    let evicted = {
-        let mut guard = lock_vec_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
-    };
-    drop(evicted);
-    reg
-}
+pub(crate) use cad_shx::cached_shx_registry;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
@@ -273,19 +235,10 @@ pub(crate) fn clear_typeface_cache() {
 
 pub fn clear_font_caches() {
     clear_typeface_cache();
-    let mut dropped_shx = Vec::new();
-    if let Some(m) = SHX_REGISTRY_CACHE.get() {
-        let mut g = lock_vec_cache(m);
-        dropped_shx = std::mem::take(&mut *g);
-    }
-    drop(dropped_shx);
+    cad_shx::clear_shx_registry_cache();
 }
 
-pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
-    let key_path = path.to_string_lossy();
-    let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
-    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
-}
+pub use crate::doc_loader::load_cached_doc;
 
 pub(crate) fn load_font_with_source_checked(
     font_path: Option<&str>,
@@ -310,7 +263,10 @@ pub(crate) fn load_font_with_source_checked(
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
     use crate::cache_version::{FileVersion, MAX_LOAD_ATTEMPTS};
-    let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = FONT_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(Vec::new())
+    });
     // Resolve again so a newly installed, higher-priority font replaces a fallback.
     for _ in 0..MAX_LOAD_ATTEMPTS {
         let source = select_font_source(font_path)?;
@@ -3835,6 +3791,76 @@ pub fn render_scene(
         degraded,
         degraded_reasons,
     }, labels))
+}
+
+/// Render a single isolated model/paper/viewport source entity highlight PNG for
+/// `scene_ir::source::run` so `scene_ir::source` stays free of `tiny-skia` / `render`.
+pub fn render_source_entity_highlight(
+    input: &crate::scene_ir::source::HighlightInput<'_>,
+) -> Result<serde_json::Value, String> {
+    let e = input.entity;
+    let out = input.out;
+    let max_px = input.max_px;
+    if !out.to_ascii_lowercase().ends_with(".png") || !(32..=4096).contains(&max_px) {
+        return Err("InvalidArgs: source highlight requires PNG, 32..4096 px".into());
+    }
+    if e.points.len() < 2 || !crate::scene_ir::source::is_highlightable(e) {
+        return Err("UnsupportedSource: highlight requires a native curve or polyline".into());
+    }
+    let [x, y, u, v] = e.bbox;
+    let span = (u - x).max(v - y);
+    if span <= 0. || !span.is_finite() {
+        return Err("EmptyProjection: no XY extent".into());
+    }
+    let margin = span * 0.08;
+    let bbox = [x - margin, y - margin, u + margin, v + margin];
+    let vp = Viewport::new((bbox[0], bbox[1], bbox[2], bbox[3]), max_px, 0.);
+    let (w, h) = vp.dims();
+    let _lease = crate::memory_budget::reserve("source highlight", w as usize * h as usize * 12)?;
+    let mut pix = Pixmap::new(w, h).ok_or("ResourceLimit: source highlight")?;
+    pix.fill(SkColor::WHITE);
+    let mut stroke = |points: &[[f64; 2]], closed| {
+        stroke_projected(
+            &mut pix,
+            &vp,
+            points,
+            closed,
+            (211, 55, 25),
+            255,
+            2.,
+            None,
+            None,
+        )
+    };
+    let (drawn, samples) = if let Some(paths) = input.clipped_paths {
+        (
+            paths.iter().map(|p| stroke(p, false)).sum::<usize>(),
+            paths.iter().map(Vec::len).sum::<usize>(),
+        )
+    } else if e.hatch_paths.is_some() {
+        (e.hatch_rings().map(|ring| stroke(ring, true)).sum(), e.points.len())
+    } else {
+        (stroke(&e.points, e.closed), e.points.len())
+    };
+    if drawn == 0 || !pix.pixels().iter().any(|p| p.green() < 255) {
+        return Err("EmptyProjection: no visible ink".into());
+    }
+    let bytes = encode_rgba_png(&pix)?;
+    fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    let mapping = vp.pixel_mapping(w, h);
+    Ok(serde_json::json!({
+        "scope": "isolated_model_geometry",
+        "out": out,
+        "bbox": bbox,
+        "width": w,
+        "height": h,
+        "scene_anchor": mapping.scene_anchor,
+        "pixel_anchor": mapping.pixel_anchor,
+        "pixel_basis": mapping.pixel_basis,
+        "pixel_scale": [vp.scale, -vp.scale],
+        "sample_count": samples,
+        "bytes": bytes.len(),
+    }))
 }
 
 #[cfg(test)]

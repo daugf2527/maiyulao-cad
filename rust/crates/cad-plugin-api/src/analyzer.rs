@@ -154,6 +154,10 @@ pub struct SceneSummaryView {
     /// Custom DXF/C++ class names present in the drawing (e.g. `TCH_WALL`, `AECC_TIN_SURFACE`).
     #[serde(default)]
     pub custom_classes: Vec<String>,
+    /// Upstream scene degradation reasons propagated verbatim from `NormalizedScene`
+    /// (e.g. MINSERT truncation, block depth/cycle limits, missing XREFs, spline/projection errors).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 impl SceneSummaryView {

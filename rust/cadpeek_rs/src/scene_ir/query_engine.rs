@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 pub use super::array_page::{QueryCountBucket, QueryCountsOpts, QueryCountsOutput};
@@ -820,41 +819,7 @@ pub fn list_block_instances_rs_paged(
 }
 
 pub(crate) fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
-    let mut reasons: Vec<_> = scene
-        .spline_errors
-        .iter()
-        .chain(&scene.projection_errors)
-        .cloned()
-        .collect();
-    if scene.missing_xrefs_count > 0 {
-        reasons.push(
-            crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),
-        );
-    }
-    let xref_cycle_count = scene.xref_cycle_count();
-    if xref_cycle_count > 0 {
-        reasons.push(
-            crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
-        );
-    }
-    if scene.depth_truncated_count > 0 {
-        reasons.push(
-            crate::DegradedReasonKind::SceneTruncated.format_with_count(scene.depth_truncated_count),
-        );
-    }
-    if scene.cycle_refs_count > 0 {
-        reasons.push(format!("block_cycle_refs({})", scene.cycle_refs_count));
-    }
-    if scene.truncated && scene.cycle_refs_count == 0 && scene.depth_truncated_count == 0 {
-        reasons.push("scene_entity_limit_truncated".to_string());
-    }
-    if let Some(ref r) = scene.units.units_unavailable_reason {
-        if r.starts_with("invalid_plot_paper_units") {
-            reasons.push(r.clone());
-        }
-    }
-    reasons.extend_from_slice(&scene.doc_reasons);
-    reasons
+    scene.degraded_reasons()
 }
 
 /// Public API 2: List expanded block instances (`auto_rotate = true`).

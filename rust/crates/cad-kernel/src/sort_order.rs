@@ -125,6 +125,64 @@ impl<'a> SortOrderIndex<'a> {
     }
 }
 
+/// Booth's O(n) lexicographically minimal cyclic rotation index for a sequence.
+fn booth_min_rotation<T: Ord>(n: usize, at: &impl Fn(usize) -> T, f: &mut [isize]) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    f[0] = -1;
+    let mut k = 0usize;
+    for j in 1..(2 * n) {
+        let sj = at(j % n);
+        let mut i = f[j - k - 1];
+        while i != -1 && sj != at((k + (i as usize) + 1) % n) {
+            if sj < at((k + (i as usize) + 1) % n) {
+                k = j - (i as usize) - 1;
+            }
+            i = f[i as usize];
+        }
+        if sj != at((k + ((i + 1) as usize)) % n) {
+            if sj < at(k % n) {
+                k = j;
+            }
+            f[j - k] = -1;
+        } else {
+            f[j - k] = i + 1;
+        }
+    }
+    k % n
+}
+
+/// Read the canonical dihedral/cyclic traversal without materializing either direction.
+/// The caller maps directed edge data (e.g. bulges) when reversing.
+pub fn canonical_traversal<T: Ord>(
+    n: usize,
+    closed: bool,
+    forward: impl Fn(usize) -> T,
+    reverse: impl Fn(usize) -> T,
+) -> impl Iterator<Item = T> {
+    let (start, back) = if closed && n > 1 {
+        let mut scratch = vec![-1; 2 * n];
+        (
+            booth_min_rotation(n, &forward, &mut scratch),
+            booth_min_rotation(n, &reverse, &mut scratch),
+        )
+    } else {
+        (0, 0)
+    };
+    let use_rev = (0..n)
+        .map(|i| reverse((back + i) % n))
+        .cmp((0..n).map(|i| forward((start + i) % n)))
+        .is_lt();
+    (0..n).map(move |i| {
+        if use_rev {
+            reverse((back + i) % n)
+        } else {
+            forward((start + i) % n)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

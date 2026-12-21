@@ -40,7 +40,7 @@ impl LinePlan {
         let space = &entities[0].space;
         let mut lines = Vec::with_capacity(n);
         for (i, e) in entities.iter().enumerate() {
-            if i % 4096 == 0 && crate::mcp_stdio::request_cancelled() {
+            if i % 4096 == 0 && cad_kernel::request_ctx::request_cancelled() {
                 return None;
             }
             if &e.space != space {

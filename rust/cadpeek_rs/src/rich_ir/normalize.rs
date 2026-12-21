@@ -5505,7 +5505,7 @@ impl<'a, 'b> RichWalkHooks<'a, 'b> {
 impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
     #[inline]
     fn is_cancelled(&mut self) -> bool {
-        crate::mcp_stdio::request_cancelled()
+        cad_kernel::request_ctx::request_cancelled()
     }
 
     fn should_visit_entity(

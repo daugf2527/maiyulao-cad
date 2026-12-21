@@ -18,7 +18,7 @@ pub use crate::domains::aec_rooms::{
     extract_virtual_rooms_from_doc, extract_virtual_rooms_rs, VirtualRoom, VirtualRoomsReport,
 };
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
@@ -1572,11 +1572,11 @@ pub(crate) fn cross_check_schedule_with_context(
 ) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     // Reuse the request-scoped inspect (audit already computed it) instead of re-running it.
-    let inspect = match crate::doc_loader::request_cached_inspect(path_str, layout_arg, auto_rotate, false) {
+    let inspect = match crate::inspect_engine::request_cached_inspect(path_str, layout_arg, auto_rotate, false) {
         Some(ins) => ins,
         None => {
             let ins = std::sync::Arc::new(inspect_impl(path_str, layout_arg, auto_rotate)?);
-            crate::doc_loader::record_request_inspect(path_str, layout_arg, auto_rotate, false, &ins);
+            crate::inspect_engine::record_request_inspect(path_str, layout_arg, auto_rotate, false, &ins);
             ins
         }
     };
@@ -2362,9 +2362,9 @@ mod tests {
         let file = p.to_str().unwrap();
         let (cached_before, first, cached_after, second) =
             crate::doc_loader::with_request_snapshot(file, || {
-                let before = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let before = crate::inspect_engine::request_cached_inspect(file, "Model", false, false);
                 let first = cross_check_schedule_rs(file, "Model", false).unwrap();
-                let after = crate::doc_loader::request_cached_inspect(file, "Model", false, false);
+                let after = crate::inspect_engine::request_cached_inspect(file, "Model", false, false);
                 let second = cross_check_schedule_rs(file, "Model", false).unwrap();
                 (before.is_some(), first, after, second)
             });
@@ -2480,5 +2480,78 @@ mod tests {
         );
         assert!(grid.has_grid());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rebar_glyph_geometry_classifier_authoritative_over_filename() {
+        fn build_unifont(info: &str, above: u8, below: u8, modes: u8, glyphs: &[(u16, &[u8])]) -> Vec<u8> {
+            let mut buf = b"AutoCAD-86 unifont 1.0\r\n\x1a".to_vec();
+            let count = (glyphs.len() + 1) as u32;
+            buf.extend_from_slice(&count.to_le_bytes());
+
+            let mut info_block = info.as_bytes().to_vec();
+            info_block.push(0);
+            info_block.push(above);
+            info_block.push(below);
+            info_block.push(modes);
+            info_block.push(0);
+            buf.extend_from_slice(&(info_block.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&info_block);
+
+            for &(code, raw) in glyphs {
+                buf.extend_from_slice(&code.to_le_bytes());
+                buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+                buf.extend_from_slice(raw);
+            }
+            buf
+        }
+
+        let rebar_glyph: Vec<u8> = vec![
+            0x00,
+            0x02, 0x08, 4, 2,
+            0x01,
+            0x0A, 3, 0x00,
+            0x02, 0x08, 0, (-2i8) as u8,
+            0x01, 0x08, 0, 10,
+            0x02, 0x08, 6, 0,
+            0x00,
+        ];
+        let bin_rebar = build_unifont(
+            "Custom Rebar",
+            10,
+            2,
+            0,
+            &[(130, &rebar_glyph), (131, &rebar_glyph), (132, &rebar_glyph)],
+        );
+        let f_rebar =
+            crate::shx_font::ShxFont::parse("custom_gb", &bin_rebar).expect("parse custom rebar shx");
+
+        let comma_glyph: Vec<u8> = vec![0x00, 0x01, 0x08, 1, 2, 0x02, 0x08, 3, 0, 0x00];
+        let bin_plain = build_unifont(
+            "Plain Punctuation",
+            10,
+            2,
+            0,
+            &[(130, &comma_glyph), (131, &comma_glyph), (132, &comma_glyph)],
+        );
+        let f_plain =
+            crate::shx_font::ShxFont::parse("tssd_fake", &bin_plain).expect("parse plain shx");
+
+        let mut reg = crate::shx_font::ShxFontRegistry::default();
+        reg.register_font(f_rebar);
+        reg.register_font(f_plain);
+
+        // Glyph geometry overrides filename!
+        let c1 = classify_rebar_shx_font("custom_gb.shx", Some(&reg));
+        assert!(c1.is_rebar && !c1.inferred_by_name);
+        let c2 = classify_rebar_shx_font("tssd_fake.shx", Some(&reg));
+        assert!(!c2.is_rebar && !c2.inferred_by_name);
+
+        // When SHX file is absent: narrowed whitelist accepts tssdeng (with inferred_by_name=true)
+        // and rejects general GB font gbenor.shx.
+        let c3 = classify_rebar_shx_font("tssdeng.shx", Some(&reg));
+        assert!(c3.is_rebar && c3.inferred_by_name);
+        let c4 = classify_rebar_shx_font("gbenor.shx", Some(&reg));
+        assert!(!c4.is_rebar && !c4.inferred_by_name);
     }
 }

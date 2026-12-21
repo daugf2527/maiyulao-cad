@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
+    expander, fidelity_ext, format_units, hatch_table, health_annotate, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
     transform,
 };
@@ -660,6 +660,7 @@ fn inspect_with_rows_inner(
     let mut sem = analyze_layout_semantics(
         &ctx,
         &LayoutAnalysisInput {
+            path: path_str,
             raw_layout: &raw_layout,
             ents: &ents,
             visible_entities: accum.visible_entities,
@@ -1760,6 +1761,45 @@ pub(crate) fn extract_callout_clusters_from_parts(
         });
     }
     out
+}
+
+/// Borrow a request-scoped `InspectOutput` already computed for `(path_str, layout, auto_rotate,
+/// include_occluded)` within the active `with_request_snapshot` scope.
+pub(crate) fn request_cached_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Option<Arc<InspectOutput>> {
+    crate::doc_loader::request_cached_inspect_any::<InspectOutput>(
+        path_str,
+        crate::doc_loader::RequestInspectKey {
+            layout,
+            auto_rotate,
+            include_occluded,
+        },
+    )
+}
+
+/// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
+/// the requested layout string and its resolved `active_layout` name.
+pub(crate) fn record_request_inspect(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+    inspect: &Arc<InspectOutput>,
+) {
+    crate::doc_loader::record_request_inspect_any(
+        path_str,
+        crate::doc_loader::RequestInspectKey {
+            layout,
+            auto_rotate,
+            include_occluded,
+        },
+        &inspect.active_layout,
+        inspect,
+    );
 }
 
 #[cfg(test)]

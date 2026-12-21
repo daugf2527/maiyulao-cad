@@ -5,7 +5,7 @@
 //! hand-authored ASCII glyph tables while retaining Chinese structural rebar grade symbols
 //! (`Φ`, `\u{0082}..=\u{0086}`, `Ⅰ..Ⅴ`) and AutoCAD `ltypeshp` complex linetype shapes (`130..=134`).
 
-use crate::shx_font::{ShxFont, ShxGlyphStrokes};
+use crate::{ShxFont, ShxGlyphStrokes};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 

@@ -1,6 +1,122 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
+
+/// Registry of class diagnostic banners derived strictly from `doc.classes: DxfClassCollection`.
+///
+/// When an Object Enabler is absent, AutoCAD AcGi writes fallback placeholder banners such as
+/// `"{cpp_class_name} ({application_name})"` (e.g. `"AecDbWall (AecArchBase70)"`). Matching
+/// strictly against `doc.classes` achieves zero false positives and zero regex heuristics.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyBannerRegistry {
+    exact_banners_lower: HashSet<String>,
+    class_names_lower: HashSet<String>,
+    app_names_lower: HashSet<String>,
+}
+
+impl ProxyBannerRegistry {
+    pub fn from_doc(doc: &CadDocument) -> Self {
+        let mut reg = Self::default();
+        for cls in doc.classes.iter() {
+            let cpp = cls.cpp_class_name.trim();
+            let dxf = cls.dxf_name.trim();
+            let app_raw = cls.application_name.trim();
+            let app_mod = app_raw.split('|').next().unwrap_or("").trim();
+
+            if !cpp.is_empty() {
+                let cl = cpp.to_ascii_lowercase();
+                reg.class_names_lower.insert(cl.clone());
+                if !app_raw.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{cl} ({})", app_raw.to_ascii_lowercase()));
+                }
+                if !app_mod.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{cl} ({})", app_mod.to_ascii_lowercase()));
+                }
+            }
+            if !dxf.is_empty() {
+                let dl = dxf.to_ascii_lowercase();
+                reg.class_names_lower.insert(dl.clone());
+                if !app_raw.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{dl} ({})", app_raw.to_ascii_lowercase()));
+                }
+                if !app_mod.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{dl} ({})", app_mod.to_ascii_lowercase()));
+                }
+            }
+            if !app_raw.is_empty() {
+                reg.app_names_lower.insert(app_raw.to_ascii_lowercase());
+            }
+            if !app_mod.is_empty() {
+                reg.app_names_lower.insert(app_mod.to_ascii_lowercase());
+            }
+        }
+        reg
+    }
+
+    /// True iff `text` emitted by an AcGi proxy fallback stream is a registered Object Enabler
+    /// class-name diagnostic banner rather than real drawing annotation text.
+    pub fn is_proxy_banner(&self, text: &str, entity_class_name: &str) -> bool {
+        let norm = text
+            .trim()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        if self.exact_banners_lower.contains(&norm) || norm == "acdbproxyentity" {
+            return true;
+        }
+        let ent_cls = entity_class_name.trim().to_ascii_lowercase();
+        if !ent_cls.is_empty() && norm == ent_cls {
+            return true;
+        }
+        // Check exact `"{class} ({app})"` structural pair where BOTH class and app belong to `doc.classes`
+        if let Some(open) = norm.find('(') {
+            if norm.ends_with(')') && open > 0 {
+                let lhs = norm[..open].trim();
+                let rhs = norm[open + 1..norm.len() - 1].trim();
+                let lhs_known = self.class_names_lower.contains(lhs)
+                    || (!ent_cls.is_empty() && lhs == ent_cls);
+                let rhs_known = !rhs.is_empty()
+                    && (self.app_names_lower.contains(rhs)
+                        || self
+                            .app_names_lower
+                            .iter()
+                            .any(|a| a.starts_with(rhs) || rhs.starts_with(a.as_str())));
+                if lhs_known && rhs_known {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn layout_for_plot<'a>(
+    doc: &'a CadDocument,
+    raw_layout_name: &str,
+) -> Option<&'a acadrust::objects::Layout> {
+    // Match the first handle of the deterministic traversal without sorting all objects.
+    doc.objects
+        .iter()
+        .filter_map(|(handle, obj)| match obj {
+            ObjectType::Layout(lay) if lay.name.eq_ignore_ascii_case(raw_layout_name) => {
+                Some((handle.value(), lay.as_ref()))
+            }
+            _ => None,
+        })
+        .min_by_key(|(handle, _)| *handle)
+        .map(|(_, lay)| lay)
+}
+
+pub(crate) fn layout_paper_units(doc: &CadDocument, raw_layout_name: &str) -> Option<i16> {
+    layout_for_plot(doc, raw_layout_name).map(|layout| layout.plot_paper_units)
+}
 
 // ===========================================================================
 // 4. $INSUNITS Unit Resolver
@@ -49,7 +165,7 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
     if raw_layout.eq_ignore_ascii_case("Model") {
         return resolve_drawing_units(doc);
     }
-    let Some(paper) = crate::cad_protocol::layout_paper_units(doc, raw_layout) else {
+    let Some(paper) = layout_paper_units(doc, raw_layout) else {
         let mut units = drawing_units_from_code(0);
         units.name = "Unknown".to_owned();
         units.units_source = "missing_plot_settings".to_owned();

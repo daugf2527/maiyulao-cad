@@ -226,6 +226,7 @@ pub(crate) struct LayoutSemanticResult {
 
 /// Read-only inputs to layout semantic analysis.
 pub(crate) struct LayoutAnalysisInput<'a> {
+    pub path: &'a str,
     pub raw_layout: &'a str,
     pub ents: &'a [&'a EntityType],
     pub visible_entities: usize,
@@ -379,8 +380,20 @@ pub(crate) fn analyze_layout_semantics(
         crate::rule_telemetry::record_hit("layout.rotation_normalized");
     }
 
-    let ole_tables =
-        advanced_tables::extract_ole_tables_for_layout_rs(ctx.doc, input.raw_layout, &ctx.layer_states);
+    let ole_tables = if let Some(scene) = crate::doc_loader::request_cached_scene(
+        input.path,
+        input.raw_layout,
+        false,
+    )
+    .or_else(|| {
+        (!ctx.rotation.do_rot)
+            .then(|| crate::doc_loader::request_cached_scene(input.path, input.raw_layout, true))
+            .flatten()
+    }) {
+        advanced_tables::extract_ole_tables_from_scene(ctx.doc, &scene)
+    } else {
+        advanced_tables::extract_ole_tables_for_layout_rs(ctx.doc, input.raw_layout, &ctx.layer_states)
+    };
 
     if do_layout_rot {
         let lcos = (-layout_rot_rad).cos();

@@ -4,12 +4,9 @@
 //! 3. Embedded `OLE2FRAME` Excel (`.xlsx` ZIP OOXML + OLE2 CFB `Package` / BIFF8 `.xls`) extractor
 
 use crate::rich_ir::raster_vpclip::{decode_raster_image_from_bytes, DecodedRasterImage};
-use crate::{
-    build_layer_states, resolve_active_layout, rot_xy, GridTableItem, LayerState, NativeTableItem,
-    TextItem,
-};
+use crate::{rot_xy, GridTableItem, LayerState, NativeTableItem, TextItem};
 use acadrust::entities::{OleObjectType, OlePresentation};
-use acadrust::{CadDocument, Entity, EntityType};
+use acadrust::{CadDocument, EntityType, Handle};
 use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, XlsOptions, Xlsb, Xlsx};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -857,148 +854,158 @@ struct ExtractedSheet {
 /// Extract embedded Excel (`.xlsx` OOXML or OLE2 CFB `Package` / BIFF8 `.xls`) tables from every
 /// `EntityType::Ole2Frame` in the `"auto"` active layout.
 pub fn extract_ole_tables_rs(doc: &CadDocument) -> Vec<OleTableItem> {
-    let layer_states = build_layer_states(doc);
-    extract_ole_tables_for_layout_rs(doc, "auto", &layer_states)
+    if !doc.entities().any(|e| matches!(e, EntityType::Ole2Frame(_))) {
+        return Vec::new();
+    }
+    let Ok(scene) =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, "auto", false, &[])
+    else {
+        return Vec::new();
+    };
+    extract_ole_tables_from_scene(doc, &scene)
 }
 
-/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` in `layout`
-/// (recursing into `INSERT` block references with cycle protection).
-pub fn extract_ole_tables_for_layout_rs(
+/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` indexed on
+/// [`crate::scene_ir::NormalizedScene::ole_frames`] (honoring layer visibility, viewport clipping,
+/// `XCLIP`, unbounded `MINSERT`, and full 3D `Mat4` placement with zero legacy DAG walking).
+pub fn extract_ole_tables_from_scene(
     doc: &CadDocument,
-    layout: &str,
-    layer_states: &HashMap<String, LayerState>,
+    scene: &crate::scene_ir::NormalizedScene,
 ) -> Vec<OleTableItem> {
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout, layer_states) {
-        Ok((_name, _h, list, _summaries)) => list,
-        Err(_) => doc.entities().collect(),
-    };
-
+    if scene.ole_frames.is_empty() {
+        return Vec::new();
+    }
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut out = Vec::new();
-    cad_kernel::walk_entity_dag_with_mat4(
-        doc,
-        &ents,
-        layer_states,
-        cad_kernel::transform::Mat4::IDENTITY,
-        cad_kernel::DagWalkOpts {
-            max_entities: usize::MAX,
-            max_minsert_cells: 256,
-            ..Default::default()
-        },
-        &mut |_d, e, mat4, eff_ly, _depth| {
-            let EntityType::Ole2Frame(ole) = e else {
-                return;
-            };
-            let mat = cad_kernel::KernelMat2D::projected(*mat4);
-            let bb = ole.bounding_box();
-            let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
-            let layer = eff_ly.to_string();
-            let raw_payload_for_type = ole.encoded_payload();
-            let app_raw = if ole.source_application.trim().is_empty() {
-                acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
-            } else {
-                ole.source_application.clone()
-            };
-            let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, &decode_ctx);
 
-            if ole.ole_object_type == OleObjectType::Link {
-                out.push(unreadable_ole_item(layer, src_app, bbox));
-                return;
-            }
+    for ole_ref in &scene.ole_frames {
+        let bbox = [
+            r2(ole_ref.bbox[0]),
+            r2(ole_ref.bbox[1]),
+            r2(ole_ref.bbox[2]),
+            r2(ole_ref.bbox[3]),
+        ];
+        let layer = ole_ref.layer.clone();
 
-            let raw_payload = ole.encoded_payload();
-            let payload = unwrap_ole_frame_payload(&raw_payload);
-            let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, &decode_ctx);
-            if sheets.is_empty() {
-                match extract_ole_visual_fallback(ole) {
-                    Some(OleVisualPayload::Raster(_)) => {
-                        out.push(OleTableItem {
-                            source: "ole2frame",
-                            layer,
-                            source_application: src_app,
-                            bbox,
-                            extracted: true,
-                            kind: "ole_bitmap".to_string(),
-                            sheet_name: None,
-                            row_count: 0,
-                            col_count: 0,
-                            grid: Vec::new(),
-                            merges: Vec::new(),
-                            rows: Vec::new(),
-                            truncated: false,
-                        });
-                    }
-                    Some(OleVisualPayload::Vector(v)) => {
-                        let rows: Vec<String> = v.texts.iter().map(|t| t.0.clone()).take(200).collect();
-                        out.push(OleTableItem {
-                            source: "ole2frame",
-                            layer,
-                            source_application: src_app,
-                            bbox,
-                            extracted: true,
-                            kind: "ole_metafile".to_string(),
-                            sheet_name: None,
-                            row_count: 0,
-                            col_count: 0,
-                            grid: Vec::new(),
-                            merges: Vec::new(),
-                            rows,
-                            truncated: v.texts.len() > 200,
-                        });
-                    }
-                    None => out.push(unreadable_ole_item(layer, src_app, bbox)),
-                }
-            } else {
-                for sh in sheets {
-                    let col_count = sh.grid.iter().map(|r| r.len()).max().unwrap_or(0);
-                    let row_count = sh.grid.len();
-                    let rows = grid_to_row_strings(&sh.grid);
+        let ole_opt = (ole_ref.source_document_id == 0)
+            .then(|| doc.get_entity(Handle::new(ole_ref.handle)))
+            .flatten()
+            .and_then(|e| match e {
+                EntityType::Ole2Frame(ole) => Some(ole.as_ref()),
+                _ => None,
+            });
+        let Some(ole) = ole_opt else {
+            let src_app = fix_mojibake_cjk_latin1_with_ctx(
+                ole_ref.source_application.as_deref().unwrap_or(""),
+                &decode_ctx,
+            );
+            out.push(unreadable_ole_item(layer, src_app, bbox));
+            continue;
+        };
+
+        let raw_payload = ole.encoded_payload();
+        let app_raw = if ole.source_application.trim().is_empty() {
+            acadrust::entities::ole_user_type(&raw_payload).unwrap_or_default()
+        } else {
+            ole.source_application.clone()
+        };
+        let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, &decode_ctx);
+
+        if ole.ole_object_type == OleObjectType::Link {
+            out.push(unreadable_ole_item(layer, src_app, bbox));
+            continue;
+        }
+
+        let payload = unwrap_ole_frame_payload(&raw_payload);
+        let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, &decode_ctx);
+        if sheets.is_empty() {
+            match extract_ole_visual_fallback(ole) {
+                Some(OleVisualPayload::Raster(_)) => {
                     out.push(OleTableItem {
                         source: "ole2frame",
-                        layer: layer.clone(),
-                        source_application: src_app.clone(),
+                        layer,
+                        source_application: src_app,
                         bbox,
                         extracted: true,
-                        kind: sh.kind,
-                        sheet_name: sh.sheet_name,
-                        row_count,
-                        col_count,
-                        grid: sh.grid,
-                        merges: sh.merges,
-                        rows,
-                        truncated: sh.truncated,
+                        kind: "ole_bitmap".to_string(),
+                        sheet_name: None,
+                        row_count: 0,
+                        col_count: 0,
+                        grid: Vec::new(),
+                        merges: Vec::new(),
+                        rows: Vec::new(),
+                        truncated: false,
                     });
                 }
+                Some(OleVisualPayload::Vector(v)) => {
+                    let rows: Vec<String> = v.texts.iter().map(|t| t.0.clone()).take(200).collect();
+                    out.push(OleTableItem {
+                        source: "ole2frame",
+                        layer,
+                        source_application: src_app,
+                        bbox,
+                        extracted: true,
+                        kind: "ole_metafile".to_string(),
+                        sheet_name: None,
+                        row_count: 0,
+                        col_count: 0,
+                        grid: Vec::new(),
+                        merges: Vec::new(),
+                        rows,
+                        truncated: v.texts.len() > 200,
+                    });
+                }
+                None => out.push(unreadable_ole_item(layer, src_app, bbox)),
             }
-        },
-    );
+        } else {
+            for sh in sheets {
+                let col_count = sh.grid.iter().map(|r| r.len()).max().unwrap_or(0);
+                let row_count = sh.grid.len();
+                let rows = grid_to_row_strings(&sh.grid);
+                out.push(OleTableItem {
+                    source: "ole2frame",
+                    layer: layer.clone(),
+                    source_application: src_app.clone(),
+                    bbox,
+                    extracted: true,
+                    kind: sh.kind,
+                    sheet_name: sh.sheet_name,
+                    row_count,
+                    col_count,
+                    grid: sh.grid,
+                    merges: sh.merges,
+                    rows,
+                    truncated: sh.truncated,
+                });
+            }
+        }
+    }
     out
 }
 
-fn transform_bbox_mat(
-    bb_min: (f64, f64),
-    bb_max: (f64, f64),
-    mat: cad_kernel::KernelMat2D,
-) -> [f64; 4] {
-    let corners = [
-        (bb_min.0, bb_min.1),
-        (bb_max.0, bb_min.1),
-        (bb_max.0, bb_max.1),
-        (bb_min.0, bb_max.1),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (lx, ly) in corners {
-        let (wx, wy) = mat.apply(lx, ly);
-        xmin = xmin.min(wx);
-        ymin = ymin.min(wy);
-        xmax = xmax.max(wx);
-        ymax = ymax.max(wy);
+/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` in `layout`
+/// via [`crate::scene_ir::NormalizedScene::ole_frames`].
+pub fn extract_ole_tables_for_layout_rs(
+    doc: &CadDocument,
+    layout: &str,
+    _layer_states: &HashMap<String, LayerState>,
+) -> Vec<OleTableItem> {
+    if !doc.entities().any(|e| matches!(e, EntityType::Ole2Frame(_))) {
+        return Vec::new();
     }
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
+    let scene = crate::scene_ir::build_normalized_scene_with_opts(doc, None, layout, false, &[])
+        .or_else(|_| {
+            if layout.eq_ignore_ascii_case("auto") {
+                Err(String::new())
+            } else {
+                crate::scene_ir::build_normalized_scene_with_opts(doc, None, "auto", false, &[])
+            }
+        });
+    match scene {
+        Ok(scene) => extract_ole_tables_from_scene(doc, &scene),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn unreadable_ole_item(layer: String, source_application: String, bbox: [f64; 4]) -> OleTableItem {
@@ -2791,7 +2798,7 @@ fn format_excel_num(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GridCellItem;
+    use crate::{build_layer_states, resolve_active_layout, GridCellItem};
     use acadrust::compound_file::BinaryRecord;
     use acadrust::entities::Ole2Frame;
     use acadrust::Vector3;
@@ -3541,5 +3548,79 @@ mod tests {
         assert!(pf.has_root_rels);
         assert!(!pf.has_workbook_xml);
         assert!(pf.has_workbook_bin);
+    }
+
+    #[test]
+    fn test_ole_tables_extracted_via_normalized_scene_and_hidden_layer_filtered() {
+        use acadrust::entities::Insert;
+        use acadrust::tables::{BlockRecord, Layer};
+
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Beam</t></is></c><c r="B1" t="inlineStr"><is><t>Span</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>B1</t></is></c><c r="B2"><v>6000</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let xlsx = build_zip(&[("xl/worksheets/sheet1.xml", sheet_xml.as_bytes())]);
+
+        let mut doc = CadDocument::new();
+        let mut hidden_ly = Layer::new("OLE_FROZEN");
+        hidden_ly.flags.frozen = true;
+        doc.layers.add(hidden_ly).unwrap();
+
+        // 1. Visible OLE inside a translated block INSERT (should be indexed in `scene.ole_frames`).
+        let mut blk = BlockRecord::new("OLE_SCENE_BLK");
+        let blk_h = doc.allocate_handle();
+        blk.handle = blk_h;
+        doc.block_records.add(blk).unwrap();
+
+        let mut ole_vis = Ole2Frame::new();
+        ole_vis.common.owner_handle = blk_h;
+        ole_vis.common.layer = "0".to_string();
+        ole_vis.source_application = "Excel.Sheet.12".to_string();
+        ole_vis.upper_left_corner = Vector3::new(0.0, 25.0, 0.0);
+        ole_vis.lower_right_corner = Vector3::new(50.0, 0.0, 0.0);
+        ole_vis.storage.leading_records = vec![BinaryRecord {
+            sequence: 0,
+            data: xlsx.clone(),
+        }];
+        doc.add_entity(EntityType::Ole2Frame(Box::new(ole_vis)))
+            .unwrap();
+
+        let mut ins = Insert::new("OLE_SCENE_BLK", Vector3::new(200.0, 100.0, 0.0));
+        ins.common.layer = "A-SCHED".to_string();
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        // 2. OLE on a frozen layer (must be excluded by NormalizedScene).
+        let mut ole_hidden = Ole2Frame::new();
+        ole_hidden.common.layer = "OLE_FROZEN".to_string();
+        ole_hidden.source_application = "Excel.Sheet.12".to_string();
+        ole_hidden.upper_left_corner = Vector3::new(0.0, 10.0, 0.0);
+        ole_hidden.lower_right_corner = Vector3::new(10.0, 0.0, 0.0);
+        ole_hidden.storage.leading_records = vec![BinaryRecord {
+            sequence: 0,
+            data: xlsx,
+        }];
+        doc.add_entity(EntityType::Ole2Frame(Box::new(ole_hidden)))
+            .unwrap();
+
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        assert_eq!(
+            scene.ole_frames.len(),
+            1,
+            "NormalizedScene.ole_frames must keep visible block OLE and exclude frozen-layer OLE"
+        );
+        let items = extract_ole_tables_from_scene(&doc, &scene);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].extracted);
+        assert_eq!(items[0].layer, "A-SCHED");
+        assert_eq!(items[0].bbox, [200.0, 100.0, 250.0, 125.0]);
+        assert_eq!(
+            items[0].grid,
+            vec![vec!["Beam", "Span"], vec!["B1", "6000"]]
+        );
     }
 }

@@ -1,5 +1,4 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
-#![allow(clippy::all)]
 use super::*;
 
 /// An oblique view has no unique inverse without a source plane and depth.
@@ -22,14 +21,14 @@ pub(super) fn format_viewport_scale_ratio(ratio: f64) -> String {
         if rounded >= 1.0 && (inv - rounded).abs() <= 1e-3 * rounded {
             format!("1:{}", rounded as u64)
         } else {
-            format!("1:{}", format_cad_num(crate::round_sig12(inv)))
+            format!("1:{}", format_cad_num(cad_kernel::round_sig12(inv)))
         }
     } else {
         let rounded = ratio.round();
         if (ratio - rounded).abs() <= 1e-3 * rounded {
             format!("{}:1", rounded as u64)
         } else {
-            format!("{}:1", format_cad_num(crate::round_sig12(ratio)))
+            format!("{}:1", format_cad_num(cad_kernel::round_sig12(ratio)))
         }
     }
 }
@@ -797,7 +796,7 @@ pub(crate) fn paperspace_measure_with_opts(
         scale_arg,
         gap_tol,
     } = *opts;
-    let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
+    let explicit_to_m = cad_kernel::format_units::parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
@@ -874,10 +873,10 @@ pub(crate) fn paperspace_measure_with_opts(
         units_source: paper_units.units_source.clone(),
         total_gross_area: paper_summary
             .total_gross_area
-            .map(|a| crate::round_sig12(a * area_scale)),
-        total_net_area: net_before_rounding.map(crate::round_sig12),
-        total_linear_length: crate::round_sig12(paper_linear_length * s_mult),
-        hatch_area: crate::round_sig12(paper_summary.hatch_area * area_scale),
+            .map(|a| cad_kernel::round_sig12(a * area_scale)),
+        total_net_area: net_before_rounding.map(cad_kernel::round_sig12),
+        total_linear_length: cad_kernel::round_sig12(paper_linear_length * s_mult),
+        hatch_area: cad_kernel::round_sig12(paper_summary.hatch_area * area_scale),
         area_certainty: paper_summary.area_certainty,
     };
 
@@ -1028,7 +1027,7 @@ pub(crate) fn paperspace_measure_with_opts(
         } else {
             1.0
         };
-        let twist_deg = crate::round_sig12(vp.twist_angle.to_degrees());
+        let twist_deg = cad_kernel::round_sig12(vp.twist_angle.to_degrees());
 
         let (ref vp_frozen, ref frozen_key) = vp_frozen_sets[vp_idx];
         let mut frozen_names: Vec<String> = vp_frozen
@@ -1037,7 +1036,7 @@ pub(crate) fn paperspace_measure_with_opts(
             .collect();
         frozen_names.sort();
 
-        let is_non_plan = !crate::rich_ir::explode_bridge::OrthoCamera3D::from_viewport(vp).is_top_down;
+        let is_non_plan = !cad_kernel::transform::OrthoCamera3D::from_viewport(vp).is_top_down;
         let is_perspective = vp.status.perspective;
         let mut vp_degraded = Vec::new();
         if is_non_plan {
@@ -1093,10 +1092,10 @@ pub(crate) fn paperspace_measure_with_opts(
             any_vp_noding_degraded = true;
         }
 
-        let vp_gross = vp_gross_raw.map(|a| crate::round_sig12(a * area_scale));
-        let vp_net = vp_net_raw.map(|a| crate::round_sig12(a * area_scale));
+        let vp_gross = vp_gross_raw.map(|a| cad_kernel::round_sig12(a * area_scale));
+        let vp_net = vp_net_raw.map(|a| cad_kernel::round_sig12(a * area_scale));
         let vp_m2 = match (vp_net_raw, model_to_m) {
-            (Some(n), Some(m)) => Some(crate::round_sig12(n * area_scale * m * m)),
+            (Some(n), Some(m)) => Some(cad_kernel::round_sig12(n * area_scale * m * m)),
             _ => None,
         };
         let vp_m2_reason = if vp_m2.is_none() {
@@ -1120,8 +1119,8 @@ pub(crate) fn paperspace_measure_with_opts(
             (None, None)
         } else {
             (
-                vp_gross_raw.map(|g| crate::round_sig12(g * lambda * lambda)),
-                vp_net_raw.map(|n| crate::round_sig12(n * lambda * lambda)),
+                vp_gross_raw.map(|g| cad_kernel::round_sig12(g * lambda * lambda)),
+                vp_net_raw.map(|n| cad_kernel::round_sig12(n * lambda * lambda)),
             )
         };
 
@@ -1129,7 +1128,7 @@ pub(crate) fn paperspace_measure_with_opts(
             .first()
             .map(|c| {
                 c.iter()
-                    .map(|&[x, y]| [crate::round_sig12(x), crate::round_sig12(y)])
+                    .map(|&[x, y]| [cad_kernel::round_sig12(x), cad_kernel::round_sig12(y)])
                     .collect()
             })
             .unwrap_or_default();
@@ -1139,7 +1138,7 @@ pub(crate) fn paperspace_measure_with_opts(
             handle: format!("{:X}", vp.common.handle.value()),
             id: vp.id,
             scale_ratio,
-            lambda: crate::round_sig12(lambda),
+            lambda: cad_kernel::round_sig12(lambda),
             twist_deg,
             clip_model_polygon: clip_model_out,
             model: ViewportModelArea {
@@ -1225,10 +1224,10 @@ pub(crate) fn paperspace_measure_with_opts(
         )
     };
 
-    let union_gross = union_gross_raw.map(|a| crate::round_sig12(a * area_scale));
-    let union_net = union_net_raw.map(|a| crate::round_sig12(a * area_scale));
+    let union_gross = union_gross_raw.map(|a| cad_kernel::round_sig12(a * area_scale));
+    let union_net = union_net_raw.map(|a| cad_kernel::round_sig12(a * area_scale));
     let union_m2 = match (union_net_raw, model_to_m) {
-        (Some(n), Some(m)) => Some(crate::round_sig12(n * area_scale * m * m)),
+        (Some(n), Some(m)) => Some(cad_kernel::round_sig12(n * area_scale * m * m)),
         _ => None,
     };
     let mut combined_degraded_reasons = std::mem::take(&mut paper_summary.degraded_reasons);
@@ -1348,7 +1347,7 @@ pub fn extract_closed_loops_with_opts(
     } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let min_area = crate::error_classify::validate_finite_nonneg("--min-area", Some(min_area))?.unwrap_or(0.0);
-    let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
+    let explicit_to_m = cad_kernel::format_units::parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
@@ -1388,8 +1387,8 @@ pub fn extract_closed_loops_with_opts(
         for row in &mut loops {
             row.measurement = Some(row.measure_row(&scene, s_mult));
             row.touching_hole_candidate = row.origins.hole_detail(&scene);
-            row.area = crate::round_sig12(row.area * area_scale);
-            row.perimeter = crate::round_sig12(row.perimeter * s_mult);
+            row.area = cad_kernel::round_sig12(row.area * area_scale);
+            row.perimeter = cad_kernel::round_sig12(row.perimeter * s_mult);
             row.area_m2 = None;
             if !include_vertices {
                 row.vertices = Vec::new();

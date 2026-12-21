@@ -129,61 +129,7 @@ pub(crate) fn is_seismic_grade_note_via_hook(raw: &str) -> bool {
     tb_hooks().is_some_and(|h| (h.is_seismic_grade_note)(raw))
 }
 
-/// Pre-normalized custom title-block label aliases compiled from a `RulePack`
-/// (zero-external-dependency value type passed explicitly instead of TLS).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TitleBlockAliasMap {
-    /// `(alias_norm_upper, alias_compact_upper, (canonical_key, is_date_field))`
-    entries: Vec<(String, String, (&'static str, bool))>,
-}
-
-impl TitleBlockAliasMap {
-    pub fn from_entries(entries: Vec<(String, String, (&'static str, bool))>) -> Self {
-        Self { entries }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Match a raw title-block cell label against pre-normalized alias entries.
-    pub fn match_raw(&self, raw: &str) -> Option<(&'static str, bool)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let norm_upper: String = raw
-            .trim()
-            .trim_end_matches([':', '：', ';', '；', '.'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase();
-        if norm_upper.is_empty() {
-            return None;
-        }
-        let compact: String = norm_upper
-            .chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
-            .collect();
-        if compact.is_empty() {
-            return None;
-        }
-        for (alias_norm, alias_compact, canon) in &self.entries {
-            if (!alias_norm.is_empty() && norm_upper == *alias_norm)
-                || (!alias_compact.is_empty() && compact == *alias_compact)
-            {
-                return Some(*canon);
-            }
-        }
-        None
-    }
-}
+pub use cad_runtime::rule_pack_ctx::TitleBlockAliasMap;
 
 /// Count title-block label hits across cell texts via the registered domain hook
 /// and optional explicit [`TitleBlockAliasMap`] (returns `0` for built-in lexicons under ablation).
@@ -233,101 +179,8 @@ pub(crate) fn count_tb_label_hits_via_hook_with_aliases<'a>(
 // 1. `doc.classes` Registry: Exact Zombie Proxy Diagnostic Banner Filter
 // ===========================================================================
 
-/// Registry of class diagnostic banners derived strictly from `doc.classes: DxfClassCollection`.
-///
-/// When an Object Enabler is absent, AutoCAD AcGi writes fallback placeholder banners such as
-/// `"{cpp_class_name} ({application_name})"` (e.g. `"AecDbWall (AecArchBase70)"`). Matching
-/// strictly against `doc.classes` achieves zero false positives and zero regex heuristics.
-#[derive(Clone, Debug, Default)]
-pub struct ProxyBannerRegistry {
-    exact_banners_lower: HashSet<String>,
-    class_names_lower: HashSet<String>,
-    app_names_lower: HashSet<String>,
-}
-
-impl ProxyBannerRegistry {
-    pub fn from_doc(doc: &CadDocument) -> Self {
-        let mut reg = Self::default();
-        for cls in doc.classes.iter() {
-            let cpp = cls.cpp_class_name.trim();
-            let dxf = cls.dxf_name.trim();
-            let app_raw = cls.application_name.trim();
-            let app_mod = app_raw.split('|').next().unwrap_or("").trim();
-
-            if !cpp.is_empty() {
-                let cl = cpp.to_ascii_lowercase();
-                reg.class_names_lower.insert(cl.clone());
-                if !app_raw.is_empty() {
-                    reg.exact_banners_lower
-                        .insert(format!("{cl} ({})", app_raw.to_ascii_lowercase()));
-                }
-                if !app_mod.is_empty() {
-                    reg.exact_banners_lower
-                        .insert(format!("{cl} ({})", app_mod.to_ascii_lowercase()));
-                }
-            }
-            if !dxf.is_empty() {
-                let dl = dxf.to_ascii_lowercase();
-                reg.class_names_lower.insert(dl.clone());
-                if !app_raw.is_empty() {
-                    reg.exact_banners_lower
-                        .insert(format!("{dl} ({})", app_raw.to_ascii_lowercase()));
-                }
-                if !app_mod.is_empty() {
-                    reg.exact_banners_lower
-                        .insert(format!("{dl} ({})", app_mod.to_ascii_lowercase()));
-                }
-            }
-            if !app_raw.is_empty() {
-                reg.app_names_lower.insert(app_raw.to_ascii_lowercase());
-            }
-            if !app_mod.is_empty() {
-                reg.app_names_lower.insert(app_mod.to_ascii_lowercase());
-            }
-        }
-        reg
-    }
-
-    /// True iff `text` emitted by an AcGi proxy fallback stream is a registered Object Enabler
-    /// class-name diagnostic banner rather than real drawing annotation text.
-    pub fn is_proxy_banner(&self, text: &str, entity_class_name: &str) -> bool {
-        let norm = text
-            .trim()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        if norm.is_empty() {
-            return false;
-        }
-        if self.exact_banners_lower.contains(&norm) || norm == "acdbproxyentity" {
-            return true;
-        }
-        let ent_cls = entity_class_name.trim().to_ascii_lowercase();
-        if !ent_cls.is_empty() && norm == ent_cls {
-            return true;
-        }
-        // Check exact `"{class} ({app})"` structural pair where BOTH class and app belong to `doc.classes`
-        if let Some(open) = norm.find('(') {
-            if norm.ends_with(')') && open > 0 {
-                let lhs = norm[..open].trim();
-                let rhs = norm[open + 1..norm.len() - 1].trim();
-                let lhs_known = self.class_names_lower.contains(lhs)
-                    || (!ent_cls.is_empty() && lhs == ent_cls);
-                let rhs_known = !rhs.is_empty()
-                    && (self.app_names_lower.contains(rhs)
-                        || self
-                            .app_names_lower
-                            .iter()
-                            .any(|a| a.starts_with(rhs) || rhs.starts_with(a.as_str())));
-                if lhs_known && rhs_known {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
+/// Registry of class diagnostic banners derived strictly from `doc.classes` (canonical home: `scene_ir`).
+pub use crate::scene_ir::ProxyBannerRegistry;
 
 // ===========================================================================
 // 2. `Layout` Embedded `PlotSettings` Authority
@@ -364,26 +217,12 @@ impl LayoutPlotInfo {
     }
 }
 
-fn layout_for_plot<'a>(doc: &'a CadDocument, raw_layout_name: &str) -> Option<&'a acadrust::objects::Layout> {
-    // Match the first handle of the deterministic traversal without sorting all objects.
-    doc.objects.iter().filter_map(|(handle, obj)| match obj {
-        ObjectType::Layout(lay) if lay.name.eq_ignore_ascii_case(raw_layout_name) => {
-            Some((handle.value(), lay.as_ref()))
-        }
-        _ => None,
-    }).min_by_key(|(handle, _)| *handle).map(|(_, lay)| lay)
-}
-
-pub(crate) fn layout_paper_units(doc: &CadDocument, raw_layout_name: &str) -> Option<i16> {
-    layout_for_plot(doc, raw_layout_name).map(|layout| layout.plot_paper_units)
-}
-
 /// Extract authoritative `PlotSettings` embedded inside the `Layout` object for `raw_layout_name`.
 pub fn extract_layout_plot_info(
     doc: &CadDocument,
     raw_layout_name: &str,
 ) -> Option<LayoutPlotInfo> {
-    let lay = layout_for_plot(doc, raw_layout_name)?;
+    let lay = crate::scene_ir::layout_for_plot(doc, raw_layout_name)?;
     let plot_rotation_deg = match lay.plot_rotation {
         1 => 90.0,
         2 => 180.0,
@@ -4264,5 +4103,27 @@ mod tests {
             assert_eq!(tb.drawing_no.as_deref(), Some("M-01"), "k={k}");
             assert_eq!(tb.scale.as_deref(), Some("1:50"), "k={k}");
         }
+    }
+
+    #[test]
+    fn exact_tb_label_honors_compiled_rulepack_aliases() {
+        let pack = cad_plugin_api::RulePack::from_json_str(
+            r#"{
+                "titleblock_aliases": {
+                    "drawing_no": ["卷册检索号", "ARCHIVE CODE"]
+                }
+            }"#,
+        )
+        .expect("parse custom rulepack");
+        let aliases = crate::rule_pack_ctx::compile_titleblock_aliases(&pack);
+        assert!(exact_tb_label_with_aliases("卷册检索号", None).is_none());
+        assert_eq!(
+            exact_tb_label_with_aliases("卷册检索号", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
+        assert_eq!(
+            exact_tb_label_with_aliases("Archive Code:", Some(&aliases)),
+            Some(("DRAWING NO", false))
+        );
     }
 }

@@ -1254,6 +1254,85 @@ fn append_decoded_page_to_doc(
     }
 }
 
+struct PdfParallelFoldResult {
+    total_vectors: usize,
+    total_texts: usize,
+    total_short_strokes: usize,
+    total_rasters: usize,
+    truncated_pages: bool,
+    truncated_entities: bool,
+    primary_scale: PdfScaleResolution,
+}
+
+fn decode_all_pdf_pages_parallel(
+    pdf: &Pdf,
+    pages: &[Page<'_>],
+    entity_budget: usize,
+    settings: &InterpreterSettings,
+    doc: &mut CadDocument,
+    known_layers: &mut HashSet<String>,
+    has_dashed: &mut bool,
+) -> Result<PdfParallelFoldResult, CadError> {
+    let total_pages = pages.len();
+    let batch_size = rayon::current_num_threads().clamp(2, 8);
+    let shared_budget = AtomicUsize::new(entity_budget);
+    let mut out = PdfParallelFoldResult {
+        total_vectors: 0,
+        total_texts: 0,
+        total_short_strokes: 0,
+        total_rasters: 0,
+        truncated_pages: false,
+        truncated_entities: false,
+        primary_scale: PdfScaleResolution {
+            ratio: None,
+            is_nts: false,
+            source: "uncalibrated",
+        },
+    };
+    let mut page_start = 0usize;
+    while page_start < total_pages {
+        crate::cache_version::check_cancelled_typed()?;
+        if shared_budget.load(Ordering::Relaxed) == 0 {
+            out.truncated_pages = true;
+            out.truncated_entities = true;
+            break;
+        }
+        let page_end = (page_start + batch_size).min(total_pages);
+        let batch_decoded: Vec<DecodedPdfPage> = (page_start..page_end)
+            .into_par_iter()
+            .map(|idx| {
+                decode_single_pdf_page(
+                    pdf,
+                    &pages[idx],
+                    idx,
+                    entity_budget,
+                    Some(&shared_budget),
+                    settings,
+                )
+            })
+            .collect();
+
+        for decoded in batch_decoded {
+            if decoded.page_idx == 0 {
+                out.primary_scale = decoded.scale.clone();
+            }
+            out.total_vectors = out.total_vectors.saturating_add(decoded.paths.len());
+            out.total_texts = out.total_texts.saturating_add(decoded.texts.len());
+            out.total_short_strokes =
+                out.total_short_strokes.saturating_add(decoded.short_strokes);
+            out.total_rasters = out.total_rasters.saturating_add(decoded.raster_images);
+            out.truncated_entities |= decoded.truncated_entities;
+            append_decoded_page_to_doc(doc, known_layers, has_dashed, decoded);
+        }
+        page_start = page_end;
+    }
+    if shared_budget.load(Ordering::Relaxed) == 0 && page_start < total_pages {
+        out.truncated_pages = true;
+        out.truncated_entities = true;
+    }
+    Ok(out)
+}
+
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
 /// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
 pub(crate) fn load_pdf_as_cad_document_scoped(
@@ -1288,20 +1367,21 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     let mut known_layers: HashSet<String> = HashSet::new();
     known_layers.insert("0".to_string());
 
-    let mut total_vectors = 0usize;
-    let mut total_texts = 0usize;
-    let mut total_short_strokes = 0usize;
-    let mut total_rasters = 0usize;
-    let mut truncated_pages = false;
-    let mut truncated_entities = false;
-    let mut primary_scale = PdfScaleResolution {
-        ratio: None,
-        is_nts: false,
-        source: "uncalibrated",
-    };
-
-    match scope {
+    let fold = match scope {
         PdfLoadScope::SinglePage(target_idx) => {
+            let mut single = PdfParallelFoldResult {
+                total_vectors: 0,
+                total_texts: 0,
+                total_short_strokes: 0,
+                total_rasters: 0,
+                truncated_pages: false,
+                truncated_entities: false,
+                primary_scale: PdfScaleResolution {
+                    ratio: None,
+                    is_nts: false,
+                    source: "uncalibrated",
+                },
+            };
             if let Some(page) = pages.get(target_idx) {
                 crate::cache_version::check_cancelled_typed()?;
                 let decoded = decode_single_pdf_page(
@@ -1312,85 +1392,42 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                     None,
                     &settings,
                 );
-                total_vectors = decoded.paths.len();
-                total_texts = decoded.texts.len();
-                total_short_strokes = decoded.short_strokes;
-                total_rasters = decoded.raster_images;
-                truncated_entities = decoded.truncated_entities;
-                primary_scale = decoded.scale.clone();
+                single.total_vectors = decoded.paths.len();
+                single.total_texts = decoded.texts.len();
+                single.total_short_strokes = decoded.short_strokes;
+                single.total_rasters = decoded.raster_images;
+                single.truncated_entities = decoded.truncated_entities;
+                single.primary_scale = decoded.scale.clone();
                 append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded);
             }
+            single
         }
-        PdfLoadScope::AllPages => {
-            // Process multi-page books in streaming `rayon` parallel waves coordinated by a single
-            // shared atomic entity budget so workers stop cooperatively the moment the working-set
-            // entity cap is reached (preventing 32-way overshoot and swap thrashing).
-            let batch_size = rayon::current_num_threads().clamp(2, 8);
-            let shared_budget = AtomicUsize::new(entity_budget);
-            let mut page_start = 0usize;
-            while page_start < total_pages {
-                crate::cache_version::check_cancelled_typed()?;
-                if shared_budget.load(Ordering::Relaxed) == 0 {
-                    truncated_pages = true;
-                    truncated_entities = true;
-                    break;
-                }
-                let page_end = (page_start + batch_size).min(total_pages);
-
-                let batch_decoded: Vec<DecodedPdfPage> = (page_start..page_end)
-                    .into_par_iter()
-                    .map(|idx| {
-                        decode_single_pdf_page(
-                            &pdf,
-                            &pages[idx],
-                            idx,
-                            entity_budget,
-                            Some(&shared_budget),
-                            &settings,
-                        )
-                    })
-                    .collect();
-
-                for decoded in batch_decoded {
-                    if decoded.page_idx == 0 {
-                        primary_scale = decoded.scale.clone();
-                    }
-                    total_vectors = total_vectors.saturating_add(decoded.paths.len());
-                    total_texts = total_texts.saturating_add(decoded.texts.len());
-                    total_short_strokes =
-                        total_short_strokes.saturating_add(decoded.short_strokes);
-                    total_rasters = total_rasters.saturating_add(decoded.raster_images);
-                    truncated_entities |= decoded.truncated_entities;
-                    append_decoded_page_to_doc(
-                        &mut doc,
-                        &mut known_layers,
-                        &mut has_dashed,
-                        decoded,
-                    );
-                }
-                page_start = page_end;
-            }
-            if shared_budget.load(Ordering::Relaxed) == 0 && page_start < total_pages {
-                truncated_pages = true;
-                truncated_entities = true;
-            }
-        }
-    }
+        PdfLoadScope::AllPages => decode_all_pdf_pages_parallel(
+            &pdf,
+            pages,
+            entity_budget,
+            &settings,
+            &mut doc,
+            &mut known_layers,
+            &mut has_dashed,
+        )?,
+    };
 
     if has_dashed && !doc.line_types.contains("DASHED") {
         let _ = doc.line_types.add(LineType::dashed());
     }
 
-    let is_raster_only = total_vectors == 0 && total_texts == 0 && total_rasters > 0;
+    let is_raster_only =
+        fold.total_vectors == 0 && fold.total_texts == 0 && fold.total_rasters > 0;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
-        primary_scale.ratio,
-        total_texts,
-        total_short_strokes,
+        fold.primary_scale.ratio,
+        fold.total_texts,
+        fold.total_short_strokes,
     );
     // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
     // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
-    doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
+    doc.header.insertion_units = if !is_raster_only && fold.primary_scale.ratio.is_some() {
         4 // Millimeters
     } else {
         0 // Unitless
@@ -1400,16 +1437,16 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         doc,
         pdf_version,
         page_count: total_pages,
-        vector_entities: total_vectors,
-        text_entities: total_texts,
-        raster_images: total_rasters,
+        vector_entities: fold.total_vectors,
+        text_entities: fold.total_texts,
+        raster_images: fold.total_rasters,
         is_raster_only,
         stroked_text_suspected,
-        scale_ratio: primary_scale.ratio,
-        scale_source: primary_scale.source,
-        is_nts: primary_scale.is_nts,
-        truncated_pages,
-        truncated_entities,
+        scale_ratio: fold.primary_scale.ratio,
+        scale_source: fold.primary_scale.source,
+        is_nts: fold.primary_scale.is_nts,
+        truncated_pages: fold.truncated_pages,
+        truncated_entities: fold.truncated_entities,
     })
 }
 

@@ -90,7 +90,7 @@ impl SurfaceCache {
         }
         let start = std::time::Instant::now();
         let (items, complete, ids) = expand_checked(None, e);
-        let packed = if complete && !crate::mcp_stdio::request_cancelled() {
+        let packed = if complete && !cad_kernel::request_ctx::request_cancelled() {
             self.pack(&items)
         } else {
             None
