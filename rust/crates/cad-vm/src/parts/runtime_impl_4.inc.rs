@@ -44,10 +44,20 @@ impl Runtime {
         match self.resume(value, failed) {
             Ok(()) => self.next(),
             Err(err) => {
+                let message = format!("{err:#}");
+                let (code, name) = if message.contains("HEAP_LIMIT_EXCEEDED") {
+                    ("HEAP_LIMIT_EXCEEDED", "RangeError")
+                } else if message.contains("INSTRUCTION_LIMIT")
+                    || message.contains("INSTRUCTION_BUDGET")
+                {
+                    ("INSTRUCTION_LIMIT", "RangeError")
+                } else {
+                    ("RESUME_ERROR", "Error")
+                };
                 let raw = json!({
-                    "code": "RESUME_ERROR",
-                    "name": "Error",
-                    "message": format!("{err:#}")
+                    "code": code,
+                    "name": name,
+                    "message": message
                 });
                 self.finished = true;
                 self.error = Some(raw.clone());
@@ -592,6 +602,10 @@ impl Runtime {
         }
         Ok(())
     }
+    pub fn set_skip_gc_on_suspend(&mut self, skip: bool) {
+        self.skip_gc_on_suspend = skip;
+    }
+
     pub fn next(&mut self) -> State {
         let state = self.run_until_suspended();
         if matches!(state, State::Returned(_) | State::Failed(_)) {
@@ -608,8 +622,11 @@ impl Runtime {
             }
         }
         // The host snapshots a suspended program, so leave no garbage in it.
-        // Actions hold JSON only; everything they resume into is rooted.
-        if matches!(state, State::Action(_) | State::Waiting) && self.heap.has_uncollected() {
+        // Synchronous in-memory runners (CadVm) disable this to avoid O(calls) full-heap GC.
+        if !self.skip_gc_on_suspend
+            && matches!(state, State::Action(_) | State::Waiting)
+            && self.heap.has_uncollected()
+        {
             if let Err(error) = self.collect_garbage() {
                 return self.collection_failed(error);
             }

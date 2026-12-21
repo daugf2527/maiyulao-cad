@@ -1016,9 +1016,11 @@ fn compile_inner(
     segment: bool,
     live_modules: BTreeSet<String>,
 ) -> Result<Program> {
+    const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
     ensure!(
-        source.len() <= 100_000,
-        "TS_PROGRAM source exceeds 100000 bytes"
+        source.len() <= MAX_SOURCE_BYTES,
+        "SOURCE_TOO_LARGE: TS_PROGRAM source exceeds {MAX_SOURCE_BYTES} bytes ({} bytes)",
+        source.len()
     );
     let preprocessed = preprocess_raw_triple_quotes(source)?;
     let mut active_source = preprocessed;

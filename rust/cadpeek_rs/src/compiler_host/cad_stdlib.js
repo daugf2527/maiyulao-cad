@@ -849,6 +849,8 @@ class DrawingDoc {
   audit(opts) { return this._h.audit(opts || {}); }
   render(out, opts) { return this._h.render(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
+  close() { return this._h.close(); }
+  dispose() { return this._h.close(); }
 }
 
 function coachAssert(condition, message, detail) {
@@ -1214,6 +1216,8 @@ class ConstructionIR {
   toJSON() { return this._h.toJSON(); }
   flatten() { return this._h.flatten(); }
   compileTo(outputPath) { return this._h.compileTo(outputPath); }
+  dispose() { return this._h.dispose(); }
+  close() { return this._h.dispose(); }
 }
 
 return {

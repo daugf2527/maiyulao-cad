@@ -509,7 +509,7 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
-        let boot_program = match compile_with_libraries(bootstrap_js, libs.clone()) {
+        let boot_program = match cached_bootstrap_program(bootstrap_js, &libs) {
             Ok(prog) => prog,
             Err(err) => {
                 telemetry.compile_us = elapsed_us(compile_start);
@@ -528,6 +528,7 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
+        rt.set_skip_gc_on_suspend(true);
         rt.set_retain_root_vm_value(true);
         if let Err(mut err) = Self::drive_runtime(&mut rt, &libs, host) {
             err.logs = rt.logs().to_vec();
@@ -569,6 +570,7 @@ impl CadVm {
                 } else {
                     telemetry.hot_lines = err.hot_lines.clone();
                 }
+                remap_error_to_user_frame(&mut err, user_source, bootstrap_js);
                 err.logs = rt.logs().to_vec();
                 err.telemetry = Some(telemetry);
                 return Err(err);
@@ -583,6 +585,43 @@ impl CadVm {
             telemetry,
         })
     }
+}
+
+fn cached_bootstrap_program(
+    bootstrap_js: &str,
+    libs: &libraries::Libraries,
+) -> anyhow::Result<Program> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Program>>> = OnceLock::new();
+
+    let mut hasher = Sha256::new();
+    hasher.update(bootstrap_js.as_bytes());
+    for (module, methods) in libs {
+        hasher.update([0u8]);
+        hasher.update(module.as_bytes());
+        for (k, v) in methods {
+            hasher.update([1u8]);
+            hasher.update(k.as_bytes());
+            hasher.update([2u8]);
+            hasher.update(v.as_bytes());
+        }
+    }
+    let key = format!("{:x}", hasher.finalize());
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(prog) = guard.get(&key) {
+            return Ok(prog.clone());
+        }
+    }
+    let compiled = compile_with_libraries(bootstrap_js, libs.clone())?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, compiled.clone());
+    }
+    Ok(compiled)
 }
 
 fn host_err_json(msg: String) -> Value {
@@ -689,6 +728,26 @@ fn runtime_init_error(err: anyhow::Error) -> VmError {
 
 fn compile_error_to_vm_error(err: anyhow::Error, source: &str) -> VmError {
     let full = format!("{err:#}");
+    if let Some(msg) = full.strip_prefix("SOURCE_TOO_LARGE: ") {
+        let message = msg.to_owned();
+        let raw = json!({
+            "code": "SOURCE_TOO_LARGE",
+            "name": "RangeError",
+            "message": message,
+        });
+        return VmError {
+            code: "SOURCE_TOO_LARGE".to_owned(),
+            name: "RangeError".to_owned(),
+            message,
+            location: None,
+            stack: Vec::new(),
+            snippet: None,
+            hot_lines: Vec::new(),
+            logs: Vec::new(),
+            telemetry: None,
+            raw,
+        };
+    }
     let location = parse_compile_location(&full);
     let snippet = location
         .as_ref()
@@ -790,6 +849,42 @@ fn runtime_json_to_vm_error(raw: Value) -> VmError {
         telemetry: None,
         raw,
     }
+}
+
+/// When a runtime error originates inside a bootstrap stdlib wrapper method
+/// (e.g. `cad_stdlib.js:1128`), hoist the top-level diagnostic `location` and
+/// `snippet` onto the outermost user-script frame so AI sees its own failing line.
+fn remap_error_to_user_frame(err: &mut VmError, user_source: &str, bootstrap_js: &str) {
+    let user_line_count = user_source.lines().count();
+    let loc_in_bootstrap = err
+        .location
+        .as_ref()
+        .is_some_and(|l| l.line > user_line_count || err.snippet.as_deref().is_some_and(|s| {
+            bootstrap_js
+                .lines()
+                .nth(l.line.saturating_sub(1))
+                .is_some_and(|bl| !bl.trim().is_empty() && s.contains(bl.trim()))
+                && user_source
+                    .lines()
+                    .nth(l.line.saturating_sub(1))
+                    .is_none_or(|ul| !s.contains(ul.trim()) || ul.trim().is_empty())
+        }));
+    if !loc_in_bootstrap {
+        return;
+    }
+    let Some(user_frame) = err
+        .stack
+        .iter()
+        .find(|f| !f.function.contains("/method:") && f.line > 0 && f.line <= user_line_count)
+    else {
+        return;
+    };
+    let loc = Location {
+        line: user_frame.line,
+        column: user_frame.column.max(1),
+    };
+    err.snippet = format_source_snippet(user_source, loc.line, loc.column);
+    err.location = Some(loc);
 }
 
 /// Format a caret-annotated single-line source snippet for 1-based `(line, column)`.

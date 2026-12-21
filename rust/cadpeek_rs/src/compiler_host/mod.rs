@@ -8,6 +8,7 @@ mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
 mod log_guard;
+mod sketch_dm;
 mod sketch_solver;
 
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
@@ -174,6 +175,9 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
         "PREFLIGHT_ERROR" => {
             "Static preflight caught an invalid API member or blocked host module before execution; inspect `diagnostics` and call `cad.dts()` for valid `cad.*` exports."
         }
+        "SOURCE_TOO_LARGE" => {
+            "Script exceeds the 4 MiB source cap; split large generated drawings into modules or use ConstructionIR / batch files."
+        }
         "SYNTAX_ERROR" => "Fix the JavaScript/TypeScript syntax error at the indicated line/column.",
         "INSTRUCTION_LIMIT" | "INSTRUCTION_BUDGET_EXCEEDED" | "INSTRUCTION_BUDGET_EXHAUSTED" => {
             "Script exceeded instruction budget; inspect `hot_lines` and filter entities in Rust via doc.entities({ type, layer }) instead of nested JS loops."
@@ -238,12 +242,21 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
     Value::Object(obj)
 }
 
+const MAX_OPEN_DOCS: usize = 16;
+const MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_OPEN_IRS: usize = 32;
+const MAX_TOTAL_IR_ENTITIES: usize = 100_000;
+
 struct CadCompilerHost {
     workspace: Option<PathBuf>,
     next_id: u64,
     next_ir_id: u64,
     docs: HashMap<String, OpenDocHandle>,
+    doc_bytes: HashMap<String, u64>,
+    open_doc_bytes: u64,
     irs: HashMap<String, ConstructionIr>,
+    ir_entity_counts: HashMap<String, usize>,
+    total_ir_entities: usize,
     checkpoints: CheckpointTracker,
 }
 
@@ -254,9 +267,56 @@ impl CadCompilerHost {
             next_id: 1,
             next_ir_id: 0,
             docs: HashMap::new(),
+            doc_bytes: HashMap::new(),
+            open_doc_bytes: 0,
             irs: HashMap::new(),
+            ir_entity_counts: HashMap::new(),
+            total_ir_entities: 0,
             checkpoints: CheckpointTracker::new(),
         }
+    }
+
+    fn ir_cached_entity_count(ir: &ConstructionIr) -> usize {
+        ir.cached_entities.values().map(Vec::len).sum()
+    }
+
+    fn release_doc(&mut self, handle_id: &str) -> bool {
+        let removed = self.docs.remove(handle_id).is_some();
+        if let Some(bytes) = self.doc_bytes.remove(handle_id) {
+            self.open_doc_bytes = self.open_doc_bytes.saturating_sub(bytes);
+        }
+        removed
+    }
+
+    fn release_ir(&mut self, handle_id: &str) -> bool {
+        let removed = self.irs.remove(handle_id).is_some();
+        if let Some(count) = self.ir_entity_counts.remove(handle_id) {
+            self.total_ir_entities = self.total_ir_entities.saturating_sub(count);
+        }
+        removed
+    }
+
+    fn update_ir_entity_accounting(&mut self, handle_id: &str) -> Result<(), String> {
+        let new_count = self
+            .irs
+            .get(handle_id)
+            .map(Self::ir_cached_entity_count)
+            .unwrap_or(0);
+        let old_count = self.ir_entity_counts.get(handle_id).copied().unwrap_or(0);
+        let projected = self.total_ir_entities.saturating_sub(old_count).saturating_add(new_count);
+        if projected > MAX_TOTAL_IR_ENTITIES {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!(
+                    "total cached ConstructionIR entities ({projected}) exceeds budget ({MAX_TOTAL_IR_ENTITIES}); call ir.dispose() or reduce pattern count"
+                )
+            })
+            .to_string());
+        }
+        self.total_ir_entities = projected;
+        self.ir_entity_counts.insert(handle_id.to_owned(), new_count);
+        Ok(())
     }
 
     fn total_host_calls(&self) -> usize {
@@ -271,15 +331,24 @@ impl CadCompilerHost {
         self.checkpoints.render_with_vm_telemetry(telemetry, err)
     }
 
-    fn resolve_path(&self, raw: &str) -> PathBuf {
+    fn resolve_path(&self, raw: &str) -> Result<PathBuf, String> {
         resolve_relative(self.workspace.as_deref(), raw)
     }
 
-    fn resolve_str(&self, raw: &str) -> String {
-        self.resolve_path(raw).to_string_lossy().into_owned()
+    fn resolve_str(&self, raw: &str) -> Result<String, String> {
+        self.resolve_path(raw)
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     fn handle_open_module(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        if self.docs.len() >= MAX_OPEN_DOCS {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!("too many open DrawingDoc handles (max {MAX_OPEN_DOCS}); call doc.close() when done")
+            })
+            .to_string());
+        }
         let raw = args
             .first()
             .and_then(Value::as_str)
@@ -298,13 +367,27 @@ impl CadCompilerHost {
             .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let path = self.resolve_path(raw);
+        let path = self.resolve_path(raw)?;
+        let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if self.open_doc_bytes.saturating_add(file_bytes) > MAX_OPEN_DOC_BYTES {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!(
+                    "open DrawingDoc byte budget exceeded ({} + {file_bytes} > {MAX_OPEN_DOC_BYTES} bytes); call doc.close() when done",
+                    self.open_doc_bytes
+                )
+            })
+            .to_string());
+        }
         let handle = OpenDocHandle::open(path, layout, auto_rotate, include_hidden)?;
         let id = format!("doc-{}", self.next_id);
         self.next_id += 1;
         let mut props = Map::new();
         props.insert("path".into(), Value::String(handle.path_str.clone()));
         props.insert("layout".into(), Value::String(handle.layout.clone()));
+        self.open_doc_bytes = self.open_doc_bytes.saturating_add(file_bytes);
+        self.doc_bytes.insert(id.clone(), file_bytes);
         self.docs.insert(id.clone(), handle);
         Ok(HostReturn::Handle {
             handle_type: "DrawingDoc".to_owned(),
@@ -322,41 +405,41 @@ impl CadCompilerHost {
             "open" => self.handle_open_module(args),
             "inspect" => {
                 let raw = req_arg_str(args, 0, "inspect(path, opts?)")?;
-                let p = self.resolve_str(raw);
+                let p = self.resolve_str(raw)?;
                 call_inspect_in_process(&p, args.get(1).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
-                let p = self.resolve_str(raw);
+                let p = self.resolve_str(raw)?;
                 call_query_in_process(&p, args.get(1).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
-                let p = self.resolve_str(raw);
+                let p = self.resolve_str(raw)?;
                 call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
-                let p = self.resolve_str(raw);
+                let p = self.resolve_str(raw)?;
                 call_audit_in_process(&p, args.get(1).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "diff" => {
                 let raw_a = req_arg_str(args, 0, "diff(a, b, opts?)")?;
                 let raw_b = req_arg_str(args, 1, "diff(a, b, opts?)")?;
-                let pa = self.resolve_str(raw_a);
-                let pb = self.resolve_str(raw_b);
+                let pa = self.resolve_str(raw_a)?;
+                let pb = self.resolve_str(raw_b)?;
                 call_diff_in_process(&pa, &pb, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "render" => {
                 let raw_in = req_arg_str(args, 0, "render(path, out, opts?)")?;
                 let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
-                let pi = self.resolve_str(raw_in);
-                let po = self.resolve_str(raw_out);
+                let pi = self.resolve_str(raw_in)?;
+                let po = self.resolve_str(raw_out)?;
                 call_render_in_process(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
@@ -375,7 +458,7 @@ impl CadCompilerHost {
                     .first()
                     .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
                 let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
-                let out_path = self.resolve_str(out_raw);
+                let out_path = self.resolve_str(out_raw)?;
                 let res = crate::drawing::create(spec, &out_path)?;
                 Ok(HostReturn::Json(res))
             }
@@ -386,8 +469,8 @@ impl CadCompilerHost {
                     .ok_or_else(|| "InvalidArgs: edit(path, tx, out) requires a transaction object".to_owned())?;
                 let out_raw = req_arg_str(args, 2, "edit(path, tx, out)")?;
                 let protect = args.get(3).and_then(Value::as_object);
-                let src_path = self.resolve_str(src_raw);
-                let out_path = self.resolve_str(out_raw);
+                let src_path = self.resolve_str(src_raw)?;
+                let out_path = self.resolve_str(out_raw)?;
                 let res = commit_edit_in_process(&src_path, tx_val, &out_path, protect)?;
                 Ok(HostReturn::Json(res))
             }
@@ -397,8 +480,8 @@ impl CadCompilerHost {
                 let notes_val = args
                     .get(2)
                     .ok_or_else(|| "InvalidArgs: note(path, out, notes, opts?) requires notes array".to_owned())?;
-                let src_path = self.resolve_str(src_raw);
-                let out_path = self.resolve_str(out_raw);
+                let src_path = self.resolve_str(src_raw)?;
+                let out_path = self.resolve_str(out_raw)?;
                 call_note_in_process(
                     &src_path,
                     &out_path,
@@ -417,8 +500,8 @@ impl CadCompilerHost {
                     .and_then(|o| o.get("tol"))
                     .and_then(Value::as_f64)
                     .unwrap_or(1e-4);
-                let before = self.resolve_str(before_raw);
-                let after = self.resolve_str(after_raw);
+                let before = self.resolve_str(before_raw)?;
+                let after = self.resolve_str(after_raw)?;
                 verify_protected_geometry(&before, &after, &layers, &handles, tol)
                     .map(HostReturn::Json)
             }
@@ -446,17 +529,39 @@ impl CadCompilerHost {
         }
     }
 
-    fn register_ir_handle(&mut self, ir: ConstructionIr) -> HostReturn {
+    fn register_ir_handle(&mut self, ir: ConstructionIr) -> Result<HostReturn, String> {
+        if self.irs.len() >= MAX_OPEN_IRS {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!("too many open ConstructionIR handles (max {MAX_OPEN_IRS}); call ir.dispose() when done")
+            })
+            .to_string());
+        }
+        let ent_count = Self::ir_cached_entity_count(&ir);
+        let projected = self.total_ir_entities.saturating_add(ent_count);
+        if projected > MAX_TOTAL_IR_ENTITIES {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!(
+                    "total cached ConstructionIR entities ({projected}) exceeds budget ({MAX_TOTAL_IR_ENTITIES}); call ir.dispose() when done"
+                )
+            })
+            .to_string());
+        }
         let id = format!("ir_{}", self.next_ir_id);
         self.next_ir_id += 1;
         let mut props = Map::new();
         props.insert("units".into(), Value::String(ir.units.clone()));
+        self.total_ir_entities = projected;
+        self.ir_entity_counts.insert(id.clone(), ent_count);
         self.irs.insert(id.clone(), ir);
-        HostReturn::Handle {
+        Ok(HostReturn::Handle {
             handle_type: "ConstructionIR".to_owned(),
             handle_id: id,
             properties: props,
-        }
+        })
     }
 
     fn handle_ir_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
@@ -468,7 +573,7 @@ impl CadCompilerHost {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("mm");
-        Ok(self.register_ir_handle(ConstructionIr::new(units)))
+        self.register_ir_handle(ConstructionIr::new(units))
     }
 
     fn handle_ir_load(&mut self, args: &[Value]) -> Result<HostReturn, String> {
@@ -484,7 +589,7 @@ impl CadCompilerHost {
             raw
         };
         let ir = ConstructionIr::from_json(target).map_err(format_coach_ir_error)?;
-        Ok(self.register_ir_handle(ir))
+        self.register_ir_handle(ir)
     }
 
     fn dispatch_ir_handle_call(
@@ -493,90 +598,112 @@ impl CadCompilerHost {
         method: &str,
         args: &[Value],
     ) -> Result<Value, String> {
+        if method == "dispose" || method == "close" {
+            let removed = self.release_ir(handle_id);
+            return Ok(json!({ "ok": true, "disposed": removed }));
+        }
         if method == "compileTo" {
             let out_raw = req_arg_str(args, 0, "ir.compileTo(outputPath)")?;
-            let out_path = self.resolve_str(out_raw);
+            let out_path = self.resolve_str(out_raw)?;
             let ir = self.irs.get_mut(handle_id).ok_or_else(|| {
                 format!("ReferenceError: ConstructionIR handle '{handle_id}' not found")
             })?;
             if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
                 ir.evaluate_all().map_err(format_coach_ir_error)?;
             }
-            let spec = ir.flatten_draw_spec();
+            let spec = ir.flatten_draw_spec_checked().map_err(format_coach_ir_error)?;
+            self.update_ir_entity_accounting(handle_id)?;
             return crate::drawing::create(&spec, &out_path);
         }
 
-        let ir = self.irs.get_mut(handle_id).ok_or_else(|| {
-            format!("ReferenceError: ConstructionIR handle '{handle_id}' not found")
-        })?;
-        match method {
-            "param" => {
-                let name = req_arg_str(args, 0, "ir.param(name, value)")?;
-                let val = args
-                    .get(1)
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| {
-                        format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
-                    })?;
-                ir.params.insert(name.to_owned(), val);
-                Ok(json!({ "ok": true, "name": name, "value": val }))
-            }
-            "setParams" => {
-                let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
-                let count = updates.len();
-                for (k, v) in updates {
-                    ir.params.insert(k, v);
-                }
-                Ok(json!({ "ok": true, "count": count }))
-            }
-            "addNode" => {
-                let raw = args
-                    .first()
-                    .ok_or_else(|| "InvalidArgs: ir.addNode(nodeSpec) requires a node spec".to_owned())?;
-                let node = parse_ir_node_spec(None, raw)?;
-                let report = ir.add_node(node).map_err(format_coach_ir_error)?;
-                serde_json::to_value(report).map_err(|e| e.to_string())
-            }
-            "removeNode" => {
-                let id = req_arg_str(args, 0, "ir.removeNode(id, opts?)")?;
-                let allow_protected = parse_allow_protected(args.get(1));
-                let report = ir
-                    .remove_node(id, allow_protected)
-                    .map_err(format_coach_ir_error)?;
-                serde_json::to_value(report).map_err(|e| e.to_string())
-            }
-            "evaluate" => {
-                let report = ir.evaluate_all().map_err(format_coach_ir_error)?;
-                serde_json::to_value(report).map_err(|e| e.to_string())
-            }
-            "patchParams" => {
-                let updates = parse_f64_param_map(args.first(), "ir.patchParams(updates, opts?)")?;
-                let allow_protected = parse_allow_protected(args.get(1));
-                let report = ir
-                    .patch_params(&updates, allow_protected)
-                    .map_err(format_coach_ir_error)?;
-                serde_json::to_value(report).map_err(|e| e.to_string())
-            }
-            "patchNode" => {
-                let id = req_arg_str(args, 0, "ir.patchNode(id, nodeSpec, opts?)")?;
-                let raw = args.get(1).ok_or_else(|| {
-                    "InvalidArgs: ir.patchNode(id, nodeSpec, opts?) requires nodeSpec".to_owned()
-                })?;
-                let node = parse_ir_node_spec(Some(id), raw)?;
-                let allow_protected = parse_allow_protected(args.get(2));
-                let report = ir
-                    .patch_node(id, node, allow_protected)
-                    .map_err(format_coach_ir_error)?;
-                serde_json::to_value(report).map_err(|e| e.to_string())
-            }
-            "inspect" => Ok(ir.inspect_json()),
-            "toJSON" => Ok(ir.to_json()),
-            "flatten" => Ok(ir.flatten_draw_spec()),
-            _ => Err(format!(
-                "TypeError: ConstructionIR has no method '{method}'. Available: param, setParams, addNode, removeNode, evaluate, patchParams, patchNode, inspect, toJSON, flatten, compileTo"
-            )),
+        let res = {
+            let ir = self.irs.get_mut(handle_id).ok_or_else(|| {
+                format!("ReferenceError: ConstructionIR handle '{handle_id}' not found")
+            })?;
+            dispatch_ir_mutation(ir, method, args)
+        }?;
+        if matches!(
+            method,
+            "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode"
+        ) {
+            self.update_ir_entity_accounting(handle_id)?;
         }
+        Ok(res)
+    }
+}
+
+fn dispatch_ir_mutation(
+    ir: &mut ConstructionIr,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    match method {
+        "param" => {
+            let name = req_arg_str(args, 0, "ir.param(name, value)")?;
+            let val = args
+                .get(1)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
+                })?;
+            ir.params.insert(name.to_owned(), val);
+            Ok(json!({ "ok": true, "name": name, "value": val }))
+        }
+        "setParams" => {
+            let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
+            let count = updates.len();
+            for (k, v) in updates {
+                ir.params.insert(k, v);
+            }
+            Ok(json!({ "ok": true, "count": count }))
+        }
+        "addNode" => {
+            let raw = args
+                .first()
+                .ok_or_else(|| "InvalidArgs: ir.addNode(nodeSpec) requires a node spec".to_owned())?;
+            let node = parse_ir_node_spec(None, raw)?;
+            let report = ir.add_node(node).map_err(format_coach_ir_error)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "removeNode" => {
+            let id = req_arg_str(args, 0, "ir.removeNode(id, opts?)")?;
+            let allow_protected = parse_allow_protected(args.get(1));
+            let report = ir
+                .remove_node(id, allow_protected)
+                .map_err(format_coach_ir_error)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "evaluate" => {
+            let report = ir.evaluate_all().map_err(format_coach_ir_error)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "patchParams" => {
+            let updates = parse_f64_param_map(args.first(), "ir.patchParams(updates, opts?)")?;
+            let allow_protected = parse_allow_protected(args.get(1));
+            let report = ir
+                .patch_params(&updates, allow_protected)
+                .map_err(format_coach_ir_error)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "patchNode" => {
+            let id = req_arg_str(args, 0, "ir.patchNode(id, nodeSpec, opts?)")?;
+            let raw = args.get(1).ok_or_else(|| {
+                "InvalidArgs: ir.patchNode(id, nodeSpec, opts?) requires nodeSpec".to_owned()
+            })?;
+            let node = parse_ir_node_spec(Some(id), raw)?;
+            let allow_protected = parse_allow_protected(args.get(2));
+            let report = ir
+                .patch_node(id, node, allow_protected)
+                .map_err(format_coach_ir_error)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "inspect" => Ok(ir.inspect_json()),
+        "toJSON" => Ok(ir.to_json()),
+        "flatten" => Ok(ir.flatten_draw_spec()),
+        _ => Err(format!(
+            "TypeError: ConstructionIR has no method '{method}'. Available: param, setParams, addNode, removeNode, evaluate, patchParams, patchNode, inspect, toJSON, flatten, compileTo"
+        )),
     }
 }
 
@@ -641,6 +768,9 @@ impl CadVmHost for CadCompilerHost {
         let doc_path = self.docs.get(handle_id).map(|d| d.path_str.clone());
         let res = if handle_type != "DrawingDoc" {
             Err(format!("TypeError: unknown handle type '{handle_type}'"))
+        } else if method == "close" || method == "dispose" {
+            let removed = self.release_doc(handle_id);
+            Ok(HostReturn::Json(json!({ "ok": true, "closed": removed })))
         } else if let Some(doc) = self.docs.get(handle_id) {
             let ws = self.workspace.as_deref();
             doc.call_method(method, &args, |raw| resolve_relative(ws, raw))
@@ -1274,4 +1404,151 @@ pub(super) fn call_note_in_process(
         strict_lossless,
     )?;
     serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn exports_stay_in_sync_with_dts_and_stdlib_ast() {
+        let report = cad_vm::preflight::inspect_module_contract(
+            CAD_STDLIB_JS,
+            COMPILER_DTS,
+            "cad",
+            "__native",
+        )
+        .expect("SWC AST inspection of cad_stdlib.js and compiler.d.ts should succeed");
+
+        let expected_exports: BTreeSet<String> =
+            CAD_PUBLIC_EXPORTS.iter().map(|s| (*s).to_owned()).collect();
+        let expected_native: BTreeSet<String> =
+            NATIVE_METHODS.iter().map(|s| (*s).to_owned()).collect();
+
+        assert_eq!(
+            report.returned_object_keys, expected_exports,
+            "CAD_PUBLIC_EXPORTS drifted from cad_stdlib.js returned object literal keys"
+        );
+        for name in &expected_exports {
+            assert!(
+                report.dts_declared_names.contains(name),
+                "CAD_PUBLIC_EXPORTS entry '{name}' missing from parsed `declare namespace cad` in compiler.d.ts"
+            );
+        }
+        assert_eq!(
+            report.native_member_calls, expected_native,
+            "NATIVE_METHODS drifted from AST-observed `__native.*` calls in cad_stdlib.js"
+        );
+    }
+
+    #[test]
+    fn dm_decomposition_detects_local_overconstraint_when_total_m_le_n() {
+        // p0 fixed (2 eqs, 2 vars), p1 pinned (2 eqs, 2 vars) + distance(p0,p1) (1 eq)
+        // plus free point p2 (0 eqs, 2 vars): total rows=5 <= vars=6, yet {p0,p1} is overconstrained.
+        let spec = json!({
+            "points": [
+                { "id": "p0", "x": 0.0, "y": 0.0, "fixed": true },
+                { "id": "p1", "x": 10.0, "y": 0.0, "fixed": true },
+                { "id": "p2", "x": 30.0, "y": 20.0 }
+            ],
+            "constraints": [
+                { "kind": "distance", "p0": "p0", "p1": "p1", "value": 10.0, "label": "redundant_len" }
+            ]
+        });
+        let res = sketch_solver::solve_sketch_json(&spec).expect("solve should succeed");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["dof"]["redundant_possible"], json!(true));
+        assert_eq!(res["dof"]["status"], json!("mixed_over_and_under"));
+        assert_eq!(res["dof"]["dm"]["rows"], json!(5));
+        assert_eq!(res["dof"]["dm"]["vars"], json!(6));
+        assert_eq!(res["dof"]["dm"]["overconstrained_rows"], json!(5));
+        assert_eq!(res["dof"]["dm"]["overconstrained_vars"], json!(4));
+        assert_eq!(res["dof"]["dm"]["underconstrained_vars"], json!(2));
+        let under_names: Vec<&str> = res["dof"]["dm"]["underconstrained_var_names"]
+            .as_array()
+            .expect("underconstrained_var_names")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(under_names, vec!["p2.x", "p2.y"]);
+    }
+
+    #[test]
+    fn rtree_endpoint_clustering_scales_past_old_1024_cap() {
+        let mut entities = Vec::new();
+        // 600 disjoint squares? Better: 1,000 lines meeting in 500 coincident pairs (2,000 endpoints > 1,024).
+        for i in 0..500usize {
+            let x = (i as f64) * 10.0;
+            entities.push(json!({
+                "handle": format!("A{i:X}"),
+                "type": "line",
+                "layer": "0",
+                "from": [x, 0.0],
+                "to": [x + 3.0, 0.0]
+            }));
+            entities.push(json!({
+                "handle": format!("B{i:X}"),
+                "type": "line",
+                "layer": "0",
+                "from": [x + 3.0, 0.0],
+                "to": [x + 3.0, 4.0]
+            }));
+        }
+        let structure = decompiler::infer_sketch_structure(&entities);
+        assert_eq!(structure["coincident_groups"], json!(500));
+    }
+
+    #[test]
+    fn arc_bisector_error_distinguishes_valid_large_arc_from_runaway_center() {
+        // Legitimate highway curve: radius 1e7 centered exactly on perpendicular bisector.
+        let (chord_ok, err_ok) =
+            sketch_solver::arc_bisector_error([0.0, 1.0e7], [-50.0, 0.0], [50.0, 0.0]);
+        assert!((chord_ok - 100.0).abs() < 1e-9);
+        assert!(err_ok < 1e-9, "expected ~0 bisector error, got {err_ok}");
+
+        // ezpz #14311 style failure: huge center shifted off perpendicular bisector.
+        let (_chord_bad, err_bad) =
+            sketch_solver::arc_bisector_error([10.0, 1.0e7], [-50.0, 0.0], [50.0, 0.0]);
+        assert!((err_bad - 10.0).abs() < 1e-6, "expected ~10.0 bisector error, got {err_bad}");
+    }
+
+    #[test]
+    fn decompile_radius_and_diameter_dimensions_round_trip_fields() {
+        let rad = acadrust::entities::Dimension::Radius(
+            acadrust::entities::DimensionRadius::new(
+                acadrust::Vector3::new(10.0, 20.0, 0.0),
+                acadrust::Vector3::new(15.0, 20.0, 0.0),
+            ),
+        );
+        let dia = acadrust::entities::Dimension::Diameter(
+            acadrust::entities::DimensionDiameter::new(
+                acadrust::Vector3::new(40.0, 0.0, 0.0),
+                acadrust::Vector3::new(20.0, 0.0, 0.0),
+            ),
+        );
+        let mut entities_json = Vec::new();
+        let mut code = String::new();
+        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &mut entities_json, &mut code));
+        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &mut entities_json, &mut code));
+        assert!(code.contains("mode: \"radius\""));
+        assert!(code.contains("from: [10, 20], to: [15, 20]"));
+        assert!(code.contains("mode: \"diameter\""));
+        assert!(code.contains("from: [30, 0], to: [40, 0]"));
+    }
+
+    #[test]
+    fn host_tracks_and_releases_ir_entity_budget() {
+        let mut host = CadCompilerHost::new(None);
+        let mut ir = ConstructionIr::new("mm");
+        ir.cached_entities
+            .insert("n1".to_owned(), vec![json!({ "type": "point" }); 10]);
+        let res = host.register_ir_handle(ir).expect("register within budget");
+        let HostReturn::Handle { handle_id, .. } = res else {
+            panic!("expected handle");
+        };
+        assert_eq!(host.total_ir_entities, 10);
+        assert!(host.release_ir(&handle_id));
+        assert_eq!(host.total_ir_entities, 0);
+    }
 }

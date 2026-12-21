@@ -1,6 +1,6 @@
 //! In-process handle state and method dispatch for `cad.open(path, opts?)`.
 
-use super::decompiler::decompile_document;
+use super::decompiler::{decompile_document, decompile_document_with_opts, DecompileOpts};
 use super::geometry_audit::{
     entity_to_rich_json, extract_dimensions, extract_inserts, extract_segments,
     find_duplicate_segments, point_in_polygon, scene_bbox,
@@ -109,7 +109,7 @@ impl OpenDocHandle {
         &self,
         method: &str,
         args: &[Value],
-        resolve_path: impl Fn(&str) -> PathBuf,
+        resolve_path: impl Fn(&str) -> Result<PathBuf, String>,
     ) -> Result<Value, String> {
         let opts = args.first().and_then(Value::as_object);
         let include_hidden = opts
@@ -205,7 +205,7 @@ impl OpenDocHandle {
                     scene_bbox(&sc),
                 )))
             }
-            "decompile" => self.method_decompile(include_hidden),
+            "decompile" => self.method_decompile_opts(include_hidden, opts),
             "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => super::call_inspect_in_process(&self.path_str, opts),
             "query" => super::call_query_in_process(&self.path_str, opts),
@@ -216,7 +216,7 @@ impl OpenDocHandle {
                     .first()
                     .and_then(Value::as_str)
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
-                let out_path = resolve_path(out_raw);
+                let out_path = resolve_path(out_raw)?;
                 let r_opts = args.get(1).and_then(Value::as_object);
                 super::call_render_in_process(
                     &self.path_str,
@@ -232,7 +232,7 @@ impl OpenDocHandle {
                 let notes_val = args
                     .get(1)
                     .ok_or_else(|| "InvalidArgs: note(out, notes, opts?) requires notes array".to_owned())?;
-                let out_path = resolve_path(out_raw);
+                let out_path = resolve_path(out_raw)?;
                 let n_opts = args.get(2).and_then(Value::as_object);
                 super::call_note_in_process(
                     &self.path_str,
@@ -247,15 +247,30 @@ impl OpenDocHandle {
         }
     }
 
-    fn method_decompile(&self, include_hidden: bool) -> Result<Value, String> {
-        let sc = self.scene(include_hidden)?;
+    fn method_decompile_opts(
+        &self,
+        include_hidden: bool,
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let decompile_opts = DecompileOpts {
+            include_hidden,
+            include_entities: opts
+                .and_then(|o| o.get("include_entities"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            include_code: opts
+                .and_then(|o| o.get("include_code"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+        let sc = self.scene(decompile_opts.include_hidden)?;
         let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
             .map_err(|e| e.to_string())?;
-        Ok(decompile_document(
+        Ok(decompile_document_with_opts(
             &self.cached.doc,
             &sc,
             &version.token(),
-            include_hidden,
+            decompile_opts,
         ))
     }
 
@@ -720,13 +735,63 @@ impl OpenDocHandle {
     }
 }
 
-pub(super) fn resolve_relative(workspace: Option<&Path>, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(ws) = workspace {
-        ws.join(p)
-    } else {
-        p.to_path_buf()
+pub(super) fn resolve_relative(workspace: Option<&Path>, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("InvalidArgs: path must not be empty".to_owned());
     }
+    let p = Path::new(raw);
+    let Some(ws) = workspace else {
+        return Ok(p.to_path_buf());
+    };
+    let ws_canon = std::fs::canonicalize(ws).map_err(|e| {
+        format!(
+            "SecurityError: workspace directory '{}' cannot be resolved: {e}",
+            ws.display()
+        )
+    })?;
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ws_canon.join(p)
+    };
+    // Canonicalize the deepest existing ancestor so both existing files and
+    // yet-to-be-created output paths are checked against symlinks and `..`.
+    let resolved = canonicalize_within_or_parent(&joined)?;
+    if !resolved.starts_with(&ws_canon) {
+        return Err(format!(
+            "SecurityError: path '{}' escapes workspace boundary",
+            raw
+        ));
+    }
+    Ok(resolved)
+}
+
+fn canonicalize_within_or_parent(target: &Path) -> Result<PathBuf, String> {
+    if target.exists() {
+        return std::fs::canonicalize(target)
+            .map_err(|e| format!("InvalidArgs: failed to canonicalize '{}': {e}", target.display()));
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = target;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return Err(format!("InvalidArgs: invalid path '{}'", target.display()));
+        };
+        if name == std::ffi::OsStr::new("..") {
+            return Err(format!(
+                "SecurityError: path traversal '..' is not allowed in '{}'",
+                target.display()
+            ));
+        }
+        missing.push(name.to_os_string());
+        cursor = cursor
+            .parent()
+            .ok_or_else(|| format!("InvalidArgs: invalid path '{}'", target.display()))?;
+    }
+    let mut base = std::fs::canonicalize(cursor)
+        .map_err(|e| format!("InvalidArgs: failed to canonicalize '{}': {e}", cursor.display()))?;
+    for part in missing.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
 }

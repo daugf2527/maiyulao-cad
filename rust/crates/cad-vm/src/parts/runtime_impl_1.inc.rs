@@ -535,6 +535,7 @@ impl Runtime {
             retain_root_vm_value: false,
             last_root_vm_value: None,
             boot_source: None,
+            skip_gc_on_suspend: false,
         })
     }
 

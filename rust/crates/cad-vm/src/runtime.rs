@@ -214,6 +214,8 @@ pub struct Runtime {
     last_root_vm_value: Option<VmValue>,
     #[serde(skip)]
     boot_source: Option<String>,
+    #[serde(skip)]
+    skip_gc_on_suspend: bool,
 }
 
 #[derive(Clone, Debug, Default)]

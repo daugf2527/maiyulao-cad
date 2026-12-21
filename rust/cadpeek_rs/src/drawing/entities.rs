@@ -19,6 +19,14 @@ pub(super) fn positive(v: f64, field: &str) -> Result<f64, String> {
     }
 }
 
+pub(super) fn non_negative(v: f64, field: &str) -> Result<f64, String> {
+    if v >= 0. && v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("{field} must be finite and non-negative"))
+    }
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
@@ -335,9 +343,10 @@ pub(super) fn add_item(
                 .replace('{', "\\{")
                 .replace('}', "\\}")
                 .replace('\n', "\\P");
+            // AutoCAD allows rectangle_width == 0.0 to denote unbounded (no-wrap) MText.
             let mut m = acadrust::entities::MText::with_value(content, point(at))
                 .with_height(positive(height, "height")?)
-                .with_width(positive(width, "width")?);
+                .with_width(non_negative(width, "width")?);
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
             EntityType::MText(Box::new(m))
         }

@@ -19,13 +19,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const PARAM_PREFIX: &str = "param:";
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_PATTERN_INSTANCES: usize = 10_000;
+const MAX_FLATTEN_ENTITIES: usize = 50_000;
 const GEOM_EPS: f64 = 1e-9;
 
 fn default_units() -> String {
     "mm".to_owned()
 }
 
-fn normalize_ir_units(raw: &str) -> String {
+pub(super) fn normalize_ir_units(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "mm" | "millimeter" | "millimeters" => "mm".to_owned(),
         "cm" | "centimeter" | "centimeters" => "cm".to_owned(),
@@ -786,6 +787,17 @@ impl ConstructionIr {
         allow_protected: bool,
     ) -> Result<PatchReport, String> {
         validate_params(updates)?;
+        let unknown: Vec<&str> = updates
+            .keys()
+            .filter(|k| !self.params.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "COACH_IR_UNKNOWN_PARAM: unknown parameter(s) [{}]; declare them with ir.param() first",
+                unknown.join(", ")
+            ));
+        }
         let mut changed_roots = Vec::new();
         for (name, &new_val) in updates {
             let changed = match self.params.get(name) {
@@ -1006,6 +1018,18 @@ impl ConstructionIr {
         self.cached_entities.values().map(Vec::len).sum()
     }
 
+    /// Checked variant of [`Self::flatten_draw_spec`] enforcing the `50,000` entity ceiling
+    /// before handing the flattened spec to `drawing::create`.
+    pub fn flatten_draw_spec_checked(&self) -> Result<Value, String> {
+        let total = self.total_entity_count();
+        if total > MAX_FLATTEN_ENTITIES {
+            return Err(format!(
+                "COACH_IR_TOO_MANY_ENTITIES: flattened IR has {total} entities (max {MAX_FLATTEN_ENTITIES})"
+            ));
+        }
+        Ok(self.flatten_draw_spec())
+    }
+
     /// Flatten cached node entities into a `compileDrawing`-compatible JSON spec
     /// `{ units, layers, entities }` ordered deterministically by `petgraph::algo::toposort`.
     pub fn flatten_draw_spec(&self) -> Value {
@@ -1015,8 +1039,8 @@ impl ConstructionIr {
             .unwrap_or_else(|_| self.nodes.keys().cloned().collect());
 
         let mut entities = Vec::new();
-        let mut seen_layers: HashSet<String> = HashSet::new();
-        let mut layers: Vec<Value> = Vec::new();
+        let mut layer_colors: BTreeMap<String, u64> = BTreeMap::new();
+        let mut layer_order: Vec<String> = Vec::new();
 
         for id in order {
             let Some(list) = self.cached_entities.get(&id) else {
@@ -1024,13 +1048,34 @@ impl ConstructionIr {
             };
             for ent in list {
                 if let Some(layer) = ent.get("layer").and_then(Value::as_str) {
-                    if !layer.is_empty() && layer != "0" && seen_layers.insert(layer.to_owned()) {
-                        layers.push(json!({ "name": layer, "color": 7 }));
+                    if !layer.is_empty() && layer != "0" {
+                        let color = ent
+                            .get("color")
+                            .and_then(Value::as_u64)
+                            .filter(|&c| (1..=255).contains(&c));
+                        if let Some(existing) = layer_colors.get_mut(layer) {
+                            if *existing == 7 {
+                                if let Some(c) = color {
+                                    *existing = c;
+                                }
+                            }
+                        } else {
+                            layer_colors.insert(layer.to_owned(), color.unwrap_or(7));
+                            layer_order.push(layer.to_owned());
+                        }
                     }
                 }
                 entities.push(ent.clone());
             }
         }
+
+        let layers: Vec<Value> = layer_order
+            .into_iter()
+            .map(|name| {
+                let color = layer_colors.get(&name).copied().unwrap_or(7);
+                json!({ "name": name, "color": color })
+            })
+            .collect();
 
         json!({
             "units": normalize_ir_units(&self.units),
@@ -1919,7 +1964,14 @@ fn eval_polar_pattern_node(
         .as_deref()
         .or_else(|| obj.get("layer").and_then(Value::as_str));
 
-    let mut out = Vec::with_capacity((count as usize) * src_entities.len());
+    let total_out = (count as usize).saturating_mul(src_entities.len());
+    if total_out > MAX_PATTERN_INSTANCES {
+        return Err(format!(
+            "COACH_IR_INVALID_PATTERN: polar pattern '{}' would generate {total_out} entities (max {MAX_PATTERN_INSTANCES})",
+            node.id
+        ));
+    }
+    let mut out = Vec::with_capacity(total_out);
     for i in 0..(count as usize) {
         let ang_deg = start_deg + (i as f64) * step_deg;
         let rad = ang_deg.to_radians();

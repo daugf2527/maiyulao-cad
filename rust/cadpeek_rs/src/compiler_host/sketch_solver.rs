@@ -5,18 +5,65 @@
 //! with Levenberg-Marquardt + QR degree-of-freedom analysis, and returns solved
 //! coordinates, ready-to-draw entity primitives, and structured DOF diagnostics.
 
+use super::sketch_dm::compute_dm_decomposition;
 use ezpz::datatypes::inputs::{
     DatumCircle, DatumCircularArc, DatumDistance, DatumLineSegment, DatumPoint,
 };
 use ezpz::datatypes::{Angle, AngleKind};
 use ezpz::{
-    solve_analysis, CircleSide, Config, Constraint, ConstraintRequest, FailureOutcome, Id,
+    solve, solve_analysis, CircleSide, Config, Constraint, ConstraintRequest, FailureOutcome, Id,
     IdGenerator, LineSide, SolveOutcome, Warning,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_ITERATIONS: usize = 200;
+const DENSE_DOF_ANALYSIS_MAX_VARS: usize = 400;
+const DEFAULT_SOLVE_TIMEOUT_MS: u64 = 5_000;
+const MAX_SOLVE_TIMEOUT_MS: u64 = 30_000;
+const MAX_CONCURRENT_SOLVES: usize = 2;
+const QUICKXPLAIN_MAX_CONSTRAINTS: usize = 128;
+
+static SOLVER_SLOT_COUNT: Mutex<usize> = Mutex::new(0);
+static SOLVER_SLOT_CVAR: Condvar = Condvar::new();
+
+struct SolverSlotGuard;
+
+impl SolverSlotGuard {
+    fn acquire_until(deadline: Instant) -> Option<Self> {
+        let mut active = SOLVER_SLOT_COUNT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= MAX_CONCURRENT_SOLVES {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, timeout_res) = SOLVER_SLOT_CVAR
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active = guard;
+            if timeout_res.timed_out() && *active >= MAX_CONCURRENT_SOLVES {
+                return None;
+            }
+        }
+        *active += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for SolverSlotGuard {
+    fn drop(&mut self) {
+        let mut active = SOLVER_SLOT_COUNT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        SOLVER_SLOT_CVAR.notify_one();
+    }
+}
 
 struct PointDef {
     id: String,
@@ -613,6 +660,284 @@ impl SketchBuilder {
     }
 }
 
+fn validate_non_finite_values(builder: &SketchBuilder, values: &[f64]) -> Result<(), String> {
+    for p in &builder.points {
+        let x = values.get(p.datum.id_x() as usize).copied().unwrap_or(f64::NAN);
+        let y = values.get(p.datum.id_y() as usize).copied().unwrap_or(f64::NAN);
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("non-finite solved coordinates for point '{}'", p.id));
+        }
+    }
+    for c in &builder.circles {
+        let r = values.get(c.datum.radius.id as usize).copied().unwrap_or(f64::NAN);
+        if !r.is_finite() || r <= 0.0 {
+            return Err(format!("invalid solved radius ({r}) for circle '{}'", c.id));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn arc_bisector_error(center: [f64; 2], start: [f64; 2], end: [f64; 2]) -> (f64, f64) {
+    let chord_x = end[0] - start[0];
+    let chord_y = end[1] - start[1];
+    let chord_len = chord_x.hypot(chord_y);
+    if !chord_len.is_finite() || chord_len <= 1e-9 {
+        return (chord_len, 0.0);
+    }
+    let mid_x = 0.5 * (start[0] + end[0]);
+    let mid_y = 0.5 * (start[1] + end[1]);
+    let proj = ((center[0] - mid_x) * chord_x + (center[1] - mid_y) * chord_y).abs();
+    (chord_len, proj / chord_len)
+}
+
+fn validate_arc_solutions(
+    builder: &SketchBuilder,
+    values: &[f64],
+    tol: f64,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    for a in &builder.arcs {
+        let c = read_point(values, a.datum.center);
+        let s = read_point(values, a.datum.start);
+        let e = read_point(values, a.datum.end);
+        let rs = (s[0] - c[0]).hypot(s[1] - c[1]);
+        let re = (e[0] - c[0]).hypot(e[1] - c[1]);
+        if !rs.is_finite() || !re.is_finite() || rs <= 1e-12 || re <= 1e-12 {
+            issues.push(format!("arc '{}': non-finite or degenerate radius", a.id));
+            continue;
+        }
+        let max_r = rs.max(re);
+        if (rs - re).abs() > tol.max(1e-6 * max_r.max(1.0)) {
+            issues.push(format!(
+                "arc '{}': start/end radii mismatch (r_start={rs:.6}, r_end={re:.6})",
+                a.id
+            ));
+        }
+        // Perpendicular-bisector distance catches the ezpz #14311 runaway-center mode
+        // where |r_start - r_end| shrinks by L/R without imposing an arbitrary radius ceiling.
+        let (chord_len, bis_err) = arc_bisector_error(c, s, e);
+        if chord_len > 1e-9 {
+            let bis_tol = tol.max(1e-5 * chord_len).max(1e-12 * max_r);
+            if !bis_err.is_finite() || bis_err > bis_tol {
+                issues.push(format!(
+                    "arc '{}': center off chord perpendicular bisector (err={bis_err:.6} > {bis_tol:.6}, chord={chord_len:.6}, r={max_r:.3e})",
+                    a.id
+                ));
+            }
+        }
+    }
+    issues
+}
+
+const MAX_SKETCH_VARIABLES: usize = 1_500;
+const MAX_SKETCH_CONSTRAINTS: usize = 3_000;
+
+struct SolveRequestPack {
+    requests: Vec<ConstraintRequest>,
+    initial_guesses: Vec<(Id, f64)>,
+    config: Config,
+    skip_analysis: bool,
+    deadline: Instant,
+}
+
+enum RawSolveResult {
+    AnalysisOk {
+        outcome: SolveOutcome,
+        underconstrained: Vec<Id>,
+        minimal_conflict_indices: Vec<usize>,
+        conflict_timed_out: bool,
+    },
+    SolveOnlyOk {
+        outcome: SolveOutcome,
+        minimal_conflict_indices: Vec<usize>,
+        conflict_timed_out: bool,
+    },
+    Failed(FailureOutcome),
+}
+
+struct QuickXplainCtx<'a> {
+    base: &'a [ConstraintRequest],
+    guesses: &'a [(Id, f64)],
+    cfg: &'a Config,
+    deadline: Instant,
+    timed_out: bool,
+}
+
+fn is_consistent(ctx: &mut QuickXplainCtx<'_>, subset: &[usize]) -> bool {
+    if Instant::now() >= ctx.deadline {
+        ctx.timed_out = true;
+        return true;
+    }
+    let reqs: Vec<ConstraintRequest> = subset
+        .iter()
+        .filter_map(|&i| ctx.base.get(i).cloned())
+        .collect();
+    if reqs.is_empty() {
+        return true;
+    }
+    matches!(
+        solve(&reqs, ctx.guesses.to_vec(), ctx.cfg.clone()),
+        Ok(outcome) if outcome.converged() && outcome.unsatisfied().is_empty()
+    )
+}
+
+fn quickxplain_rec(
+    ctx: &mut QuickXplainCtx<'_>,
+    bg: &[usize],
+    delta: &[usize],
+    cands: &[usize],
+) -> Vec<usize> {
+    if ctx.timed_out || Instant::now() >= ctx.deadline {
+        ctx.timed_out = true;
+        return Vec::new();
+    }
+    if !delta.is_empty() && !is_consistent(ctx, bg) {
+        return Vec::new();
+    }
+    if cands.len() == 1 {
+        return cands.to_vec();
+    }
+    let mid = cands.len() / 2;
+    let (c1, c2) = cands.split_at(mid);
+    let mut bg_with_c1 = bg.to_vec();
+    bg_with_c1.extend_from_slice(c1);
+    let d2 = quickxplain_rec(ctx, &bg_with_c1, c1, c2);
+
+    let mut bg_with_d2 = bg.to_vec();
+    bg_with_d2.extend_from_slice(&d2);
+    let mut d1 = quickxplain_rec(ctx, &bg_with_d2, &d2, c1);
+    d1.extend(d2);
+    d1
+}
+
+fn find_minimal_conflict_indices(
+    requests: &[ConstraintRequest],
+    guesses: &[(Id, f64)],
+    config: &Config,
+    deadline: Instant,
+) -> (Vec<usize>, bool) {
+    if requests.is_empty() || requests.len() > QUICKXPLAIN_MAX_CONSTRAINTS {
+        return (Vec::new(), false);
+    }
+    if Instant::now() >= deadline {
+        return (Vec::new(), true);
+    }
+    let mut ctx = QuickXplainCtx {
+        base: requests,
+        guesses,
+        cfg: config,
+        deadline,
+        timed_out: false,
+    };
+    let all_idx: Vec<usize> = (0..requests.len()).collect();
+    if is_consistent(&mut ctx, &all_idx) {
+        return (Vec::new(), ctx.timed_out);
+    }
+    let conflict = quickxplain_rec(&mut ctx, &[], &[], &all_idx);
+    if ctx.timed_out {
+        (Vec::new(), true)
+    } else {
+        (conflict, false)
+    }
+}
+
+fn run_solver_with_timeout(
+    pack: SolveRequestPack,
+    timeout: Duration,
+) -> Result<RawSolveResult, String> {
+    let slot = SolverSlotGuard::acquire_until(pack.deadline).ok_or_else(|| {
+        format!(
+            "COACH_SKETCH_BUSY: max concurrent constraint solves ({MAX_CONCURRENT_SOLVES}) remained saturated past deadline"
+        )
+    })?;
+    let (tx, rx) = mpsc::channel();
+    let timeout_ms = timeout.as_millis();
+    std::thread::Builder::new()
+        .name("cad-ezpz-solve".to_owned())
+        .spawn(move || {
+            // Keep slot guard alive inside the worker until it truly exits so timed-out
+            // callers never leak unbounded background solver threads.
+            let _slot_guard = slot;
+            let res = if pack.skip_analysis {
+                match solve(&pack.requests, pack.initial_guesses.clone(), pack.config.clone()) {
+                    Ok(outcome) => {
+                        let (conflict, timed_out) = if !outcome.unsatisfied().is_empty() {
+                            find_minimal_conflict_indices(
+                                &pack.requests,
+                                &pack.initial_guesses,
+                                &pack.config,
+                                pack.deadline,
+                            )
+                        } else {
+                            (Vec::new(), false)
+                        };
+                        RawSolveResult::SolveOnlyOk {
+                            outcome,
+                            minimal_conflict_indices: conflict,
+                            conflict_timed_out: timed_out,
+                        }
+                    }
+                    Err(err) => RawSolveResult::Failed(err),
+                }
+            } else {
+                let empty = pack.requests.is_empty();
+                let all_ids: Vec<Id> = pack.initial_guesses.iter().map(|(id, _)| *id).collect();
+                match solve_analysis(
+                    &pack.requests,
+                    pack.initial_guesses.clone(),
+                    pack.config.clone(),
+                ) {
+                    Ok(solved) => {
+                        let underconstrained = if empty {
+                            all_ids
+                        } else {
+                            solved.analysis.underconstrained().to_vec()
+                        };
+                        let (conflict, timed_out) = if !solved.outcome.unsatisfied().is_empty() {
+                            find_minimal_conflict_indices(
+                                &pack.requests,
+                                &pack.initial_guesses,
+                                &pack.config,
+                                pack.deadline,
+                            )
+                        } else {
+                            (Vec::new(), false)
+                        };
+                        RawSolveResult::AnalysisOk {
+                            outcome: solved.outcome,
+                            underconstrained,
+                            minimal_conflict_indices: conflict,
+                            conflict_timed_out: timed_out,
+                        }
+                    }
+                    Err(err) => RawSolveResult::Failed(err),
+                }
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("COACH_SKETCH_THREAD_FAILED: failed to spawn solver thread: {e}"))?;
+
+    let remaining = pack.deadline.saturating_duration_since(Instant::now());
+    rx.recv_timeout(remaining).map_err(|_| {
+        format!(
+            "COACH_SKETCH_TIMEOUT: constraint solver exceeded wall-clock timeout ({timeout_ms} ms); split or simplify the sketch"
+        )
+    })
+}
+
+fn parse_timeout_ms(root: &Map<String, Value>) -> Result<Duration, String> {
+    let Some(opts) = root.get("options").and_then(Value::as_object) else {
+        return Ok(Duration::from_millis(DEFAULT_SOLVE_TIMEOUT_MS));
+    };
+    let Some(ms) = opt_u32(opts, "timeoutMs", "options")? else {
+        return Ok(Duration::from_millis(DEFAULT_SOLVE_TIMEOUT_MS));
+    };
+    if ms == 0 {
+        return Err("options.timeoutMs must be >= 1".to_owned());
+    }
+    Ok(Duration::from_millis((ms as u64).min(MAX_SOLVE_TIMEOUT_MS)))
+}
+
 /// Solve a declarative 2D geometric constraint sketch specification and return
 /// solved coordinates, ready-to-draw primitives, and DOF diagnostics as JSON.
 pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
@@ -621,6 +946,7 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
         .ok_or_else(|| "InvalidArgs: sketch spec must be a JSON object".to_owned())?;
 
     let config = parse_solver_config(root)?;
+    let timeout = parse_timeout_ms(root)?;
     let mut builder = SketchBuilder::new();
 
     if let Some(pts) = opt_array(root, "points")? {
@@ -638,23 +964,55 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
     if let Some(constraints) = opt_array(root, "constraints")? {
         builder.parse_constraints(constraints)?;
     }
+    if builder.initial_guesses.len() > MAX_SKETCH_VARIABLES {
+        return Err(format!(
+            "COACH_SKETCH_TOO_LARGE: sketch has {} variables (max {MAX_SKETCH_VARIABLES}); split into smaller sub-sketches",
+            builder.initial_guesses.len()
+        ));
+    }
+    if builder.requests.len() > MAX_SKETCH_CONSTRAINTS {
+        return Err(format!(
+            "COACH_SKETCH_TOO_LARGE: sketch has {} constraints (max {MAX_SKETCH_CONSTRAINTS}); split into smaller sub-sketches",
+            builder.requests.len()
+        ));
+    }
 
-    let initial_guesses = builder.initial_guesses.clone();
-    match solve_analysis(&builder.requests, initial_guesses, config) {
-        Ok(solved) => {
-            let underconstrained: Vec<Id> =
-                if builder.requests.is_empty() && !builder.initial_guesses.is_empty() {
-                    builder.initial_guesses.iter().map(|(id, _)| *id).collect()
-                } else {
-                    solved.analysis.underconstrained().to_vec()
-                };
-            Ok(build_solve_response(
-                &builder,
-                &solved.outcome,
-                &underconstrained,
-            ))
+    let skip_analysis = builder.initial_guesses.len() > DENSE_DOF_ANALYSIS_MAX_VARS;
+    let deadline = Instant::now() + timeout;
+    let pack = SolveRequestPack {
+        requests: builder.requests.clone(),
+        initial_guesses: builder.initial_guesses.clone(),
+        config,
+        skip_analysis,
+        deadline,
+    };
+    match run_solver_with_timeout(pack, timeout)? {
+        RawSolveResult::AnalysisOk {
+            outcome,
+            underconstrained,
+            minimal_conflict_indices,
+            conflict_timed_out,
+        } => {
+            let ctx = SolveDiagCtx {
+                analysis_skipped: false,
+                minimal_conflict_indices: &minimal_conflict_indices,
+                conflict_timed_out,
+            };
+            Ok(build_solve_response(&builder, &outcome, &underconstrained, &ctx))
         }
-        Err(failure) => Ok(build_failure_response(&builder, &failure)),
+        RawSolveResult::SolveOnlyOk {
+            outcome,
+            minimal_conflict_indices,
+            conflict_timed_out,
+        } => {
+            let ctx = SolveDiagCtx {
+                analysis_skipped: true,
+                minimal_conflict_indices: &minimal_conflict_indices,
+                conflict_timed_out,
+            };
+            Ok(build_solve_response(&builder, &outcome, &[], &ctx))
+        }
+        RawSolveResult::Failed(failure) => Ok(build_failure_response(&builder, &failure)),
     }
 }
 
@@ -722,19 +1080,92 @@ fn parse_solver_config(root: &Map<String, Value>) -> Result<Config, String> {
     Ok(cfg)
 }
 
+struct SolveDiagCtx<'a> {
+    analysis_skipped: bool,
+    minimal_conflict_indices: &'a [usize],
+    conflict_timed_out: bool,
+}
+
+fn constraint_meta_json(meta: &[ConstraintMeta], idx: usize) -> Value {
+    match meta.get(idx) {
+        Some(m) => json!({
+            "index": m.index,
+            "kind": m.kind,
+            "label": m.label,
+        }),
+        None => json!({ "index": idx, "kind": "unknown", "label": Value::Null }),
+    }
+}
+
 fn build_solve_response(
     builder: &SketchBuilder,
     outcome: &SolveOutcome,
     underconstrained_ids: &[Id],
+    diag: &SolveDiagCtx<'_>,
 ) -> Value {
+    let analysis_skipped = diag.analysis_skipped;
     let values = outcome.final_values();
+    if let Err(err) = validate_non_finite_values(builder, values) {
+        return json!({
+            "ok": false,
+            "converged": false,
+            "error": err,
+            "iterations": outcome.iterations(),
+            "priority_solved": outcome.priority_solved(),
+            "primitives": [],
+            "dof": {
+                "status": "failed",
+                "fully_constrained": false,
+                "analysis_skipped": analysis_skipped,
+                "underconstrained_count": 0,
+                "underconstrained_vars": [],
+                "unsatisfied_constraints": [],
+                "minimal_conflict_set": [],
+                "conflict_timed_out": diag.conflict_timed_out,
+                "warnings": [{ "message": err }],
+            }
+        });
+    }
+    let arc_issues = validate_arc_solutions(builder, values, 1e-4);
     let geom = build_geometry_payload(builder, values);
     let underconstrained_vars = build_underconstrained(underconstrained_ids, &builder.var_names);
     let unsatisfied_constraints = build_unsatisfied(outcome.unsatisfied(), &builder.meta);
-    let warnings = build_warnings(outcome.warnings(), &builder.meta);
+    let mut warnings = build_warnings(outcome.warnings(), &builder.meta);
+    for msg in &arc_issues {
+        warnings.push(json!({ "code": "ARC_GEOMETRY_INVALID", "message": msg }));
+    }
     let converged = outcome.converged();
-    let ok = converged && unsatisfied_constraints.is_empty();
-    let fully_constrained = ok && underconstrained_vars.is_empty();
+    let ok = converged && unsatisfied_constraints.is_empty() && arc_issues.is_empty();
+    let minimal_conflict_set: Vec<Value> = diag
+        .minimal_conflict_indices
+        .iter()
+        .map(|&idx| constraint_meta_json(&builder.meta, idx))
+        .collect();
+    let dm = compute_dm_decomposition(&builder.requests, &builder.initial_guesses);
+    let redundant_possible = dm.has_structural_overconstraint();
+    let dm_json = dm.to_json(
+        |idx| constraint_meta_json(&builder.meta, idx),
+        &builder.var_names,
+    );
+    let status = if !ok {
+        if !unsatisfied_constraints.is_empty() {
+            "conflicting"
+        } else {
+            "failed"
+        }
+    } else if redundant_possible && !underconstrained_vars.is_empty() {
+        "mixed_over_and_under"
+    } else if !underconstrained_vars.is_empty() {
+        "underconstrained"
+    } else if redundant_possible {
+        "redundant"
+    } else if analysis_skipped {
+        "solved_no_dof_analysis"
+    } else {
+        "fully_constrained"
+    };
+    let fully_constrained =
+        ok && !analysis_skipped && underconstrained_vars.is_empty() && !redundant_possible;
 
     json!({
         "ok": ok,
@@ -747,10 +1178,16 @@ fn build_solve_response(
         "arcs": geom.arcs,
         "primitives": geom.primitives,
         "dof": {
+            "status": status,
             "fully_constrained": fully_constrained,
+            "analysis_skipped": analysis_skipped,
+            "redundant_possible": redundant_possible,
             "underconstrained_count": underconstrained_vars.len(),
             "underconstrained_vars": underconstrained_vars,
             "unsatisfied_constraints": unsatisfied_constraints,
+            "minimal_conflict_set": minimal_conflict_set,
+            "conflict_timed_out": diag.conflict_timed_out,
+            "dm": dm_json,
             "warnings": warnings,
         }
     })
@@ -885,6 +1322,7 @@ fn build_arcs_json(arcs: &[ArcDef], values: &[f64], primitives: &mut Vec<Value>)
                 .atan2(end[0] - center[0])
                 .to_degrees(),
         );
+        let sweep_ccw_deg = clean_f64((end_deg - start_deg).rem_euclid(360.0));
 
         out.insert(
             a.id.clone(),
@@ -895,6 +1333,7 @@ fn build_arcs_json(arcs: &[ArcDef], values: &[f64], primitives: &mut Vec<Value>)
                 "radius": radius,
                 "start_deg": start_deg,
                 "end_deg": end_deg,
+                "sweep_ccw_deg": sweep_ccw_deg,
             }),
         );
         let mut prim = Map::new();

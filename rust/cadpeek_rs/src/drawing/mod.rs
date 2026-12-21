@@ -105,10 +105,18 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),
         "dimension_styles_created":drawing.dimension_styles.len(),"layouts_created":drawing.layouts.len(),
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
-        "layers_created":drawing.layers.len(), "readback_verified":true
+        "layers_created":drawing.layers.len()
     });
     let (doc, batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
     let dwg = format == "dwg";
+    let write_diagnostics: Vec<String> = if dwg {
+        acadrust::DwgWriter::write_diagnostics(&doc)
+            .into_iter()
+            .map(|d| format!("{d:?}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let version = crate::writeback::publish_document_checked(
         target,
         dwg,
@@ -117,7 +125,19 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         &doc,
         |read| validation::verify(&doc, read),
     )?;
+    let ext_min = doc.header.model_space_extents_min;
+    let ext_max = doc.header.model_space_extents_max;
+    result["readback_verified"] = json!(true);
     result["snapshot_version"] = json!(version);
+    result["bbox"] = json!({
+        "xmin": ext_min.x,
+        "ymin": ext_min.y,
+        "xmax": ext_max.x,
+        "ymax": ext_max.y,
+        "width": ext_max.x - ext_min.x,
+        "height": ext_max.y - ext_min.y,
+    });
+    result["write_diagnostics"] = json!(write_diagnostics);
     let entities = batch.entities(&doc);
     result["entities_created"] = json!(entities.as_array().map_or(0, Vec::len));
     result["entities"] = entities;

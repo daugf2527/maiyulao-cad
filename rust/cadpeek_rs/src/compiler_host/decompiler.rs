@@ -1,29 +1,108 @@
 //! In-process CAD decompiler: projects a live `CadDocument` into a clean
-//! `{ snapshot_version, units, layers, blocks, entities, code }` payload where `code`
-//! is an executable `new cad.Drawing(...)` JavaScript skeleton for round-trip editing.
+//! `{ snapshot_version, units, layers, blocks, entities, code, structure, loss_report }` payload
+//! where `code` is an executable `new cad.Drawing(...)` JavaScript skeleton for round-trip editing.
 
 use crate::scene_ir::NormalizedScene;
 use acadrust::{CadDocument, EntityType};
+use petgraph::unionfind::UnionFind;
+use rstar::primitives::GeomWithData;
+use rstar::RTree;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
-fn fmt_num(v: f64) -> String {
+const MAX_EMITTED_LAYERS: usize = 1024;
+const MAX_EMITTED_BLOCKS: usize = 1024;
+const MAX_EMITTED_ENTITIES: usize = 50_000;
+const MIN_WRITER_SCALE: f64 = 1e-12;
+
+/// Options controlling how much payload `decompile_document_with_opts` returns into JS heap.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DecompileOpts {
+    pub(super) include_hidden: bool,
+    pub(super) include_entities: bool,
+    pub(super) include_code: bool,
+}
+
+impl Default for DecompileOpts {
+    fn default() -> Self {
+        Self {
+            include_hidden: false,
+            include_entities: true,
+            include_code: true,
+        }
+    }
+}
+
+struct EmitTarget<'a> {
+    entities_json: &'a mut Option<Vec<Value>>,
+    code: &'a mut String,
+}
+
+struct EntityMeta<'a> {
+    handle: &'a str,
+    raw_layer: &'a str,
+}
+
+struct EmitCtx {
+    layer_map: HashMap<String, String>,
+    block_map: HashMap<String, String>,
+    emitted_blocks: HashSet<String>,
+    skipped_by_type: BTreeMap<String, usize>,
+    skipped_count: usize,
+    emitted_count: usize,
+}
+
+impl EmitCtx {
+    fn skip(&mut self, reason: &str) {
+        *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
+        self.skipped_count += 1;
+    }
+
+    fn safe_layer(&self, raw: &str) -> String {
+        self.layer_map
+            .get(&raw.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| "0".to_owned())
+    }
+}
+
+fn quantize_for_fmt(v: f64) -> Option<f64> {
     if !v.is_finite() {
+        return None;
+    }
+    let abs = v.abs();
+    if abs < 1e-9 {
+        return Some(0.0);
+    }
+    let scale = if abs >= 1e5 { 1_000_000_000.0 } else { 1_000_000.0 };
+    let r = (v * scale).round() / scale;
+    if !r.is_finite() {
+        return None;
+    }
+    Some(if r.abs() < 1e-9 { 0.0 } else { r })
+}
+
+fn fmt_num(v: f64) -> String {
+    let Some(r) = quantize_for_fmt(v) else {
+        return "0".to_owned();
+    };
+    if r == 0.0 {
         return "0".to_owned();
     }
-    let r = (v * 1_000_000.0).round() / 1_000_000.0;
-    let r = if r.abs() < 1e-9 { 0.0 } else { r };
-    if (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
-        format!("{}", r.round() as i64)
+    if r.abs() < 1e5 && (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
+        return format!("{}", r.round() as i64);
+    }
+    let s = if r.abs() >= 1e5 {
+        format!("{r:.9}")
     } else {
-        let s = format!("{r:.6}");
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" || trimmed.is_empty() {
-            "0".to_owned()
-        } else {
-            trimmed.to_owned()
-        }
+        format!("{r:.6}")
+    };
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -31,75 +110,187 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn decompile_curve_entity(
+fn is_forbidden_cad_char(c: char) -> bool {
+    c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
+}
+
+fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if is_forbidden_cad_char(c) { '_' } else { c })
+        .collect();
+    let mut base = if cleaned.is_empty() {
+        fallback_prefix.to_owned()
+    } else {
+        cleaned
+    };
+    while base.encode_utf16().count() > 240 {
+        base.pop();
+    }
+    if base.is_empty() {
+        base = fallback_prefix.to_owned();
+    }
+    let base_trimmed = base.trim().to_owned();
+    if !base_trimmed.is_empty() {
+        base = base_trimmed;
+    }
+    let mut candidate = base.clone();
+    let mut n = 2usize;
+    while !used_lower.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("{base}_{n}");
+        n += 1;
+    }
+    candidate
+}
+
+fn sanitize_single_line_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .replace('\r', "")
+        .replace('\n', " ")
+        .replace('\t', " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.is_empty() || cleaned.trim().is_empty() || cleaned.encode_utf16().count() > 255 {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn sanitize_mtext_value(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect();
+    if cleaned.trim().is_empty() || cleaned.encode_utf16().count() > 16_384 {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn normalize_polyline(
+    pts: &[[f64; 2]],
+    bulges: &[f64],
+    closed: bool,
+) -> Option<(Vec<[f64; 2]>, Vec<f64>, bool)> {
+    let mut out_pts: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    let mut out_b: Vec<f64> = Vec::with_capacity(pts.len());
+    for (i, &p) in pts.iter().enumerate() {
+        let (Some(qx), Some(qy)) = (quantize_for_fmt(p[0]), quantize_for_fmt(p[1])) else {
+            return None;
+        };
+        let qpt = [qx, qy];
+        let Some(qb) = quantize_for_fmt(bulges.get(i).copied().unwrap_or(0.0)) else {
+            return None;
+        };
+        if out_pts.last() == Some(&qpt) {
+            if let Some(last_b) = out_b.last_mut() {
+                *last_b = qb;
+            }
+            continue;
+        }
+        out_pts.push(qpt);
+        out_b.push(qb);
+    }
+    if closed && out_pts.len() >= 2 && out_pts.first() == out_pts.last() {
+        out_pts.pop();
+        out_b.pop();
+    }
+    let two_vertex_loop =
+        out_pts.len() == 2 && (out_b[0] + out_b[1]).abs() > 1e-12;
+    if out_pts.len() < 2 || (closed && out_pts.len() == 2 && !two_vertex_loop) {
+        return None;
+    }
+    if !closed {
+        if let Some(last_b) = out_b.last_mut() {
+            *last_b = 0.0;
+        }
+    }
+    Some((out_pts, out_b, closed))
+}
+
+fn emit_curve_js(
     e: &EntityType,
-    handle: &str,
+    target: &str,
     layer: &str,
-    entities_json: &mut Vec<Value>,
     code: &mut String,
-) -> bool {
+) -> Result<bool, &'static str> {
     let layer_opt = format!("{{ layer: {} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "line",
-                "layer": layer,
-                "from": [l.start.x, l.start.y],
-                "to": [l.end.x, l.end.y],
-            }));
+            let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                quantize_for_fmt(l.start.x),
+                quantize_for_fmt(l.start.y),
+                quantize_for_fmt(l.end.x),
+                quantize_for_fmt(l.end.y),
+            ) else {
+                return Err("Line(degenerate)");
+            };
+            if x0 == x1 && y0 == y1 {
+                return Err("Line(degenerate)");
+            }
             let _ = writeln!(
                 code,
-                "d.line({}, {}, {}, {}, {});",
-                fmt_num(l.start.x),
-                fmt_num(l.start.y),
-                fmt_num(l.end.x),
-                fmt_num(l.end.y),
-                layer_opt
+                "{target}.line({}, {}, {}, {}, {layer_opt});",
+                fmt_num(x0),
+                fmt_num(y0),
+                fmt_num(x1),
+                fmt_num(y1)
             );
-            true
+            Ok(true)
         }
         EntityType::Circle(ci) => {
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "circle",
-                "layer": layer,
-                "center": [ci.center.x, ci.center.y],
-                "radius": ci.radius,
-            }));
+            let (Some(cx), Some(cy), Some(r)) = (
+                quantize_for_fmt(ci.center.x),
+                quantize_for_fmt(ci.center.y),
+                quantize_for_fmt(ci.radius),
+            ) else {
+                return Err("Circle(degenerate)");
+            };
+            if r <= 0.0 {
+                return Err("Circle(degenerate)");
+            }
             let _ = writeln!(
                 code,
-                "d.circle({}, {}, {}, {});",
-                fmt_num(ci.center.x),
-                fmt_num(ci.center.y),
-                fmt_num(ci.radius),
-                layer_opt
+                "{target}.circle({}, {}, {}, {layer_opt});",
+                fmt_num(cx),
+                fmt_num(cy),
+                fmt_num(r)
             );
-            true
+            Ok(true)
         }
         EntityType::Arc(ar) => {
-            let sdeg = ar.start_angle.to_degrees();
-            let edeg = ar.end_angle.to_degrees();
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "arc",
-                "layer": layer,
-                "center": [ar.center.x, ar.center.y],
-                "radius": ar.radius,
-                "start_deg": sdeg,
-                "end_deg": edeg,
-            }));
+            let (Some(cx), Some(cy), Some(r)) = (
+                quantize_for_fmt(ar.center.x),
+                quantize_for_fmt(ar.center.y),
+                quantize_for_fmt(ar.radius),
+            ) else {
+                return Err("Arc(degenerate)");
+            };
+            if r <= 0.0 || !ar.start_angle.is_finite() || !ar.end_angle.is_finite() {
+                return Err("Arc(degenerate)");
+            }
+            let (Some(sdeg), Some(edeg)) = (
+                quantize_for_fmt(ar.start_angle.to_degrees()),
+                quantize_for_fmt(ar.end_angle.to_degrees()),
+            ) else {
+                return Err("Arc(degenerate)");
+            };
+            if (edeg - sdeg).rem_euclid(360.0) <= 1e-6 {
+                return Err("Arc(degenerate)");
+            }
             let _ = writeln!(
                 code,
-                "d.arc({}, {}, {}, {}, {}, {});",
-                fmt_num(ar.center.x),
-                fmt_num(ar.center.y),
-                fmt_num(ar.radius),
+                "{target}.arc({}, {}, {}, {}, {}, {layer_opt});",
+                fmt_num(cx),
+                fmt_num(cy),
+                fmt_num(r),
                 fmt_num(sdeg),
-                fmt_num(edeg),
-                layer_opt
+                fmt_num(edeg)
             );
-            true
+            Ok(true)
         }
         EntityType::LwPolyline(lp) => {
             let pts: Vec<[f64; 2]> = lp
@@ -107,23 +298,280 @@ fn decompile_curve_entity(
                 .iter()
                 .map(|v| [v.location.x, v.location.y])
                 .collect();
-            entities_json.push(json!({
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let Some((npts, nbulges, closed)) = normalize_polyline(&pts, &bulges, lp.is_closed)
+            else {
+                return Err("LwPolyline(degenerate)");
+            };
+            let has_bulge = nbulges.iter().any(|b| b.abs() > 1e-12);
+            let pts_js: Vec<String> = npts
+                .iter()
+                .map(|p| format!("[{}, {}]", fmt_num(p[0]), fmt_num(p[1])))
+                .collect();
+            if has_bulge {
+                let bulges_js: Vec<String> = nbulges.iter().map(|b| fmt_num(*b)).collect();
+                let _ = writeln!(
+                    code,
+                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}, bulges: [{}] }});",
+                    pts_js.join(", "),
+                    js_str(layer),
+                    bulges_js.join(", ")
+                );
+            } else {
+                let _ = writeln!(
+                    code,
+                    "{target}.polyline([{}], {{ layer: {}, closed: {closed} }});",
+                    pts_js.join(", "),
+                    js_str(layer)
+                );
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
+    match e {
+        EntityType::Line(l) => Some(json!({
+            "handle": handle,
+            "type": "line",
+            "layer": layer,
+            "from": [l.start.x, l.start.y],
+            "to": [l.end.x, l.end.y],
+        })),
+        EntityType::Circle(ci) => Some(json!({
+            "handle": handle,
+            "type": "circle",
+            "layer": layer,
+            "center": [ci.center.x, ci.center.y],
+            "radius": ci.radius,
+        })),
+        EntityType::Arc(ar) => Some(json!({
+            "handle": handle,
+            "type": "arc",
+            "layer": layer,
+            "center": [ar.center.x, ar.center.y],
+            "radius": ar.radius,
+            "start_deg": ar.start_angle.to_degrees(),
+            "end_deg": ar.end_angle.to_degrees(),
+        })),
+        EntityType::LwPolyline(lp) => {
+            let pts: Vec<[f64; 2]> = lp
+                .vertices
+                .iter()
+                .map(|v| [v.location.x, v.location.y])
+                .collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let mut ent = json!({
                 "handle": handle,
                 "type": "polyline",
                 "layer": layer,
                 "points": pts,
                 "closed": lp.is_closed,
-            }));
-            let pts_js: Vec<String> = pts
-                .iter()
-                .map(|p| format!("[{}, {}]", fmt_num(p[0]), fmt_num(p[1])))
-                .collect();
+            });
+            if bulges.iter().any(|b| b.abs() > 1e-12) {
+                ent["bulges"] = json!(bulges);
+            }
+            Some(ent)
+        }
+        _ => None,
+    }
+}
+
+fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
+    match e {
+        EntityType::Text(t) => {
+            let (x, y) = crate::text_anchor_ocs(t);
+            if !x.is_finite() || !y.is_finite() || !t.height.is_finite() || t.height <= 0.0 {
+                return Err("Text(invalid)");
+            }
+            let Some(clean) = sanitize_single_line_text(&t.value) else {
+                return Err("Text(invalid_value)");
+            };
+            let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
             let _ = writeln!(
                 code,
-                "d.polyline([{}], {{ layer: {}, closed: {} }});",
-                pts_js.join(", "),
+                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {} }});",
+                fmt_num(x),
+                fmt_num(y),
+                js_str(&clean),
                 js_str(layer),
-                lp.is_closed
+                fmt_num(t.height),
+                fmt_num(rot)
+            );
+            Ok(true)
+        }
+        EntityType::MText(m) => {
+            let (x, y) = (m.insertion_point.x, m.insertion_point.y);
+            if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
+                return Err("MText(invalid)");
+            }
+            let Some(clean) = sanitize_mtext_value(&m.value) else {
+                return Err("MText(invalid_value)");
+            };
+            let w = if m.rectangle_width.is_finite() && m.rectangle_width > 0.0 {
+                m.rectangle_width
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                code,
+                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {} }});",
+                fmt_num(x),
+                fmt_num(y),
+                js_str(&clean),
+                js_str(layer),
+                fmt_num(m.height),
+                fmt_num(w)
+            );
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(super) fn decompile_dimension_entity(
+    d: &acadrust::entities::Dimension,
+    handle: &str,
+    layer: &str,
+    entities_json: &mut Vec<Value>,
+    code: &mut String,
+) -> bool {
+    match d {
+        acadrust::entities::Dimension::Linear(dl) => {
+            let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
+            let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
+                rot_deg.to_radians()
+            } else {
+                0.0
+            };
+            let (ux, uy) = (theta.cos(), theta.sin());
+            let (dx, dy) = (dl.second_point.x - dl.first_point.x, dl.second_point.y - dl.first_point.y);
+            let span = dx.hypot(dy);
+            let proj = dx * ux + dy * uy;
+            let (nx, ny) = (-uy, ux);
+            let sep = (dl.definition_point.x - dl.second_point.x) * nx
+                + (dl.definition_point.y - dl.second_point.y) * ny;
+            entities_json.push(json!({
+                "handle": handle,
+                "type": "dimension",
+                "subtype": "linear",
+                "layer": layer,
+                "from": [dl.first_point.x, dl.first_point.y],
+                "to": [dl.second_point.x, dl.second_point.y],
+                "rotation_deg": rot_deg,
+                "dim_line_point": [dl.definition_point.x, dl.definition_point.y],
+            }));
+            if !span.is_finite()
+                || !proj.is_finite()
+                || proj.abs() <= 1e-6 * span.max(1.0)
+                || !sep.is_finite()
+                || sep.abs() <= 1e-6
+            {
+                return false;
+            }
+            let _ = writeln!(
+                code,
+                "d.raw({{ type: \"dimension\", mode: \"linear\", layer: {}, from: [{}, {}], to: [{}, {}], rotation_deg: {}, dim_line_point: [{}, {}] }});",
+                js_str(layer),
+                fmt_num(dl.first_point.x),
+                fmt_num(dl.first_point.y),
+                fmt_num(dl.second_point.x),
+                fmt_num(dl.second_point.y),
+                fmt_num(rot_deg),
+                fmt_num(dl.definition_point.x),
+                fmt_num(dl.definition_point.y),
+            );
+            true
+        }
+        acadrust::entities::Dimension::Aligned(da) => {
+            let (dx, dy) = (da.second_point.x - da.first_point.x, da.second_point.y - da.first_point.y);
+            let len = dx.hypot(dy);
+            entities_json.push(json!({
+                "handle": handle,
+                "type": "dimension",
+                "subtype": "aligned",
+                "layer": layer,
+                "from": [da.first_point.x, da.first_point.y],
+                "to": [da.second_point.x, da.second_point.y],
+                "dim_line_point": [da.definition_point.x, da.definition_point.y],
+            }));
+            if !len.is_finite() || len <= 1e-9 {
+                return false;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let (px, py) = (da.definition_point.x - da.second_point.x, da.definition_point.y - da.second_point.y);
+            let perp = (px - (px * ux + py * uy) * ux).hypot(py - (px * ux + py * uy) * uy);
+            if !perp.is_finite() || perp <= 1e-6 {
+                return false;
+            }
+            let _ = writeln!(
+                code,
+                "d.raw({{ type: \"dimension\", mode: \"aligned\", layer: {}, from: [{}, {}], to: [{}, {}], dim_line_point: [{}, {}] }});",
+                js_str(layer),
+                fmt_num(da.first_point.x),
+                fmt_num(da.first_point.y),
+                fmt_num(da.second_point.x),
+                fmt_num(da.second_point.y),
+                fmt_num(da.definition_point.x),
+                fmt_num(da.definition_point.y),
+            );
+            true
+        }
+        acadrust::entities::Dimension::Radius(dr) => {
+            let center = dr.angle_vertex;
+            let on_arc = dr.definition_point;
+            let offset = dr.leader_length.max(0.0);
+            entities_json.push(json!({
+                "handle": handle,
+                "type": "dimension",
+                "subtype": "radius",
+                "layer": layer,
+                "from": [center.x, center.y],
+                "to": [on_arc.x, on_arc.y],
+                "offset": offset,
+            }));
+            if (on_arc.x - center.x).hypot(on_arc.y - center.y) <= 1e-9 {
+                return false;
+            }
+            let _ = writeln!(
+                code,
+                "d.raw({{ type: \"dimension\", mode: \"radius\", layer: {}, from: [{}, {}], to: [{}, {}], offset: {} }});",
+                js_str(layer),
+                fmt_num(center.x),
+                fmt_num(center.y),
+                fmt_num(on_arc.x),
+                fmt_num(on_arc.y),
+                fmt_num(offset),
+            );
+            true
+        }
+        acadrust::entities::Dimension::Diameter(dd) => {
+            let center = dd.center();
+            let chord_pt = dd.angle_vertex;
+            let offset = dd.leader_length.max(0.0);
+            entities_json.push(json!({
+                "handle": handle,
+                "type": "dimension",
+                "subtype": "diameter",
+                "layer": layer,
+                "from": [center.x, center.y],
+                "to": [chord_pt.x, chord_pt.y],
+                "offset": offset,
+            }));
+            if (chord_pt.x - center.x).hypot(chord_pt.y - center.y) <= 1e-9 {
+                return false;
+            }
+            let _ = writeln!(
+                code,
+                "d.raw({{ type: \"dimension\", mode: \"diameter\", layer: {}, from: [{}, {}], to: [{}, {}], offset: {} }});",
+                js_str(layer),
+                fmt_num(center.x),
+                fmt_num(center.y),
+                fmt_num(chord_pt.x),
+                fmt_num(chord_pt.y),
+                fmt_num(offset),
             );
             true
         }
@@ -131,125 +579,476 @@ fn decompile_curve_entity(
     }
 }
 
-fn decompile_annotation_or_insert(
-    e: &EntityType,
-    handle: &str,
-    layer: &str,
-    entities_json: &mut Vec<Value>,
-    code: &mut String,
-) {
-    match e {
-        EntityType::Text(t) => {
-            let (x, y) = crate::text_anchor_ocs(t);
-            let rot = t.rotation.to_degrees();
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "text",
-                "layer": layer,
-                "at": [x, y],
-                "value": t.value,
-                "height": t.height,
-                "rotation_deg": rot,
-            }));
-            let _ = writeln!(
-                code,
-                "d.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {} }});",
-                fmt_num(x),
-                fmt_num(y),
-                js_str(&t.value),
-                js_str(layer),
-                fmt_num(t.height),
-                fmt_num(rot)
-            );
+fn entity_type_label(e: &EntityType) -> String {
+    format!("{e:?}")
+        .split('(')
+        .next()
+        .unwrap_or("Unknown")
+        .to_owned()
+}
+
+fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &str) -> Vec<&'a EntityType> {
+    let target_block = doc
+        .objects
+        .values()
+        .find_map(|obj| match obj {
+            acadrust::objects::ObjectType::Layout(l)
+                if l.name.eq_ignore_ascii_case(layout_name) =>
+            {
+                Some(l.block_record)
+            }
+            _ => None,
+        })
+        .and_then(|h| doc.block_records.iter().find(|b| b.handle == h))
+        .or_else(|| doc.block_records.iter().find(|b| b.is_model_space()));
+    let Some(br) = target_block else {
+        return Vec::new();
+    };
+    br.entity_handles
+        .iter()
+        .filter_map(|&h| doc.get_entity(h))
+        .collect()
+}
+
+fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>) {
+    let mut layers_json = Vec::new();
+    let mut layer_map: HashMap<String, String> = HashMap::new();
+    let mut used_lower: HashSet<String> = HashSet::new();
+    used_lower.insert("0".to_owned());
+    layer_map.insert("0".to_owned(), "0".to_owned());
+    let mut emitted_layers = 0usize;
+
+    for ly in doc.layers.iter() {
+        let raw_idx = ly.color.index().unwrap_or(7);
+        let color = if (1..=255).contains(&raw_idx) { raw_idx as u8 } else { 7 };
+        let is_hidden = scene.is_layer_hidden(&ly.name);
+        let key = ly.name.to_ascii_lowercase();
+        let safe = if key == "0" {
+            "0".to_owned()
+        } else if emitted_layers < MAX_EMITTED_LAYERS {
+            emitted_layers += 1;
+            let s = sanitize_cad_name(&ly.name, &mut used_lower, "LAYER");
+            layer_map.insert(key, s.clone());
+            s
+        } else {
+            layer_map.insert(key, "0".to_owned());
+            "0".to_owned()
+        };
+        let mut entry = json!({
+            "name": ly.name,
+            "color": color,
+            "linetype": ly.line_type,
+            "line_weight": format!("{:?}", ly.line_weight),
+            "plot": ly.is_plottable,
+            "frozen": ly.is_frozen(),
+            "off": ly.is_off(),
+            "hidden": is_hidden,
+        });
+        if safe != ly.name {
+            entry["emitted_name"] = json!(safe);
         }
-        EntityType::MText(m) => {
-            let rot = m.rotation.to_degrees();
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "mtext",
-                "layer": layer,
-                "at": [m.insertion_point.x, m.insertion_point.y],
-                "value": m.value,
-                "height": m.height,
-                "width": m.rectangle_width,
-                "rotation_deg": rot,
-            }));
-            let _ = writeln!(
-                code,
-                "d.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {} }});",
-                fmt_num(m.insertion_point.x),
-                fmt_num(m.insertion_point.y),
-                js_str(&m.value),
-                js_str(layer),
-                fmt_num(m.height),
-                fmt_num(m.rectangle_width)
-            );
+        layers_json.push(entry);
+        if include_code && safe != "0" && !ly.name.eq_ignore_ascii_case("0") {
+            let _ = writeln!(code, "d.layer({}, {{ color: {color} }});", js_str(&safe));
         }
-        EntityType::Dimension(d) => {
-            if let acadrust::entities::Dimension::Linear(dl) = d.as_ref() {
-                let axis = if (dl.rotation.to_degrees().rem_euclid(180.0) - 90.0).abs() < 45.0 {
-                    "y"
-                } else {
-                    "x"
-                };
-                let offset = if axis == "x" {
-                    dl.definition_point.y - dl.second_point.y
-                } else {
-                    dl.definition_point.x - dl.second_point.x
-                };
-                entities_json.push(json!({
-                    "handle": handle,
-                    "type": "dimension",
-                    "layer": layer,
-                    "from": [dl.first_point.x, dl.first_point.y],
-                    "to": [dl.second_point.x, dl.second_point.y],
-                    "axis": axis,
-                    "offset": offset,
-                }));
-                let _ = writeln!(
-                    code,
-                    "d.linearDim([{}, {}], [{}, {}], {{ layer: {}, axis: {}, offset: {} }});",
-                    fmt_num(dl.first_point.x),
-                    fmt_num(dl.first_point.y),
-                    fmt_num(dl.second_point.x),
-                    fmt_num(dl.second_point.y),
-                    js_str(layer),
-                    js_str(axis),
-                    fmt_num(offset)
-                );
+    }
+    (layers_json, layer_map)
+}
+
+fn emit_referenced_blocks(
+    doc: &CadDocument,
+    entities: &[&EntityType],
+    ctx: &mut EmitCtx,
+    code: Option<&mut String>,
+) -> Vec<Value> {
+    let mut code = code;
+    let mut referenced: HashSet<String> = HashSet::new();
+    for e in entities {
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            referenced.insert(ins.block_name.to_ascii_lowercase());
+        }
+    }
+    let mut blocks_json = Vec::new();
+    let mut used_lower: HashSet<String> = HashSet::new();
+    for br in doc.block_records.iter() {
+        if br.is_model_space() || br.is_paper_space() || br.entity_handles.is_empty() {
+            continue;
+        }
+        if !br.name.starts_with('*') {
+            blocks_json.push(json!({
+                "name": br.name,
+                "entity_count": br.entity_handles.len(),
+            }));
+        }
+        let key = br.name.to_ascii_lowercase();
+        if !referenced.contains(&key) || ctx.emitted_blocks.len() >= MAX_EMITTED_BLOCKS {
+            continue;
+        }
+        let mut body = String::new();
+        let mut count = 0usize;
+        for &h in &br.entity_handles {
+            let Some(ent) = doc.get_entity(h) else { continue };
+            let layer = ctx.safe_layer(&ent.common().layer);
+            let emitted = emit_curve_js(ent, "b", &layer, &mut body).unwrap_or(false)
+                || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            if emitted {
+                count += 1;
             }
         }
-        other => {
-            if let Some(ins) = cad_kernel::as_insert(other) {
-                let mut attrs: BTreeMap<String, String> = BTreeMap::new();
-                for a in &ins.attributes {
-                    if !a.tag.is_empty() {
-                        attrs.insert(a.tag.clone(), a.value.clone());
+        if count == 0 {
+            continue;
+        }
+        let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
+        ctx.block_map.insert(key, safe.clone());
+        ctx.emitted_blocks.insert(safe.clone());
+        if let Some(out) = code.as_deref_mut() {
+            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}});", js_str(&safe));
+        }
+    }
+    blocks_json
+}
+
+fn emit_single_entity(
+    e: &EntityType,
+    scene: &NormalizedScene,
+    ctx: &mut EmitCtx,
+    target: &mut EmitTarget<'_>,
+) {
+    let entities_json = &mut *target.entities_json;
+    let code = &mut *target.code;
+    let c = e.common();
+    let handle = format!("{:X}", c.handle.value());
+    let raw_layer = scene.layers.canonical_name(&c.layer);
+    let safe_layer = ctx.safe_layer(raw_layer);
+    if ctx.emitted_count >= MAX_EMITTED_ENTITIES {
+        ctx.skip("entity_cap_exceeded");
+        return;
+    }
+
+    if let Some(j) = curve_to_json(e, &handle, raw_layer) {
+        if let Some(list) = entities_json.as_mut() {
+            list.push(j);
+        }
+        match emit_curve_js(e, "d", &safe_layer, code) {
+            Ok(true) => ctx.emitted_count += 1,
+            Ok(false) => ctx.skip(&entity_type_label(e)),
+            Err(reason) => ctx.skip(reason),
+        }
+        return;
+    }
+
+    match e {
+        EntityType::Text(t) => {
+            if let Some(list) = entities_json.as_mut() {
+                let (x, y) = crate::text_anchor_ocs(t);
+                list.push(json!({
+                    "handle": handle, "type": "text", "layer": raw_layer,
+                    "at": [x, y], "value": t.value, "height": t.height,
+                    "rotation_deg": t.rotation.to_degrees(),
+                }));
+            }
+            match emit_text_js(e, "d", &safe_layer, code) {
+                Ok(true) => ctx.emitted_count += 1,
+                _ => ctx.skip("Text(invalid)"),
+            }
+        }
+        EntityType::MText(m) => {
+            if let Some(list) = entities_json.as_mut() {
+                list.push(json!({
+                    "handle": handle, "type": "mtext", "layer": raw_layer,
+                    "at": [m.insertion_point.x, m.insertion_point.y],
+                    "value": m.value, "height": m.height, "width": m.rectangle_width,
+                    "rotation_deg": m.rotation.to_degrees(),
+                }));
+            }
+            match emit_text_js(e, "d", &safe_layer, code) {
+                Ok(true) => ctx.emitted_count += 1,
+                _ => ctx.skip("MText(invalid)"),
+            }
+        }
+        EntityType::Dimension(d) => {
+            let mut tmp = Vec::new();
+            let ok = decompile_dimension_entity(d.as_ref(), &handle, &safe_layer, &mut tmp, code);
+            if let Some(list) = entities_json.as_mut() {
+                list.extend(tmp);
+            }
+            if ok {
+                ctx.emitted_count += 1;
+            } else {
+                ctx.skip("Dimension(unsupported)");
+            }
+        }
+        other => emit_insert_or_skip(
+            other,
+            &EntityMeta {
+                handle: &handle,
+                raw_layer,
+            },
+            ctx,
+            target,
+        ),
+    }
+}
+
+fn emit_insert_or_skip(
+    e: &EntityType,
+    meta: &EntityMeta<'_>,
+    ctx: &mut EmitCtx,
+    target: &mut EmitTarget<'_>,
+) {
+    let (handle, raw_layer) = (meta.handle, meta.raw_layer);
+    let entities_json = &mut *target.entities_json;
+    let code = &mut *target.code;
+    let Some(ins) = cad_kernel::as_insert(e) else {
+        ctx.skip(&entity_type_label(e));
+        return;
+    };
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    for a in &ins.attributes {
+        if !a.tag.is_empty() {
+            attrs.insert(a.tag.clone(), a.value.clone());
+        }
+    }
+    let (sx, sy) = (ins.x_scale(), ins.y_scale());
+    if let Some(list) = entities_json.as_mut() {
+        list.push(json!({
+            "handle": handle, "type": "insert", "layer": raw_layer,
+            "block": ins.block_name,
+            "at": [ins.insert_point.x, ins.insert_point.y],
+            "rotation_deg": ins.rotation.to_degrees(),
+            "scale_x": sx, "scale_y": sy, "attributes": attrs,
+        }));
+    }
+    let Some(safe_blk) = ctx.block_map.get(&ins.block_name.to_ascii_lowercase()) else {
+        ctx.skip("Insert(unresolved_block)");
+        return;
+    };
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || sx.abs() < MIN_WRITER_SCALE
+        || sy.abs() < MIN_WRITER_SCALE
+        || !ins.insert_point.x.is_finite()
+        || !ins.insert_point.y.is_finite()
+    {
+        ctx.skip("Insert(invalid_transform)");
+        return;
+    }
+    let safe_layer = ctx.safe_layer(raw_layer);
+    let _ = writeln!(
+        code,
+        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {} }});",
+        js_str(safe_blk),
+        fmt_num(ins.insert_point.x),
+        fmt_num(ins.insert_point.y),
+        js_str(&safe_layer),
+        fmt_num(ins.rotation.to_degrees()),
+        fmt_num(sx),
+        fmt_num(sy),
+    );
+    ctx.emitted_count += 1;
+}
+
+/// O(n log n) spatial point clustering using `rstar::RTree` and `petgraph::unionfind::UnionFind`.
+fn cluster_points_rtree(points: &[[f64; 2]], tol: f64) -> Vec<Vec<usize>> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let items: Vec<GeomWithData<[f64; 2], usize>> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| GeomWithData::new(p, i))
+        .collect();
+    let tree = RTree::bulk_load(items);
+    let mut uf = UnionFind::new(n);
+    let tol_sq = tol * tol;
+    for (i, &pt) in points.iter().enumerate() {
+        for nbr in tree.locate_within_distance(pt, tol_sq) {
+            uf.union(i, nbr.data);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let root = uf.find(i);
+        groups.entry(root).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
+/// O(n log n) circle pattern inference (sort-by-radius equal-radius grouping + R-tree concentricity).
+fn infer_circle_patterns(
+    circles: &[(String, [f64; 2], f64)],
+    tol: f64,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut order: Vec<usize> = (0..circles.len()).collect();
+    order.sort_by(|&a, &b| circles[a].2.total_cmp(&circles[b].2));
+
+    let mut equal_radius_groups: Vec<Value> = Vec::new();
+    let mut polar_patterns: Vec<Value> = Vec::new();
+    let mut start = 0usize;
+    while start < order.len() {
+        let r0 = circles[order[start]].2;
+        let mut end = start + 1;
+        while end < order.len() && (circles[order[end]].2 - r0).abs() <= tol.max(1e-5 * r0) {
+            end += 1;
+        }
+        let grp = &order[start..end];
+        if grp.len() >= 2 {
+            let handles: Vec<&str> = grp.iter().map(|&i| circles[i].0.as_str()).collect();
+            equal_radius_groups.push(json!({ "radius": r0, "handles": handles }));
+        }
+        if grp.len() >= 3 {
+            let cx = grp.iter().map(|&i| circles[i].1[0]).sum::<f64>() / (grp.len() as f64);
+            let cy = grp.iter().map(|&i| circles[i].1[1]).sum::<f64>() / (grp.len() as f64);
+            let dists: Vec<f64> = grp
+                .iter()
+                .map(|&i| (circles[i].1[0] - cx).hypot(circles[i].1[1] - cy))
+                .collect();
+            let mean_d = dists.iter().sum::<f64>() / (dists.len() as f64);
+            if mean_d > tol && dists.iter().all(|&d| (d - mean_d).abs() <= tol.max(1e-4 * mean_d)) {
+                let mut angs: Vec<f64> = grp
+                    .iter()
+                    .map(|&i| (circles[i].1[1] - cy).atan2(circles[i].1[0] - cx).to_degrees().rem_euclid(360.0))
+                    .collect();
+                angs.sort_by(f64::total_cmp);
+                let step = 360.0 / (angs.len() as f64);
+                if angs.windows(2).all(|w| ((w[1] - w[0]) - step).abs() <= 0.5) {
+                    let handles: Vec<&str> = grp.iter().map(|&i| circles[i].0.as_str()).collect();
+                    polar_patterns.push(json!({
+                        "center": [cx, cy],
+                        "pcd_radius": mean_d,
+                        "hole_radius": r0,
+                        "count": grp.len(),
+                        "step_deg": step,
+                        "handles": handles,
+                    }));
+                }
+            }
+        }
+        start = end;
+    }
+
+    let center_pts: Vec<[f64; 2]> = circles.iter().map(|c| c.1).collect();
+    let concentric_groups: Vec<Value> = cluster_points_rtree(&center_pts, tol)
+        .into_iter()
+        .filter(|grp| grp.len() >= 2)
+        .map(|grp| {
+            let center = circles[grp[0]].1;
+            let handles: Vec<&str> = grp.iter().map(|&i| circles[i].0.as_str()).collect();
+            json!({ "center": center, "handles": handles })
+        })
+        .collect();
+    (equal_radius_groups, concentric_groups, polar_patterns)
+}
+
+#[derive(Default)]
+struct StructureAcc {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    has_pts: bool,
+    endpoints: Vec<[f64; 2]>,
+    horizontal_lines: Vec<String>,
+    vertical_lines: Vec<String>,
+    circles: Vec<(String, [f64; 2], f64)>,
+}
+
+impl StructureAcc {
+    fn extend_pt(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if !self.has_pts {
+            self.min_x = x;
+            self.max_x = x;
+            self.min_y = y;
+            self.max_y = y;
+            self.has_pts = true;
+        } else {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+
+    fn record_entity(&mut self, e: &EntityType, handle: &str) {
+        match e {
+            EntityType::Line(l) => {
+                self.extend_pt(l.start.x, l.start.y);
+                self.extend_pt(l.end.x, l.end.y);
+                self.endpoints.push([l.start.x, l.start.y]);
+                self.endpoints.push([l.end.x, l.end.y]);
+                let len = (l.end.x - l.start.x).hypot(l.end.y - l.start.y);
+                if len > 1e-9 {
+                    if (l.end.y - l.start.y).abs() <= 1e-4 * len {
+                        self.horizontal_lines.push(handle.to_owned());
+                    } else if (l.end.x - l.start.x).abs() <= 1e-4 * len {
+                        self.vertical_lines.push(handle.to_owned());
                     }
                 }
-                entities_json.push(json!({
-                    "handle": handle,
-                    "type": "insert",
-                    "layer": layer,
-                    "block": ins.block_name,
-                    "at": [ins.insert_point.x, ins.insert_point.y],
-                    "rotation_deg": ins.rotation.to_degrees(),
-                    "scale_x": ins.x_scale(),
-                    "scale_y": ins.y_scale(),
-                    "attributes": attrs,
-                }));
-                let _ = writeln!(
-                    code,
-                    "d.insert({}, {}, {}, {{ layer: {}, rotation: {} }});",
-                    js_str(&ins.block_name),
-                    fmt_num(ins.insert_point.x),
-                    fmt_num(ins.insert_point.y),
-                    js_str(layer),
-                    fmt_num(ins.rotation.to_degrees())
-                );
+            }
+            EntityType::Circle(ci) if ci.radius.is_finite() && ci.radius > 0.0 => {
+                self.extend_pt(ci.center.x, ci.center.y);
+                self.circles.push((handle.to_owned(), [ci.center.x, ci.center.y], ci.radius));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Value {
+        let diag = if self.has_pts {
+            (self.max_x - self.min_x).hypot(self.max_y - self.min_y).max(1.0)
+        } else {
+            1.0
+        };
+        let tol = (diag * 1e-5).max(1e-4);
+        let coincident_groups = cluster_points_rtree(&self.endpoints, tol)
+            .iter()
+            .filter(|g| g.len() >= 2)
+            .count();
+        let (equal_radius_groups, concentric_groups, polar_patterns) =
+            infer_circle_patterns(&self.circles, tol);
+        json!({
+            "tolerance": tol,
+            "coincident_groups": coincident_groups,
+            "horizontal_lines": self.horizontal_lines,
+            "vertical_lines": self.vertical_lines,
+            "equal_radius_groups": equal_radius_groups,
+            "concentric_groups": concentric_groups,
+            "polar_patterns": polar_patterns,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn infer_sketch_structure(entities: &[Value]) -> Value {
+    let mut acc = StructureAcc::default();
+    for e in entities {
+        let Some(ty) = e.get("type").and_then(Value::as_str) else { continue };
+        let h = e.get("handle").and_then(Value::as_str).unwrap_or("");
+        if ty == "line" {
+            if let (Some(a), Some(b)) = (e.get("from").and_then(Value::as_array), e.get("to").and_then(Value::as_array)) {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64), b.first().and_then(Value::as_f64), b.get(1).and_then(Value::as_f64)) {
+                    let mut line = acadrust::entities::Line::default();
+                    line.start = acadrust::Vector3::new(x0, y0, 0.0);
+                    line.end = acadrust::Vector3::new(x1, y1, 0.0);
+                    acc.record_entity(&EntityType::Line(line), h);
+                }
+            }
+        } else if ty == "circle" {
+            if let (Some(c), Some(r)) = (e.get("center").and_then(Value::as_array), e.get("radius").and_then(Value::as_f64)) {
+                if let (Some(cx), Some(cy)) = (c.first().and_then(Value::as_f64), c.get(1).and_then(Value::as_f64)) {
+                    let mut ci = acadrust::entities::Circle::default();
+                    ci.center = acadrust::Vector3::new(cx, cy, 0.0);
+                    ci.radius = r;
+                    acc.record_entity(&EntityType::Circle(ci), h);
+                }
             }
         }
     }
+    acc.finish()
 }
 
 pub(super) fn decompile_document(
@@ -258,65 +1057,89 @@ pub(super) fn decompile_document(
     snapshot_version: &str,
     include_hidden: bool,
 ) -> Value {
+    decompile_document_with_opts(
+        doc,
+        scene,
+        snapshot_version,
+        DecompileOpts {
+            include_hidden,
+            ..DecompileOpts::default()
+        },
+    )
+}
+
+pub(super) fn decompile_document_with_opts(
+    doc: &CadDocument,
+    scene: &NormalizedScene,
+    snapshot_version: &str,
+    opts: DecompileOpts,
+) -> Value {
     let units = scene.units.name.clone();
-    let mut layers_json = Vec::new();
+    let code_units = super::construction_ir::normalize_ir_units(&units);
     let mut code = String::new();
-    let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&units));
+    if opts.include_code {
+        let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
+    }
+    let (layers_json, layer_map) = emit_layers(doc, scene, &mut code, opts.include_code);
+    let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
+        .into_iter()
+        .filter(|e| {
+            let c = e.common();
+            !c.invisible && (opts.include_hidden || !scene.is_layer_hidden(&c.layer))
+        })
+        .collect();
 
-    for ly in doc.layers.iter() {
-        let color = ly.color.index().unwrap_or(7).min(255) as u8;
-        let is_hidden = scene.is_layer_hidden(&ly.name);
-        layers_json.push(json!({
-            "name": ly.name,
-            "color": color,
-            "frozen": ly.is_frozen(),
-            "off": ly.is_off(),
-            "hidden": is_hidden,
-        }));
-        if ly.name != "0" {
-            let _ = writeln!(
-                code,
-                "d.layer({}, {{ color: {} }});",
-                js_str(&ly.name),
-                color
-            );
+    let mut ctx = EmitCtx {
+        layer_map,
+        block_map: HashMap::new(),
+        emitted_blocks: HashSet::new(),
+        skipped_by_type: BTreeMap::new(),
+        skipped_count: 0,
+        emitted_count: 0,
+    };
+    let blocks_json = emit_referenced_blocks(
+        doc,
+        &visible_entities,
+        &mut ctx,
+        if opts.include_code { Some(&mut code) } else { None },
+    );
+
+    let mut entities_json = if opts.include_entities { Some(Vec::new()) } else { None };
+    let mut struct_acc = StructureAcc::default();
+    let mut scratch_code = String::new();
+    for e in visible_entities {
+        let handle = format!("{:X}", e.common().handle.value());
+        struct_acc.record_entity(e, &handle);
+        let dst_code = if opts.include_code { &mut code } else { &mut scratch_code };
+        let mut target = EmitTarget {
+            entities_json: &mut entities_json,
+            code: dst_code,
+        };
+        emit_single_entity(e, scene, &mut ctx, &mut target);
+        if !opts.include_code {
+            scratch_code.clear();
         }
     }
-
-    let mut blocks_json = Vec::new();
-    for br in doc.block_records.iter() {
-        if br.is_model_space()
-            || br.is_paper_space()
-            || br.name.starts_with('*')
-            || br.entity_handles.is_empty()
-        {
-            continue;
-        }
-        blocks_json.push(json!({
-            "name": br.name,
-            "entity_count": br.entity_handles.len(),
-        }));
-    }
-
-    let mut entities_json = Vec::new();
-    for e in doc.entities() {
-        let c = e.common();
-        if c.invisible || (!include_hidden && scene.is_layer_hidden(&c.layer)) {
-            continue;
-        }
-        let handle = format!("{:X}", c.handle.value());
-        let layer = scene.layers.canonical_name(&c.layer);
-        if !decompile_curve_entity(e, &handle, layer, &mut entities_json, &mut code) {
-            decompile_annotation_or_insert(e, &handle, layer, &mut entities_json, &mut code);
-        }
-    }
+    let structure = struct_acc.finish();
+    let lossy = ctx.skipped_count > 0;
+    let replayable = ctx.emitted_count > 0 && ctx.emitted_count <= MAX_EMITTED_ENTITIES;
 
     json!({
         "snapshot_version": snapshot_version,
+        "layout": scene.active_layout,
         "units": units,
         "layers": layers_json,
         "blocks": blocks_json,
-        "entities": entities_json,
+        "entities": entities_json.unwrap_or_default(),
         "code": code,
+        "structure": structure,
+        "loss_report": {
+            "lossy": lossy,
+            "replayable": replayable,
+            "emitted_entity_count": ctx.emitted_count,
+            "emitted_block_count": ctx.emitted_blocks.len(),
+            "skipped_count": ctx.skipped_count,
+            "skipped_by_type": ctx.skipped_by_type,
+        },
     })
 }

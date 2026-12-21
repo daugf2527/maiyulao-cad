@@ -163,18 +163,23 @@ impl PreflightVisitor<'_> {
         (pos.line, pos.col.0 + 1)
     }
 
-    fn check_blocked_module(&mut self, spec: &str, span: Span) {
+    fn check_blocked_module(&mut self, spec: &str, span: Span, is_esm_import: bool) {
         if !is_blocked_module(spec, self.registered_modules) {
             return;
         }
         let (line, column) = self.loc(span);
+        let remove_hint = if is_esm_import {
+            format!("Remove `import ... from \"{spec}\"`")
+        } else {
+            format!("Remove `require(\"{spec}\")`")
+        };
         let suggestion = if self.registered_modules.is_empty() {
             format!(
-                "Remove `require(\"{spec}\")`; host filesystem, process, and network modules are unavailable in this sandbox."
+                "{remove_hint}; host filesystem, process, and network modules are unavailable in this sandbox."
             )
         } else {
             format!(
-                "Remove `require(\"{spec}\")`; use only registered sandbox modules: {}.",
+                "{remove_hint}; use only registered sandbox modules: {}.",
                 self.registered_modules.join(", ")
             )
         };
@@ -199,15 +204,21 @@ impl PreflightVisitor<'_> {
         let Some(allowed) = self.known_globals.get(global_name) else {
             return;
         };
-        let ast::MemberProp::Ident(prop_ident) = &member.prop else {
-            return;
+        let (prop_name, prop_span) = match &member.prop {
+            ast::MemberProp::Ident(prop_ident) => (prop_ident.sym.to_string(), prop_ident.span),
+            ast::MemberProp::Computed(comp) => match unwrap_parens(&comp.expr) {
+                ast::Expr::Lit(ast::Lit::Str(s)) => {
+                    (s.value.to_string_lossy().into_owned(), comp.span)
+                }
+                _ => return,
+            },
+            ast::MemberProp::PrivateName(_) => return,
         };
-        let prop_name = prop_ident.sym.as_ref();
-        if allowed.iter().any(|candidate| candidate == prop_name) {
+        if allowed.iter().any(|candidate| candidate == &prop_name) {
             return;
         }
-        let (line, column) = self.loc(prop_ident.span);
-        let suggestion = closest_member(prop_name, allowed)
+        let (line, column) = self.loc(prop_span);
+        let suggestion = closest_member(&prop_name, allowed)
             .map(|closest| format!("Did you mean `{global_name}.{closest}`?"));
         self.errors.push(PreflightDiagnostic {
             severity: PreflightSeverity::Error,
@@ -280,7 +291,7 @@ impl Visit for PreflightVisitor<'_> {
         if let ast::ModuleDecl::Import(import_decl) = decl {
             if !import_decl.type_only {
                 let spec = import_decl.src.value.to_string_lossy();
-                self.check_blocked_module(&spec, import_decl.span);
+                self.check_blocked_module(&spec, import_decl.span, true);
             }
         }
         decl.visit_children_with(self);
@@ -395,7 +406,7 @@ impl Visit for PreflightVisitor<'_> {
                 if matches!(unwrap_parens(callee), ast::Expr::Ident(ident) if ident.sym == *"require")
                 {
                     if let Some(spec) = extract_string_arg(call) {
-                        self.check_blocked_module(&spec, call.span);
+                        self.check_blocked_module(&spec, call.span, false);
                     }
                 }
             }
@@ -663,4 +674,229 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[b_chars.len()]
+}
+
+/// Extracted AST contract sets used to verify JS stdlib / TS declaration parity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleContractReport {
+    pub returned_object_keys: BTreeSet<String>,
+    pub native_member_calls: BTreeSet<String>,
+    pub dts_declared_names: BTreeSet<String>,
+}
+
+struct StdlibContractVisitor<'a> {
+    native_ident: &'a str,
+    returned_object_keys: BTreeSet<String>,
+    native_member_calls: BTreeSet<String>,
+}
+
+impl Visit for StdlibContractVisitor<'_> {
+    fn visit_module(&mut self, module: &ast::Module) {
+        // Capture keys from the top-level `return { ... };` object literal.
+        for item in &module.body {
+            if let ast::ModuleItem::Stmt(ast::Stmt::Return(ret)) = item {
+                if let Some(expr) = ret.arg.as_deref() {
+                    if let ast::Expr::Object(obj) = unwrap_parens(expr) {
+                        for prop in &obj.props {
+                            if let ast::PropOrSpread::Prop(p) = prop {
+                                if let Some(name) = prop_key_name(p) {
+                                    self.returned_object_keys.insert(name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        module.visit_children_with(self);
+    }
+
+    fn visit_member_expr(&mut self, member: &ast::MemberExpr) {
+        if let ast::Expr::Ident(obj_ident) = unwrap_parens(&member.obj) {
+            if obj_ident.sym.as_ref() == self.native_ident {
+                match &member.prop {
+                    ast::MemberProp::Ident(prop_ident) => {
+                        self.native_member_calls.insert(prop_ident.sym.to_string());
+                    }
+                    ast::MemberProp::Computed(comp) => {
+                        if let ast::Expr::Lit(ast::Lit::Str(s)) = unwrap_parens(&comp.expr) {
+                            self.native_member_calls
+                                .insert(s.value.to_string_lossy().into_owned());
+                        }
+                    }
+                    ast::MemberProp::PrivateName(_) => {}
+                }
+            }
+        }
+        member.visit_children_with(self);
+    }
+}
+
+fn prop_key_name(prop: &ast::Prop) -> Option<String> {
+    let key = match prop {
+        ast::Prop::Shorthand(ident) => return Some(ident.sym.to_string()),
+        ast::Prop::KeyValue(kv) => &kv.key,
+        ast::Prop::Method(m) => &m.key,
+        ast::Prop::Getter(g) => &g.key,
+        ast::Prop::Setter(s) => &s.key,
+        ast::Prop::Assign(a) => return Some(a.key.sym.to_string()),
+    };
+    match key {
+        ast::PropName::Ident(ident) => Some(ident.sym.to_string()),
+        ast::PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+struct DtsContractVisitor {
+    namespace: String,
+    in_target_ns: bool,
+    declared_names: BTreeSet<String>,
+}
+
+impl DtsContractVisitor {
+    fn record_stmt(&mut self, stmt: &ast::Stmt) {
+        if let ast::Stmt::Decl(decl) = stmt {
+            self.record_decl(decl);
+        }
+    }
+
+    fn record_decl(&mut self, decl: &ast::Decl) {
+        match decl {
+            ast::Decl::Fn(f) if self.in_target_ns => {
+                self.declared_names.insert(f.ident.sym.to_string());
+            }
+            ast::Decl::Class(c) if self.in_target_ns => {
+                self.declared_names.insert(c.ident.sym.to_string());
+            }
+            ast::Decl::TsInterface(i) if self.in_target_ns => {
+                self.declared_names.insert(i.id.sym.to_string());
+            }
+            ast::Decl::TsTypeAlias(t) if self.in_target_ns => {
+                self.declared_names.insert(t.id.sym.to_string());
+            }
+            ast::Decl::Var(v) if self.in_target_ns => {
+                let mut names = BTreeSet::new();
+                collect_var_decl_bindings(v, &BTreeMap::new(), &mut names);
+                self.declared_names.extend(names);
+            }
+            ast::Decl::TsModule(m) => {
+                let matches = matches!(
+                    &m.id,
+                    ast::TsModuleName::Ident(id) if id.sym.as_ref() == self.namespace
+                );
+                if matches {
+                    let prev = self.in_target_ns;
+                    self.in_target_ns = true;
+                    if let Some(body) = &m.body {
+                        self.record_ts_module_body(body);
+                    }
+                    self.in_target_ns = prev;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_ts_module_body(&mut self, body: &ast::TsNamespaceBody) {
+        match body {
+            ast::TsNamespaceBody::TsModuleBlock(block) => {
+                for item in &block.body {
+                    match item {
+                        ast::ModuleItem::Stmt(s) => self.record_stmt(s),
+                        ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ed)) => {
+                            self.record_decl(&ed.decl);
+                        }
+                        ast::ModuleItem::ModuleDecl(_) => {}
+                    }
+                }
+            }
+            ast::TsNamespaceBody::TsNamespaceDecl(inner) => {
+                self.record_ts_module_body(&inner.body);
+            }
+        }
+    }
+}
+
+/// Parse a JS stdlib module and its companion `.d.ts` namespace via SWC AST to verify
+/// exported keys, native host calls, and TypeScript declarations without brittle string matching.
+pub fn inspect_module_contract(
+    js_source: &str,
+    dts_source: &str,
+    namespace: &str,
+    native_ident: &str,
+) -> Result<ModuleContractReport, String> {
+    let map: Lrc<SourceMap> = Default::default();
+    let js_file = map.new_source_file(
+        FileName::Custom("stdlib.js".to_owned()).into(),
+        js_source.to_owned(),
+    );
+    let js_lexer = Lexer::new(
+        Syntax::Es(Default::default()),
+        Default::default(),
+        StringInput::from(&*js_file),
+        None,
+    );
+    let mut js_parser = Parser::new_from(js_lexer);
+    let js_module = js_parser
+        .parse_module()
+        .map_err(|e| format!("stdlib.js parse failed: {e:?}"))?;
+    let mut js_errors = js_parser.take_errors();
+    js_errors.retain(|e| {
+        !matches!(
+            e.kind(),
+            swc_ecma_parser::error::SyntaxError::ReturnNotAllowed
+        )
+    });
+    if !js_errors.is_empty() {
+        return Err(format!("stdlib.js syntax errors: {:?}", js_errors[0]));
+    }
+    let mut js_visitor = StdlibContractVisitor {
+        native_ident,
+        returned_object_keys: BTreeSet::new(),
+        native_member_calls: BTreeSet::new(),
+    };
+    js_module.visit_with(&mut js_visitor);
+
+    let dts_file = map.new_source_file(
+        FileName::Custom("contract.d.ts".to_owned()).into(),
+        dts_source.to_owned(),
+    );
+    let dts_lexer = Lexer::new(
+        Syntax::Typescript(TsSyntax {
+            dts: true,
+            ..Default::default()
+        }),
+        Default::default(),
+        StringInput::from(&*dts_file),
+        None,
+    );
+    let mut dts_parser = Parser::new_from(dts_lexer);
+    let dts_module = dts_parser
+        .parse_module()
+        .map_err(|e| format!("contract.d.ts parse failed: {e:?}"))?;
+    let dts_errors = dts_parser.take_errors();
+    if !dts_errors.is_empty() {
+        return Err(format!("contract.d.ts syntax errors: {:?}", dts_errors[0]));
+    }
+    let mut dts_visitor = DtsContractVisitor {
+        namespace: namespace.to_owned(),
+        in_target_ns: false,
+        declared_names: BTreeSet::new(),
+    };
+    for item in &dts_module.body {
+        match item {
+            ast::ModuleItem::Stmt(s) => dts_visitor.record_stmt(s),
+            ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(ed)) => {
+                dts_visitor.record_decl(&ed.decl);
+            }
+            ast::ModuleItem::ModuleDecl(_) => {}
+        }
+    }
+
+    Ok(ModuleContractReport {
+        returned_object_keys: js_visitor.returned_object_keys,
+        native_member_calls: js_visitor.native_member_calls,
+        dts_declared_names: dts_visitor.declared_names,
+    })
 }
