@@ -219,6 +219,8 @@ pub(super) struct Heap {
     #[serde(default)]
     heap_bytes_peak: usize,
     #[serde(default)]
+    gc_runs: u64,
+    #[serde(default)]
     prng_state: u64,
     #[serde(default)]
     fixed_now_ms: i64,
@@ -238,6 +240,14 @@ impl Heap {
 
     pub(super) fn heap_bytes_peak(&self) -> usize {
         self.heap_bytes_peak
+    }
+
+    pub(super) fn gc_runs(&self) -> u64 {
+        self.gc_runs
+    }
+
+    pub(super) fn reset_gc_runs(&mut self) {
+        self.gc_runs = 0;
     }
 
     pub(super) fn now_ms(&self) -> i64 {
@@ -584,6 +594,7 @@ impl Heap {
     /// Reclaim unreachable nodes between instructions, when the interpreter
     /// has no unsaved temporary Rust values on its stack.
     pub(super) fn collect(&mut self, roots: &[VmValue]) -> Result<usize> {
+        self.gc_runs = self.gc_runs.saturating_add(1);
         let mut pending = Vec::new();
         for value in roots {
             if let VmValue::Reference(id) = value {

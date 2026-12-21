@@ -684,6 +684,7 @@ impl Runtime {
         self.fuel = config.max_instructions;
         self.segment_limit = config.max_instructions;
         self.total_instructions = 0;
+        self.heap.reset_gc_runs();
         Ok(())
     }
 

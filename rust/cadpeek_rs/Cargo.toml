@@ -75,7 +75,7 @@ source-audit = ["cli", "acadrust/serde"]
 default = ["python", "agent-compiler"]
 python = ["dep:pyo3"]
 cli = ["dep:clap", "dep:sha2", "agent-compiler"]
-agent-compiler = ["dep:cad-vm"]
+agent-compiler = ["dep:cad-vm", "dep:ezpz", "dep:petgraph"]
 engine-eval = ["cad-scene-ir/engine-eval"]
 polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
@@ -98,6 +98,8 @@ cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
 cad-vm = { path = "../crates/cad-vm", optional = true }
+ezpz = { version = "0.2.29", optional = true }
+petgraph = { version = "0.8", optional = true }
 base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }

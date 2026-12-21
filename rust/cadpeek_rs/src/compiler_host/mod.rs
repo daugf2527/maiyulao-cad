@@ -1,16 +1,20 @@
 //! In-process CAD JS/TS compiler host bridging `cad-vm` directly onto the pure-Rust
 //! `cadpeek_rs` kernel (zero subprocesses, zero external Node.js, single writeback gate).
 
+mod construction_ir;
 mod decompiler;
 mod doc_handle;
 mod geometry_audit;
 mod log_guard;
+mod sketch_solver;
 
-use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError};
+use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
+use construction_ir::{ConstructionIr, IrNodeSpec};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
-    build_handle_trace, build_module_trace, compress_console_logs, CheckpointTracker,
+    build_handle_trace, build_ir_handle_trace, build_module_trace, compress_console_logs,
+    record_vm_phase_traces, CheckpointTracker,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +31,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
     "EditTransaction",
     "CoachError",
+    "Sketch",
+    "ConstructionIR",
     "open",
     "inspect",
     "query",
@@ -43,6 +49,10 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "checkAll",
     "polarPoints",
     "axisGrid",
+    "sketch",
+    "solveSketch",
+    "ir",
+    "loadIR",
     "dts",
     "help",
 ];
@@ -60,6 +70,9 @@ const NATIVE_METHODS: &[&str] = &[
     "commitEdit",
     "note",
     "assertProtected",
+    "solveSketch",
+    "irCreate",
+    "irLoad",
     "dts",
 ];
 
@@ -86,21 +99,31 @@ impl Default for CompilerEvalOpts {
 /// structured `{ ok: false, error_code, message, location, snippet, stack, hint }`.
 pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, Value> {
     crate::ensure_domain_hooks_registered();
+    let known_globals = BTreeMap::from([(
+        "cad".to_owned(),
+        CAD_PUBLIC_EXPORTS.iter().map(|s| (*s).to_owned()).collect(),
+    )]);
     let cfg = CadVmConfig {
         max_instructions: opts.max_instructions,
         filename: opts.filename.clone(),
+        known_globals,
         ..CadVmConfig::default()
     };
     let vm = CadVm::new(cfg);
     let mut host = CadCompilerHost::new(opts.workspace.clone());
     match vm.eval_with_module_bootstrap("cad", CAD_STDLIB_JS, source, &mut host) {
         Ok(out) => {
+            record_vm_phase_traces(Some(&out.telemetry), None);
             let compressed = compress_console_logs(&out.logs);
             let mut stats = Map::new();
             stats.insert("instructions_used".into(), json!(out.instructions_used));
             stats.insert("heap_bytes_peak".into(), json!(out.heap_bytes_peak));
             stats.insert("host_calls".into(), json!(host.total_host_calls()));
-            stats.insert("checkpoints".into(), json!(host.render_checkpoints()));
+            stats.insert(
+                "checkpoints".into(),
+                json!(host.render_checkpoints_with_telemetry(Some(&out.telemetry), None)),
+            );
+            stats.insert("telemetry".into(), compact_telemetry_json(&out.telemetry));
             if compressed.raw_total > compressed.logs.len() || compressed.any_truncated {
                 stats.insert("logs_total".into(), json!(compressed.raw_total));
                 stats.insert("logs_omitted".into(), json!(compressed.omitted_entries));
@@ -112,15 +135,40 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
                 "stats": Value::Object(stats),
             }))
         }
-        Err(err) => Err(vm_error_to_json(&err, &host)),
+        Err(err) => {
+            record_vm_phase_traces(err.telemetry.as_ref(), Some(&err));
+            Err(vm_error_to_json(&err, &host))
+        }
     }
+}
+
+fn compact_telemetry_json(t: &VmPhaseTelemetry) -> Value {
+    let mut m = Map::new();
+    m.insert("preflight_us".into(), json!(t.preflight_us));
+    m.insert("compile_us".into(), json!(t.compile_us));
+    m.insert("exec_us".into(), json!(t.exec_us));
+    m.insert("gc_runs".into(), json!(t.gc_runs));
+    m.insert("compiled_functions".into(), json!(t.compiled_functions));
+    m.insert(
+        "compiled_instructions".into(),
+        json!(t.compiled_instructions),
+    );
+    if !t.preflight_warnings.is_empty() {
+        if let Ok(w) = serde_json::to_value(&t.preflight_warnings) {
+            m.insert("preflight_warnings".into(), w);
+        }
+    }
+    Value::Object(m)
 }
 
 fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
     let hint = match err.code.as_str() {
+        "PREFLIGHT_ERROR" => {
+            "Static preflight caught an invalid API member or blocked host module before execution; inspect `diagnostics` and call `cad.dts()` for valid `cad.*` exports."
+        }
         "SYNTAX_ERROR" => "Fix the JavaScript/TypeScript syntax error at the indicated line/column.",
         "INSTRUCTION_LIMIT" | "INSTRUCTION_BUDGET_EXCEEDED" | "INSTRUCTION_BUDGET_EXHAUSTED" => {
-            "Script exceeded instruction budget; filter entities in Rust via doc.entities({ type, layer }) instead of nested JS loops."
+            "Script exceeded instruction budget; inspect `hot_lines` and filter entities in Rust via doc.entities({ type, layer }) instead of nested JS loops."
         }
         "HEAP_LIMIT" | "HEAP_LIMIT_EXCEEDED" => {
             "Script exceeded heap memory cap; aggregate or filter data before returning."
@@ -130,6 +178,12 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
         }
         "COACH_PROTECTED_GEOMETRY_MODIFIED" => {
             "An edit modified entities on a protected layer or handle; restrict move/delete/set targets to unprotected handles."
+        }
+        "COACH_IR_PROTECTED_VIOLATION" => {
+            "IR mutation touched a protected node (and was rolled back); avoid modifying protected upstream parameters or pass { allow_protected: true } if explicitly intended."
+        }
+        "COACH_IR_ASSERT_FAILED" => {
+            "IR geometric/parametric assertion failed and the patch was rolled back; adjust parameters or constraints to satisfy the assertion."
         }
         _ => "Inspect the error message, stack trace, and call `cad.dts()` (or `cad.help()`) for the full TypeScript API reference, then retry.",
     };
@@ -154,12 +208,16 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
     if let Some(detail) = err.raw.get("detail") {
         obj.insert("detail".into(), detail.clone());
     }
-    let checkpoints = host.render_error_checkpoints(
-        err.location.as_ref().map(|l| l.line),
-        &err.name,
-        &err.code,
-        &err.message,
-    );
+    if let Some(diags) = err.raw.get("diagnostics") {
+        obj.insert("diagnostics".into(), diags.clone());
+    }
+    if !err.hot_lines.is_empty() {
+        obj.insert("hot_lines".into(), Value::Array(err.hot_lines.clone()));
+    }
+    if let Some(ref tel) = err.telemetry {
+        obj.insert("telemetry".into(), compact_telemetry_json(tel));
+    }
+    let checkpoints = host.render_checkpoints_with_telemetry(err.telemetry.as_ref(), Some(err));
     if !checkpoints.is_empty() {
         obj.insert("checkpoints".into(), json!(checkpoints));
         obj.insert("host_calls".into(), json!(host.total_host_calls()));
@@ -175,7 +233,9 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
 struct CadCompilerHost {
     workspace: Option<PathBuf>,
     next_id: u64,
+    next_ir_id: u64,
     docs: HashMap<String, OpenDocHandle>,
+    irs: HashMap<String, ConstructionIr>,
     checkpoints: CheckpointTracker,
 }
 
@@ -184,7 +244,9 @@ impl CadCompilerHost {
         Self {
             workspace,
             next_id: 1,
+            next_ir_id: 0,
             docs: HashMap::new(),
+            irs: HashMap::new(),
             checkpoints: CheckpointTracker::new(),
         }
     }
@@ -193,19 +255,12 @@ impl CadCompilerHost {
         self.checkpoints.total_calls()
     }
 
-    fn render_checkpoints(&self) -> Vec<String> {
-        self.checkpoints.render()
-    }
-
-    fn render_error_checkpoints(
+    fn render_checkpoints_with_telemetry(
         &self,
-        line: Option<usize>,
-        err_name: &str,
-        err_code: &str,
-        err_msg: &str,
+        telemetry: Option<&VmPhaseTelemetry>,
+        err: Option<&VmError>,
     ) -> Vec<String> {
-        self.checkpoints
-            .render_with_terminal_error(line, err_name, err_code, err_msg)
+        self.checkpoints.render_with_vm_telemetry(telemetry, err)
     }
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
@@ -359,9 +414,150 @@ impl CadCompilerHost {
                 verify_protected_geometry(&before, &after, &layers, &handles, tol)
                     .map(HostReturn::Json)
             }
+            "solveSketch" => {
+                let spec = args
+                    .first()
+                    .ok_or_else(|| "InvalidArgs: solveSketch(spec) requires a spec object".to_owned())?;
+                sketch_solver::solve_sketch_json(spec).map(HostReturn::Json)
+            }
+            "irCreate" => self.handle_ir_create(args),
+            "irLoad" => self.handle_ir_load(args),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+            )),
+        }
+    }
+
+    fn register_ir_handle(&mut self, ir: ConstructionIr) -> HostReturn {
+        let id = format!("ir_{}", self.next_ir_id);
+        self.next_ir_id += 1;
+        let mut props = Map::new();
+        props.insert("units".into(), Value::String(ir.units.clone()));
+        self.irs.insert(id.clone(), ir);
+        HostReturn::Handle {
+            handle_type: "ConstructionIR".to_owned(),
+            handle_id: id,
+            properties: props,
+        }
+    }
+
+    fn handle_ir_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        let units = args
+            .first()
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("units"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mm");
+        Ok(self.register_ir_handle(ConstructionIr::new(units)))
+    }
+
+    fn handle_ir_load(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        let raw = args
+            .first()
+            .ok_or_else(|| "InvalidArgs: loadIR(json) requires an IR JSON object".to_owned())?;
+        let parsed_owned;
+        let target = if let Some(s) = raw.as_str() {
+            parsed_owned = serde_json::from_str::<Value>(s)
+                .map_err(|e| format_coach_ir_error(format!("COACH_IR_INVALID_JSON: {e}")))?;
+            &parsed_owned
+        } else {
+            raw
+        };
+        let ir = ConstructionIr::from_json(target).map_err(format_coach_ir_error)?;
+        Ok(self.register_ir_handle(ir))
+    }
+
+    fn dispatch_ir_handle_call(
+        &mut self,
+        handle_id: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        if method == "compileTo" {
+            let out_raw = req_arg_str(args, 0, "ir.compileTo(outputPath)")?;
+            let out_path = self.resolve_str(out_raw);
+            let ir = self.irs.get_mut(handle_id).ok_or_else(|| {
+                format!("ReferenceError: ConstructionIR handle '{handle_id}' not found")
+            })?;
+            if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
+                ir.evaluate_all().map_err(format_coach_ir_error)?;
+            }
+            let spec = ir.flatten_draw_spec();
+            return crate::drawing::create(&spec, &out_path);
+        }
+
+        let ir = self.irs.get_mut(handle_id).ok_or_else(|| {
+            format!("ReferenceError: ConstructionIR handle '{handle_id}' not found")
+        })?;
+        match method {
+            "param" => {
+                let name = req_arg_str(args, 0, "ir.param(name, value)")?;
+                let val = args
+                    .get(1)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
+                    })?;
+                ir.params.insert(name.to_owned(), val);
+                Ok(json!({ "ok": true, "name": name, "value": val }))
+            }
+            "setParams" => {
+                let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
+                let count = updates.len();
+                for (k, v) in updates {
+                    ir.params.insert(k, v);
+                }
+                Ok(json!({ "ok": true, "count": count }))
+            }
+            "addNode" => {
+                let raw = args
+                    .first()
+                    .ok_or_else(|| "InvalidArgs: ir.addNode(nodeSpec) requires a node spec".to_owned())?;
+                let node = parse_ir_node_spec(None, raw)?;
+                let report = ir.add_node(node).map_err(format_coach_ir_error)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "removeNode" => {
+                let id = req_arg_str(args, 0, "ir.removeNode(id, opts?)")?;
+                let allow_protected = parse_allow_protected(args.get(1));
+                let report = ir
+                    .remove_node(id, allow_protected)
+                    .map_err(format_coach_ir_error)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "evaluate" => {
+                let report = ir.evaluate_all().map_err(format_coach_ir_error)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "patchParams" => {
+                let updates = parse_f64_param_map(args.first(), "ir.patchParams(updates, opts?)")?;
+                let allow_protected = parse_allow_protected(args.get(1));
+                let report = ir
+                    .patch_params(&updates, allow_protected)
+                    .map_err(format_coach_ir_error)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "patchNode" => {
+                let id = req_arg_str(args, 0, "ir.patchNode(id, nodeSpec, opts?)")?;
+                let raw = args.get(1).ok_or_else(|| {
+                    "InvalidArgs: ir.patchNode(id, nodeSpec, opts?) requires nodeSpec".to_owned()
+                })?;
+                let node = parse_ir_node_spec(Some(id), raw)?;
+                let allow_protected = parse_allow_protected(args.get(2));
+                let report = ir
+                    .patch_node(id, node, allow_protected)
+                    .map_err(format_coach_ir_error)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "inspect" => Ok(ir.inspect_json()),
+            "toJSON" => Ok(ir.to_json()),
+            "flatten" => Ok(ir.flatten_draw_spec()),
+            _ => Err(format!(
+                "TypeError: ConstructionIR has no method '{method}'. Available: param, setParams, addNode, removeNode, evaluate, patchParams, patchNode, inspect, toJSON, flatten, compileTo"
             )),
         }
     }
@@ -412,6 +608,19 @@ impl CadVmHost for CadCompilerHost {
         method: &str,
         args: Vec<Value>,
     ) -> Result<HostReturn, String> {
+        if handle_type == "ConstructionIR" {
+            let res = self
+                .dispatch_ir_handle_call(handle_id, method, &args)
+                .map(HostReturn::Json);
+            let (json_out, err_str) = match &res {
+                Ok(HostReturn::Json(v)) => (Some(v), None),
+                Ok(HostReturn::Handle { .. }) => (None, None),
+                Err(e) => (None, Some(e.as_str())),
+            };
+            let step = build_ir_handle_trace(method, &args, json_out, err_str);
+            self.checkpoints.record_step(step);
+            return res;
+        }
         let doc_path = self.docs.get(handle_id).map(|d| d.path_str.clone());
         let res = if handle_type != "DrawingDoc" {
             Err(format!("TypeError: unknown handle type '{handle_type}'"))
@@ -433,6 +642,66 @@ impl CadVmHost for CadCompilerHost {
         self.checkpoints.record_step(step);
         res
     }
+}
+
+fn format_coach_ir_error(err: String) -> String {
+    if let Some((code, msg)) = err.split_once(": ") {
+        if code.starts_with("COACH_") {
+            return json!({
+                "code": code,
+                "name": "CoachError",
+                "message": msg,
+            })
+            .to_string();
+        }
+    }
+    err
+}
+
+fn parse_allow_protected(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_object)
+        .and_then(|o| {
+            o.get("allow_protected")
+                .or_else(|| o.get("allowProtected"))
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn parse_f64_param_map(val: Option<&Value>, sig: &str) -> Result<BTreeMap<String, f64>, String> {
+    let obj = val
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("InvalidArgs: {sig} requires a JSON object of finite numbers"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let num = v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+            format!("InvalidArgs: {sig} parameter '{k}' must be a finite number")
+        })?;
+        out.insert(k.clone(), num);
+    }
+    Ok(out)
+}
+
+fn parse_ir_node_spec(id_fallback: Option<&str>, raw: &Value) -> Result<IrNodeSpec, String> {
+    let mut cloned = raw.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(id) = id_fallback {
+            let needs_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if needs_id {
+                obj.insert("id".into(), Value::String(id.to_owned()));
+            }
+        }
+        if !obj.contains_key("depends_on") {
+            if let Some(deps) = obj.remove("dependsOn") {
+                obj.insert("depends_on".into(), deps);
+            }
+        }
+    }
+    serde_json::from_value(cloned)
+        .map_err(|e| format_coach_ir_error(format!("COACH_IR_INVALID_NODE: {e}")))
 }
 
 fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, String> {

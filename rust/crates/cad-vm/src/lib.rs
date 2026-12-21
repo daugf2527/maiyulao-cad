@@ -16,6 +16,7 @@ mod js_methods;
 mod js_value;
 pub mod libraries;
 mod prelude;
+pub mod preflight;
 mod promise;
 mod resource_handle;
 pub mod runtime;
@@ -25,12 +26,14 @@ mod values;
 mod vm_eval;
 
 pub use compiler::{compile, compile_entry, compile_with_libraries};
+pub use preflight::{PreflightDiagnostic, PreflightReport, PreflightSeverity, preflight_source};
 pub use runtime::{Action, ActionKind, Runtime, State};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Default deterministic instruction cap per execution (`5,000,000` instructions).
 pub const DEFAULT_MAX_INSTRUCTIONS: usize = 5_000_000;
@@ -44,7 +47,7 @@ pub const HANDLE_TYPE_PROP: &str = "__cad_handle_type";
 pub const HANDLE_ID_PROP: &str = "__cad_handle_id";
 
 /// Configuration for deterministic sandboxed JS/TS execution.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CadVmConfig {
     /// Maximum VM instructions allowed per execution (default: `5_000_000`).
     pub max_instructions: usize,
@@ -56,6 +59,10 @@ pub struct CadVmConfig {
     pub fixed_now_ms: i64,
     /// Logical filename shown in compile/runtime diagnostics.
     pub filename: String,
+    /// Optional map of known global namespace identifiers to allowed member names
+    /// for static SWC AST preflight checks (default: empty).
+    #[serde(default)]
+    pub known_globals: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for CadVmConfig {
@@ -66,8 +73,30 @@ impl Default for CadVmConfig {
             random_seed: DEFAULT_RANDOM_SEED,
             fixed_now_ms: 0,
             filename: "script.js".to_owned(),
+            known_globals: BTreeMap::new(),
         }
     }
+}
+
+/// Phase-by-phase telemetry across preflight, compile, and execution.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmPhaseTelemetry {
+    pub source_bytes: usize,
+    pub ast_nodes: usize,
+    pub preflight_us: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_warnings: Vec<PreflightDiagnostic>,
+    pub compile_us: u64,
+    pub compiled_functions: usize,
+    pub compiled_instructions: usize,
+    pub exec_us: u64,
+    pub instructions_used: u64,
+    pub instruction_limit: usize,
+    pub heap_bytes_peak: usize,
+    pub heap_limit_bytes: usize,
+    pub gc_runs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_lines: Vec<Value>,
 }
 
 /// One resolved source frame in a runtime stack trace.
@@ -94,6 +123,8 @@ pub struct VmError {
     pub hot_lines: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<VmPhaseTelemetry>,
     pub raw: Value,
 }
 
@@ -126,6 +157,8 @@ pub struct VmOutput {
     pub logs: Vec<String>,
     pub instructions_used: u64,
     pub heap_bytes_peak: usize,
+    #[serde(default)]
+    pub telemetry: VmPhaseTelemetry,
 }
 
 /// Return value from a synchronous host module call or handle method call.
@@ -328,28 +361,108 @@ impl CadVm {
         }
     }
 
+    fn run_preflight(
+        &self,
+        source: &str,
+        registered_modules: &[String],
+    ) -> std::result::Result<VmPhaseTelemetry, VmError> {
+        let mut telemetry = VmPhaseTelemetry {
+            source_bytes: source.len(),
+            instruction_limit: self.config.max_instructions,
+            heap_limit_bytes: self.config.max_heap_bytes,
+            ..VmPhaseTelemetry::default()
+        };
+        let report = preflight_source(
+            source,
+            &self.config.filename,
+            &self.config.known_globals,
+            registered_modules,
+        )?;
+        telemetry.ast_nodes = report.ast_nodes;
+        telemetry.preflight_us = report.preflight_us;
+        telemetry.preflight_warnings = report.warnings;
+        if !report.errors.is_empty() {
+            return Err(preflight_errors_to_vm_error(&report.errors, source, telemetry));
+        }
+        Ok(telemetry)
+    }
+
+    fn finalize_runtime_telemetry(
+        &self,
+        rt: &Runtime,
+        exec_us: u64,
+        telemetry: &mut VmPhaseTelemetry,
+        is_error: bool,
+    ) {
+        telemetry.exec_us = exec_us;
+        telemetry.instructions_used = rt.total_instructions();
+        telemetry.heap_bytes_peak = rt.heap_bytes_peak();
+        telemetry.gc_runs = rt.gc_runs();
+        let near_budget = self.config.max_instructions > 0
+            && telemetry.instructions_used.saturating_mul(2)
+                >= self.config.max_instructions as u64;
+        if is_error || near_budget {
+            telemetry.hot_lines = rt.hot_lines_snapshot(8);
+        }
+    }
+
     /// Compile and execute a JS/TS script synchronously against `host`.
     pub fn eval(
         &self,
         source: &str,
         host: &mut dyn CadVmHost,
     ) -> std::result::Result<VmOutput, VmError> {
-        let program = self.check_syntax(source, host)?;
         let libs = Self::build_libraries(host);
-        let mut rt = Runtime::new_with_config(program, ENTRY, Vec::new(), &self.config)
-            .map_err(runtime_init_error)?;
+        let registered_modules: Vec<String> = libs.keys().cloned().collect();
+        let mut telemetry = self.run_preflight(source, &registered_modules)?;
+
+        let compile_start = Instant::now();
+        let program = match compile_with_libraries(source, libs.clone()) {
+            Ok(prog) => {
+                telemetry.compile_us = elapsed_us(compile_start);
+                telemetry.compiled_functions = prog.function_count();
+                telemetry.compiled_instructions = prog.instruction_count();
+                prog
+            }
+            Err(err) => {
+                telemetry.compile_us = elapsed_us(compile_start);
+                let mut vm_err = compile_error_to_vm_error(err, source);
+                vm_err.telemetry = Some(telemetry);
+                return Err(vm_err);
+            }
+        };
+
+        let mut rt = match Runtime::new_with_config(program, ENTRY, Vec::new(), &self.config) {
+            Ok(rt) => rt,
+            Err(err) => {
+                let mut vm_err = runtime_init_error(err);
+                vm_err.telemetry = Some(telemetry);
+                return Err(vm_err);
+            }
+        };
+
+        let exec_start = Instant::now();
         let value = match Self::drive_runtime(&mut rt, &libs, host) {
             Ok(v) => v,
             Err(mut err) => {
+                self.finalize_runtime_telemetry(&rt, elapsed_us(exec_start), &mut telemetry, true);
+                if err.hot_lines.is_empty() {
+                    err.hot_lines = telemetry.hot_lines.clone();
+                } else {
+                    telemetry.hot_lines = err.hot_lines.clone();
+                }
                 err.logs = rt.logs().to_vec();
+                err.telemetry = Some(telemetry);
                 return Err(err);
             }
         };
+        self.finalize_runtime_telemetry(&rt, elapsed_us(exec_start), &mut telemetry, false);
         Ok(VmOutput {
             value,
             logs: rt.logs().to_vec(),
-            instructions_used: rt.total_instructions(),
-            heap_bytes_peak: rt.heap_bytes_peak(),
+            instructions_used: telemetry.instructions_used,
+            heap_bytes_peak: telemetry.heap_bytes_peak,
+            telemetry,
         })
     }
 
@@ -367,21 +480,58 @@ impl CadVm {
         host: &mut dyn CadVmHost,
     ) -> std::result::Result<VmOutput, VmError> {
         let libs = Self::build_libraries(host);
+        let mut registered_modules: Vec<String> = libs.keys().cloned().collect();
+        if !registered_modules.iter().any(|m| m == module_name) {
+            registered_modules.push(module_name.to_owned());
+        }
+        let mut telemetry = self.run_preflight(user_source, &registered_modules)?;
+
         let mut user_libs = libs.clone();
         user_libs.remove(module_name);
 
         // Compile user_source first so syntax errors report exact 1-based user line:col
         // without running bootstrap side effects.
-        let user_program = compiler::compile_with_bootstrap_module(user_source, user_libs, module_name)
-            .map_err(|err| compile_error_to_vm_error(err, user_source))?;
-        let boot_program = compile_with_libraries(bootstrap_js, libs.clone())
-            .map_err(|err| compile_error_to_vm_error(err, bootstrap_js))?;
+        let compile_start = Instant::now();
+        let user_program = match compiler::compile_with_bootstrap_module(
+            user_source,
+            user_libs,
+            module_name,
+        ) {
+            Ok(prog) => {
+                telemetry.compiled_functions = prog.function_count();
+                telemetry.compiled_instructions = prog.instruction_count();
+                prog
+            }
+            Err(err) => {
+                telemetry.compile_us = elapsed_us(compile_start);
+                let mut vm_err = compile_error_to_vm_error(err, user_source);
+                vm_err.telemetry = Some(telemetry);
+                return Err(vm_err);
+            }
+        };
+        let boot_program = match compile_with_libraries(bootstrap_js, libs.clone()) {
+            Ok(prog) => prog,
+            Err(err) => {
+                telemetry.compile_us = elapsed_us(compile_start);
+                let mut vm_err = compile_error_to_vm_error(err, bootstrap_js);
+                vm_err.telemetry = Some(telemetry);
+                return Err(vm_err);
+            }
+        };
+        telemetry.compile_us = elapsed_us(compile_start);
 
-        let mut rt = Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &self.config)
-            .map_err(runtime_init_error)?;
+        let mut rt = match Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &self.config) {
+            Ok(rt) => rt,
+            Err(err) => {
+                let mut vm_err = runtime_init_error(err);
+                vm_err.telemetry = Some(telemetry);
+                return Err(vm_err);
+            }
+        };
         rt.set_retain_root_vm_value(true);
         if let Err(mut err) = Self::drive_runtime(&mut rt, &libs, host) {
             err.logs = rt.logs().to_vec();
+            err.telemetry = Some(telemetry);
             return Err(err);
         }
 
@@ -393,23 +543,44 @@ impl CadVm {
                     "bootstrap script for module '{module_name}' must return an object"
                 )
             });
-            return Err(runtime_json_to_vm_error(raw));
+            let mut err = runtime_json_to_vm_error(raw);
+            err.telemetry = Some(telemetry);
+            return Err(err);
         };
 
-        rt.install_bootstrap_and_load_user(module_name, boot_obj_id, user_program, &self.config)
-            .map_err(runtime_init_error)?;
+        if let Err(err) = rt.install_bootstrap_and_load_user(
+            module_name,
+            boot_obj_id,
+            user_program,
+            &self.config,
+        ) {
+            let mut vm_err = runtime_init_error(err);
+            vm_err.telemetry = Some(telemetry);
+            return Err(vm_err);
+        }
+
+        let exec_start = Instant::now();
         let value = match Self::drive_runtime(&mut rt, &libs, host) {
             Ok(v) => v,
             Err(mut err) => {
+                self.finalize_runtime_telemetry(&rt, elapsed_us(exec_start), &mut telemetry, true);
+                if err.hot_lines.is_empty() {
+                    err.hot_lines = telemetry.hot_lines.clone();
+                } else {
+                    telemetry.hot_lines = err.hot_lines.clone();
+                }
                 err.logs = rt.logs().to_vec();
+                err.telemetry = Some(telemetry);
                 return Err(err);
             }
         };
+        self.finalize_runtime_telemetry(&rt, elapsed_us(exec_start), &mut telemetry, false);
         Ok(VmOutput {
             value,
             logs: rt.logs().to_vec(),
-            instructions_used: rt.total_instructions(),
-            heap_bytes_peak: rt.heap_bytes_peak(),
+            instructions_used: telemetry.instructions_used,
+            heap_bytes_peak: telemetry.heap_bytes_peak,
+            telemetry,
         })
     }
 }
@@ -432,6 +603,69 @@ fn host_err_json(msg: String) -> Value {
     })
 }
 
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn preflight_errors_to_vm_error(
+    errors: &[PreflightDiagnostic],
+    source: &str,
+    telemetry: VmPhaseTelemetry,
+) -> VmError {
+    let Some(first) = errors.first() else {
+        let raw = json!({
+            "code": "PREFLIGHT_ERROR",
+            "name": "PreflightError",
+            "message": "preflight validation failed",
+            "diagnostics": errors,
+        });
+        return VmError {
+            code: "PREFLIGHT_ERROR".to_owned(),
+            name: "PreflightError".to_owned(),
+            message: "preflight validation failed".to_owned(),
+            location: None,
+            stack: Vec::new(),
+            snippet: None,
+            hot_lines: Vec::new(),
+            logs: Vec::new(),
+            telemetry: Some(telemetry),
+            raw,
+        };
+    };
+    let location = Some(Location {
+        line: first.line,
+        column: first.column,
+    });
+    let snippet = format_source_snippet(source, first.line, first.column);
+    let mut message = match &first.suggestion {
+        Some(suggestion) => format!("{}: {} {}", first.code, first.message, suggestion),
+        None => format!("{}: {}", first.code, first.message),
+    };
+    if errors.len() > 1 {
+        message.push_str(&format!(" (+{} more preflight error(s))", errors.len() - 1));
+    }
+    let raw = json!({
+        "code": "PREFLIGHT_ERROR",
+        "name": "PreflightError",
+        "message": message,
+        "location": location,
+        "snippet": snippet,
+        "diagnostics": errors,
+    });
+    VmError {
+        code: "PREFLIGHT_ERROR".to_owned(),
+        name: "PreflightError".to_owned(),
+        message,
+        location,
+        stack: Vec::new(),
+        snippet,
+        hot_lines: Vec::new(),
+        logs: Vec::new(),
+        telemetry: Some(telemetry),
+        raw,
+    }
+}
+
 fn runtime_init_error(err: anyhow::Error) -> VmError {
     let message = format!("{err:#}");
     let raw = json!({
@@ -448,6 +682,7 @@ fn runtime_init_error(err: anyhow::Error) -> VmError {
         snippet: None,
         hot_lines: Vec::new(),
         logs: Vec::new(),
+        telemetry: None,
         raw,
     }
 }
@@ -474,6 +709,7 @@ fn compile_error_to_vm_error(err: anyhow::Error, source: &str) -> VmError {
         snippet,
         hot_lines: Vec::new(),
         logs: Vec::new(),
+        telemetry: None,
         raw,
     }
 }
@@ -551,6 +787,7 @@ fn runtime_json_to_vm_error(raw: Value) -> VmError {
         snippet,
         hot_lines,
         logs: Vec::new(),
+        telemetry: None,
         raw,
     }
 }
@@ -654,6 +891,25 @@ pub struct Program {
     pub functions: BTreeMap<String, Function>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub commonjs: bool,
+}
+
+impl Program {
+    /// Count of compiled user functions (excluding internal `$$` prelude helpers).
+    pub fn function_count(&self) -> usize {
+        self.functions
+            .keys()
+            .filter(|name| !name.starts_with("$$"))
+            .count()
+    }
+
+    /// Total compiled bytecode instructions across user functions (excluding `$$` prelude).
+    pub fn instruction_count(&self) -> usize {
+        self.functions
+            .iter()
+            .filter(|(name, _)| !name.starts_with("$$"))
+            .map(|(_, func)| func.code.len())
+            .sum()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -727,3 +727,260 @@ fn e2e_log_compression_and_checkpoint_rate_limiting() {
     assert!(err_cps.last().is_some_and(|s| s.contains("-> ERR:") && s.contains("midway_boom")));
     assert_eq!(as_str_list(&err_out["logs"], "error logs"), vec!["before_crash"]);
 }
+
+#[test]
+fn e2e_p0_preflight_telemetry_and_hot_lines() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+
+    // 1. Unknown `cad.opne(...)` fails fast in SWC preflight with `cad.open` suggestion & `vm.preflight` checkpoint
+    let preflight_err = match eval_cad_script(r#"const d = cad.opne("plan.dxf"); return d;"#, &opts) {
+        Ok(val) => panic!("expected PREFLIGHT_ERROR, got Ok({val})"),
+        Err(err) => err,
+    };
+    assert_eq!(preflight_err["ok"], false);
+    assert_eq!(preflight_err["error_code"], "PREFLIGHT_ERROR");
+    let msg = preflight_err["message"].as_str().unwrap_or("");
+    assert!(msg.contains("cad.open"), "expected cad.open suggestion in message, got {msg:?}");
+    let diags = preflight_err["diagnostics"]
+        .as_array()
+        .expect("diagnostics array on PREFLIGHT_ERROR");
+    assert!(!diags.is_empty());
+    assert!(diags[0]["suggestion"]
+        .as_str()
+        .is_some_and(|s| s.contains("cad.open")));
+    let pf_cps = as_str_list(&preflight_err["checkpoints"], "preflight checkpoints");
+    assert!(
+        pf_cps.iter().any(|s| s.starts_with("vm.preflight(") && s.contains("ERR:PREFLIGHT_ERROR")),
+        "expected vm.preflight checkpoint, got {pf_cps:?}"
+    );
+
+    // 2. Pure-JS script emits `vm.compile` + `vm.exec` in `checkpoints` & `stats.telemetry`
+    let pure_out = eval_ok_or_panic("pure js telemetry", "return 21 * 2;", &opts);
+    assert_eq!(pure_out["result"], 42);
+    let pure_cps = as_str_list(&pure_out["stats"]["checkpoints"], "pure checkpoints");
+    assert!(
+        pure_cps.iter().any(|s| s.starts_with("vm.compile(") && s.contains("-> ok")),
+        "expected vm.compile checkpoint, got {pure_cps:?}"
+    );
+    assert!(
+        pure_cps.iter().any(|s| s.starts_with("vm.exec(") && s.contains("-> ok")),
+        "expected vm.exec checkpoint, got {pure_cps:?}"
+    );
+    let tel = &pure_out["stats"]["telemetry"];
+    assert!(tel["compile_us"].is_u64());
+    assert!(tel["exec_us"].is_u64());
+    assert!(tel["gc_runs"].is_u64());
+    assert!(tel["compiled_instructions"].as_u64().unwrap_or(0) > 0);
+
+    // 3. Tight loop fuel exhaustion surfaces `hot_lines` in error payload and `hot=[L...]` in checkpoints
+    let tight_opts = CompilerEvalOpts {
+        workspace: Some(ws.path().to_path_buf()),
+        max_instructions: 10_000,
+        filename: "tight.js".to_owned(),
+    };
+    let fuel_err = match eval_cad_script(
+        "let acc = 0;\nfor (let i = 0; i < 100000; i++) {\n  acc += i;\n}\nreturn acc;\n",
+        &tight_opts,
+    ) {
+        Ok(val) => panic!("expected fuel exhaustion error, got Ok({val})"),
+        Err(err) => err,
+    };
+    assert_eq!(fuel_err["ok"], false);
+    let hot_lines = fuel_err["hot_lines"]
+        .as_array()
+        .expect("hot_lines array on fuel exhaustion");
+    assert!(!hot_lines.is_empty(), "expected non-empty hot_lines");
+    let fuel_cps = as_str_list(&fuel_err["checkpoints"], "fuel checkpoints");
+    assert!(
+        fuel_cps.iter().any(|s| s.contains("vm.exec(") && s.contains("hot=[L")),
+        "expected hot=[L...] in error checkpoints, got {fuel_cps:?}"
+    );
+}
+
+#[test]
+fn e2e_p1_sketch_solver_bracket_tangent_and_dof_diagnostics() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+
+    let script = r#"
+        // 1. Fully constrained 3-4-5 bracket + tangent circle (radius 10 at (10,10))
+        const sk = cad.sketch()
+            .point("p0", 0, 0, { fixed: true })
+            .point("p1", 28, 2)
+            .point("p2", -2, 38)
+            .point("pc", 12, 12)
+            .line("base", "p0", "p1", { layer: "BRACKET" })
+            .line("leg", "p0", "p2", { layer: "BRACKET" })
+            .line("hyp", "p1", "p2", { layer: "BRACKET" })
+            .circle("boss", "pc", 10, { fixedRadius: true, layer: "BOSS" })
+            .horizontal("base")
+            .vertical("leg")
+            .distance("p0", "p1", 30)
+            .distance("p0", "p2", 40)
+            .tangent("base", "boss")
+            .tangent("leg", "boss");
+
+        const solved = sk.solve();
+        cad.assert(solved.ok && solved.converged, "bracket sketch must converge");
+        cad.assert(solved.dof.fully_constrained, "bracket sketch must be fully constrained", solved.dof);
+
+        const d = new cad.Drawing({ units: "mm" });
+        sk.emitTo(d);
+        d.save("bracket.dxf");
+
+        const doc = cad.open("bracket.dxf");
+        const lines = doc.entities({ type: "LINE", layer: "BRACKET" });
+        const circles = doc.entities({ type: "CIRCLE", layer: "BOSS" });
+        const lineLens = lines.map(l => Math.round(l.length * 100) / 100).sort((a, b) => a - b);
+
+        // 2. Underconstrained sketch reports exact DOF count & free variables
+        const under = cad.sketch()
+            .point("a", 0, 0, { fixed: true })
+            .point("b", 10, 5)
+            .line("ab", "a", "b")
+            .distance("a", "b", 20)
+            .solve();
+
+        // 3. Conflicting constraints report unsatisfied constraints
+        const conflict = cad.sketch()
+            .point("a", 0, 0, { fixed: true })
+            .point("b", 10, 0)
+            .distance("a", "b", 10, { label: "d10" })
+            .distance("a", "b", 50, { label: "d50" })
+            .solve();
+
+        return {
+            fully_constrained: solved.dof.fully_constrained,
+            hyp_len: solved.lines.hyp.length,
+            boss_center: solved.circles.boss.center,
+            boss_radius: solved.circles.boss.radius,
+            reopened_lens: lineLens,
+            reopened_circle_count: circles.length,
+            reopened_circle_center: circles[0] ? circles[0].center : null,
+            reopened_circle_radius: circles[0] ? circles[0].radius : null,
+            under_fully: under.dof.fully_constrained,
+            under_count: under.dof.underconstrained_count,
+            conflict_ok: conflict.ok,
+            conflict_unsat: conflict.dof.unsatisfied_constraints.length,
+        };
+    "#;
+    let out = eval_ok_or_panic("p1 sketch solver script", script, &opts);
+    assert_eq!(out["result"]["fully_constrained"], true);
+    assert!((out["result"]["hyp_len"].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-4);
+    let bc = out["result"]["boss_center"].as_array().expect("boss_center");
+    assert!((bc[0].as_f64().unwrap_or(0.0).abs() - 10.0).abs() < 1e-4);
+    assert!((bc[1].as_f64().unwrap_or(0.0).abs() - 10.0).abs() < 1e-4);
+    assert!((out["result"]["boss_radius"].as_f64().unwrap_or(0.0) - 10.0).abs() < 1e-4);
+    assert_eq!(out["result"]["reopened_lens"], serde_json::json!([30, 40, 50]));
+    assert_eq!(out["result"]["reopened_circle_count"], 1);
+    assert!((out["result"]["reopened_circle_radius"].as_f64().unwrap_or(0.0) - 10.0).abs() < 1e-4);
+    assert_eq!(out["result"]["under_fully"], false);
+    assert!(out["result"]["under_count"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(out["result"]["conflict_ok"], false);
+    assert!(out["result"]["conflict_unsat"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn e2e_p2_construction_ir_parametric_flange_and_decompile_roundtrip() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+
+    let script = r#"
+        const ir = cad.ir({ units: "mm" })
+            .params({ od: 200, id: 80, bolt_r: 70, bolt_dia: 12, bolt_count: 6 })
+            .primitive("outer_rim", { type: "circle", center: [0, 0], radius: "$od / 2" }, { layer: "OUTLINE" })
+            .primitive("inner_bore", { type: "circle", center: [0, 0], radius: "$id / 2" }, { layer: "BORE", protected: true })
+            .primitive("bolt_seed", { type: "circle", center: [0, 0], radius: "$bolt_dia / 2" }, { layer: "SEED" })
+            .polarPattern("bolts", { source_node: "bolt_seed", count: "$bolt_count", radius: "$bolt_r" }, { layer: "HOLES" })
+            .assert("min_clear", { check: "min_clearance", targets: ["inner_bore", "bolts"], min: 15 });
+
+        ir.compileTo("flange_v1.dxf");
+        const doc1 = cad.open("flange_v1.dxf");
+        const holesV1 = doc1.entities({ type: "CIRCLE", layer: "HOLES" });
+
+        // 1. Incremental patch: only bolt_seed, bolts, and min_clear recompute; outer_rim & inner_bore preserved
+        const patchOk = ir.patchParams({ bolt_dia: 14 });
+
+        // 2. Protected node violation must reject and atomically roll back
+        let protectedErr = null;
+        try {
+            ir.patchParams({ id: 90 });
+        } catch (e) {
+            protectedErr = e.code || e.message;
+        }
+        const idAfterProtectedErr = ir.inspect().params.id;
+
+        // 3. Assertion violation (bolt_dia=40 => clearance 70 - 40 - 20 = 10 < 15) must reject & roll back
+        let assertErr = null;
+        try {
+            ir.patchParams({ bolt_dia: 40 });
+        } catch (e) {
+            assertErr = e.code || e.message;
+        }
+        const boltDiaAfterAssertErr = ir.inspect().params.bolt_dia;
+
+        // 4. Compile v2 and verify reopened DXF reflects bolt_dia=14 (radius=7) while bore=40, rim=100
+        ir.compileTo("flange_v2.dxf");
+        const doc2 = cad.open("flange_v2.dxf");
+        const holesV2 = doc2.entities({ type: "CIRCLE", layer: "HOLES" });
+        const boreV2 = doc2.entities({ type: "CIRCLE", layer: "BORE" });
+        const rimV2 = doc2.entities({ type: "CIRCLE", layer: "OUTLINE" });
+
+        // 5. doc.decompileIR() round-trip check
+        const lifted = doc2.decompileIR();
+        const liftedInfo = lifted.inspect();
+        lifted.compileTo("flange_roundtrip.dxf");
+        const docRt = cad.open("flange_roundtrip.dxf");
+        const rtCircles = docRt.entities({ type: "CIRCLE" });
+
+        return {
+            v1_holes: holesV1.length,
+            v1_hole_r: holesV1[0] ? holesV1[0].radius : 0,
+            dirty_nodes: patchOk.dirty_nodes,
+            preserved_nodes: patchOk.preserved_nodes,
+            protected_err: protectedErr,
+            id_after_protected: idAfterProtectedErr,
+            assert_err: assertErr,
+            bolt_dia_after_assert: boltDiaAfterAssertErr,
+            v2_holes: holesV2.length,
+            v2_hole_r: holesV2[0] ? holesV2[0].radius : 0,
+            v2_bore_r: boreV2[0] ? boreV2[0].radius : 0,
+            v2_rim_r: rimV2[0] ? rimV2[0].radius : 0,
+            lifted_features: liftedInfo.feature_count,
+            rt_circles: rtCircles.length,
+        };
+    "#;
+    let out = eval_ok_or_panic("p2 construction ir script", script, &opts);
+    assert_eq!(out["result"]["v1_holes"], 6);
+    assert!((out["result"]["v1_hole_r"].as_f64().unwrap_or(0.0) - 6.0).abs() < 1e-4);
+
+    let dirty = as_str_list(&out["result"]["dirty_nodes"], "dirty_nodes");
+    let preserved = as_str_list(&out["result"]["preserved_nodes"], "preserved_nodes");
+    assert!(dirty.contains(&"bolt_seed") && dirty.contains(&"bolts") && dirty.contains(&"min_clear"));
+    assert!(preserved.contains(&"outer_rim") && preserved.contains(&"inner_bore"));
+    assert!(!dirty.contains(&"outer_rim") && !dirty.contains(&"inner_bore"));
+
+    assert_eq!(out["result"]["protected_err"], "COACH_IR_PROTECTED_VIOLATION");
+    assert_eq!(out["result"]["id_after_protected"], 80.0);
+    assert_eq!(out["result"]["assert_err"], "COACH_IR_ASSERT_FAILED");
+    assert_eq!(out["result"]["bolt_dia_after_assert"], 14.0);
+
+    assert_eq!(out["result"]["v2_holes"], 6);
+    assert!((out["result"]["v2_hole_r"].as_f64().unwrap_or(0.0) - 7.0).abs() < 1e-4);
+    assert!((out["result"]["v2_bore_r"].as_f64().unwrap_or(0.0) - 40.0).abs() < 1e-4);
+    assert!((out["result"]["v2_rim_r"].as_f64().unwrap_or(0.0) - 100.0).abs() < 1e-4);
+
+    assert_eq!(out["result"]["lifted_features"], 9);
+    assert_eq!(out["result"]["rt_circles"], 9);
+
+    let cps = as_str_list(&out["stats"]["checkpoints"], "ir checkpoints");
+    assert!(
+        cps.iter().any(|s| s.contains("ir.patchParams(bolt_dia=14)") && s.contains("dirty=3,kept=2")),
+        "expected compact ir.patchParams trace, got {cps:?}"
+    );
+    assert!(
+        cps.iter().any(|s| s.contains("ERR:COACH_IR_PROTECTED_VIOLATION")),
+        "expected ERR:COACH_IR_PROTECTED_VIOLATION trace, got {cps:?}"
+    );
+}

@@ -58,6 +58,8 @@ declare namespace cad {
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
     decompile(opts?: { include_hidden?: boolean }): { snapshot_version: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string };
+    /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
+    decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
     inspect(opts?: Opts): Result;
     query(opts?: Opts): Result;
@@ -100,9 +102,87 @@ declare namespace cad {
     commit(outPath: string): Result;
   }
 
+  interface SketchConstraintOpts { priority?: number; weight?: number; label?: string; }
+  interface SolveSketchResult {
+    ok: boolean; converged: boolean; iterations: number; priority_solved: number; error?: string;
+    points: Record<string, Pt>;
+    lines: Record<string, { p0: Pt; p1: Pt; length: number }>;
+    circles: Record<string, { center: Pt; radius: number }>;
+    arcs: Record<string, { center: Pt; start: Pt; end: Pt; radius: number; start_deg: number; end_deg: number }>;
+    primitives: Array<Record<string, any>>;
+    dof: {
+      fully_constrained: boolean; underconstrained_count: number; underconstrained_vars: string[];
+      unsatisfied_constraints: Array<{ index: number; kind: string; label?: string }>;
+      warnings: Array<{ index?: number; kind?: string; label?: string; message: string }>;
+    };
+  }
+  class Sketch {
+    constructor(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number });
+    point(id: string, x: number, y: number, opts?: { fixed?: boolean; fixedX?: boolean; fixedY?: boolean }): this;
+    line(id: string, p0: string, p1: string, opts?: { layer?: string }): this;
+    circle(id: string, center: string, radius: number, opts?: { fixedRadius?: boolean; layer?: string }): this;
+    arc(id: string, center: string, start: string, end: string, opts?: { layer?: string }): this;
+    fixed(point: string, xOrOpts?: number | (SketchConstraintOpts & { x?: number; y?: number }), y?: number, opts?: SketchConstraintOpts): this;
+    coincident(p0: string, p1: string, opts?: SketchConstraintOpts): this;
+    concentric(c0: string, c1: string, opts?: SketchConstraintOpts): this;
+    distance(p0: string, p1: string, value: number, opts?: SketchConstraintOpts): this;
+    horizontalDistance(p0: string, p1: string, value: number, opts?: SketchConstraintOpts): this;
+    verticalDistance(p0: string, p1: string, value: number, opts?: SketchConstraintOpts): this;
+    horizontal(line: string, opts?: SketchConstraintOpts): this;
+    vertical(line: string, opts?: SketchConstraintOpts): this;
+    parallel(line0: string, line1: string, opts?: SketchConstraintOpts): this;
+    perpendicular(line0: string, line1: string, opts?: SketchConstraintOpts): this;
+    angle(line0: string, line1: string, degrees: number, opts?: SketchConstraintOpts): this;
+    pointsAngle(p0: string, p1: string, p2: string, degrees: number, opts?: SketchConstraintOpts): this;
+    equalLength(line0: string, line1: string, opts?: SketchConstraintOpts): this;
+    equalRadius(c0: string, c1: string, opts?: SketchConstraintOpts): this;
+    radius(target: string, value: number, opts?: SketchConstraintOpts): this;
+    midpoint(line: string, point: string, opts?: SketchConstraintOpts): this;
+    pointLineDistance(point: string, line: string, value: number, opts?: SketchConstraintOpts): this;
+    symmetric(axis: string, p0: string, p1: string, opts?: SketchConstraintOpts): this;
+    tangent(line: string, circle: string, opts?: string | (SketchConstraintOpts & { side?: "any" | "left" | "right" })): this;
+    circleTangent(c0: string, c1: string, opts?: string | (SketchConstraintOpts & { side?: "any" | "external" | "internal" })): this;
+    pointOnArc(arc: string, point: string, opts?: SketchConstraintOpts): this;
+    arcLength(arc: string, value: number, opts?: SketchConstraintOpts): this;
+    arcAngle(arc: string, degrees: number, opts?: SketchConstraintOpts): this;
+    toSpec(): object;
+    solve(): SolveSketchResult;
+    emitTo(doc: Drawing, opts?: { layer?: string; color?: number; linetype?: string; lineweight?: any }): Drawing;
+  }
+
+  interface IrNodeOpts { layer?: string; depends_on?: string[]; protected?: boolean; }
+  interface IrPatchReport {
+    revision: number; changed_roots: string[]; dirty_nodes: string[]; preserved_nodes: string[];
+    total_entities: number; rolled_back: boolean; error: string | null;
+  }
+  class ConstructionIR {
+    readonly units: string;
+    constructor(opts?: { units?: string });
+    param(name: string, value: number): this;
+    params(obj: Record<string, number>): this;
+    primitive(id: string, spec: object, opts?: IrNodeOpts): this;
+    sketch(id: string, sketchOrSpec: Sketch | object, opts?: IrNodeOpts): this;
+    polarPattern(id: string, spec: { source_node: string; count: number | string; radius: number | string; center?: [number | string, number | string]; startDeg?: number | string; stepDeg?: number | string; rotate?: boolean }, opts?: IrNodeOpts): this;
+    linearPattern(id: string, spec: { source_node: string; countX: number | string; countY?: number | string; dx: number | string; dy?: number | string }, opts?: IrNodeOpts): this;
+    assert(id: string, spec: { check: "min_clearance" | "max_bbox" | "param_range" | "non_empty" | "sketch_converged"; target?: string; targets?: string[]; param?: string; min?: number | string; max?: number | string; max_width?: number | string; max_height?: number | string }, opts?: IrNodeOpts): this;
+    addNode(nodeSpec: object): IrPatchReport;
+    removeNode(id: string, opts?: { allow_protected?: boolean }): IrPatchReport;
+    evaluate(): IrPatchReport;
+    patchParams(updates: Record<string, number>, opts?: { allow_protected?: boolean }): IrPatchReport;
+    patchNode(id: string, nodeSpec: object, opts?: { allow_protected?: boolean }): IrPatchReport;
+    inspect(): { revision: number; units: string; params: Record<string, number>; topo_order: string[]; node_count: number; feature_count: number; edge_count: number; edges: Array<{ from: string; to: string; kind: string }>; nodes_summary: any[]; total_entities: number; last_patch: IrPatchReport | null };
+    toJSON(): object;
+    flatten(): { units: string; layers: any[]; entities: any[] };
+    compileTo(outputPath: string): Result;
+  }
+
   class CoachError extends Error { code: string; detail?: any; }
 
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean }): DrawingDoc;
+  function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
+  function solveSketch(spec: object): SolveSketchResult;
+  function ir(opts?: { units?: string }): ConstructionIR;
+  function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
   function query(path: string, opts?: Opts): Result;

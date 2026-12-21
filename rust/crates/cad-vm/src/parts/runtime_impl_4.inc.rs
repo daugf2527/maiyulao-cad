@@ -11,6 +11,31 @@ impl Runtime {
         self.heap.heap_bytes_peak()
     }
 
+    pub fn gc_runs(&self) -> u64 {
+        self.heap.gc_runs()
+    }
+
+    pub fn hot_lines_snapshot(&self, limit: usize) -> Vec<Value> {
+        let mut hot: Vec<_> = self
+            .line_instructions
+            .iter()
+            .flat_map(|(function, lines)| {
+                lines.iter().map(move |(line, count)| {
+                    json!({"function": function, "line": line, "instructions": count})
+                })
+            })
+            .collect();
+        hot.sort_by(|a, b| {
+            b["instructions"]
+                .as_u64()
+                .cmp(&a["instructions"].as_u64())
+                .then_with(|| a["function"].as_str().cmp(&b["function"].as_str()))
+                .then_with(|| a["line"].as_u64().cmp(&b["line"].as_u64()))
+        });
+        hot.truncate(limit);
+        hot
+    }
+
     pub fn provide_library(&mut self, _library: &str, methods: BTreeMap<String, String>) -> State {
         self.resume_and_next(json!({"methods": methods}), false)
     }
@@ -230,17 +255,7 @@ impl Runtime {
     }
 
     fn infinite_loop_error(&self, reason: &str, detail: String) -> Value {
-        let mut hot: Vec<_> = self
-            .line_instructions
-            .iter()
-            .flat_map(|(function, lines)| {
-                lines.iter().map(move |(line, count)| {
-                    json!({"function": function, "line": line, "instructions": count})
-                })
-            })
-            .collect();
-        hot.sort_by(|a, b| b["instructions"].as_u64().cmp(&a["instructions"].as_u64()));
-        hot.truncate(8);
+        let hot = self.hot_lines_snapshot(8);
         let work_loc = self.work_site().map(|(_, at)| at);
         let snippet = work_loc
             .as_ref()
@@ -329,17 +344,7 @@ impl Runtime {
         self.frames.push(frame);
     }
     fn budget_error(&self) -> Value {
-        let mut hot: Vec<_> = self
-            .line_instructions
-            .iter()
-            .flat_map(|(function, lines)| {
-                lines.iter().map(move |(line, count)| {
-                    json!({"function": function, "line": line, "instructions": count})
-                })
-            })
-            .collect();
-        hot.sort_by(|a, b| b["instructions"].as_u64().cmp(&a["instructions"].as_u64()));
-        hot.truncate(8);
+        let hot = self.hot_lines_snapshot(8);
         let work_loc = self.work_site().map(|(_, at)| at);
         let snippet = work_loc
             .as_ref()

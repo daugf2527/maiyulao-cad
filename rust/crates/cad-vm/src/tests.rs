@@ -464,3 +464,254 @@ const pts = doc.polarArray(4, 10, (i, x, y) => {
         );
     }
 }
+
+fn known_cad_globals() -> BTreeMap<String, Vec<String>> {
+    let mut globals = BTreeMap::new();
+    globals.insert(
+        "cad".to_owned(),
+        vec![
+            "open".to_owned(),
+            "inspect".to_owned(),
+            "query".to_owned(),
+            "measure".to_owned(),
+            "audit".to_owned(),
+            "Drawing".to_owned(),
+            "failNow".to_owned(),
+        ],
+    );
+    globals
+}
+
+#[test]
+fn preflight_catches_unknown_api_member_with_levenshtein_suggestion_and_location() {
+    let vm = CadVm::new(CadVmConfig {
+        known_globals: known_cad_globals(),
+        ..CadVmConfig::default()
+    });
+    let mut host = MockCadHost::new();
+    let src = "const x = 1;\ncad.opne(\"a.dxf\");\n";
+    let err = vm
+        .eval(src, &mut host)
+        .expect_err("typo cad.opne must fail preflight");
+    assert_eq!(err.code, "PREFLIGHT_ERROR");
+    assert_eq!(err.name, "PreflightError");
+    assert!(
+        err.message.contains("cad.open"),
+        "expected Levenshtein suggestion for cad.open, got: {}",
+        err.message
+    );
+    let loc = err.location.as_ref().expect("location must be present");
+    assert_eq!(loc.line, 2);
+    assert_eq!(loc.column, 5);
+    assert!(
+        err.snippet.as_deref().unwrap_or("").contains("cad.opne"),
+        "unexpected snippet: {:?}",
+        err.snippet
+    );
+    assert_eq!(
+        err.raw["diagnostics"][0]["code"],
+        json!("PREFLIGHT_UNKNOWN_API")
+    );
+    assert_eq!(
+        err.raw["diagnostics"][0]["suggestion"],
+        json!("Did you mean `cad.open`?")
+    );
+    let tel = err.telemetry.as_ref().expect("telemetry must be attached");
+    assert_eq!(tel.source_bytes, src.len());
+    assert!(tel.ast_nodes > 0);
+    assert_eq!(tel.compiled_instructions, 0);
+
+    // Shadowed local `cad` binding must NOT trigger PREFLIGHT_UNKNOWN_API
+    let shadowed = vm
+        .eval(
+            "const cad = { opne: (s) => `local:${s}` }; cad.opne(\"ok\")",
+            &mut host,
+        )
+        .expect("shadowed local cad must bypass global API check");
+    assert_eq!(shadowed.value, json!("local:ok"));
+}
+
+#[test]
+fn preflight_blocks_host_require_modules_and_allows_registered() {
+    let vm = CadVm::default();
+    let mut host = NoopHost;
+
+    for src in [
+        "const fs = require(\"fs\"); fs.readFileSync(\"/etc/hosts\");",
+        "const fs = require(\"node:fs\"); fs;",
+        "const cp = require(\"child_process\"); cp;",
+    ] {
+        let err = vm
+            .eval(src, &mut host)
+            .expect_err("blocked host require must fail preflight");
+        assert_eq!(err.code, "PREFLIGHT_ERROR");
+        assert_eq!(err.name, "PreflightError");
+        assert_eq!(
+            err.raw["diagnostics"][0]["code"],
+            json!("PREFLIGHT_BLOCKED_MODULE")
+        );
+        assert!(err.raw["diagnostics"][0]["suggestion"].as_str().is_some());
+        assert!(err.telemetry.is_some());
+    }
+
+    // Explicitly registered module is allowed by preflight
+    let report = crate::preflight_source(
+        "const p = require(\"path\"); p;",
+        "script.ts",
+        &BTreeMap::new(),
+        &["path".to_owned()],
+    )
+    .expect("preflight should succeed");
+    assert!(report.errors.is_empty());
+}
+
+#[test]
+fn preflight_warns_on_unnecessary_await_and_empty_script_without_blocking() {
+    let vm = CadVm::new(CadVmConfig {
+        known_globals: known_cad_globals(),
+        ..CadVmConfig::default()
+    });
+    let mut host = MockCadHost::new();
+
+    let out = vm
+        .eval("const d = await cad.open(\"a.dxf\"); return d.source;", &mut host)
+        .expect("await on synchronous cad.open should warn without blocking");
+    assert_eq!(out.value, json!("a.dxf"));
+    assert!(
+        out.telemetry
+            .preflight_warnings
+            .iter()
+            .any(|w| w.code == "PREFLIGHT_UNNECESSARY_AWAIT"),
+        "expected PREFLIGHT_UNNECESSARY_AWAIT warning, got: {:?}",
+        out.telemetry.preflight_warnings
+    );
+
+    let mut noop = NoopHost;
+    let empty_out = vm
+        .eval("// comment only\n", &mut noop)
+        .expect("comment-only script should run with warning");
+    assert!(
+        empty_out
+            .telemetry
+            .preflight_warnings
+            .iter()
+            .any(|w| w.code == "PREFLIGHT_EMPTY_SCRIPT")
+    );
+}
+
+#[test]
+fn telemetry_reports_compile_exec_heap_and_gc_runs_on_allocation_loop() {
+    let vm = CadVm::new(CadVmConfig {
+        max_instructions: 500_000,
+        max_heap_bytes: 32 * 1024 * 1024,
+        ..CadVmConfig::default()
+    });
+    let mut host = NoopHost;
+    let src = r#"
+function churn(n: number): number {
+    let last = 0;
+    for (let i = 0; i < n; i++) {
+        const tmp = { idx: i, tag: "item-" + i };
+        last = tmp.idx;
+    }
+    return last;
+}
+return churn(5000);
+"#;
+    let out = vm
+        .eval(src, &mut host)
+        .expect("allocation loop should complete cleanly");
+    assert_eq!(out.value, json!(4999));
+
+    let tel = &out.telemetry;
+    assert_eq!(tel.source_bytes, src.len());
+    assert!(tel.ast_nodes > 0);
+    assert!(tel.compiled_functions >= 2);
+    assert!(tel.compiled_instructions > 0);
+    assert!(tel.instructions_used > 0);
+    assert_eq!(tel.instructions_used, out.instructions_used);
+    assert_eq!(tel.instruction_limit, 500_000);
+    assert!(tel.heap_bytes_peak > 0);
+    assert_eq!(tel.heap_bytes_peak, out.heap_bytes_peak);
+    assert_eq!(tel.heap_limit_bytes, 32 * 1024 * 1024);
+    assert!(
+        tel.gc_runs >= 1,
+        "expected GC to run at least once during 5000-object allocation loop, got {}",
+        tel.gc_runs
+    );
+
+    // Near-budget successful execution also captures hot_lines
+    let tight_limit = (out.instructions_used as usize).saturating_add(1_000);
+    let vm_near = CadVm::new(CadVmConfig {
+        max_instructions: tight_limit,
+        ..CadVmConfig::default()
+    });
+    let near_out = vm_near
+        .eval(src, &mut host)
+        .expect("near-budget run should still succeed");
+    assert!(
+        !near_out.telemetry.hot_lines.is_empty(),
+        "hot_lines should be populated when instructions_used * 2 >= max_instructions"
+    );
+}
+
+#[test]
+fn error_telemetry_populated_on_syntax_error_and_instruction_budget_exceeded() {
+    let mut host = NoopHost;
+
+    // 1. SYNTAX_ERROR preserves syntax error code/location AND attaches telemetry
+    let vm_syntax = CadVm::default();
+    let bad_src = "const broken = (;\n";
+    let syn_err = vm_syntax
+        .eval(bad_src, &mut host)
+        .expect_err("broken syntax must fail");
+    assert_eq!(syn_err.code, "SYNTAX_ERROR");
+    let syn_tel = syn_err
+        .telemetry
+        .as_ref()
+        .expect("SYNTAX_ERROR must include telemetry");
+    assert_eq!(syn_tel.source_bytes, bad_src.len());
+    assert_eq!(syn_tel.instruction_limit, crate::DEFAULT_MAX_INSTRUCTIONS);
+    assert_eq!(syn_tel.heap_limit_bytes, crate::DEFAULT_MAX_HEAP_BYTES);
+
+    // 2. INSTRUCTION_BUDGET_EXCEEDED attaches telemetry with hot_lines pointing at tight loop
+    let vm_fuel = CadVm::new(CadVmConfig {
+        max_instructions: 3_000,
+        ..CadVmConfig::default()
+    });
+    let loop_src = "let acc = 0;\nfor (let i = 0; i < 100000; i++) {\n  acc += i;\n}\nreturn acc;\n";
+    let fuel_err = vm_fuel
+        .eval(loop_src, &mut host)
+        .expect_err("tight loop must hit instruction limit");
+    assert_eq!(fuel_err.code, "INSTRUCTION_BUDGET_EXCEEDED");
+    let fuel_tel = fuel_err
+        .telemetry
+        .as_ref()
+        .expect("INSTRUCTION_BUDGET_EXCEEDED must include telemetry");
+    assert_eq!(fuel_tel.source_bytes, loop_src.len());
+    assert!(fuel_tel.compiled_functions >= 1);
+    assert!(fuel_tel.compiled_instructions > 0);
+    assert!(fuel_tel.instructions_used > 0);
+    assert!(fuel_tel.heap_bytes_peak > 0);
+    assert!(!fuel_tel.hot_lines.is_empty());
+    let top_line = fuel_tel.hot_lines[0]["line"].as_u64().unwrap_or(0);
+    assert!(
+        top_line == 2 || top_line == 3,
+        "expected top hot line to point to loop line 2 or 3, got {:?}",
+        fuel_tel.hot_lines
+    );
+
+    // 3. eval_with_module_bootstrap also runs preflight and populates telemetry
+    let vm_boot = CadVm::new(CadVmConfig {
+        known_globals: known_cad_globals(),
+        ..CadVmConfig::default()
+    });
+    let mut boot_host = NativeBootstrapHost::new();
+    let boot_err = vm_boot
+        .eval_with_module_bootstrap("cad", BOOTSTRAP_JS, "cad.opne(\"x.dwg\");", &mut boot_host)
+        .expect_err("bootstrap eval must fail preflight on typo");
+    assert_eq!(boot_err.code, "PREFLIGHT_ERROR");
+    assert!(boot_err.message.contains("cad.open"));
+    assert!(boot_host.opened.is_empty());
+    assert!(boot_err.telemetry.is_some());
+}

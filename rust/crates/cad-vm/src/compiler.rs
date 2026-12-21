@@ -700,7 +700,7 @@ fn parse_escaped_triple_quote(
 /// `r"""..."""` / `R"""..."""` raw verbatim) into standard JSON-escaped JS string
 /// literals while preserving exact line numbers via newline-bearing block comments.
 /// Standard JS never permits `"""`, so this cannot alter any valid JS/TS program.
-fn preprocess_raw_triple_quotes(source: &str) -> Result<String> {
+pub(crate) fn preprocess_raw_triple_quotes(source: &str) -> Result<String> {
     if !source.contains("\"\"\"") {
         return Ok(source.to_owned());
     }

@@ -1318,6 +1318,7 @@ API CONTRACT (`globalThis.cad`):
   - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
   - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
   - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
+  - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
   - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
   - `doc.inspect(opts?)`, `doc.query(opts?)`, `doc.measure(opts?)`, `doc.audit(opts?)`, `doc.render(out, opts?)`, `doc.note(out, notes, opts?)`
 - Parametric creation: `const d = new cad.Drawing({ units?: 'mm'|'m'|'in' })`:
@@ -1325,6 +1326,8 @@ API CONTRACT (`globalThis.cad`):
   - `.rect(x,y,w,h,opts?)`, `.centeredRect(cx,cy,w,h,opts?)`, `.offsetRect(x,y,w,h,delta,opts?)`, `.polyline(pts,{closed?,bulges?,layer?})`, `.offsetPolyline(pts,delta,opts?)`
   - `.text(x,y,val,opts?)`, `.mtext(x,y,val,opts?)`, `.linearDim(p1,p2,{offset?,layer?,text?,axis?})`, `.block(name, builderFn, {base_point?})`, `.insert(block,x,y,{layer?,scale?,rotation?,attrs?})`
   - `.polarArray(n, r, (i,x,y,deg)=>..., {center?,startDeg?,stepDeg?})`, `.axisGrid({xSpans,ySpans,origin?,overhang?})`, `.raw(specEntity)`, `.toSpec()`, `.save(outPath, opts?)`
+- 2D constraint sketch solver: `cad.sketch(opts?)` / `cad.solveSketch(spec)` -> fluent `.point/.line/.circle/.arc` + constraints (`.fixed/.coincident/.distance/.horizontal/.vertical/.parallel/.perpendicular/.angle/.tangent/.radius/...`) -> `.solve()` (with DOF diagnostics) -> `.emitTo(doc, opts?)`
+- Parametric dependency IR: `cad.ir(opts?)` / `cad.loadIR(json)` -> `.param/.params/.primitive/.sketch/.polarPattern/.linearPattern/.assert/.evaluate()/.patchParams(updates,{allow_protected?})/.patchNode(id,spec)/.inspect()/.toJSON()/.flatten()/.compileTo(outPath)`
 - Top-level helpers: `cad.inspect(fileOrDir, opts?)`, `cad.query(path, opts?)`, `cad.measure(path, opts?)`, `cad.audit(fileOrProjectDir, opts?)` (pass dir for multi-sheet index/callout audit), `cad.diff(a, b, opts?)`, `cad.render(path, out, opts?)`, `cad.schema(verb?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.note(path, out, notes)`, `cad.assert(cond, msg, detail?)`, `cad.checkAll(fns)`, `cad.assertProtected(before, after, {layers?,handles?,tol?})`, `cad.polarPoints(...)`, `cad.axisGrid(...)`, `cad.dts()`, `cad.help()`.
 
 EXAMPLES:

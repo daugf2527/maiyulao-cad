@@ -205,17 +205,8 @@ impl OpenDocHandle {
                     scene_bbox(&sc),
                 )))
             }
-            "decompile" => {
-                let sc = self.scene(include_hidden)?;
-                let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
-                    .map_err(|e| e.to_string())?;
-                Ok(decompile_document(
-                    &self.cached.doc,
-                    &sc,
-                    &version.token(),
-                    include_hidden,
-                ))
-            }
+            "decompile" => self.method_decompile(include_hidden),
+            "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => super::call_inspect_in_process(&self.path_str, opts),
             "query" => super::call_query_in_process(&self.path_str, opts),
             "measure" => super::call_measure_in_process(&self.path_str, opts),
@@ -251,9 +242,38 @@ impl OpenDocHandle {
                 )
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
             )),
         }
+    }
+
+    fn method_decompile(&self, include_hidden: bool) -> Result<Value, String> {
+        let sc = self.scene(include_hidden)?;
+        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
+            .map_err(|e| e.to_string())?;
+        Ok(decompile_document(
+            &self.cached.doc,
+            &sc,
+            &version.token(),
+            include_hidden,
+        ))
+    }
+
+    fn method_decompile_ir(&self, include_hidden: bool) -> Result<Value, String> {
+        let sc = self.scene(include_hidden)?;
+        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
+            .map_err(|e| e.to_string())?;
+        let decompiled =
+            decompile_document(&self.cached.doc, &sc, &version.token(), include_hidden);
+        let entities = decompiled
+            .get("entities")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        Ok(super::construction_ir::lift_entities_to_ir(
+            entities,
+            &sc.units.name,
+        ))
     }
 
     fn top_level_space_entities(&self) -> Result<Vec<&acadrust::EntityType>, String> {

@@ -668,7 +668,7 @@ fn handle_request_with_config(
                         "name": "maiyulao-cad",
                         "version": CORE_VERSION
                     },
-                    "instructions": "Use `cad_eval` to run JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad`. Prefer `const doc = cad.open(path)` to reuse the in-memory document cache, filter in Rust (`doc.entities/rawEntities/texts/dimensions/inserts/loops/duplicateSegments`), pass `{ include_hidden: true }` when inspecting frozen/off layers, pass a directory path to `cad.audit(dirPath)` for multi-sheet project consistency, return `doc.render('preview.jpg', ...)` to inspect drawings visually, and call `cad.dts()` for the full TypeScript API declaration."
+                    "instructions": "Use `cad_eval` to run JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad`. Prefer `const doc = cad.open(path)` to reuse the in-memory document cache, filter in Rust (`doc.entities/rawEntities/texts/dimensions/inserts/loops/duplicateSegments`), pass `{ include_hidden: true }` when inspecting frozen/off layers, pass a directory path to `cad.audit(dirPath)` for multi-sheet project consistency, use `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs, return `doc.render('preview.jpg', ...)` to inspect drawings visually, and call `cad.dts()` for the full TypeScript API declaration."
                 })
             } else {
                 json!({

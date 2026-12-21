@@ -761,6 +761,7 @@ class DrawingDoc {
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
   decompile(opts) { return this._h.decompile(opts || {}); }
+  decompileIR(opts) { return new ConstructionIR(__native.irLoad(this._h.decompileIR(opts || {}))); }
   beginEdit() { return new EditTransaction(this.path, this.snapshotVersion()); }
   inspect(opts) { return this._h.inspect(opts || {}); }
   query(opts) { return this._h.query(opts || {}); }
@@ -807,10 +808,340 @@ function checkAll(checks) {
   return { ok: true, passed: checks.length };
 }
 
+class Sketch {
+  constructor(opts) {
+    this._points = [];
+    this._lines = [];
+    this._circles = [];
+    this._arcs = [];
+    this._arcIds = {};
+    this._constraints = [];
+    this._options = opts && typeof opts === "object" ? Object.assign({}, opts) : null;
+    this._lastResult = null;
+  }
+
+  _addConstraint(base, opts) {
+    const c = Object.assign({}, base);
+    if (opts && typeof opts === "object") {
+      if (__isFiniteNum(opts.priority)) c.priority = Math.floor(opts.priority);
+      if (__isFiniteNum(opts.weight)) c.weight = opts.weight;
+      if (typeof opts.label === "string" && opts.label.length > 0) c.label = opts.label;
+      if (typeof opts.side === "string" && opts.side.length > 0) c.side = opts.side;
+      if (__isFiniteNum(opts.x)) c.x = opts.x;
+      if (__isFiniteNum(opts.y)) c.y = opts.y;
+    }
+    this._constraints.push(c);
+    this._lastResult = null;
+    return this;
+  }
+
+  point(id, x, y, opts) {
+    const o = opts || {};
+    const p = { id: String(id), x: x, y: y };
+    if (o.fixed) p.fixed = true;
+    if (o.fixedX) p.fixedX = true;
+    if (o.fixedY) p.fixedY = true;
+    this._points.push(p);
+    this._lastResult = null;
+    return this;
+  }
+
+  line(id, p0, p1, opts) {
+    const o = opts || {};
+    const l = { id: String(id), p0: String(p0), p1: String(p1) };
+    if (o.layer) l.layer = String(o.layer);
+    this._lines.push(l);
+    this._lastResult = null;
+    return this;
+  }
+
+  circle(id, center, radius, opts) {
+    const o = opts || {};
+    const c = { id: String(id), center: String(center), radius: radius };
+    if (o.fixedRadius) c.fixedRadius = true;
+    if (o.layer) c.layer = String(o.layer);
+    this._circles.push(c);
+    this._lastResult = null;
+    return this;
+  }
+
+  arc(id, center, start, end, opts) {
+    const o = opts || {};
+    const sid = String(id);
+    const a = { id: sid, center: String(center), start: String(start), end: String(end) };
+    if (o.layer) a.layer = String(o.layer);
+    this._arcs.push(a);
+    this._arcIds[sid] = true;
+    this._lastResult = null;
+    return this;
+  }
+
+  fixed(point, xOrOpts, y, opts) {
+    if (__isFiniteNum(xOrOpts) && __isFiniteNum(y)) {
+      return this._addConstraint({ kind: "fixed", point: String(point), x: xOrOpts, y: y }, opts);
+    }
+    if (xOrOpts && typeof xOrOpts === "object") {
+      return this._addConstraint({ kind: "fixed", point: String(point) }, xOrOpts);
+    }
+    return this._addConstraint({ kind: "fixed", point: String(point) }, opts);
+  }
+
+  coincident(p0, p1, opts) {
+    return this._addConstraint({ kind: "coincident", p0: String(p0), p1: String(p1) }, opts);
+  }
+
+  concentric(c0, c1, opts) {
+    return this._addConstraint({ kind: "concentric", c0: String(c0), c1: String(c1) }, opts);
+  }
+
+  distance(p0, p1, value, opts) {
+    return this._addConstraint({ kind: "distance", p0: String(p0), p1: String(p1), value: value }, opts);
+  }
+
+  horizontalDistance(p0, p1, value, opts) {
+    return this._addConstraint(
+      { kind: "horizontalDistance", p0: String(p0), p1: String(p1), value: value },
+      opts
+    );
+  }
+
+  verticalDistance(p0, p1, value, opts) {
+    return this._addConstraint(
+      { kind: "verticalDistance", p0: String(p0), p1: String(p1), value: value },
+      opts
+    );
+  }
+
+  horizontal(line, opts) {
+    return this._addConstraint({ kind: "horizontal", line: String(line) }, opts);
+  }
+
+  vertical(line, opts) {
+    return this._addConstraint({ kind: "vertical", line: String(line) }, opts);
+  }
+
+  parallel(line0, line1, opts) {
+    return this._addConstraint({ kind: "parallel", line0: String(line0), line1: String(line1) }, opts);
+  }
+
+  perpendicular(line0, line1, opts) {
+    return this._addConstraint(
+      { kind: "perpendicular", line0: String(line0), line1: String(line1) },
+      opts
+    );
+  }
+
+  angle(line0, line1, degrees, opts) {
+    return this._addConstraint(
+      { kind: "angle", line0: String(line0), line1: String(line1), degrees: degrees },
+      opts
+    );
+  }
+
+  pointsAngle(p0, p1, p2, degrees, opts) {
+    return this._addConstraint(
+      { kind: "pointsAngle", p0: String(p0), p1: String(p1), p2: String(p2), degrees: degrees },
+      opts
+    );
+  }
+
+  equalLength(line0, line1, opts) {
+    return this._addConstraint(
+      { kind: "equalLength", line0: String(line0), line1: String(line1) },
+      opts
+    );
+  }
+
+  equalRadius(c0, c1, opts) {
+    return this._addConstraint({ kind: "equalRadius", c0: String(c0), c1: String(c1) }, opts);
+  }
+
+  radius(target, value, opts) {
+    const tid = String(target);
+    const base = this._arcIds[tid]
+      ? { kind: "radius", arc: tid, value: value }
+      : { kind: "radius", circle: tid, value: value };
+    return this._addConstraint(base, opts);
+  }
+
+  midpoint(line, point, opts) {
+    return this._addConstraint({ kind: "midpoint", line: String(line), point: String(point) }, opts);
+  }
+
+  pointLineDistance(point, line, value, opts) {
+    return this._addConstraint(
+      { kind: "pointLineDistance", point: String(point), line: String(line), value: value },
+      opts
+    );
+  }
+
+  symmetric(axis, p0, p1, opts) {
+    return this._addConstraint(
+      { kind: "symmetric", axis: String(axis), p0: String(p0), p1: String(p1) },
+      opts
+    );
+  }
+
+  tangent(line, circle, optsOrSide) {
+    const o = typeof optsOrSide === "string" ? { side: optsOrSide } : optsOrSide;
+    return this._addConstraint(
+      { kind: "lineTangentToCircle", line: String(line), circle: String(circle) },
+      o
+    );
+  }
+
+  circleTangent(c0, c1, optsOrSide) {
+    const o = typeof optsOrSide === "string" ? { side: optsOrSide } : optsOrSide;
+    return this._addConstraint(
+      { kind: "circleTangentToCircle", c0: String(c0), c1: String(c1) },
+      o
+    );
+  }
+
+  pointOnArc(arc, point, opts) {
+    return this._addConstraint({ kind: "pointOnArc", arc: String(arc), point: String(point) }, opts);
+  }
+
+  arcLength(arc, value, opts) {
+    return this._addConstraint({ kind: "arcLength", arc: String(arc), value: value }, opts);
+  }
+
+  arcAngle(arc, degrees, opts) {
+    return this._addConstraint({ kind: "arcAngle", arc: String(arc), degrees: degrees }, opts);
+  }
+
+  toSpec() {
+    const spec = {
+      points: this._points,
+      lines: this._lines,
+      circles: this._circles,
+      arcs: this._arcs,
+      constraints: this._constraints,
+    };
+    if (this._options) spec.options = this._options;
+    return spec;
+  }
+
+  solve() {
+    const res = __native.solveSketch(this.toSpec());
+    this._lastResult = res;
+    return res;
+  }
+
+  emitTo(doc, opts) {
+    if (!doc || typeof doc.line !== "function") {
+      throw new CoachError("COACH_INVALID_DRAWING", "Sketch.emitTo(doc) requires a cad.Drawing instance");
+    }
+    const res = this._lastResult || this.solve();
+    if (!res || !res.ok) {
+      throw new CoachError(
+        "COACH_SKETCH_NOT_SOLVED",
+        "Sketch did not converge before emitTo()",
+        { dof: res ? res.dof : null, error: res ? res.error : null }
+      );
+    }
+    const o = opts || {};
+    const prims = Array.isArray(res.primitives) ? res.primitives : [];
+    for (let i = 0; i < prims.length; i++) {
+      const p = prims[i];
+      const pOpts = {};
+      if (p.layer || o.layer) pOpts.layer = p.layer || o.layer;
+      if (__isFiniteNum(o.color)) pOpts.color = o.color;
+      if (o.linetype) pOpts.linetype = o.linetype;
+      if (o.lineweight !== undefined) pOpts.lineweight = o.lineweight;
+      if (p.id) pOpts.id = p.id;
+      if (p.type === "line") {
+        doc.line(p.from, p.to, pOpts);
+      } else if (p.type === "circle") {
+        doc.circle(p.center, p.radius, pOpts);
+      } else if (p.type === "arc") {
+        doc.arc(p.center, p.radius, p.start_deg, p.end_deg, pOpts);
+      }
+    }
+    return doc;
+  }
+}
+
+class ConstructionIR {
+  constructor(handleOrOpts) {
+    if (handleOrOpts && handleOrOpts.__cad_handle_type === "ConstructionIR") {
+      this._h = handleOrOpts;
+    } else {
+      this._h = __native.irCreate(handleOrOpts || {});
+    }
+    this.units = this._h.units || "mm";
+  }
+
+  _buildNode(id, kind, spec, opts) {
+    const o = opts || {};
+    const node = {
+      id: String(id),
+      kind: kind,
+      spec: spec,
+    };
+    const layer = o.layer !== undefined ? o.layer : (spec && typeof spec === "object" ? spec.layer : undefined);
+    if (layer !== undefined && layer !== null) node.layer = String(layer);
+    const deps = o.depends_on || o.dependsOn;
+    if (Array.isArray(deps)) node.depends_on = deps.map(String);
+    if (o.protected) node.protected = true;
+    return node;
+  }
+
+  param(name, value) {
+    this._h.param(String(name), value);
+    return this;
+  }
+
+  params(obj) {
+    this._h.setParams(obj);
+    return this;
+  }
+
+  primitive(id, spec, opts) {
+    this._h.addNode(this._buildNode(id, "primitive", spec, opts));
+    return this;
+  }
+
+  sketch(id, sketchOrSpec, opts) {
+    const spec = sketchOrSpec && typeof sketchOrSpec.toSpec === "function"
+      ? sketchOrSpec.toSpec()
+      : sketchOrSpec;
+    this._h.addNode(this._buildNode(id, "sketch", spec, opts));
+    return this;
+  }
+
+  polarPattern(id, spec, opts) {
+    this._h.addNode(this._buildNode(id, "polar_pattern", spec, opts));
+    return this;
+  }
+
+  linearPattern(id, spec, opts) {
+    this._h.addNode(this._buildNode(id, "linear_pattern", spec, opts));
+    return this;
+  }
+
+  assert(id, spec, opts) {
+    this._h.addNode(this._buildNode(id, "assert", spec, opts));
+    return this;
+  }
+
+  addNode(nodeSpec) { return this._h.addNode(nodeSpec); }
+  removeNode(id, opts) { return this._h.removeNode(String(id), opts || {}); }
+  evaluate() { return this._h.evaluate(); }
+  patchParams(updates, opts) { return this._h.patchParams(updates, opts || {}); }
+  patchNode(id, nodeSpec, opts) { return this._h.patchNode(String(id), nodeSpec, opts || {}); }
+  inspect() { return this._h.inspect(); }
+  toJSON() { return this._h.toJSON(); }
+  flatten() { return this._h.flatten(); }
+  compileTo(outputPath) { return this._h.compileTo(outputPath); }
+}
+
 return {
   Drawing: Drawing,
   EditTransaction: EditTransaction,
   CoachError: CoachError,
+  Sketch: Sketch,
+  ConstructionIR: ConstructionIR,
   open: function (path, opts) {
     return new DrawingDoc(__native.open(path, opts || {}));
   },
@@ -831,6 +1162,10 @@ return {
   },
   polarPoints: polarPoints,
   axisGrid: axisGrid,
+  sketch: function (opts) { return new Sketch(opts); },
+  solveSketch: function (spec) { return __native.solveSketch(spec); },
+  ir: function (opts) { return new ConstructionIR(opts); },
+  loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },
 };

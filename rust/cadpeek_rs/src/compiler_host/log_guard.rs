@@ -1,6 +1,7 @@
 //! Rate-limited execution-step + data-flow tracing and console log compression
 //! for the in-process CAD JS/TS compiler host (`compiler_host`).
 
+use cad_vm::{VmError, VmPhaseTelemetry};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -323,7 +324,13 @@ fn extract_err_tag(err_msg: &str) -> String {
             return truncate_chars(&sanitize_single_line(msg), 40);
         }
     }
-    truncate_chars(&sanitize_single_line(err_msg.trim()), 40)
+    let trimmed = err_msg.trim();
+    if let Some((code, _)) = trimmed.split_once(": ") {
+        if code.starts_with("COACH_") {
+            return truncate_chars(code, 40);
+        }
+    }
+    truncate_chars(&sanitize_single_line(trimmed), 40)
 }
 
 fn summarize_audit_output(val: &Value) -> TraceOutput {
@@ -533,6 +540,28 @@ pub(super) fn build_module_trace(
             let b = arg_basename_limit(args, 1, 12);
             ("assertProtected", format!("assertProtected({a}->{b})"))
         }
+        "solveSketch" => {
+            let spec = args.first().and_then(Value::as_object);
+            let pts = spec
+                .and_then(|o| o.get("points"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let cs = spec
+                .and_then(|o| o.get("constraints"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            ("solveSketch", format!("solveSketch(pts={pts},c={cs})"))
+        }
+        "irCreate" => {
+            let units = args
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("units"))
+                .and_then(Value::as_str)
+                .unwrap_or("mm");
+            ("ir.create", format!("ir.create({})", truncate_chars(units, 8)))
+        }
+        "irLoad" => ("ir.load", "ir.load()".to_owned()),
         other => (other, format!("{other}()")),
     };
 
@@ -546,6 +575,7 @@ pub(super) fn build_module_trace(
             "inspect" => summarize_inspect_output(val),
             "query" => summarize_query_output(val),
             "measure" => summarize_measure_output(val),
+            "solveSketch" => TraceOutput::Text(super::sketch_solver::solve_sketch_summary(val)),
             _ => TraceOutput::Text("ok".to_owned()),
         }
     } else {
@@ -576,6 +606,7 @@ pub(super) fn build_handle_trace(
             format!("note({doc_base}->{out},n={n})")
         }
         "audit" => format!("audit({doc_base})"),
+        "decompileIR" => format!("decompileIR({doc_base})"),
         "pointInLoop" => {
             let flt = format_query_filters(args.get(2).and_then(Value::as_object));
             if flt.is_empty() {
@@ -606,6 +637,13 @@ pub(super) fn build_handle_trace(
                 val.get("inside").and_then(Value::as_bool).unwrap_or(false),
             ),
             "audit" => summarize_audit_output(val),
+            "decompileIR" => {
+                let n = val
+                    .get("nodes")
+                    .and_then(Value::as_object)
+                    .map_or(0, Map::len);
+                TraceOutput::Text(format!("nodes={n}"))
+            }
             "inspect" => summarize_inspect_output(val),
             "query" => summarize_query_output(val),
             "measure" => summarize_measure_output(val),
@@ -617,6 +655,115 @@ pub(super) fn build_handle_trace(
 
     TraceStep {
         op_key: method.to_owned(),
+        input_label,
+        output,
+    }
+}
+
+fn format_compact_kv(obj: &Map<String, Value>, max_chars: usize) -> String {
+    let mut parts = Vec::with_capacity(obj.len().min(4));
+    for (k, v) in obj.iter().take(4) {
+        let val_s = match v {
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => truncate_chars(s, 8),
+            Value::Bool(b) => b.to_string(),
+            _ => "...".to_owned(),
+        };
+        parts.push(format!("{k}={val_s}"));
+    }
+    if obj.len() > 4 {
+        parts.push(format!("+{}", obj.len() - 4));
+    }
+    truncate_chars(&parts.join(","), max_chars)
+}
+
+fn summarize_ir_patch_output(val: &Value) -> TraceOutput {
+    let rev = val.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let dirty = val
+        .get("dirty_nodes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let kept = val
+        .get("preserved_nodes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    TraceOutput::Text(format!("rev={rev},dirty={dirty},kept={kept}"))
+}
+
+/// Build a compact execution-step trace entry for a `ConstructionIR` handle call.
+pub(super) fn build_ir_handle_trace(
+    method: &str,
+    args: &[Value],
+    json_out: Option<&Value>,
+    err: Option<&str>,
+) -> TraceStep {
+    let input_label = match method {
+        "param" => {
+            let k = args.first().and_then(Value::as_str).unwrap_or("");
+            let v = args
+                .get(1)
+                .and_then(Value::as_f64)
+                .map_or_else(String::new, |n| format!("{n}"));
+            format!("ir.param({}={})", truncate_chars(k, 14), truncate_chars(&v, 10))
+        }
+        "setParams" | "patchParams" => {
+            let kv = args
+                .first()
+                .and_then(Value::as_object)
+                .map_or_else(String::new, |o| format_compact_kv(o, 28));
+            format!("ir.{method}({kv})")
+        }
+        "addNode" => {
+            let id = args
+                .first()
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("ir.addNode({})", truncate_chars(id, 20))
+        }
+        "removeNode" | "patchNode" => {
+            let id = args.first().and_then(Value::as_str).unwrap_or("");
+            format!("ir.{method}({})", truncate_chars(id, 20))
+        }
+        "compileTo" => format!("ir.compileTo({})", arg_basename_limit(args, 0, 20)),
+        other => format!("ir.{other}()"),
+    };
+
+    let output = if let Some(err_msg) = err {
+        TraceOutput::Err(extract_err_tag(err_msg))
+    } else if let Some(val) = json_out {
+        match method {
+            "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode" => {
+                summarize_ir_patch_output(val)
+            }
+            "inspect" => {
+                let rev = val.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                let fc = val.get("feature_count").and_then(Value::as_u64).unwrap_or(0);
+                let ents = val
+                    .get("total_entities")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                TraceOutput::Text(format!("rev={rev},nodes={fc},ents={ents}"))
+            }
+            "flatten" => {
+                let n = val
+                    .get("entities")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                TraceOutput::Text(format!("ents={n}"))
+            }
+            "compileTo" => match val.get("entities_created").and_then(Value::as_u64) {
+                Some(n) => TraceOutput::Text(format!("ok (ents={n})")),
+                None => TraceOutput::Text("ok".to_owned()),
+            },
+            _ => TraceOutput::Text("ok".to_owned()),
+        }
+    } else {
+        TraceOutput::Text("ok".to_owned())
+    };
+
+    TraceStep {
+        op_key: format!("ir.{method}"),
         input_label,
         output,
     }
@@ -774,10 +921,6 @@ impl CheckpointTracker {
         self.total_calls
     }
 
-    pub(super) fn last_was_err(&self) -> bool {
-        self.entries.last().is_some_and(|e| e.output.is_err())
-    }
-
     pub(super) fn record_step(&mut self, step: TraceStep) {
         self.total_calls += 1;
         if crate::cad_trace::is_recording_flow() {
@@ -846,67 +989,64 @@ impl CheckpointTracker {
         });
     }
 
-    /// Append a final fatal JS-level error step when a script throws after host steps.
-    pub(super) fn render_with_terminal_error(
+    /// Render checkpoints bracketed by compact `vm.preflight` / `vm.compile` / `vm.exec`
+    /// telemetry steps while preserving existing host `#1/#2/...` numbering and budget caps.
+    pub(super) fn render_with_vm_telemetry(
         &self,
-        line: Option<usize>,
-        err_name: &str,
-        err_code: &str,
-        err_msg: &str,
+        telemetry: Option<&VmPhaseTelemetry>,
+        err: Option<&VmError>,
     ) -> Vec<String> {
-        if self.entries.is_empty() || self.last_was_err() {
-            return self.render();
+        if let Some(e) = err {
+            if e.code == "PREFLIGHT_ERROR" {
+                return vec![format_vm_preflight_err(telemetry)];
+            }
+            if e.code == "SYNTAX_ERROR" || e.code == "VM_INIT_ERROR" {
+                return vec![format_vm_compile_err(telemetry, &e.code)];
+            }
         }
-        let mut copy = self.clone_for_render();
-        let input_label = match line {
-            Some(l) if l > 0 => format!("script@L{l}"),
-            _ => "script".to_owned(),
+
+        let compile_line = telemetry.map(format_vm_compile_ok);
+        let exec_line = match err {
+            Some(e) => Some(format_vm_exec_err(telemetry, e)),
+            None => telemetry.map(format_vm_exec_ok),
         };
-        let clean_msg = sanitize_single_line(err_msg.trim());
-        let tag = if !err_code.is_empty()
-            && err_code != "RUNTIME_ERROR"
-            && err_code != "HOST_ERROR"
-            && err_code != err_name.to_ascii_uppercase()
-        {
-            if clean_msg.is_empty() {
-                err_code.to_owned()
+
+        let mut mid: Vec<(String, usize)> = self
+            .entries
+            .iter()
+            .map(|e| (e.format_display(), e.count))
+            .collect();
+        let mut suppressed = self.suppressed_ops;
+        let bookend_count = usize::from(compile_line.is_some()) + usize::from(exec_line.is_some());
+        let max_mid = MAX_CHECKPOINT_ENTRIES.saturating_sub(bookend_count);
+
+        while mid.len() > max_mid || (suppressed > 0 && mid.len() >= max_mid && !mid.is_empty()) {
+            if let Some((_, cnt)) = mid.pop() {
+                suppressed += cnt;
             } else {
-                format!("{err_code}: {clean_msg}")
-            }
-        } else if !err_name.is_empty() && !clean_msg.is_empty() {
-            format!("{err_name}: {clean_msg}")
-        } else if !clean_msg.is_empty() {
-            clean_msg
-        } else {
-            err_code.to_owned()
-        };
-        if copy.entries.len() >= MAX_CHECKPOINT_ENTRIES {
-            if let Some(dropped) = copy.entries.pop() {
-                copy.suppressed_ops += dropped.count;
+                break;
             }
         }
-        copy.next_seq += 1;
-        copy.entries.push(CheckpointEntry {
-            seq: copy.next_seq,
-            op_key: "ERR:script".to_owned(),
-            input_label,
-            count: 1,
-            varied_input: false,
-            output: AggregatedOutput::Err(truncate_chars(&tag, 40)),
-        });
-        copy.render()
-    }
 
-    fn clone_for_render(&self) -> Self {
-        Self {
-            entries: self.entries.clone(),
-            op_entry_counts: self.op_entry_counts.clone(),
-            suppressed_ops: self.suppressed_ops,
-            total_calls: self.total_calls,
-            next_seq: self.next_seq,
+        loop {
+            let out = assemble_vm_trace_items(
+                compile_line.as_deref(),
+                &mid,
+                suppressed,
+                exec_line.as_deref(),
+            );
+            if serialized_json_bytes(&out) <= MAX_TRACE_TOTAL_BYTES || mid.is_empty() {
+                return out;
+            }
+            if let Some((_, cnt)) = mid.pop() {
+                suppressed += cnt;
+            } else {
+                return out;
+            }
         }
     }
 
+    #[cfg(test)]
     pub(super) fn render(&self) -> Vec<String> {
         let mut items: Vec<(String, usize, bool)> = self
             .entries
@@ -949,6 +1089,7 @@ impl CheckpointTracker {
     }
 }
 
+#[cfg(test)]
 fn assemble_trace_items(
     items: &[(String, usize, bool)],
     suppressed: usize,
@@ -972,6 +1113,228 @@ fn assemble_trace_items(
         }
     }
     out
+}
+
+fn format_us_ms(us: u64) -> String {
+    format!("{}ms", (us.saturating_add(500)) / 1000)
+}
+
+fn format_heap_compact(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{}MB", bytes / (1024 * 1024))
+    } else if bytes >= 1024 {
+        format!("{}KB", bytes / 1024)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_hot_lines_compact(lines: &[Value]) -> String {
+    let mut parts = Vec::with_capacity(lines.len().min(3));
+    for item in lines.iter().take(3) {
+        let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let ops = item
+            .get("instructions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if line > 0 {
+            parts.push(format!("L{line}:{ops}"));
+        }
+    }
+    parts.join(",")
+}
+
+fn format_vm_preflight_err(telemetry: Option<&VmPhaseTelemetry>) -> String {
+    let (src, ast) = telemetry.map_or((0, 0), |t| (t.source_bytes, t.ast_nodes));
+    truncate_chars(
+        &format!("vm.preflight(src={src}B,ast={ast}) -> ERR:PREFLIGHT_ERROR"),
+        MAX_STEP_CHARS,
+    )
+}
+
+fn format_vm_compile_err(telemetry: Option<&VmPhaseTelemetry>, code: &str) -> String {
+    let src = telemetry.map_or(0, |t| t.source_bytes);
+    truncate_chars(
+        &format!("vm.compile(src={src}B) -> ERR:{code}"),
+        MAX_STEP_CHARS,
+    )
+}
+
+fn format_vm_compile_ok(t: &VmPhaseTelemetry) -> String {
+    truncate_chars(
+        &format!(
+            "vm.compile(src={}B,fn={},ops={}) -> ok ({})",
+            t.source_bytes,
+            t.compiled_functions,
+            t.compiled_instructions,
+            format_us_ms(t.compile_us)
+        ),
+        MAX_STEP_CHARS,
+    )
+}
+
+fn format_vm_exec_ok(t: &VmPhaseTelemetry) -> String {
+    truncate_chars(
+        &format!(
+            "vm.exec(ops={},heap={},gc={}) -> ok ({})",
+            t.instructions_used,
+            format_heap_compact(t.heap_bytes_peak),
+            t.gc_runs,
+            format_us_ms(t.exec_us)
+        ),
+        MAX_STEP_CHARS,
+    )
+}
+
+fn format_vm_exec_err(telemetry: Option<&VmPhaseTelemetry>, err: &VmError) -> String {
+    let is_fuel_err = matches!(
+        err.code.as_str(),
+        "INSTRUCTION_LIMIT" | "INSTRUCTION_BUDGET_EXCEEDED" | "INSTRUCTION_BUDGET_EXHAUSTED"
+    );
+    let hot_src = if !err.hot_lines.is_empty() {
+        err.hot_lines.as_slice()
+    } else {
+        telemetry.map_or(&[][..], |t| t.hot_lines.as_slice())
+    };
+    let ops = telemetry.map_or(0, |t| t.instructions_used);
+    if is_fuel_err && !hot_src.is_empty() {
+        let hot = format_hot_lines_compact(hot_src);
+        let head = format!("vm.exec(ops={ops})");
+        let line = if hot.is_empty() {
+            format!("{head} -> ERR:{}", err.code)
+        } else {
+            format!("{head} -> ERR:{} hot=[{hot}]", err.code)
+        };
+        return truncate_chars(&line, MAX_STEP_CHARS);
+    }
+
+    let head = match err.location.as_ref().map(|l| l.line) {
+        Some(l) if l > 0 => format!("vm.exec@L{l}(ops={ops})"),
+        _ => format!("vm.exec(ops={ops})"),
+    };
+    let clean_msg = sanitize_single_line(err.message.trim());
+    let tag = if !err.code.is_empty()
+        && err.code != "RUNTIME_ERROR"
+        && err.code != "HOST_ERROR"
+        && err.code != err.name.to_ascii_uppercase()
+    {
+        if clean_msg.is_empty() {
+            err.code.clone()
+        } else {
+            format!("{}: {}", err.code, clean_msg)
+        }
+    } else if !err.name.is_empty() && !clean_msg.is_empty() {
+        format!("{}: {}", err.name, clean_msg)
+    } else if !clean_msg.is_empty() {
+        clean_msg
+    } else {
+        err.code.clone()
+    };
+    truncate_chars(&format!("{head} -> ERR:{}", truncate_chars(&tag, 48)), MAX_STEP_CHARS)
+}
+
+fn assemble_vm_trace_items(
+    compile_line: Option<&str>,
+    mid: &[(String, usize)],
+    suppressed: usize,
+    exec_line: Option<&str>,
+) -> Vec<String> {
+    let cap = mid.len()
+        + usize::from(compile_line.is_some())
+        + usize::from(suppressed > 0)
+        + usize::from(exec_line.is_some());
+    let mut out = Vec::with_capacity(cap);
+    if let Some(c) = compile_line {
+        out.push(c.to_owned());
+    }
+    for (text, _) in mid {
+        out.push(text.clone());
+    }
+    if suppressed > 0 {
+        out.push(format!("... (+{suppressed} ops)"));
+    }
+    if let Some(e) = exec_line {
+        out.push(e.to_owned());
+    }
+    out
+}
+
+/// Record VM lifecycle telemetry steps (`vm.preflight`, `vm.compile`, `vm.exec`) into
+/// `crate::cad_trace` when flow tracing is active.
+pub(super) fn record_vm_phase_traces(
+    telemetry: Option<&VmPhaseTelemetry>,
+    err: Option<&VmError>,
+) {
+    if !crate::cad_trace::is_recording_flow() {
+        return;
+    }
+    let Some(t) = telemetry else {
+        return;
+    };
+    let preflight_in = format!("src={}B,ast={}", t.source_bytes, t.ast_nodes);
+    if let Some(e) = err {
+        if e.code == "PREFLIGHT_ERROR" {
+            crate::cad_trace::record_step("vm.preflight", &preflight_in, "ERR:PREFLIGHT_ERROR");
+            return;
+        }
+    }
+    let preflight_out = if t.preflight_warnings.is_empty() {
+        format!("ok ({})", format_us_ms(t.preflight_us))
+    } else {
+        format!(
+            "ok (warn={}, {})",
+            t.preflight_warnings.len(),
+            format_us_ms(t.preflight_us)
+        )
+    };
+    crate::cad_trace::record_step("vm.preflight", &preflight_in, &preflight_out);
+
+    if let Some(e) = err {
+        if e.code == "SYNTAX_ERROR" || e.code == "VM_INIT_ERROR" {
+            crate::cad_trace::record_step(
+                "vm.compile",
+                &format!("src={}B", t.source_bytes),
+                &format!("ERR:{}", e.code),
+            );
+            return;
+        }
+    }
+    crate::cad_trace::record_step(
+        "vm.compile",
+        &format!(
+            "src={}B,fn={},ops={}",
+            t.source_bytes, t.compiled_functions, t.compiled_instructions
+        ),
+        &format!("ok ({})", format_us_ms(t.compile_us)),
+    );
+
+    let exec_in = format!(
+        "ops={},heap={},gc={}",
+        t.instructions_used,
+        format_heap_compact(t.heap_bytes_peak),
+        t.gc_runs
+    );
+    match err {
+        None => crate::cad_trace::record_step(
+            "vm.exec",
+            &exec_in,
+            &format!("ok ({})", format_us_ms(t.exec_us)),
+        ),
+        Some(e) => {
+            let hot_src = if !e.hot_lines.is_empty() {
+                e.hot_lines.as_slice()
+            } else {
+                t.hot_lines.as_slice()
+            };
+            let hot = format_hot_lines_compact(hot_src);
+            let out = if hot.is_empty() {
+                format!("ERR:{}", e.code)
+            } else {
+                format!("ERR:{} hot=[{hot}]", e.code)
+            };
+            crate::cad_trace::record_step("vm.exec", &exec_in, &out);
+        }
+    }
 }
 
 #[cfg(test)]
