@@ -126,6 +126,7 @@ pub(crate) struct DocViewContext<'a> {
 
 impl<'a> DocViewContext<'a> {
     pub(crate) fn new(doc: &'a CadDocument, path: Option<&Path>) -> Self {
+        crate::ensure_domain_hooks_registered();
         let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, path);
         let layer_states = build_layer_states(doc);
         let text_styles = build_text_style_map(doc);

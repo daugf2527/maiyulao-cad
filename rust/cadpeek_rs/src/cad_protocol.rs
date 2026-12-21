@@ -841,6 +841,7 @@ pub fn extract_protocol_title_block(
     sin_a: f64,
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
+    crate::ensure_domain_hooks_registered();
     let norm = crate::inspect_engine::norm_coord;
 
     struct CandidateBlock {

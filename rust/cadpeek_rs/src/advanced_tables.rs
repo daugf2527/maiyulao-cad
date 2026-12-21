@@ -875,6 +875,7 @@ pub fn extract_ole_tables_from_scene(
     if scene.ole_frames.is_empty() {
         return Vec::new();
     }
+    crate::ensure_domain_hooks_registered();
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut out = Vec::new();

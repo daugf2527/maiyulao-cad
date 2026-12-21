@@ -58,10 +58,53 @@ pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
 
-/// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus test-only
-/// cross-layer/render probes kept in `maiyulao-cad`.
+/// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
+/// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.
 pub mod scene_ir {
     pub use cad_scene_ir::scene_ir::*;
+
+    pub fn build_normalized_scene(
+        doc: &acadrust::CadDocument,
+        layout_arg: &str,
+        shx_dirs: &[std::path::PathBuf],
+    ) -> Result<cad_scene_ir::scene_ir::NormalizedScene, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::build_normalized_scene(doc, layout_arg, shx_dirs)
+    }
+
+    pub fn build_normalized_scene_with_opts(
+        doc: &acadrust::CadDocument,
+        parent_path: Option<&std::path::Path>,
+        layout_arg: &str,
+        auto_rotate: bool,
+        shx_dirs: &[std::path::PathBuf],
+    ) -> Result<cad_scene_ir::scene_ir::NormalizedScene, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::build_normalized_scene_with_opts(
+            doc,
+            parent_path,
+            layout_arg,
+            auto_rotate,
+            shx_dirs,
+        )
+    }
+
+    pub fn load_or_build_scene(
+        path_str: &str,
+        layout: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_or_build_scene(path_str, layout)
+    }
+
+    pub fn load_or_build_scene_with_rotate(
+        path_str: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_or_build_scene_with_rotate(path_str, layout, auto_rotate)
+    }
 
     #[cfg(test)]
     mod layer_probe;
@@ -137,6 +180,52 @@ pub mod doc_loader {
         crate::ensure_domain_hooks_registered();
         cad_scene_ir::doc_loader::load_cad_doc_for_layout_cached(path, layout)
     }
+
+    pub fn load_cad_doc_typed_with_pdf_scope(
+        path: &std::path::Path,
+        pdf_scope: cad_scene_ir::doc_loader::PdfLoadScope,
+    ) -> Result<(acadrust::CadDocument, cad_scene_ir::doc_loader::ProbeInfo), crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_typed_with_pdf_scope(path, pdf_scope)
+    }
+
+    pub fn load_cad_doc_cached_typed(
+        path: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>, crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_cached_typed(path)
+    }
+
+    pub fn load_versioned_doc(
+        path_str: &str,
+        known: Option<cad_scene_ir::cache_version::FileVersion>,
+    ) -> Result<
+        (
+            std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>,
+            bool,
+            cad_scene_ir::cache_version::FileVersion,
+        ),
+        crate::CadError,
+    > {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_versioned_doc(path_str, known)
+    }
+
+    pub fn load_versioned_doc_for_layout(
+        path_str: &str,
+        layout: &str,
+        known: Option<cad_scene_ir::cache_version::FileVersion>,
+    ) -> Result<
+        (
+            std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>,
+            bool,
+            cad_scene_ir::cache_version::FileVersion,
+        ),
+        crate::CadError,
+    > {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_versioned_doc_for_layout(path_str, layout, known)
+    }
 }
 
 #[cfg(feature = "python")]
@@ -211,7 +300,39 @@ pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");
 // ---------------------------------------------------------------------------
 // Cohesive internal modules & L2 re-exports (R1 Phase P2 / Workspace Step 3A)
 // ---------------------------------------------------------------------------
-pub use cad_scene_ir::text_decode;
+/// CAD text decoding facade preserving lazy domain-hook registration (PUA/rebar glyphs).
+pub mod text_decode {
+    pub use cad_scene_ir::text_decode::*;
+
+    pub fn decode_cad_text_rs(raw: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_rs(raw)
+    }
+
+    pub fn decode_cad_text_with_font_rs(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_with_font_rs(raw, font_name)
+    }
+
+    pub fn decode_cad_text_with_font_cp_rs(
+        raw: &str,
+        font_name: &str,
+        code_page: &str,
+    ) -> (String, usize, bool) {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_with_font_cp_rs(raw, font_name, code_page)
+    }
+
+    pub fn strip_mtext_formatting(raw: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::strip_mtext_formatting(raw)
+    }
+
+    pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::strip_mtext_formatting_with_font(raw, font_name)
+    }
+}
 pub(crate) use text_decode::*;
 pub use cad_kernel::{
     domain_lexicons_disabled, CadUnits, DegradationMeta, PhysicalMm, ScaleContext,

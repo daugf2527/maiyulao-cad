@@ -543,6 +543,7 @@ fn inspect_with_rows(
     probe: ProbeInfo,
     opts: InspectRunOptions<'_>,
 ) -> Result<InspectOutput, String> {
+    crate::ensure_domain_hooks_registered();
     crate::doc_loader::with_doc_scene_scope(doc, || {
         inspect_with_rows_inner(path_str, doc, probe, opts)
     })

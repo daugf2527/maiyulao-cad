@@ -523,6 +523,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    crate::ensure_domain_hooks_registered();
     let gap_tol_opt = crate::error_classify::validate_gap_tol(gap_tol_opt)?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);

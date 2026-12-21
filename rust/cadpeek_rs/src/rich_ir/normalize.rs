@@ -92,6 +92,7 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        crate::ensure_domain_hooks_registered();
         let layer_states = build_layer_states(doc);
         let (raw_layout, br_h, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
