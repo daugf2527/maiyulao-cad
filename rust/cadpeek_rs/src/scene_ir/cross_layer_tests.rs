@@ -329,3 +329,23 @@ fn prepared_layout_tracks_only_in_request_scope() {
     assert_eq!(recorded, Some(expected));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_decode_cad_text_for_font_rebar_vs_latin() {
+    use crate::scene_ir::decode_cad_text_for_font;
+    let rebar_raw = "\u{0082}12@200 \u{0084}25";
+    assert_eq!(
+        decode_cad_text_for_font(rebar_raw, "tssdeng.shx"),
+        "Φ(Ⅰ)12@200 Φ(Ⅲ)25"
+    );
+    assert_eq!(
+        decode_cad_text_for_font(rebar_raw, "C:\\Fonts\\SJQY.SHX"),
+        "Φ(Ⅰ)12@200 Φ(Ⅲ)25"
+    );
+    // Raw C1 control chars on non-rebar fonts are stripped globally (zero C1 control chars)
+    assert_eq!(decode_cad_text_for_font(rebar_raw, "arial.ttf"), "12@200 25");
+    assert_eq!(decode_cad_text_for_font(rebar_raw, "romans.shx"), "12@200 25");
+    // Windows-1252 %%nnn decoding on standard fonts
+    assert_eq!(decode_cad_text_for_font("E%%13216 %%131 %%233", "arial.ttf"), "E„16 ƒ é");
+    assert_eq!(decode_cad_text_for_font("%%c25%%p0.1", "arial.ttf"), "Ø25±0.1");
+}

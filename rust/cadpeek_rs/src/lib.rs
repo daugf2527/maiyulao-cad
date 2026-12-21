@@ -106,6 +106,11 @@ pub mod scene_ir {
         cad_scene_ir::scene_ir::load_or_build_scene_with_rotate(path_str, layout, auto_rotate)
     }
 
+    pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::decode_cad_text_for_font(raw, font_name)
+    }
+
     #[cfg(test)]
     mod layer_probe;
     #[cfg(test)]
