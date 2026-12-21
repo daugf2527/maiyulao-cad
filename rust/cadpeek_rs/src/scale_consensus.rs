@@ -1019,7 +1019,9 @@ pub(crate) fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleRes
     }
 
     // Priority 3: Printed scale ratio (`SCALE 1:100`, `SCALE: 1/8" = 1'-0"`).
-    // Prefer explicitly scale-tagged lines; require unambiguous agreement (within 2%).
+    // Prefer explicitly scale-tagged lines; for untagged bare `1:N` text, ignore small
+    // slope/batter ratios (`N <= 5`, e.g. `1:1` / `1:2` civil excavation slopes) unless
+    // explicitly tagged with `SCALE` / `比例`.
     let pick_consensus = |ratios: &[f64]| -> Option<f64> {
         let &first = ratios.first()?;
         if ratios
@@ -1031,7 +1033,14 @@ pub(crate) fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleRes
             None
         }
     };
-    if let Some(r) = pick_consensus(&tagged_ratios).or_else(|| pick_consensus(&all_ratios)) {
+    let untagged_drawing_ratios: Vec<f64> = all_ratios
+        .iter()
+        .copied()
+        .filter(|&r| r > 5.0)
+        .collect();
+    if let Some(r) =
+        pick_consensus(&tagged_ratios).or_else(|| pick_consensus(&untagged_drawing_ratios))
+    {
         return PdfScaleResolution {
             ratio: Some(r),
             is_nts: false,
@@ -1419,5 +1428,12 @@ mod tests {
         let nts_res = resolve_pdf_paper_scale(&nts_texts);
         assert!(nts_res.is_nts);
         assert_eq!(nts_res.ratio, None);
+
+        // Untagged bare `1:1` slope gradients must not falsely calibrate as 1:1 drawing scale,
+        // while explicitly tagged `SCALE 1:1` still calibrates cleanly.
+        let slope_texts = [PdfScaleText { text: "1:1", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 }];
+        assert_eq!(resolve_pdf_paper_scale(&slope_texts).ratio, None);
+        let tagged_1to1 = [PdfScaleText { text: "SCALE 1:1", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 }];
+        assert_eq!(resolve_pdf_paper_scale(&tagged_1to1).ratio, Some(1.0));
     }
 }

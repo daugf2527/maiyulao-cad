@@ -596,11 +596,11 @@ impl Device<'_> for PdfVectorCollector {
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        draw_mode: &DrawMode,
+        _draw_mode: &DrawMode,
     ) {
-        if matches!(draw_mode, DrawMode::Invisible) {
-            return;
-        }
+        // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
+        // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
+        // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
         let rgb = paint_rgba(&props.paint).map(|c| [c[0], c[1], c[2]]);
         let layer = self.current_layer();
 
@@ -1333,5 +1333,36 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), crate::CadErrorCode::UnsupportedFormat);
+    }
+
+    #[test]
+    fn pdf_ingest_autocad_tr3_invisible_text_overlay_extracted() {
+        // AutoCAD `DWG To PDF.pc3` emits SHX fonts as vector strokes + `3 Tr` invisible
+        // searchable Unicode text overlay. Ensure text and scale notes are preserved.
+        let stream = format!(
+            "0 0 0 RG 1 w {:.2} {:.2} m {:.2} {:.2} l S\n\
+             BT 3 Tr /F1 9 Tf {:.2} {:.2} Td (SCALE 1:100) Tj ET\n\
+             BT 3 Tr /F1 9 Tf {:.2} {:.2} Td (ROOM 101) Tj ET\n",
+            mm_to_pt(10.0),
+            mm_to_pt(10.0),
+            mm_to_pt(50.0),
+            mm_to_pt(10.0),
+            mm_to_pt(20.0),
+            mm_to_pt(20.0),
+            mm_to_pt(20.0),
+            mm_to_pt(40.0),
+        );
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(120.0), mm_to_pt(100.0), 0, &stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autocad_tr3.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document(&path).expect("load AutoCAD 3 Tr PDF");
+        assert_eq!(out.scale_ratio, Some(100.0));
+        assert_eq!(out.doc.header.insertion_units, 4);
+        assert!(out.doc.entities().any(|e| matches!(
+            e,
+            EntityType::Text(t) if t.value.contains("ROOM 101")
+        )));
     }
 }
