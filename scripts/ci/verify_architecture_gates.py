@@ -1389,7 +1389,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/tiles.rs", "export_ir_to_geojson"): 337,
     ("rust/cadpeek_rs/src/tiles.rs", "generate_tiles_with_opts_and_layers_rs"): 687,
     ("rust/cadpeek_rs/src/tiles.rs", "parse_crs_from_definition"): 224,
-    ("rust/cadpeek_rs/src/tiles.rs", "resolve_crs_kind"): 191,
     ("rust/cadpeek_rs/src/tiles.rs", "scan_dxf_geodata_reader"): 182,
     ("rust/cadpeek_rs/src/titleblock_tables.rs", "build_from_ortho"): 689,
     ("rust/cadpeek_rs/src/titleblock_tables.rs", "extract_design_notes_rs"): 343,
