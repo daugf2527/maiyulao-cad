@@ -1137,10 +1137,19 @@ pub fn extract_exploded_symbols_from_scene(
             max_symbol_cad,
             &mut degradation,
         );
+        // Scale unsupervised probe count inversely with scene density so dense SHX-stroked
+        // blueprints never spend O(N^2) time probing tens of thousands of tiny glyph strokes.
+        let effective_max_probes = if index.segs.len() > 20_000 {
+            6
+        } else if index.segs.len() > 8_000 {
+            16
+        } else {
+            MAX_AUTO_CLUSTER_PROBES
+        };
         let mut probes = 0usize;
         for cl in clusters {
             crate::cache_version::check_cancelled()?;
-            if probes >= MAX_AUTO_CLUSTER_PROBES {
+            if probes >= effective_max_probes {
                 degradation.push("hypothesis_cap_reached");
                 break;
             }

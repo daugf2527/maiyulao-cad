@@ -2478,8 +2478,9 @@ pub fn execute_measure_rooms(
     }
     let returned = vr.virtual_rooms.len();
     let rooms_meta = crate::domains::VirtualRoomsMeta::from_report(&vr);
-    let degraded = vr.degradation.degraded;
-    let degraded_reasons = vr.degradation.degraded_reasons.clone();
+    let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
+    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    let degraded = vr.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
 
@@ -2549,8 +2550,9 @@ pub fn execute_measure_symbols(
         rep.symbols.truncate(req.limit);
     }
     let returned = rep.symbols.len();
-    let degraded = rep.degradation.degraded;
-    let degraded_reasons = rep.degradation.degraded_reasons.clone();
+    let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
+    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    let degraded = rep.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
 

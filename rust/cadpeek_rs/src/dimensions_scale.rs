@@ -1691,7 +1691,7 @@ pub(crate) fn append_doc_degraded_reasons(
     append_pdf_degraded_reasons(reasons, probe);
 }
 
-fn append_pdf_degraded_reasons(reasons: &mut Vec<String>, probe: &ProbeInfo) {
+pub(crate) fn append_pdf_degraded_reasons(reasons: &mut Vec<String>, probe: &ProbeInfo) {
     if probe.pdf_page_count == 0 {
         return;
     }
@@ -1704,8 +1704,13 @@ fn append_pdf_degraded_reasons(reasons: &mut Vec<String>, probe: &ProbeInfo) {
         push_unique(format!("raster_only_pdf({})", probe.pdf_raster_images));
     } else if probe.pdf_is_nts {
         push_unique("pdf_nts_abstained".to_string());
-    } else if probe.pdf_scale_ratio.is_none() {
-        push_unique("pdf_uncalibrated_scale".to_string());
+    } else {
+        if probe.pdf_stroked_text_suspected {
+            push_unique("pdf_stroked_text_no_text_layer".to_string());
+        }
+        if probe.pdf_scale_ratio.is_none() {
+            push_unique("pdf_uncalibrated_scale".to_string());
+        }
     }
     if probe.pdf_truncated_pages {
         push_unique(format!("pdf_pages_truncated({})", probe.pdf_page_count));

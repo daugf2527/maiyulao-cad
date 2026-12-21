@@ -329,6 +329,30 @@ pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadE
     reserve_typed("drawing read", estimate)
 }
 
+/// Reader-phase working-set bound for PDF inputs. Unlike binary DWG streams (which can expand
+/// 12x on decompression), a vector PDF holds ~1x raw file bytes plus a strictly capped vector
+/// extraction budget (`MAX_PDF_ENTITIES_TOTAL`), and ignores embedded raster pixel payloads.
+pub(crate) fn reading_pdf(size: u64) -> Result<Reservation<'static>, CadError> {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    let estimate = size.saturating_mul(2).saturating_add(64 * MIB);
+    #[cfg(target_os = "linux")]
+    if let Some(max) = rustix::process::getrlimit(rustix::process::Resource::As).current {
+        let virtual_bytes = size.saturating_mul(2).saturating_add(64 * MIB);
+        let used = kb_field("/proc/self/status", "VmSize:").unwrap_or(0);
+        let left_as = usize::try_from(max)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used)
+            .saturating_sub(32 * MIB);
+        if virtual_bytes > left_as {
+            let busy = TOTAL_RESERVED.load(Relaxed);
+            return Err(CadError::resource_memory_limit(format!(
+                "PDF read needs ~{virtual_bytes} bytes, {busy} reserved, {left_as} available budget"
+            )));
+        }
+    }
+    reserve_typed("PDF read", estimate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

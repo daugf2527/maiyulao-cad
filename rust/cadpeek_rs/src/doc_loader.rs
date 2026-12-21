@@ -74,6 +74,7 @@ pub struct ProbeInfo {
     pub pdf_page_count: usize,
     pub pdf_raster_images: usize,
     pub pdf_is_raster_only: bool,
+    pub pdf_stroked_text_suspected: bool,
     pub pdf_scale_ratio: Option<f64>,
     pub pdf_scale_source: Option<&'static str>,
     pub pdf_is_nts: bool,
@@ -175,6 +176,8 @@ impl Serialize for ProbeInfo {
             pdf_raster_images: usize,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             pdf_is_raster_only: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            pdf_stroked_text_suspected: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             pdf_scale_ratio: Option<f64>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +210,7 @@ impl Serialize for ProbeInfo {
             pdf_page_count: self.pdf_page_count,
             pdf_raster_images: self.pdf_raster_images,
             pdf_is_raster_only: self.pdf_is_raster_only,
+            pdf_stroked_text_suspected: self.pdf_stroked_text_suspected,
             pdf_scale_ratio: self.pdf_scale_ratio,
             pdf_scale_source: self.pdf_scale_source,
         };
@@ -1185,12 +1189,17 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
         .as_ref()
         .is_some_and(|pf| pf.saw_geodata);
 
-    let _reading = crate::memory_budget::reading(size, ext == "dwg" || ext == "pdf")?;
+    let _reading = if ext == "pdf" {
+        crate::memory_budget::reading_pdf(size)?
+    } else {
+        crate::memory_budget::reading(size, ext == "dwg")?
+    };
     let mut preserved_auxiliary_records = None;
     let mut pdf_meta: Option<(
         Option<String>,
         usize,
         usize,
+        bool,
         bool,
         Option<f64>,
         &'static str,
@@ -1206,6 +1215,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                 outcome.page_count,
                 outcome.raster_images,
                 outcome.is_raster_only,
+                outcome.stroked_text_suspected,
                 outcome.scale_ratio,
                 outcome.scale_source,
                 outcome.is_nts,
@@ -1415,16 +1425,17 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                 pdf_page_count,
                 pdf_raster_images,
                 pdf_is_raster_only,
+                pdf_stroked_text_suspected,
                 pdf_scale_ratio,
                 pdf_scale_source,
                 pdf_is_nts,
                 pdf_truncated_pages,
                 pdf_truncated_entities,
             ) = match pdf_meta {
-                Some((v, pc, ri, ro, sr, ss, nts, tp, te)) => {
-                    (v, pc, ri, ro, sr, Some(ss), nts, tp, te)
+                Some((v, pc, ri, ro, st, sr, ss, nts, tp, te)) => {
+                    (v, pc, ri, ro, st, sr, Some(ss), nts, tp, te)
                 }
-                None => (None, 0, 0, false, None, None, false, false, false),
+                None => (None, 0, 0, false, false, None, None, false, false, false),
             };
             let mut probe = ProbeInfo {
                 version_code: pdf_ver.or(ver),
@@ -1444,6 +1455,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                 pdf_page_count,
                 pdf_raster_images,
                 pdf_is_raster_only,
+                pdf_stroked_text_suspected,
                 pdf_scale_ratio,
                 pdf_scale_source,
                 pdf_is_nts,

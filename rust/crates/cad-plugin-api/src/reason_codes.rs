@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 2;
+pub const REASON_CODES_VERSION: u32 = 3;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -277,6 +277,18 @@ reason_codes! {
         "The degradation reason is not in the reason code registry.";
     XrefCycleTruncated => "xref_cycle_truncated", Xref,
         "Circular external reference chains were cut; nested content is incomplete.";
+    RasterOnlyPdf => "raster_only_pdf", Unsupported,
+        "Scanned raster PDF with no vector geometry or text; invoke a VLM vision model to read the drawing and scale.";
+    PdfStrokedTextNoTextLayer => "pdf_stroked_text_no_text_layer", Font,
+        "PDF text is outlined as vector strokes with no text layer; render a preview and invoke a VLM vision model.";
+    PdfUncalibratedScale => "pdf_uncalibrated_scale", ScaleUnits,
+        "No scale bar or printed scale found in PDF text; render the title block and invoke a VLM vision model.";
+    PdfNtsAbstained => "pdf_nts_abstained", ScaleUnits,
+        "PDF is marked not to scale so physical sizes were withheld; verify with a VLM vision model or scaled sheet.";
+    PdfPagesTruncated => "pdf_pages_truncated", Budget,
+        "PDF exceeded the page or total entity budget so remaining pages were skipped.";
+    PdfEntitiesTruncated => "pdf_entities_truncated", Budget,
+        "PDF exceeded the vector entity budget so remaining entities were skipped.";
 }
 
 /// Version 1 snapshot of [`ALL`], written out separately so that a rename or reorder of
@@ -471,6 +483,109 @@ pub const FROZEN_V2: &[&str] = &[
     "project_graph_limit_reached",
     "unclassified",
     "xref_cycle_truncated",
+];
+
+/// Version 3 snapshot: version two plus vector PDF ingestion and VLM escalation codes appended at the end.
+pub const FROZEN_V3: &[&str] = &[
+    "spline_nonfinite",
+    "spline_point_budget",
+    "spline_work_budget",
+    "spline_depth_budget",
+    "missing_spline_controls",
+    "spline_degree_exceeds_limit",
+    "spline_invalid_knots",
+    "spline_invalid_weights",
+    "spline_invalid_fit",
+    "spline_custom_parameterization",
+    "spline_metric_world_fallback",
+    "grid_tables_segment_budget_exhausted",
+    "3d_solid_dominant",
+    "ole2frame_unrendered",
+    "tianzheng_suspected",
+    "unknown_entities",
+    "unextracted_proxy_entities",
+    "proxy_class_banners_filtered",
+    "acis_sab_3dsolid_unexploded",
+    "invalid_coordinates",
+    "block_depth_truncated",
+    "minsert_cells_truncated",
+    "table_non_finite_bbox",
+    "block_cycle_refs",
+    "missing_shx_fonts",
+    "titleblock_pslg_budget_capped",
+    "dwg_skipped_unknown_objects",
+    "xref_blocked_by_sandbox",
+    "minsert_grid_clamped",
+    "frames_truncated",
+    "sub_views_truncated",
+    "sub_views_geom_budget_capped",
+    "skipped_unreadable_dirs",
+    "frame_detection_failed",
+    "search_failed_files",
+    "missing_xrefs",
+    "scene_entity_limit_truncated",
+    "invalid_plot_paper_units",
+    "mline_projection_incomplete",
+    "acis_projection_incomplete",
+    "resource_limit_exceeded",
+    "cancelled",
+    "loop_view_unavailable",
+    "loop_noding_budget_exceeded",
+    "loop_cycle_step_limit_reached",
+    "conic_overlay_point_budget",
+    "layer_conic_overlay_point_budget",
+    "non_plan_viewport",
+    "perspective_viewport",
+    "viewport_model_clip_unavailable",
+    "viewport_model_loops_incomplete",
+    "virtual_rooms_wall_layer_filter_applied",
+    "virtual_rooms_segment_cap_applied",
+    "virtual_rooms_door_openings_truncated",
+    "virtual_rooms_column_faces_aborted",
+    "virtual_rooms_island_faces_aborted",
+    "virtual_rooms_face_extraction_aborted",
+    "axis_lines_inferred_from_bubbles",
+    "with_axes_unavailable",
+    "with_axes_layout_unavailable",
+    "project_graph_failed_files",
+    "unitless_or_unknown_insunits",
+    "pmi_harvested_from_other_layout",
+    "ctb_unreadable",
+    "font_unavailable",
+    "svg_unsupported_entities",
+    "pdf_layers_unavailable",
+    "datum_transform_unavailable",
+    "epsg_inferred_from_deg_bbox_heuristic",
+    "geojson_feature_limit_reached",
+    "geojson_segments_truncated",
+    "tile_zoom_grid_budget_capped",
+    "tile_max_tiles_capped",
+    "frame_jpg_export_failed",
+    "curve_geometry_unresolved",
+    "overlay_alignment_failed",
+    "dwg_version_upgrade",
+    "dwg_omitted_custom_records",
+    "dxf_proxy_format_substitutions",
+    "dxf_version_upgrade",
+    "dxf_omitted_custom_records",
+    "dwg_write_diagnostics",
+    "writeback_xref_resolution_changed",
+    "writeback_metadata_changed",
+    "empty_drawing",
+    "hypothesis_cap_reached",
+    "canonical_invalid_clip_parent",
+    "canonical_unresolved_clip",
+    "output_too_large",
+    "max_files_truncated",
+    "project_graph_limit_reached",
+    "unclassified",
+    "xref_cycle_truncated",
+    "raster_only_pdf",
+    "pdf_stroked_text_no_text_layer",
+    "pdf_uncalibrated_scale",
+    "pdf_nts_abstained",
+    "pdf_pages_truncated",
+    "pdf_entities_truncated",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

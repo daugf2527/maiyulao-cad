@@ -22,6 +22,7 @@ const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
 const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
+const MAX_PROPOSAL_EVALS: usize = 50_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -820,6 +821,7 @@ pub(crate) fn match_template_from_geoms(
         rot_rad: 0.0,
     });
 
+    let mut proposal_evals: usize = 0;
     let capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
@@ -838,6 +840,10 @@ pub(crate) fn match_template_from_geoms(
                 );
                 let expected_len = aseg.len * s;
                 for node in seg_tree.locate_in_envelope_intersecting(env) {
+                    proposal_evals += 1;
+                    if proposal_evals > MAX_PROPOSAL_EVALS {
+                        break 'propose true;
+                    }
                     let ds = all_segs[node.data];
                     if (ds.len - expected_len).abs() > expected_len * 0.12 {
                         continue;
@@ -920,6 +926,10 @@ pub(crate) fn match_template_from_geoms(
             }
             for &mir in mirror_modes {
                 for &(qa, qb) in &[(ds.a, ds.b), (ds.b, ds.a)] {
+                    proposal_evals += 1;
+                    if proposal_evals > MAX_PROPOSAL_EVALS {
+                        break 'propose true;
+                    }
                     let Some(sim) = Sim2D::from_segment_pair(anchor_s.a, anchor_s.b, qa, qb, mir)
                     else {
                         continue;
@@ -973,34 +983,25 @@ pub(crate) fn match_template_from_geoms(
         if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()) {
             continue;
         }
-        let query_env =
-            AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
-        let local_seg_idxs: Vec<usize> = seg_tree
-            .locate_in_envelope_intersecting(query_env)
-            .map(|n| n.data)
-            .collect();
-        let local_circ_idxs: Vec<usize> = circ_tree
-            .locate_in_envelope_intersecting(query_env)
-            .map(|n| n.data)
-            .collect();
-        if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
-            continue;
-        }
 
-        // 1. Forward recall: template -> drawing (branch-and-bound early stop)
+        // 1. Forward recall: template -> drawing via R*-Tree point envelopes (branch-and-bound
+        // early stop, avoiding O(|local_segs|) linear scans and Vec allocations on rejected
+        // hypotheses in dense SHX-stroked / hatched blueprints).
         let n_fwd = mapped_samples.len();
         let min_fwd_hits = ((min_score * 0.85) * (n_fwd as f64)).ceil() as usize;
         let max_fwd_misses = n_fwd.saturating_sub(min_fwd_hits);
         let mut hit_fwd = 0usize;
         let mut miss_fwd = 0usize;
         for &wp in &mapped_samples {
-            let hit_s = local_seg_idxs
-                .iter()
-                .any(|&i| point_to_segment_dist_sq(wp, &all_segs[i]) <= tol_sq);
+            let pt_env =
+                AABB::from_corners([wp[0] - tol, wp[1] - tol], [wp[0] + tol, wp[1] + tol]);
+            let hit_s = seg_tree
+                .locate_in_envelope_intersecting(pt_env)
+                .any(|n| point_to_segment_dist_sq(wp, &all_segs[n.data]) <= tol_sq);
             let hit_c = !hit_s
-                && local_circ_idxs
-                    .iter()
-                    .any(|&i| point_near_circle(wp, &all_circs[i], tol));
+                && circ_tree
+                    .locate_in_envelope_intersecting(pt_env)
+                    .any(|n| point_near_circle(wp, &all_circs[n.data], tol));
             if hit_s || hit_c {
                 hit_fwd += 1;
             } else {
@@ -1012,6 +1013,20 @@ pub(crate) fn match_template_from_geoms(
         }
         let forward_recall = (hit_fwd as f64) / (n_fwd as f64);
         if forward_recall < min_score * 0.85 {
+            continue;
+        }
+
+        let query_env =
+            AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
+        let local_seg_idxs: Vec<usize> = seg_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        let local_circ_idxs: Vec<usize> = circ_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
             continue;
         }
 

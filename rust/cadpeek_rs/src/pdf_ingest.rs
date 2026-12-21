@@ -42,7 +42,8 @@ use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfSca
 const PT_TO_MM: f64 = 25.4 / 72.0;
 const UNITS_PER_EM_F64: f64 = 1000.0;
 const MAX_PDF_PAGES: usize = 100;
-const MAX_PDF_ENTITIES_PER_PAGE: usize = 200_000;
+const MAX_PDF_ENTITIES_PER_PAGE: usize = 150_000;
+const MAX_PDF_ENTITIES_TOTAL: usize = 250_000;
 const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
 
 /// Structured outcome from vector PDF ingestion.
@@ -57,6 +58,7 @@ pub(crate) struct PdfIngestOutcome {
     pub text_entities: usize,
     pub raster_images: usize,
     pub is_raster_only: bool,
+    pub stroked_text_suspected: bool,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -125,6 +127,7 @@ struct RawTextEntity {
 struct PdfVectorCollector {
     page_bbox_mm: Rect,
     page_area_mm2: f64,
+    max_paths: usize,
     prop_ocg_names: HashMap<Vec<u8>, String>,
     ocg_stack: Vec<Option<String>>,
     clip_stack: Vec<Rect>,
@@ -135,7 +138,7 @@ struct PdfVectorCollector {
 }
 
 impl PdfVectorCollector {
-    fn new(page_bbox_mm: Rect, page: &Page<'_>) -> Self {
+    fn new(page_bbox_mm: Rect, page: &Page<'_>, max_paths: usize) -> Self {
         let mut prop_ocg_names = HashMap::new();
         let props = &page.resources().properties;
         for key in props.keys() {
@@ -149,6 +152,7 @@ impl PdfVectorCollector {
         Self {
             page_bbox_mm,
             page_area_mm2: area,
+            max_paths,
             prop_ocg_names,
             ocg_stack: Vec::new(),
             clip_stack: Vec::new(),
@@ -186,7 +190,7 @@ impl PdfVectorCollector {
         lineweight_mm: Option<f64>,
         dashed: bool,
     ) {
-        if self.paths.len() >= MAX_PDF_ENTITIES_PER_PAGE {
+        if self.paths.len() >= self.max_paths {
             self.truncated_entities = true;
             return;
         }
@@ -515,7 +519,7 @@ fn circumcircle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Option<(f64, f64, f
 
 impl Device<'_> for PdfVectorCollector {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
-        if self.paths.len() >= MAX_PDF_ENTITIES_PER_PAGE {
+        if self.paths.len() >= self.max_paths {
             self.truncated_entities = true;
             return;
         }
@@ -904,9 +908,8 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         return Err(CadError::empty_drawing(path.display().to_string()));
     }
 
-    let truncated_pages = total_pages > MAX_PDF_PAGES;
+    let mut truncated_pages = total_pages > MAX_PDF_PAGES;
     let process_pages = total_pages.min(MAX_PDF_PAGES);
-    let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
 
     let mut doc = CadDocument::new();
@@ -931,6 +934,15 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
     };
 
     for (page_idx, page) in pages.iter().take(process_pages).enumerate() {
+        let emitted_so_far = total_vectors.saturating_add(total_texts);
+        if page_idx > 0 && emitted_so_far >= MAX_PDF_ENTITIES_TOTAL {
+            truncated_pages = true;
+            truncated_entities = true;
+            break;
+        }
+        let page_budget = MAX_PDF_ENTITIES_TOTAL
+            .saturating_sub(emitted_so_far)
+            .min(MAX_PDF_ENTITIES_PER_PAGE);
         let user_unit = read_page_user_unit(page);
         let pt_to_mm = PT_TO_MM * user_unit;
         let (w_pt, h_pt) = page.render_dimensions();
@@ -938,8 +950,17 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         let init_aff =
             Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
-        let mut context = Context::new(init_aff, page_bbox_mm, &cache, pdf.xref(), settings.clone());
-        let mut collector = PdfVectorCollector::new(page_bbox_mm, page);
+        // Use a fresh per-page cache so huge multi-page engineering PDFs with thousands of
+        // embedded image/form XObjects never accumulate gigabytes of cached objects across pages.
+        let page_cache = InterpreterCache::new();
+        let mut context = Context::new(
+            init_aff,
+            page_bbox_mm,
+            &page_cache,
+            pdf.xref(),
+            settings.clone(),
+        );
+        let mut collector = PdfVectorCollector::new(page_bbox_mm, page, page_budget);
         interpret_page(page, &mut context, &mut collector);
 
         let texts = merge_glyphs_into_texts(&collector.glyphs);
@@ -1044,6 +1065,8 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
     }
 
     let is_raster_only = total_vectors == 0 && total_texts == 0 && total_rasters > 0;
+    let stroked_text_suspected =
+        !is_raster_only && primary_scale.ratio.is_none() && total_vectors >= 200 && total_texts < 10;
     // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
     // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
     doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
@@ -1060,6 +1083,7 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
         text_entities: total_texts,
         raster_images: total_rasters,
         is_raster_only,
+        stroked_text_suspected,
         scale_ratio: primary_scale.ratio,
         scale_source: primary_scale.source,
         is_nts: primary_scale.is_nts,
@@ -1364,5 +1388,34 @@ mod tests {
             e,
             EntityType::Text(t) if t.value.contains("ROOM 101")
         )));
+    }
+
+    #[test]
+    fn pdf_ingest_stroked_text_and_raster_emit_vlm_escalation_hints() {
+        // Dense vector sheet (220 strokes) with zero searchable text layer triggers
+        // `stroked_text_suspected` and maps to a VLM escalation `degraded_hints` message.
+        let mut stream = String::from("0 0 0 RG 0.5 w\n");
+        for i in 0..220 {
+            let x = 10.0 + (i % 20) as f64 * 4.0;
+            let y = 10.0 + (i / 20) as f64 * 4.0;
+            stream.push_str(&format!("{x:.1} {y:.1} m {:.1} {y:.1} l S\n", x + 2.5));
+        }
+        let pdf_bytes = build_minimal_pdf(200.0, 200.0, 0, &stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stroked_text.pdf");
+        std::fs::write(&path, pdf_bytes).unwrap();
+
+        let out = load_pdf_as_cad_document(&path).expect("load stroked-text PDF");
+        assert!(!out.is_raster_only);
+        assert!(out.stroked_text_suspected);
+        assert_eq!(out.doc.header.insertion_units, 0);
+
+        let c_stroked = cad_plugin_api::reason_codes::classify("pdf_stroked_text_no_text_layer");
+        assert_eq!(c_stroked.as_str(), "pdf_stroked_text_no_text_layer");
+        assert!(c_stroked.message().contains("VLM"));
+
+        let c_raster = cad_plugin_api::reason_codes::classify("raster_only_pdf(3)");
+        assert_eq!(c_raster.as_str(), "raster_only_pdf");
+        assert!(c_raster.message().contains("VLM"));
     }
 }
