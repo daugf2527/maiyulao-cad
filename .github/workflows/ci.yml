@@ -41,7 +41,6 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           token: ''
-          base: ${{ github.event.pull_request.base.sha }}
           filters: |
             rust:
               - 'rust/**'
@@ -62,6 +61,27 @@ jobs:
               - 'tests/node_runtime.test.js'
               - '.github/workflows/ci.yml'
 
+  rust-tests:
+    name: Rust Unit & Integration Tests
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: rust-tests-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cargo-nextest
+      - name: Run Rust unit & integration tests
+        working-directory: rust/cadpeek_rs
+        run: |
+          cargo nextest run --no-tests=pass -p maiyulao-cad --no-default-features --features cli
+          cargo nextest run --no-tests=pass --workspace --exclude maiyulao-cad
+
   rust-cli:
     name: Rust CLI Build & Smoke
     needs: [changes]
@@ -75,15 +95,6 @@ jobs:
           workspaces: rust/cadpeek_rs
           shared-key: rust-cli-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install cargo-nextest
-        if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@cargo-nextest
-      - name: Run Rust unit & integration tests
-        if: needs.changes.outputs.rust == 'true'
-        working-directory: rust/cadpeek_rs
-        run: |
-          cargo nextest run --no-tests=pass -p maiyulao-cad --no-default-features --features cli
-          cargo nextest run --no-tests=pass --workspace --exclude maiyulao-cad
       - name: Build standalone CLI (release)
         working-directory: rust/cadpeek_rs
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
