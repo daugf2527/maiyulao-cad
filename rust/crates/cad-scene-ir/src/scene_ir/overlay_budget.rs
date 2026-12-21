@@ -55,7 +55,7 @@ impl LoopWorkBudget {
             (Some(w), Some(ms)) => Some(w.min(ms.saturating_mul(WORK_UNITS_PER_MS))),
             (Some(w), None) => Some(w),
             (None, Some(ms)) => Some(ms.saturating_mul(WORK_UNITS_PER_MS)),
-            (None, None) => Some(DEFAULT_LOOP_WORK_BUDGET),
+            (None, None) => None,
         };
         let budget = Self {
             custom_active,
@@ -71,6 +71,11 @@ impl LoopWorkBudget {
             budget.trip("initial_budget_zero");
         }
         budget
+    }
+
+    #[inline]
+    pub(super) fn effective_work_limit(&self) -> u64 {
+        self.work_limit.unwrap_or(DEFAULT_LOOP_WORK_BUDGET)
     }
 
     #[inline]
@@ -101,6 +106,7 @@ impl LoopWorkBudget {
     #[inline]
     pub(super) fn work_limit(&self) -> Option<u64> {
         self.work_limit
+            .or_else(|| self.is_exceeded().then_some(DEFAULT_LOOP_WORK_BUDGET))
     }
 
     #[inline]
@@ -138,11 +144,10 @@ impl LoopWorkBudget {
             self.mark_cancelled();
             return false;
         }
-        if let Some(limit) = self.work_limit {
-            if before > limit || units > limit.saturating_sub(before) {
-                self.trip(stage);
-                return false;
-            }
+        let limit = self.effective_work_limit();
+        if before > limit || units > limit.saturating_sub(before) {
+            self.trip(stage);
+            return false;
         }
         true
     }
@@ -174,7 +179,7 @@ impl LoopWorkBudget {
         if let Some(ms) = self.budget_ms {
             parts.push(format!("budget_ms={ms}"));
         }
-        if let Some(limit) = self.work_limit {
+        if let Some(limit) = self.work_limit() {
             parts.push(format!("work_limit={limit}"));
         }
         if let Some(mc) = self.max_contours {

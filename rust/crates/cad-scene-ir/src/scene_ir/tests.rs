@@ -2940,8 +2940,12 @@ fn loop_containment_30k_dense_loops_is_bounded_by_default_budget() {
         "default budget must keep parallel component execution enabled"
     );
     assert_eq!(
-        budget.work_limit(),
-        Some(overlay_budget::DEFAULT_LOOP_WORK_BUDGET)
+        budget.effective_work_limit(),
+        overlay_budget::DEFAULT_LOOP_WORK_BUDGET
+    );
+    assert!(
+        budget.remaining_work().is_none(),
+        "unset custom budget must not override CADPEEK_NODING_BUDGET_MS in stitch"
     );
 
     // 30,000 concentric nested squares: O(n^2) candidate pairs (~450M) would hang 90s+ without a ceiling.
