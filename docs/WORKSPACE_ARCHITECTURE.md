@@ -20,7 +20,7 @@
 | `cad-shx` *(Step 1)* | `rust/crates/cad-shx` | 2,785 | SHX binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, process-level SHX registry cache |
 | `cad-standards` | `rust/crates/cad-standards` | 2,304 | `.dws`/`.dwt`/`.toml` CHECKSTANDARDS, `.dst` sheet sets, `.las` layer states |
 | `cad-render-assets` *(Step 2)* | `rust/crates/cad-render-assets` | 644 | Pure-Rust `.ctb`/`.stb` plot style table adapter + zero-copy `LazyFont` rasterizer (`ttf-parser` + `yoke` + `flate2` + `adler2` isolated here) |
-| `geo` (`geo-compat`) | `rust/crates/geo-compat` | 3 | Patch facade aligning `geo-polygonize-core 1.3` with `geo 0.33.1` |
+| `geo` (`geo-compat` / `geo-compat-033`) | `rust/crates/geo-compat{,-033}` | 6 | Patch facades aligning `geo-polygonize-core 1.3` (`0.32`) and `curvo 0.3.3` (`0.33`) with `geo 0.34.0` (single `i_overlay 9.4` stack) |
 | **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **130,380** | Remaining `rich_ir`, `pdf_ingest`, inspection/tables, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
 
 The nine sibling crates now account for **92.5k LOC (41.5%)**, reducing `maiyulao-cad` from 183.3k LOC to **130.4k LOC** while isolating `i_overlay`, `geo-polygonize-core`, `robust`, `petgraph` (removed from `maiyulao-cad` `[dependencies]`) and demoting `curvo`/`nalgebra` to `[dev-dependencies]`.
@@ -128,8 +128,8 @@ Today `maiyulao-cad` directly depends on 9 geometry/math crates. Separating `cad
 | `kurbo` (`0.13.1`) | `cad-kernel`, `scene_ir/{arc_metric,mat2d}`, `drawing/*` | `cad-kernel` (re-exported), `cad-scene-ir`, `cad-drawing` | Primary 2D analytic curve kernel |
 | `polycool` (`0.4`) | `cad-kernel` only | `cad-kernel` | Polynomial root solver; already isolated |
 | `rstar` (`0.14`) | `cad-kernel`, `cad-sidecar`, `scene_ir`, `inspect`, `domains`, `tiles` | `cad-kernel` + spatial consumers | Shared R*-tree index |
-| `i_overlay` (`9.3`) | `scene_ir/{overlay_ops,overlay_error}`, `hatch_table` | `cad-scene-ir` | Already forbidden in `domains/*` by `verify_architecture_gates.py` (`[P2-NO-DOMAIN-IOVERLAY]`) |
-| `geo` (`0.33.1`) + `geo-compat` | `scene_ir/*`, `drawing/{curves,snap}`, `domains/aec_rooms` | `cad-scene-ir`, `cad-drawing` | Route `domains/aec_rooms` polygon checks through `cad-scene-ir` helpers to remove `geo` from `cad-domains` |
+| `i_overlay` (`9.4`) | `scene_ir/{overlay_ops,overlay_error}`, `hatch_table` | `cad-scene-ir` | Already forbidden in `domains/*` by `verify_architecture_gates.py` (`[P2-NO-DOMAIN-IOVERLAY]`) |
+| `geo` (`0.34.0`) + `geo-compat{,-033}` | `scene_ir/*`, `drawing/{curves,snap}`, `domains/aec_rooms` | `cad-scene-ir`, `cad-drawing` | Route `domains/aec_rooms` polygon checks through `cad-scene-ir` helpers to remove `geo` from `cad-domains` |
 | `geo-polygonize-core` (`=1.3.0`) | `scene_ir/{polygonize,mixed_polygonize}` only | `cad-scene-ir` | Exclusive to planar face polygonization |
 | `curvo` (`=0.3.3`) + `nalgebra` (`0.35`) | `scene_ir/{source,spline_nodes*,mixed_faces,area_engine,contour_identity,paperspace_measure,layer_probe}` | `cad-scene-ir` | Exclusive to NURBS spline contact & mixed-face area engine; compiles once when editing non-geometry layers |
 | `robust` (`1.2.0`) | `scene_ir/planar_cycles` only | `cad-scene-ir` | Exclusive to adaptive-precision orientation predicates |

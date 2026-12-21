@@ -340,10 +340,10 @@ dependencies = [
  "cad-shx",
  "curvo",
  "encoding_rs",
- "geo 0.33.1",
+ "geo 0.34.0",
  "geo-polygonize-core",
  "hex",
- "i_overlay 9.3.0",
+ "i_overlay",
  "kurbo",
  "nalgebra",
  "petgraph",
@@ -906,26 +906,34 @@ dependencies = [
 name = "geo"
 version = "0.32.0"
 dependencies = [
- "geo 0.33.1",
+ "geo 0.34.0",
 ]
 
 [[package]]
 name = "geo"
 version = "0.33.1"
+dependencies = [
+ "geo 0.34.0",
+]
+
+[[package]]
+name = "geo"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30eb1fdc57c1e5cfd11826fe0caec4b9dc7901f3758263bb506228d88c8d9e9a"
+checksum = "43cad1d88f3185936357649ac8f332585d859b2cda6725ba362afb1ccfc25452"
 dependencies = [
  "float_next_after 2.0.0",
  "geo-types",
  "geographiclib-rs",
- "i_overlay 4.5.2",
+ "i_overlay",
  "log",
  "num-traits",
  "rand 0.10.5",
  "rand_pcg",
  "robust",
- "rstar 0.12.2",
+ "rstar 0.14.0",
  "sif-itree",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -971,7 +979,7 @@ checksum = "c180387602f8ab649c98dd5e9540e42cdb40a62455fc4790f4d80e15d31daac5"
 dependencies = [
  "approx",
  "num-traits",
- "rstar 0.12.2",
+ "rstar 0.14.0",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1267,27 +1275,12 @@ dependencies = [
 
 [[package]]
 name = "i_float"
-version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "813145bb0ad5b60f55cbbf3c74cdceda1c0a9d253b35c4cc36ae0df7887cb78f"
-dependencies = [
- "libm",
-]
-
-[[package]]
-name = "i_float"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ecaff1ce29bcacd72cdf581ba6fce636ef4c4e0b2da7e7846dd0137d98141e2"
 dependencies = [
  "libm",
 ]
-
-[[package]]
-name = "i_key_sort"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
 
 [[package]]
 name = "i_key_sort"
@@ -1300,36 +1293,15 @@ dependencies = [
 
 [[package]]
 name = "i_overlay"
-version = "4.5.2"
+version = "9.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
+checksum = "4ffb12fa208a33ee7d5f02b46af34ee3d98518f11bd86cc10a842c8660970a25"
 dependencies = [
- "i_float 1.16.0",
- "i_key_sort 0.10.3",
- "i_shape 1.18.0",
- "i_tree 0.18.0",
-]
-
-[[package]]
-name = "i_overlay"
-version = "9.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a30d80d539888b17422f35c3a7d9ab85d535975860c91cca17d01d24616bc363"
-dependencies = [
- "i_float 5.0.0",
- "i_key_sort 0.12.0",
- "i_shape 5.0.0",
- "i_tree 0.20.0",
+ "i_float",
+ "i_key_sort",
+ "i_shape",
+ "i_tree",
  "rayon",
-]
-
-[[package]]
-name = "i_shape"
-version = "1.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfa9eac533d7509a8ab87672b60ac610c17240f9ea4851d26227689fdfe349c8"
-dependencies = [
- "i_float 1.16.0",
 ]
 
 [[package]]
@@ -1338,14 +1310,8 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa1878f91ef7921feaf1b2346253ebc5e661878b22d5715195c1d5dcf0f20ae5"
 dependencies = [
- "i_float 5.0.0",
+ "i_float",
 ]
-
-[[package]]
-name = "i_tree"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
 
 [[package]]
 name = "i_tree"
@@ -1559,7 +1525,7 @@ dependencies = [
  "curvo",
  "encoding_rs",
  "flate2",
- "geo 0.33.1",
+ "geo 0.34.0",
  "hayro-interpret",
  "hex",
  "image",

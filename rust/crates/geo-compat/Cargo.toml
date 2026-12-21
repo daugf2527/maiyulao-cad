@@ -7,4 +7,4 @@ license = "MIT"
 description = "Local GeoRust API bridge for geo-polygonize-core 1.3"
 
 [dependencies]
-geo_033 = { package = "geo", version = "=0.33.1", default-features = false }
+geo_034 = { package = "geo", version = "=0.34.0", default-features = false }

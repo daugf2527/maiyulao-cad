@@ -14,10 +14,11 @@ members = [
 ]
 default-members = ["."]
 
-# geo-polygonize-core 1.3 requests geo 0.32, whose i_overlay range is
-# incompatible with Curvo's. The polygonizer uses this facade.
+# geo-polygonize-core 1.3 requests geo 0.32 and curvo 0.3.3 requests geo 0.33,
+# both of which depend on legacy i_overlay 4.x. Bridge both to geo 0.34 (i_overlay 9.4).
 [patch.crates-io]
 geo = { path = "../crates/geo-compat" }
+geo-033 = { package = "geo", path = "../crates/geo-compat-033" }
 
 [workspace.dependencies]
 acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "0406cd75a39848dc2103e307049cd75e29f04b55" }
@@ -109,7 +110,7 @@ quick-xml = { version = "0.42", features = ["encoding"] }
 rayon = "1.10"
 regex = { workspace = true }
 rstar = "0.14"
-geo = { version = "0.33.1", default-features = false }
+geo = { version = "0.34.0", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

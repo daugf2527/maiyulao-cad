@@ -1462,7 +1462,7 @@ def _iter_prod_rust_files(
     crates_dir = repo_root / "rust/crates"
     if include_crates and crates_dir.is_dir():
         for d in sorted(crates_dir.iterdir()):
-            if d.is_dir() and d.name != "geo-compat" and (d / "src").is_dir():
+            if d.is_dir() and not d.name.startswith("geo-compat") and (d / "src").is_dir():
                 roots.append(d / "src")
     files: list[tuple[Path, str]] = []
     for root in roots:
