@@ -8,7 +8,7 @@ use crate::dimensions_scale::{
     GridTableItem, InspectOutput, NativeTableItem, PaperLayoutSummary, TextRowItem,
     TitleBlockInfo, VerticalLabelItem,
 };
-use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, CachedCadDoc, ProbeInfo};
+use crate::doc_loader::{entity_is_visible, CachedCadDoc, ProbeInfo};
 use crate::geometry_core::{
     compute_smart_bbox_rs, detect_ucs_deg, layout_entities, resolve_active_layout_with_reason,
     BBoxDict, LayoutSummary, TextItem,
@@ -857,8 +857,7 @@ pub fn apply_multi_layout_inspect_token_budget(
 }
 
 pub use cad_scene_ir::text_stitch::{
-    collect_stitched_numeric_tokens, collect_stitched_with, is_single_numeric_token_char,
-    is_stitchable_text_etype, looks_like_stitched_numeric_value, stitch_collinear_numeric_tokens,
+    collect_stitched_numeric_tokens, stitch_collinear_numeric_tokens,
 };
 
 pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextItem>, usize) {

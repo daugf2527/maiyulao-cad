@@ -1078,7 +1078,7 @@ pub struct SearchOutput {
 }
 
 pub use cad_scene_ir::entity_filter::{
-    canonical_entity_type, entity_matches_type_filter, entity_matches_type_filter_with_text,
+    entity_matches_type_filter, entity_matches_type_filter_with_text,
 };
 
 /// Filter + cursor bundle for [`search_inspect_output_with_opts`] and [`search_file_rs_with_opts`].

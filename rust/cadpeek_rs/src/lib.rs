@@ -64,13 +64,10 @@ pub mod scene_ir {
     pub use cad_scene_ir::scene_ir::*;
 
     #[cfg(test)]
-    #[path = "scene_ir/layer_probe.rs"]
     mod layer_probe;
     #[cfg(test)]
-    #[path = "scene_ir/mixed_gap_tests.rs"]
     mod mixed_gap_tests;
     #[cfg(test)]
-    #[path = "scene_ir/cross_layer_tests.rs"]
     mod cross_layer_tests;
 }
 
@@ -275,7 +272,6 @@ pub use inspect_engine::{
 pub(crate) mod titleblock_tables;
 pub(crate) use titleblock_tables::*;
 pub(crate) mod measure_search;
-pub(crate) use measure_search::*;
 pub use measure_search::{
     measure_only, measure_only_typed, search_file_rs, search_file_rs_filtered_paged,
     search_file_rs_paged, search_file_rs_with_opts, search_inspect_output,
