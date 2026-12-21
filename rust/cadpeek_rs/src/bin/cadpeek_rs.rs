@@ -1892,12 +1892,7 @@ fn print_finalized_query_value(
 
 struct QueryStreamOpts<'a> {
     axes: Option<(&'a str, bool)>,
-    file: &'a str,
-    layout: &'a str,
-    auto_rotate: bool,
-    source_file: Option<&'a Path>,
-    pack: &'a cad_plugin_api::RulePack,
-    save_context: bool,
+    finalize: QueryFinalizeOpts<'a>,
     expected: Option<&'a str>,
 }
 
@@ -1907,25 +1902,17 @@ fn print_query_entities_page<Row: serde::Serialize + _rust_core::domains::HasAxi
     opts: QueryStreamOpts<'_>,
 ) -> Result<(), String> {
     let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
     let (_, envelope) = command_dispatch::finalize_query_context_and_enrich(
         &res.missing_shx_fonts,
-        &QueryFinalizeOpts {
-            file: opts.file,
-            layout: opts.layout,
-            auto_rotate: opts.auto_rotate,
-            instances: false,
-            source_file: opts.source_file,
-            pack: opts.pack,
-            save_context: opts.save_context,
-        },
+        &QueryFinalizeOpts { instances: false, ..opts.finalize },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
         let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.file,
+            opts.finalize.file,
             ax_layout,
             ax_rotate,
-            Some(opts.pack),
+            Some(opts.finalize.pack),
         )?;
         let annotated = locate_items_with_grid(res.entities.as_slice(), &grid);
         let body =
@@ -1946,25 +1933,17 @@ fn print_block_instances_page<Row: serde::Serialize + _rust_core::domains::HasAx
     opts: QueryStreamOpts<'_>,
 ) -> Result<(), String> {
     let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
     let (dyn_blocks, envelope) = command_dispatch::finalize_query_context_and_enrich(
         &[],
-        &QueryFinalizeOpts {
-            file: opts.file,
-            layout: opts.layout,
-            auto_rotate: opts.auto_rotate,
-            instances: true,
-            source_file: opts.source_file,
-            pack: opts.pack,
-            save_context: opts.save_context,
-        },
+        &QueryFinalizeOpts { instances: true, ..opts.finalize },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
         let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.file,
+            opts.finalize.file,
             ax_layout,
             ax_rotate,
-            Some(opts.pack),
+            Some(opts.finalize.pack),
         )?;
         let annotated = locate_items_with_grid(res.instances.as_slice(), &grid);
         let body = BlockInstancesPageBody::from_instances_result_mapped(
@@ -3120,6 +3099,14 @@ fn run() -> Result<(), CadError> {
             .validate()?;
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let stream = QueryStreamOpts {
+                axes: with_axes.then_some((&layout, !no_rotate)),
+                finalize: QueryFinalizeOpts {
+                    file: &file, layout: &layout, auto_rotate: !no_rotate, instances: false,
+                    source_file: source_file.as_deref(), pack: &pack, save_context,
+                },
+                expected: snapshot_version.as_deref(),
+            };
             if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
@@ -3196,15 +3183,7 @@ fn run() -> Result<(), CadError> {
                     print_finalized_query_value(
                         &val,
                         None,
-                        &QueryFinalizeOpts {
-                            file: &file,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            instances: false,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
-                        },
+                        &stream.finalize,
                         snapshot_version.as_deref(),
                     )?;
                 } else {
@@ -3281,10 +3260,7 @@ fn run() -> Result<(), CadError> {
                     if json {
                         print_finalized_query_value(
                             &val, None,
-                            &QueryFinalizeOpts {
-                                file: &file, layout: "all", auto_rotate: !no_rotate, instances: false,
-                                source_file: source_file.as_deref(), pack: &pack, save_context,
-                            },
+                            &QueryFinalizeOpts { layout: "all", instances: false, ..stream.finalize },
                             snapshot_version.as_deref(),
                         )?;
                     } else {
@@ -3316,16 +3292,7 @@ fn run() -> Result<(), CadError> {
                         print_query_entities_page(
                             &res,
                             Some(pattern),
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         if save_context {
@@ -3368,10 +3335,7 @@ fn run() -> Result<(), CadError> {
                     let blocks = (instances && include_blocks).then(|| extract_blocks_for_instances_val(&file, &val)).flatten();
                     print_finalized_query_value(
                         &val, blocks.as_deref(),
-                        &QueryFinalizeOpts {
-                            file: &file, layout: "all", auto_rotate: !no_rotate, instances,
-                            source_file: source_file.as_deref(), pack: &pack, save_context,
-                        },
+                        &QueryFinalizeOpts { layout: "all", instances, ..stream.finalize },
                         snapshot_version.as_deref(),
                     )?;
                 } else {
@@ -3426,16 +3390,7 @@ fn run() -> Result<(), CadError> {
                         print_block_instances_page(
                             &res,
                             blocks.as_deref(),
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3468,16 +3423,7 @@ fn run() -> Result<(), CadError> {
                         print_query_entities_page(
                             &res,
                             None,
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         if save_context {
@@ -3602,6 +3548,11 @@ fn run() -> Result<(), CadError> {
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let (eff_unit, eff_scale, unit_from_context) =
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
+            let finalize = MeasureFinalizeOpts {
+                file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
+                skip_block_enrichments: false, unit_from_context,
+                source_file: source_file.as_deref(), pack: &pack, save_context,
+            };
             if layout.eq_ignore_ascii_case("all") {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
@@ -3618,19 +3569,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         print_json_pretty(
                             &TypedAgentEnvelope::with_doc_id(
@@ -3652,76 +3591,12 @@ fn run() -> Result<(), CadError> {
                             layout_names.len(), val["total"], val["offset"], val["returned"]
                         );
                     }
-                } else if loops {
-                    let mut layouts_data = Vec::with_capacity(layout_names.len());
-                    for lay in &layout_names {
-                        let bb = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?;
-                        let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let mut res = extract_closed_loops_rs_with_all_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            !no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        command_dispatch::apply_measure_context_verified_to_loops(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        agg.push_layout(lay, res.total_net_area, None);
-                        if json {
-                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
-                        }
-                    }
-                    let (summary_net_area, _) = agg.resolved_net_area();
-                    let (summary_linear_len, _) = agg.resolved_linear_length();
-                    if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let body = agg
-                            .into_body(layouts_data)
-                            .with_measure_finalize(unit_from_context, Some(native));
-                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-                        print_json_pretty(&env)?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
-                            layout_names.len(),
-                            summary_linear_len,
-                            summary_net_area
-                        );
-                    }
                 } else {
+                    let request = command_dispatch::LayoutMeasureRequest {
+                        file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
+                        min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
+                        include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    };
                     let mut layouts_data = Vec::with_capacity(layout_names.len());
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
@@ -3732,43 +3607,15 @@ fn run() -> Result<(), CadError> {
                             norm.as_deref(),
                             true,
                         )?;
-                        let mut res = stats_impl_with_all_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        command_dispatch::apply_measure_context_verified_to_stats(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
+                        let result = agg.measure_layout(&request, lay, bb)?;
                         if json {
-                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
+                            layouts_data.push(result);
                         }
                     }
                     let (summary_net_area, _) = agg.resolved_net_area();
                     let (summary_linear_len, _) = agg.resolved_linear_length();
                     if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let body = agg
                             .into_body(layouts_data)
@@ -3834,19 +3681,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(body.active_layout.as_str()),
-                                unit_name: None,
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: true,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
                         print_json_pretty(&env)?;
@@ -3886,19 +3721,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(body.active_layout.as_str()),
-                                unit_name: None,
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: true,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
                         print_json_pretty(&env)?;
@@ -3958,19 +3781,7 @@ fn run() -> Result<(), CadError> {
                         .and_then(|u| u.get("name"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                        &MeasureFinalizeOpts {
-                            file: &file,
-                            active_layout: active_lay.as_deref(),
-                            unit_name: unit_name.as_deref(),
-                            region_bbox: bb_arr,
-                            skip_block_enrichments: mode == "lengths",
-                            unit_from_context,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
-                        },
-                    )?;
+                    let (native, envelope) = finalize.finish(active_lay.as_deref(), unit_name.as_deref(), bb_arr, mode == "lengths")?;
                     let doc_id = _rust_core::request_doc_id_or_derive(&file);
                     print_json_pretty(
                         &TypedAgentEnvelope::with_doc_id(
@@ -4037,19 +3848,7 @@ fn run() -> Result<(), CadError> {
                             &mut res,
                             unit_from_context,
                         );
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let faces = build_faces(&res.active_layout)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let cache_summary = json!({
@@ -4095,19 +3894,7 @@ fn run() -> Result<(), CadError> {
                         let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
                             block.as_deref(), None, true, offset, limit)?;
                         let res = page.instances()?;
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
                             .with_measure_meta(
@@ -4160,19 +3947,7 @@ fn run() -> Result<(), CadError> {
                             &mut res,
                             unit_from_context,
                         );
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let faces = build_faces(&res.active_layout)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let cache_summary = json!({

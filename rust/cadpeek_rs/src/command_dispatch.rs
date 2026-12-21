@@ -3076,7 +3076,71 @@ pub struct MultiLayoutMeasureAggregator {
     pub linear_length_acc: f64,
 }
 
+impl MeasureFinalizeOpts<'_> {
+    pub fn finish(
+        &self,
+        active_layout: Option<&str>,
+        unit_name: Option<&str>,
+        region_bbox: Option<[f64; 4]>,
+        skip_block_enrichments: bool,
+    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+        finalize_measure_enrichments(&MeasureFinalizeOpts {
+            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
+        })
+    }
+}
+
+pub struct LayoutMeasureRequest<'a> {
+    pub file: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub layer_csv: Option<&'a str>,
+    pub min_area: f64,
+    pub include_vertices: bool,
+    pub limit: usize,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+    pub unit_from_context: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LayoutMeasurement {
+    Loops(ClosedLoopsResult),
+    Stats(StatsOutput),
+}
+
 impl MultiLayoutMeasureAggregator {
+    pub fn measure_layout(
+        &mut self,
+        req: &LayoutMeasureRequest<'_>,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<impl Serialize + use<>, CadError> {
+        let result = if self.is_loops_mode {
+            let mut res = extract_closed_loops_rs_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layers,
+                bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, None);
+            LayoutMeasurement::Loops(res)
+        } else {
+            let mut res = stats_impl_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, Some(res.total_linear_length));
+            LayoutMeasurement::Stats(res)
+        };
+        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
+    }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {
             is_loops_mode,
