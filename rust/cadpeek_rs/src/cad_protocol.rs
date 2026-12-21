@@ -217,8 +217,6 @@ impl LayoutPlotInfo {
     }
 }
 
-pub(crate) use crate::scene_ir::layout_paper_units;
-
 /// Extract authoritative `PlotSettings` embedded inside the `Layout` object for `raw_layout_name`.
 pub fn extract_layout_plot_info(
     doc: &CadDocument,

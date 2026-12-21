@@ -1,4 +1,4 @@
-use acadrust::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
 use cad_kernel::geom2d::coord_is_valid;
