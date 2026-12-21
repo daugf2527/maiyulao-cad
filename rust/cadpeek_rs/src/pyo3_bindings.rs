@@ -39,7 +39,7 @@ fn python_pool() -> Result<&'static rayon::ThreadPool, String> {
     if let Some(pool) = POOL.get() {
         return Ok(pool);
     }
-    let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
+    let threads = match cad_runtime::runtime_config::RuntimeConfig::from_env().python_threads {
         Ok(raw) => raw.trim().parse::<usize>().ok()
             .filter(|n| (1..=rayon::max_num_threads()).contains(n))
             .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,

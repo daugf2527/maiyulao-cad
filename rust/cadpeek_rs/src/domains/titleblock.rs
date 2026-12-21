@@ -1223,23 +1223,39 @@ pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TitleblockAnalyzer;
 
+impl TitleblockAnalyzer {
+    fn detect_evidence(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+    ) -> cad_plugin_api::TieredDetection {
+        use cad_plugin_api::EvidenceTier;
+        cad_plugin_api::TieredDetection::from_signals(&[
+            (
+                EvidenceTier::StrongStructural,
+                "titleblock.detected_frame",
+                scene.detected_frame_count >= 1,
+            ),
+            (
+                EvidenceTier::GeometricAnnotation,
+                "titleblock.headerless_grid_cells",
+                !scene.headerless_titleblock_cells.is_empty(),
+            ),
+            (
+                EvidenceTier::AuxiliaryMetadata,
+                "titleblock.text_density",
+                scene.text_count >= 6,
+            ),
+        ])
+    }
+}
+
 impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
     fn domain_id(&self) -> &'static str {
         "titleblock"
     }
 
     fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
-        let mut score = 0.0_f32;
-        if scene.detected_frame_count >= 1 {
-            score += 0.50;
-        }
-        if !scene.headerless_titleblock_cells.is_empty() {
-            score += 0.30;
-        }
-        if scene.text_count >= 6 {
-            score += 0.20;
-        }
-        score.clamp(0.0, 1.0)
+        self.detect_evidence(scene).confidence()
     }
 
     fn analyze(
@@ -1249,12 +1265,14 @@ impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
         _elicit: &mut cad_plugin_api::ElicitationCollector,
     ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("titleblock.domain_analyzer");
+        let evidence = self.detect_evidence(scene);
         cad_plugin_api::DomainAnalysisReport::Titleblock(
             cad_plugin_api::TitleblockAnalysisReport {
                 detected_frame_count: scene.detected_frame_count,
                 headerless_cells_count: scene.headerless_titleblock_cells.len(),
                 custom_alias_slots: pack.titleblock_aliases.keys().cloned().collect(),
                 lexicon_ablation_enabled: cad_kernel::domain_lexicons_disabled(),
+                matched_signals: evidence.signal_names(),
             },
         )
     }

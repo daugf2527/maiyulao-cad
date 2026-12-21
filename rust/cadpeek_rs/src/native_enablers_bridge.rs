@@ -454,12 +454,11 @@ pub fn build_audit_native_enrichments(
         .filter(|s| !s.is_empty())
     {
         if let Some(dp) = opts.dwg_path {
-            let execute = std::env::var("MAIYULAO_ACCORE_BIN")
-                .ok()
-                .is_some_and(|s| !s.trim().is_empty());
+            let rt_cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+            let execute = rt_cfg.accore_bin.is_some();
             let plugin_pb = PathBuf::from(plugin);
-            let mut commands: Vec<String> = std::env::var("MAIYULAO_ACCORE_COMMANDS")
-                .ok()
+            let mut commands: Vec<String> = rt_cfg
+                .accore_commands
                 .map(|raw| {
                     raw.split(';')
                         .map(str::trim)

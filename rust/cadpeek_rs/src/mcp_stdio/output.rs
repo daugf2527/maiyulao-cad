@@ -11,10 +11,8 @@ use std::sync::{
     Arc,
 };
 
-/// Default of `CADPEEK_MCP_RESULT_MB`, the size limit of one tool result frame.
-pub(super) const DEFAULT_RESULT_MB: usize = 6;
-/// Default of `CADPEEK_MCP_OUTPUT_MB`, the capacity shared by all frames in flight.
-pub(super) const DEFAULT_OUTPUT_MB: usize = 64;
+/// Default of `MAIYULAO_MCP_RESULT_MB` / `CADPEEK_MCP_RESULT_MB`, the size limit of one tool result frame.
+pub(super) const DEFAULT_RESULT_MB: usize = cad_runtime::runtime_config::DEFAULT_MCP_RESULT_MB;
 
 /// One frame never exceeds the in-flight capacity or the largest accepted message; a zero
 /// result limit means unset and takes the default.

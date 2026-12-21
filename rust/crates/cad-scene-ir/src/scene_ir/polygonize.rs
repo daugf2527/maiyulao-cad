@@ -78,7 +78,7 @@ pub(super) fn run(lines: Vec<Line3D>) -> Check<geo_polygonize_core::PolygonizerR
 pub(super) fn source_plane(scene: &NormalizedScene, segments: &[OpenSeg]) -> Check<f64> {
     // Fix the choice for the process lifetime, including all cached loop views.
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LEGACY.get_or_init(|| std::env::var("CADPEEK_POLYGONIZER").as_deref() == Ok("legacy")) {
+    if *LEGACY.get_or_init(|| cad_runtime::runtime_config::RuntimeConfig::from_env().polygonizer_legacy) {
         return Err("legacy_requested");
     }
     if segments.len() > MAX_INPUT {

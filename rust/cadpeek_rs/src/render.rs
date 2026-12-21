@@ -491,12 +491,13 @@ fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
 /// `$HOME/.fonts`) for a CJK TrueType/OpenType font when `fc-match` is unavailable.
 fn discover_user_cjk_font() -> Option<String> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    if let Some(xdg) = cfg.xdg_data_home {
         if !xdg.is_empty() {
             roots.push(std::path::PathBuf::from(xdg).join("fonts"));
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = cfg.home_dir {
         if !home.is_empty() {
             let h = std::path::PathBuf::from(home);
             roots.push(h.join(".local/share/fonts"));
@@ -641,13 +642,7 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             candidates.push(p.to_string());
         }
     }
-    for env_k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
-        if let Ok(v) = std::env::var(env_k) {
-            if !v.is_empty() {
-                candidates.push(v);
-            }
-        }
-    }
+    candidates.extend(cad_runtime::runtime_config::RuntimeConfig::from_env().font_paths);
     for p in [
         // Linux
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -3516,6 +3511,136 @@ pub(crate) fn render_file_with_labels_opts(
         labels_path,
         allow_labels_overwrite,
     })
+}
+
+/// Read-only shared rendering resources hoisted once per host drawing so multi-frame exports
+/// (`split-frames`) prepare `PreparedLayout`, CTB palette, SHX registry, and TrueType font once
+/// and rasterize every frame in parallel with zero repeated layout preparation.
+pub(crate) struct PreparedFrameRenderBatch<'a> {
+    pub doc: &'a CadDocument,
+    pub path: &'a Path,
+    pub prepared: PreparedLayout<'a>,
+    pub theme_mode: ThemeMode,
+    pub lut: PaletteLut,
+    pub font: Option<Arc<Font>>,
+    pub shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
+    pub shx_dir: Option<String>,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub coord_grid: bool,
+}
+
+pub(crate) struct PreparedFrameBatchOpts<'a> {
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub shx_dir: Option<&'a str>,
+}
+
+impl<'a> PreparedFrameRenderBatch<'a> {
+    pub(crate) fn prepare(
+        doc: &'a CadDocument,
+        path: &'a Path,
+        opts: &PreparedFrameBatchOpts<'_>,
+    ) -> Result<Self, String> {
+        crate::error_classify::validate_theme(opts.theme)?;
+        let theme_mode = ThemeMode::parse(opts.theme);
+        let prepared = PreparedLayout::prepare(doc, path, opts.layout, opts.auto_rotate, false)?;
+        let ctb_map = match opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cp) => crate::ctb::parse_ctb_file_checked(Path::new(cp)).ok(),
+            None => None,
+        };
+        let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+        let (font_pair, _) = load_font_with_source_checked(opts.font_path);
+        let font = font_pair.map(|(f, _)| f);
+        let shx_reg =
+            cached_shx_registry(opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+        Ok(Self {
+            doc,
+            path,
+            prepared,
+            theme_mode,
+            lut,
+            font,
+            shx_reg,
+            shx_dir: opts.shx_dir.map(String::from),
+            max_px: opts.max_px,
+            max_kb: opts.max_kb,
+            coord_grid: opts.coord_grid,
+        })
+    }
+
+    /// Rasterize a single frame crop using the shared read-only [`PreparedLayout`] and resources.
+    pub(crate) fn render_frame_jpg(
+        &self,
+        out_path_str: &str,
+        bbox: (f64, f64, f64, f64),
+    ) -> Result<(), String> {
+        if !(bbox.0.is_finite() && bbox.1.is_finite() && bbox.2.is_finite() && bbox.3.is_finite()) {
+            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
+        }
+        let target_bbox = self.prepared.framed_bbox(Some(bbox)).ok_or_else(|| {
+            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        })?;
+        let vp = Viewport::new(target_bbox, self.max_px, self.prepared.ucs_deg);
+        let _canvas = crate::memory_budget::reserve(
+            "raster canvas",
+            (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12),
+        )?;
+        let mut pixmap =
+            Pixmap::new(vp.width, vp.height).ok_or_else(|| "Failed to allocate Pixmap".to_string())?;
+        let bg = if self.theme_mode == ThemeMode::Dark {
+            SkColor::from_rgba8(0, 0, 0, 255)
+        } else {
+            SkColor::from_rgba8(255, 255, 255, 255)
+        };
+        pixmap.fill(bg);
+        let opts = RichBuildOptions {
+            px_per_unit: vp.scale,
+            cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+            view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+            allow_subpixel_cull: true,
+            allow_mega_guard: false,
+            text_only: false,
+            expand_complex_linetypes: true,
+            generate_hatch_patterns: true,
+            decode_rasters: true,
+            shx_dir: self.shx_dir.clone(),
+            layer_filter: None,
+        };
+        let ir = build_rich_scene_ir_prepared_with_font(
+            self.doc,
+            self.path,
+            &self.prepared,
+            &opts,
+            self.font.as_deref(),
+        );
+        ir.check_text_layout()?;
+        let mut glyph_cache = HashMap::with_capacity(256);
+        let mut emitter = RasterEmitter::new(
+            RenderResources {
+                ir: &ir,
+                lut: &self.lut,
+                shx_registry: &self.shx_reg,
+                font: self.font.as_ref(),
+            },
+            &vp,
+            pixmap,
+            &mut glyph_cache,
+            self.prepared.visible_texts > 4_000,
+        );
+        emitter.emit_all();
+        if self.coord_grid {
+            emitter.draw_coord_grid_ruler(target_bbox, 4);
+        }
+        encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
+        Ok(())
+    }
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).

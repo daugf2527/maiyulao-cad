@@ -116,11 +116,9 @@ fn linux_vm_size_bytes() -> Option<u64> {
 
 /// Compute the planned Rayon thread count without spawning any OS threads.
 fn planned_rayon_threads() -> usize {
-    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
+    if let Some(n) = cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads {
+        if n > 0 {
+            return n;
         }
     }
     let cores = std::thread::available_parallelism().map_or(2, usize::from);
@@ -171,7 +169,7 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
         if force_single {
             builder = builder.num_threads(1);
-        } else if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        } else if !cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set {
             builder = builder.num_threads(planned_rayon_threads());
         }
         builder.build_global()
@@ -190,7 +188,7 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
     }
     _rust_core::cad_trace!("runtime.rayon", "threads" => rayon::current_num_threads(),
-        "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
+        "explicit" => cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set);
     Ok(())
 }
 use serde_json::{json, Value};
@@ -1716,6 +1714,60 @@ fn write_json_to<W: Write, T: serde::Serialize>(
     Ok(())
 }
 
+fn emit_inspect_all_layouts_cli(
+    req: &command_dispatch::InspectRequest<'_>,
+    cached: &_rust_core::CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &cad_plugin_api::RulePack,
+    preview_out: Option<&RenderOutcome>,
+    json: bool,
+) -> Result<(), CadError> {
+    if json && req.budget_tokens.is_none_or(|n| n == 0) {
+        let (res, stream_env) = command_dispatch::inspect_all_layouts_streaming_envelope(
+            req, cached, source_file, pack, true,
+        )?;
+        let doc_id = inspect_doc_id(&res, req.file);
+        let wrapped = TypedAgentEnvelope::with_doc_id(&stream_env, doc_id.as_deref(), EmptyExtra);
+        let cli_env = InspectCliEnvelope {
+            doc_id: doc_id.as_deref(),
+            inspect: &wrapped,
+            preview: preview_out,
+            elicitation: None,
+            context_applied: None,
+        };
+        if req.full || req.fields.is_some() {
+            print_json_pretty(&cli_env)?;
+        } else {
+            print_json_compact(&cli_env)?;
+        }
+        return Ok(());
+    }
+    let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+        req, cached, source_file, pack, json,
+    )?;
+    if json {
+        let doc_id = inspect_doc_id(&res, req.file);
+        let wrapped = TypedAgentEnvelope::with_doc_id(&top_inspect, doc_id.as_deref(), EmptyExtra);
+        let cli_env = InspectCliEnvelope {
+            doc_id: doc_id.as_deref(),
+            inspect: &wrapped,
+            preview: preview_out,
+            elicitation: None,
+            context_applied: None,
+        };
+        if req.full || req.fields.is_some() {
+            print_json_pretty(&cli_env)?;
+        } else {
+            print_json_compact(&cli_env)?;
+        }
+    } else {
+        let lc = top_inspect.get("layout_count").and_then(|v| v.as_u64()).unwrap_or(1);
+        println!("File         : {} (multi_layout=all, layouts={})", req.file, lc);
+        println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
+    }
+    Ok(())
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
     write_json_to(std::io::stdout().lock(), val, true)
 }
@@ -2728,40 +2780,14 @@ fn run() -> Result<(), CadError> {
                         None
                     };
                     let cached = load_cad_doc_cached(&file)?;
-                    let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+                    emit_inspect_all_layouts_cli(
                         &inspect_req,
                         &cached,
                         source_file.as_deref(),
                         &pack,
+                        preview_out.as_ref(),
                         json,
                     )?;
-                    if json {
-                        let doc_id = inspect_doc_id(&res, &file);
-                        let wrapped = TypedAgentEnvelope::with_doc_id(
-                            &top_inspect,
-                            doc_id.as_deref(),
-                            EmptyExtra,
-                        );
-                        let cli_env = InspectCliEnvelope {
-                            doc_id: doc_id.as_deref(),
-                            inspect: &wrapped,
-                            preview: preview_out.as_ref(),
-                            elicitation: None,
-                            context_applied: None,
-                        };
-                        if full || fields.is_some() {
-                            print_json_pretty(&cli_env)?;
-                        } else {
-                            print_json_compact(&cli_env)?;
-                        }
-                    } else {
-                        let lc = top_inspect
-                            .get("layout_count")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(1);
-                        println!("File         : {} (multi_layout=all, layouts={})", file, lc);
-                        println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
-                    }
                 }
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;

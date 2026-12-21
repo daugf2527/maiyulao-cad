@@ -19,7 +19,7 @@ pub(super) struct Layers {
 
 impl Layers {
     pub fn new(requested: bool) -> Self {
-        let explicit = std::env::var_os("CADPEEK_PDF_OCG");
+        let explicit = cad_runtime::runtime_config::RuntimeConfig::from_env().pdf_ocg;
         let required = requested || explicit.as_deref().is_some_and(|v| v == "1");
         let enabled = requested || !explicit.as_deref().is_some_and(|v| v == "0");
         Self {

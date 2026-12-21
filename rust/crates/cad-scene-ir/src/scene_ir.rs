@@ -43,7 +43,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_BLOCK_DEPTH: usize = crate::MAX_BLOCK_DEPTH;
 pub const MAX_MINSERT_DIM: u16 = crate::MAX_MINSERT_GRID as u16;
-const DEFAULT_SCENE_CACHE_MB: usize = 128;
 const SCENE_TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::transform::Mat4;

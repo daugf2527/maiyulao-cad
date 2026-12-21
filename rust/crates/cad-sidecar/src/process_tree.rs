@@ -477,11 +477,17 @@ impl Drop for ProcessTreeGuard {
                 };
                 std::thread::sleep(left.min(Duration::from_millis(1)));
             }
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("cad-child-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
-                });
+                    // Best-effort background reap after timeout kill; ignore exit status.
+                    drop(child.wait());
+                })
+                .is_err()
+            {
+                // Under tight RLIMIT_AS/RLIMIT_NPROC where thread creation is denied,
+                // avoid silently panicking; OS init will reap the already-killed child.
+            }
         }
     }
 }

@@ -87,7 +87,7 @@ struct InputLimit(usize);
 
 impl Default for InputLimit {
     fn default() -> Self {
-        Self(crate::parse_cache_budget_bytes("CADPEEK_MCP_INPUT_MB", 64))
+        Self(cad_runtime::runtime_config::RuntimeConfig::from_env().mcp_input_bytes())
     }
 }
 

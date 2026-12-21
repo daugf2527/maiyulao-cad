@@ -72,7 +72,7 @@ pub struct SurfaceCache {
 impl SurfaceCache {
     pub fn new() -> Self {
         let remaining =
-            cad_runtime::memory_budget::parse_cache_budget_bytes("CADPEEK_SURFACE_CACHE_MB", 16);
+            cad_runtime::runtime_config::RuntimeConfig::from_env().surface_cache_bytes();
         Self {
             wires: HashMap::new(),
             remaining,

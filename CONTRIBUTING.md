@@ -8,7 +8,7 @@ Before writing code, review:
 
 1. **[docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md)** — Industrial Rust Engineering Constitution (compiler & panic discipline, `<= 150`-line functions, `<= 5` params, typed `CadError`, NaN-safe sorting, scale-adaptive geometry, and mechanical P2 ratchet gates).
 2. **[docs/WORKSPACE_ARCHITECTURE.md](docs/WORKSPACE_ARCHITECTURE.md)** — Unidirectional 6-layer Cargo workspace DAG (`L0..L5`) and dependency isolation boundaries.
-3. **[AGENTS.md](AGENTS.md)** — Core architecture boundaries, MIT public repository hygiene, and async cloud-only CI policy.
+3. **[AGENTS.md](AGENTS.md)** — Core architecture boundaries, MIT public repository hygiene, and dual-track CI policy (local fast-check + cloud full-matrix).
 
 ## Workflow & Engineering Rules
 
@@ -20,19 +20,25 @@ Before writing code, review:
    - Include a minimal, synthetic in-memory `acadrust` regression test for every bug fix.
 3. **MIT Public Fixture Policy**: Only use permissive/MIT-compatible public CAD fixtures in `tests/fixtures/public_dwgs/` (e.g. `ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, official Autodesk samples). Never commit GPL assets, proprietary/customer drawings, or personal filesystem paths.
 
-## Verification & Async CI/CD (GitHub Actions First)
+## Verification & Dual-Track CI/CD (Local Fast-Check + Cloud Full-Matrix)
 
-Long-running build, test, and packaging tasks (Rust Release/Debug builds, full `cargo test`, PyO3 `maturin develop`, `pytest` matrices, and cross-platform CLI builds) **must run asynchronously on GitHub Actions** via `.github/workflows/ci.yml` rather than blocking your local machine.
+`maiyulao-cad` follows a **dual-track verification model**:
 
-Locally, run only the fast (`< 1s`) static consistency gates before pushing:
+- **Track 1 — Local Fast-Check (before pushing)**: Run the `< 2s` static consistency gates, plus an optional single targeted incremental `cargo check` or single targeted Rust unit/integration test (`10–20s`) to catch compile, import, visibility, and unit-test errors immediately:
 
 ```bash
-# Architecture, engineering standards & version consistency gates (< 1s)
+# Architecture, engineering standards & version consistency gates (< 2s)
 python3 scripts/ci/verify_architecture_gates.py --phase p2
 python3 scripts/ci/sync_versions.py --check
+
+# Optional: single targeted Rust check or test (10-20s incremental)
+cargo check --manifest-path rust/cadpeek_rs/Cargo.toml --no-default-features --features cli
+cargo test --manifest-path rust/cadpeek_rs/Cargo.toml --no-default-features --features cli --lib <filter>
 ```
 
-Then push your branch and open a Pull Request so GitHub Actions asynchronously runs the full 5-platform Linux / Windows / macOS / Python + PyO3 / npm CI matrix and `<= 24.0 MiB` release binary cap.
+- **Track 2 — Cloud Full-Matrix (GitHub Actions, ~7–8m)**: Strictly offload all heavy/full CI jobs — `cargo build --release`, full workspace `cargo test`, PyO3 `maturin develop`, full `pytest` (2,400+ tests), cross-platform packaging, and concurrent parallel Rust builds — to `.github/workflows/ci.yml` on GitHub Actions.
+
+Push your branch and open a Pull Request so GitHub Actions asynchronously runs the full 5-platform Linux / Windows / macOS / Python + PyO3 / npm CI matrix and release binary-size gate.
 
 ## Pull Requests
 

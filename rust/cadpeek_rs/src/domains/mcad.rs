@@ -2673,39 +2673,44 @@ pub(crate) fn extract_pmi_rs_with_scene(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct McadDomainAnalyzer;
 
+impl McadDomainAnalyzer {
+    fn detect_evidence(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+    ) -> cad_plugin_api::TieredDetection {
+        use cad_plugin_api::EvidenceTier;
+        let has_tol_note = scene.calibrating_dim_stats.has_general_tolerance_note;
+        let has_untol_dims = scene.calibrating_dim_stats.has_untoleranced_dims
+            && scene.calibrating_dim_stats.total_dims >= 3;
+        let has_part_span = scene.sheet_dimensions().is_some_and(|(w, h)| {
+            let max_span = w.max(h);
+            max_span > 5.0 && max_span <= 1250.0
+        });
+        let has_mech_layer = !cad_kernel::domain_lexicons_disabled()
+            && scene.layer_distribution.keys().any(|ly| {
+                let u = ly.to_ascii_uppercase();
+                u.contains("CENTER")
+                    || u.contains("HIDDEN")
+                    || u.contains("THREAD")
+                    || u.contains("AM_")
+                    || u.contains("HATCH")
+            });
+        cad_plugin_api::TieredDetection::from_signals(&[
+            (EvidenceTier::StrongStructural, "mcad.general_tolerance_note", has_tol_note),
+            (EvidenceTier::GeometricAnnotation, "mcad.untoleranced_dims", has_untol_dims),
+            (EvidenceTier::GeometricAnnotation, "mcad.part_sheet_span", has_part_span),
+            (EvidenceTier::AuxiliaryMetadata, "mcad.mech_layer_lexicon", has_mech_layer),
+        ])
+    }
+}
+
 impl cad_plugin_api::DomainAnalyzer for McadDomainAnalyzer {
     fn domain_id(&self) -> &'static str {
         "mcad"
     }
 
     fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
-        let mut score = 0.0_f32;
-        if scene.calibrating_dim_stats.has_general_tolerance_note {
-            score += 0.50;
-        }
-        if scene.calibrating_dim_stats.has_untoleranced_dims
-            && scene.calibrating_dim_stats.total_dims >= 3
-        {
-            score += 0.25;
-        }
-        if let Some((w, h)) = scene.sheet_dimensions() {
-            let max_span = w.max(h);
-            if max_span > 5.0 && max_span <= 1250.0 {
-                score += 0.25;
-            }
-        }
-        let has_mech_layer = scene.layer_distribution.keys().any(|ly| {
-            let u = ly.to_ascii_uppercase();
-            u.contains("CENTER")
-                || u.contains("HIDDEN")
-                || u.contains("THREAD")
-                || u.contains("AM_")
-                || u.contains("HATCH")
-        });
-        if has_mech_layer {
-            score += 0.20;
-        }
-        score.clamp(0.0, 1.0)
+        self.detect_evidence(scene).confidence()
     }
 
     fn analyze(
@@ -2715,12 +2720,14 @@ impl cad_plugin_api::DomainAnalyzer for McadDomainAnalyzer {
         _elicit: &mut cad_plugin_api::ElicitationCollector,
     ) -> cad_plugin_api::DomainAnalysisReport {
         crate::rule_telemetry::record_hit("mcad.domain_analyzer");
+        let evidence = self.detect_evidence(scene);
         cad_plugin_api::DomainAnalysisReport::Mcad(cad_plugin_api::McadAnalysisReport {
-            score: self.auto_detect_score(scene),
+            score: evidence.confidence(),
             has_general_tolerance_note: scene.calibrating_dim_stats.has_general_tolerance_note,
             has_untoleranced_dims: scene.calibrating_dim_stats.has_untoleranced_dims,
             general_standard_context: pack.context.general_standard.clone(),
             projection_context: pack.context.projection.clone(),
+            matched_signals: evidence.signal_names(),
         })
     }
 }

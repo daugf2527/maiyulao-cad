@@ -30,8 +30,9 @@ warnings = "deny"
 
 [workspace.lints.clippy]
 # Thresholds enforced via rust/cadpeek_rs/clippy.toml and P2 architecture ratchet gates;
-# broad clippy::all / unused_imports cleanup is tracked in #281.
+# broad clippy::all / unused_imports cleanup is closed (#281); silent Result swallows tracked in #285.
 dbg_macro = "warn"
+let_underscore_must_use = "warn"
 todo = "warn"
 unimplemented = "warn"
 
@@ -98,7 +99,7 @@ calamine = { version = "0.40", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
-krilla = "0.8.2"
+krilla = { version = "0.8.2", features = ["rayon"] }
 hayro-interpret = "0.10.0"
 lopdf = { version = "0.42", default-features = false }
 memchr = "2"
@@ -111,7 +112,7 @@ rstar = "0.14"
 geo = { version = "0.33.1", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 hex = { version = "0.4.3", default-features = false }
 tempfile = { workspace = true }
 tiny-skia = "0.12"

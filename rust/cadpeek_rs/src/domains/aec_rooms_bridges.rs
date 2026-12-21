@@ -704,29 +704,57 @@ pub(crate) fn single_line_door_bridges(
             })
         };
 
-    // Pass 1: Facing free wall ends (arbitrary angle within `cos_face`)
+    // Pass 1: Facing free wall ends (arbitrary angle within `cos_face`).
+    // Use an L1-cache-friendly direct scan for small rooms (`<= 64` free ends) and switch to an
+    // `rstar::RTree` proximity index (`O(N log N)`) on dense drawings to eliminate `O(N^2)` scans.
+    const FREE_END_RTREE_THRESHOLD: usize = 64;
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-    for i in 0..free_ends.len() {
+    let mut try_pair = |i: usize, j: usize| {
         let (sa, pa, da) = free_ends[i];
-        for j in (i + 1)..free_ends.len() {
-            let (sb, pb, db) = free_ends[j];
-            if sa == sb {
-                continue;
+        let (sb, pb, db) = free_ends[j];
+        if sa == sb {
+            return;
+        }
+        let vx = pb[0] - pa[0];
+        let vy = pb[1] - pa[1];
+        let dist = vx.hypot(vy);
+        if dist < sl_g_min || dist > g_max {
+            return;
+        }
+        let inv_d = 1.0 / dist;
+        let ux = vx * inv_d;
+        let uy = vy * inv_d;
+        if da[0] * ux + da[1] * uy >= cos_face
+            && -(db[0] * ux + db[1] * uy) >= cos_face
+            && !seg_crosses_open_interior(pa, pb, sa, sb)
+        {
+            pairs.push((dist, i, j));
+        }
+    };
+    if free_ends.len() <= FREE_END_RTREE_THRESHOLD {
+        for i in 0..free_ends.len() {
+            for j in (i + 1)..free_ends.len() {
+                try_pair(i, j);
             }
-            let vx = pb[0] - pa[0];
-            let vy = pb[1] - pa[1];
-            let dist = vx.hypot(vy);
-            if dist < sl_g_min || dist > g_max {
-                continue;
-            }
-            let inv_d = 1.0 / dist;
-            let ux = vx * inv_d;
-            let uy = vy * inv_d;
-            if da[0] * ux + da[1] * uy >= cos_face
-                && -(db[0] * ux + db[1] * uy) >= cos_face
-                && !seg_crosses_open_interior(pa, pb, sa, sb)
-            {
-                pairs.push((dist, i, j));
+        }
+    } else {
+        let end_tree: RTree<GeomWithData<[f64; 2], usize>> = RTree::bulk_load(
+            free_ends
+                .iter()
+                .enumerate()
+                .map(|(idx, &(_, pt, _))| GeomWithData::new(pt, idx))
+                .collect(),
+        );
+        for (i, &(_, pa, _)) in free_ends.iter().enumerate() {
+            let env = AABB::from_corners(
+                [pa[0] - g_max, pa[1] - g_max],
+                [pa[0] + g_max, pa[1] + g_max],
+            );
+            for nb in end_tree.locate_in_envelope_intersecting(env) {
+                let j = nb.data;
+                if j > i {
+                    try_pair(i, j);
+                }
             }
         }
     }

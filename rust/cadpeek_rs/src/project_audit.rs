@@ -18,6 +18,7 @@ use acadrust::CadDocument;
 use cad_sidecar::project_graph::FailedSheetFile;
 use cad_sidecar::{DrawingNoSource, ProjectGraph, SheetMeta, SheetRecord, SheetSummary};
 use cad_standards::read_dst_file;
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -589,11 +590,9 @@ fn build_sheet_set_project(
     assemble_project(&members, members_total, &index.sheets, reasons, collect_facts)
 }
 
-/// Read members one at a time (each document is dropped before the next is opened), then
-/// join the summaries with the sheet-set entries and append the degraded reasons in order:
-/// discovery and limit reasons, `frame_detection_failed(N)`, `project_graph_failed_files(N)`.
-/// With `collect_facts`, every loaded member also contributes its consistency facts; failed
-/// members contribute nothing.
+/// Read members in bounded windows using the isolated `batch_rayon_pool()` (<= 4 workers,
+/// 8 MiB stack, mega files >= 10 MiB serialized via `mega_file_gate()`), preserving exact
+/// deterministic member order and purging mimalloc thread-local heaps on completion.
 fn assemble_project(
     members: &[(String, PathBuf)],
     members_total: usize,
@@ -601,25 +600,81 @@ fn assemble_project(
     mut reasons: Vec<String>,
     collect_facts: bool,
 ) -> Result<ProjectAuditResult, String> {
+    const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
     let dst_by_key = dst_sheets_by_key(dst_sheets);
-    let mut summaries = Vec::new();
-    let mut loaded = Vec::new();
+    let mut summaries = Vec::with_capacity(members.len());
+    let mut loaded = Vec::with_capacity(members.len());
     let mut failed = Vec::new();
     let mut frame_errors = 0usize;
     let mut facts = collect_facts.then(crate::domains::project_consistency::ProjectFacts::default);
-    for (rel, path) in members {
+
+    let request = cad_kernel::request_ctx::RequestContext::capture();
+    let pool = if members.len() >= 2 {
+        batch_frames::batch_rayon_pool()
+    } else {
+        None
+    };
+    let batch_size = pool.as_ref().map_or(1, |p| p.current_num_threads());
+    let mut idx = 0usize;
+    while idx < members.len() {
         crate::cache_version::check_cancelled()?;
-        match read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts) {
-            Ok((reduced, frame_failed)) => {
-                summaries.push(reduced.summary);
-                loaded.push(reduced.member);
-                frame_errors += usize::from(frame_failed);
-                if let (Some(all), Some(one)) = (facts.as_mut(), reduced.facts) {
-                    all.extend(one);
+        let window = &members[idx..members.len().min(idx + batch_size)];
+        let count = window
+            .iter()
+            .position(|(_, path)| {
+                std::fs::metadata(path).is_ok_and(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
+            })
+            .unwrap_or(window.len());
+        let results: Vec<(String, Result<MemberRead, String>)> = if count == 0 {
+            let _permit = crate::cache_version::wait_for_key(batch_frames::mega_file_gate())?;
+            crate::cache_version::check_cancelled()?;
+            let (rel, path) = &window[0];
+            vec![(
+                rel.clone(),
+                read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts),
+            )]
+        } else if let Some(pool) = pool.as_ref() {
+            pool.install(|| {
+                (0..count)
+                    .into_par_iter()
+                    .map(|i| {
+                        let (rel, path) = &window[i];
+                        let res = request.run(|| {
+                            read_member(
+                                rel,
+                                path,
+                                dst_by_key.get(rel.as_str()).copied(),
+                                collect_facts,
+                            )
+                        });
+                        (rel.clone(), res)
+                    })
+                    .collect()
+            })
+        } else {
+            let (rel, path) = &window[0];
+            vec![(
+                rel.clone(),
+                read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts),
+            )]
+        };
+        idx += results.len();
+        for (rel, outcome) in results {
+            match outcome {
+                Ok((reduced, frame_failed)) => {
+                    summaries.push(reduced.summary);
+                    loaded.push(reduced.member);
+                    frame_errors += usize::from(frame_failed);
+                    if let (Some(all), Some(one)) = (facts.as_mut(), reduced.facts) {
+                        all.extend(one);
+                    }
                 }
+                Err(error) => failed.push(FailedSheetFile { file_path: rel, error }),
             }
-            Err(error) => failed.push(FailedSheetFile { file_path: rel.clone(), error }),
         }
+    }
+    if let Some(pool) = pool {
+        pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
     crate::cache_version::check_cancelled()?;
 

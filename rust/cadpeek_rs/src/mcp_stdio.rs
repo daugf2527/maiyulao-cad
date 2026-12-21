@@ -119,22 +119,20 @@ fn is_revision_date(v: &str) -> bool {
 /// `CADPEEK_MCP_STRUCTURED=0` (surrounding whitespace ignored) turns structured output off;
 /// unset or any other value keeps it on.
 pub fn structured_output_enabled() -> bool {
-    !std::env::var("CADPEEK_MCP_STRUCTURED").is_ok_and(|v| v.trim() == "0")
+    cad_runtime::runtime_config::RuntimeConfig::from_env().mcp_structured
 }
 
-/// Capacity shared by all MCP response frames in flight: `CADPEEK_MCP_OUTPUT_MB`
+/// Capacity shared by all MCP response frames in flight: `MAIYULAO_MCP_OUTPUT_MB` / `CADPEEK_MCP_OUTPUT_MB`
 /// (whole MiB, default 64).
 pub fn mcp_output_capacity_bytes() -> usize {
-    crate::parse_cache_budget_bytes("CADPEEK_MCP_OUTPUT_MB", output::DEFAULT_OUTPUT_MB)
+    cad_runtime::runtime_config::RuntimeConfig::from_env().mcp_output_bytes()
 }
 
-/// Size limit of one tool result frame: `CADPEEK_MCP_RESULT_MB` (whole MiB, default 6; 0 means
+/// Size limit of one tool result frame: `MAIYULAO_MCP_RESULT_MB` / `CADPEEK_MCP_RESULT_MB` (whole MiB, default 6; 0 means
 /// the default), never above the in-flight capacity or 32 MiB.
 pub fn mcp_result_limit_bytes() -> usize {
-    output::effective_result_limit(
-        crate::parse_cache_budget_bytes("CADPEEK_MCP_RESULT_MB", output::DEFAULT_RESULT_MB),
-        mcp_output_capacity_bytes(),
-    )
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    output::effective_result_limit(cfg.mcp_result_bytes(), cfg.mcp_output_bytes())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,10 +522,8 @@ pub use policy::{
 };
 
 fn mcp_worker_count() -> usize {
-    if let Ok(raw) = std::env::var("CADPEEK_MCP_WORKERS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            return n.clamp(1, 8);
-        }
+    if let Some(n) = cad_runtime::runtime_config::RuntimeConfig::from_env().mcp_workers {
+        return n.clamp(1, 8);
     }
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())

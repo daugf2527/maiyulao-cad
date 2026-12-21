@@ -10,7 +10,8 @@
 - [ ] **3. Function & Module Size**: New/refactored files `<= 1,000` LOC, new prod functions `<= 150` lines, params `<= 5` (typed `*Opts`/`*Request` structs), zero new `#[allow(clippy::too_many_arguments)]`.
 - [ ] **4. Types, Math & Config**: Typed `CadError` & structs (no new `Result<_, String>` or raw `Value`), local-origin translation for large coordinates, `ScaleContext` / exact predicates (no raw physical `1e-N`), zero new `score +=`, zero new `thread_local!`, no new scattered `env::var`.
 - [ ] **5. Invariant Tests & MIT Hygiene**: Minimal synthetic in-memory `acadrust` regression test included (where applicable); no proprietary/GPL fixtures, personal home paths, or internal identifiers.
-- [ ] **6. Async Cloud CI & Local Static Gates (`< 1s`)**:
+- [ ] **6. Dual-Track Verification (Local Fast-Check + Cloud Full-Matrix)**:
   - [ ] `python3 scripts/ci/verify_architecture_gates.py --phase p2` passed locally with 0 violations and no unapproved ratchet increases.
   - [ ] `python3 scripts/ci/sync_versions.py --check` passed locally.
-  - [ ] Waiting for full 5-platform GitHub Actions CI + `<= 24.0 MiB` release binary gate to turn green before merge.
+  - [ ] (For Rust changes) Single targeted `cargo check` / `cargo test --lib <filter>` (or `--test <name>`) passed locally; full matrix offloaded to GitHub Actions.
+  - [ ] Waiting for full 5-platform GitHub Actions CI + release binary-size gate to turn green before merge.

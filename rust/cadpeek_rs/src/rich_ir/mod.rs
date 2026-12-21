@@ -60,16 +60,30 @@ pub struct StyleEntry {
     pub lineweight_mm_x100: Option<u16>,
     /// Resolved lowercase linetype name (`"continuous"`, `"dashed"`, etc.).
     pub linetype_name: String,
-    /// Quantized world linetype scale (`ent_scale * $LTSCALE * vp_lt_scale * 1000`,
-    /// where `vp_lt_scale` applies only when `$PSLTSCALE == 0`; excludes INSERT matrix
-    /// scale to match AutoCAD). Backends multiply by `vp.scale` to get pixel/point dash lengths.
-    pub linetype_scale_x1000: u32,
+    /// Canonical IEEE-754 `f64::to_bits()` representation of the positive finite world linetype
+    /// scale (`ent_scale * $LTSCALE * vp_lt_scale`, where `vp_lt_scale` applies only when
+    /// `$PSLTSCALE == 0`; excludes INSERT matrix scale to match AutoCAD). Storing exact `f64`
+    /// bits preserves `Eq + Hash` without `0.001` quantization truncation or `u32` overflow on
+    /// micron-scale mechanical or large-coordinate geodetic drawings (`#276`).
+    pub linetype_scale_bits: u64,
 }
 
 impl StyleEntry {
+    /// Canonicalize a world linetype scale into a positive finite `f64::to_bits()` hash key.
+    #[inline]
+    pub fn encode_lt_scale(scale: f64) -> u64 {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        s.to_bits()
+    }
+
     #[inline]
     pub fn world_lt_scale(&self) -> f64 {
-        ((self.linetype_scale_x1000 as f64) / 1000.0).max(1e-4)
+        let s = f64::from_bits(self.linetype_scale_bits);
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
     }
 
     #[inline]
@@ -101,7 +115,7 @@ impl StyleTable {
         alpha: u8,
         lineweight_mm_x100: Option<u16>,
         linetype_name: &str,
-        linetype_scale_x1000: u32,
+        linetype_scale_bits: u64,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -110,7 +124,7 @@ impl StyleTable {
         alpha.hash(&mut h);
         lineweight_mm_x100.hash(&mut h);
         linetype_name.hash(&mut h);
-        linetype_scale_x1000.hash(&mut h);
+        linetype_scale_bits.hash(&mut h);
         h.finish()
     }
 
@@ -122,7 +136,7 @@ impl StyleTable {
         alpha: u8,
         lineweight_mm_x100: Option<u16>,
         linetype_name: &str,
-        linetype_scale_x1000: u32,
+        linetype_scale_bits: u64,
     ) -> StyleId {
         let h = Self::hash_parts(
             layer_name,
@@ -130,7 +144,7 @@ impl StyleTable {
             alpha,
             lineweight_mm_x100,
             linetype_name,
-            linetype_scale_x1000,
+            linetype_scale_bits,
         );
         if let Some(bucket) = self.buckets.get(&h) {
             for &id in bucket {
@@ -138,7 +152,7 @@ impl StyleTable {
                     if existing.color == color
                         && existing.alpha == alpha
                         && existing.lineweight_mm_x100 == lineweight_mm_x100
-                        && existing.linetype_scale_x1000 == linetype_scale_x1000
+                        && existing.linetype_scale_bits == linetype_scale_bits
                         && existing.layer_name == layer_name
                         && existing.linetype_name == linetype_name
                     {
@@ -154,7 +168,7 @@ impl StyleTable {
             alpha,
             lineweight_mm_x100,
             linetype_name: linetype_name.to_string(),
-            linetype_scale_x1000,
+            linetype_scale_bits,
         });
         self.buckets.entry(h).or_default().push(id);
         id
@@ -167,7 +181,7 @@ impl StyleTable {
             entry.alpha,
             entry.lineweight_mm_x100,
             &entry.linetype_name,
-            entry.linetype_scale_x1000,
+            entry.linetype_scale_bits,
         );
         if let Some(bucket) = self.buckets.get(&h) {
             for &id in bucket {
@@ -901,6 +915,41 @@ mod tests {
             sz <= 80,
             "RichPrimitive grew to {sz} bytes (> 80 B); box heavy variants to avoid scene RAM bloat"
         );
+    }
+
+    #[test]
+    fn test_style_entry_lt_scale_preserves_micron_and_geodetic_range() {
+        let mut table = StyleTable::new();
+        let micron = 1.25e-5_f64;
+        let geodetic = 5.5e8_f64;
+        let id_micron = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(micron),
+        );
+        let id_geo = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(geodetic),
+        );
+        let id_nan = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(f64::NAN),
+        );
+        assert_ne!(id_micron, id_geo);
+        assert_eq!(table.get(id_micron).unwrap().world_lt_scale(), micron);
+        assert_eq!(table.get(id_geo).unwrap().world_lt_scale(), geodetic);
+        assert_eq!(table.get(id_nan).unwrap().world_lt_scale(), 1.0);
     }
 
     #[test]

@@ -356,7 +356,8 @@ fn resolve_scene_unit_to_mm(
     );
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
-        crate::scale_consensus::SceneScaleEvidence::extract(&scene.entities, None, false, false);
+        crate::scale_consensus::SceneScaleEvidence::extract(&scene.entities, None, false, false)
+            .with_rule_pack(pack);
     let (resolved_to_m, _cal, _source, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,
