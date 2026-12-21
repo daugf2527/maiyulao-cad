@@ -403,13 +403,10 @@ struct InspectArgs {
 }
 
 #[derive(Args)]
-struct PdfArgs {
+struct RenderCommonArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Output PDF path (or output directory when --split-frames is set)
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
+    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
     #[arg(long, default_value = "auto")]
     layout: String,
     /// Disable automatic UCS rotation normalization
@@ -418,12 +415,24 @@ struct PdfArgs {
     /// Color theme: color | dark | bw
     #[arg(long, default_value = "color")]
     theme: String,
-    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-    #[arg(long, allow_hyphen_values = true)]
-    bbox: Option<String>,
     /// Optional AutoCAD .ctb plot-style file
     #[arg(long)]
     ctb: Option<String>,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PdfArgs {
+    #[command(flatten)]
+    common: RenderCommonArgs,
+    /// Output PDF path (or output directory when --split-frames is set)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -433,15 +442,12 @@ struct PdfArgs {
     /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
     #[arg(long)]
     split_frames: bool,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct SvgArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output SVG file path
     #[arg(short = 'o', long = "out")]
     out: String,
@@ -451,24 +457,9 @@ struct SvgArgs {
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output viewport edge in SVG pixels (8..4096)
     #[arg(long, default_value_t = 1600)]
     max_px: u32,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
@@ -568,8 +559,8 @@ struct RenderArgs {
     /// JSON object mapping CAD layers to named STB styles (PDF plot only)
     #[arg(long,requires_all=["plot","ctb"])]
     stb_layers: Option<String>,
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Highlight a native entity or viewport path by source_ref in an isolated PNG
     #[arg(long, conflicts_with_all = ["preview","tiles","split_frames","export_cad_dir","grid","ctb","layer","bbox","norm","labels_json"])]
     source: Option<String>,
@@ -582,9 +573,6 @@ struct RenderArgs {
     /// Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)
     #[arg(long)]
     chord_tol: Option<f64>,
-    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
-    #[arg(long, default_value = "auto")]
-    layout: String,
     /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
     #[arg(long, allow_hyphen_values = true)]
     bbox: Option<String>,
@@ -594,21 +582,12 @@ struct RenderArgs {
     /// Optional layer filter
     #[arg(long)]
     layer: Vec<String>,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -662,15 +641,12 @@ struct RenderArgs {
     /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
     #[arg(long)]
     save_context: bool,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct CropArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output JPEG path (or output directory when --split-frames is set)
     #[arg(short = 'o', long = "out")]
     out: String,
@@ -680,24 +656,12 @@ struct CropArgs {
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -713,27 +677,15 @@ struct CropArgs {
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
     #[arg(long)]
     labels_json: Option<String>,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct TileArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output directory for tile pyramid, tilemap.json & index.html
     #[arg(short = 'o', long = "out")]
     out: String,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Minimum zoom level (inclusive)
     #[arg(long, default_value_t = 0)]
     min_zoom: u32,
@@ -752,18 +704,12 @@ struct TileArgs {
     /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Optional explicit TTF/TTC/OTF CJK font file path
     #[arg(long)]
     font: Option<String>,
     /// Directory containing AutoCAD .shx fonts
     #[arg(long)]
     shx_dir: Option<String>,
-    /// Output machine-readable JSON summary
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -4011,104 +3957,68 @@ fn run() -> Result<(), CadError> {
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
-            let RenderArgs {
-                plot,
-                stb_layers,
-                file,
-                source,
-                out,
-                preview,
-                chord_tol,
-                layout,
-                bbox,
-                norm,
-                layer,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                shx_dir,
-                labels_json,
-                split_frames,
-                export_cad_dir,
-                cad_format,
-                tiles,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                renderer,
-                context,
-                save_context,
-                json,
-            } = *boxed;
-            let renderer_backend = renderer
+        Commands::Render(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
+            let renderer_backend = args
+                .renderer
                 .parse::<RenderBackend>()
                 .map_err(CadError::invalid_args)?;
-            let bbox_parsed = bbox.as_deref().map(parse_bbox4).transpose()?;
-            let norm_parsed = norm.as_deref().map(parse_bbox4).transpose()?;
-            let layers = parse_csv_list(&layer);
+            let bbox_parsed = args.bbox.as_deref().map(parse_bbox4).transpose()?;
+            let norm_parsed = args.norm.as_deref().map(parse_bbox4).transpose()?;
+            let layers = parse_csv_list(&args.layer);
             let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-            let render_req = RenderRequest {
-                file: &file,
-                out: &out,
-                layout: &layout,
-                auto_rotate: !no_rotate,
-                theme: &theme,
+            let req = RenderRequest {
+                file: &args.common.file,
+                out: &args.out,
+                layout: &args.common.layout,
+                auto_rotate: !args.common.no_rotate,
+                theme: &args.common.theme,
                 bbox: bbox_parsed,
                 norm: norm_parsed,
                 layers: &layers,
-                max_px,
-                max_kb,
-                ctb: ctb.as_deref(),
-                grid,
-                font: font.as_deref(),
-                shx_dir: shx_dir.as_deref(),
-                labels_json: labels_json.as_deref(),
+                max_px: args.max_px,
+                max_kb: args.max_kb,
+                ctb: args.common.ctb.as_deref(),
+                grid: args.grid,
+                font: args.font.as_deref(),
+                shx_dir: args.shx_dir.as_deref(),
+                labels_json: args.labels_json.as_deref(),
                 overwrite: false,
-                plot,
-                stb_layers: stb_layers.as_deref(),
-                source: source.as_deref(),
-                preview,
-                chord_tol,
+                plot: args.plot,
+                stb_layers: args.stb_layers.as_deref(),
+                source: args.source.as_deref(),
+                preview: args.preview,
+                chord_tol: args.chord_tol,
                 close_gaps: None,
-                split_frames,
-                export_cad_dir: export_cad_dir.as_deref(),
-                cad_format: &cad_format,
-                tiles,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format: format.as_deref(),
-                epsg,
+                split_frames: args.split_frames,
+                export_cad_dir: args.export_cad_dir.as_deref(),
+                cad_format: &args.cad_format,
+                tiles: args.tiles,
+                min_zoom: args.min_zoom,
+                max_zoom: args.max_zoom,
+                tile_size: args.tile_size,
+                format: args.format.as_deref(),
+                epsg: args.epsg,
                 renderer: renderer_backend,
                 ctx: ContextOpts {
-                    context: context.as_deref(),
-                    save_context,
+                    context: args.context.as_deref(),
+                    save_context: args.save_context,
                 },
             };
-            let route = render_req.validate_and_route()?;
-            if route == RenderRoute::Source {
-                let id = source.expect("route Source");
+            let route = req.validate_and_route()?;
+            if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    &id,
+                    req.file,
+                    req.layout,
+                    req.auto_rotate,
+                    id,
                     Action::Render {
-                        out: &out,
-                        max_px,
+                        out: req.out,
+                        max_px: req.max_px,
                         render: _rust_core::render::render_source_entity_highlight,
                     },
                 )?;
-                let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                let doc_id = _rust_core::request_doc_id_or_derive(req.file);
                 print_json_pretty(&TypedAgentEnvelope::with_doc_id(
                     &val,
                     doc_id.as_deref(),
@@ -4117,14 +4027,14 @@ fn run() -> Result<(), CadError> {
                 return Ok(());
             }
             let (source_file, pack) =
-                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(req.file), args.context.as_deref())?;
+            let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
-                RenderRoute::Source => unreachable!(),
+                RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
                 RenderRoute::Preview => {
-                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
-                    if json {
-                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
+                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
+                    if args.common.json {
+                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {
                         println!(
                             "Preview extracted [{}]: {} ({:.2} KB)",
@@ -4133,105 +4043,73 @@ fn run() -> Result<(), CadError> {
                     }
                 }
                 RenderRoute::Tiles => {
-                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
-                    for raw in &gcp {
+                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(args.gcp.len());
+                    for raw in &args.gcp {
                         gcps.push(parse_gcp_arg(raw)?);
                     }
                     execute_tile_cmd(
                         &TileRenderRequest {
-                            file: &file,
-                            out: &out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            min_zoom,
-                            max_zoom,
-                            tile_size,
-                            format: format.as_deref().unwrap_or("png"),
-                            epsg,
+                            file: req.file,
+                            out: req.out,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            min_zoom: req.min_zoom,
+                            max_zoom: req.max_zoom,
+                            tile_size: req.tile_size,
+                            format: req.format.unwrap_or("png"),
+                            epsg: req.epsg,
                             gcps: &gcps,
-                            ctb: ctb.as_deref(),
-                            font: font.as_deref(),
-                            shx_dir: shx_dir.as_deref(),
+                            ctb: req.ctb,
+                            font: req.font,
+                            shx_dir: req.shx_dir,
                             layers: layers_opt,
                         },
-                        json,
+                        args.common.json,
                         v7_ctx,
                     )?;
                 }
                 RenderRoute::ExportCad => {
-                    let out_is_pdf = Path::new(&out)
+                    let out_is_pdf = Path::new(req.out)
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
-                    let exp_dir = if split_frames && !out_is_pdf {
-                        Some(out.as_str())
-                    } else {
-                        None
-                    };
-                    let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
+                    let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(req.out);
                     let res = export_frames_unified_with_cad_rs(
-                        &file,
-                        &layout,
-                        !no_rotate,
+                        req.file,
+                        req.layout,
+                        req.auto_rotate,
                         exp_dir,
                         exp_pdf,
-                        export_cad_dir.as_deref(),
-                        &cad_format,
-                        &theme,
-                        max_px,
-                        max_kb,
-                        ctb.as_deref(),
-                        font.as_deref(),
-                        grid,
+                        req.export_cad_dir,
+                        req.cad_format,
+                        req.theme,
+                        req.max_px,
+                        req.max_kb,
+                        req.ctb,
+                        req.font,
+                        req.grid,
                     )?;
-                    if json {
-                        print_render_outcome(&res, &res.active_layout, &file, v7_ctx)?;
+                    if args.common.json {
+                        print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
                     } else {
                         println!(
                             "SplitFrames CAD [{}]: {} frames -> {:?}",
-                            res.active_layout, res.frame_count, export_cad_dir
+                            res.active_layout, res.frame_count, args.export_cad_dir
                         );
                     }
                 }
-                RenderRoute::SplitFrames { export_pdf } => {
-                    execute_crop_cmd(
-                        &RasterRenderRequest {
-                            file: &file,
-                            out: &out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            bbox: bbox_parsed,
-                            norm: norm_parsed,
-                            max_px,
-                            max_kb,
-                            ctb: ctb.as_deref(),
-                            grid,
-                            font: font.as_deref(),
-                            split_frames: true,
-                            split_frames_pdf: export_pdf,
-                            shx_dir: shx_dir.as_deref(),
-                            labels_json: None,
-                            allow_labels_overwrite: false,
-                            revclouds: &[],
-                            layers: layers_opt,
-                            renderer: renderer_backend,
-                        },
-                        json,
-                        v7_ctx,
-                    )?;
-                }
                 RenderRoute::Glb => {
                     let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
-                        &file,
-                        &out,
-                        chord_tol,
+                        req.file,
+                        req.out,
+                        req.chord_tol,
                         None,
                     )?;
-                    if json {
-                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
+                    if args.common.json {
+                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {
                         println!(
                             "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
@@ -4245,75 +4123,80 @@ fn run() -> Result<(), CadError> {
                 }
                 RenderRoute::Pdf => execute_pdf_cmd(
                     &PdfRenderRequest {
-                        file: &file,
-                        out: &out,
-                        layout: &layout,
-                        auto_rotate: !no_rotate,
-                        theme: &theme,
-                        bbox: bbox_parsed,
-                        norm: norm_parsed,
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
                         full_norm_unbounded: false,
-                        ctb: ctb.as_deref(),
-                        grid,
-                        font: font.as_deref(),
+                        ctb: req.ctb,
+                        grid: req.grid,
+                        font: req.font,
                         split_frames: false,
                         layers: layers_opt,
-                        plot,
-                        stb_layers: stb_layers.as_deref(),
+                        plot: req.plot,
+                        stb_layers: req.stb_layers,
                     },
-                    json,
+                    args.common.json,
                     v7_ctx,
                 )?,
                 RenderRoute::Svg => execute_svg_cmd(
                     &SvgRenderRequest {
-                        file: &file,
-                        out: &out,
-                        layout: &layout,
-                        auto_rotate: !no_rotate,
-                        theme: &theme,
-                        bbox: bbox_parsed,
-                        norm: norm_parsed,
-                        max_px,
-                        ctb: ctb.as_deref(),
-                        font: font.as_deref(),
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
+                        max_px: req.max_px,
+                        ctb: req.ctb,
+                        font: req.font,
                         layers: layers_opt,
                     },
-                    json,
+                    args.common.json,
                     v7_ctx,
                 )?,
-                RenderRoute::Raster => {
-                    let eff_out =
-                        _rust_core::render::resolve_raster_out_path(&out, format.as_deref())?;
+                RenderRoute::Raster | RenderRoute::SplitFrames { .. } => {
+                    let resolved;
+                    let output: &str = if req.split_frames {
+                        req.out
+                    } else {
+                        resolved = _rust_core::render::resolve_raster_out_path(req.out, req.format)?;
+                        &resolved
+                    };
                     execute_crop_cmd(
                         &RasterRenderRequest {
-                            file: &file,
-                            out: &eff_out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            bbox: bbox_parsed,
-                            norm: norm_parsed,
-                            max_px,
-                            max_kb,
-                            ctb: ctb.as_deref(),
-                            grid,
-                            font: font.as_deref(),
-                            split_frames: false,
-                            split_frames_pdf: false,
-                            shx_dir: shx_dir.as_deref(),
-                            labels_json: labels_json.as_deref(),
+                            file: req.file,
+                            out: output,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            bbox: req.bbox,
+                            norm: req.norm,
+                            max_px: req.max_px,
+                            max_kb: req.max_kb,
+                            ctb: req.ctb,
+                            grid: req.grid,
+                            font: req.font,
+                            split_frames: req.split_frames,
+                            split_frames_pdf: matches!(route, RenderRoute::SplitFrames { export_pdf: true }),
+                            shx_dir: req.shx_dir,
+                            labels_json: if req.split_frames { None } else { req.labels_json },
                             allow_labels_overwrite: false,
                             revclouds: &[],
                             layers: layers_opt,
                             renderer: renderer_backend,
                         },
-                        json,
+                        args.common.json,
                         v7_ctx,
                     )?;
                 }
             }
-            if !json && save_context {
-                rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+            if !args.common.json && args.save_context {
+                rule_pack_ctx::persist_rule_pack_context(Path::new(req.file), &pack)?;
             }
             Ok(())
         })?,
@@ -4356,86 +4239,55 @@ fn run() -> Result<(), CadError> {
                 json,
             )?;
         }
-        Commands::Crop(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
-            let CropArgs {
-                file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                shx_dir,
-                labels_json,
-                json,
-            } = *boxed;
+        Commands::Crop(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_crop_cmd(
                 &RasterRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
-                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
-                    max_px,
-                    max_kb,
-                    ctb: ctb.as_deref(),
-                    grid,
-                    font: font.as_deref(),
-                    split_frames,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: args.norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px: args.max_px,
+                    max_kb: args.max_kb,
+                    ctb: args.common.ctb.as_deref(),
+                    grid: args.grid,
+                    font: args.font.as_deref(),
+                    split_frames: args.split_frames,
                     split_frames_pdf: false,
-                    shx_dir: shx_dir.as_deref(),
-                    labels_json: labels_json.as_deref(),
+                    shx_dir: args.shx_dir.as_deref(),
+                    labels_json: args.labels_json.as_deref(),
                     allow_labels_overwrite: false,
                     revclouds: &[],
                     layers: None,
                     renderer: RenderBackend::TinySkia,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
         })?,
-        Commands::Pdf(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
-            let PdfArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                bbox,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                json,
-            } = *args;
+        Commands::Pdf(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_pdf_cmd(
                 &PdfRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
                     norm: None,
                     full_norm_unbounded: false,
-                    ctb: ctb.as_deref(),
-                    grid,
-                    font: font.as_deref(),
-                    split_frames,
+                    ctb: args.common.ctb.as_deref(),
+                    grid: args.grid,
+                    font: args.font.as_deref(),
+                    split_frames: args.split_frames,
                     layers: None,
                     plot: false,
                     stb_layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
@@ -4902,47 +4754,30 @@ fn run() -> Result<(), CadError> {
                 }
             }
         }
-        Commands::Tile(boxed) => {
-            let TileArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                ctb,
-                font,
-                shx_dir,
-                json,
-            } = *boxed;
-            let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
-            for raw in &gcp {
+        Commands::Tile(args) => {
+            let mut gcps: Vec<GcpPoint> = Vec::with_capacity(args.gcp.len());
+            for raw in &args.gcp {
                 gcps.push(parse_gcp_arg(raw)?);
             }
             execute_tile_cmd(
                 &TileRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    min_zoom,
-                    max_zoom,
-                    tile_size,
-                    format: &format,
-                    epsg,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    min_zoom: args.min_zoom,
+                    max_zoom: args.max_zoom,
+                    tile_size: args.tile_size,
+                    format: &args.format,
+                    epsg: args.epsg,
                     gcps: &gcps,
-                    ctb: ctb.as_deref(),
-                    font: font.as_deref(),
-                    shx_dir: shx_dir.as_deref(),
+                    ctb: args.common.ctb.as_deref(),
+                    font: args.font.as_deref(),
+                    shx_dir: args.shx_dir.as_deref(),
                     layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
         }
@@ -5171,34 +5006,22 @@ fn run() -> Result<(), CadError> {
                 );
             }
         }
-        Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
-            let SvgArgs {
-                file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                ctb,
-                json,
-            } = *args;
+        Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_svg_cmd(
                 &SvgRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
-                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
-                    max_px,
-                    ctb: ctb.as_deref(),
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: args.norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px: args.max_px,
+                    ctb: args.common.ctb.as_deref(),
                     font: None,
                     layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
