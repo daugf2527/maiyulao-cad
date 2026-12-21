@@ -65,7 +65,7 @@ def test_v6_version_string():
 def test_standalone_binary_zero_python_linkage():
     assert BIN.exists(), f"Standalone binary missing: {BIN}"
     size_mb = BIN.stat().st_size / (1024 * 1024)
-    if "target/debug/" not in BIN.as_posix():
+    if "target/debug/" not in BIN.as_posix() and "target/ci/" not in BIN.as_posix():
         assert size_mb < 28.0, f"Binary unexpectedly large: {size_mb:.2f} MB"
     out = subprocess.check_output(["ldd", str(BIN)], text=True)
     low = out.lower()

@@ -82,10 +82,78 @@ jobs:
           cargo nextest run --no-tests=pass -p maiyulao-cad --no-default-features --features cli
           cargo nextest run --no-tests=pass --workspace --exclude maiyulao-cad
 
-  rust-cli:
-    name: Rust CLI Build & Smoke
+  rust-cli-ci:
+    name: Rust CLI Build (ci profile for Python)
     needs: [changes]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: rust-cli-ci-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build standalone CLI (ci profile)
+        working-directory: rust/cadpeek_rs
+        run: cargo build --locked --profile ci --no-default-features --features cli --bin maiyulao-cad
+      - name: Verify CLI artifact
+        run: |
+          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
+          ls -lh rust/cadpeek_rs/target/ci/maiyulao-cad
+      - name: Upload Linux CI CLI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci/maiyulao-cad
+          retention-days: 1
+          if-no-files-found: error
+
+  python-wheel-ci:
+    name: Build PyO3 Wheel (ci profile)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-maturin-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-maturin-${{ runner.os }}-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: python-pyo3-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install maturin
+        run: python -m pip install --upgrade pip 'maturin>=1.7,<2'
+      - name: Build PyO3 abi3 wheel (ci profile)
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: |
+          rm -rf dist-ci
+          maturin build --locked --profile ci --compatibility linux -i python --out dist-ci
+          ls -lh dist-ci/*.whl
+      - name: Upload PyO3 CI wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pyo3-wheel-ci
+          path: dist-ci/*.whl
+          retention-days: 1
+          if-no-files-found: error
+
+  rust-cli:
+    name: Rust CLI Release & Size Gate
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -107,12 +175,6 @@ jobs:
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
           python3 scripts/ci/verify_standalone.py rust/cadpeek_rs/target/release/maiyulao-cad
-      - name: Upload Linux release CLI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linux-cli-release
-          path: rust/cadpeek_rs/target/release/maiyulao-cad
-          retention-days: 1
 
   standalone-windows:
     name: Standalone CLI (x86_64-pc-windows-msvc)
@@ -192,14 +254,13 @@ jobs:
             python3 scripts/ci/verify_standalone.py "${BIN}"
           fi
 
-  python-pytest:
-    name: Python + PyO3 Pytest Suite
-    needs: [changes, rust-cli]
+  python-pytest-parallel:
+    name: Python + PyO3 Pytest (Parallel)
+    needs: [changes, rust-cli-ci, python-wheel-ci]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -210,34 +271,34 @@ jobs:
           key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
             pip-pytest-${{ runner.os }}-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-          shared-key: python-pyo3-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clear stale cached CLI binaries before artifact download
-        run: rm -f rust/cadpeek_rs/target/debug/maiyulao-cad rust/cadpeek_rs/target/release/maiyulao-cad
-      - name: Download Linux release CLI artifact
+      - name: Download Linux CI CLI artifact
         uses: actions/download-artifact@v8
         with:
-          name: linux-cli-release
-          path: rust/cadpeek_rs/target/release
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
+      - name: Download PyO3 CI wheel artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: pyo3-wheel-ci
+          path: dist-ci
       - name: Verify downloaded CLI artifact
         run: |
-          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+          chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
+          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
-      - name: Build & install PyO3 extension into .venv
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
-      - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
+          .venv/bin/pip install --upgrade pip pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+      - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
+          .venv/bin/pip install --force-reinstall --no-deps dist-ci/*.whl
           .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
-          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/release/maiyulao-cad"
+      - name: Run parallel zero-ODA pytest suite
+        run: |
+          set -euo pipefail
+          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/ci/maiyulao-cad"
           export CAD_BIN="$MAIYULAO_CAD_BIN"
           export CADPEEK_CLI_BIN="$MAIYULAO_CAD_BIN"
           SERIAL_TESTS=(
@@ -253,16 +314,71 @@ jobs:
             IGNORE_ARGS+=(--ignore="$t")
           done
           .venv/bin/pytest -n auto -q -rs -m "not needs_local_fixture" "${IGNORE_ARGS[@]}" tests/
-          .venv/bin/pytest -q -rs -m "not needs_local_fixture" "${SERIAL_TESTS[@]}"
 
-  python-verify-layers:
-    name: Python Oracles & Layer Verification
-    needs: [changes, rust-cli]
+  python-pytest-serial:
+    name: Python + PyO3 Pytest (Serial & Stress)
+    needs: [changes, rust-cli-ci, python-wheel-ci]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-pytest-${{ runner.os }}-
+      - name: Download Linux CI CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
+      - name: Download PyO3 CI wheel artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: pyo3-wheel-ci
+          path: dist-ci
+      - name: Verify downloaded CLI artifact
+        run: |
+          chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
+          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
+      - name: Install system CJK fonts & Python dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+      - name: Install PyO3 wheel into .venv & verify Rust core
+        run: |
+          set -euo pipefail
+          .venv/bin/pip install --force-reinstall --no-deps dist-ci/*.whl
+          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
+      - name: Run serial & stress pytest suite
+        run: |
+          set -euo pipefail
+          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/ci/maiyulao-cad"
+          export CAD_BIN="$MAIYULAO_CAD_BIN"
+          export CADPEEK_CLI_BIN="$MAIYULAO_CAD_BIN"
+          SERIAL_TESTS=(
+            tests/test_python_runtime.py
+            tests/test_runtime_stress.py
+            tests/test_resource_budget_p0.py
+            tests/test_mcp_transport.py
+            tests/test_layer_contracts.py
+            tests/test_wave5_loader_inspect_degradation.py
+          )
+          .venv/bin/pytest -q -rs -m "not needs_local_fixture" "${SERIAL_TESTS[@]}"
+
+  python-verify-layers:
+    name: Python Oracles & Layer Verification
+    needs: [changes, rust-cli-ci, python-wheel-ci]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -273,37 +389,40 @@ jobs:
           key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
             pip-verify-${{ runner.os }}-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-          shared-key: python-pyo3-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clear stale cached CLI binaries before artifact download
-        run: rm -f rust/cadpeek_rs/target/debug/maiyulao-cad rust/cadpeek_rs/target/release/maiyulao-cad
-      - name: Download Linux release CLI artifact
+      - name: Download Linux CI CLI artifact
         uses: actions/download-artifact@v8
         with:
-          name: linux-cli-release
-          path: rust/cadpeek_rs/target/release
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
+      - name: Download PyO3 CI wheel artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: pyo3-wheel-ci
+          path: dist-ci
       - name: Verify downloaded CLI artifact
         run: |
-          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+          chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
+          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+      - name: Install PyO3 wheel into .venv & verify Rust core
+        run: |
+          set -euo pipefail
+          .venv/bin/pip install --force-reinstall --no-deps dist-ci/*.whl
+          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
       - name: Check curve topology, area, elapsed time and peak memory
-        run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
-      - name: Build & install PyO3 extension into .venv
-        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --profile ci
+        run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/ci/maiyulao-cad
       - name: Check paired geometry and rendered fill oracles
         timeout-minutes: 5
         run: .venv/bin/python scripts/eval/geometry_oracle.py --count 36 --out verification/geometry
       - name: Verify runtime, API contracts, conservation and independent public controls
         env:
-          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
         run: .venv/bin/python scripts/eval/verify_layers.py --out verification
       - name: Upload verification results
         if: always()
@@ -317,7 +436,7 @@ jobs:
 
   python-eval-gates:
     name: Python Eval & Refactor Gates (CLI-only)
-    needs: [changes, rust-cli]
+    needs: [changes, rust-cli-ci]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -332,15 +451,15 @@ jobs:
           key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
             pip-eval-${{ runner.os }}-
-      - name: Download Linux release CLI artifact
+      - name: Download Linux CI CLI artifact
         uses: actions/download-artifact@v8
         with:
-          name: linux-cli-release
-          path: rust/cadpeek_rs/target/release
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
       - name: Verify downloaded CLI artifact
         run: |
-          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+          chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
+          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & lightweight Python dependencies
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
@@ -348,12 +467,12 @@ jobs:
           .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' pyyaml
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
         env:
-          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
-          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
-          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
         run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Check synthetic geometry, PDF, catalog and XREF regressions
-        run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/release/maiyulao-cad
+        run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad
 
   npm-pack:
     name: npm Package Check
