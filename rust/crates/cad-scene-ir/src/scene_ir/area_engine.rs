@@ -87,7 +87,7 @@ pub(super) fn solve_components(
                         ContourNode::from_ring(pts.into_owned(), b, area, None, tol, &mut ring_buffer)
                     })
                 }).collect();
-                let Ok(depths) = compute_strict_containment_depths(&nodes, eps) else {
+                let Some(depths) = compute_strict_containment_depths(&nodes, eps) else {
                     continue;
                 };
                 let mut layers = [Vec::new(), Vec::new()];
