@@ -19,14 +19,16 @@ def test_version_sync_gate():
 
 
 def test_p2_architecture_kernel_insert_monolith_and_binary_size_gate():
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts/ci/verify_architecture_gates.py"),
+        "--phase",
+        "p2",
+    ]
+    if (ROOT / "rust/cadpeek_rs/target/release/maiyulao-cad").exists():
+        cmd.append("--check-binary")
     cp = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/ci/verify_architecture_gates.py"),
-            "--phase",
-            "p2",
-            "--check-binary",
-        ],
+        cmd,
         cwd=ROOT,
         capture_output=True,
         text=True,

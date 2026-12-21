@@ -17,17 +17,25 @@
 - This repository (`maiyulao-cad`) is MIT-licensed. All samples in `tests/fixtures/public_dwgs/` must come from permissive MIT/public sources (`ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, Autodesk official samples).
 - **Never** commit GPL fixtures (e.g., `libredwg`), proprietary/customer drawings, personal filesystem paths, or internal workspace identifiers into tracked source, docs, or tests.
 
-## 3. Verification & CI/CD Policy (Strict: Async GitHub Actions Only — No Local CI Runs)
-- **STRICT RULE — All CI/CD and heavy build/test jobs MUST run asynchronously on GitHub Actions servers, NOT locally.**
-  - **Do NOT run local CI suites or heavy builds** (`cargo build`, `cargo build --release`, `cargo test`, `maturin develop`, `pytest`, cross-platform packaging, or concurrent Rust compilations) as part of routine development, PR review, or patrol loops. Offload all heavy compilation, full Rust/Python/PyO3/npm test matrices, binary-size gates (`<= 24 MiB`), and cross-platform builds to `.github/workflows/ci.yml` on GitHub runners.
-  - **Allowed local checks (`< 1s` lightweight static gates only; enforces [docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md))**:
+## 3. Verification & CI/CD Policy (Dual-Track: Local Fast-Check + Cloud Full-Matrix)
+- **Track 1 — Local Fast-Check (`< 2s` static gates + 10–20s incremental targeted Rust check)**:
+  - Always run the `< 2s` static architecture & version gates locally before pushing (enforces [docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md)):
     ```bash
     python3 scripts/ci/verify_architecture_gates.py --phase p2
     python3 scripts/ci/sync_versions.py --check
     ```
-  - **Standard async workflow**:
+  - For Rust changes, a **single targeted incremental check or unit/integration test** is allowed locally (10–20s on a multi-core dev machine) to eliminate compile, import, visibility, and unit-test errors before pushing:
+    ```bash
+    cargo check --manifest-path rust/cadpeek_rs/Cargo.toml --no-default-features --features cli
+    cargo test --manifest-path rust/cadpeek_rs/Cargo.toml --no-default-features --features cli --lib <filter>
+    # or a single targeted integration test file: --test <name>
+    ```
+- **Track 2 — Cloud Full-Matrix (GitHub Actions, ~7–8m)**:
+  - **STRICT RULE — Offload all heavy builds and full verification matrices to `.github/workflows/ci.yml` on GitHub Actions runners, NOT locally.**
+  - **NEVER run locally**: `cargo build --release`, full workspace `cargo test`, `maturin develop`, full `pytest` (2,400+ tests), cross-platform packaging, or concurrent parallel Rust builds.
+  - **Standard dual-track workflow**:
     1. Edit code cleanly on a feature branch.
-    2. Run only the `< 1s` static architecture & version gates above.
+    2. Run Track 1 local fast-checks (`< 2s` static gates + optional single targeted `cargo check` / `cargo test --lib <filter>` or `--test <name>`).
     3. `git commit && git push` and open/update a PR to trigger `.github/workflows/ci.yml` asynchronously on GitHub Actions.
-    4. Immediately move on to the next task while GitHub runners execute the full 5-platform CI matrix; merge once GitHub Actions checks are green.
-  - **Explicit exceptions only**: Local compilation or targeted single-binary execution is allowed **only** when the user explicitly requests a local diagnostic reproduction or an offline local release artifact — and even then, run a single targeted command, never parallel Rust builds or full local CI suites.
+    4. Immediately move on to the next task while GitHub runners execute the parallel 5-platform CI matrix + release binary-size gate; merge once GitHub Actions checks are green.
+  - **Explicit exceptions only**: A local `--release` build or offline local release artifact is allowed **only** when the user explicitly requests a local diagnostic reproduction or offline artifact — and even then, run a single targeted command, never concurrent parallel Rust builds or full local CI suites.
