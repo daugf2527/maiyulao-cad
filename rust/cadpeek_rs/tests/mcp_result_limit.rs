@@ -949,8 +949,9 @@ fn suggested_query_call_narrows_below_returned() {
     let file = path_str(&canteen);
     let request = json!({"file": file, "limit": 10_000_000});
 
-    let lines = mcp_session(&[("CADPEEK_MCP_RESULT_MB", "64")], Some(PLAIN), &[(1, "cad_query", request.clone())]);
-    let all = result_of(response_line(&lines, 1));
+    let mut probe = LiveSession::spawn(&[("CADPEEK_MCP_RESULT_MB", "64")], PLAIN);
+    let all = result_of(&probe.call(1, "cad_query", &request));
+    probe.finish();
     assert_eq!(all.get("isError"), Some(&json!(false)), "cad_query limit 10000000 at 64 MiB");
     let all = text_of(&all);
     assert_keys(&all, &["returned"], "cad_query limit 10000000 at 64 MiB");
