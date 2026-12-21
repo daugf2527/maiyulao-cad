@@ -1040,6 +1040,66 @@ pub struct AuditLayoutPrecomputed<'a> {
     pub scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
 }
 
+pub fn audit_all_layouts<'a>(
+    opts: AuditLayoutBuildOpts<'a>,
+    gap_tol: Option<f64>,
+    with_axes: bool,
+    json: bool,
+    bounds: impl Fn(&str) -> Result<Option<[f64; 4]>, CadError>,
+) -> Result<(crate::response_envelope::MultiLayoutAuditBody<'a, Value>, SceneSummarySignals, AuditComplianceMetrics), CadError> {
+    let names = crate::list_target_layouts_for_all_file(opts.file)?;
+    let mut body = crate::response_envelope::MultiLayoutAuditBody {
+        multi_layout: true,
+        active_layout: "all",
+        layout_count: names.len(),
+        domain: opts.domain,
+        total_dims: 0,
+        dim_anomalies_total: 0,
+        dim_anchor_anomalies_total: 0,
+        dim_chain_anomalies_total: 0,
+        layouts_data: Vec::with_capacity(names.len()),
+        native: None,
+    };
+    let mut metrics = AuditComplianceMetrics::default();
+    let mut signals = None;
+    for layout in &names {
+        let bbox_filter = bounds(layout)?;
+        let (res, health) = crate::health_annotate::audit_with_health(
+            opts.file, layout, opts.auto_rotate, bbox_filter, opts.layers, gap_tol,
+        )?;
+        body.total_dims += res.total_dims;
+        body.dim_anomalies_total += res.dim_anomalies.len();
+        body.dim_anchor_anomalies_total += res.dim_anchor_anomalies_total;
+        body.dim_chain_anomalies_total += res.dim_chain_anomalies_total;
+        let prepared = prepare_audit_layout(&res, &AuditLayoutBuildOpts { layout, bbox_filter, ..opts })?;
+        if json {
+            let (grid, summary) = resolve_audit_axis_grid(
+                with_axes, &prepared.domain_result, opts.file, layout, opts.auto_rotate, opts.pack,
+            )?;
+            let item = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                res: &res,
+                health: &health,
+                domain: opts.domain,
+                domain_payload: &prepared.domain_result.payload,
+                extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+                max_anomalies: opts.max_anomalies,
+                item_axis_grid: grid.as_deref(),
+                axis_grid_summary: summary,
+                native: None,
+                context: None,
+                line_faces: None,
+            });
+            body.layouts_data.push(
+                serde_json::to_value(AuditLayoutItemEnvelope { ok: true, body: item })
+                    .map_err(|e| CadError::runtime(format!("Failed serializing layout audit result: {e}")))?,
+            );
+        }
+        metrics.merge_from(&prepared.metrics);
+        signals.get_or_insert(prepared.signals);
+    }
+    Ok((body, signals.unwrap_or_else(|| SceneSummarySignals::from_file(opts.file)), metrics))
+}
+
 /// Compute vertical-domain audit enrichments, compliance metrics, and elicitation signals
 /// purely in typed Rust structs without intermediate `serde_json::Value` DOM construction.
 pub fn prepare_audit_layout(

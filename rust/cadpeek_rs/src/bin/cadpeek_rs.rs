@@ -21,7 +21,7 @@ use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
 use _rust_core::native_enablers_bridge::{
-    self, AuditComplianceMetrics, AuditNativeOpts, InspectNativeEnrichments, InspectNativeOpts,
+    self, AuditNativeOpts, InspectNativeEnrichments, InspectNativeOpts,
 };
 use _rust_core::project_audit::{self, ProjectAuditOptions};
 use _rust_core::rule_pack_ctx;
@@ -46,9 +46,9 @@ use _rust_core::scene_ir::{
 };
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::response_envelope::{
-    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
+    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts,
     BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, InspectBody, InspectCliEnvelope,
-    InspectFormatOpts, MeasureFacesExtra, MultiLayoutAuditBody, QueryPageBody, RenderLabelsExtra,
+    InspectFormatOpts, MeasureFacesExtra, QueryPageBody, RenderLabelsExtra,
     ResponseEnvelope, TypedAgentEnvelope,
 };
 use _rust_core::{
@@ -2536,6 +2536,27 @@ fn execute_tile_cmd(
     Ok(())
 }
 
+fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
+    if let Some(ref sa) = native.standards_audit {
+        if let Ok(v) = serde_json::to_value(sa) {
+            println!("  [STANDARDS] {v}");
+        }
+    }
+    if let Some(ref ls) = native.layer_state_audit {
+        if let Ok(v) = serde_json::to_value(ls) {
+            println!("  [LAYER-STATE] {v}");
+        }
+    }
+    if let Some(ref lp) = native.lisp_probe {
+        if let Ok(v) = serde_json::to_value(lp) {
+            println!("  [LISP] {v}");
+        }
+    }
+    if let Some(ref ap) = native.accore_plugin {
+        println!("  [ACCORE] {ap}");
+    }
+}
+
 fn run() -> Result<(), CadError> {
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(ver_out) = format_top_level_version_args(&raw_args) {
@@ -4610,85 +4631,16 @@ fn run() -> Result<(), CadError> {
                     fields_filter: None,
                 };
                 if layout.eq_ignore_ascii_case("all") {
-                    let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                    let mut total_dims = 0usize;
-                    let mut total_anomalies = 0usize;
-                    let mut total_anchor_anomalies = 0usize;
-                    let mut total_chain_anomalies = 0usize;
-                    let mut agg_metrics = AuditComplianceMetrics::default();
-                    let mut primary_signals: Option<SceneSummarySignals> = None;
-                    for lay in &layout_names {
-                        let bbox_arr = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let (res, health) = audit_with_health(
-                            &file, lay, !no_rotate, bbox_arr, &layers, gap_tol,
-                        )?;
-                        total_dims += res.total_dims;
-                        total_anomalies += res.dim_anomalies.len();
-                        total_anchor_anomalies += res.dim_anchor_anomalies_total;
-                        total_chain_anomalies += res.dim_chain_anomalies_total;
-                        let prepared = command_dispatch::prepare_audit_layout(
-                            &res,
-                            &AuditLayoutBuildOpts {
-                                file: &file,
-                                layout: lay,
-                                auto_rotate: !no_rotate,
-                                domain: &eff_domain,
-                                bbox_filter: bbox_arr,
-                                layers: &layers,
-                                max_anomalies: None,
-                                pack: &pack,
-                            },
-                        )?;
-                        if json {
-                            let (item_grid, axis_summary) =
-                                command_dispatch::resolve_audit_axis_grid(
-                                    with_axes,
-                                    &prepared.domain_result,
-                                    &file,
-                                    lay,
-                                    !no_rotate,
-                                    &pack,
-                                )?;
-                            let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
-                                res: &res,
-                                health: &health,
-                                domain: &eff_domain,
-                                domain_payload: &prepared.domain_result.payload,
-                                extra_degraded_reasons: &prepared
-                                    .domain_result
-                                    .extra_degraded_reasons,
-                                max_anomalies: None,
-                                item_axis_grid: item_grid.as_deref(),
-                                axis_grid_summary: axis_summary,
-                                native: None,
-                                context: None,
-                                line_faces: None,
-                            });
-                            layouts_data.push(
-                                serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
-                                    .map_err(|e| {
-                                        CadError::runtime(format!(
-                                            "Failed serializing layout audit result: {e}"
-                                        ))
-                                    })?,
-                            );
-                        }
-                        agg_metrics.merge_from(&prepared.metrics);
-                        if primary_signals.is_none() {
-                            primary_signals = Some(prepared.signals);
-                        }
-                    }
-                    let signals =
-                        primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(&file));
+                    let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+                        AuditLayoutBuildOpts {
+                            file: &file, layout: "all", auto_rotate: !no_rotate, domain: &eff_domain,
+                            bbox_filter: None, layers: &layers, max_anomalies: None, pack: &pack,
+                        },
+                        gap_tol, with_axes, json,
+                        |lay| Ok(resolve_bbox_or_norm_opts(
+                            &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+                        )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+                    )?;
                     let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
                         &file,
                         &signals,
@@ -4699,18 +4651,7 @@ fn run() -> Result<(), CadError> {
                     )?;
                     if json {
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let multi_body = MultiLayoutAuditBody {
-                            multi_layout: true,
-                            active_layout: "all",
-                            layout_count: layouts_data.len(),
-                            domain: &eff_domain,
-                            total_dims,
-                            dim_anomalies_total: total_anomalies,
-                            dim_anchor_anomalies_total: total_anchor_anomalies,
-                            dim_chain_anomalies_total: total_chain_anomalies,
-                            layouts_data,
-                            native: Some(&native),
-                        };
+                        multi_body.native = Some(&native);
                         let env = ResponseEnvelope::with_context(
                             doc_id,
                             multi_body,
@@ -4720,31 +4661,14 @@ fn run() -> Result<(), CadError> {
                     } else {
                         println!(
                             "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={} | anchor_anomalies={} | chain_anomalies={}",
-                            layout_names.len(),
+                            multi_body.layout_count,
                             eff_domain,
-                            total_dims,
-                            total_anomalies,
-                            total_anchor_anomalies,
-                            total_chain_anomalies
+                            multi_body.total_dims,
+                            multi_body.dim_anomalies_total,
+                            multi_body.dim_anchor_anomalies_total,
+                            multi_body.dim_chain_anomalies_total
                         );
-                        if let Some(ref sa) = native.standards_audit {
-                            if let Ok(v) = serde_json::to_value(sa) {
-                                println!("  [STANDARDS] {v}");
-                            }
-                        }
-                        if let Some(ref ls) = native.layer_state_audit {
-                            if let Ok(v) = serde_json::to_value(ls) {
-                                println!("  [LAYER-STATE] {v}");
-                            }
-                        }
-                        if let Some(ref lp) = native.lisp_probe {
-                            if let Ok(v) = serde_json::to_value(lp) {
-                                println!("  [LISP] {v}");
-                            }
-                        }
-                        if let Some(ref ap) = native.accore_plugin {
-                            println!("  [ACCORE] {ap}");
-                        }
+                        print_audit_native(&native);
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -4853,24 +4777,7 @@ fn run() -> Result<(), CadError> {
                                 res.overlay_shapes_count,
                                 res.total_net_area_cad
                             );
-                            if let Some(ref sa) = native.standards_audit {
-                                if let Ok(v) = serde_json::to_value(sa) {
-                                    println!("  [STANDARDS] {v}");
-                                }
-                            }
-                            if let Some(ref ls) = native.layer_state_audit {
-                                if let Ok(v) = serde_json::to_value(ls) {
-                                    println!("  [LAYER-STATE] {v}");
-                                }
-                            }
-                            if let Some(ref lp) = native.lisp_probe {
-                                if let Ok(v) = serde_json::to_value(lp) {
-                                    println!("  [LISP] {v}");
-                                }
-                            }
-                            if let Some(ref ap) = native.accore_plugin {
-                                println!("  [ACCORE] {ap}");
-                            }
+                            print_audit_native(&native);
                         }
                     } else {
                         if save_context {

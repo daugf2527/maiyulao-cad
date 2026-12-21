@@ -18,15 +18,15 @@ use crate::command_dispatch::{
     TileRenderRequest,
 };
 use crate::domains::{aec, locate_items_with_grid, AxisGridSummary};
-use crate::elicitation_eval::{self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals};
+use crate::elicitation_eval::{self, ContextEnvelope, EnvelopeFinalizeOpts};
 use crate::error_classify::{CadError, CadErrorCode};
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::native_enablers_bridge::{AuditComplianceMetrics, AuditNativeOpts};
+use crate::native_enablers_bridge::AuditNativeOpts;
 use crate::project_audit;
 use crate::render::resolve_raster_out_path;
 use crate::response_envelope::{
-    to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
-    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra, MultiLayoutAuditBody,
+    to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts,
+    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra,
     QueryPageBody, RenderLabelsExtra, ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::rule_pack_ctx;
@@ -3280,68 +3280,15 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
         };
 
         if layout.eq_ignore_ascii_case("all") {
-            let layout_names = list_target_layouts_for_all_file(file)?;
-            let mut layouts_data = Vec::with_capacity(layout_names.len());
-            let mut total_dims = 0usize;
-            let mut total_anomalies = 0usize;
-            let mut total_anchor_anomalies = 0usize;
-            let mut total_chain_anomalies = 0usize;
-            let mut agg_metrics = AuditComplianceMetrics::default();
-            let mut primary_signals: Option<SceneSummarySignals> = None;
-            for lay in &layout_names {
-                let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let (res, health) =
-                    audit_with_health(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
-                total_dims += res.total_dims;
-                total_anomalies += res.dim_anomalies.len();
-                total_anchor_anomalies += res.dim_anchor_anomalies_total;
-                total_chain_anomalies += res.dim_chain_anomalies_total;
-                let prepared = command_dispatch::prepare_audit_layout(
-                    &res,
-                    &AuditLayoutBuildOpts {
-                        file,
-                        layout: lay,
-                        auto_rotate: !no_rotate,
-                        domain,
-                        bbox_filter,
-                        layers: &layers,
-                        max_anomalies: Some(max_anomalies),
-                        pack: &pack,
-                    },
-                )?;
-                let (item_grid, axis_summary) = command_dispatch::resolve_audit_axis_grid(
-                    with_axes,
-                    &prepared.domain_result,
-                    file,
-                    lay,
-                    !no_rotate,
-                    &pack,
-                )?;
-                let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
-                    res: &res,
-                    health: &health,
-                    domain,
-                    domain_payload: &prepared.domain_result.payload,
-                    extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
-                    max_anomalies: Some(max_anomalies),
-                    item_axis_grid: item_grid.as_deref(),
-                    axis_grid_summary: axis_summary,
-                    native: None,
-                    context: None,
-                    line_faces: None,
-                });
-                let layout_val = serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
-                    .map_err(|e| {
-                        CadError::runtime(format!("Failed serializing layout audit result: {e}"))
-                    })?;
-                agg_metrics.merge_from(&prepared.metrics);
-                if primary_signals.is_none() {
-                    primary_signals = Some(prepared.signals);
-                }
-                layouts_data.push(layout_val);
-            }
-            let signals = primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(file));
+            let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+                AuditLayoutBuildOpts {
+                    file, layout, auto_rotate: !no_rotate, domain, bbox_filter: None,
+                    layers: &layers, max_anomalies: Some(max_anomalies), pack: &pack,
+                },
+                gap_tol, with_axes, true,
+                |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+            )?;
             let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
                 file,
                 &signals,
@@ -3351,18 +3298,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
                 true,
             )?;
             let doc_id = crate::request_doc_id_or_derive(file);
-            let multi_body = MultiLayoutAuditBody {
-                multi_layout: true,
-                active_layout: "all",
-                layout_count: layouts_data.len(),
-                domain,
-                total_dims,
-                dim_anomalies_total: total_anomalies,
-                dim_anchor_anomalies_total: total_anchor_anomalies,
-                dim_chain_anomalies_total: total_chain_anomalies,
-                layouts_data,
-                native: Some(&native),
-            };
+            multi_body.native = Some(&native);
             let env = ResponseEnvelope::with_context(
                 doc_id,
                 multi_body,
