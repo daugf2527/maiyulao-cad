@@ -43,13 +43,20 @@ Add the following entry to your MCP client configuration (no API keys or environ
 }
 ```
 
-### Optional Domain Profiles
-- Default (`core`): 7 core CAD tools (`cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`).
-- AEC / Civil (`--profile aec`): adds `cad_axes`, `cad_cross_check`, `cad_overlay_check`.
-- Mechanical (`--profile mcad`): adds `cad_pmi`.
-- All tools (`--profile full`).
+### Discover the tools after connecting
 
-To enable a domain profile, set `"args": ["mcp", "--profile", "aec"]` (or `"mcad"` / `"full"`).
+Run `tools/list` in your MCP client to see what the installed binary exposes.
+The current source defaults to the `compiler` profile, which exposes only
+`cad_eval`. To discover the CAD API, call `cad_eval` with
+`{"code":"return cad.dts();"}`.
+
+The v11.7.0 release instead defaults to the seven legacy JSON tools. On either
+build, integrations that call `cad_inspect`, `cad_query`, `cad_measure`,
+`cad_render`, `cad_audit`, `cad_diff`, or `cad_annotate` can pin the legacy
+profile with `"args": ["mcp", "--profile", "core"]`. Replace `core` with
+`aec` for `cad_axes`, `cad_cross_check`, and `cad_overlay_check`; with `mcad` for
+`cad_pmi`; `full` for the core and older utility tools; or `extended` for both the
+utility and domain tools.
 
 ## Community & Support
 - **交流 QQ 群 / Community QQ Group**: `450053762`

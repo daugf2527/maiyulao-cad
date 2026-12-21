@@ -38,7 +38,7 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
-> **Optional MCP Server Registration**: To expose `maiyulao-cad` as native MCP tools in Claude Code / Cursor / Windsurf / Cline / Codex / Trae / Cherry Studio, add `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}` (or pass `["mcp", "--profile", "aec"]` / `"mcad"` / `"full"`).
+> **Optional MCP Server Registration**: To expose `maiyulao-cad` as native MCP tools in Claude Code / Cursor / Windsurf / Cline / Codex / Trae / Cherry Studio, add `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. See §4 for tool discovery and legacy JSON profiles.
 
 ## 1. Core Invariants
 1. **Always inspect or query structured data before rendering pixels** — `inspect --json`, `query --json`, and `measure --json` cost zero image tokens and return exact CAD world coordinates.
@@ -69,7 +69,7 @@ maiyulao-cad doctor --json
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier geometric/semantic diff with `--auto-align` (RANSAC + Umeyama 2D similarity alignment for shifted/rotated/scaled revisions), `--with-axes`, and `-o redline.jpg\|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Draw, edit or annotate** | Use `--create plan.json -o new.dwg` to create new drawings. Review mode non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
 
-> **System & Domain Shortcuts**: `doctor --json` (environment self-check), `schema [cmd]` (typed JSON schema), `mcp [--profile core|aec|mcad|full]` (native pure-Rust JSON-RPC 2.0 stdio MCP server). Legacy & domain shortcuts (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain 100% supported as hidden aliases.
+> **System & Domain Shortcuts**: `doctor --json` (environment self-check), `schema [cmd]` (typed JSON schema), `mcp` (native pure-Rust JSON-RPC 2.0 stdio MCP server; see §4 for profiles). Legacy & domain shortcuts (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain 100% supported as hidden aliases.
 
 ## 3. Security Sandboxes, Standards & Multi-Sheet Assets (v11.1.0)
 - **External XREF Sandbox (`--allow-external-xrefs`)**: By default, external XREF resolution enforces the strict **`SameDirOrSubdir`** sandbox policy (only resolves XREF targets inside the host drawing's directory or its subdirectories; symlink/parent-directory escapes are rejected). Passing `--allow-external-xrefs` relaxes the policy to **`AllowLocal`** to permit resolving external XREFs outside the drawing's directory tree.
@@ -83,7 +83,7 @@ maiyulao-cad doctor --json
 
 ### Create editable CAD geometry
 
-Check `maiyulao-cad schema annotate` for `drawing_schema`. Use `annotate --create plan.json -o plan.dwg --json` to create a new Model drawing. The JSON file contains the value of `create` below. MCP accepts the full object as arguments to `cad_annotate`.
+Check `maiyulao-cad schema annotate` for `drawing_schema`. Use `annotate --create plan.json -o plan.dwg --json` to create a new Model drawing. The JSON file contains the value of `create` below. With the legacy JSON MCP profile (see §4), pass the full object as arguments to `cad_annotate`.
 
 ```json
 {"out":"plan.dwg","create":{"units":"mm","entities":[
@@ -102,12 +102,24 @@ For new drawings use ellipse, spline, solid hatch with optional holes, mtext, di
 
 ### Move an existing block reference
 
-Query `--instances --layout Model --no-rotate --json` first. Match a unique placement by position, space and raw block name. Use the returned `snapshot_version` and an `operations` array of `{"op":"move_insert","handle_hex":"<handle_hex>","block":"<raw_block_name>","delta":[300,0]}` with the requested world XY displacement in drawing units. Check `schema annotate` for `edit_schema`. Use `annotate source.dwg --edit moves.json -o moved.dwg --json` or pass only `file`, inline `edit` and a fresh same-format `out` to `cad_annotate`. Re-query on InputChanged. For move_insert choose an ordinary top-level Model insert. Confirm `changes` and `readback_verified`. Render the affected area. Report that wall openings and dimensions remain fixed when `associations_updated` is false.
+Query `--instances --layout Model --no-rotate --json` first. Match a unique placement by position, space and raw block name. Use the returned `snapshot_version` and an `operations` array of `{"op":"move_insert","handle_hex":"<handle_hex>","block":"<raw_block_name>","delta":[300,0]}` with the requested world XY displacement in drawing units. Check `schema annotate` for `edit_schema`. Use `annotate source.dwg --edit moves.json -o moved.dwg --json` or pass only `file`, inline `edit` and a fresh same-format `out` to the legacy MCP tool `cad_annotate`. Re-query on InputChanged. For move_insert choose an ordinary top-level Model insert. Confirm `changes` and `readback_verified`. Render the affected area. Report that wall openings and dimensions remain fixed when `associations_updated` is false.
 
-## 4. MCP Server Profiles (Recommended Zero-Python Integration)
-- **General CAD (`core`, default — 7 tools)**: `maiyulao-cad mcp` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.
+## 4. MCP Tool Discovery and Compatibility Profiles
+
+Start with `tools/list`: binaries built from the current source default to
+the `compiler` profile and expose only `cad_eval`. In that profile, call
+`cad_eval` with `{"code":"return cad.dts();"}` to get the TypeScript API.
+The v11.7.0 release still defaults to the seven legacy JSON tools.
+
+If your workflow calls named JSON tools directly, choose a legacy profile
+explicitly. The `cad_annotate` examples above and the JSON-tool `context`
+arguments in §1 use these profiles.
+
+- **General CAD (`core` — 7 tools)**: `maiyulao-cad mcp --profile core` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.
 - **AEC / Civil / MEP (`aec` — 10 tools)**: `maiyulao-cad mcp --profile aec` → 7 core tools + `cad_axes`, `cad_cross_check`, `cad_overlay_check`.
 - **Mechanical Manufacturing (`mcad` — 8 tools)**: `maiyulao-cad mcp --profile mcad` → 7 core tools + `cad_pmi`.
+- **Core + legacy utilities (`full`)**: `maiyulao-cad mcp --profile full`.
+- **Core + legacy utilities + domain tools (`extended`)**: `maiyulao-cad mcp --profile extended`.
 - Automatically negotiates MCP `protocolVersion` (`2024-*` / `2025-*` / `2026-*`), supports stateless `elicitation` responses + `context` arguments, and handles both newline-delimited JSON-RPC and `Content-Length` framing.
 
 ## 5. VLM Visual Cropping & Coordinate Rules
