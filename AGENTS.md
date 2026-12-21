@@ -37,5 +37,5 @@
     1. Edit code cleanly on a feature branch.
     2. Run Track 1 local fast-checks (`< 2s` static gates + optional single targeted `cargo check` / `cargo test --lib <filter>` or `--test <name>`).
     3. `git commit && git push` and open/update a PR to trigger `.github/workflows/ci.yml` asynchronously on GitHub Actions.
-    4. Immediately move on to the next task while GitHub runners execute the parallel 5-platform CI matrix + release binary-size gate (`<= 32 MiB`); merge once GitHub Actions checks are green.
+    4. Immediately move on to the next task while GitHub runners execute the parallel 5-platform CI matrix + release binary-size gate (`<= 36 MiB`); merge once GitHub Actions checks are green.
   - **Explicit exceptions only**: A local `--release` build or offline local release artifact is allowed **only** when the user explicitly requests a local diagnostic reproduction or offline artifact — and even then, run a single targeted command, never concurrent parallel Rust builds or full local CI suites.
