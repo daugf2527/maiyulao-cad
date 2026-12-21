@@ -198,10 +198,6 @@ pub(crate) fn scan_ir_missing_glyphs(
 }
 
 const MAX_FONT_CACHE_ENTRIES: usize = 4;
-const MAX_SHX_CACHE_ENTRIES: usize = 8;
-
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<crate::shx_font::ShxFontRegistry>)>>> =
-    OnceLock::new();
 
 fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     m.lock().unwrap_or_else(|e| {
@@ -211,41 +207,7 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
-pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_font::ShxFontRegistry> {
-    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
-    let extra_key = extra_dir
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cache_key = format!("{env_key}|{extra_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut guard = lock_vec_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
-            guard.push(entry);
-            return out;
-        }
-    }
-    let reg = Arc::new(match extra_dir {
-        Some(dir) => crate::shx_font::ShxFontRegistry::with_dirs([dir]),
-        None => crate::shx_font::ShxFontRegistry::new(),
-    });
-    let evicted = {
-        let mut guard = lock_vec_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
-    };
-    drop(evicted);
-    reg
-}
+pub(crate) use cad_shx::cached_shx_registry;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
@@ -273,12 +235,7 @@ pub(crate) fn clear_typeface_cache() {
 
 pub fn clear_font_caches() {
     clear_typeface_cache();
-    let mut dropped_shx = Vec::new();
-    if let Some(m) = SHX_REGISTRY_CACHE.get() {
-        let mut g = lock_vec_cache(m);
-        dropped_shx = std::mem::take(&mut *g);
-    }
-    drop(dropped_shx);
+    cad_shx::clear_shx_registry_cache();
 }
 
 pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {

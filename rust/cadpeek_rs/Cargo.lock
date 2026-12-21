@@ -265,6 +265,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-shx"
+version = "11.7.0"
+dependencies = [
+ "acadrust",
+ "encoding_rs",
+ "tempfile",
+]
+
+[[package]]
 name = "cad-sidecar"
 version = "11.7.0"
 dependencies = [
@@ -1337,6 +1346,7 @@ dependencies = [
  "cad-enablers",
  "cad-kernel",
  "cad-plugin-api",
+ "cad-shx",
  "cad-sidecar",
  "cad-standards",
  "calamine",

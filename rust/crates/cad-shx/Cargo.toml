@@ -1,0 +1,17 @@
+[package]
+name = "cad-shx"
+version = "11.7.0"
+edition = "2021"
+license = "MIT"
+workspace = "../../cadpeek_rs"
+description = "Pure-Rust AutoCAD .shx binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, and process-level SHX registry cache"
+
+[dependencies]
+acadrust = { workspace = true, features = ["render"] }
+encoding_rs = "0.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+warnings = "deny"

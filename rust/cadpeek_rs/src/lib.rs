@@ -47,7 +47,7 @@ pub mod rule_pack_ctx;
 pub mod runtime_report;
 pub(crate) mod scale_consensus;
 pub mod scene_ir;
-pub mod shx_font;
+pub use cad_shx as shx_font;
 pub mod sidecar_accore;
 pub mod svg_labels;
 pub mod symbol_match;

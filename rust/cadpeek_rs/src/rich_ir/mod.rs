@@ -10,7 +10,7 @@
 //!    + SORTENTSTABLE + MINSERT + HATCH + TABLE + DIMENSION) into a unified `RichSceneIR`
 //!    consumed by all downstream rendering/export backends (`svg_labels`, `pdf_export`, `render`, `tiles`).
 
-pub mod builtin_shx;
+pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
 pub mod linetype;
 pub mod normalize;
