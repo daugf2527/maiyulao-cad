@@ -4,6 +4,7 @@ members = [
     ".",
     "../crates/cad-kernel",
     "../crates/cad-plugin-api",
+    "../crates/cad-shx",
     "../crates/cad-standards",
     "../crates/cad-enablers",
     "../crates/cad-sidecar",
@@ -73,6 +74,7 @@ acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
+cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
 base64 = "0.22"
