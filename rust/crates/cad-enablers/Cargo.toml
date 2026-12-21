@@ -1,8 +1,8 @@
 [package]
 name = "cad-enablers"
-version = "11.7.0"
+version = "12.0.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 workspace = "../../cadpeek_rs"
 description = "AutoCAD native engine enablers on top of acadrust (dynamic blocks, annotative scales, DIESEL fields, smart count, DB audit, underlays/GIS, vertical AEC/Civil3D/Map3D classes)"
 

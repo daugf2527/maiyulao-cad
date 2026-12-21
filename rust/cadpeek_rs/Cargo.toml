@@ -40,10 +40,10 @@ unimplemented = "warn"
 
 [package]
 name = "maiyulao-cad"
-version = "11.7.0"
+version = "12.0.0"
 edition = "2021"
 rust-version = "1.92"
-license = "MIT"
+license = "AGPL-3.0-only"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]
 description = "DWG/DXF viewer, editor & quantity takeoff (BOM) MCP server for Claude Code/Cursor — no AutoCAD or ODA (Maiyulao CAD, pure Rust)"
 homepage = "https://github.com/daugf2527/maiyulao-cad"

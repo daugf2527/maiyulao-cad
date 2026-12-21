@@ -3,7 +3,7 @@ name = "geo"
 version = "0.32.0"
 edition = "2021"
 publish = false
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "Local GeoRust API bridge for geo-polygonize-core 1.3"
 
 [dependencies]

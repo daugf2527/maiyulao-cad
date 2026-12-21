@@ -1,8 +1,8 @@
 [package]
 name = "cad-shx"
-version = "11.7.0"
+version = "12.0.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 workspace = "../../cadpeek_rs"
 description = "Pure-Rust AutoCAD .shx binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, and process-level SHX registry cache"
 

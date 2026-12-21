@@ -3,7 +3,7 @@ name = "geo"
 version = "0.33.1"
 edition = "2021"
 publish = false
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "Local GeoRust API bridge for curvo 0.3.3 to geo 0.34"
 
 [dependencies]

@@ -13,9 +13,10 @@
   - Cross-pipeline conservation: `inspect.bbox == render.bbox == pdf.bbox` and `measure == loops == audit` net closed-loop areas must agree on shared Scene-IR coordinates; `--bbox` loop filtering must use containment so enclosing outer borders never leak into local sub-regions.
   - Lossless cursor pagination: `inspect.texts` and `query --type ANY_TEXT --offset` share `(y desc, x asc, handle)` ordering.
 
-## 2. Public Repository Hygiene (MIT License)
-- This repository (`maiyulao-cad`) is MIT-licensed. All samples in `tests/fixtures/public_dwgs/` must come from permissive MIT/public sources (`ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, Autodesk official samples).
-- **Never** commit GPL fixtures (e.g., `libredwg`), proprietary/customer drawings, personal filesystem paths, or internal workspace identifiers into tracked source, docs, or tests.
+## 2. Licensing & Public Repository Hygiene (`AGPL-3.0-only`)
+- Starting from `v12.0.0`, this repository (`maiyulao-cad`) is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain MIT-licensed. For closed-source commercial integration or private commercial licensing, please contact via GitHub Issues.
+- All public test fixtures in `tests/fixtures/` (including `tests/fixtures/public_dwgs/`) MUST come from permissive/public sources (`ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, Autodesk official samples).
+- **Never** commit `libredwg` or third-party GPL fixtures, proprietary/customer drawings, personal filesystem paths, or internal workspace identifiers into tracked source, docs, or tests.
 
 ## 3. Verification & CI/CD Policy (Dual-Track: Local Fast-Check + Cloud Full-Matrix)
 - **Track 1 — Local Fast-Check (`< 2s` static gates + 10–20s incremental targeted Rust check)**:

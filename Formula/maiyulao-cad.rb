@@ -2,7 +2,7 @@ class MaiyulaoCad < Formula
   desc "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) viewer, renderer, vector PDF, Scene-IR & MCP CLI"
   homepage "https://github.com/daugf2527/maiyulao-cad"
   version "11.7.0"
-  license "MIT"
+  license "AGPL-3.0-only"
 
   on_macos do
     if Hardware::CPU.arm?

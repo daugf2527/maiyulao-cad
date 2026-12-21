@@ -1,8 +1,8 @@
 [package]
 name = "cad-plugin-api"
-version = "11.7.0"
+version = "12.0.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 workspace = "../../cadpeek_rs"
 description = "Dual plugin trait bus, MCP/CLI bidirectional epistemic elicitation engine, .maiyulao-context.toml rule packs & declarative CommandSpec for maiyulao-cad"
 

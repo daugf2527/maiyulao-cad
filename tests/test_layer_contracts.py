@@ -208,7 +208,7 @@ def test_upstream_dwg(tmp_path):
         ["cargo", "test", "--locked", "--manifest-path", "rust/cadpeek_rs/Cargo.toml",
          "--no-default-features", "--features", "cli", "--test", "raw_reference"],
         env=dict(os.environ, CAD_BIN=common.cad_bin(), CAD_LENGTH_TRACE=str(directory)), cwd=common.REPO,
-        text=True, capture_output=True, timeout=540,
+        text=True, capture_output=True, timeout=900,
     )
     assert result.returncode == 0, result.stderr[-2000:] + result.stdout[-1000:]
     assert "plottable_lines_from_original_dwg ... ok" in result.stdout

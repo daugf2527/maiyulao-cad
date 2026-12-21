@@ -16,7 +16,7 @@
 
 No AutoCAD installed and a DWG file you cannot open? A TianZheng drawing that opens as proxy objects, with walls, doors and windows missing? A DWG you cannot view on a Mac? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, batch-convert hundreds of DWG files to PDF, or have AI draw a floor plan or a pressure-piping weld map from scratch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses. And when it draws, it generates a real DWG/DXF you can open, not an image.
 
-One small file of about 21 MB. No AutoCAD, no ODA, no license fee — MIT, free for commercial use. Fully local and offline; drawings never leave your machine.
+One small file of about 21 MB. No AutoCAD, no ODA, no license fee — open source under `AGPL-3.0-only`. Fully local and offline; drawings never leave your machine.
 
 ![Maiyulao CAD live renders from real DWG drawings](./docs/showcase_public.jpg)
 
@@ -70,7 +70,7 @@ Confirm drawing units and scale before using quantities for construction or proc
 
 ## Free version and enterprise support
 
-MIT licensed — free for personal and commercial use, including private on-premise deployment. The core engine stays free. Teams that need deployment help, drawing-compatibility adaptation, custom review/takeoff rules, priority fixes or training can buy support; contact via GitHub Issues for pricing.
+Starting from `v12.0.0`, Maiyulao CAD is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain under the MIT License. Free to use and modify under `AGPL-3.0-only`. For closed-source commercial integration, private commercial licensing, deployment help, drawing-compatibility adaptation, custom review/takeoff rules, priority fixes or training, please contact us via [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues).
 
 ## Community
 
@@ -91,7 +91,7 @@ Thanks also to the [LINUX DO](https://linux.do) community for feedback and suppo
 
 ## License
 
-[MIT](./LICENSE) — free for commercial and private use.
+[AGPL-3.0-only](./LICENSE) (GNU Affero General Public License v3.0), effective from `v12.0.0` (historical releases `<= v11.7.0` remain MIT-licensed). For closed-source commercial integration or private commercial licensing, please contact via [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues).
 
 ## MCP Directories
 

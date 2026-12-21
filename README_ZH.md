@@ -14,7 +14,7 @@
 
 电脑没装 AutoCAD，DWG 图纸打不开？天正图纸打开全是代理对象、门窗墙柱不显示？Mac 上看不了 DWG？要数门窗阀门、量管线面积、查假尺寸、几百张 DWG 批量转 PDF，或者让 AI 从零画一张户型图、压力管道焊点图？把图纸交给你的 AI，它直接读几何、图块、图层和文字，拿到真数字，不用对着截图猜；画图也是真生成能打开的 DWG/DXF，不是生成一张图片。
 
-就一个约 21MB 的小文件。免 AutoCAD、免 ODA、免授权费，MIT 商用免费。全本地离线运行，图纸不出你的机器。
+就一个约 21MB 的小文件。免 AutoCAD、免 ODA、免授权费，采用 `AGPL-3.0-only` 开源协议。全本地离线运行，图纸不出你的机器。
 
 ![Maiyulao CAD 实测渲染：真实 DWG 图纸直接打开、算量、审图](./docs/showcase_public_zh.jpg)
 
@@ -68,7 +68,7 @@ https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI �
 
 ## 免费与企业支持
 
-MIT 协议，个人和商用都免费，可私有化部署，核心引擎一直免费。需要内网部署协助、图纸兼容适配、定制审图算量规则、优先修复或培训的团队，可付费购买支持，通过 GitHub Issues 联系报价。
+自 `v12.0.0` 起，本项目采用 **`AGPL-3.0-only`**（GNU Affero General Public License v3.0）开源协议；历史版本 `<= v11.7.0` 仍保持 MIT 协议。遵守 `AGPL-3.0-only` 条款即可免费开源使用与二次开发。如需闭源商业集成、私有化商业授权、内网部署协助、图纸兼容适配、定制审图算量规则、优先修复或培训，请通过 [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues) 联系。
 
 ## 社区
 
@@ -89,4 +89,4 @@ AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 
 
 ## 许可证
 
-[MIT](./LICENSE)，可免费商用和私有部署。
+自 `v12.0.0` 起采用 [AGPL-3.0-only](./LICENSE)（GNU Affero General Public License v3.0）开源协议；历史版本 `<= v11.7.0` 仍保持 MIT 协议。如需闭源商业集成或私有化商业授权，请通过 [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues) 联系。

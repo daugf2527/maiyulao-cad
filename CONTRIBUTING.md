@@ -8,7 +8,7 @@ Before writing code, review:
 
 1. **[docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md)** — Industrial Rust Engineering Constitution (compiler & panic discipline, `<= 150`-line functions, `<= 5` params, typed `CadError`, NaN-safe sorting, scale-adaptive geometry, and mechanical P2 ratchet gates).
 2. **[docs/WORKSPACE_ARCHITECTURE.md](docs/WORKSPACE_ARCHITECTURE.md)** — Unidirectional 6-layer Cargo workspace DAG (`L0..L5`) and dependency isolation boundaries.
-3. **[AGENTS.md](AGENTS.md)** — Core architecture boundaries, MIT public repository hygiene, and dual-track CI policy (local fast-check + cloud full-matrix).
+3. **[AGENTS.md](AGENTS.md)** — Core architecture boundaries, `AGPL-3.0-only` licensing & public repository hygiene, and dual-track CI policy (local fast-check + cloud full-matrix).
 
 ## Workflow & Engineering Rules
 
@@ -18,7 +18,7 @@ Before writing code, review:
    - Keep Python (`src/cadpeek/__init__.py`) as a thin PyO3 JSON forwarding layer (`<= 200` lines).
    - Never add broad `#![allow(clippy::all)]`/`#![allow(warnings)]`, production `.unwrap()`/`.expect()`/`panic!()`, new `thread_local!`, new `partial_cmp().unwrap_or()`, new `#[allow(clippy::too_many_arguments)]`, new `>150`-line functions, or scattered `std::env::var`.
    - Include a minimal, synthetic in-memory `acadrust` regression test for every bug fix.
-3. **MIT Public Fixture Policy**: Only use permissive/MIT-compatible public CAD fixtures in `tests/fixtures/public_dwgs/` (e.g. `ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, official Autodesk samples). Never commit GPL assets, proprietary/customer drawings, or personal filesystem paths.
+3. **License (`AGPL-3.0-only`) & Public Fixture Policy**: Starting from `v12.0.0`, `maiyulao-cad` is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain MIT-licensed (contact via GitHub Issues for closed-source commercial integration or private commercial licensing). Public test fixtures in `tests/fixtures/` MUST strictly come from permissive/public sources (e.g. `ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, official Autodesk samples). Never commit `libredwg`/third-party GPL fixtures, proprietary/customer drawings, or personal filesystem paths.
 
 ## Verification & Dual-Track CI/CD (Local Fast-Check + Cloud Full-Matrix)
 

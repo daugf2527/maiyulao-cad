@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "11.7.0",
+  "version": "12.0.0",
   "description": "CAD DWG/DXF Drawing, Editing, Inspection, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room net area, catch faked DIMOVERRIDE dimensions, searchable vector PDF, RANSAC diff & GIS tiles. QQ Group: 450053762",
   "author": {
     "name": "Maiyulao CAD Contributors",
@@ -8,7 +8,7 @@
   },
   "homepage": "https://github.com/daugf2527/maiyulao-cad#readme",
   "repository": "https://github.com/daugf2527/maiyulao-cad",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "logo": "./assets/logo-400.png",
   "keywords": [
     "cad",

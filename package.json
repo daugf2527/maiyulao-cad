@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
   "mcpName": "io.github.daugf2527/maiyulao-cad",
-  "version": "11.7.0",
+  "version": "12.0.0",
   "description": "DWG/DXF viewer, editor & quantity takeoff (BOM) MCP server for Claude Code/Cursor — no AutoCAD or ODA (Maiyulao CAD / 卖鱼佬看图王, pure Rust, local, no upload)",
   "keywords": [
     "dwg",
@@ -31,7 +31,7 @@
     "type": "git",
     "url": "git+https://github.com/daugf2527/maiyulao-cad.git"
   },
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "author": "Maiyulao CAD Contributors",
   "main": "npm/index.js",
   "bin": {
