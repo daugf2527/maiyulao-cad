@@ -17,6 +17,7 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::f64::consts::TAU;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
@@ -25,12 +26,12 @@ const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
 const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
 
-/// Deterministic geometric evaluation budget shared across one or more template matching calls,
-/// replacing ad-hoc per-density magic thresholds.
-#[derive(Debug, Clone)]
+/// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
+/// matching calls, replacing ad-hoc per-density magic thresholds.
+#[derive(Debug)]
 pub(crate) struct MatchWorkBudget {
-    remaining: usize,
-    exhausted: bool,
+    remaining: AtomicUsize,
+    exhausted: AtomicBool,
 }
 
 impl Default for MatchWorkBudget {
@@ -42,25 +43,38 @@ impl Default for MatchWorkBudget {
 impl MatchWorkBudget {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
-            remaining: limit,
-            exhausted: false,
+            remaining: AtomicUsize::new(limit),
+            exhausted: AtomicBool::new(false),
         }
     }
 
     #[inline]
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted.load(Ordering::Relaxed)
     }
 
     #[inline]
-    fn try_consume(&mut self, units: usize) -> bool {
-        if self.exhausted || self.remaining < units {
-            self.remaining = 0;
-            self.exhausted = true;
+    fn try_consume(&self, units: usize) -> bool {
+        if self.exhausted.load(Ordering::Relaxed) {
             return false;
         }
-        self.remaining -= units;
-        true
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if cur < units {
+                self.remaining.store(0, Ordering::Relaxed);
+                self.exhausted.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - units,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -728,19 +742,19 @@ pub(crate) fn match_bbox_in_index(
         .copied()
         .filter(|c| circ_inside_bbox(c, sb, pad))
         .collect();
-    let mut budget = MatchWorkBudget::default();
-    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &mut budget)
+    let budget = MatchWorkBudget::default();
+    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
 }
 
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
-/// against a pre-indexed [`SceneGeomIndex`] with an explicit shared [`MatchWorkBudget`].
+/// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
 pub(crate) fn match_template_from_geoms_with_budget(
     index: &SceneGeomIndex,
     sample_bbox: [f64; 4],
     mut tpl_segs: Vec<Seg2>,
     mut tpl_circs: Vec<Circ2>,
     opts: MatchOptions<'_>,
-    budget: &mut MatchWorkBudget,
+    budget: &MatchWorkBudget,
 ) -> Result<SymbolMatchOutcome, String> {
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),

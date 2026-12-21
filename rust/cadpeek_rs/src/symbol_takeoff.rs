@@ -1024,64 +1024,18 @@ pub fn extract_exploded_symbols_from_scene(
         legend_bboxes: excluded_legend_ref,
     };
 
-    // Pass 2: Match each legend template across the drawing and resolve cross-template
-    // overlaps competitively (higher complexity & higher score wins each spatial instance).
-    struct RawLegendResult {
-        field_matches: Vec<SymbolMatchItem>,
-        legend_excluded: usize,
-    }
-    let mut work_budget = MatchWorkBudget::default();
-    let mut raw_legend_results: Vec<RawLegendResult> = Vec::with_capacity(legend_templates.len());
-    for tpl in &legend_templates {
-        crate::cache_version::check_cancelled()?;
-        if work_budget.is_exhausted() {
-            degradation.push("hypothesis_cap_reached");
-            raw_legend_results.push(RawLegendResult {
-                field_matches: Vec::new(),
-                legend_excluded: 0,
-            });
-            continue;
-        }
-        let outcome = match_template_from_geoms_with_budget(
-            &index,
-            tpl.tpl_bbox,
-            tpl.tpl_segs.clone(),
-            tpl.tpl_circs.clone(),
-            match_opts,
-            &mut work_budget,
-        );
-        match outcome {
-            Ok(res) => {
-                for r in &res.degraded_reasons {
-                    degradation.push((*r).to_string());
-                }
-                let mut field = Vec::new();
-                let mut excl = 0usize;
-                for m in res.matches {
-                    if m.in_legend {
-                        excl += 1;
-                    } else if bbox_filter.is_none_or(|(x0, y0, x1, y1)| {
-                        m.center[0] >= x0
-                            && m.center[0] <= x1
-                            && m.center[1] >= y0
-                            && m.center[1] <= y1
-                    }) {
-                        field.push(m);
-                    }
-                }
-                raw_legend_results.push(RawLegendResult {
-                    field_matches: field,
-                    legend_excluded: excl,
-                });
-            }
-            Err(_) => {
-                raw_legend_results.push(RawLegendResult {
-                    field_matches: Vec::new(),
-                    legend_excluded: 0,
-                });
-            }
-        }
-    }
+    // Pass 2: Match each legend template across the drawing (parallel via `rayon` when >= 4
+    // templates exist, coordinated by lock-free `MatchWorkBudget`) and resolve cross-template
+    // overlaps deterministically (higher complexity & higher score wins each spatial instance).
+    let work_budget = MatchWorkBudget::default();
+    let raw_legend_results = match_legend_templates_parallel(
+        &index,
+        &legend_templates,
+        match_opts,
+        bbox_filter,
+        &work_budget,
+        &mut degradation,
+    )?;
 
     // Competitive ownership: process richer templates first so simpler sub-shapes (e.g. a lone
     // circle) cannot double-count an instance already claimed by a richer template (e.g. circle+cross).
@@ -1149,7 +1103,7 @@ pub fn extract_exploded_symbols_from_scene(
                 bbox_filter,
             },
             &mut covered_bboxes,
-            &mut work_budget,
+            &work_budget,
             &mut degradation,
             &mut symbols,
         )?
@@ -1176,6 +1130,109 @@ pub fn extract_exploded_symbols_from_scene(
     })
 }
 
+struct RawLegendResult {
+    field_matches: Vec<SymbolMatchItem>,
+    legend_excluded: usize,
+    degraded_reasons: Vec<String>,
+}
+
+fn match_one_legend_template(
+    index: &SceneGeomIndex,
+    tpl: &LegendTemplate,
+    match_opts: MatchOptions<'_>,
+    bbox_filter: Option<(f64, f64, f64, f64)>,
+    work_budget: &MatchWorkBudget,
+) -> Result<RawLegendResult, String> {
+    crate::cache_version::check_cancelled()?;
+    if work_budget.is_exhausted() {
+        return Ok(RawLegendResult {
+            field_matches: Vec::new(),
+            legend_excluded: 0,
+            degraded_reasons: vec!["hypothesis_cap_reached".to_string()],
+        });
+    }
+    let outcome = match_template_from_geoms_with_budget(
+        index,
+        tpl.tpl_bbox,
+        tpl.tpl_segs.clone(),
+        tpl.tpl_circs.clone(),
+        match_opts,
+        work_budget,
+    );
+    match outcome {
+        Ok(res) => {
+            let mut field = Vec::new();
+            let mut excl = 0usize;
+            for m in res.matches {
+                if m.in_legend {
+                    excl += 1;
+                } else if bbox_filter.is_none_or(|(x0, y0, x1, y1)| {
+                    m.center[0] >= x0
+                        && m.center[0] <= x1
+                        && m.center[1] >= y0
+                        && m.center[1] <= y1
+                }) {
+                    field.push(m);
+                }
+            }
+            Ok(RawLegendResult {
+                field_matches: field,
+                legend_excluded: excl,
+                degraded_reasons: res
+                    .degraded_reasons
+                    .into_iter()
+                    .map(|r| r.to_string())
+                    .collect(),
+            })
+        }
+        Err(_) => Ok(RawLegendResult {
+            field_matches: Vec::new(),
+            legend_excluded: 0,
+            degraded_reasons: Vec::new(),
+        }),
+    }
+}
+
+fn match_legend_templates_parallel(
+    index: &SceneGeomIndex,
+    legend_templates: &[LegendTemplate],
+    match_opts: MatchOptions<'_>,
+    bbox_filter: Option<(f64, f64, f64, f64)>,
+    work_budget: &MatchWorkBudget,
+    degradation: &mut cad_kernel::DegradationMeta,
+) -> Result<Vec<RawLegendResult>, String> {
+    use rayon::prelude::*;
+    const PARALLEL_LEGEND_THRESHOLD: usize = 4;
+    let per_tpl: Vec<Result<RawLegendResult, String>> =
+        if legend_templates.len() >= PARALLEL_LEGEND_THRESHOLD {
+            let request = cad_kernel::request_ctx::RequestContext::capture();
+            legend_templates
+                .par_iter()
+                .map(|tpl| {
+                    request.run(|| {
+                        match_one_legend_template(index, tpl, match_opts, bbox_filter, work_budget)
+                    })
+                })
+                .collect()
+        } else {
+            legend_templates
+                .iter()
+                .map(|tpl| {
+                    match_one_legend_template(index, tpl, match_opts, bbox_filter, work_budget)
+                })
+                .collect()
+        };
+    let mut out = Vec::with_capacity(per_tpl.len());
+    for item in per_tpl {
+        let res = item?;
+        for r in &res.degraded_reasons {
+            degradation.push(r.clone());
+        }
+        out.push(res);
+    }
+    Ok(out)
+}
+
 struct UnlabeledClusterOpts<'a> {
     index: &'a SceneGeomIndex,
     all_table_bboxes: &'a [[f64; 4]],
@@ -1189,7 +1246,7 @@ struct UnlabeledClusterOpts<'a> {
 fn discover_unlabeled_exploded_clusters(
     opts: &UnlabeledClusterOpts<'_>,
     covered_bboxes: &mut Vec<[f64; 4]>,
-    work_budget: &mut MatchWorkBudget,
+    work_budget: &MatchWorkBudget,
     degradation: &mut cad_kernel::DegradationMeta,
     symbols: &mut Vec<ExplodedSymbolGroup>,
 ) -> Result<usize, String> {

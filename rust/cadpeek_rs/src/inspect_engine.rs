@@ -8,7 +8,7 @@ use crate::dimensions_scale::{
     GridTableItem, InspectOutput, NativeTableItem, PaperLayoutSummary, TextRowItem,
     TitleBlockInfo, VerticalLabelItem,
 };
-use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, CachedCadDoc, ProbeInfo};
+use crate::doc_loader::{entity_is_visible, CachedCadDoc, ProbeInfo};
 use crate::geometry_core::{
     compute_smart_bbox_rs, detect_ucs_deg, layout_entities, resolve_active_layout_with_reason,
     BBoxDict, LayoutSummary, TextItem,
