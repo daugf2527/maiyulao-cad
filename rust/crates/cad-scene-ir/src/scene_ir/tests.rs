@@ -2977,8 +2977,13 @@ fn loop_containment_30k_dense_loops_is_bounded_by_default_budget() {
         "must emit structured loop_budget_exceeded reason"
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "30k loop safety guard took too long: {:?}",
+        budget.work_used() <= overlay_budget::DEFAULT_LOOP_WORK_BUDGET + (n as u64) * 2,
+        "safety guard must stop promptly once ceiling is crossed (used={})",
+        budget.work_used()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "30k loop safety guard exceeded liveness bound: {:?}",
         started.elapsed()
     );
 }

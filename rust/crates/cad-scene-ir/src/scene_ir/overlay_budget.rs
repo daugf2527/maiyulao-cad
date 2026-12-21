@@ -7,9 +7,10 @@ use std::sync::OnceLock;
 pub(super) const WORK_UNITS_PER_MS: u64 = 2_000;
 
 /// Default deterministic safety ceiling across containment nesting and overlay work (`#272`).
-/// High enough that normal drawings (up to ~10k loops) run at full fidelity in parallel,
-/// while 30k+ dense overlapping loop drawings degrade cleanly instead of hanging 90–120s+.
-pub(super) const DEFAULT_LOOP_WORK_BUDGET: u64 = 16_000_000;
+/// Sized with ~2x headroom above heavy 17k-loop real drawings (e.g. `canteen.dwg` ~18.6M units
+/// across whole-space + per-layer overlay), while capping 30k+ dense O(N^2) overlapping monsters
+/// instead of hanging 90–120s+.
+pub(super) const DEFAULT_LOOP_WORK_BUDGET: u64 = 36_000_000;
 
 pub(super) fn has_custom_loop_budget() -> bool {
     let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
@@ -173,8 +174,6 @@ impl LoopWorkBudget {
         if !self.is_exceeded() || self.is_cancelled() {
             return None;
         }
-        let stage = self.first_stage.get().copied().unwrap_or("loop_solver");
-        let used = self.work_used();
         let mut parts = Vec::with_capacity(4);
         if let Some(ms) = self.budget_ms {
             parts.push(format!("budget_ms={ms}"));
@@ -185,8 +184,12 @@ impl LoopWorkBudget {
         if let Some(mc) = self.max_contours {
             parts.push(format!("max_contours={mc}"));
         }
-        parts.push(format!("work_used={used}"));
-        parts.push(format!("stage={stage}"));
+        if self.custom_active {
+            let stage = self.first_stage.get().copied().unwrap_or("loop_solver");
+            let used = self.work_used();
+            parts.push(format!("work_used={used}"));
+            parts.push(format!("stage={stage}"));
+        }
         Some(format!("loop_budget_exceeded({})", parts.join(",")))
     }
 }
