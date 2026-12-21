@@ -2,30 +2,9 @@
 //! 标题栏图号格式拒绝原因（title_block.fields_rejected）与线网表格单元文本拼接 —— CLI 黑盒测试
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN 消融开关）
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir};
 
 fn run_json(args: &[&str]) -> Value {
     let out = hermetic_cmd()

@@ -13,38 +13,15 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// 无外参的公开样本：`query --type LINE --limit 1` 的首行是视口内的 LINE，带 source_ref
 const NO_XREF_FIXTURE: &str = "blocks_and_tables_-_metric.dwg";
 
 /// 合成闭包中各文档的 LINE 数（按 source_document_id）：宿主 1 条，两个外参子图各 3 条
 const CLOSURE_LINES_PER_DOCUMENT: [(u64, usize); 3] = [(0, 1), (1, 3), (2, 3)];
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录，作为 .maiyulao-context.toml 向上查找的边界
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
-}
 
 /// 把公开样本 name 复制进 dir，返回副本路径
 fn stage_public(dir: &Path, name: &str) -> PathBuf {

@@ -21,12 +21,13 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
 /// 实测最慢请求为排队测试中 canteen.dwg 的 cad_inspect（debug 构建约 2.4 s），120 s ≥ 40×
@@ -79,27 +80,6 @@ const DOMAIN_WORDS: [&str; 32] = [
     "给排水", "电气",
 ];
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_MCP_WORKERS / CADPEEK_MCP_RESULT_MB）
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
 /// 把公开样本复制进 dir，返回副本路径
 fn stage(dir: &Path, rel: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -108,10 +88,6 @@ fn stage(dir: &Path, rel: &str) -> PathBuf {
     let dst = dir.join(rel);
     std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("stage {rel}: {e}"));
     dst
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 /// 百分号编码：非保留字符原样保留；reserved 为 true 时（`{+var}` 展开）保留字符也原样，

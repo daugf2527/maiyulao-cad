@@ -219,6 +219,7 @@ fn frozen_v1_matches_independent_snapshot() {
 /// 在 ALL 末尾追加码却不新增快照、新增快照却不递增版本、递增版本却不新增快照，都会失败
 #[test]
 fn version_matches_frozen_snapshots() {
+    assert_eq!(&FROZEN_V2[FROZEN_V1_EXPECTED.len()..], &["xref_cycle_truncated"]);
     assert_eq!(
         REASON_CODES_VERSION as usize,
         SNAPSHOTS.len(),

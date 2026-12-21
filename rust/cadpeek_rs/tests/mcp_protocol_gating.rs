@@ -19,12 +19,13 @@ use cad_plugin_api::command_spec::core_output_schema;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir};
 
 /// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：实测最慢请求为 title_block-iso.dwg 上的
 /// cad_query（debug 构建约 0.02 s）；取与其他 MCP 黑盒测试文件相同的 120 s
@@ -65,18 +66,6 @@ const CALL_ID: u64 = 3;
 
 /// 读图纸的用例使用的公开样本（无外参）
 const SAMPLE: &str = "title_block-iso.dwg";
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_MCP_WORKERS、CADPEEK_MCP_STRUCTURED）
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
 
 /// 一个 MCP 会话：`maiyulao-cad mcp [--profile p]`，在封闭环境上再设置 env；一次写入全部请求行
 /// （UTF-8 JSON、换行分隔）后关闭 stdin，读完输出、等待退出并断言退出码 0，返回全部输出行（原始文本，供逐字节比较）
@@ -271,15 +260,6 @@ fn has_output_schema(tool: &Value) -> bool {
     tool.as_object()
         .expect("tool entry is an object")
         .contains_key("outputSchema")
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
 }
 
 /// 把公开样本复制进临时目录，返回副本的绝对路径（tools/call 的 file 参数）
