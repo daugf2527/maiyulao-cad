@@ -1422,6 +1422,7 @@ dependencies = [
  "indexmap",
  "pdf-writer",
  "png",
+ "rayon",
  "rustc-hash",
  "rustybuzz",
  "siphasher",

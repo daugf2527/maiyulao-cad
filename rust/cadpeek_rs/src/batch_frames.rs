@@ -11,7 +11,6 @@
 
 use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::doc_loader::load_cached_doc;
-use crate::render::render_file_with_options;
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
@@ -2845,6 +2844,111 @@ pub fn split_frames_export_with_shx_rs(
     )
 }
 
+struct SplitFrameJpgBatchOpts<'a> {
+    path_str: &'a str,
+    out_root: &'a Path,
+    layout_arg: &'a str,
+    auto_rotate: bool,
+    theme: &'a str,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<&'a str>,
+    ctb_path: Option<&'a str>,
+    grid: bool,
+    shx_dir: Option<&'a str>,
+}
+
+fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
+    let [x0, y0, x1, y1] = frame.bbox;
+    let pad_x = (x1 - x0).abs() * 0.015;
+    let pad_y = (y1 - y0).abs() * 0.015;
+    let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
+    let name_hint = frame
+        .drawing_no
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("sheet");
+    let stem = format!("frame_{:02}_{}", frame.index, sanitize_filename_part(name_hint));
+    (padded, stem)
+}
+
+/// Prepare the host drawing's `PreparedLayout`, palette, font, and SHX registry ONCE and render
+/// every frame's JPG in parallel using the isolated `batch_rayon_pool()` (<= 4 workers).
+fn render_split_frame_jpgs_shared(
+    opts: &SplitFrameJpgBatchOpts<'_>,
+    export_frames: &[FrameInfo],
+) -> Vec<((f64, f64, f64, f64), String, Result<String, String>)> {
+    let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
+        .iter()
+        .map(|frame| {
+            let (padded, stem) = frame_padded_and_stem(frame);
+            let target = opts
+                .out_root
+                .join(format!("{stem}.jpg"))
+                .to_string_lossy()
+                .into_owned();
+            (padded, stem, target)
+        })
+        .collect();
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let cached = match crate::load_cad_doc_cached(opts.path_str) {
+        Ok(c) => c,
+        Err(e) => {
+            return planned
+                .into_iter()
+                .map(|(padded, stem, _)| (padded, stem, Err(e.clone())))
+                .collect();
+        }
+    };
+    let batch = match crate::render::PreparedFrameRenderBatch::prepare(
+        &cached.doc,
+        Path::new(opts.path_str),
+        &crate::render::PreparedFrameBatchOpts {
+            layout: opts.layout_arg,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            max_px: opts.max_px,
+            max_kb: opts.max_kb,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+            coord_grid: opts.grid,
+            shx_dir: opts.shx_dir,
+        },
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            return planned
+                .into_iter()
+                .map(|(padded, stem, _)| (padded, stem, Err(e.clone())))
+                .collect();
+        }
+    };
+    let request = cad_kernel::request_ctx::RequestContext::capture();
+    let pool = if planned.len() >= 2 {
+        batch_rayon_pool()
+    } else {
+        None
+    };
+    let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
+        let res = request
+            .run(|| batch.render_frame_jpg(target, *padded))
+            .map(|()| target.clone());
+        (*padded, stem.clone(), res)
+    };
+    let out = if let Some(pool) = pool.as_ref() {
+        pool.install(|| planned.par_iter().map(run_one).collect())
+    } else {
+        planned.iter().map(run_one).collect()
+    };
+    if let Some(pool) = pool {
+        pool.broadcast(|_| crate::maybe_trim_heap(60_000));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_frames_export_impl(
     path_str: &str,
@@ -2893,42 +2997,27 @@ fn split_frames_export_impl(
 
     let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
-
-    for frame in export_frames {
-        let [x0, y0, x1, y1] = frame.bbox;
-        let pad_x = (x1 - x0).abs() * 0.015;
-        let pad_y = (y1 - y0).abs() * 0.015;
-        let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
-
-        let name_hint = frame
-            .drawing_no
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("sheet");
-        let sanitized = sanitize_filename_part(name_hint);
-        let stem = format!("frame_{:02}_{}", frame.index, sanitized);
-
-        let jpg_target = out_root.join(format!("{stem}.jpg"));
-        let jpg_target_str = jpg_target.to_string_lossy().into_owned();
-        let mut errs: Vec<String> = Vec::new();
-
-        let jpg_path = match render_file_with_options(
+    let jpg_results = render_split_frame_jpgs_shared(
+        &SplitFrameJpgBatchOpts {
             path_str,
-            &jpg_target_str,
+            out_root,
             layout_arg,
             auto_rotate,
             theme,
-            Some(padded),
             max_px,
             max_kb,
             font_path,
             ctb_path,
             grid,
-            &[],
             shx_dir,
-        ) {
-            Ok(_) => Some(jpg_target_str),
+        },
+        export_frames,
+    );
+
+    for (frame, (padded, stem, jpg_res)) in export_frames.iter().zip(jpg_results) {
+        let mut errs: Vec<String> = Vec::new();
+        let jpg_path = match jpg_res {
+            Ok(p) => Some(p),
             Err(e) => {
                 errs.push(format!("jpg: {e}"));
                 None
@@ -4026,7 +4115,7 @@ fn process_single_catalog_file(
 /// Isolates outer file-level parallelism (<= 4 workers, 8 MiB stack) from inner `acadrust` /
 /// `i_overlay` global-pool parallelism so work-stealing never stacks many half-decoded mega
 /// drawings in RAM. Transient OS thread-spawn failures do not permanently poison the pool slot.
-fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+pub(crate) fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     static POOL: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<rayon::ThreadPool>>>> =
         std::sync::OnceLock::new();
     let cell = POOL.get_or_init(|| std::sync::Mutex::new(None));
@@ -4052,7 +4141,7 @@ fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
 
 /// Process-wide serialization gate for mega drawings (>= 10 MB) so concurrent MCP workers
 /// invoking `batch_catalog_rs` never decode multiple mega drawings in RAM simultaneously.
-fn mega_file_gate() -> &'static std::sync::Mutex<()> {
+pub(crate) fn mega_file_gate() -> &'static std::sync::Mutex<()> {
     static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| std::sync::Mutex::new(()))
 }
