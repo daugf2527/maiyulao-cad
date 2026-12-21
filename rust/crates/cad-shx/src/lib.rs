@@ -146,8 +146,8 @@ impl ShxFont {
                 let mut above = 8.0f64;
                 let mut below = 2.0f64;
                 let mut info_str = String::new();
-                let has_header_shape0 = native.info.is_some() || kind == ShxFontKind::Unifont;
-                if let Some(ref fi) = native.info {
+                let has_header_shape0 = native.info().is_some() || kind == ShxFontKind::Unifont;
+                if let Some(fi) = native.info() {
                     info_str = fi.name.clone();
                     if fi.above > 0 {
                         above = fi.above as f64;
@@ -158,7 +158,7 @@ impl ShxFont {
                 for g in native.glyphs() {
                     if let Ok(code16) = u16::try_from(g.code) {
                         if !g.name.is_empty() {
-                            names.insert(g.name.to_ascii_uppercase(), code16);
+                            names.insert(g.name_lossy().to_ascii_uppercase(), code16);
                         }
                     }
                 }
@@ -321,6 +321,9 @@ impl ShxFont {
         };
         let raw_strokes = if let Some(ref native) = self.native {
             let ns = native.strokes(code as u32, false).ok()?;
+            if ns.stopped.is_some() && ns.strokes.is_empty() {
+                return None;
+            }
             convert_acadrust_shx_strokes(ns, self.above)
         } else {
             let raw = self.glyphs.get(&code)?;
