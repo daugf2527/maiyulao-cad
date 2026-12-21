@@ -47,7 +47,8 @@ use crate::native_enablers_bridge::{
 };
 use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
-    compute_robust_bbox_for_doc, overview_window, render_file_with_labels_opts, RenderOutcome,
+    compute_robust_bbox_for_doc, overview_window, render_scene, RenderBackend, RenderOutcome,
+    RenderSceneOpts,
 };
 use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
 use crate::svg_labels::{export_svg_with_font, LabelsExportOutcome, SvgExportOutcome};
@@ -1770,6 +1771,7 @@ pub struct RenderRequest<'a> {
     pub tile_size: u32,
     pub format: Option<&'a str>,
     pub epsg: Option<u32>,
+    pub renderer: RenderBackend,
     pub ctx: ContextOpts<'a>,
 }
 
@@ -1933,6 +1935,7 @@ pub struct RasterRenderRequest<'a> {
     pub allow_labels_overwrite: bool,
     pub revclouds: &'a [(f64, f64, f64, f64, [u8; 3])],
     pub layers: Option<&'a [String]>,
+    pub renderer: RenderBackend,
 }
 
 pub enum RasterRenderOutput {
@@ -1989,24 +1992,25 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
         req.norm,
         false,
     )?;
-    let (outcome, labels) = render_file_with_labels_opts(
-        req.file,
-        req.out,
-        req.layout,
-        req.auto_rotate,
-        req.theme,
-        resolved_bbox,
-        req.max_px,
-        req.max_kb,
-        req.font,
-        req.ctb,
-        req.grid,
-        req.revclouds,
-        req.shx_dir,
-        req.layers,
-        req.labels_json,
-        req.allow_labels_overwrite,
-    )?;
+    let (outcome, labels) = render_scene(&RenderSceneOpts {
+        path: req.file,
+        out_path: req.out,
+        layout: req.layout,
+        auto_rotate: req.auto_rotate,
+        theme: req.theme,
+        bbox_override: resolved_bbox,
+        max_px: req.max_px,
+        max_kb: req.max_kb,
+        font_path: req.font,
+        ctb_path: req.ctb,
+        coord_grid: req.grid,
+        revcloud_boxes: req.revclouds,
+        shx_dir: req.shx_dir,
+        layers: req.layers,
+        labels_path: req.labels_json,
+        allow_labels_overwrite: req.allow_labels_overwrite,
+        renderer: req.renderer,
+    })?;
     Ok(RasterRenderOutput::Image(outcome, labels))
 }
 
@@ -3205,6 +3209,7 @@ mod tests {
             tile_size: DEFAULT_TILE_SIZE,
             format: None,
             epsg: None,
+            renderer: RenderBackend::TinySkia,
             ctx: ContextOpts::default(),
         }
     }

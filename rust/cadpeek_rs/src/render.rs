@@ -6,6 +6,7 @@
 //! `.ctb` plot-style support, SHX + CJK TTF text, dense-GIS label de-confliction,
 //! clipped vector hatches, embedded `RasterImage`s, and adaptive JPEG compression.
 
+pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
@@ -1682,18 +1683,18 @@ const MAX_GLYPH_CACHE_ENTRIES: usize = 8_192;
 const MAX_GLYPH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compute the visual pixel bounds & render single-line styled text with `fontdue`.
-/// Unified `tiny-skia` stroke dash resolver shared by `render.rs` and `tiles.rs`,
-/// honoring `$PSLTSCALE` (`paper_space_linetype_scaling`) and `$MEASUREMENT` (`measurement_metric`).
-pub(crate) fn resolve_ir_skia_dash(
+/// Unified dash-pattern resolver returning raw pixel dash lengths for both
+/// `tiny-skia` (`render.rs`/`tiles.rs`) and `vello_cpu` (`render_vello.rs`).
+pub(crate) fn resolve_ir_dash_vec(
     ir: &RichSceneIR,
     style: &StyleEntry,
     force_solid: bool,
     explicit_dash_px: Option<[f32; 2]>,
     px_scale: f64,
     stroke_w: f32,
-) -> Option<StrokeDash> {
+) -> Option<Vec<f32>> {
     if let Some([a, b]) = explicit_dash_px {
-        return StrokeDash::new(vec![a, b], 0.0);
+        return Some(vec![a, b]);
     }
     if force_solid {
         return None;
@@ -1709,7 +1710,20 @@ pub(crate) fn resolve_ir_skia_dash(
         measurement_metric: ir.measurement_metric,
         fallback_scale: 1.0,
     })
-    .and_then(|arr| StrokeDash::new(arr, 0.0))
+}
+
+/// Unified `tiny-skia` stroke dash resolver shared by `render.rs` and `tiles.rs`,
+/// honoring `$PSLTSCALE` (`paper_space_linetype_scaling`) and `$MEASUREMENT` (`measurement_metric`).
+pub(crate) fn resolve_ir_skia_dash(
+    ir: &RichSceneIR,
+    style: &StyleEntry,
+    force_solid: bool,
+    explicit_dash_px: Option<[f32; 2]>,
+    px_scale: f64,
+    stroke_w: f32,
+) -> Option<StrokeDash> {
+    resolve_ir_dash_vec(ir, style, force_solid, explicit_dash_px, px_scale, stroke_w)
+        .and_then(|arr| StrokeDash::new(arr, 0.0))
 }
 
 /// Shared RGB8 -> JPEG encoder powered by `image::codecs::jpeg::JpegEncoder` (eliminates duplicate `jpeg-encoder` crate).
@@ -2781,7 +2795,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
 }
 
 impl<'a, 'b> RasterEmitter<'a, 'b> {
-    fn new(
+    pub(crate) fn new(
         res: RenderResources<'a>,
         vp: &'a Viewport,
         pixmap: Pixmap,
@@ -2970,9 +2984,35 @@ impl<'a, 'b, P: PixelProjector> RasterEmitter<'a, 'b, P> {
 }
 
 impl RasterEmitter<'_, '_> {
-    fn emit_all(&mut self) {
+    pub(crate) fn emit_all(&mut self) {
         for prim in &self.canvas.ir.primitives {
             self.emit_primitive(prim);
+        }
+    }
+
+    /// Overlay a single TTF text run using `RasterEmitter`'s exact clip mask cache,
+    /// label de-confliction grid, halo, and zero-copy `LazyFont` glyph cache.
+    pub(crate) fn emit_ttf_text(
+        &mut self,
+        pt_data: &crate::rich_ir::PositionedTextData,
+        rgb: (u8, u8, u8),
+        clip_id: Option<u32>,
+    ) {
+        let placement = TextPlacement::from_rich(pt_data);
+        if let Some(id) = clip_id {
+            let idx = self.resolve_clip_idx(id);
+            match &self.clip_lru[idx].1 {
+                CachedClipMask::Empty => {}
+                CachedClipMask::Unclipped => {
+                    self.canvas.draw_text_styled_u(&placement, rgb, None, None);
+                }
+                CachedClipMask::Masked(m, r) => {
+                    self.canvas
+                        .draw_text_styled_u(&placement, rgb, Some(m), (!self.tile).then_some(*r));
+                }
+            }
+        } else {
+            self.canvas.draw_text_styled_u(&placement, rgb, None, None);
         }
     }
 
@@ -3130,6 +3170,10 @@ pub struct RenderOutcome {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_backend_fallback: Option<String>,
 }
 
 // tiny-skia #203: explicitly choose fast PNG compression for batch output.
@@ -3306,6 +3350,7 @@ pub struct RenderSceneOpts<'a> {
     pub layers: Option<&'a [String]>,
     pub labels_path: Option<&'a str>,
     pub allow_labels_overwrite: bool,
+    pub renderer: RenderBackend,
 }
 
 pub fn render_file_impl(
@@ -3336,6 +3381,7 @@ pub fn render_file_impl(
         layers: None,
         labels_path: None,
         allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
     })
     .map(|(outcome, _)| outcome)
 }
@@ -3371,6 +3417,7 @@ pub fn render_file_ex(
         layers: None,
         labels_path: None,
         allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
     })
     .map(|(outcome, _)| outcome)
 }
@@ -3407,6 +3454,7 @@ pub fn render_file_with_revclouds(
         layers: None,
         labels_path: None,
         allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
     })
     .map(|(outcome, _)| outcome)
 }
@@ -3444,6 +3492,7 @@ pub fn render_file_with_options(
         layers: None,
         labels_path: None,
         allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
     })
     .map(|(outcome, _)| outcome)
 }
@@ -3473,7 +3522,7 @@ fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Internal compatibility shim forwarding to [`render_scene`] for `command_dispatch`.
+/// Internal compatibility shim forwarding to [`render_scene`] for `command_dispatch` & `compiler_host`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_file_with_labels_opts(
     path_str: &str,
@@ -3510,6 +3559,7 @@ pub(crate) fn render_file_with_labels_opts(
         layers,
         labels_path,
         allow_labels_overwrite,
+        renderer: RenderBackend::TinySkia,
     })
 }
 
@@ -3665,6 +3715,7 @@ pub fn render_scene(
         layers,
         labels_path,
         allow_labels_overwrite,
+        renderer,
     } = *render_opts;
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -3786,7 +3837,8 @@ pub fn render_scene(
         &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
-    emitter.emit_all();
+    let (active_backend, backend_fallback) =
+        crate::render_vello::render_ir_with_backend(&mut emitter, renderer);
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
@@ -3921,6 +3973,8 @@ pub fn render_scene(
         font_source,
         degraded,
         degraded_reasons,
+        render_backend: Some(active_backend.to_string()),
+        render_backend_fallback: backend_fallback,
     }, labels))
 }
 
@@ -4257,6 +4311,7 @@ mod tests {
             layers: None,
             labels_path: None,
             allow_labels_overwrite: false,
+            renderer: RenderBackend::TinySkia,
         })
         .unwrap();
 

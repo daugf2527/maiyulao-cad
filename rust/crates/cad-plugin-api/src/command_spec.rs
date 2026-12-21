@@ -902,6 +902,7 @@ const RENDER_ARGS: &[ArgSpec] = &[
     flg("format", "--format", None, ArgType::String, false, None, &["png", "jpg", "jpeg", "pdf", "geojson"], "Raster output format png|jpg|jpeg (out extension is adjusted to match the encoded bytes; omitted = extension decides), split_frames output format jpg|jpeg|pdf (default jpg; pdf also writes <out>/frames_all.pdf), or tile output format png|jpg|geojson when tiles=true (default png)"),
     flg("epsg", "--epsg", None, ArgType::Integer, false, None, &[], "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)"),
     flg("gcp", "--gcp", None, ArgType::StringArray, false, None, &[], "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay"),
+    flg("renderer", "--renderer", None, ArgType::String, false, Some("\"tiny-skia\""), &["tiny-skia", "vello", "auto"], "Raster rendering backend (tiny-skia | vello | auto)"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -2186,7 +2187,8 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             );
         }
         "cad_render" => {
-            put(json!({ "type": "string" }), &["out_path", "layout"]);
+            put(json!({ "type": "string" }), &["out_path", "layout", "render_backend"]);
+            put(json!({ "type": ["string", "null"] }), &["render_backend_fallback"]);
             put(
                 json!({ "type": "integer" }),
                 &["width", "height", "total_pages", "elements_written", "tile_count"],

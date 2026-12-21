@@ -8,6 +8,7 @@
 //!    both success paths (`inspect`, `render` raster/PDF/SVG, `query`, `measure`) and invalid-input
 //!    fail-closed error codes (`INVALID_ARGS`, `INVALID_BBOX`).
 
+use _rust_core::render::RenderBackend;
 use _rust_core::command_dispatch::{
     validate_audit_line_faces, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
     LoopsRequest, MatchSymbolRequest, MeasureFlagSpec, PdfRenderRequest, QueryFlagSpec,
@@ -224,6 +225,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         tile_size: DEFAULT_TILE_SIZE,
         format: None,
         epsg: None,
+        renderer: RenderBackend::TinySkia,
         ctx: ContextOpts::default(),
     };
 
@@ -289,6 +291,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         allow_labels_overwrite: false,
         revclouds: &[],
         layers: None,
+        renderer: RenderBackend::TinySkia,
     };
     assert!(bad_raster.validate().is_err());
 

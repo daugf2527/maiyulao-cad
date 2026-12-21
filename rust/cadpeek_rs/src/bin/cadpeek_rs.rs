@@ -39,7 +39,7 @@ use _rust_core::command_dispatch::{
 use _rust_core::error_classify::CadError;
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
-use _rust_core::render::{load_font_bytes, render_file_ex, RenderOutcome};
+use _rust_core::render::{load_font_bytes, render_file_ex, RenderBackend, RenderOutcome};
 use _rust_core::scene_ir::{
     clear_scene_cache, extract_closed_loops_rs_with_all_opts,
     query_layouts_paged, QueryPage,
@@ -653,6 +653,9 @@ struct RenderArgs {
     /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
+    /// Raster backend: tiny-skia (default) | vello | auto
+    #[arg(long, default_value = "tiny-skia")]
+    renderer: String,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
     #[arg(long)]
     context: Option<String>,
@@ -4249,10 +4252,14 @@ fn run() -> Result<(), CadError> {
                 format,
                 epsg,
                 gcp,
+                renderer,
                 context,
                 save_context,
                 json,
             } = *boxed;
+            let renderer_backend = renderer
+                .parse::<RenderBackend>()
+                .map_err(CadError::invalid_args)?;
             let bbox_parsed = bbox.as_deref().map(parse_bbox4).transpose()?;
             let norm_parsed = norm.as_deref().map(parse_bbox4).transpose()?;
             let layers = parse_csv_list(&layer);
@@ -4289,6 +4296,7 @@ fn run() -> Result<(), CadError> {
                 tile_size,
                 format: format.as_deref(),
                 epsg,
+                renderer: renderer_backend,
                 ctx: ContextOpts {
                     context: context.as_deref(),
                     save_context,
@@ -4418,6 +4426,7 @@ fn run() -> Result<(), CadError> {
                             allow_labels_overwrite: false,
                             revclouds: &[],
                             layers: layers_opt,
+                            renderer: renderer_backend,
                         },
                         json,
                         v7_ctx,
@@ -4505,6 +4514,7 @@ fn run() -> Result<(), CadError> {
                             allow_labels_overwrite: false,
                             revclouds: &[],
                             layers: layers_opt,
+                            renderer: renderer_backend,
                         },
                         json,
                         v7_ctx,
@@ -4595,6 +4605,7 @@ fn run() -> Result<(), CadError> {
                     allow_labels_overwrite: false,
                     revclouds: &[],
                     layers: None,
+                    renderer: RenderBackend::TinySkia,
                 },
                 json,
                 None,

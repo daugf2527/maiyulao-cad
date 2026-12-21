@@ -44,6 +44,7 @@ pub(crate) mod pdf_ingest;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
 pub mod render;
+pub mod render_vello;
 pub mod response_envelope;
 pub mod rich_ir;
 pub use cad_runtime::rule_pack_ctx;

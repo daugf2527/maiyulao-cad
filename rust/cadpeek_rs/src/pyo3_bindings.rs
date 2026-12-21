@@ -256,6 +256,7 @@ fn render_file(
                 layers: None,
                 labels_path: None,
                 allow_labels_overwrite: false,
+                renderer: render::RenderBackend::TinySkia,
             })
             .map(|(outcome, _)| outcome)
         }));

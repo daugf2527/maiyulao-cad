@@ -2945,6 +2945,13 @@ fn run_cad_crop_with_out(
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
+    let renderer = match opt_str(args, "renderer") {
+        Some(raw) => raw
+            .parse::<crate::render::RenderBackend>()
+            .map_err(CadError::invalid_args)?,
+        None => crate::render::RenderBackend::TinySkia,
+    };
+
     match command_dispatch::execute_raster_render(&RasterRenderRequest {
         file,
         out,
@@ -2965,6 +2972,7 @@ fn run_cad_crop_with_out(
         allow_labels_overwrite: overwrite,
         revclouds: &revclouds,
         layers: layers_opt,
+        renderer,
     })? {
         RasterRenderOutput::SplitFrames(res) => {
             let val = serde_json::to_value(&res)
@@ -3071,6 +3079,12 @@ fn tool_cad_render(
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
+    let renderer = match opt_str(args, "renderer") {
+        Some(raw) => raw
+            .parse::<crate::render::RenderBackend>()
+            .map_err(CadError::invalid_args)?,
+        None => crate::render::RenderBackend::TinySkia,
+    };
     let context_arg = rule_pack_ctx::extract_mcp_context_arg(args)?;
     let render_req = RenderRequest {
         file,
@@ -3115,6 +3129,7 @@ fn tool_cad_render(
             .get("epsg")
             .and_then(|v| v.as_u64())
             .and_then(|n| u32::try_from(n).ok()),
+        renderer,
         ctx: ContextOpts {
             context: context_arg.as_deref(),
             save_context: opt_bool(args, "save_context", false),
