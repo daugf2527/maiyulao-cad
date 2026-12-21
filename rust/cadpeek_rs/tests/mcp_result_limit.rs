@@ -547,7 +547,7 @@ impl LiveSession {
     fn start(env: &[(&str, &str)]) -> Self {
         // 输出写进各用例自己的临时目录，与 MCP 输出沙箱无关，故放开外部输出
         let mut child = hermetic_cmd()
-            .args(["mcp", "--allow-external-output"])
+            .args(["mcp", "--profile", "core", "--allow-external-output"])
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

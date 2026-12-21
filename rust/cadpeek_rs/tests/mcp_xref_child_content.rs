@@ -70,25 +70,27 @@ fn r12_header() -> String {
 /// 4 条 LINE 围成的 0..side 正方形
 fn r12_square(side: &str) -> String {
     let corners = [["0", "0"], [side, "0"], [side, side], ["0", side]];
-    let mut text = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut text = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for i in 0..4 {
         let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % 4]);
-        text += &dxf(&["0", "LINE", "8", "0", "10", x0, "20", y0, "30", "0", "11", x1, "21", y1, "31", "0"]);
+        text.push_str(&dxf(&["0", "LINE", "8", "0", "10", x0, "20", y0, "30", "0", "11", x1, "21", y1, "31", "0"]));
     }
-    text + &dxf(&["0", "ENDSEC", "0", "EOF"])
+    text + dxf(&["0", "ENDSEC", "0", "EOF"]).as_str()
 }
 
 /// 在 dir 写入 host.dxf（外参块 CHILD -> child.dxf，原点插入一次）与 child.dxf（0..10 正方形），返回二者路径
 fn write_closure(dir: &Path) -> (PathBuf, PathBuf) {
     let host = r12_header()
-        + &dxf(&[
+        + dxf(&[
             "0", "SECTION", "2", "BLOCKS", "0", "BLOCK", "8", "0", "2", "CHILD", "70", "4", "10", "0.0", "20",
             "0.0", "30", "0.0", "3", "CHILD", "1", "child.dxf", "0", "ENDBLK", "8", "0", "0", "ENDSEC",
         ])
-        + &dxf(&[
+        .as_str()
+        + dxf(&[
             "0", "SECTION", "2", "ENTITIES", "0", "INSERT", "8", "0", "2", "CHILD", "10", "0.0", "20", "0.0", "30",
             "0.0", "0", "ENDSEC", "0", "EOF",
-        ]);
+        ])
+        .as_str();
     let (host_path, child_path) = (dir.join("host.dxf"), dir.join("child.dxf"));
     std::fs::write(&host_path, host).expect("write host.dxf");
     std::fs::write(&child_path, r12_square("10")).expect("write child.dxf");

@@ -11,9 +11,12 @@ pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
 pub(crate) use cad_runtime::memory_budget;
 pub mod cad_protocol;
+pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
 #[cfg(feature = "cli")]
 pub mod cli_schema;
+#[cfg(feature = "agent-compiler")]
+pub mod compiler_host;
 pub use cad_render_assets::ctb;
 pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
@@ -104,6 +107,49 @@ pub mod scene_ir {
     ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
         crate::ensure_domain_hooks_registered();
         cad_scene_ir::scene_ir::load_or_build_scene_with_rotate(path_str, layout, auto_rotate)
+    }
+
+    pub fn load_scene_with_hidden_layers(
+        path_str: &str,
+        layout: &str,
+        auto_rotate: bool,
+        include_hidden_layers: bool,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_scene_with_hidden_layers(
+            path_str,
+            layout,
+            auto_rotate,
+            include_hidden_layers,
+        )
+    }
+
+    pub fn build_normalized_scene_with_hidden_layers(
+        doc: &acadrust::CadDocument,
+        parent_path: Option<&std::path::Path>,
+        layout_arg: &str,
+        auto_rotate: bool,
+        shx_dirs: &[std::path::PathBuf],
+        include_hidden_layers: bool,
+    ) -> Result<cad_scene_ir::scene_ir::NormalizedScene, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::build_normalized_scene_with_hidden_layers(
+            doc,
+            parent_path,
+            layout_arg,
+            auto_rotate,
+            shx_dirs,
+            include_hidden_layers,
+        )
+    }
+
+    pub fn hidden_layer_summary_for_file(
+        path_str: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<cad_scene_ir::scene_ir::HiddenLayerSummary, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::hidden_layer_summary_for_file(path_str, layout, auto_rotate)
     }
 
     pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {

@@ -1091,6 +1091,7 @@ fn test_scene_cache_byte_budget_lru_eviction() {
                 layout: "Model".to_string(),
                 auto_rotate: true,
                 policy: crate::fidelity_ext::XrefSandboxPolicy::Disabled,
+                include_hidden_layers: false,
             },
             version: FileVersion::sample(42),
             dependencies: std::sync::Arc::default(),

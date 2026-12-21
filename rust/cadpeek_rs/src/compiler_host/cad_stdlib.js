@@ -1,0 +1,836 @@
+// Embedded CAD Compiler Standard Library (`globalThis.cad` & `import * as cad from "cad"`).
+// Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
+const __native = require("__cad_native");
+
+class CoachError {
+  constructor(code, message, detail) {
+    this.name = "CoachError";
+    this.code = code || "COACH_ERROR";
+    this.message = message || "CAD coach error";
+    if (detail !== undefined) {
+      this.detail = detail;
+    }
+  }
+}
+
+function __isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function __checkPt(pt, label) {
+  if (!Array.isArray(pt) || pt.length < 2 || !__isFiniteNum(pt[0]) || !__isFiniteNum(pt[1])) {
+    throw new CoachError("COACH_INVALID_POINT", label + " must be a finite [x, y] pair", {
+      actual: pt,
+      expected: "[finite number, finite number]",
+      how_to_fix: "Pass finite numeric coordinates, e.g. [0, 0].",
+    });
+  }
+  return [pt[0], pt[1]];
+}
+
+function __checkPos(v, label) {
+  if (!__isFiniteNum(v) || v <= 0) {
+    throw new CoachError("COACH_INVALID_DIMENSION", label + " must be a positive finite number", {
+      actual: v,
+      expected: "> 0",
+      how_to_fix: "Provide a strictly positive finite value for " + label + ".",
+    });
+  }
+  return v;
+}
+
+function polarPoints(count, radius, opts) {
+  const o = opts || {};
+  const n = Math.floor(count);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new CoachError("COACH_INVALID_COUNT", "polarArray count must be a positive integer", {
+      actual: count,
+      expected: "integer >= 1",
+    });
+  }
+  __checkPos(radius, "radius");
+  const center = o.center ? __checkPt(o.center, "center") : [0, 0];
+  const startDeg = __isFiniteNum(o.startDeg) ? o.startDeg : 0;
+  const stepDeg = __isFiniteNum(o.stepDeg) ? o.stepDeg : 360 / n;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const angleDeg = startDeg + i * stepDeg;
+    const rad = (angleDeg * Math.PI) / 180;
+    const x = center[0] + radius * Math.cos(rad);
+    const y = center[1] + radius * Math.sin(rad);
+    pts.push({ index: i, x: x, y: y, angleDeg: angleDeg });
+  }
+  return pts;
+}
+
+function axisGrid(opts) {
+  const o = opts || {};
+  const origin = o.origin ? __checkPt(o.origin, "origin") : [0, 0];
+  const xSpans = Array.isArray(o.xSpans) ? o.xSpans : [];
+  const ySpans = Array.isArray(o.ySpans) ? o.ySpans : [];
+  const overhang = __isFiniteNum(o.overhang) ? o.overhang : 0;
+  const xs = [origin[0]];
+  for (let i = 0; i < xSpans.length; i++) {
+    __checkPos(xSpans[i], "xSpans[" + i + "]");
+    xs.push(xs[xs.length - 1] + xSpans[i]);
+  }
+  const ys = [origin[1]];
+  for (let j = 0; j < ySpans.length; j++) {
+    __checkPos(ySpans[j], "ySpans[" + j + "]");
+    ys.push(ys[ys.length - 1] + ySpans[j]);
+  }
+  const intersections = [];
+  for (let j = 0; j < ys.length; j++) {
+    for (let i = 0; i < xs.length; i++) {
+      intersections.push([xs[i], ys[j]]);
+    }
+  }
+  const minX = xs[0];
+  const maxX = xs[xs.length - 1];
+  const minY = ys[0];
+  const maxY = ys[ys.length - 1];
+  return {
+    xs: xs,
+    ys: ys,
+    intersections: intersections,
+    spansX: xSpans.slice(),
+    spansY: ySpans.slice(),
+    drawAxes: function (doc, drawOpts) {
+      const dOpts = drawOpts || {};
+      const layer = dOpts.layer || "AXIS";
+      const ov = __isFiniteNum(dOpts.overhang) ? dOpts.overhang : overhang;
+      for (let i = 0; i < xs.length; i++) {
+        doc.line(xs[i], minY - ov, xs[i], maxY + ov, { layer: layer });
+      }
+      for (let j = 0; j < ys.length; j++) {
+        doc.line(minX - ov, ys[j], maxX + ov, ys[j], { layer: layer });
+      }
+      return doc;
+    },
+    drawDimensions: function (doc, dimOpts) {
+      const dOpts = dimOpts || {};
+      const layer = dOpts.layer || "DIM";
+      const offset = __isFiniteNum(dOpts.offset) ? dOpts.offset : 600;
+      const xOff = __isFiniteNum(dOpts.xOffset) ? dOpts.xOffset : -Math.abs(offset);
+      const yOff = __isFiniteNum(dOpts.yOffset) ? dOpts.yOffset : -Math.abs(offset);
+      for (let i = 0; i + 1 < xs.length; i++) {
+        doc.linearDim([xs[i], minY], [xs[i + 1], minY], {
+          layer: layer,
+          axis: "x",
+          offset: xOff,
+        });
+      }
+      for (let j = 0; j + 1 < ys.length; j++) {
+        doc.linearDim([minX, ys[j]], [minX, ys[j + 1]], {
+          layer: layer,
+          axis: "y",
+          offset: yOff,
+        });
+      }
+      return doc;
+    },
+  };
+}
+
+function __offsetPolygonPoints(rawPts, delta, closed) {
+  const pts = rawPts.map(function (p, idx) {
+    return __checkPt(p, "points[" + idx + "]");
+  });
+  const n = pts.length;
+  if (n < 2) {
+    throw new CoachError("COACH_INVALID_POLYLINE", "offsetPolyline requires at least 2 points", {
+      actual: n,
+      expected: ">= 2",
+    });
+  }
+  if (!__isFiniteNum(delta)) {
+    throw new CoachError("COACH_INVALID_OFFSET", "offset delta must be finite", { actual: delta });
+  }
+  if (delta === 0) {
+    return pts.slice();
+  }
+  let signedArea2 = 0;
+  if (closed && n >= 3) {
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      signedArea2 += a[0] * b[1] - b[0] * a[1];
+    }
+  }
+  // Outward normal for CCW polygon is (dy, -dx)/len; for CW polygon is (-dy, dx)/len.
+  const sign = signedArea2 < 0 ? -1 : 1;
+  const edgeNormal = function (a, b) {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len <= 1e-12) return [0, 0];
+    return [(sign * dy) / len, (-sign * dx) / len];
+  };
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const prevIdx = i === 0 ? (closed ? n - 1 : 0) : i - 1;
+    const nextIdx = i === n - 1 ? (closed ? 0 : n - 1) : i + 1;
+    if (!closed && i === 0) {
+      const nr = edgeNormal(pts[0], pts[1]);
+      out.push([pts[0][0] + nr[0] * delta, pts[0][1] + nr[1] * delta]);
+      continue;
+    }
+    if (!closed && i === n - 1) {
+      const nr = edgeNormal(pts[n - 2], pts[n - 1]);
+      out.push([pts[n - 1][0] + nr[0] * delta, pts[n - 1][1] + nr[1] * delta]);
+      continue;
+    }
+    const a = pts[prevIdx];
+    const b = pts[i];
+    const c = pts[nextIdx];
+    const n1 = edgeNormal(a, b);
+    const n2 = edgeNormal(b, c);
+    const p1 = [a[0] + n1[0] * delta, a[1] + n1[1] * delta];
+    const d1 = [b[0] - a[0], b[1] - a[1]];
+    const p2 = [b[0] + n2[0] * delta, b[1] + n2[1] * delta];
+    const d2 = [c[0] - b[0], c[1] - b[1]];
+    const cross = d1[0] * d2[1] - d1[1] * d2[0];
+    if (Math.abs(cross) > 1e-9) {
+      const t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / cross;
+      out.push([p1[0] + t * d1[0], p1[1] + t * d1[1]]);
+    } else {
+      const bx = n1[0] + n2[0];
+      const by = n1[1] + n2[1];
+      const bl = Math.hypot(bx, by) || 1;
+      out.push([b[0] + (bx / bl) * delta, b[1] + (by / bl) * delta]);
+    }
+  }
+  return out;
+}
+
+class Drawing {
+  constructor(opts) {
+    const o = opts || {};
+    this.units = o.units || "mm";
+    this._layers = {};
+    this._layerOrder = [];
+    this._blocks = [];
+    this._entities = [];
+    this._operations = [];
+    this._dimensionStyles = [];
+    this._textStyles = [];
+    this._layouts = [];
+  }
+
+  _ensureLayer(name) {
+    if (!name || name === "0") return;
+    if (!this._layers[name]) {
+      this._layers[name] = { name: name, color: 7 };
+      this._layerOrder.push(name);
+    }
+  }
+
+  _applyCommon(ent, opts) {
+    if (!opts) return ent;
+    if (opts.layer) {
+      this._ensureLayer(opts.layer);
+      ent.layer = opts.layer;
+    }
+    if (__isFiniteNum(opts.color)) ent.color = opts.color;
+    if (opts.linetype) ent.linetype = opts.linetype;
+    if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
+    if (opts.id) ent.id = opts.id;
+    return ent;
+  }
+
+  layer(name, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string", {
+        actual: name,
+      });
+    }
+    const o = opts || {};
+    const spec = this._layers[name] || { name: name, color: 7 };
+    if (__isFiniteNum(o.color)) spec.color = o.color;
+    if (o.linetype) spec.linetype = o.linetype;
+    if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+    if (typeof o.plot === "boolean") spec.plot = o.plot;
+    if (!this._layers[name]) {
+      this._layerOrder.push(name);
+    }
+    this._layers[name] = spec;
+    return this;
+  }
+
+  line(x1, y1, x2, y2, opts) {
+    let fromPt;
+    let toPt;
+    let o;
+    if (Array.isArray(x1)) {
+      fromPt = __checkPt(x1, "line.from");
+      toPt = __checkPt(y1, "line.to");
+      o = x2;
+    } else if (x1 && typeof x1 === "object") {
+      fromPt = __checkPt(x1.from, "line.from");
+      toPt = __checkPt(x1.to, "line.to");
+      o = x1;
+    } else {
+      fromPt = __checkPt([x1, y1], "line.from");
+      toPt = __checkPt([x2, y2], "line.to");
+      o = opts;
+    }
+    this._entities.push(this._applyCommon({ type: "line", from: fromPt, to: toPt }, o));
+    return this;
+  }
+
+  circle(cx, cy, r, opts) {
+    let center;
+    let radius;
+    let o;
+    if (Array.isArray(cx)) {
+      center = __checkPt(cx, "circle.center");
+      radius = __checkPos(cy, "circle.radius");
+      o = r;
+    } else if (cx && typeof cx === "object") {
+      center = __checkPt(cx.center, "circle.center");
+      radius = __checkPos(cx.radius, "circle.radius");
+      o = cx;
+    } else {
+      center = __checkPt([cx, cy], "circle.center");
+      radius = __checkPos(r, "circle.radius");
+      o = opts;
+    }
+    this._entities.push(this._applyCommon({ type: "circle", center: center, radius: radius }, o));
+    return this;
+  }
+
+  arc(cx, cy, r, startDeg, endDeg, opts) {
+    let center;
+    let radius;
+    let sDeg;
+    let eDeg;
+    let o;
+    if (Array.isArray(cx)) {
+      center = __checkPt(cx, "arc.center");
+      radius = __checkPos(cy, "arc.radius");
+      sDeg = r;
+      eDeg = startDeg;
+      o = endDeg;
+    } else {
+      center = __checkPt([cx, cy], "arc.center");
+      radius = __checkPos(r, "arc.radius");
+      sDeg = startDeg;
+      eDeg = endDeg;
+      o = opts;
+    }
+    if (!__isFiniteNum(sDeg) || !__isFiniteNum(eDeg)) {
+      throw new CoachError("COACH_INVALID_ARC", "arc startDeg and endDeg must be finite numbers");
+    }
+    this._entities.push(
+      this._applyCommon(
+        { type: "arc", center: center, radius: radius, start_deg: sDeg, end_deg: eDeg },
+        o
+      )
+    );
+    return this;
+  }
+
+  rect(x, y, w, h, opts) {
+    __checkPt([x, y], "rect origin");
+    __checkPos(w, "rect width");
+    __checkPos(h, "rect height");
+    const pts = [
+      [x, y],
+      [x + w, y],
+      [x + w, y + h],
+      [x, y + h],
+    ];
+    return this.polyline(pts, Object.assign({}, opts || {}, { closed: true }));
+  }
+
+  centeredRect(cx, cy, w, h, opts) {
+    __checkPt([cx, cy], "centeredRect center");
+    __checkPos(w, "centeredRect width");
+    __checkPos(h, "centeredRect height");
+    return this.rect(cx - w / 2, cy - h / 2, w, h, opts);
+  }
+
+  offsetRect(x, y, w, h, delta, opts) {
+    __checkPt([x, y], "offsetRect origin");
+    __checkPos(w, "offsetRect width");
+    __checkPos(h, "offsetRect height");
+    if (!__isFiniteNum(delta)) {
+      throw new CoachError("COACH_INVALID_OFFSET", "offsetRect delta must be finite");
+    }
+    const nw = w + 2 * delta;
+    const nh = h + 2 * delta;
+    if (nw <= 0 || nh <= 0) {
+      throw new CoachError(
+        "COACH_DEGENERATE_OFFSET",
+        "offsetRect collapsed to non-positive dimensions",
+        { actual: [nw, nh], expected: "[>0, >0]" }
+      );
+    }
+    return this.rect(x - delta, y - delta, nw, nh, opts);
+  }
+
+  polyline(points, opts) {
+    const o = opts || {};
+    if (!Array.isArray(points) || points.length < 2) {
+      throw new CoachError("COACH_INVALID_POLYLINE", "polyline requires at least 2 points", {
+        actual: points ? points.length : 0,
+        expected: ">= 2",
+      });
+    }
+    const clean = points.map(function (p, i) {
+      return __checkPt(p, "polyline.points[" + i + "]");
+    });
+    const ent = { type: "polyline", points: clean, closed: !!o.closed };
+    if (Array.isArray(o.bulges)) ent.bulges = o.bulges;
+    this._entities.push(this._applyCommon(ent, o));
+    return this;
+  }
+
+  offsetPolyline(points, delta, opts) {
+    const o = opts || {};
+    const closed = o.closed !== undefined ? !!o.closed : true;
+    const offsetPts = __offsetPolygonPoints(points, delta, closed);
+    return this.polyline(offsetPts, Object.assign({}, o, { closed: closed }));
+  }
+
+  text(x, y, value, opts) {
+    let at;
+    let val;
+    let o;
+    if (Array.isArray(x)) {
+      at = __checkPt(x, "text.at");
+      val = String(y);
+      o = value || {};
+    } else {
+      at = __checkPt([x, y], "text.at");
+      val = String(value);
+      o = opts || {};
+    }
+    const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
+    const ent = {
+      type: "text",
+      at: at,
+      value: val,
+      height: height,
+      rotation_deg: __isFiniteNum(o.rotation_deg)
+        ? o.rotation_deg
+        : __isFiniteNum(o.rotation)
+          ? o.rotation
+          : 0,
+    };
+    if (o.justify || o.align) ent.justify = o.justify || o.align;
+    this._entities.push(this._applyCommon(ent, o));
+    return this;
+  }
+
+  mtext(x, y, value, opts) {
+    let at;
+    let val;
+    let o;
+    if (Array.isArray(x)) {
+      at = __checkPt(x, "mtext.at");
+      val = String(y);
+      o = value || {};
+    } else {
+      at = __checkPt([x, y], "mtext.at");
+      val = String(value);
+      o = opts || {};
+    }
+    const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
+    const width = __isFiniteNum(o.width) && o.width >= 0 ? o.width : 0;
+    const ent = {
+      type: "mtext",
+      at: at,
+      value: val,
+      height: height,
+      width: width,
+      rotation_deg: __isFiniteNum(o.rotation_deg)
+        ? o.rotation_deg
+        : __isFiniteNum(o.rotation)
+          ? o.rotation
+          : 0,
+    };
+    this._entities.push(this._applyCommon(ent, o));
+    return this;
+  }
+
+  linearDim(p1, p2, optsOrX2, y2, opts) {
+    let fromPt;
+    let toPt;
+    let o;
+    if (Array.isArray(p1)) {
+      fromPt = __checkPt(p1, "linearDim.from");
+      toPt = __checkPt(p2, "linearDim.to");
+      o = optsOrX2 || {};
+    } else {
+      fromPt = __checkPt([p1, p2], "linearDim.from");
+      toPt = __checkPt([optsOrX2, y2], "linearDim.to");
+      o = opts || {};
+    }
+    const dx = Math.abs(toPt[0] - fromPt[0]);
+    const dy = Math.abs(toPt[1] - fromPt[1]);
+    if (dx <= 1e-12 && dy <= 1e-12) {
+      throw new CoachError("COACH_COINCIDENT_DIM", "linearDim endpoints must not coincide", {
+        actual: [fromPt, toPt],
+      });
+    }
+    const offset = __isFiniteNum(o.offset) ? o.offset : 300;
+    const ent = {
+      type: "dimension",
+      from: fromPt,
+      to: toPt,
+      offset: offset,
+    };
+    if (o.axis === "x" || o.axis === "y") {
+      ent.mode = "linear";
+      ent.axis = o.axis;
+    } else if (o.mode) {
+      ent.mode = o.mode;
+    } else if (dy <= 1e-9) {
+      ent.mode = "linear";
+      ent.axis = "x";
+    } else if (dx <= 1e-9) {
+      ent.mode = "linear";
+      ent.axis = "y";
+    } else {
+      ent.mode = "aligned";
+    }
+    if (o.text !== undefined && o.text !== null) ent.text_override = String(o.text);
+    if (o.text_override !== undefined && o.text_override !== null) {
+      ent.text_override = String(o.text_override);
+    }
+    if (o.style) ent.style = o.style;
+    if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
+    this._entities.push(this._applyCommon(ent, o));
+    return this;
+  }
+
+  block(name, builderOrEntities, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
+    }
+    const o = opts || {};
+    let ents;
+    if (typeof builderOrEntities === "function") {
+      const sub = new Drawing({ units: this.units });
+      builderOrEntities(sub);
+      ents = sub._entities;
+      for (let i = 0; i < sub._layerOrder.length; i++) {
+        this._ensureLayer(sub._layerOrder[i]);
+      }
+    } else if (Array.isArray(builderOrEntities)) {
+      ents = builderOrEntities;
+    } else {
+      throw new CoachError(
+        "COACH_INVALID_BLOCK",
+        "block second argument must be a builder function or entity array"
+      );
+    }
+    const blk = { name: name, entities: ents };
+    if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
+    this._blocks.push(blk);
+    return this;
+  }
+
+  insert(blockName, x, y, opts) {
+    let at;
+    let o;
+    if (Array.isArray(x)) {
+      at = __checkPt(x, "insert.at");
+      o = y || {};
+    } else {
+      at = __checkPt([x, y], "insert.at");
+      o = opts || {};
+    }
+    const ent = {
+      type: "insert",
+      block: blockName,
+      at: at,
+      rotation_deg: __isFiniteNum(o.rotation_deg)
+        ? o.rotation_deg
+        : __isFiniteNum(o.rotation)
+          ? o.rotation
+          : 0,
+    };
+    if (__isFiniteNum(o.scale)) ent.scale = o.scale;
+    if (__isFiniteNum(o.scale_x)) ent.scale_x = o.scale_x;
+    if (__isFiniteNum(o.scale_y)) ent.scale_y = o.scale_y;
+    const attrs = o.attrs || o.attributes;
+    if (attrs && typeof attrs === "object") ent.attributes = attrs;
+    this._entities.push(this._applyCommon(ent, o));
+    return this;
+  }
+
+  polarArray(count, radius, cb, opts) {
+    const pts = polarPoints(count, radius, opts);
+    if (typeof cb === "function") {
+      for (let i = 0; i < pts.length; i++) {
+        cb(pts[i].index, pts[i].x, pts[i].y, pts[i].angleDeg);
+      }
+    }
+    return pts;
+  }
+
+  axisGrid(opts) {
+    return axisGrid(opts);
+  }
+
+  raw(specEntity) {
+    if (!specEntity || typeof specEntity !== "object") {
+      throw new CoachError("COACH_INVALID_ENTITY", "raw() expects an entity spec object");
+    }
+    if (specEntity.layer) this._ensureLayer(specEntity.layer);
+    this._entities.push(specEntity);
+    return this;
+  }
+
+  toSpec() {
+    const layersMap = this._layers;
+    const layers = this._layerOrder.map(function (name) {
+      return layersMap[name];
+    });
+    const spec = {
+      units: this.units,
+      layers: layers,
+      entities: this._entities,
+    };
+    if (this._blocks.length > 0) spec.blocks = this._blocks;
+    if (this._operations.length > 0) spec.operations = this._operations;
+    if (this._dimensionStyles.length > 0) spec.dimension_styles = this._dimensionStyles;
+    if (this._textStyles.length > 0) spec.text_styles = this._textStyles;
+    if (this._layouts.length > 0) spec.layouts = this._layouts;
+    return spec;
+  }
+
+  save(outPath, opts) {
+    return __native.compileDrawing(this.toSpec(), outPath, opts || {});
+  }
+}
+
+function __normalizeTarget(item) {
+  if (typeof item === "string") {
+    return { handle_hex: item };
+  }
+  if (item && typeof item === "object") {
+    const h = item.handle_hex || item.handle;
+    if (typeof h === "string" && h.length > 0) {
+      const out = { handle_hex: h };
+      if (typeof item.type === "string") out.etype = item.type;
+      if (typeof item.etype === "string") out.etype = item.etype;
+      if (typeof item.block === "string") out.block = item.block;
+      if (typeof item.block_name === "string") out.block = item.block_name;
+      return out;
+    }
+  }
+  throw new CoachError("COACH_INVALID_TARGET", "Edit target must be a handle string or entity object", {
+    actual: item,
+  });
+}
+
+function __normalizeTargets(targets) {
+  const list = Array.isArray(targets) ? targets : [targets];
+  return list.map(__normalizeTarget);
+}
+
+class EditTransaction {
+  constructor(path, snapshotVersion) {
+    this._path = path;
+    this._snapshotVersion = snapshotVersion;
+    this._ops = [];
+    this._protect = null;
+  }
+
+  move(targets, dx, dy) {
+    if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
+      throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
+    }
+    const items = __normalizeTargets(targets);
+    for (let i = 0; i < items.length; i++) {
+      const op = { op: "move", handle_hex: items[i].handle_hex, delta: [dx, dy] };
+      if (items[i].etype) op.etype = items[i].etype;
+      if (items[i].block) op.block = items[i].block;
+      this._ops.push(op);
+    }
+    return this;
+  }
+
+  rotate(targets, cx, cy, angleDeg) {
+    __checkPt([cx, cy], "rotate center");
+    if (!__isFiniteNum(angleDeg)) {
+      throw new CoachError("COACH_INVALID_ANGLE", "rotate angleDeg must be finite");
+    }
+    const items = __normalizeTargets(targets);
+    for (let i = 0; i < items.length; i++) {
+      const op = {
+        op: "rotate",
+        handle_hex: items[i].handle_hex,
+        center: [cx, cy],
+        angle_deg: angleDeg,
+      };
+      if (items[i].etype) op.etype = items[i].etype;
+      if (items[i].block) op.block = items[i].block;
+      this._ops.push(op);
+    }
+    return this;
+  }
+
+  scale(targets, cx, cy, factor) {
+    __checkPt([cx, cy], "scale center");
+    __checkPos(factor, "scale factor");
+    const items = __normalizeTargets(targets);
+    for (let i = 0; i < items.length; i++) {
+      const op = {
+        op: "scale",
+        handle_hex: items[i].handle_hex,
+        center: [cx, cy],
+        factor: factor,
+      };
+      if (items[i].etype) op.etype = items[i].etype;
+      if (items[i].block) op.block = items[i].block;
+      this._ops.push(op);
+    }
+    return this;
+  }
+
+  delete(targets) {
+    const items = __normalizeTargets(targets);
+    for (let i = 0; i < items.length; i++) {
+      const op = { op: "delete", handle_hex: items[i].handle_hex };
+      if (items[i].etype) op.etype = items[i].etype;
+      if (items[i].block) op.block = items[i].block;
+      this._ops.push(op);
+    }
+    return this;
+  }
+
+  set(target, patch) {
+    const item = __normalizeTarget(target);
+    const p = patch || {};
+    const op = { op: "set", handle_hex: item.handle_hex };
+    const keys = Object.keys(p);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "attrs") op.attributes = p[k];
+      else if (k === "text") op.value = p[k];
+      else op[k] = p[k];
+    }
+    this._ops.push(op);
+    return this;
+  }
+
+  protect(opts) {
+    const o = opts || {};
+    if (!this._protect) {
+      this._protect = { layers: [], handles: [] };
+    }
+    if (Array.isArray(o.layers)) {
+      for (let i = 0; i < o.layers.length; i++) this._protect.layers.push(String(o.layers[i]));
+    }
+    if (Array.isArray(o.handles)) {
+      for (let i = 0; i < o.handles.length; i++) this._protect.handles.push(String(o.handles[i]));
+    }
+    if (__isFiniteNum(o.tol)) this._protect.tol = o.tol;
+    return this;
+  }
+
+  commit(outPath) {
+    const tx = {
+      snapshot_version: this._snapshotVersion,
+      operations: this._ops,
+    };
+    return __native.commitEdit(this._path, tx, outPath, this._protect);
+  }
+}
+
+class DrawingDoc {
+  constructor(nativeHandle) {
+    this._h = nativeHandle;
+    this.path = nativeHandle.path;
+    this.layout = nativeHandle.layout;
+  }
+  summary() { return this._h.summary(); }
+  hiddenLayers() { return this._h.hiddenLayers(); }
+  snapshotVersion() { return this._h.snapshotVersion(); }
+  entities(opts) { return this._h.entities(opts || {}); }
+  rawEntities(opts) { return this._h.rawEntities(opts || {}); }
+  texts(opts) { return this._h.texts(opts || {}); }
+  dimensions(opts) { return this._h.dimensions(opts || {}); }
+  inserts(opts) { return this._h.inserts(opts || {}); }
+  loops(opts) { return this._h.loops(opts || {}); }
+  pointInLoop(x, y, opts) { return this._h.pointInLoop(x, y, opts || {}); }
+  segments(opts) { return this._h.segments(opts || {}); }
+  duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
+  decompile(opts) { return this._h.decompile(opts || {}); }
+  beginEdit() { return new EditTransaction(this.path, this.snapshotVersion()); }
+  inspect(opts) { return this._h.inspect(opts || {}); }
+  query(opts) { return this._h.query(opts || {}); }
+  measure(opts) { return this._h.measure(opts || {}); }
+  audit(opts) { return this._h.audit(opts || {}); }
+  render(out, opts) { return this._h.render(out, opts || {}); }
+  note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
+}
+
+function coachAssert(condition, message, detail) {
+  if (!condition) {
+    throw new CoachError(
+      "COACH_ASSERTION_FAILED",
+      message || "Geometric assertion failed",
+      detail
+    );
+  }
+}
+
+function checkAll(checks) {
+  if (!Array.isArray(checks)) {
+    throw new CoachError("COACH_INVALID_CHECKS", "checkAll expects an array of check functions");
+  }
+  const violations = [];
+  for (let i = 0; i < checks.length; i++) {
+    try {
+      checks[i]();
+    } catch (err) {
+      violations.push({
+        index: i,
+        code: err && err.code ? err.code : "ASSERTION_ERROR",
+        message: err && err.message ? err.message : String(err),
+        detail: err && err.detail !== undefined ? err.detail : undefined,
+      });
+    }
+  }
+  if (violations.length > 0) {
+    throw new CoachError(
+      "COACH_CHECK_ALL_FAILED",
+      violations.length + " of " + checks.length + " checks failed",
+      { failed_count: violations.length, total: checks.length, violations: violations }
+    );
+  }
+  return { ok: true, passed: checks.length };
+}
+
+return {
+  Drawing: Drawing,
+  EditTransaction: EditTransaction,
+  CoachError: CoachError,
+  open: function (path, opts) {
+    return new DrawingDoc(__native.open(path, opts || {}));
+  },
+  inspect: function (path, opts) { return __native.inspect(path, opts || {}); },
+  query: function (path, opts) { return __native.query(path, opts || {}); },
+  measure: function (path, opts) { return __native.measure(path, opts || {}); },
+  audit: function (path, opts) { return __native.audit(path, opts || {}); },
+  diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
+  render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
+  schema: function (verb) { return __native.schema(verb === undefined ? null : verb); },
+  create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
+  edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
+  note: function (path, out, notes, opts) { return __native.note(path, out, notes, opts || {}); },
+  assert: coachAssert,
+  checkAll: checkAll,
+  assertProtected: function (beforePath, afterPath, opts) {
+    return __native.assertProtected(beforePath, afterPath, opts || {});
+  },
+  polarPoints: polarPoints,
+  axisGrid: axisGrid,
+  dts: function () { return __native.dts(); },
+  help: function () { return __native.dts(); },
+};

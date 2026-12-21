@@ -290,11 +290,20 @@ pub struct QueryEntity<'a> {
     pub entity: &'a SceneEntity,
     pub(super) include_points: bool,
     pub(super) viewport_ref: Option<(usize, u128)>,
+    pub(super) layer_hidden: bool,
+    pub(super) layer_frozen: bool,
 }
 
 impl Serialize for SceneEntity {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        QueryEntity { entity: self, include_points: true, viewport_ref: None }.serialize(serializer)
+        QueryEntity {
+            entity: self,
+            include_points: true,
+            viewport_ref: None,
+            layer_hidden: false,
+            layer_frozen: false,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -342,8 +351,12 @@ impl Serialize for QueryEntity<'_> {
             rotation_deg: f64,
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             occluded_by_wipeout: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            layer_hidden: bool,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            layer_frozen: bool,
         }
-        let Self { entity: e, include_points, viewport_ref } = *self;
+        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen } = *self;
         Fields {
             source_document_id: e.source_document_id,
             handle: e.handle,
@@ -372,6 +385,8 @@ impl Serialize for QueryEntity<'_> {
             height: e.height,
             rotation_deg: e.rotation_deg,
             occluded_by_wipeout: e.occluded_by_wipeout,
+            layer_hidden,
+            layer_frozen,
         }.serialize(serializer)
     }
 }
@@ -1128,6 +1143,9 @@ pub struct NormalizedScene {
     pub missing_xref_blocks: Vec<String>,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
+    pub include_hidden_layers: bool,
+    pub hidden_layer_entity_count: usize,
+    pub hidden_by_layer: BTreeMap<String, usize>,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
     // Wire projections contribute length but never enter the planar loop solver.

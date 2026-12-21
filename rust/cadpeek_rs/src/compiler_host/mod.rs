@@ -1,0 +1,991 @@
+//! In-process CAD JS/TS compiler host bridging `cad-vm` directly onto the pure-Rust
+//! `cadpeek_rs` kernel (zero subprocesses, zero external Node.js, single writeback gate).
+
+mod decompiler;
+mod doc_handle;
+mod geometry_audit;
+mod log_guard;
+
+use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError};
+use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
+use geometry_audit::verify_protected_geometry;
+use log_guard::{
+    build_handle_trace, build_module_trace, compress_console_logs, CheckpointTracker,
+};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Authoritative embedded TypeScript API declaration (single source of truth for
+/// `maiyulao-cad eval --dts` and `agent_task_eval.py --arm compiler`).
+pub const COMPILER_DTS: &str = include_str!("../../../../scripts/eval/agent_ab/compiler.d.ts");
+
+/// Embedded JS standard library preloaded on the same VM Heap as user scripts.
+const CAD_STDLIB_JS: &str = include_str!("cad_stdlib.js");
+
+const CAD_PUBLIC_EXPORTS: &[&str] = &[
+    "Drawing",
+    "EditTransaction",
+    "CoachError",
+    "open",
+    "inspect",
+    "query",
+    "measure",
+    "audit",
+    "diff",
+    "render",
+    "schema",
+    "create",
+    "edit",
+    "note",
+    "assert",
+    "assertProtected",
+    "checkAll",
+    "polarPoints",
+    "axisGrid",
+    "dts",
+    "help",
+];
+
+const NATIVE_METHODS: &[&str] = &[
+    "open",
+    "inspect",
+    "query",
+    "measure",
+    "audit",
+    "diff",
+    "render",
+    "schema",
+    "compileDrawing",
+    "commitEdit",
+    "note",
+    "assertProtected",
+    "dts",
+];
+
+/// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
+#[derive(Debug, Clone)]
+pub struct CompilerEvalOpts {
+    pub workspace: Option<PathBuf>,
+    pub max_instructions: usize,
+    pub filename: String,
+}
+
+impl Default for CompilerEvalOpts {
+    fn default() -> Self {
+        Self {
+            workspace: None,
+            max_instructions: cad_vm::DEFAULT_MAX_INSTRUCTIONS,
+            filename: "script.js".to_owned(),
+        }
+    }
+}
+
+/// Execute JavaScript/TypeScript source in-process against the CAD kernel.
+/// Returns `Ok(json)` with `{ ok: true, result, logs, stats }` or `Err(json)` with
+/// structured `{ ok: false, error_code, message, location, snippet, stack, hint }`.
+pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, Value> {
+    crate::ensure_domain_hooks_registered();
+    let cfg = CadVmConfig {
+        max_instructions: opts.max_instructions,
+        filename: opts.filename.clone(),
+        ..CadVmConfig::default()
+    };
+    let vm = CadVm::new(cfg);
+    let mut host = CadCompilerHost::new(opts.workspace.clone());
+    match vm.eval_with_module_bootstrap("cad", CAD_STDLIB_JS, source, &mut host) {
+        Ok(out) => {
+            let compressed = compress_console_logs(&out.logs);
+            let mut stats = Map::new();
+            stats.insert("instructions_used".into(), json!(out.instructions_used));
+            stats.insert("heap_bytes_peak".into(), json!(out.heap_bytes_peak));
+            stats.insert("host_calls".into(), json!(host.total_host_calls()));
+            stats.insert("checkpoints".into(), json!(host.render_checkpoints()));
+            if compressed.raw_total > compressed.logs.len() || compressed.any_truncated {
+                stats.insert("logs_total".into(), json!(compressed.raw_total));
+                stats.insert("logs_omitted".into(), json!(compressed.omitted_entries));
+            }
+            Ok(json!({
+                "ok": true,
+                "result": out.value,
+                "logs": compressed.logs,
+                "stats": Value::Object(stats),
+            }))
+        }
+        Err(err) => Err(vm_error_to_json(&err, &host)),
+    }
+}
+
+fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
+    let hint = match err.code.as_str() {
+        "SYNTAX_ERROR" => "Fix the JavaScript/TypeScript syntax error at the indicated line/column.",
+        "INSTRUCTION_LIMIT" | "INSTRUCTION_BUDGET_EXCEEDED" | "INSTRUCTION_BUDGET_EXHAUSTED" => {
+            "Script exceeded instruction budget; filter entities in Rust via doc.entities({ type, layer }) instead of nested JS loops."
+        }
+        "HEAP_LIMIT" | "HEAP_LIMIT_EXCEEDED" => {
+            "Script exceeded heap memory cap; aggregate or filter data before returning."
+        }
+        "OUTPUT_OVER_CAPACITY" => {
+            "Script logged too much output via console.log; summarize or sample instead of logging every entity."
+        }
+        "COACH_PROTECTED_GEOMETRY_MODIFIED" => {
+            "An edit modified entities on a protected layer or handle; restrict move/delete/set targets to unprotected handles."
+        }
+        _ => "Inspect the error message, stack trace, and call `cad.dts()` (or `cad.help()`) for the full TypeScript API reference, then retry.",
+    };
+    let mut obj = Map::new();
+    obj.insert("ok".into(), Value::Bool(false));
+    obj.insert("error_code".into(), Value::String(err.code.clone()));
+    obj.insert("name".into(), Value::String(err.name.clone()));
+    obj.insert("message".into(), Value::String(err.message.clone()));
+    if let Some(ref loc) = err.location {
+        if let Ok(v) = serde_json::to_value(loc) {
+            obj.insert("location".into(), v);
+        }
+    }
+    if let Some(ref snip) = err.snippet {
+        obj.insert("snippet".into(), Value::String(snip.clone()));
+    }
+    if !err.stack.is_empty() {
+        if let Ok(v) = serde_json::to_value(&err.stack) {
+            obj.insert("stack".into(), v);
+        }
+    }
+    if let Some(detail) = err.raw.get("detail") {
+        obj.insert("detail".into(), detail.clone());
+    }
+    let checkpoints = host.render_error_checkpoints(
+        err.location.as_ref().map(|l| l.line),
+        &err.name,
+        &err.code,
+        &err.message,
+    );
+    if !checkpoints.is_empty() {
+        obj.insert("checkpoints".into(), json!(checkpoints));
+        obj.insert("host_calls".into(), json!(host.total_host_calls()));
+    }
+    if !err.logs.is_empty() {
+        let compressed = compress_console_logs(&err.logs);
+        obj.insert("logs".into(), json!(compressed.logs));
+    }
+    obj.insert("hint".into(), Value::String(hint.to_owned()));
+    Value::Object(obj)
+}
+
+struct CadCompilerHost {
+    workspace: Option<PathBuf>,
+    next_id: u64,
+    docs: HashMap<String, OpenDocHandle>,
+    checkpoints: CheckpointTracker,
+}
+
+impl CadCompilerHost {
+    fn new(workspace: Option<PathBuf>) -> Self {
+        Self {
+            workspace,
+            next_id: 1,
+            docs: HashMap::new(),
+            checkpoints: CheckpointTracker::new(),
+        }
+    }
+
+    fn total_host_calls(&self) -> usize {
+        self.checkpoints.total_calls()
+    }
+
+    fn render_checkpoints(&self) -> Vec<String> {
+        self.checkpoints.render()
+    }
+
+    fn render_error_checkpoints(
+        &self,
+        line: Option<usize>,
+        err_name: &str,
+        err_code: &str,
+        err_msg: &str,
+    ) -> Vec<String> {
+        self.checkpoints
+            .render_with_terminal_error(line, err_name, err_code, err_msg)
+    }
+
+    fn resolve_path(&self, raw: &str) -> PathBuf {
+        resolve_relative(self.workspace.as_deref(), raw)
+    }
+
+    fn resolve_str(&self, raw: &str) -> String {
+        self.resolve_path(raw).to_string_lossy().into_owned()
+    }
+
+    fn handle_open_module(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        let raw = args
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| "InvalidArgs: cad.open(path, opts?) requires a path string".to_owned())?;
+        let opts = args.get(1).and_then(Value::as_object);
+        let layout = opts
+            .and_then(|o| o.get("layout"))
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_owned();
+        let auto_rotate = opts
+            .and_then(|o| o.get("auto_rotate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_hidden = opts
+            .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let path = self.resolve_path(raw);
+        let handle = OpenDocHandle::open(path, layout, auto_rotate, include_hidden)?;
+        let id = format!("doc-{}", self.next_id);
+        self.next_id += 1;
+        let mut props = Map::new();
+        props.insert("path".into(), Value::String(handle.path_str.clone()));
+        props.insert("layout".into(), Value::String(handle.layout.clone()));
+        self.docs.insert(id.clone(), handle);
+        Ok(HostReturn::Handle {
+            handle_type: "DrawingDoc".to_owned(),
+            handle_id: id,
+            properties: props,
+        })
+    }
+
+    fn dispatch_module_call(
+        &mut self,
+        method: &str,
+        args: &[Value],
+    ) -> Result<HostReturn, String> {
+        match method {
+            "open" => self.handle_open_module(args),
+            "inspect" => {
+                let raw = req_arg_str(args, 0, "inspect(path, opts?)")?;
+                let p = self.resolve_str(raw);
+                call_inspect_in_process(&p, args.get(1).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "query" => {
+                let raw = req_arg_str(args, 0, "query(path, opts?)")?;
+                let p = self.resolve_str(raw);
+                call_query_in_process(&p, args.get(1).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "measure" => {
+                let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
+                let p = self.resolve_str(raw);
+                call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "audit" => {
+                let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
+                let p = self.resolve_str(raw);
+                call_audit_in_process(&p, args.get(1).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "diff" => {
+                let raw_a = req_arg_str(args, 0, "diff(a, b, opts?)")?;
+                let raw_b = req_arg_str(args, 1, "diff(a, b, opts?)")?;
+                let pa = self.resolve_str(raw_a);
+                let pb = self.resolve_str(raw_b);
+                call_diff_in_process(&pa, &pb, args.get(2).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "render" => {
+                let raw_in = req_arg_str(args, 0, "render(path, out, opts?)")?;
+                let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
+                let pi = self.resolve_str(raw_in);
+                let po = self.resolve_str(raw_out);
+                call_render_in_process(&pi, &po, args.get(2).and_then(Value::as_object))
+                    .map(HostReturn::Json)
+            }
+            "schema" => {
+                let verb = args.first().and_then(Value::as_str);
+                let val = match verb {
+                    Some(v) if !v.trim().is_empty() => {
+                        cad_plugin_api::generate_command_cli_schema_json(v)?
+                    }
+                    _ => cad_plugin_api::generate_cli_schema_json(),
+                };
+                Ok(HostReturn::Json(val))
+            }
+            "compileDrawing" => {
+                let spec = args
+                    .first()
+                    .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
+                let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
+                let out_path = self.resolve_str(out_raw);
+                let res = crate::drawing::create(spec, &out_path)?;
+                Ok(HostReturn::Json(res))
+            }
+            "commitEdit" => {
+                let src_raw = req_arg_str(args, 0, "edit(path, tx, out)")?;
+                let tx_val = args
+                    .get(1)
+                    .ok_or_else(|| "InvalidArgs: edit(path, tx, out) requires a transaction object".to_owned())?;
+                let out_raw = req_arg_str(args, 2, "edit(path, tx, out)")?;
+                let protect = args.get(3).and_then(Value::as_object);
+                let src_path = self.resolve_str(src_raw);
+                let out_path = self.resolve_str(out_raw);
+                let res = commit_edit_in_process(&src_path, tx_val, &out_path, protect)?;
+                Ok(HostReturn::Json(res))
+            }
+            "note" => {
+                let src_raw = req_arg_str(args, 0, "note(path, out, notes, opts?)")?;
+                let out_raw = req_arg_str(args, 1, "note(path, out, notes, opts?)")?;
+                let notes_val = args
+                    .get(2)
+                    .ok_or_else(|| "InvalidArgs: note(path, out, notes, opts?) requires notes array".to_owned())?;
+                let src_path = self.resolve_str(src_raw);
+                let out_path = self.resolve_str(out_raw);
+                call_note_in_process(
+                    &src_path,
+                    &out_path,
+                    notes_val,
+                    args.get(3).and_then(Value::as_object),
+                )
+                .map(HostReturn::Json)
+            }
+            "assertProtected" => {
+                let before_raw = req_arg_str(args, 0, "assertProtected(before, after, opts)")?;
+                let after_raw = req_arg_str(args, 1, "assertProtected(before, after, opts)")?;
+                let opts = args.get(2).and_then(Value::as_object);
+                let layers = parse_string_list(opts.and_then(|o| o.get("layers")));
+                let handles = parse_string_list(opts.and_then(|o| o.get("handles")));
+                let tol = opts
+                    .and_then(|o| o.get("tol"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1e-4);
+                let before = self.resolve_str(before_raw);
+                let after = self.resolve_str(after_raw);
+                verify_protected_geometry(&before, &after, &layers, &handles, tol)
+                    .map(HostReturn::Json)
+            }
+            "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
+            _ => Err(format!(
+                "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+            )),
+        }
+    }
+}
+
+impl CadVmHost for CadCompilerHost {
+    fn modules(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "__cad_native".to_owned(),
+            NATIVE_METHODS.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        map.insert(
+            "cad".to_owned(),
+            CAD_PUBLIC_EXPORTS.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        map
+    }
+
+    fn call_module(
+        &mut self,
+        module: &str,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Result<HostReturn, String> {
+        if module != "__cad_native" {
+            return Err(format!("ReferenceError: unsupported native module '{module}'"));
+        }
+        let res = self.dispatch_module_call(method, &args);
+        let (json_out, open_summary, err_str) = match &res {
+            Ok(HostReturn::Json(v)) => (Some(v), None, None),
+            Ok(HostReturn::Handle { handle_id, .. }) => (
+                None,
+                self.docs.get(handle_id).map(OpenDocHandle::open_trace_summary),
+                None,
+            ),
+            Err(e) => (None, None, Some(e.as_str())),
+        };
+        let step = build_module_trace(method, &args, json_out, open_summary, err_str);
+        self.checkpoints.record_step(step);
+        res
+    }
+
+    fn call_handle(
+        &mut self,
+        handle_type: &str,
+        handle_id: &str,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Result<HostReturn, String> {
+        let doc_path = self.docs.get(handle_id).map(|d| d.path_str.clone());
+        let res = if handle_type != "DrawingDoc" {
+            Err(format!("TypeError: unknown handle type '{handle_type}'"))
+        } else if let Some(doc) = self.docs.get(handle_id) {
+            let ws = self.workspace.as_deref();
+            doc.call_method(method, &args, |raw| resolve_relative(ws, raw))
+                .map(HostReturn::Json)
+        } else {
+            Err(format!(
+                "ReferenceError: DrawingDoc handle '{handle_id}' not found"
+            ))
+        };
+        let (json_out, err_str) = match &res {
+            Ok(HostReturn::Json(v)) => (Some(v), None),
+            Ok(HostReturn::Handle { .. }) => (None, None),
+            Err(e) => (None, Some(e.as_str())),
+        };
+        let step = build_handle_trace(doc_path.as_deref(), method, &args, json_out, err_str);
+        self.checkpoints.record_step(step);
+        res
+    }
+}
+
+fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, String> {
+    args.get(idx)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("InvalidArgs: {sig} requires non-empty string at argument {idx}"))
+}
+
+/// Auto-enrich edit transaction operations against the loaded source document so
+/// callers can pass `{ op: "move", handle_hex: "A1", delta: [100, 0] }` without
+/// manually guessing `etype` or `move_insert` vs `move`.
+fn enrich_edit_operations(src_path: &str, tx_val: &Value) -> Result<Value, String> {
+    let mut tx = tx_val.clone();
+    let Some(obj) = tx.as_object_mut() else {
+        return Err("InvalidArgs: edit transaction must be a JSON object".to_owned());
+    };
+    let cached = crate::doc_loader::load_cad_doc_cached_typed(src_path)
+        .map_err(|e| e.to_string())?;
+    let doc = &cached.doc;
+    if let Some(ops) = obj.get_mut("operations").and_then(Value::as_array_mut) {
+        for op_val in ops.iter_mut() {
+            let Some(op_obj) = op_val.as_object_mut() else {
+                continue;
+            };
+            let op_name = op_obj
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !matches!(op_name.as_str(), "move" | "copy" | "rotate" | "scale" | "delete") {
+                continue;
+            }
+            let Some(hex_str) = op_obj.get("handle_hex").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let Ok(raw_h) = u64::from_str_radix(hex_str.trim(), 16) else {
+                continue;
+            };
+            let Some(ent) = doc.get_entity(acadrust::Handle::new(raw_h)) else {
+                continue;
+            };
+            let etype = ent.as_entity().entity_type().to_owned();
+            if let Some(ins) = cad_kernel::as_insert(ent) {
+                if op_name == "move" {
+                    op_obj.insert("op".into(), Value::String("move_insert".to_owned()));
+                    op_obj.remove("etype");
+                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
+                } else {
+                    op_obj.insert("etype".into(), Value::String(etype));
+                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
+                }
+            } else {
+                op_obj.insert("etype".into(), Value::String(etype));
+            }
+        }
+    }
+    Ok(tx)
+}
+
+fn commit_edit_in_process(
+    src_path: &str,
+    tx_val: &Value,
+    out_path: &str,
+    protect: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let enriched = enrich_edit_operations(src_path, tx_val)?;
+    let res = crate::drawing::edit(src_path, &enriched, out_path)?;
+    if let Some(p) = protect {
+        let layers = parse_string_list(p.get("layers"));
+        let handles = parse_string_list(p.get("handles"));
+        let tol = p.get("tol").and_then(Value::as_f64).unwrap_or(1e-4);
+        if !layers.is_empty() || !handles.is_empty() {
+            if let Err(err) = verify_protected_geometry(src_path, out_path, &layers, &handles, tol) {
+                let _ = std::fs::remove_file(out_path);
+                return Err(err);
+            }
+        }
+    }
+    Ok(res)
+}
+
+pub(super) fn call_inspect_in_process(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let p = Path::new(path);
+    if crate::project_audit::is_dst_path(p) {
+        return crate::project_audit::inspect_dst_path(p);
+    }
+    if p.is_dir() {
+        let recursive = opts
+            .and_then(|o| o.get("recursive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let max_files = opts
+            .and_then(|o| o.get("max_files"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let found = crate::batch_frames::discover_project_files(
+            path,
+            recursive,
+            crate::project_audit::MAX_PROJECT_DIR_DEPTH,
+        )?;
+        let total_found = found.total_found;
+        let mut files = found.files;
+        if let Some(limit) = max_files {
+            files.truncate(limit);
+        }
+        let file_rows: Vec<Value> = files
+            .iter()
+            .map(|(rel, full)| {
+                json!({
+                    "relative_path": rel,
+                    "path": full.to_string_lossy(),
+                })
+            })
+            .collect();
+        let dst_rows: Vec<Value> = found
+            .dst_files
+            .iter()
+            .map(|(rel, full)| {
+                json!({
+                    "relative_path": rel,
+                    "path": full.to_string_lossy(),
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "ok": true,
+            "mode": "directory",
+            "directory": path,
+            "total_found": total_found,
+            "files_count": file_rows.len(),
+            "files": file_rows,
+            "dst_files": dst_rows,
+            "depth_limited": found.depth_limited,
+        }));
+    }
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_occluded = opts
+        .and_then(|o| o.get("include_occluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_entities = opts
+        .and_then(|o| o.get("full"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fields = opts.and_then(|o| o.get("fields")).and_then(Value::as_str);
+    let cached = crate::doc_loader::load_cad_doc_cached_typed(path).map_err(|e| e.to_string())?;
+    let (out, _frames) = crate::inspect_for_output(
+        path,
+        &cached,
+        layout,
+        auto_rotate,
+        include_occluded,
+        fields,
+        include_entities,
+    )?;
+    serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+pub(super) fn call_query_in_process(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
+    let etypes = parse_string_list(opts.and_then(|o| o.get("type").or_else(|| o.get("types"))));
+    let block = opts
+        .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
+        .and_then(Value::as_str);
+    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let text = opts.and_then(|o| o.get("text")).and_then(Value::as_str);
+    let regex = opts
+        .and_then(|o| o.get("regex"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_points = opts
+        .and_then(|o| o.get("include_points"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_occluded = opts
+        .and_then(|o| o.get("include_occluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_hidden = opts
+        .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let instances = opts
+        .and_then(|o| o.get("instances"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let count_only = opts
+        .and_then(|o| o.get("count_only"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let group_by = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
+    let offset = opts
+        .and_then(|o| o.get("offset"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let limit = opts
+        .and_then(|o| o.get("limit"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(200);
+
+    let filter = crate::scene_ir::SceneQueryFilter {
+        bbox,
+        layers: &layers,
+        etypes: &etypes,
+        block_name: block,
+        text_filter: text.map(|p| (p, regex)),
+        include_occluded,
+        include_hidden_layers: include_hidden,
+    };
+    if count_only || group_by.is_some() {
+        let out = crate::scene_ir::QueryPage::counts_typed(
+            path,
+            layout,
+            &crate::scene_ir::QueryCountsOpts {
+                auto_rotate,
+                filter,
+                instances,
+                group_by,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        return serde_json::to_value(out).map_err(|e| e.to_string());
+    }
+    let page = crate::scene_ir::QueryPage::load_with_opts(
+        path,
+        layout,
+        auto_rotate,
+        &filter,
+        crate::scene_ir::PageCursor::new(offset, limit),
+        instances,
+    )?;
+    if instances {
+        let out = page.instances()?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    } else {
+        let out = page.entities(include_points, include_occluded)?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn call_measure_in_process(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let loops_mode = opts
+        .and_then(|o| o.get("loops"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
+    let unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
+    let scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
+    let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
+    let include_nonplot = opts
+        .and_then(|o| o.get("include_nonplot_layers"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_occluded = opts
+        .and_then(|o| o.get("include_occluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if loops_mode {
+        let min_area = opts
+            .and_then(|o| o.get("min_area"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let limit = opts
+            .and_then(|o| o.get("limit"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(200);
+        let out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
+            path,
+            layout,
+            auto_rotate,
+            &layers,
+            bbox,
+            min_area,
+            true,
+            limit,
+            unit,
+            scale,
+            include_nonplot,
+            gap_tol,
+            include_occluded,
+        )?;
+        return serde_json::to_value(out).map_err(|e| e.to_string());
+    }
+    let layer_csv = if layers.is_empty() {
+        None
+    } else {
+        Some(layers.join(","))
+    };
+    let out = crate::stats_impl_with_all_opts(
+        path,
+        layout,
+        auto_rotate,
+        layer_csv.as_deref(),
+        bbox.map(|[a, b, c, d]| (a, b, c, d)),
+        unit,
+        scale,
+        include_nonplot,
+        gap_tol,
+        include_occluded,
+    )?;
+    serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+pub(super) fn call_audit_in_process(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let p = Path::new(path);
+    if p.is_dir() || crate::project_audit::is_dst_path(p) {
+        let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
+        let has_norm = opts.and_then(|o| o.get("norm")).is_some_and(|v| !v.is_null());
+        crate::project_audit::validate_project_audit_region(has_bbox, has_norm)
+            .map_err(|e| e.to_string())?;
+        let audit_opts = crate::project_audit::ProjectAuditOptions {
+            recursive: opts
+                .and_then(|o| o.get("recursive"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            max_files: opts
+                .and_then(|o| o.get("max_files"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+        };
+        return crate::project_audit::audit_project_graph_path(p, &audit_opts);
+    }
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
+    let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
+    let (audit, health) = crate::health_annotate::audit_with_health(
+        path,
+        layout,
+        auto_rotate,
+        bbox,
+        &layers,
+        gap_tol,
+    )?;
+    Ok(json!({
+        "ok": true,
+        "audit": audit,
+        "health": health,
+    }))
+}
+
+pub(super) fn call_diff_in_process(
+    path_a: &str,
+    path_b: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tol = opts.and_then(|o| o.get("tol")).and_then(Value::as_f64);
+    let auto_align = opts
+        .and_then(|o| o.get("auto_align"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let out = crate::topology::diff_impl_opts_with_theme(
+        path_a,
+        path_b,
+        layout,
+        auto_rotate,
+        tol,
+        None,
+        None,
+        auto_align,
+        "color",
+    )?;
+    serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+pub(super) fn call_render_in_process(
+    path: &str,
+    out_path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let theme = opts
+        .and_then(|o| o.get("theme"))
+        .and_then(Value::as_str)
+        .unwrap_or("color");
+    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?
+        .map(|[a, b, c, d]| (a, b, c, d));
+    let ext = Path::new(out_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "pdf" {
+        let out = crate::pdf_export::export_pdf_options(
+            path,
+            out_path,
+            layout,
+            auto_rotate,
+            theme,
+            bbox,
+            None,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    } else if ext == "svg" {
+        let max_px = opts
+            .and_then(|o| o.get("max_px"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .unwrap_or(1600);
+        let out = crate::svg_labels::export_svg_with_font(
+            path,
+            out_path,
+            layout,
+            auto_rotate,
+            theme,
+            bbox,
+            max_px,
+            None,
+            None,
+            None,
+        )?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    } else {
+        let max_px = opts
+            .and_then(|o| o.get("max_px"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .unwrap_or(1200);
+        let max_kb = opts
+            .and_then(|o| o.get("max_kb"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(100);
+        let (out, _labels) = crate::render::render_file_with_labels_opts(
+            path,
+            out_path,
+            layout,
+            auto_rotate,
+            theme,
+            bbox,
+            max_px,
+            max_kb,
+            None,
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        )?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn call_note_in_process(
+    path: &str,
+    out_path: &str,
+    notes_val: &Value,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let notes: Vec<crate::health_annotate::ReviewAnnotation> =
+        serde_json::from_value(notes_val.clone())
+            .map_err(|e| format!("InvalidArgs: notes array: {e}"))?;
+    let layout = opts
+        .and_then(|o| o.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let layer_name = opts.and_then(|o| o.get("layer")).and_then(Value::as_str);
+    let include_audit = opts
+        .and_then(|o| o.get("include_audit_anomalies"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_lossy_dwg = opts
+        .and_then(|o| o.get("allow_lossy_dwg"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let strict_lossless = opts
+        .and_then(|o| o.get("strict_lossless"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let out = crate::health_annotate::annotate_review_dxf_with_strict_opts(
+        path,
+        out_path,
+        &notes,
+        include_audit,
+        layer_name,
+        layout,
+        auto_rotate,
+        allow_lossy_dwg,
+        strict_lossless,
+    )?;
+    serde_json::to_value(out).map_err(|e| e.to_string())
+}

@@ -14,7 +14,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        outside `cad_kernel::domain_lexicons_disabled()` (`cad-kernel/src/ablation.rs`), also
        scanned in `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
        literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
-    4. Release binary size cap: `<= 28.0 MiB` (`29_360_128` bytes; bumped from 24.0 MiB to account for pure-Rust `hayro-interpret` PDF engine + embedded Standard-14 fonts/CJK CMaps) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 32.0 MiB` (`33_554_432` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + embedded `cad-vm` JS/TS compiler) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -51,11 +51,12 @@ SRC_ROOT = REPO / "rust/cadpeek_rs/src"
 KERNEL_CRATE_ROOT = REPO / "rust/crates/cad-kernel"
 SCENE_IR_CRATE_ROOT = REPO / "rust/crates/cad-scene-ir"
 SCENE_IR_SRC_ROOT = SCENE_IR_CRATE_ROOT / "src"
+CAD_VM_SRC_ROOT = REPO / "rust/crates/cad-vm/src"
 SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(28.0 * 1024 * 1024)  # 29,360,128 bytes (28.0 MiB; includes hayro-interpret vector PDF engine)
+MAX_RELEASE_BYTES = int(32.0 * 1024 * 1024)  # 33,554,432 bytes (32.0 MiB; includes hayro-interpret vector PDF engine + embedded cad-vm JS/TS compiler)
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -251,6 +252,20 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                             if has_cjk(lit):
                                 errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
+    if CAD_VM_SRC_ROOT.is_dir():
+        for p in sorted(CAD_VM_SRC_ROOT.rglob("*.rs")):
+            rel = p.relative_to(REPO).as_posix()
+            for ln, code in read_prod_lines(p):
+                if "domains::" in code:
+                    errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
+                if '"' in code:
+                    if VENDOR_RE.search(code):
+                        errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
+                    if not code.isascii():
+                        for lit in STR_LIT_RE.findall(code):
+                            if has_cjk(lit):
+                                errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
+
     # 2. Strict zero CJK literals in pure kernel modules
     for rel in STRICT_ZERO_CJK_KERNEL:
         p = SRC_ROOT / rel
@@ -411,8 +426,9 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             sz = binary_path.stat().st_size
             mib = sz / (1024 * 1024)
             if sz > MAX_RELEASE_BYTES:
+                max_mib = MAX_RELEASE_BYTES / (1024 * 1024)
                 errors.append(
-                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 28.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
+                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > {max_mib:.2f} MiB ({MAX_RELEASE_BYTES:,} bytes)"
                 )
 
     return errors
@@ -1445,6 +1461,23 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-standards/src/dws_importer.rs", "check_document_against_standards_with_metrics"): 342,
     ("rust/crates/cad-standards/src/dws_importer.rs", "evaluate_single_compliance_rule"): 183,
     ("rust/crates/cad-standards/src/las_layer_state.rs", "parse_las_str"): 158,
+    # Frozen baseline for vendored pure-Rust JS/TS bytecode VM dispatchers (`cad-vm`, #244):
+    ("rust/crates/cad-vm/src/compiler.rs", "compile_inner"): 965,
+    ("rust/crates/cad-vm/src/compiler_classes.rs", "lower_class_named"): 369,
+    ("rust/crates/cad-vm/src/js_classes.rs", "class_builtin"): 188,
+    ("rust/crates/cad-vm/src/js_descriptors.rs", "define_own"): 174,
+    ("rust/crates/cad-vm/src/js_descriptors.rs", "descriptor_builtin"): 350,
+    ("rust/crates/cad-vm/src/js_methods.rs", "builtin"): 331,
+    ("rust/crates/cad-vm/src/js_prototypes.rs", "initialize_intrinsics"): 272,
+    ("rust/crates/cad-vm/src/parts/compiler_impl_1.inc.rs", "compile_function"): 174,
+    ("rust/crates/cad-vm/src/parts/compiler_impl_1.inc.rs", "expr"): 157,
+    ("rust/crates/cad-vm/src/parts/compiler_impl_2.inc.rs", "lower_inner"): 683,
+    ("rust/crates/cad-vm/src/parts/compiler_impl_2.inc.rs", "stmt"): 336,
+    ("rust/crates/cad-vm/src/parts/js_methods_string_array.inc.rs", "array_method"): 254,
+    ("rust/crates/cad-vm/src/parts/js_methods_string_array.inc.rs", "string_method"): 200,
+    ("rust/crates/cad-vm/src/parts/runtime_impl_2.inc.rs", "invoke_receiver_mode"): 337,
+    ("rust/crates/cad-vm/src/parts/runtime_impl_5.inc.rs", "run_until_suspended"): 1066,
+    ("rust/crates/cad-vm/src/vm_eval.rs", "eval"): 168,
 }
 
 
@@ -1892,7 +1925,7 @@ def check_p2_standards_ratchets(
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 28.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 32.0 MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 
@@ -1917,7 +1950,8 @@ def main() -> int:
     size_msg = ""
     if args.check_binary and args.binary.is_file():
         sz = args.binary.stat().st_size
-        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 28.00 MiB)"
+        max_mib = MAX_RELEASE_BYTES / (1024 * 1024)
+        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= {max_mib:.2f} MiB)"
     print(f"ARCHITECTURE GATE ({args.phase.upper()}) PASSED (0 violations{size_msg})")
     return 0
 

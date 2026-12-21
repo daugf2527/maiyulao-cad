@@ -4040,6 +4040,15 @@ pub fn diff_impl_opts_with_theme(
     if unresolved_a + unresolved_b > 0 {
         degradation.push("curve_geometry_unresolved");
     }
+    crate::cad_flow_step!(
+        "diff.run",
+        format!(
+            "{}vs{}",
+            crate::cad_trace::compact_path(path_a),
+            crate::cad_trace::compact_path(path_b)
+        ),
+        format!("changes={total_changes},add={added},rem={removed},mod={modified}")
+    );
     Ok(DiffOutcome {
         document_changes: (doc_a.header.insertion_units != doc_b.header.insertion_units)
             .then_some(DocumentChanges {

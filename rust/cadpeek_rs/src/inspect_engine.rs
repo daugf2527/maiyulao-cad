@@ -323,6 +323,18 @@ pub fn inspect_for_output_with_aliases(
     if !rows {
         res.entity_rows = Vec::new();
     }
+    crate::cad_flow_step!(
+        "inspect.run",
+        format!("{},layout={}", crate::cad_trace::compact_path(file), opts.layout),
+        format!(
+            "layout={},vis={},texts={},tables={},frames={}",
+            res.active_layout,
+            res.visible_entities,
+            res.texts.len(),
+            res.native_tables.len() + res.grid_tables.len(),
+            detected.as_ref().map_or(0, |f| f.frame_count)
+        )
+    );
     Ok((res, detected))
 }
 

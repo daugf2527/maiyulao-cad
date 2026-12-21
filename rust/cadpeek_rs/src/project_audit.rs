@@ -466,7 +466,18 @@ pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Re
             path.display()
         ));
     };
-    Ok(audit_root_value(&result))
+    let out = audit_root_value(&result);
+    crate::cad_flow_step!(
+        "project.audit",
+        crate::cad_trace::compact_path(&path.to_string_lossy()),
+        format!(
+            "sheets={},dangling={},contradictions={}",
+            result.graph.sheets.len(),
+            result.graph.dangling_callout_refs.len(),
+            result.graph.cross_sheet_contradictions.len()
+        )
+    );
+    Ok(out)
 }
 
 /// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.

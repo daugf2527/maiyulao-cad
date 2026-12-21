@@ -2233,6 +2233,17 @@ pub fn load_versioned_doc(
         if !version.unchanged(Path::new(path_str)) {
             return Err(CadError::input_changed("drawing changed during request"));
         }
+        crate::cad_flow_step!(
+            "doc.load",
+            crate::cad_trace::compact_path(path_str),
+            format!(
+                "hit,bytes={},ents={},layers={},blocks={}",
+                doc.probe.file_size_bytes,
+                doc.doc.entities().count(),
+                doc.doc.layers.len(),
+                doc.doc.block_records.len()
+            )
+        );
         return Ok((doc, true, version));
     }
     let is_pdf = Path::new(path_str)
@@ -2248,6 +2259,18 @@ pub fn load_versioned_doc(
         PdfLoadScope::AllPages
     };
     let result = load_versioned_doc_inner(path_str, known, pdf_scope)?;
+    crate::cad_flow_step!(
+        "doc.load",
+        crate::cad_trace::compact_path(path_str),
+        format!(
+            "{},bytes={},ents={},layers={},blocks={}",
+            if result.1 { "hit" } else { "parse" },
+            result.0.probe.file_size_bytes,
+            result.0.doc.entities().count(),
+            result.0.doc.layers.len(),
+            result.0.doc.block_records.len()
+        )
+    );
     if scoped.is_some() {
         REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
             if let Some(s) = slot {
@@ -2280,7 +2303,20 @@ pub fn load_versioned_doc_for_layout(
     } else {
         PdfLoadScope::AllPages
     };
-    load_versioned_doc_inner(path_str, known, pdf_scope)
+    let result = load_versioned_doc_inner(path_str, known, pdf_scope)?;
+    crate::cad_flow_step!(
+        "doc.load",
+        crate::cad_trace::compact_path(path_str),
+        format!(
+            "{},bytes={},ents={},layers={},blocks={}",
+            if result.1 { "hit" } else { "parse" },
+            result.0.probe.file_size_bytes,
+            result.0.doc.entities().count(),
+            result.0.doc.layers.len(),
+            result.0.doc.block_records.len()
+        )
+    );
+    Ok(result)
 }
 
 /// Load a cached document with an explicit layout hint (for direct/PyO3 callers outside a

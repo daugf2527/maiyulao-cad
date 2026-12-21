@@ -1,0 +1,127 @@
+// compiler.d.ts — Embedded JS/TS CAD Compiler API (`globalThis.cad` & `import * as cad from "cad"`).
+// Runs in-process inside the pure-Rust CAD kernel (zero subprocesses, zero external Node.js).
+// Ex1: const d = new cad.Drawing({ units: "mm" }); d.circle(0,0,100,{layer:"OUTER"});
+//      d.polarArray(8, 80, (i,x,y) => d.circle(x,y,9,{layer:"HOLES"})); return d.save("flange.dxf");
+// Ex2: const doc = cad.open("plan.dxf"); return { h: doc.hiddenLayers(), t: doc.texts({ include_hidden: true }).length };
+
+declare namespace cad {
+  type Pt = [number, number];
+  type Opts = Record<string, any>;
+  type Result = { ok: true; [k: string]: any };
+
+  interface HiddenLayerSummary { hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>; }
+  interface DocSummary {
+    path: string; layout: string; units: string; insunits_code: number; bbox: [number, number, number, number] | null;
+    visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
+    raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
+    layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
+    blocks: Array<{ name: string; count: number }>; frame_count: number;
+  }
+  interface RawEntityInfo {
+    handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
+    block_name?: string; text?: string;
+  }
+  interface EntityInfo {
+    handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
+    bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
+    start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
+    vertices?: Pt[]; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
+  }
+  interface DimInfo {
+    handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
+    actual_measurement: number; is_overridden: boolean; mismatch_delta: number; bbox: [number, number, number, number];
+  }
+  interface InsertInfo {
+    handle: string; block: string; layer: string; x: number; y: number; scale: Pt; rotation: number;
+    bbox: [number, number, number, number]; attrs: Record<string, string>;
+  }
+  interface LoopInfo {
+    index: number; layer: string; area: number; area_m2: number | null;
+    perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
+  }
+  interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+
+  interface DrawingDoc {
+    readonly path: string;
+    readonly layout: string;
+    summary(): DocSummary;
+    hiddenLayers(): HiddenLayerSummary;
+    snapshotVersion(): string;
+    entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
+    /** Unexploded top-level space entities (counts each INSERT as 1; whereas entities() expands block children). */
+    rawEntities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
+    texts(opts?: { layer?: string | string[]; regex?: string; include_hidden?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
+    dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
+    inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
+    loops(opts?: { layer?: string | string[]; bbox?: number[] | string }): LoopInfo[];
+    pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
+    segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
+    duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
+    decompile(opts?: { include_hidden?: boolean }): { snapshot_version: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string };
+    beginEdit(): EditTransaction;
+    inspect(opts?: Opts): Result;
+    query(opts?: Opts): Result;
+    measure(opts?: Opts): Result;
+    audit(opts?: Opts): Result;
+    render(out: string, opts?: Opts): Result;
+    note(out: string, notes: object[], opts?: Opts): Result;
+  }
+
+  class Drawing {
+    constructor(opts?: { units?: string });
+    layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
+    line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
+    circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
+    arc(cx: number | Pt, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
+    rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
+    centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
+    offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
+    polyline(points: Pt[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
+    offsetPolyline(points: Pt[], delta: number, opts?: { closed?: boolean; layer?: string; color?: number }): this;
+    text(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string }): this;
+    mtext(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string }): this;
+    linearDim(p1: Pt | number, p2: Pt | number, optsOrX2?: Opts | number, y2?: number, opts?: { offset?: number; layer?: string; text?: string; axis?: "x" | "y" }): this;
+    block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
+    insert(blockName: string, x: number | Pt, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
+    polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
+    axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
+    raw(specEntity: object): this;
+    toSpec(): object;
+    save(outPath: string, opts?: Opts): Result;
+  }
+
+  class EditTransaction {
+    move(targets: string | EntityInfo | Array<string | EntityInfo>, dx: number, dy: number): this;
+    rotate(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, angleDeg: number): this;
+    scale(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, factor: number): this;
+    delete(targets: string | EntityInfo | Array<string | EntityInfo>): this;
+    set(target: string | EntityInfo, patch: Opts): this;
+    protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
+    commit(outPath: string): Result;
+  }
+
+  class CoachError extends Error { code: string; detail?: any; }
+
+  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean }): DrawingDoc;
+  /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
+  function inspect(fileOrDir: string, opts?: Opts): Result;
+  function query(path: string, opts?: Opts): Result;
+  function measure(path: string, opts?: Opts): Result;
+  /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
+  function audit(fileOrProjectDir: string, opts?: Opts): Result;
+  function diff(a: string, b: string, opts?: Opts): Result;
+  function render(path: string, out: string, opts?: Opts): Result;
+  function schema(verb?: string): Result;
+  function create(spec: object, out: string, opts?: Opts): Result;
+  function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
+  function note(path: string, out: string, notes: object[], opts?: Opts): Result;
+  function assert(condition: boolean, message: string, detail?: object): void;
+  function checkAll(checks: Array<() => void>): { ok: true; passed: number };
+  function assertProtected(beforePath: string, afterPath: string, opts: { layers?: string[]; handles?: string[]; tol?: number }): Result;
+  function polarPoints(count: number, radius: number, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
+  function axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): ReturnType<Drawing["axisGrid"]>;
+  /** Return this full built-in TypeScript API declaration string at runtime. */
+  function dts(): string;
+  /** Alias for `cad.dts()`. */
+  function help(): string;
+}

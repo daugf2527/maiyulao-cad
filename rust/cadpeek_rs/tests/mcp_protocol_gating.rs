@@ -354,7 +354,7 @@ fn tools_list_output_schema_follows_negotiated_version() {
         (Some("2026-06-30"), Some("2025-11-25"), true),
         (Some("2025-03-26"), Some("2024-11-05"), false),
     ] {
-        let lines = mcp_session(None, &[], &tools_list_requests(requested));
+        let lines = mcp_session(Some("core"), &[], &tools_list_requests(requested));
         if let Some(expected) = negotiated {
             let init: Value = serde_json::from_str(response_line(&lines, INIT_ID))
                 .expect("initialize response is JSON");
@@ -380,6 +380,15 @@ fn tools_list_output_schema_follows_negotiated_version() {
         }
     }
 
+    // Default compiler profile exposes strictly cad_eval with no core outputSchema.
+    let default_lines = mcp_session(None, &[], &tools_list_requests(Some("2025-06-18")));
+    let default_tools = tools_of(response_line(&default_lines, TOOLS_LIST_ID));
+    assert_eq!(
+        default_tools.iter().map(tool_name).collect::<Vec<_>>(),
+        vec!["cad_eval"]
+    );
+    assert!(!has_output_schema(&default_tools[0]));
+
     let lines = mcp_session(Some("full"), &[], &tools_list_requests(Some("2025-06-18")));
     let tools = tools_of(response_line(&lines, TOOLS_LIST_ID));
     let expected: Vec<&str> = CORE.iter().chain(&FULL_EXTRA).copied().collect();
@@ -393,7 +402,7 @@ fn tools_list_output_schema_follows_negotiated_version() {
 /// 协商 2025-06-18 时，tools/list 中每个核心工具的 outputSchema 都等于 core_output_schema(工具名)
 #[test]
 fn output_schema_in_tools_list_equals_core_output_schema() {
-    let lines = mcp_session(None, &[], &tools_list_requests(Some("2025-06-18")));
+    let lines = mcp_session(Some("core"), &[], &tools_list_requests(Some("2025-06-18")));
     let tools = tools_of(response_line(&lines, TOOLS_LIST_ID));
     assert_eq!(tools.iter().map(tool_name).collect::<Vec<_>>(), CORE);
     for tool in &tools {
@@ -409,7 +418,7 @@ fn output_schema_in_tools_list_equals_core_output_schema() {
 /// 2024-11-05 会话逐字节相同；对照：未设置或设为 "1" 时同一会话仍带 outputSchema
 #[test]
 fn structured_switch_off_keeps_tools_list_bytes() {
-    let baseline_lines = mcp_session(None, &[], &tools_list_requests(Some("2024-11-05")));
+    let baseline_lines = mcp_session(Some("core"), &[], &tools_list_requests(Some("2024-11-05")));
     let baseline = response_line(&baseline_lines, TOOLS_LIST_ID);
     assert!(
         !baseline.contains("\"outputSchema\""),
@@ -418,7 +427,7 @@ fn structured_switch_off_keeps_tools_list_bytes() {
 
     for value in ["0", " 0 "] {
         let lines = mcp_session(
-            None,
+            Some("core"),
             &[("CADPEEK_MCP_STRUCTURED", value)],
             &tools_list_requests(Some("2025-06-18")),
         );
@@ -433,7 +442,7 @@ fn structured_switch_off_keeps_tools_list_bytes() {
     }
 
     for env in [vec![], vec![("CADPEEK_MCP_STRUCTURED", "1")]] {
-        let lines = mcp_session(None, &env, &tools_list_requests(Some("2025-06-18")));
+        let lines = mcp_session(Some("core"), &env, &tools_list_requests(Some("2025-06-18")));
         assert!(
             response_line(&lines, TOOLS_LIST_ID).contains("\"outputSchema\""),
             "{env:?}: 2025-06-18 tools/list lacks outputSchema"

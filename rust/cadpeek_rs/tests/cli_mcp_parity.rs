@@ -563,7 +563,7 @@ fn line_entity(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 /// diff 合成对：a.dxf 含两条 LINE (0,0)-(100,0)、(0,0)-(0,100)；b.dxf 为同样两条 LINE 再加一条
 /// (0,50)-(100,50)
 fn write_line_pair_dxf(dir: &Path) -> (PathBuf, PathBuf) {
-    let base = line_entity(0.0, 0.0, 100.0, 0.0) + &line_entity(0.0, 0.0, 0.0, 100.0);
+    let base = line_entity(0.0, 0.0, 100.0, 0.0) + line_entity(0.0, 0.0, 0.0, 100.0).as_str();
     let added = line_entity(0.0, 50.0, 100.0, 50.0);
     let a = dir.join("a.dxf");
     let b = dir.join("b.dxf");
@@ -788,14 +788,15 @@ fn cli_and_mcp_render_diff_agree() {
 /// 关闭 stdin 后退出码 0 且无多余输出
 #[test]
 fn mcp_tools_list_counts_per_profile() {
-    let profiles: [(Option<&str>, usize, &[&str]); 5] = [
-        (None, 7, &[]),
-        (Some("core"), 7, &[]),
-        (Some("full"), 17, &FULL_EXTRA),
-        (Some("aec"), 10, &AEC_EXTRA),
-        (Some("mcad"), 8, &MCAD_EXTRA),
+    let profiles: [(Option<&str>, Vec<&str>); 6] = [
+        (None, vec!["cad_eval"]),
+        (Some("compiler"), vec!["cad_eval"]),
+        (Some("core"), CORE.to_vec()),
+        (Some("full"), CORE.iter().chain(&FULL_EXTRA).copied().collect()),
+        (Some("aec"), CORE.iter().chain(&AEC_EXTRA).copied().collect()),
+        (Some("mcad"), CORE.iter().chain(&MCAD_EXTRA).copied().collect()),
     ];
-    for (profile, count, extra) in profiles {
+    for (profile, expected) in profiles {
         let label = profile.unwrap_or("<default>");
         let mut session = McpSession::spawn(profile);
         let init = session.initialize(json!(1));
@@ -818,8 +819,7 @@ fn mcp_tools_list_counts_per_profile() {
                     .unwrap_or_else(|| panic!("{label}: tool without string name: {t}"))
             })
             .collect();
-        assert_eq!(names.len(), count, "{label}: tools/list count");
-        let expected: Vec<&str> = CORE.iter().chain(extra).copied().collect();
+        assert_eq!(names.len(), expected.len(), "{label}: tools/list count");
         assert_eq!(names, expected, "{label}: tools/list names");
         let rest = session.finish();
         assert!(rest.is_empty(), "{label}: unexpected extra MCP output: {rest:?}");

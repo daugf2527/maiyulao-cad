@@ -95,6 +95,7 @@ pub(super) struct SceneKey {
     pub(super) layout: String,
     pub(super) auto_rotate: bool,
     pub(super) policy: crate::fidelity_ext::XrefSandboxPolicy,
+    pub(super) include_hidden_layers: bool,
 }
 
 pub(super) struct CachedSceneSlot {
@@ -225,12 +226,31 @@ pub(super) struct QueryWindow {
     pub(super) pruned: std::cell::Cell<bool>,
 }
 
+fn record_scene_build_flow(scene: &NormalizedScene, layout: &str, hid: bool, kind: &str) {
+    crate::cad_flow_step!(
+        "scene.build",
+        format!("{layout},hid={}", usize::from(hid)),
+        format!("{kind},layout={},prims={},hid_skip={}", scene.active_layout, scene.entities.len(), scene.hidden_layer_entity_count)
+    );
+}
+
 pub(super) fn load_snapshot(
     path_str: &str,
     layout: &str,
     auto_rotate: bool,
     snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
     window: Option<&QueryWindow>,
+) -> Result<Arc<NormalizedScene>, String> {
+    load_snapshot_with_hidden(path_str, layout, auto_rotate, snapshot, window, false)
+}
+
+pub(super) fn load_snapshot_with_hidden(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
+    window: Option<&QueryWindow>,
+    include_hidden_layers: bool,
 ) -> Result<Arc<NormalizedScene>, String> {
     let host = scene_host_path(Path::new(path_str));
     let path = host.as_path();
@@ -239,6 +259,7 @@ pub(super) fn load_snapshot(
         layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+        include_hidden_layers,
     };
     let budget = scene_cache_budget_bytes();
     let cache = SCENE_CACHE.get_or_init(|| {
@@ -280,9 +301,10 @@ pub(super) fn load_snapshot(
                     } else {
                         crate::doc_loader::derive_request_identity(path_str, version, &deps, &key.policy, path)?;
                     }
-                    if window.is_none() {
+                    if window.is_none() && !include_hidden_layers {
                         crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &hit);
                     }
+                    record_scene_build_flow(&hit, layout, include_hidden_layers, "hit");
                     return Ok(hit);
                 }
             }
@@ -306,7 +328,7 @@ pub(super) fn load_snapshot(
         );
         let mut scene = build_scene_with_diagnostics(
             &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
-            Some(&failures), window.filter(|_| known.is_none()),
+            Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);
         drop(xrefs);
@@ -356,9 +378,10 @@ pub(super) fn load_snapshot(
         drop(evicted);
         crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
         crate::doc_loader::record_request_identity(path_str, &doc_id, legacy.as_deref())?;
-        if window.is_none() {
+        if window.is_none() && !include_hidden_layers {
             crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &scene);
         }
+        record_scene_build_flow(&scene, layout, include_hidden_layers, "built");
         return Ok(scene);
     }
     Err("InputChanged: file changed repeatedly during scene construction".to_owned())
@@ -384,6 +407,7 @@ pub fn peek_cached_query_enrich_any<T: Send + Sync + 'static>(
         layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+        include_hidden_layers: false,
     };
     let cache = SCENE_CACHE.get()?;
     let lru = lock_scene_cache(cache);
@@ -450,6 +474,7 @@ pub fn get_or_init_cached_query_enrich_any<T: Send + Sync + 'static>(
         layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+        include_hidden_layers: false,
     };
     let (cell, scene, source_doc) = {
         let cache = SCENE_CACHE.get()?;

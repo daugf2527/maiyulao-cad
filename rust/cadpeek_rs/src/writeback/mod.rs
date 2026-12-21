@@ -250,7 +250,12 @@ impl<'a> WritebackTransaction<'a> {
                 "Writeback transaction has no staged file to commit",
             ));
         };
-        match self.mode {
+        let mode_str = match self.mode {
+            PublishMode::Replace => "replace",
+            PublishMode::CreateNew => "create",
+        };
+        let fmt_str = if self.is_dwg { "dwg" } else { "dxf" };
+        let res = match self.mode {
             PublishMode::Replace => {
                 let key = normalized_target_lock_key(self.target);
                 let lock = WRITEBACK_LOCKS.acquire(&key);
@@ -267,7 +272,30 @@ impl<'a> WritebackTransaction<'a> {
                 self.verify_source_invariant()?;
                 before_publish()
             }),
+        };
+        match &res {
+            Ok(_) => {
+                crate::cad_flow_step!(
+                    "write.commit",
+                    format!(
+                        "{mode_str},{fmt_str},{}",
+                        crate::cad_trace::compact_path(&self.target.to_string_lossy())
+                    ),
+                    format!("ok,bytes={}", fs::metadata(self.target).map_or(0, |m| m.len()))
+                );
+            }
+            Err(err) => {
+                crate::cad_flow_step!(
+                    "write.commit",
+                    format!(
+                        "{mode_str},{fmt_str},{}",
+                        crate::cad_trace::compact_path(&self.target.to_string_lossy())
+                    ),
+                    format!("ERR:{}", err.code().as_str())
+                );
+            }
         }
+        res
     }
 }
 

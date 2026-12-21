@@ -12,15 +12,16 @@ Tier A (Source & Plugin Manifests — MUST all equal `rust/cadpeek_rs/Cargo.toml
   8.  rust/crates/cad-standards/Cargo.toml
   9.  rust/crates/cad-sidecar/Cargo.toml
   10. rust/crates/cad-scene-ir/Cargo.toml
-  11. pyproject.toml
-  12. rust/cadpeek_rs/pyproject.toml
-  13. package.json
-  14. server.json (top-level `version`)
-  15. gemini-extension.json
-  16. .claude-plugin/plugin.json
-  17. .claude-plugin/marketplace.json (`plugins[0].version`)
-  18. .codex-plugin/plugin.json
-  19. .cursor-plugin/plugin.json
+  11. rust/crates/cad-vm/Cargo.toml
+  12. pyproject.toml
+  13. rust/cadpeek_rs/pyproject.toml
+  14. package.json
+  15. server.json (top-level `version`)
+  16. gemini-extension.json
+  17. .claude-plugin/plugin.json
+  18. .claude-plugin/marketplace.json (`plugins[0].version`)
+  19. .codex-plugin/plugin.json
+  20. .cursor-plugin/plugin.json
 
 Tier B (Published Release Binary Installers & Pinned SHA-256 Checksums):
   1. Formula/maiyulao-cad.rb
@@ -58,6 +59,7 @@ CARGO_MANIFESTS = [
     "rust/crates/cad-standards/Cargo.toml",
     "rust/crates/cad-sidecar/Cargo.toml",
     "rust/crates/cad-scene-ir/Cargo.toml",
+    "rust/crates/cad-vm/Cargo.toml",
 ]
 
 PYPROJECT_MANIFESTS = [

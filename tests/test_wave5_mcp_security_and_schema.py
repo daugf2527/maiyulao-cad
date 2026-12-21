@@ -102,7 +102,7 @@ def test_issue23_utf8_bom_first_line_and_content_length(tmp_path: Path) -> None:
     lines = [json.loads(line) for line in cp.stdout.splitlines() if line.strip()]
     assert [r["id"] for r in lines] == [1, 2]
     assert lines[0]["result"]["serverInfo"]["name"] == "maiyulao-cad"
-    assert len(lines[1]["result"]["tools"]) == 7
+    assert [t["name"] for t in lines[1]["result"]["tools"]] == ["cad_eval"]
 
     body = b'{"jsonrpc":"2.0","id":10,"method":"ping"}'
     cl_bom = b"\xef\xbb\xbf" + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
@@ -215,9 +215,11 @@ def test_issue24_cad_render_labels_json_refuses_overwrite_without_flag(tmp_path:
     exported = json.loads(victim.read_text(encoding="utf-8"))
     assert "labels" in exported and exported["label_count"] >= 1
 
-    # 4. Verify `overwrite` is declared in tools/list for cad_render
+    # 4. Verify `overwrite` is declared in tools/list for cad_render (legacy core profile)
     tl_cp = _run_mcp_batch(
-        b'{"jsonrpc":"2.0","id":4,"method":"tools/list"}\n', cwd=tmp_path
+        b'{"jsonrpc":"2.0","id":4,"method":"tools/list"}\n',
+        extra_cli_args=["--profile", "core"],
+        cwd=tmp_path,
     )
     tools = {t["name"]: t for t in json.loads(tl_cp.stdout)["result"]["tools"]}
     ow_schema = tools["cad_render"]["inputSchema"]["properties"]["overwrite"]

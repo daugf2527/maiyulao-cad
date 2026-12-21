@@ -198,13 +198,19 @@ def test_thin_python_wrapper_and_mcp_and_adversarial_gates(tmp_path: Path):
     st_scaled = cadpeek.stats_drawing(dxf_p, unit="mm", scale=100.0)
     assert (st_scaled.get("total_net_area_m2") or 0.0) > 0.0
 
-    # 3. Verify native `maiyulao-cad mcp` stdio exposes 7 orthogonal tools
+    # 3. Verify native `maiyulao-cad mcp` stdio defaults to compiler (`cad_eval`) and `--profile core` exposes 7 legacy tools
     if RUST_BIN.is_file():
         req = (
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}\n'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
         )
-        proc = subprocess.run([str(RUST_BIN), "mcp"], input=req, capture_output=True, text=True, timeout=15)
+        proc_default = subprocess.run([str(RUST_BIN), "mcp"], input=req, capture_output=True, text=True, timeout=15)
+        assert proc_default.returncode == 0, proc_default.stderr
+        default_lines = [json.loads(line) for line in proc_default.stdout.strip().splitlines() if line.strip()]
+        default_tools = [t["name"] for t in default_lines[1]["result"]["tools"]]
+        assert default_tools == ["cad_eval"]
+
+        proc = subprocess.run([str(RUST_BIN), "mcp", "--profile", "core"], input=req, capture_output=True, text=True, timeout=15)
         assert proc.returncode == 0, proc.stderr
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         tools = [t["name"] for t in lines[1]["result"]["tools"]]
@@ -628,7 +634,7 @@ def test_v10_bbox_containment_filtered_search_any_text_and_mcp_measure_offset(tm
                 "arguments": {"file": str(box_dxf), "instances": True, "offset": 1, "limit": 1}
             }}),
         ]) + "\n"
-        proc = subprocess.run([str(RUST_BIN), "mcp"], input=mcp_reqs, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([str(RUST_BIN), "mcp", "--profile", "core"], input=mcp_reqs, capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         resps = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         assert len(resps) == 3

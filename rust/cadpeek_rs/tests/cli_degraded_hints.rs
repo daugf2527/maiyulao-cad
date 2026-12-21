@@ -145,10 +145,11 @@ fn stage_synthetic(tmp: &Path) -> [(&'static str, PathBuf); 2] {
     let outside = tmp.join("outside");
     std::fs::create_dir_all(&outside).expect("create outside dir");
     let child = r12_header()
-        + &dxf(&[
+        + dxf(&[
             "0", "SECTION", "2", "ENTITIES", "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0",
             "11", "5", "21", "5", "31", "0", "0", "ENDSEC", "0", "EOF",
-        ]);
+        ])
+        .as_str();
     std::fs::write(outside.join("child.dxf"), child).expect("write outside/child.dxf");
     [
         ("blocked", write_host(&tmp.join("blocked"), "../outside/child.dxf")),

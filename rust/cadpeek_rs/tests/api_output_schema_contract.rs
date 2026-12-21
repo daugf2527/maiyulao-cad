@@ -47,7 +47,8 @@ const AGENT_FIELDS: [&str; 9] = [
 ];
 
 /// tools/list 的五个 MCP profile
-const PROFILES: [McpProfile; 5] = [
+const PROFILES: [McpProfile; 6] = [
+    McpProfile::Compiler,
     McpProfile::Core,
     McpProfile::Full,
     McpProfile::Aec,

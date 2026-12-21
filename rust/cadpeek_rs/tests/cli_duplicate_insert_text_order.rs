@@ -101,18 +101,18 @@ fn write_fixture(tmp: &Path, name: &str, inserts: &[(&str, &str)]) -> PathBuf {
         "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009", "9", "$HANDLING", "70", "1", "9",
         "$HANDSEED", "5", "200", "0", "ENDSEC",
     ]);
-    text += &dxf(&[
+    text.push_str(&dxf(&[
         "0", "SECTION", "2", "BLOCKS", "0", "BLOCK", "8", "0", "2", "TAG", "70", "0", "10", "0.0", "20", "0.0",
         "30", "0.0", "3", "TAG", "0", "TEXT", "5", "50", "8", "0", "10", "0.0", "20", "0.0", "30", "0.0", "40",
         "2.5", "1", "X", "0", "ENDBLK", "8", "0", "0", "ENDSEC",
-    ]);
-    text += &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    ]));
+    text.push_str(&dxf(&["0", "SECTION", "2", "ENTITIES"]));
     for (handle, layer) in inserts {
-        text += &dxf(&[
+        text.push_str(&dxf(&[
             "0", "INSERT", "5", handle, "8", layer, "2", "TAG", "10", "100.0", "20", "200.0", "30", "0.0",
-        ]);
+        ]));
     }
-    text += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    text.push_str(&dxf(&["0", "ENDSEC", "0", "EOF"]));
     let file = tmp.join(name);
     std::fs::write(&file, text).expect("write DXF");
     file

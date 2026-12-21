@@ -211,7 +211,7 @@ def test_claude_cli_backend_builds_command(tmp_path, monkeypatch):
     assert flag("--max-budget-usd") == "1.5"
     config = json.loads(Path(flag("--mcp-config")).read_text(encoding="utf-8"))
     assert config == {"mcpServers": {"maiyulao-cad": {
-        "command": "/opt/cad", "args": ["mcp", "--workspace", str(tmp_path)], "env": {}}}}
+        "command": "/opt/cad", "args": ["mcp", "--profile", "core", "--workspace", str(tmp_path)], "env": {}}}}
     assert kwargs["cwd"] == tmp_path and kwargs["timeout"] == 30
     assert not [k for k in kwargs["env"] if k.startswith(("CADPEEK_", "MAIYULAO_"))]
 
@@ -371,7 +371,11 @@ def test_pi_backend_isolates_agent_dir(tmp_path, monkeypatch):
         assert flag in argv
     assert seen["files"] == ["mcp.json", "models.json", "settings.json"]
     assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["exposure"] == "direct"
+    assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["args"] == ["mcp", "--profile", "core", "--workspace", str(ws)]
     assert not seen["agent_dir"].exists()  # throwaway agent dir is removed
+
+    ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models, arm=ate.COMPILER_ARM)
+    assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["args"] == ["mcp", "--workspace", str(ws)]
 
     ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models, arm=ate.CODE_ARM)
     argv = seen["argv"]

@@ -969,6 +969,11 @@ pub fn stats_impl_with_opts(
         (out_net_area.is_some() && !out_loops_incomplete).then_some(out_area_certainty),
         crate::has_doc_completeness_degradation(&out_degraded_reasons),
     )).transpose()?;
+    crate::cad_flow_step!(
+        "measure.compute",
+        format!("{},layout={}", crate::cad_trace::compact_path(path_str), scene.active_layout),
+        format!("vis={vis_entities},inc={},net_m2={}", usize::from(out_loops_incomplete), out_net_area_m2.map_or_else(|| "none".to_owned(), |a| format!("{a:.2}")))
+    );
     Ok(StatsOutput {
         ok: true,
         probe,

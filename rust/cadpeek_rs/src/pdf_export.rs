@@ -1907,6 +1907,15 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
     }
     let bbox = summary_pdf_bbox(&pages);
     let degraded = !degraded_reasons.is_empty();
+    crate::cad_flow_step!(
+        "render.out",
+        format!(
+            "{}->{},pdf",
+            crate::cad_trace::compact_path(path_str),
+            crate::cad_trace::compact_path(out_path_str)
+        ),
+        format!("pages={total_pages},kb={size_kb}")
+    );
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -2050,6 +2059,15 @@ pub fn export_pdf_frames(
     }
     let bbox = summary_pdf_bbox(&pages);
     let degraded = !degraded_reasons.is_empty();
+    crate::cad_flow_step!(
+        "render.out",
+        format!(
+            "{}->{},pdf",
+            crate::cad_trace::compact_path(path_str),
+            crate::cad_trace::compact_path(out_path_str)
+        ),
+        format!("pages={total_pages},kb={size_kb}")
+    );
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),

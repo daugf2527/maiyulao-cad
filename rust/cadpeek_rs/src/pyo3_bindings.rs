@@ -65,7 +65,16 @@ fn compute(
         check_process()?;
         let pool = python_pool()?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
-        pool.install(move || context.run(run))
+        pool.install(move || {
+            context.run(move || {
+                let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
+                let res = run();
+                if let Err(ref e) = res {
+                    crate::cad_trace::mark_outcome(false, e);
+                }
+                res
+            })
+        })
     })
 }
 
@@ -77,7 +86,16 @@ fn compute_typed(
         check_process().map_err(CadError::runtime)?;
         let pool = python_pool().map_err(CadError::runtime)?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
-        pool.install(move || context.run(run))
+        pool.install(move || {
+            context.run(move || {
+                let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
+                let res = run();
+                if let Err(ref e) = res {
+                    crate::cad_trace::mark_outcome(false, e.code().as_str());
+                }
+                res
+            })
+        })
     })
 }
 

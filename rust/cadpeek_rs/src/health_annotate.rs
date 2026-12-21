@@ -713,6 +713,20 @@ pub(crate) fn audit_with_health_and_context(
         precomputed_inspect: Some(inspect.as_ref()),
         precomputed_scene: scene.as_ref(),
     })?;
+    crate::cad_flow_step!(
+        "audit.run",
+        format!(
+            "{},layout={}",
+            crate::cad_trace::compact_path(opts.path_str),
+            audit.active_layout
+        ),
+        format!(
+            "status={},findings={},dim_anom={}",
+            health.status,
+            health.finding_count,
+            audit.dim_anomalies.len()
+        )
+    );
     Ok(AuditWithHealthContext {
         audit,
         health,

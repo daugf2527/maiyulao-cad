@@ -121,6 +121,12 @@ def test_positive_set_matches_ground_truth(tmp_path: Path) -> None:
     for distractor in DISTRACTORS:
         assert distractor not in reported, (distractor, reported)
 
+    pg_dangling_targets = {
+        d["target_drawing_no"] for d in res["project_graph"]["dangling_callout_refs"]
+    }
+    assert "A-102" not in pg_dangling_targets
+    assert {"A-104", "A-301"}.issubset(pg_dangling_targets)
+
 
 def test_clean_set_has_no_findings(tmp_path: Path) -> None:
     set_dir = tmp_path / "clean"
@@ -128,6 +134,8 @@ def test_clean_set_has_no_findings(tmp_path: Path) -> None:
     assert gt["findings"] == [] and gt["dangling_refs"] == []
     res = _audit(set_dir)
     assert res["ok"] is True
+    assert res["dangling_callouts_count"] == 0
+    assert res["project_graph"]["dangling_callout_refs"] == []
     pc = res["project_consistency"]
     assert pc is not None, res.get("project_consistency_unavailable_reason")
     assert pc["findings"] == []

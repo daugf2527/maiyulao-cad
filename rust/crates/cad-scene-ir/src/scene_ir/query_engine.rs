@@ -3,7 +3,7 @@ use super::*;
 
 pub use super::array_page::{QueryCountBucket, QueryCountsOpts, QueryCountsOutput};
 
-/// Compositional entity filter (`bbox ∧ layers ∧ etypes ∧ block_name ∧ text_filter ∧ include_occluded`).
+/// Compositional entity filter (`bbox ∧ layers ∧ etypes ∧ block_name ∧ text_filter ∧ include_occluded ∧ include_hidden_layers`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SceneQueryFilter<'a> {
     pub bbox: Option<[f64; 4]>,
@@ -12,6 +12,7 @@ pub struct SceneQueryFilter<'a> {
     pub block_name: Option<&'a str>,
     pub text_filter: Option<(&'a str, bool)>,
     pub include_occluded: bool,
+    pub include_hidden_layers: bool,
 }
 
 /// Deterministic cursor window (`limit == 0` means unbounded).
@@ -163,6 +164,8 @@ pub struct OwnedQueryEntity {
     pub entity: SceneEntity,
     pub include_points: bool,
     pub viewport_ref: Option<(usize, u128)>,
+    pub layer_hidden: bool,
+    pub layer_frozen: bool,
 }
 
 impl Serialize for OwnedQueryEntity {
@@ -171,6 +174,8 @@ impl Serialize for OwnedQueryEntity {
             entity: &self.entity,
             include_points: self.include_points,
             viewport_ref: self.viewport_ref,
+            layer_hidden: self.layer_hidden,
+            layer_frozen: self.layer_frozen,
         }
         .serialize(serializer)
     }
@@ -322,10 +327,15 @@ pub fn query_entity_view<'a>(
         filter,
         cursor,
         |_| {},
-        |index, entity| QueryEntity {
-            entity,
-            include_points,
-            viewport_ref: source::viewport_ref(scene, index),
+        |index, entity| {
+            let (layer_hidden, layer_frozen) = scene.row_hidden_flags(&entity.layer);
+            QueryEntity {
+                entity,
+                include_points,
+                viewport_ref: source::viewport_ref(scene, index),
+                layer_hidden,
+                layer_frozen,
+            }
         },
     )
 }
@@ -344,6 +354,7 @@ pub fn entity_page<'a, Row>(
         block_name,
         text_filter,
         include_occluded,
+        include_hidden_layers: _,
     } = *filter;
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -489,6 +500,11 @@ pub fn entity_page<'a, Row>(
     let returned = entities.len();
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
+    crate::cad_flow_step!(
+        "query.filter",
+        format!("layout={},l={},t={},bb={}", scene.active_layout, layers.len(), etypes.len(), usize::from(bbox.is_some())),
+        format!("scanned={}->matched={},page={}", scene.entities.len(), total, returned)
+    );
     Ok(QueryResult {
         snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
@@ -606,10 +622,13 @@ pub fn query_layouts_paged_typed(
             result.degraded_reasons
         } else {
             let result = page.entity_rows(opts.filter.include_occluded, |index, entity| {
+                let (layer_hidden, layer_frozen) = scene.row_hidden_flags(&entity.layer);
                 OwnedQueryEntity {
                     entity: project_entity(index, entity),
                     include_points: opts.include_points,
                     viewport_ref: source::viewport_ref(scene, index),
+                    layer_hidden,
+                    layer_frozen,
                 }
             })?;
             total += result.total;
@@ -723,6 +742,7 @@ pub fn query_layouts_paged(
                 block_name: block,
                 text_filter,
                 include_occluded,
+                include_hidden_layers: false,
             },
             cursor: PageCursor::new(offset, limit),
             include_points,
@@ -872,6 +892,7 @@ pub fn list_block_instances_with_opts(
         block_name: opts.block_filter,
         text_filter: None,
         include_occluded: false,
+        include_hidden_layers: false,
     };
     QueryPage::load_with_opts(path, layout, opts.auto_rotate, &filter, opts.cursor, true)?
         .instance_rows(Clone::clone)

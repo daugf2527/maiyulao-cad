@@ -257,7 +257,7 @@ fn ucs_entities() -> String {
     let corners = [(600.0, -400.0), (1900.0, -400.0), (1900.0, 700.0), (600.0, 700.0)]
         .map(|p| rot(UCS_DEG, p));
     for i in 0..4 {
-        ents += &line_ent(corners[i], corners[(i + 1) % 4]);
+        ents.push_str(&line_ent(corners[i], corners[(i + 1) % 4]));
     }
     ents
 }

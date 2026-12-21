@@ -212,6 +212,8 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    hidden_layer_entity_count: usize,
+    hidden_by_layer: BTreeMap<String, usize>,
     missing_xrefs_count: usize,
     missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
@@ -885,6 +887,8 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             invalid_entities_skipped: 0,
+            hidden_layer_entity_count: 0,
+            hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
@@ -1263,7 +1267,7 @@ pub fn build_normalized_scene_tracked(
             doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), Some(&mut failures),
         )
     };
-    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None)
+    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None, false)
 }
 
 pub fn build_scene_with_references(
@@ -1274,7 +1278,7 @@ pub fn build_scene_with_references(
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
 ) -> Result<NormalizedScene, String> {
-    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None)
+    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
 }
 
 fn ordered_xref_documents(
@@ -1304,6 +1308,7 @@ fn build_scene_with_diagnostics(
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
     xref_failures: Option<&crate::fidelity_ext::XrefFailures>,
     window: Option<&QueryWindow>,
+    include_hidden_layers: bool,
 ) -> Result<NormalizedScene, String> {
     let _building = crate::memory_budget::reserve("scene", doc.entities().count().saturating_mul(1024))?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
@@ -1408,6 +1413,8 @@ fn build_scene_with_diagnostics(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+        hidden_layer_entity_count: 0,
+        hidden_by_layer: BTreeMap::new(),
         missing_xrefs_count: 0,
         missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
@@ -1439,6 +1446,7 @@ fn build_scene_with_diagnostics(
         track_paths: true,
         emit_attribs_on_skip_children: false,
         attribs_after_children: true,
+        include_hidden_layers,
     };
     let active_prep = std::cell::Cell::new(0usize);
     let clip_depth = std::cell::Cell::new(0usize);
@@ -1563,7 +1571,7 @@ fn build_scene_with_diagnostics(
             );
         }
 
-        let model_bbox_index = any_planar_vp.then(|| {
+        let model_bbox_index = (any_planar_vp && !include_hidden_layers).then(|| {
             model_vp_cache::ModelBBoxIndex::build(doc, &canonical_layer_states, &root_anno_scale)
         });
         let mut vp_snapshots: HashMap<
@@ -1827,6 +1835,8 @@ fn build_scene_with_diagnostics(
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
+    let hidden_layer_entity_count = ctx.hidden_layer_entity_count;
+    let hidden_by_layer = ctx.hidden_by_layer;
     let missing_xref_blocks = ctx.missing_xref_blocks;
     let spline_errors = ctx.spline_errors.into_iter().map(str::to_owned).collect();
     let projection_errors = ctx.projection_errors.into_iter()
@@ -1905,6 +1915,9 @@ fn build_scene_with_diagnostics(
         spline_errors,
         projection_errors,
         occluded_entities_count,
+        include_hidden_layers,
+        hidden_layer_entity_count,
+        hidden_by_layer,
         calibrated_scale,
         dim_samples,
         query_enrich: None,
@@ -1949,8 +1962,10 @@ pub mod stitch;
 use stitch::stitch_open_segments_for_space;
 
 mod area_engine;
+mod hidden_layers;
 mod paperspace_measure;
 pub use area_engine::*;
+pub use hidden_layers::*;
 pub use paperspace_measure::*;
 
 #[cfg(any(test, feature = "test-probes"))]

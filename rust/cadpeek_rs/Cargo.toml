@@ -11,6 +11,7 @@ members = [
     "../crates/cad-enablers",
     "../crates/cad-sidecar",
     "../crates/cad-scene-ir",
+    "../crates/cad-vm",
 ]
 default-members = ["."]
 
@@ -70,9 +71,10 @@ required-features = ["engine-eval"]
 
 [features]
 source-audit = ["cli", "acadrust/serde"]
-default = ["python"]
+default = ["python", "agent-compiler"]
 python = ["dep:pyo3"]
-cli = ["dep:clap", "dep:sha2"]
+cli = ["dep:clap", "dep:sha2", "agent-compiler"]
+agent-compiler = ["dep:cad-vm"]
 engine-eval = ["cad-scene-ir/engine-eval"]
 polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
@@ -94,6 +96,7 @@ cad-scene-ir = { path = "../crates/cad-scene-ir" }
 cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
+cad-vm = { path = "../crates/cad-vm", optional = true }
 base64 = "0.22"
 calamine = { version = "0.40", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }

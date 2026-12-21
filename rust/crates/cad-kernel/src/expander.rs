@@ -530,6 +530,9 @@ pub struct WalkOptions {
     /// popping cell `(0, 0)`'s own `XCLIP`), preserving AutoCAD painter's order & wipeout
     /// non-occlusion for `scene_ir` and `rich_ir`. Defaults to `false` (pre-cell emission).
     pub attribs_after_children: bool,
+    /// When `true`, include entities and `ATTRIB`s on frozen, turned-off, or viewport-frozen
+    /// layers instead of skipping them (#288). Defaults to `false` (AutoCAD visibility rules).
+    pub include_hidden_layers: bool,
 }
 
 impl Default for WalkOptions {
@@ -543,6 +546,7 @@ impl Default for WalkOptions {
             track_paths: true,
             emit_attribs_on_skip_children: true,
             attribs_after_children: false,
+            include_hidden_layers: false,
         }
     }
 }
@@ -558,6 +562,8 @@ pub struct WalkOutcome {
     pub cycle_refs_count: usize,
     pub minsert_cells_truncated: usize,
     pub budget_exhausted: bool,
+    pub hidden_layer_skipped: usize,
+    pub viewport_frozen_skipped: usize,
 }
 
 /// External XREF sub-document context returned by [`WalkHooks::resolve_xref`].
@@ -1258,17 +1264,19 @@ impl<'a> SceneWalker<'a> {
         let inherited_parent = inherit.depth > 0
             && (c.layer.is_empty() || c.layer == "0")
             && !inherit.parent_layer.is_empty();
-        if !inherited_parent {
+        if !inherited_parent && !self.opts.include_hidden_layers {
             if env
                 .vp_frozen
                 .is_some_and(|vf| set_contains_ascii_ci(vf, eff_layer))
             {
+                rt.outcome.viewport_frozen_skipped += 1;
                 sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::ViewportFrozen);
                 return;
             }
             if crate::layer_table::get_ascii_ci(env.layer_states, eff_layer)
                 .is_some_and(|ls| !ls.visible)
             {
+                rt.outcome.hidden_layer_skipped += 1;
                 sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::LayerHidden);
                 return;
             }
@@ -1680,7 +1688,7 @@ impl<'a> SceneWalker<'a> {
         ins_layer_color: ResolvedEntityColor,
         ins_nonplot: bool,
         depth: usize,
-        rt: &WalkRuntime,
+        rt: &mut WalkRuntime,
         sink: &mut dyn SceneSink<'a>,
     ) {
         if ins.attributes.is_empty() {
@@ -1696,17 +1704,19 @@ impl<'a> SceneWalker<'a> {
                 effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
             let att_inherited =
                 (att.common.layer.is_empty() || att.common.layer == "0") && !eff_ins_layer.is_empty();
-            if !att_inherited {
+            if !att_inherited && !self.opts.include_hidden_layers {
                 if env
                     .vp_frozen
                     .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
                 {
+                    rt.outcome.viewport_frozen_skipped += 1;
                     sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::ViewportFrozen);
                     continue;
                 }
                 if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
                     .is_some_and(|ls| !ls.visible)
                 {
+                    rt.outcome.hidden_layer_skipped += 1;
                     sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::LayerHidden);
                     continue;
                 }

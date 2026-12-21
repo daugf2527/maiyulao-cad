@@ -558,7 +558,7 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), String> {
-    run_mcp_stdio_with_rw_profile(reader, writer, "core")
+    run_mcp_stdio_with_rw_profile(reader, writer, "compiler")
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with explicit security & profile configuration.
@@ -571,24 +571,24 @@ pub fn run_mcp_stdio_with_profile(profile: &str) -> Result<(), String> {
     runtime::stdio(profile)
 }
 
-/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop using the default `"core"` profile.
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop using the default `"compiler"` profile.
 pub fn run_mcp_stdio() -> Result<(), String> {
-    run_mcp_stdio_with_profile("core")
+    run_mcp_stdio_with_profile("compiler")
 }
 
-/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF (defaults to `"core"` profile).
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF (defaults to `"compiler"` profile).
 pub fn run_mcp_stdio_server() -> Result<(), String> {
-    run_mcp_stdio_with_profile("core")
+    run_mcp_stdio_with_profile("compiler")
 }
 
-/// Process a single JSON-RPC 2.0 message under the default `"core"` profile.
+/// Process a single JSON-RPC 2.0 message under the default `"compiler"` profile.
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
-    handle_mcp_message_with_profile(raw_line, "core")
+    handle_mcp_message_with_profile(raw_line, "compiler")
 }
 
-/// Process a single JSON-RPC 2.0 message under the specified `profile` (`"core"` | `"full"` | `"aec"` | `"mcad"`).
+/// Process a single JSON-RPC 2.0 message under the specified `profile` (`"compiler"` | `"core"` | `"full"` | `"aec"` | `"mcad"` | `"extended"`).
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<String> {
@@ -654,8 +654,23 @@ fn handle_request_with_config(
                     .and_then(|v| v.as_str()),
             )
             .as_str();
-            Some(jsonrpc_ok(
-                id,
+            let result = if cad_plugin_api::McpProfile::parse(profile)
+                == cad_plugin_api::McpProfile::Compiler
+            {
+                json!({
+                    "protocolVersion": negotiated_ver,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
+                    },
+                    "serverInfo": {
+                        "name": "maiyulao-cad",
+                        "version": CORE_VERSION
+                    },
+                    "instructions": "Use `cad_eval` to run JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad`. Prefer `const doc = cad.open(path)` to reuse the in-memory document cache, filter in Rust (`doc.entities/rawEntities/texts/dimensions/inserts/loops/duplicateSegments`), pass `{ include_hidden: true }` when inspecting frozen/off layers, pass a directory path to `cad.audit(dirPath)` for multi-sheet project consistency, return `doc.render('preview.jpg', ...)` to inspect drawings visually, and call `cad.dts()` for the full TypeScript API declaration."
+                })
+            } else {
                 json!({
                     "protocolVersion": negotiated_ver,
                     "capabilities": {
@@ -667,8 +682,9 @@ fn handle_request_with_config(
                         "name": "maiyulao-cad",
                         "version": CORE_VERSION
                     }
-                }),
-            ))
+                })
+            };
+            Some(jsonrpc_ok(id, result))
         }
         "ping" => Some(jsonrpc_ok(id, json!({}))),
         "tools/list" => {
@@ -794,6 +810,7 @@ fn is_known_mcp_tool(name: &str) -> bool {
             | "cad_health"
             | "cad_tile"
             | "cad_batch"
+            | "cad_eval"
     )
 }
 
@@ -868,6 +885,28 @@ fn run_tool(
     let verb = tool_name.strip_prefix("cad_").unwrap_or(tool_name);
     let trace = crate::cad_trace::IdentityTrace::begin("mcp", verb);
     let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args, config)));
+    if crate::cad_trace::is_recording_flow() {
+        match &outcome {
+            Ok(Ok((val, img))) => {
+                let bytes = serde_json::to_string(val).map_or(0, |s| s.len());
+                let img_bytes = img.as_ref().map_or(0, Vec::len);
+                crate::cad_trace::record_step(
+                    "mcp.reply",
+                    verb,
+                    &format!("ok,bytes={bytes},img={img_bytes}"),
+                );
+            }
+            Ok(Err(f)) => {
+                let code = f.code.map_or("TOOL_ERROR", |c| c.as_str());
+                crate::cad_trace::mark_outcome(false, code);
+                crate::cad_trace::record_step("mcp.reply", verb, &format!("ERR:{code}"));
+            }
+            Err(_) => {
+                crate::cad_trace::mark_outcome(false, "INTERNAL_PANIC");
+                crate::cad_trace::record_step("mcp.reply", verb, "ERR:INTERNAL_PANIC");
+            }
+        }
+    }
     drop(trace);
     if request_cancelled() {
         return None;
@@ -1126,6 +1165,7 @@ fn dispatch_tool(
         "cad_health" => tool_cad_health(args).map(|v| (v, None)),
         "cad_tile" => tool_cad_tile(args, config).map(|v| (v, None)),
         "cad_batch" => tool_cad_batch(args, config).map(|v| (v, None)),
+        "cad_eval" => tool_cad_eval(args, config),
         _ => Err(CadError::unknown_tool(format!("'{name}'"))),
     }
     .map_err(output::ToolFailure::from)
@@ -1476,6 +1516,92 @@ fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> R
         .map_err(CadError::from)
 }
 
+#[cfg(feature = "agent-compiler")]
+fn find_eval_raster_out_path(val: &Value) -> Option<&str> {
+    let is_raster = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png")
+    };
+    let obj = val.as_object()?;
+    if let Some(p) = obj
+        .get("out_path")
+        .and_then(Value::as_str)
+        .filter(|s| is_raster(s))
+    {
+        return Some(p);
+    }
+    for v in obj.values() {
+        if let Some(p) = v
+            .as_object()
+            .and_then(|m| m.get("out_path"))
+            .and_then(Value::as_str)
+            .filter(|s| is_raster(s))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "agent-compiler")]
+fn extract_eval_inline_image(eval_out: &Value, config: &McpServerConfig) -> Option<Vec<u8>> {
+    let result = eval_out.get("result")?;
+    let raw_path = find_eval_raster_out_path(result)?;
+    let resolved =
+        policy::validate_mcp_output_path(raw_path, OutputTargetKind::File, &[], config).ok()?;
+    let max_bytes = (mcp_result_limit_bytes() / 2).min(4 * 1024 * 1024);
+    let meta = fs::metadata(&resolved).ok()?;
+    if !meta.is_file() || meta.len() == 0 || (meta.len() as usize) > max_bytes {
+        return None;
+    }
+    let bytes = fs::read(&resolved).ok()?;
+    image::guess_format(&bytes).ok()?;
+    Some(bytes)
+}
+
+fn tool_cad_eval(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), CadError> {
+    let code = req_str(args, "code")?;
+    let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+    #[cfg(feature = "agent-compiler")]
+    {
+        let max_instructions = match timeout_ms {
+            Some(ms) => ((ms.clamp(100, 120_000) as usize).saturating_mul(500)).max(5_000_000),
+            None => 5_000_000,
+        };
+        let ws = config
+            .workspace
+            .clone()
+            .or_else(|| Some(config.startup_cwd.clone()));
+        let opts = crate::compiler_host::CompilerEvalOpts {
+            workspace: ws,
+            max_instructions,
+            filename: "cad_eval.js".to_owned(),
+        };
+        let eval_out = crate::compiler_host::eval_cad_script(code, &opts).map_err(|err_val| {
+            let msg = serde_json::to_string(&err_val).unwrap_or_else(|_| {
+                err_val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cad_eval execution failed")
+                    .to_owned()
+            });
+            CadError::runtime(msg)
+        })?;
+        let img = extract_eval_inline_image(&eval_out, config);
+        Ok((eval_out, img))
+    }
+    #[cfg(not(feature = "agent-compiler"))]
+    {
+        let _ = (code, timeout_ms, config);
+        Err(CadError::runtime(
+            "cad_eval requires building maiyulao-cad with the `agent-compiler` feature",
+        ))
+    }
+}
+
 fn tool_cad_query(args: &Value) -> Result<Value, CadError> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1562,6 +1688,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     let limit = opt_usize(args, "limit", 200);
     let include_points = opt_bool(args, "include_points", false);
     let include_occluded = opt_bool(args, "include_occluded", false);
+    let include_hidden =
+        opt_bool(args, "include_hidden", false) || opt_bool(args, "include_hidden_layers", false);
     let group = QueryFlagSpec {
         has_source,
         has_text,
@@ -1647,18 +1775,15 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     if aggregate {
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x, y, u, v)| [x, y, u, v]);
-        let mut val = QueryPage::counts(
-            file,
-            layout,
-            !no_rotate,
-            bbox,
-            &layers,
-            &types,
-            block_name,
-            has_instances,
-            include_occluded,
-            group,
-        )?;
+        let filter = crate::scene_ir::SceneQueryFilter {
+            bbox, layers: &layers, etypes: &types, block_name,
+            text_filter: None, include_occluded, include_hidden_layers: include_hidden,
+        };
+        let typed = QueryPage::counts_typed(file, layout, &crate::scene_ir::QueryCountsOpts {
+            auto_rotate: !no_rotate, filter, instances: has_instances, group_by: group,
+        })?;
+        let mut val = serde_json::to_value(typed)
+            .map_err(|e| CadError::runtime(format!("Failed serializing query counts: {e}")))?;
         let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
             Path::new(file),
             snapshot_version,
@@ -1722,26 +1847,22 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         let text_filter = pattern_opt.map(|p| (p, is_regex));
-        let mut val = query_layouts_paged(
+        let filter = crate::scene_ir::SceneQueryFilter {
+            bbox: None, layers: &layers, etypes: &types, block_name,
+            text_filter, include_occluded, include_hidden_layers: include_hidden,
+        };
+        let typed = crate::scene_ir::query_layouts_paged_typed(
             file,
             &layout_names,
-            !no_rotate,
-            &layers,
-            &types,
-            block_name,
-            text_filter,
-            has_instances && pattern_opt.is_none(),
-            include_points,
-            include_occluded,
-            offset,
-            eff_limit,
-            |lay| {
-                Ok(
-                    resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                )
+            &crate::scene_ir::QueryExecOpts {
+                auto_rotate: !no_rotate, filter,
+                cursor: crate::scene_ir::PageCursor::new(offset, eff_limit),
+                include_points, instances: has_instances && pattern_opt.is_none(),
             },
+            |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
         )?;
+        let mut val = serde_json::to_value(typed)
+            .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")))?;
         let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
             Path::new(file),
             snapshot_version,
@@ -1810,18 +1931,12 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if has_instances && pattern_opt.is_none() {
-        let page = QueryPage::load(
-            file,
-            layout,
-            !no_rotate,
-            bbox,
-            &layers,
-            &[],
-            block_name,
-            None,
-            true,
-            offset,
-            limit,
+        let filter = crate::scene_ir::SceneQueryFilter {
+            bbox, layers: &layers, etypes: &[], block_name,
+            text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
+        };
+        let page = QueryPage::load_with_opts(
+            file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, limit), true,
         )?;
         let res = page.instances()?;
         let blocks = if include_blocks {
@@ -1904,18 +2019,12 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     }
 
     let text_filter = pattern_opt.map(|p| (p, is_regex));
-    let page = QueryPage::load(
-        file,
-        layout,
-        !no_rotate,
-        bbox,
-        &layers,
-        &types,
-        block_name,
-        text_filter,
-        false,
-        offset,
-        eff_limit,
+    let filter = crate::scene_ir::SceneQueryFilter {
+        bbox, layers: &layers, etypes: &types, block_name,
+        text_filter, include_occluded, include_hidden_layers: include_hidden,
+    };
+    let page = QueryPage::load_with_opts(
+        file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, eff_limit), false,
     )?;
     let res = page.entities(include_points, include_occluded)?;
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
@@ -3991,8 +4100,28 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_tools_list_defaults_to_seven_core_tools() {
-        let raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
+    fn test_mcp_tools_list_defaults_to_compiler_and_core_profile_exposes_seven_tools() {
+        let raw_default =
+            handle_mcp_message(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
+        let val_default: Value = serde_json::from_str(&raw_default).unwrap();
+        let default_tools = val_default["result"]["tools"]
+            .as_array()
+            .expect("default tools array");
+        assert_eq!(default_tools.len(), 1);
+        assert_eq!(default_tools[0]["name"], "cad_eval");
+        assert!(default_tools[0]["description"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false));
+        assert_eq!(default_tools[0]["inputSchema"]["type"], "object");
+        assert!(default_tools[0]["inputSchema"]["properties"]["code"].is_object());
+        assert_eq!(default_tools[0]["inputSchema"]["required"], json!(["code"]));
+
+        let raw = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            "core",
+        )
+        .unwrap();
         let val: Value = serde_json::from_str(&raw).unwrap();
         let tools = val["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 7);
@@ -4138,6 +4267,21 @@ mod tests {
         let val: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             val["result"]["tools"],
+            mcp_tool_definitions_for_profile("compiler")
+        );
+
+        let raw_core = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "core",
+        )
+        .unwrap();
+        assert!(
+            !raw_core.contains("outputSchema"),
+            "stateless core tools/list carries outputSchema"
+        );
+        let val_core: Value = serde_json::from_str(&raw_core).unwrap();
+        assert_eq!(
+            val_core["result"]["tools"],
             mcp_tool_definitions_for_profile("core")
         );
     }
@@ -4494,8 +4638,11 @@ mod tests {
 
     #[test]
     fn test_mcp_norm_validation_and_schema_no_rotate_fields() {
-        let raw_core_tools = handle_mcp_message(r#"{"jsonrpc":"2.0","id":30,"method":"tools/list"}"#)
-            .unwrap_or_default();
+        let raw_core_tools = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/list"}"#,
+            "core",
+        )
+        .unwrap_or_default();
         let core_val: Value = serde_json::from_str(&raw_core_tools).unwrap_or(Value::Null);
         let core_tools = core_val["result"]["tools"].as_array().cloned().unwrap_or_default();
         for name in ["cad_query", "cad_measure", "cad_render", "cad_annotate"] {

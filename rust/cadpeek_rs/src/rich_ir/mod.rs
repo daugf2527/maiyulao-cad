@@ -17,7 +17,7 @@ pub mod normalize;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use cad_kernel::sort_order::SortOrderIndex;
@@ -617,6 +617,8 @@ pub struct RichSceneIR {
     pub nonrect_vpclips: usize,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub hidden_layer_entity_count: usize,
+    pub hidden_by_layer: BTreeMap<String, usize>,
     cached_canonical: CachedCanonicalCell,
 }
 

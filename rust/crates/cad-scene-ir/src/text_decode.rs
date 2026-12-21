@@ -126,6 +126,7 @@ impl DrawingScaleContext {
             track_paths: false,
             emit_attribs_on_skip_children: true,
             attribs_after_children: false,
+            include_hidden_layers: false,
         });
         let mut hooks = cad_kernel::expander::DefaultWalkHooks;
         walker.walk_entities(

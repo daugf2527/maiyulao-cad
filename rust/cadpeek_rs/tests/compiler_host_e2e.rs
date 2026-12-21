@@ -1,0 +1,729 @@
+#![cfg(all(feature = "cli", feature = "agent-compiler"))]
+//! End-to-end integration tests for the embedded pure-Rust CAD JS/TS compiler host
+//! (`compiler_host`), `maiyulao-cad eval`, and `maiyulao-cad mcp --profile compiler`.
+
+use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts, COMPILER_DTS};
+use acadrust::{
+    entities::Text,
+    tables::Layer,
+    CadDocument, EntityType, Vector3,
+};
+use serde_json::Value;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+fn opts_in(dir: &Path) -> CompilerEvalOpts {
+    CompilerEvalOpts {
+        workspace: Some(dir.to_path_buf()),
+        max_instructions: 5_000_000,
+        filename: "test.js".to_owned(),
+    }
+}
+
+fn temp_ws() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("create .git boundary");
+    tmp
+}
+
+#[test]
+fn e2e_flange_polar_array_compile_and_verify() {
+    let ws = temp_ws();
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.circle(0, 0, 100, { layer: "OUTER" });
+        d.circle(0, 0, 40, { layer: "BORE" });
+        const pts = d.polarArray(8, 80, (i, x, y) => {
+            d.circle(x, y, 9, { layer: "HOLES" });
+        });
+        d.save("flange.dxf");
+        const doc = cad.open("flange.dxf");
+        const circles = doc.entities({ type: "CIRCLE" });
+        const holes = doc.entities({ type: "CIRCLE", layer: "HOLES" });
+        cad.assert(circles.length === 10, "expected 10 circles total");
+        cad.assert(holes.length === 8, "expected 8 bolt holes");
+        for (const h of holes) {
+            const r = Math.hypot(h.center[0], h.center[1]);
+            cad.assert(Math.abs(r - 80) < 1e-4, "hole off PCD", { r });
+            cad.assert(Math.abs(h.radius - 9) < 1e-4, "hole radius mismatch", { radius: h.radius });
+        }
+        return { total: circles.length, holes: holes.length, pts_len: pts.length };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("flange script");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["result"]["total"], 10);
+    assert_eq!(out["result"]["holes"], 8);
+    assert_eq!(out["result"]["pts_len"], 8);
+}
+
+#[test]
+fn e2e_centered_rect_axis_grid_linear_dim_and_offset_rect() {
+    let ws = temp_ws();
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        const grid = d.axisGrid({ xSpans: [3000, 4000], ySpans: [2500], overhang: 500 });
+        grid.drawAxes(d, { layer: "AXIS" });
+        grid.drawDimensions(d, { layer: "DIM", offset: 600 });
+        for (const pt of grid.intersections) {
+            d.centeredRect(pt[0], pt[1], 400, 400, { layer: "COL" });
+        }
+        d.offsetRect(0, 0, 3000, 2500, 200, { layer: "WALL_OUTER" });
+        d.rect(0, 0, 3000, 2500, { layer: "WALL_INNER" });
+        d.save("grid.dxf");
+
+        const doc = cad.open("grid.dxf");
+        const dims = doc.dimensions();
+        const colLoops = doc.loops({ layer: "COL" });
+        const innerLoops = doc.loops({ layer: "WALL_INNER" });
+        return {
+            dim_count: dims.length,
+            dim_vals: dims.map(x => Math.round(x.actual_measurement)).sort((a, b) => a - b),
+            col_loops: colLoops.length,
+            inner_area: innerLoops[0] ? Math.round(innerLoops[0].area) : 0,
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("grid script");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["result"]["dim_count"], 3);
+    assert_eq!(out["result"]["dim_vals"], serde_json::json!([2500, 3000, 4000]));
+    assert_eq!(out["result"]["col_loops"], 6);
+    assert_eq!(out["result"]["inner_area"], 7_500_000);
+}
+
+#[test]
+fn e2e_frozen_layer_summary_and_include_hidden_288() {
+    let ws = temp_ws();
+    let dxf_path = ws.path().join("frozen_text.dxf");
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_NOTES");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).expect("add frozen layer");
+
+    let mut t_vis = Text::new();
+    t_vis.value = "VISIBLE_LABEL".to_owned();
+    t_vis.height = 10.0;
+    t_vis.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+    t_vis.common.layer = "0".to_owned();
+    doc.add_entity(EntityType::Text(t_vis)).expect("add visible text");
+
+    let mut t_hid = Text::new();
+    t_hid.value = "HIDDEN_LABEL".to_owned();
+    t_hid.height = 10.0;
+    t_hid.insertion_point = Vector3::new(50.0, 0.0, 0.0);
+    t_hid.common.layer = "FROZEN_NOTES".to_owned();
+    doc.add_entity(EntityType::Text(t_hid)).expect("add frozen text");
+
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(&dxf_path)
+        .expect("write fixture dxf");
+
+    let script = r#"
+        const doc = cad.open("frozen_text.dxf");
+        const sum = doc.summary();
+        const vis = doc.texts();
+        const all = doc.texts({ include_hidden: true });
+        return {
+            hidden_count: sum.hidden_layer_entity_count,
+            hidden_by_layer: sum.hidden_by_layer,
+            vis_len: vis.length,
+            all_len: all.length,
+            hidden_row: all.find(t => t.text === "HIDDEN_LABEL"),
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("frozen script");
+    assert_eq!(out["result"]["hidden_count"], 1);
+    assert_eq!(out["result"]["hidden_by_layer"]["FROZEN_NOTES"], 1);
+    assert_eq!(out["result"]["vis_len"], 1);
+    assert_eq!(out["result"]["all_len"], 2);
+    assert_eq!(out["result"]["hidden_row"]["layer_hidden"], true);
+    assert_eq!(out["result"]["hidden_row"]["layer_frozen"], true);
+}
+
+#[test]
+fn e2e_audit_fake_dim_duplicate_segments_and_open_room_point_in_loop() {
+    let ws = temp_ws();
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        // Closed room A centered around (1500, 1500)
+        d.rect(0, 0, 3000, 3000, { layer: "WALL" });
+        // Double wall parallel 200mm away (must NOT trigger duplicateSegments)
+        d.line(0, -200, 3000, -200, { layer: "WALL" });
+        // Exact reversed duplicate segment on DUP layer
+        d.line(0, 4000, 2000, 4000, { layer: "DUP" });
+        d.line(2000, 4000, 0, 4000, { layer: "DUP" });
+        // Open room B (3 walls only, gap on right side) centered around (6500, 1500)
+        d.line(5000, 0, 8000, 0, { layer: "WALL" });
+        d.line(5000, 0, 5000, 3000, { layer: "WALL" });
+        d.line(5000, 3000, 8000, 3000, { layer: "WALL" });
+        // Fake dimension override (actual 3000, text says 3500)
+        d.linearDim([0, 0], [3000, 0], { layer: "DIM", axis: "x", offset: -500, text: "3500" });
+        d.save("audit_case.dxf");
+
+        const doc = cad.open("audit_case.dxf");
+        const dims = doc.dimensions();
+        const dups = doc.duplicateSegments();
+        const inClosed = doc.pointInLoop(1500, 1500, { layer: "WALL" });
+        const inOpen = doc.pointInLoop(6500, 1500, { layer: "WALL" });
+        return {
+            fake_delta: dims[0].mismatch_delta,
+            is_overridden: dims[0].is_overridden,
+            dup_count: dups.length,
+            dup_layer: dups[0] ? dups[0].layer : null,
+            in_closed: inClosed.inside,
+            in_open: inOpen.inside,
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("audit script");
+    assert_eq!(out["result"]["is_overridden"], true);
+    assert!((out["result"]["fake_delta"].as_f64().unwrap_or(0.0) - 500.0).abs() < 1e-3);
+    assert_eq!(out["result"]["dup_count"], 1);
+    assert_eq!(out["result"]["dup_layer"], "DUP");
+    assert_eq!(out["result"]["in_closed"], true);
+    assert_eq!(out["result"]["in_open"], false);
+}
+
+#[test]
+fn e2e_inserts_attrs_protected_edit_and_decompile_roundtrip() {
+    let ws = temp_ws();
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.block("DOOR", (b) => {
+            b.line(0, 0, 900, 0, { layer: "0" });
+            b.raw({ type: "attdef", tag: "NUMBER", at: [450, 100], height: 120, default: "D-00" });
+        });
+        d.block("DESK", (b) => {
+            b.rect(0, 0, 1200, 600, { layer: "0" });
+        });
+        d.insert("DOOR", 1000, 0, { layer: "DOORS", attrs: { NUMBER: "D-04" } });
+        d.insert("DESK", 2000, 500, { layer: "FURNITURE" });
+        d.rect(0, 0, 5000, 4000, { layer: "PROTECTED" });
+        d.save("base.dxf");
+
+        const doc = cad.open("base.dxf");
+        const doors = doc.inserts({ block: "DOOR" });
+        const desks = doc.inserts({ block: "DESK" });
+        cad.assert(doors.length === 1 && doors[0].attrs.NUMBER === "D-04", "missing DOOR attr D-04");
+        cad.assert(desks.length === 1, "missing static DESK insert");
+
+        // Legal edit: move static DESK insert by (+500, 0) while protecting PROTECTED and DOORS layers
+        doc.beginEdit()
+            .move(desks[0], 500, 0)
+            .protect({ layers: ["PROTECTED", "DOORS"] })
+            .commit("moved.dxf");
+
+        const movedDoc = cad.open("moved.dxf");
+        const movedDesks = movedDoc.inserts({ block: "DESK" });
+        const movedDoors = movedDoc.inserts({ block: "DOOR" });
+        const decomp = movedDoc.decompile();
+
+        // Illegal edit: moving entity on PROTECTED layer must fail with COACH_PROTECTED_GEOMETRY_MODIFIED
+        let protectedErr = null;
+        try {
+            const protEnts = doc.entities({ layer: "PROTECTED" });
+            doc.beginEdit()
+                .move(protEnts[0], 100, 0)
+                .protect({ layers: ["PROTECTED"] })
+                .commit("should_fail.dxf");
+        } catch (e) {
+            protectedErr = e.code || e.message;
+        }
+        return {
+            moved_x: movedDesks[0].x,
+            attr_after: movedDoors[0].attrs.NUMBER,
+            has_decompile_code: typeof decomp.code === "string" && decomp.code.includes("new cad.Drawing"),
+            protected_err: protectedErr,
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("edit+decompile script");
+    assert!((out["result"]["moved_x"].as_f64().unwrap_or(0.0) - 2500.0).abs() < 1e-4);
+    assert_eq!(out["result"]["attr_after"], "D-04");
+    assert_eq!(out["result"]["has_decompile_code"], true);
+    let err_str = out["result"]["protected_err"].as_str().unwrap_or("");
+    assert!(
+        err_str.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"),
+        "expected protected geometry error, got {err_str:?}"
+    );
+}
+
+#[test]
+fn e2e_cli_eval_and_mcp_compiler_profile() {
+    let ws = temp_ws();
+    // 1. CLI `eval --dts`
+    let dts_out = Command::new(BIN)
+        .args(["eval", "--dts"])
+        .output()
+        .expect("run eval --dts");
+    assert!(dts_out.status.success());
+    let dts_str = String::from_utf8(dts_out.stdout).expect("utf8 dts");
+    assert_eq!(dts_str, COMPILER_DTS);
+    assert!(dts_str.contains("class Drawing"));
+
+    // 2. CLI `eval --code ... --json` and stdin `-`
+    let code_out = Command::new(BIN)
+        .args(["eval", "--code", "return cad.polarPoints(4, 10).length;", "--json"])
+        .output()
+        .expect("run eval --code");
+    assert!(code_out.status.success());
+    let code_json: Value = serde_json::from_slice(&code_out.stdout).expect("json");
+    assert_eq!(code_json["ok"], true);
+    assert_eq!(code_json["result"], 4);
+
+    let mut child = Command::new(BIN)
+        .args(["eval", "-", "--workspace", ws.path().to_str().expect("utf8"), "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn eval -");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(b"const d = new cad.Drawing(); d.line(0,0,10,0); return d.save('stdin.dxf').entities_created;")
+            .expect("write stdin");
+    }
+    let stdin_res = child.wait_with_output().expect("wait eval -");
+    assert!(stdin_res.status.success());
+    let stdin_json: Value = serde_json::from_slice(&stdin_res.stdout).expect("stdin json");
+    assert_eq!(stdin_json["ok"], true);
+    assert_eq!(stdin_json["result"], 1);
+
+    // 3. Both default `mcp` (no --profile) and explicit `--profile compiler` expose strictly 1 tool (`cad_eval`),
+    //    include self-contained instructions & API description, support `cad.dts()`/`cad.help()`, and attach
+    //    inline MCP image content blocks when returning a raster render result.
+    let reqs = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"return { ans: 6 * 7, same: cad.dts() === cad.help(), hasOpen: cad.dts().includes('function open(') };"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"const w = new cad.Drawing({ units: 'mm' }); w.rect(0, 0, 100, 60, { layer: 'WALL' }); w.save('preview.dxf'); return cad.open('preview.dxf').render('preview.jpg', { max_px: 320, max_kb: 80 });"}}}"#,
+        "\n",
+    );
+    for explicit_compiler in [false, true] {
+        let mcp_ws = temp_ws();
+        let ws_str = mcp_ws.path().to_str().expect("utf8");
+        let mcp_args: Vec<&str> = if explicit_compiler {
+            vec!["mcp", "--profile", "compiler", "--workspace", ws_str]
+        } else {
+            vec!["mcp", "--workspace", ws_str]
+        };
+        let mut mcp = Command::new(BIN)
+            .args(&mcp_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp compiler");
+        if let Some(mut stdin) = mcp.stdin.take() {
+            stdin.write_all(reqs.as_bytes()).expect("write mcp");
+        }
+        let mcp_out = mcp.wait_with_output().expect("wait mcp");
+        assert!(mcp_out.status.success(), "mcp failed for {mcp_args:?}");
+        let lines: Vec<Value> = String::from_utf8(mcp_out.stdout)
+            .expect("utf8 mcp")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("jsonrpc line"))
+            .collect();
+        assert_eq!(lines.len(), 4, "{mcp_args:?}");
+        let by_id = |id: u64| {
+            lines
+                .iter()
+                .find(|l| l["id"] == id)
+                .unwrap_or_else(|| panic!("missing response id={id} for {mcp_args:?}"))
+        };
+        let init_instructions = by_id(1)["result"]["instructions"]
+            .as_str()
+            .expect("compiler initialize instructions");
+        assert!(init_instructions.contains("cad_eval"), "{mcp_args:?}");
+        assert!(init_instructions.contains("cad.dts()"), "{mcp_args:?}");
+
+        let tools = by_id(2)["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1, "{mcp_args:?}");
+        assert_eq!(tools[0]["name"], "cad_eval", "{mcp_args:?}");
+        let desc = tools[0]["description"].as_str().expect("cad_eval description");
+        assert!(desc.contains("cad.open(") && desc.contains("new cad.Drawing(") && desc.contains("cad.dts()"));
+
+        let call_text = by_id(3)["result"]["content"][0]["text"]
+            .as_str()
+            .expect("call content text");
+        let call_val: Value = serde_json::from_str(call_text).expect("call result json");
+        assert_eq!(call_val["ok"], true, "{mcp_args:?}");
+        assert_eq!(call_val["result"]["ans"], 42, "{mcp_args:?}");
+        assert_eq!(call_val["result"]["same"], true, "{mcp_args:?}");
+        assert_eq!(call_val["result"]["hasOpen"], true, "{mcp_args:?}");
+
+        let render_content = by_id(4)["result"]["content"]
+            .as_array()
+            .expect("render content array");
+        assert_eq!(by_id(4)["result"]["isError"], false, "{mcp_args:?}");
+        assert_eq!(render_content.len(), 2, "expected text + inline image block for {mcp_args:?}");
+        assert_eq!(render_content[1]["type"], "image", "{mcp_args:?}");
+        assert_eq!(render_content[1]["mimeType"], "image/jpeg", "{mcp_args:?}");
+        assert!(
+            render_content[1]["data"].as_str().is_some_and(|s| s.len() > 100),
+            "inline image base64 missing for {mcp_args:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_raw_entities_unexploded_count_and_insunits_code() {
+    let ws = temp_ws();
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.block("SYM", (b) => {
+            b.line(0, 0, 100, 0, { layer: "0" });
+            b.line(100, 0, 100, 100, { layer: "0" });
+            b.line(100, 100, 0, 100, { layer: "0" });
+            b.line(0, 100, 0, 0, { layer: "0" });
+        });
+        d.block("TAGGED", (b) => {
+            b.line(0, 0, 50, 0, { layer: "0" });
+            b.raw({ type: "attdef", tag: "ID", at: [10, 10], height: 10, default: "T0" });
+        });
+        d.insert("SYM", 0, 0, { layer: "EQUIP" });
+        d.line(200, 0, 400, 0, { layer: "EQUIP" });
+        d.line(200, 100, 400, 100, { layer: "EQUIP" });
+        d.insert("TAGGED", 500, 0, { layer: "TAG_LAYER", attrs: { ID: "T9" } });
+        d.save("raw_count.dxf");
+
+        const doc = cad.open("raw_count.dxf");
+        const sum = doc.summary();
+        const equipLayer = sum.layers.find(l => l.name === "EQUIP");
+        const rawEquip = doc.rawEntities({ layer: "EQUIP" });
+        const noExpandEquip = doc.entities({ layer: "EQUIP", expand_blocks: false });
+        const expandedEquip = doc.entities({ layer: "EQUIP" });
+        const rawInserts = doc.rawEntities({ layer: "EQUIP", type: "INSERT" });
+        const rawTagged = doc.rawEntities({ layer: "TAG_LAYER" });
+        return {
+            insunits_code: sum.insunits_code,
+            raw_total: sum.raw_top_level_entity_count,
+            equip_summary_raw: equipLayer ? equipLayer.raw_top_level_count : -1,
+            equip_summary_vis: equipLayer ? equipLayer.visible_count : -1,
+            raw_equip_len: rawEquip.length,
+            no_expand_equip_len: noExpandEquip.length,
+            expanded_equip_len: expandedEquip.length,
+            insert_block_name: rawInserts[0] ? rawInserts[0].block_name : null,
+            raw_tagged_len: rawTagged.length,
+            raw_tagged_type: rawTagged[0] ? rawTagged[0].type : null,
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("raw entities script");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["result"]["insunits_code"], 4);
+    assert_eq!(out["result"]["raw_total"], 4);
+    assert_eq!(out["result"]["equip_summary_raw"], 3);
+    assert_eq!(out["result"]["equip_summary_vis"], 6);
+    assert_eq!(out["result"]["raw_equip_len"], 3);
+    assert_eq!(out["result"]["no_expand_equip_len"], 3);
+    assert_eq!(out["result"]["expanded_equip_len"], 6);
+    assert_eq!(out["result"]["insert_block_name"], "SYM");
+    assert_eq!(out["result"]["raw_tagged_len"], 1);
+    assert_eq!(out["result"]["raw_tagged_type"], "INSERT");
+}
+
+#[test]
+fn e2e_audit_and_inspect_project_directory() {
+    let ws = temp_ws();
+    let project_dir = ws.path().join("project_set");
+    std::fs::create_dir_all(&project_dir).expect("create project_set dir");
+
+    let script = r#"
+        function saveSheet(outPath, attrs, calloutText) {
+            const d = new cad.Drawing({ units: "mm" });
+            d.rect(0, 0, 841, 594, { layer: "BORDER" });
+            d.block("TB", (b) => {
+                b.rect(0, 0, 180, 40, { layer: "0" });
+                b.line(45, 0, 45, 40, { layer: "0" });
+                b.line(0, 10, 180, 10, { layer: "0" });
+                b.line(0, 20, 180, 20, { layer: "0" });
+                b.line(0, 30, 180, 30, { layer: "0" });
+                b.text(2, 33, "COMPANY", { height: 2.5, layer: "0" });
+                b.text(2, 23, "PROJECT", { height: 2.5, layer: "0" });
+                b.text(2, 13, "DRAWING TITLE", { height: 2.5, layer: "0" });
+                b.text(2, 3, "DRAWING NO.", { height: 2.5, layer: "0" });
+                b.raw({ type: "attdef", tag: "COMPANY", prompt: "COMPANY", at: [47, 33], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "PROJECT", prompt: "PROJECT", at: [47, 23], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "TITLE", prompt: "DRAWING TITLE", at: [47, 13], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "DRAWING_NO", prompt: "DRAWING NO.", at: [47, 3], height: 3.5, default: "" });
+            });
+            d.insert("TB", 651, 10, { layer: "TITLEBLOCK", attrs: attrs });
+            if (calloutText) {
+                d.text(200, 300, calloutText, { height: 3.5, layer: "ANNOT" });
+            }
+            d.save(outPath);
+        }
+
+        saveSheet("project_set/A-101.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Alpha Tower",
+            TITLE: "Floor Plan",
+            DRAWING_NO: "A-101",
+        }, "3/A-999");
+        saveSheet("project_set/A-102.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Beta Tower",
+            TITLE: "Roof Plan",
+            DRAWING_NO: "A-102",
+        }, null);
+
+        const dirInfo = cad.inspect("project_set");
+        const report = cad.audit("project_set");
+        const pc = report.project_consistency || {};
+        return {
+            inspect_mode: dirInfo.mode,
+            inspect_count: dirInfo.files_count,
+            audit_ok: report.ok,
+            audit_mode: report.mode,
+            sheets_count: report.sheets_count,
+            members_checked: report.members_checked,
+            pc_scope: pc.scope,
+            finding_codes: (pc.findings || []).map(f => f.code),
+            dangling_tokens: (pc.dangling_refs || []).map(r => r.token),
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("project dir audit script");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["result"]["inspect_mode"], "directory");
+    assert_eq!(out["result"]["inspect_count"], 2);
+    assert!(
+        !project_dir.join(".cadpeek_catalog").exists(),
+        "cad.inspect(dir) must stay read-only without writing .cadpeek_catalog"
+    );
+    assert_eq!(out["result"]["audit_ok"], true);
+    assert_eq!(out["result"]["audit_mode"], "project_graph");
+    assert_eq!(out["result"]["sheets_count"], 2);
+    assert_eq!(out["result"]["members_checked"], 2);
+    assert_eq!(out["result"]["pc_scope"], "provided_inputs");
+    let finding_codes: Vec<&str> = out["result"]["finding_codes"]
+        .as_array()
+        .expect("finding_codes array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        finding_codes.contains(&"titleblock_field_values_differ"),
+        "expected titleblock_field_values_differ finding, got {finding_codes:?}"
+    );
+    let dangling_tokens: Vec<&str> = out["result"]["dangling_tokens"]
+        .as_array()
+        .expect("dangling_tokens array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        dangling_tokens.contains(&"A-999"),
+        "expected dangling ref A-999, got {dangling_tokens:?}"
+    );
+}
+
+#[test]
+fn e2e_audit_project_fraction_callout_clean_and_dangling() {
+    let ws = temp_ws();
+    for dir_name in ["clean_set", "dangling_set"] {
+        if let Err(err) = std::fs::create_dir_all(ws.path().join(dir_name)) {
+            panic!("create {dir_name} dir failed: {err}");
+        }
+    }
+
+    let script = r#"
+        function saveSheet(outPath, attrs, callouts) {
+            const d = new cad.Drawing({ units: "mm" });
+            d.rect(0, 0, 841, 594, { layer: "BORDER" });
+            d.block("TB", (b) => {
+                b.rect(0, 0, 180, 40, { layer: "0" });
+                b.line(45, 0, 45, 40, { layer: "0" });
+                b.line(0, 10, 180, 10, { layer: "0" });
+                b.line(0, 20, 180, 20, { layer: "0" });
+                b.line(0, 30, 180, 30, { layer: "0" });
+                b.text(2, 33, "COMPANY", { height: 2.5, layer: "0" });
+                b.text(2, 23, "PROJECT", { height: 2.5, layer: "0" });
+                b.text(2, 13, "DRAWING TITLE", { height: 2.5, layer: "0" });
+                b.text(2, 3, "DRAWING NO.", { height: 2.5, layer: "0" });
+                b.raw({ type: "attdef", tag: "COMPANY", prompt: "COMPANY", at: [47, 33], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "PROJECT", prompt: "PROJECT", at: [47, 23], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "TITLE", prompt: "DRAWING TITLE", at: [47, 13], height: 3.5, default: "" });
+                b.raw({ type: "attdef", tag: "DRAWING_NO", prompt: "DRAWING NO.", at: [47, 3], height: 3.5, default: "" });
+            });
+            d.insert("TB", 651, 10, { layer: "TITLEBLOCK", attrs: attrs });
+            for (let i = 0; i < callouts.length; i++) {
+                d.text(200 + i * 100, 400, callouts[i], { height: 3.5, layer: "ANNOT" });
+            }
+            d.save(outPath);
+        }
+
+        saveSheet("clean_set/10_a101.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Lakeview Civic Center",
+            TITLE: "GROUND FLOOR PLAN",
+            DRAWING_NO: "A-101",
+        }, ["3/A-102"]);
+        saveSheet("clean_set/11_a102.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Lakeview Civic Center",
+            TITLE: "LEVEL 1 PLAN",
+            DRAWING_NO: "A-102",
+        }, []);
+
+        saveSheet("dangling_set/10_a101.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Lakeview Civic Center",
+            TITLE: "GROUND FLOOR PLAN",
+            DRAWING_NO: "A-101",
+        }, ["3/A-102", "3/A-999"]);
+        saveSheet("dangling_set/11_a102.dxf", {
+            COMPANY: "Example Studio",
+            PROJECT: "Lakeview Civic Center",
+            TITLE: "LEVEL 1 PLAN",
+            DRAWING_NO: "A-102",
+        }, []);
+
+        const cleanReport = cad.audit("clean_set");
+        const cleanPg = cleanReport.project_graph || {};
+        const cleanPc = cleanReport.project_consistency || {};
+        const cleanLinks = cleanPg.detail_callout_links || [];
+
+        const danglingReport = cad.audit("dangling_set");
+        const danglingPg = danglingReport.project_graph || {};
+        const danglingPc = danglingReport.project_consistency || {};
+        const danglingRefs = danglingPg.dangling_callout_refs || [];
+
+        return {
+            clean_ok: cleanReport.ok,
+            clean_dangling_callouts_count: cleanReport.dangling_callouts_count,
+            clean_pg_dangling_len: (cleanPg.dangling_callout_refs || []).length,
+            clean_links_len: cleanLinks.length,
+            clean_link_resolved: cleanLinks[0] ? cleanLinks[0].resolved : false,
+            clean_link_target: cleanLinks[0] ? cleanLinks[0].target_drawing_no : null,
+            clean_pc_findings_len: (cleanPc.findings || []).length,
+            clean_pc_dangling_len: (cleanPc.dangling_refs || []).length,
+            dangling_ok: danglingReport.ok,
+            dangling_callouts_count: danglingReport.dangling_callouts_count,
+            dangling_pg_target: danglingRefs[0] ? danglingRefs[0].target_drawing_no : null,
+            dangling_pg_reason: danglingRefs[0] ? danglingRefs[0].reason : null,
+            dangling_pc_tokens: (danglingPc.dangling_refs || []).map(r => r.token),
+        };
+    "#;
+    let out = match eval_cad_script(script, &opts_in(ws.path())) {
+        Ok(val) => val,
+        Err(err) => panic!("fraction callout audit script failed: {err}"),
+    };
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["result"]["clean_ok"], true);
+    assert_eq!(out["result"]["clean_dangling_callouts_count"], 0);
+    assert_eq!(out["result"]["clean_pg_dangling_len"], 0);
+    assert_eq!(out["result"]["clean_links_len"], 1);
+    assert_eq!(out["result"]["clean_link_resolved"], true);
+    assert_eq!(out["result"]["clean_link_target"], "A-102");
+    assert_eq!(out["result"]["clean_pc_findings_len"], 0);
+    assert_eq!(out["result"]["clean_pc_dangling_len"], 0);
+    assert_eq!(out["result"]["dangling_ok"], true);
+    assert_eq!(out["result"]["dangling_callouts_count"], 1);
+    assert_eq!(out["result"]["dangling_pg_target"], "A-999");
+    assert_eq!(out["result"]["dangling_pg_reason"], "missing_target_sheet");
+    let Some(tokens) = out["result"]["dangling_pc_tokens"].as_array() else {
+        panic!("expected dangling_pc_tokens array, got {}", out["result"]);
+    };
+    let pc_tokens: Vec<&str> = tokens.iter().filter_map(Value::as_str).collect();
+    assert_eq!(pc_tokens, vec!["A-999"]);
+}
+
+fn eval_ok_or_panic(label: &str, script: &str, opts: &CompilerEvalOpts) -> Value {
+    match eval_cad_script(script, opts) {
+        Ok(val) => val,
+        Err(err) => panic!("{label} failed: {err}"),
+    }
+}
+
+fn as_str_list<'a>(val: &'a Value, label: &str) -> Vec<&'a str> {
+    let Some(arr) = val.as_array() else {
+        panic!("expected {label} array, got {val}");
+    };
+    arr.iter().filter_map(Value::as_str).collect()
+}
+
+#[test]
+fn e2e_log_compression_and_checkpoint_rate_limiting() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+
+    // 1. Loop logging 500 identical lines folds into 1 line "step [x500]"
+    let loop_out = eval_ok_or_panic(
+        "loop log script",
+        r#"for (let i = 0; i < 500; i++) { console.log("step"); } return 1;"#,
+        &opts,
+    );
+    assert_eq!(as_str_list(&loop_out["logs"], "loop logs"), vec!["step [x500]"]);
+    assert_eq!(loop_out["stats"]["logs_total"], 500);
+
+    // 2. 100 distinct lines + 2,100-char multi-byte CJK/ASCII payload -> compressed & bounded
+    let burst_out = eval_ok_or_panic(
+        "burst log script",
+        r#"
+            console.log("\u4E2D\u6587Wall_".repeat(300));
+            for (let i = 0; i < 100; i++) { console.log("line-" + i); }
+            return true;
+        "#,
+        &opts,
+    );
+    let burst_logs = as_str_list(&burst_out["logs"], "burst logs");
+    assert!(burst_logs.len() <= 16, "logs.len()={} > 16", burst_logs.len());
+    let serialized_logs = serde_json::to_string(&burst_out["logs"]).unwrap_or_default();
+    assert!(serialized_logs.len() < 2500, "serialized logs={}", serialized_logs.len());
+    assert!(burst_logs[0].chars().count() <= 260, "first line={}", burst_logs[0].chars().count());
+    assert!(burst_logs[0].contains("...(+") && burst_logs[0].contains("chars)..."));
+    assert!(burst_logs[0].starts_with("\u{4E2D}\u{6587}Wall_"));
+    assert_eq!(burst_out["stats"]["logs_total"], 101);
+
+    // 3. Execution-step trajectory (#seq input -> output) + 200x pointInLoop folding & caps
+    let cp_out = eval_ok_or_panic(
+        "checkpoint script",
+        r#"
+            const d = new cad.Drawing({ units: "mm" });
+            d.rect(0, 0, 100, 100, { layer: "WALL" });
+            d.save("guard_case.dxf");
+            const doc = cad.open("guard_case.dxf");
+            const walls = doc.entities({ layer: "WALL" });
+            let hits = 0;
+            for (let i = 0; i < 200; i++) {
+                if (doc.pointInLoop(i < 120 ? 10 : 500, 10).inside) hits++;
+            }
+            return { hits, walls: walls.length };
+        "#,
+        &opts,
+    );
+    assert_eq!(cp_out["result"]["hits"], 120);
+    assert_eq!(cp_out["result"]["walls"], 1);
+    let cp_strs = as_str_list(&cp_out["stats"]["checkpoints"], "stats.checkpoints");
+    assert!(cp_strs.len() <= 12, "checkpoints.len()={} > 12", cp_strs.len());
+    let serialized_cps = serde_json::to_string(&cp_out["stats"]["checkpoints"]).unwrap_or_default();
+    assert!(serialized_cps.len() <= 900, "serialized checkpoints={}", serialized_cps.len());
+    assert!(cp_strs.iter().all(|s| s.chars().count() <= 96), "step > 96 chars: {cp_strs:?}");
+    assert!(cp_strs.iter().any(|s| s.starts_with("#1 create(guard_case.dxf") && s.ends_with("-> ok")));
+    assert!(cp_strs.iter().any(|s| s.starts_with("#2 open(guard_case.dxf)") && s.contains("vis=")));
+    assert!(cp_strs.iter().any(|s| s.contains("entities(layer=WALL)") && s.contains("-> 1 rows")));
+    assert!(cp_strs.iter().any(|s| s.contains("pointInLoop [x200]") && s.contains("-> inside=120")));
+    assert_eq!(cp_out["stats"]["host_calls"], 203);
+
+    // 4. Mid-script error preserves prior #seq data-flow trajectory, failing ERR step, and partial logs
+    let err_out = match eval_cad_script(
+        r#"
+            const doc = cad.open("guard_case.dxf");
+            doc.summary();
+            console.log("before_crash");
+            throw new Error("midway_boom");
+        "#,
+        &opts,
+    ) {
+        Ok(val) => panic!("expected error, got Ok({val})"),
+        Err(err) => err,
+    };
+    assert_eq!(err_out["ok"], false);
+    let err_cps = as_str_list(&err_out["checkpoints"], "error checkpoints");
+    assert!(err_cps.iter().any(|s| s.starts_with("#1 open(guard_case.dxf)") && s.contains("vis=")));
+    assert!(err_cps.iter().any(|s| s.starts_with("#2 summary()") && s.contains("vis=")));
+    assert!(err_cps.last().is_some_and(|s| s.contains("-> ERR:") && s.contains("midway_boom")));
+    assert_eq!(as_str_list(&err_out["logs"], "error logs"), vec!["before_crash"]);
+}

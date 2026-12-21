@@ -3895,6 +3895,11 @@ pub fn render_scene(
             )
         })
         .transpose()?;
+    crate::cad_flow_step!(
+        "render.out",
+        format!("{}->{},{}x{}", crate::cad_trace::compact_path(path_str), crate::cad_trace::compact_path(out_path_str), final_w, final_h),
+        format!("prims={drawn_primitives},kb={size_kb}")
+    );
     Ok((RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),

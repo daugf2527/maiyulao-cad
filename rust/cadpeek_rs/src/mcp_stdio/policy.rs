@@ -24,7 +24,7 @@ pub struct McpServerConfig {
 impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
-            profile: "core".to_string(),
+            profile: "compiler".to_string(),
             workspace: None,
             allow_external_output: false,
             allow_external_xrefs: crate::fidelity_ext::allow_external_xrefs_enabled(),

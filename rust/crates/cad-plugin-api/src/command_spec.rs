@@ -46,29 +46,34 @@ pub const AGENT_INVARIANTS: &[&str] = &[
 ];
 
 /// MCP server tool exposure profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpProfile {
-    /// Strict 7 orthogonal core tools (`cad_inspect`..`cad_annotate`).
+    /// Embedded CAD JS/TS compiler profile exposing only the single `cad_eval` tool (default).
+    #[default]
+    Compiler,
+    /// Legacy/test profile: 7 orthogonal core tools (`cad_inspect`..`cad_annotate`).
     Core,
-    /// 7 core tools + AEC domain tools (`cad_axes`, `cad_cross_check`, `cad_overlay_check`).
+    /// Legacy/test profile: 7 core tools + AEC domain tools (`cad_axes`, `cad_cross_check`, `cad_overlay_check`).
     Aec,
-    /// 7 core tools + MCAD domain tools (`cad_pmi`).
+    /// Legacy/test profile: 7 core tools + MCAD domain tools (`cad_pmi`).
     Mcad,
-    /// 7 core tools + 10 legacy alias tools (17 tools total, matching `mcp_stdio.rs` `full` profile).
+    /// Legacy/test profile: 7 core tools + 10 legacy alias tools (17 tools total, matching `mcp_stdio.rs` `full` profile).
     Full,
-    /// Complete superset: 7 core tools + 10 legacy alias tools + AEC & MCAD domain tools (21 tools).
+    /// Legacy/test profile: 7 core tools + 10 legacy alias tools + AEC & MCAD domain tools (21 tools).
     Extended,
 }
 
 impl McpProfile {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Self::Core,
             "aec" => Self::Aec,
             "mcad" => Self::Mcad,
             "full" => Self::Full,
             "extended" | "domains" | "all" => Self::Extended,
-            _ => Self::Core,
+            "compiler" | "code" => Self::Compiler,
+            _ => Self::Compiler,
         }
     }
 
@@ -79,6 +84,7 @@ impl McpProfile {
             Self::Mcad => "mcad",
             Self::Full => "full",
             Self::Extended => "extended",
+            Self::Compiler => "compiler",
         }
     }
 }
@@ -808,6 +814,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     ),
     flg("include_points", "--include-points", None, ArgType::Boolean, false, Some("false"), &[], "Include geometry vertex points on each returned entity"),
     ARG_INCLUDE_OCCLUDED,
+    flg("include_hidden", "--include-hidden", None, ArgType::Boolean, false, Some("false"), &[], "Include entities on frozen, turned-off, or viewport-frozen layers (marks rows with layer_hidden/layer_frozen)"),
     flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
@@ -1257,10 +1264,84 @@ const MCP_CMD_ARGS: &[ArgSpec] = &[flg_cli_only(
     None,
     ArgType::String,
     false,
-    Some("\"core\""),
-    &["core", "full", "aec", "mcad", "extended"],
-    "MCP tool exposure profile (all 7 core + legacy tools remain callable regardless of profile)",
+    Some("\"compiler\""),
+    &["compiler", "core", "full", "aec", "mcad", "extended"],
+    "Hidden test/legacy MCP tool exposure profile (default: compiler=cad_eval; legacy test profiles: core=7, aec=10, mcad=8, full=17, extended=21)",
 )];
+
+const EVAL_CLI_ARGS: &[ArgSpec] = &[
+    pos("input", ArgType::String, false, "Optional '-' to read JavaScript/TypeScript code from stdin"),
+    flg_cli_only("code", "--code", None, ArgType::String, false, None, &[], "Inline JavaScript/TypeScript source to execute in the embedded CAD compiler VM"),
+    flg_cli_only("file", "--file", None, ArgType::Path, false, None, &[], "Path to a .js/.ts script file to execute in the embedded CAD compiler VM"),
+    flg_cli_only("dts", "--dts", None, ArgType::Boolean, false, Some("false"), &[], "Print the built-in compiler.d.ts API declaration to stdout and exit 0"),
+    flg_cli_only("workspace", "--workspace", None, ArgType::Path, false, None, &[], "Base directory for resolving relative drawing paths"),
+    flg_cli_only("max_instructions", "--max-instructions", None, ArgType::Integer, false, Some("5000000"), &[], "Deterministic VM instruction budget"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const CAD_EVAL_MCP_ARGS: &[ArgSpec] = &[
+    mcp_prop(
+        "code",
+        ArgType::String,
+        true,
+        None,
+        &[],
+        "JavaScript/TypeScript program using global `cad` (or `import * as cad from \"cad\"`). Return a value or use console.log().",
+        None,
+    ),
+    mcp_prop(
+        "timeout_ms",
+        ArgType::Integer,
+        false,
+        None,
+        &[],
+        "Optional execution time/instruction budget hint in milliseconds (default 30000)",
+        None,
+    ),
+];
+
+const CAD_EVAL_MCP_DESCRIPTION: &str = "\
+Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad` (zero external Node.js, zero Python/ODA). Return any JSON value or use `console.log()`. Call `cad.dts()` or `cad.help()` at runtime for the full TypeScript declaration. Returning a raster render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) automatically attaches the rendered image inline for visual inspection.
+
+API CONTRACT (`globalThis.cad`):
+- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden? })` -> `DrawingDoc`:
+  - `doc.summary()` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count }`
+  - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
+  - `doc.snapshotVersion()` -> string
+  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
+  - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit? })` -> unexploded top-level space entities (counts each INSERT as 1)
+  - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
+  - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`
+  - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`
+  - `doc.loops({ layer?, bbox? })` -> `{ index, layer, area, area_m2, perimeter, bbox, centroid, vertices }[]`
+  - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
+  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
+  - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
+  - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
+  - `doc.inspect(opts?)`, `doc.query(opts?)`, `doc.measure(opts?)`, `doc.audit(opts?)`, `doc.render(out, opts?)`, `doc.note(out, notes, opts?)`
+- Parametric creation: `const d = new cad.Drawing({ units?: 'mm'|'m'|'in' })`:
+  - `.layer(name, { color?, linetype?, plot? })`, `.line(x1,y1,x2,y2,opts?)`, `.circle(cx,cy,r,opts?)`, `.arc(cx,cy,r,startDeg,endDeg,opts?)`
+  - `.rect(x,y,w,h,opts?)`, `.centeredRect(cx,cy,w,h,opts?)`, `.offsetRect(x,y,w,h,delta,opts?)`, `.polyline(pts,{closed?,bulges?,layer?})`, `.offsetPolyline(pts,delta,opts?)`
+  - `.text(x,y,val,opts?)`, `.mtext(x,y,val,opts?)`, `.linearDim(p1,p2,{offset?,layer?,text?,axis?})`, `.block(name, builderFn, {base_point?})`, `.insert(block,x,y,{layer?,scale?,rotation?,attrs?})`
+  - `.polarArray(n, r, (i,x,y,deg)=>..., {center?,startDeg?,stepDeg?})`, `.axisGrid({xSpans,ySpans,origin?,overhang?})`, `.raw(specEntity)`, `.toSpec()`, `.save(outPath, opts?)`
+- Top-level helpers: `cad.inspect(fileOrDir, opts?)`, `cad.query(path, opts?)`, `cad.measure(path, opts?)`, `cad.audit(fileOrProjectDir, opts?)` (pass dir for multi-sheet index/callout audit), `cad.diff(a, b, opts?)`, `cad.render(path, out, opts?)`, `cad.schema(verb?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.note(path, out, notes)`, `cad.assert(cond, msg, detail?)`, `cad.checkAll(fns)`, `cad.assertProtected(before, after, {layers?,handles?,tol?})`, `cad.polarPoints(...)`, `cad.axisGrid(...)`, `cad.dts()`, `cad.help()`.
+
+EXAMPLES:
+1. Inspect & hidden layers: `const d = cad.open('plan.dxf'); return { s: d.summary(), hidden: d.texts({ include_hidden: true }).filter(t => t.layer_hidden) };`
+2. Audit fake dims & duplicates: `const d = cad.open('plan.dxf'); return { fake: d.dimensions().filter(x => x.is_overridden && Math.abs(x.mismatch_delta) > 1), dup: d.duplicateSegments() };`
+3. Parametric create: `const w = new cad.Drawing({ units: 'mm' }); w.circle(0,0,100,{layer:'OUTER'}); w.polarArray(8,80,(i,x,y)=>w.circle(x,y,9,{layer:'HOLES'})); return w.save('flange.dxf');`
+4. Safe edit + visual check: `const d = cad.open('a.dxf'); const ms = d.inserts({ block: 'DOOR' }).filter(x => x.y > 1000); d.beginEdit().move(ms, 600, 0).protect({ layers: ['WALL'] }).commit('b.dxf'); return cad.render('b.dxf', 'b.jpg', { max_px: 1200, max_kb: 100 });`";
+
+static COMPILER_MCP_SPECS: &[CommandSpec] = &[CommandSpec {
+    name: "eval",
+    mcp_tool_name: "cad_eval",
+    verb: VerbKind::Inspect,
+    summary: CAD_EVAL_MCP_DESCRIPTION,
+    output_kind: "json",
+    args: CAD_EVAL_MCP_ARGS,
+    json_output_keys: &["ok", "result", "logs", "stats"],
+    examples: &["maiyulao-cad eval --code 'return cad.open(\"a.dxf\").summary()' --json"],
+}];
 
 static CLI_META_SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -1298,11 +1379,28 @@ static CLI_META_SPECS: &[CommandSpec] = &[
         name: "mcp",
         mcp_tool_name: "",
         verb: VerbKind::Inspect,
-        summary: "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (7 orthogonal core tools by default, or --profile full for all 17 core+legacy tools)",
+        summary: "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (exposes the embedded JS/TS compiler tool `cad_eval` by default)",
         output_kind: "jsonrpc-stdio",
         args: MCP_CMD_ARGS,
         json_output_keys: &["jsonrpc", "id", "result"],
-        examples: &["maiyulao-cad mcp", "maiyulao-cad mcp --profile full"],
+        examples: &[
+            "maiyulao-cad mcp",
+            "maiyulao-cad mcp --workspace ./drawings",
+        ],
+    },
+    CommandSpec {
+        name: "eval",
+        mcp_tool_name: "",
+        verb: VerbKind::Inspect,
+        summary: "Execute JavaScript/TypeScript in-process against the pure-Rust CAD compiler & geometry coach (`--code`, `--file`, `-`, or `--dts`)",
+        output_kind: "json",
+        args: EVAL_CLI_ARGS,
+        json_output_keys: &["ok", "result", "logs", "stats"],
+        examples: &[
+            "maiyulao-cad eval --dts",
+            "maiyulao-cad eval --file script.js --json",
+            "maiyulao-cad eval --code 'return cad.open(\"plan.dxf\").summary()' --json",
+        ],
     },
 ];
 
@@ -1771,10 +1869,11 @@ static MCAD_EXTRA_SPECS: &[CommandSpec] = &[
     },
 ];
 
-fn all_command_spec_tables() -> [&'static [CommandSpec]; 6] {
+fn all_command_spec_tables() -> [&'static [CommandSpec]; 7] {
     [
         COMMAND_SPECS,
         CLI_META_SPECS,
+        COMPILER_MCP_SPECS,
         FULL_LEGACY_EXTRA_SPECS,
         CLI_ONLY_LEGACY_SPECS,
         AEC_EXTRA_SPECS,
@@ -1851,7 +1950,8 @@ pub fn generate_command_cli_schema_json(command_name: &str) -> Result<Value, Str
 
 /// Generate the MCP `tools/list` JSON array directly from [`CommandSpec`] for the given [`McpProfile`].
 ///
-/// - [`McpProfile::Core`]: **7** core orthogonal tools (`cad_inspect`..`cad_annotate`).
+/// - [`McpProfile::Compiler`] (default): **1** embedded JS/TS CAD compiler tool (`cad_eval`).
+/// - [`McpProfile::Core`]: **7** legacy core orthogonal tools (`cad_inspect`..`cad_annotate`).
 /// - [`McpProfile::Aec`]: **10** tools (7 core + `cad_axes`, `cad_cross_check`, `cad_overlay_check`).
 /// - [`McpProfile::Mcad`]: **8** tools (7 core + `cad_pmi`).
 /// - [`McpProfile::Full`]: **17** tools (7 core + 10 legacy aliases expected by `mcp_stdio.rs`).
@@ -1887,11 +1987,16 @@ fn mcp_tools_list(profile: McpProfile, output_schema: bool) -> Value {
         }
     };
 
-    // Core 7 verbs are ALWAYS included first across every profile.
+    if profile == McpProfile::Compiler {
+        push_specs(COMPILER_MCP_SPECS);
+        return Value::Array(tools);
+    }
+
+    // Core 7 verbs are ALWAYS included first across every standard profile.
     push_specs(COMMAND_SPECS);
 
     match profile {
-        McpProfile::Core => {}
+        McpProfile::Core | McpProfile::Compiler => {}
         McpProfile::Aec => push_specs(AEC_EXTRA_SPECS),
         McpProfile::Mcad => push_specs(MCAD_EXTRA_SPECS),
         McpProfile::Full => {

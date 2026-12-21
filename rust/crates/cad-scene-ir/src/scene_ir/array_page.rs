@@ -270,11 +270,13 @@ impl<'a> QueryPage<'a> {
         let types = filter.etypes;
         let block = filter.block_name;
         let text = filter.text_filter;
+        let include_hidden_layers = filter.include_hidden_layers;
         let can_page = bbox.is_none()
             && layers.is_empty()
             && types.is_empty()
             && block.is_none()
             && text.is_none()
+            && !include_hidden_layers
             && (cursor.limit > 0 || cursor.offset == usize::MAX);
         let window = QueryWindow {
             instances,
@@ -285,12 +287,13 @@ impl<'a> QueryPage<'a> {
             total: Default::default(),
             pruned: Default::default(),
         };
-        let scene = load_snapshot(
+        let scene = cache::load_snapshot_with_hidden(
             file,
             layout,
             rotate,
             None,
             (can_page || window.bounds.is_some()).then_some(&window),
+            include_hidden_layers,
         )?;
         validate_entity_types(&scene, types)?;
         Ok(Self {
@@ -330,6 +333,7 @@ impl<'a> QueryPage<'a> {
                 block_name: block,
                 text_filter: text,
                 include_occluded: false,
+                include_hidden_layers: false,
             },
             PageCursor::new(offset, limit),
             instances,
@@ -358,10 +362,15 @@ impl<'a> QueryPage<'a> {
         points: bool,
         occluded: bool,
     ) -> Result<QueryResult<QueryEntity<'_>>, String> {
-        self.entity_rows(occluded, |index, entity| QueryEntity {
-            entity,
-            include_points: points,
-            viewport_ref: source::viewport_ref(&self.scene, index),
+        self.entity_rows(occluded, |index, entity| {
+            let (layer_hidden, layer_frozen) = self.scene.row_hidden_flags(&entity.layer);
+            QueryEntity {
+                entity,
+                include_points: points,
+                viewport_ref: source::viewport_ref(&self.scene, index),
+                layer_hidden,
+                layer_frozen,
+            }
         })
     }
 
@@ -390,6 +399,7 @@ impl<'a> QueryPage<'a> {
             block_name: opts.filter.block_name,
             text_filter: None,
             include_occluded: opts.filter.include_occluded,
+            include_hidden_layers: opts.filter.include_hidden_layers,
         };
         let page = QueryPage::load_with_opts(
             file,
@@ -509,6 +519,7 @@ impl<'a> QueryPage<'a> {
                     block_name: block,
                     text_filter: None,
                     include_occluded: occluded,
+                    include_hidden_layers: false,
                 },
                 instances,
                 group_by: group,
@@ -532,6 +543,7 @@ impl<'a> QueryPage<'a> {
             block_name: self.block,
             text_filter: self.text,
             include_occluded: occluded,
+            include_hidden_layers: self.scene.include_hidden_layers,
         };
         let mut page = entity_page(
             &self.scene,

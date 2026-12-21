@@ -1872,8 +1872,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         use cad_kernel::expander::WalkSkipReason;
         let tag = match reason {
             WalkSkipReason::AttributeHidden => "attribute_hidden",
-            WalkSkipReason::ViewportFrozen => "viewport_frozen",
-            WalkSkipReason::LayerHidden => "layer_hidden",
+            WalkSkipReason::ViewportFrozen => {
+                self.ctx.record_hidden_layer_skip(&attrib.common.layer);
+                "viewport_frozen"
+            }
+            WalkSkipReason::LayerHidden => {
+                self.ctx.record_hidden_layer_skip(&attrib.common.layer);
+                "layer_hidden"
+            }
             _ => "attribute_hidden",
         };
         self.ctx
@@ -1892,8 +1898,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             WalkSkipReason::Cancelled => "cancelled",
             WalkSkipReason::EntityHidden => "entity_hidden",
             WalkSkipReason::AttributeHidden => "attribute_hidden",
-            WalkSkipReason::LayerHidden => "layer_hidden",
-            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::LayerHidden => {
+                self.ctx.record_hidden_layer_skip(&entity.common().layer);
+                "layer_hidden"
+            }
+            WalkSkipReason::ViewportFrozen => {
+                self.ctx.record_hidden_layer_skip(&entity.common().layer);
+                "viewport_frozen"
+            }
             WalkSkipReason::SpatialCulled => "viewport_spatial_cull",
             WalkSkipReason::AnnotationScale => "annotation_scale",
             WalkSkipReason::BlockDepthExceeded => {

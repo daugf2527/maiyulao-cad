@@ -268,7 +268,7 @@ AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
        maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
        maiyulao-cad annotate --create drawing.json -o plan.dwg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
-       maiyulao-cad mcp   # pure-Rust stdio MCP server (7 core tools by default; --profile full for 15 legacy)
+       maiyulao-cad mcp   # pure-Rust stdio MCP server (exposes embedded JS/TS compiler tool `cad_eval` by default)
 
 CRITICAL RULES FOR AI AGENTS:
   * Always pass --json to get pure machine-readable JSON on stdout (errors go to stderr).
@@ -865,6 +865,9 @@ AI AGENT NOTES:
         /// Include entities occluded behind higher-draw-order WIPEOUT masks
         #[arg(long)]
         include_occluded: bool,
+        /// Include entities on frozen, turned-off, or viewport-frozen layers
+        #[arg(long)]
+        include_hidden: bool,
         /// Text substring or regex pattern to search (file or catalog directory)
         #[arg(long)]
         text: Option<String>,
@@ -1312,19 +1315,18 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (7 core tools by default; --profile full for 15 legacy tools)
+    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (exposes embedded JS/TS compiler tool `cad_eval` by default)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad mcp
-  maiyulao-cad mcp --profile full
+  maiyulao-cad mcp --workspace ./drawings
 AI AGENT NOTES:
   Speaks newline-delimited JSON-RPC 2.0 or Content-Length LSP framing over stdin/stdout
-  (protocolVersion 2024-11-05). Default `core` profile exposes 7 orthogonal tools:
-  cad_inspect, cad_query, cad_measure, cad_render, cad_audit, cad_diff, cad_annotate.
-  All 15 legacy tool names remain callable regardless of profile.")]
+  (protocolVersion 2024-11-05 / 2025-06-18 / 2025-11-25). Exposes the embedded Rust
+  JS/TS CAD compiler tool `cad_eval` by default.")]
     Mcp {
-        /// MCP tool exposure profile: core | full | aec | mcad | extended
-        #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad", "extended"])]
+        /// Hidden test/legacy MCP tool exposure profile
+        #[arg(long, default_value = "compiler", hide = true, value_parser = ["compiler", "core", "full", "aec", "mcad", "extended"])]
         profile: String,
         /// Optional workspace root directory permitted for MCP disk output paths
         #[arg(long)]
@@ -1332,6 +1334,29 @@ AI AGENT NOTES:
         /// Allow MCP tools to write output files outside input drawing directory, --workspace, and server startup working directory
         #[arg(long)]
         allow_external_output: bool,
+    },
+    /// Execute JavaScript/TypeScript in-process against the pure-Rust CAD compiler & geometry coach
+    Eval {
+        /// Optional '-' to read JavaScript/TypeScript source from stdin
+        input: Option<String>,
+        /// Inline JavaScript/TypeScript source to execute
+        #[arg(long)]
+        code: Option<String>,
+        /// Path to a .js/.ts script file to execute
+        #[arg(long)]
+        file: Option<String>,
+        /// Print built-in compiler.d.ts API declaration to stdout and exit 0
+        #[arg(long)]
+        dts: bool,
+        /// Base directory for resolving relative drawing paths
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Deterministic VM instruction budget (default: 5_000_000)
+        #[arg(long, default_value_t = 5_000_000)]
+        max_instructions: usize,
+        /// Output machine-readable JSON (eval always emits JSON when executing scripts)
+        #[arg(long)]
+        json: bool,
     },
     /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
     #[command(hide = true, name = "axes")]
@@ -2574,7 +2599,10 @@ fn run() -> Result<(), CadError> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
-    if !matches!(cli.command, Commands::Doctor { .. } | Commands::Schema { .. }) {
+    if !matches!(
+        cli.command,
+        Commands::Doctor { .. } | Commands::Schema { .. } | Commands::Eval { dts: true, .. }
+    ) {
         configure_global_rayon_pool()?;
     }
     if cli.allow_external_xrefs {
@@ -3016,6 +3044,7 @@ fn run() -> Result<(), CadError> {
             block,
             include_points,
             include_occluded,
+            include_hidden,
             text,
             regex,
             instances,
@@ -3046,6 +3075,7 @@ fn run() -> Result<(), CadError> {
                     || block.is_some()
                     || include_points
                     || include_occluded
+                    || include_hidden
                     || text.is_some()
                     || regex
                     || instances
@@ -3095,8 +3125,18 @@ fn run() -> Result<(), CadError> {
             if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
-                let counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&layers_parsed,&kinds,
-                    block.as_deref(),instances,include_occluded,group_canon)?;
+                let counts = QueryPage::counts_typed(
+                    &file, &layout,
+                    &_rust_core::scene_ir::QueryCountsOpts {
+                        auto_rotate: !no_rotate,
+                        filter: _rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers_parsed, etypes: &kinds,
+                            block_name: block.as_deref(), text_filter: None,
+                            include_occluded, include_hidden_layers: include_hidden,
+                        },
+                        instances, group_by: group_canon,
+                    },
+                )?;
                 let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
                     target_path: Path::new(&file),
@@ -3221,38 +3261,31 @@ fn run() -> Result<(), CadError> {
                     }
                 } else if layout.eq_ignore_ascii_case("all") {
                     // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
-                    // identical `SceneEntityOut` schema with or without `block`, honoring `--include-occluded`.
-                    let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut val = query_layouts_paged(
-                        &file, &layout_names, !no_rotate, &layers, &etypes, block.as_deref(),
-                        Some((pattern.as_str(), regex)), false, include_points, include_occluded, offset, eff_limit,
-                        |lay| {
-                            Ok(resolve_bbox_or_norm_opts(
-                                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                            )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
+                    // identical `SceneEntityOut` schema with or without `block`, honoring `--include-occluded` & `--include-hidden`.
+                    let (layout_names, mut val) = query_all_layouts_to_value(
+                        &file,
+                        &_rust_core::scene_ir::QueryExecOpts {
+                            auto_rotate: !no_rotate,
+                            filter: _rust_core::scene_ir::SceneQueryFilter {
+                                bbox: None, layers: &layers, etypes: &etypes,
+                                block_name: block.as_deref(), text_filter: Some((pattern.as_str(), regex)),
+                                include_occluded, include_hidden_layers: include_hidden,
+                            },
+                            cursor: _rust_core::scene_ir::PageCursor::new(offset, eff_limit),
+                            include_points, instances: false,
                         },
+                        bbox.as_deref(),
+                        norm.as_deref(),
                     )?;
                     if with_axes {
-                        _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(
-                            &mut val,
-                            &file,
-                            "all",
-                            !no_rotate,
-                            Some(&pack),
-                        );
+                        _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(&mut val, &file, "all", !no_rotate, Some(&pack));
                     }
                     if json {
                         print_finalized_query_value(
-                            &val,
-                            None,
+                            &val, None,
                             &QueryFinalizeOpts {
-                                file: &file,
-                                layout: "all",
-                                auto_rotate: !no_rotate,
-                                instances: false,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
+                                file: &file, layout: "all", auto_rotate: !no_rotate, instances: false,
+                                source_file: source_file.as_deref(), pack: &pack, save_context,
                             },
                             snapshot_version.as_deref(),
                         )?;
@@ -3272,8 +3305,14 @@ fn run() -> Result<(), CadError> {
                         true,
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
-                        block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
+                    let page = QueryPage::load_with_opts(
+                        &file, &layout, !no_rotate,
+                        &_rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers, etypes: &etypes, block_name: block.as_deref(),
+                            text_filter: Some((pattern.as_str(), regex)), include_occluded, include_hidden_layers: include_hidden,
+                        },
+                        _rust_core::scene_ir::PageCursor::new(offset, eff_limit), false,
+                    )?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(
@@ -3308,63 +3347,32 @@ fn run() -> Result<(), CadError> {
                     }
                 }
             } else if layout.eq_ignore_ascii_case("all") {
-                let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
-                let mut val = query_layouts_paged(
-                    &file, &layout_names, !no_rotate, &layers, if instances { &[] } else { &kinds },
-                    block.as_deref(), None, instances, include_points, include_occluded, offset, limit,
-                    |lay| {
-                        Ok(resolve_bbox_or_norm_opts(
-                            &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                        )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
+                let (layout_names, mut val) = query_all_layouts_to_value(
+                    &file,
+                    &_rust_core::scene_ir::QueryExecOpts {
+                        auto_rotate: !no_rotate,
+                        filter: _rust_core::scene_ir::SceneQueryFilter {
+                            bbox: None, layers: &layers, etypes: if instances { &[] } else { &kinds },
+                            block_name: block.as_deref(), text_filter: None,
+                            include_occluded, include_hidden_layers: include_hidden,
+                        },
+                        cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
+                        include_points, instances,
                     },
+                    bbox.as_deref(),
+                    norm.as_deref(),
                 )?;
                 if with_axes {
-                    _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(
-                        &mut val,
-                        &file,
-                        "all",
-                        !no_rotate,
-                        Some(&pack),
-                    );
+                    _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(&mut val, &file, "all", !no_rotate, Some(&pack));
                 }
                 if json {
-                    let blocks = if instances && include_blocks {
-                        let ref_names: Vec<String> = val
-                            .get("instances")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|row| {
-                                        row.get("raw_block_name")
-                                            .or_else(|| row.get("block_name"))
-                                            .and_then(Value::as_str)
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_string)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        load_cad_doc_cached(&file).ok().map(|cached| {
-                            block_defs::extract_referenced_block_definitions(
-                                &cached.doc,
-                                &ref_names,
-                            )
-                        })
-                    } else {
-                        None
-                    };
+                    let blocks = (instances && include_blocks).then(|| extract_blocks_for_instances_val(&file, &val)).flatten();
                     print_finalized_query_value(
-                        &val,
-                        blocks.as_deref(),
+                        &val, blocks.as_deref(),
                         &QueryFinalizeOpts {
-                            file: &file,
-                            layout: "all",
-                            auto_rotate: !no_rotate,
-                            instances,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
+                            file: &file, layout: "all", auto_rotate: !no_rotate, instances,
+                            source_file: source_file.as_deref(), pack: &pack, save_context,
                         },
                         snapshot_version.as_deref(),
                     )?;
@@ -3387,8 +3395,14 @@ fn run() -> Result<(), CadError> {
                 let layers = parse_csv_list(&layer);
                 if instances {
                     if json {
-                        let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &[],
-                            block.as_deref(), None, true, offset, limit)?;
+                        let page = QueryPage::load_with_opts(
+                            &file, &layout, !no_rotate,
+                            &_rust_core::scene_ir::SceneQueryFilter {
+                                bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
+                                text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
+                            },
+                            _rust_core::scene_ir::PageCursor::new(offset, limit), true,
+                        )?;
                         let res = page.instances()?;
                         let blocks = if include_blocks {
                             let ref_names: Vec<String> = res
@@ -3443,8 +3457,14 @@ fn run() -> Result<(), CadError> {
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
-                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
-                        block.as_deref(), None, false, offset, limit)?;
+                    let page = QueryPage::load_with_opts(
+                        &file, &layout, !no_rotate,
+                        &_rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers, etypes: &etypes, block_name: block.as_deref(),
+                            text_filter: None, include_occluded, include_hidden_layers: include_hidden,
+                        },
+                        _rust_core::scene_ir::PageCursor::new(offset, limit), false,
+                    )?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(
@@ -5293,6 +5313,20 @@ fn run() -> Result<(), CadError> {
             };
             run_mcp_stdio_with_config(cfg)?;
         }
+        Commands::Eval {
+            input,
+            code,
+            file,
+            dts,
+            workspace,
+            max_instructions,
+            json: _,
+        } => {
+            if !run_eval_cmd(EvalCmdArgs { input, code, file, dts, workspace, max_instructions })? {
+                drop(_identity_trace);
+                std::process::exit(1);
+            }
+        }
         Commands::Axes {
             file,
             layout,
@@ -5588,7 +5622,139 @@ fn run() -> Result<(), CadError> {
             }
         }
     }
+    _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
+}
+
+fn query_all_layouts_to_value(
+    file: &str,
+    opts: &_rust_core::scene_ir::QueryExecOpts<'_>,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+) -> Result<(Vec<String>, Value), CadError> {
+    let layout_names = list_target_layouts_for_all_file(file)?;
+    let typed = _rust_core::scene_ir::query_layouts_paged_typed(
+        file,
+        &layout_names,
+        opts,
+        |lay| {
+            Ok(
+                resolve_bbox_or_norm_opts(file, lay, opts.auto_rotate, bbox, norm, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+            )
+        },
+    )?;
+    let val = serde_json::to_value(typed)
+        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")))?;
+    Ok((layout_names, val))
+}
+
+fn extract_blocks_for_instances_val(
+    file: &str,
+    val: &Value,
+) -> Option<Vec<block_defs::BlockDefinitionOut>> {
+    let ref_names: Vec<String> = val
+        .get("instances")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| {
+                    row.get("raw_block_name")
+                        .or_else(|| row.get("block_name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    load_cad_doc_cached(file)
+        .ok()
+        .map(|cached| block_defs::extract_referenced_block_definitions(&cached.doc, &ref_names))
+}
+
+struct EvalCmdArgs {
+    input: Option<String>,
+    code: Option<String>,
+    file: Option<String>,
+    dts: bool,
+    workspace: Option<String>,
+    max_instructions: usize,
+}
+
+fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
+    #[cfg(feature = "agent-compiler")]
+    {
+        let EvalCmdArgs { input, code, file, dts, workspace, max_instructions } = args;
+        if dts {
+            print!("{}", _rust_core::compiler_host::COMPILER_DTS);
+            return Ok(true);
+        }
+        let stdin_mode = input.as_deref() == Some("-");
+        if let Some(ref pos) = input {
+            if pos != "-" && file.is_some() {
+                return Err(CadError::invalid_args(
+                    "eval: specify only one of positional input, --file, or --code",
+                ));
+            }
+        }
+        let src_count = usize::from(code.is_some())
+            + usize::from(file.is_some())
+            + usize::from(input.is_some());
+        if src_count != 1 {
+            return Err(CadError::invalid_args(
+                "eval: pass exactly one of --code '<js>', --file <path>, '-', or --dts",
+            ));
+        }
+        let (source, filename) = if let Some(inline) = code {
+            (inline, "<inline>.js".to_owned())
+        } else if stdin_mode {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| CadError::runtime(format!("eval: failed reading stdin: {e}")))?;
+            (buf, "<stdin>.js".to_owned())
+        } else {
+            let path_str = file.or(input).unwrap_or_default();
+            let text = std::fs::read_to_string(&path_str).map_err(|e| {
+                CadError::runtime(format!("eval: failed reading '{path_str}': {e}"))
+            })?;
+            (text, path_str)
+        };
+        let ws = match workspace {
+            Some(ref dir) => Some(validate_workspace_arg(dir)?),
+            None => std::env::current_dir().ok(),
+        };
+        let opts = _rust_core::compiler_host::CompilerEvalOpts {
+            workspace: ws,
+            max_instructions,
+            filename,
+        };
+        match _rust_core::compiler_host::eval_cad_script(&source, &opts) {
+            Ok(val) => {
+                print_json_pretty(&val)?;
+                Ok(true)
+            }
+            Err(err_val) => {
+                let code = err_val
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EVAL_ERROR");
+                _rust_core::cad_trace::mark_outcome(false, code);
+                _rust_core::cad_trace::record_step("cli.exit", "eval", &format!("ERR:{code}"));
+                print_json_pretty(&err_val)?;
+                Ok(false)
+            }
+        }
+    }
+    #[cfg(not(feature = "agent-compiler"))]
+    {
+        let _ = args;
+        Err(CadError::runtime(
+            "eval requires building maiyulao-cad with the `agent-compiler` feature",
+        ))
+    }
 }
 
 fn main() -> ExitCode {
@@ -5648,13 +5814,13 @@ mod tests {
     fn test_schema_builders_cover_commands() {
         let top = schema::build_top_schema();
         let cmds = top["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 10);
+        assert_eq!(cmds.len(), 11);
         let top_names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
         assert_eq!(
             top_names,
             vec![
                 "inspect", "query", "measure", "render", "audit", "diff", "annotate", "doctor",
-                "schema", "mcp",
+                "schema", "mcp", "eval",
             ]
         );
         let legacy = top["legacy_aliases"].as_array().unwrap();
@@ -5684,6 +5850,7 @@ mod tests {
             "catalog-search",
             "schema",
             "mcp",
+            "eval",
             "svg",
             "health",
             "annotate",
@@ -6053,8 +6220,8 @@ mod tests {
         assert_eq!(
             visible,
             vec![
-                "annotate", "audit", "diff", "doctor", "inspect", "mcp", "measure", "query",
-                "render", "schema",
+                "annotate", "audit", "diff", "doctor", "eval", "inspect", "mcp", "measure",
+                "query", "render", "schema",
             ]
         );
 
@@ -6174,6 +6341,14 @@ mod tests {
                 profile,
                 workspace: None,
                 allow_external_output: false
+            } if profile == "compiler"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "core"]).unwrap().command,
+            Commands::Mcp {
+                profile,
+                workspace: None,
+                allow_external_output: false
             } if profile == "core"
         ));
         assert!(matches!(
@@ -6184,6 +6359,16 @@ mod tests {
                 allow_external_output: false
             } if profile == "full"
         ));
+        {
+            use clap::CommandFactory;
+            let top_cmd = Cli::command();
+            let mcp_cmd = top_cmd.find_subcommand("mcp").expect("mcp subcommand");
+            let profile_arg = mcp_cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some("profile"))
+                .expect("mcp --profile argument");
+            assert!(profile_arg.is_hide_set(), "mcp --profile must be hidden from public --help");
+        }
         assert!(matches!(
             Cli::try_parse_from([
                 "maiyulao-cad",

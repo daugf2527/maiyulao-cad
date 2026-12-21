@@ -81,13 +81,13 @@ fn write_r12_closure(dir: &Path) -> PathBuf {
         ]),
     ]
     .concat();
-    let mut child = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut child = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for y in ["0", "10", "20"] {
-        child += &dxf(&[
+        child.push_str(&dxf(&[
             "0", "LINE", "8", "0", "10", "0", "20", y, "30", "0", "11", "100", "21", y, "31", "0",
-        ]);
+        ]));
     }
-    child += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    child.push_str(&dxf(&["0", "ENDSEC", "0", "EOF"]));
     std::fs::write(dir.join("host.dxf"), host).expect("write host.dxf");
     std::fs::write(dir.join("child.dxf"), child).expect("write child.dxf");
     dir.join("host.dxf")
@@ -95,13 +95,13 @@ fn write_r12_closure(dir: &Path) -> PathBuf {
 
 /// 无外参的 R12 图纸 other.dxf：两条 LINE，其中一条与 host.dxf 自身的 LINE 相同。返回其路径
 fn write_other(dir: &Path) -> PathBuf {
-    let mut other = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut other = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for (x0, y0, x1, y1) in [("0", "0", "10", "10"), ("0", "40", "100", "40")] {
-        other += &dxf(&[
+        other.push_str(&dxf(&[
             "0", "LINE", "8", "0", "10", x0, "20", y0, "30", "0", "11", x1, "21", y1, "31", "0",
-        ]);
+        ]));
     }
-    other += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    other.push_str(&dxf(&["0", "ENDSEC", "0", "EOF"]));
     std::fs::write(dir.join("other.dxf"), other).expect("write other.dxf");
     dir.join("other.dxf")
 }

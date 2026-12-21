@@ -1231,6 +1231,8 @@ struct RichBuildCtx<'a> {
     nonrect_vpclips: usize,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    hidden_layer_entity_count: usize,
+    hidden_by_layer: std::collections::BTreeMap<String, usize>,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
     hatch_segments_total: usize,
     /// Cumulative decoded raster RGBA bytes cached in `raster_cache` (OOM cap).
@@ -1285,6 +1287,17 @@ impl<'a> RichBuildCtx<'a> {
 
     fn skip_entity(&self, e: &EntityType, reason: &str) {
         self.skipped(e.common().handle.value(), crate::dxftype_name(e), reason);
+    }
+
+    fn record_hidden_layer_skip(&mut self, layer: &str) {
+        let raw = if layer.is_empty() { "0" } else { layer };
+        let canon = self
+            .layer_states
+            .get(&raw.to_ascii_lowercase())
+            .map(|ls| ls.canonical_name.clone())
+            .unwrap_or_else(|| raw.to_string());
+        self.hidden_layer_entity_count += 1;
+        *self.hidden_by_layer.entry(canon).or_insert(0) += 1;
     }
 
     fn note_unsupported(&mut self, kind: &'static str) {
@@ -2439,9 +2452,11 @@ impl<'a> RichBuildCtx<'a> {
                 .map(|ls| ls.visible)
                 .unwrap_or(true)
             {
+                self.record_hidden_layer_skip(eff_layer);
                 return self.skip_entity(e, "layer_hidden");
             }
             if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
+                self.record_hidden_layer_skip(eff_layer);
                 return self.skip_entity(e, "viewport_frozen");
             }
         }
@@ -4517,9 +4532,8 @@ impl<'a> RichBuildCtx<'a> {
                     self.trace_path.push(cell);
                 }
                 for att in &ins.attributes {
-                    let skip = |reason| self.skipped(att.common.handle.value(), "ATTRIB", reason);
                     if att.flags.invisible || att.common.invisible {
-                        skip("attribute_hidden");
+                        self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
                     let underlined = cad_text_has_underline(&att.value);
@@ -4539,19 +4553,21 @@ impl<'a> RichBuildCtx<'a> {
                                 .map(|ls| ls.visible)
                                 .unwrap_or(true)
                             {
-                                skip("layer_hidden");
+                                self.record_hidden_layer_skip(a_layer);
+                                self.skipped(att.common.handle.value(), "ATTRIB", "layer_hidden");
                                 continue;
                             }
                             if !self.vp_frozen_layers.is_empty()
                                 && self.vp_frozen_layers.contains(&a_layer_lower)
                             {
-                                skip("viewport_frozen");
+                                self.record_hidden_layer_skip(a_layer);
+                                self.skipped(att.common.handle.value(), "ATTRIB", "viewport_frozen");
                                 continue;
                             }
                         }
                         if let Some(ref lf) = self.layer_filter {
                             if !lf.contains(&a_layer_lower) {
-                                skip("layer_filter");
+                                self.skipped(att.common.handle.value(), "ATTRIB", "layer_filter");
                                 continue;
                             }
                         }
@@ -4635,7 +4651,7 @@ impl<'a> RichBuildCtx<'a> {
                             clip_id,
                         })));
                     } else {
-                        skip("empty_text");
+                        self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
                 }
                 if trace_attr {
@@ -5086,6 +5102,8 @@ fn normalize_layout<'a>(
         nonrect_vpclips: 0,
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        hidden_layer_entity_count: 0,
+        hidden_by_layer: std::collections::BTreeMap::new(),
         hatch_segments_total: 0,
         raster_decoded_bytes: 0,
     };
@@ -5102,6 +5120,7 @@ fn normalize_layout<'a>(
         track_paths: false,
         emit_attribs_on_skip_children: false,
         attribs_after_children: true,
+        include_hidden_layers: false,
     };
     let root_sort_index = Arc::clone(&ctx.sort_index);
     let root_xclip_index = Arc::clone(&ctx.xclip_index);
@@ -5448,6 +5467,8 @@ fn normalize_layout<'a>(
         nonrect_vpclips: ctx.nonrect_vpclips,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
+        hidden_layer_entity_count: ctx.hidden_layer_entity_count,
+        hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
     }
 }
@@ -5950,8 +5971,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         use cad_kernel::expander::WalkSkipReason;
         let tag = match reason {
             WalkSkipReason::AttributeHidden => "attribute_hidden",
-            WalkSkipReason::ViewportFrozen => "viewport_frozen",
-            WalkSkipReason::LayerHidden => "layer_hidden",
+            WalkSkipReason::ViewportFrozen => {
+                self.ctx.record_hidden_layer_skip(&attrib.common.layer);
+                "viewport_frozen"
+            }
+            WalkSkipReason::LayerHidden => {
+                self.ctx.record_hidden_layer_skip(&attrib.common.layer);
+                "layer_hidden"
+            }
             _ => "attribute_hidden",
         };
         self.ctx
@@ -5970,8 +5997,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             WalkSkipReason::Cancelled => "cancelled",
             WalkSkipReason::EntityHidden => "entity_hidden",
             WalkSkipReason::AttributeHidden => "attribute_hidden",
-            WalkSkipReason::LayerHidden => "layer_hidden",
-            WalkSkipReason::ViewportFrozen => "viewport_frozen",
+            WalkSkipReason::LayerHidden => {
+                self.ctx.record_hidden_layer_skip(&entity.common().layer);
+                "layer_hidden"
+            }
+            WalkSkipReason::ViewportFrozen => {
+                self.ctx.record_hidden_layer_skip(&entity.common().layer);
+                "viewport_frozen"
+            }
             WalkSkipReason::SpatialCulled => "outside_window",
             WalkSkipReason::AnnotationScale => "annotation_scale",
             WalkSkipReason::BlockDepthExceeded => {

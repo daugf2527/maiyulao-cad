@@ -1,0 +1,631 @@
+//! Pure-Rust in-process geometry extraction, dimension override analysis,
+//! insert attribute extraction, segment flattening, duplicate-segment clustering,
+//! exact point-in-polygon testing, and protected-geometry conservation verification.
+
+use crate::decode_ctx::DocDecodeCtx;
+use crate::scene_ir::{NormalizedScene, SceneEntity};
+use acadrust::{CadDocument, EntityType};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub(super) struct FlatSegment {
+    pub handle: String,
+    pub layer: String,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub length: f64,
+}
+
+impl FlatSegment {
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "handle": self.handle,
+            "layer": self.layer,
+            "x1": self.x1,
+            "y1": self.y1,
+            "x2": self.x2,
+            "y2": self.y2,
+            "length": self.length,
+        })
+    }
+}
+
+pub(super) fn parse_numeric_dim_text(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "<>" {
+        return None;
+    }
+    let cleaned = trimmed
+        .replace("%%c", "")
+        .replace("%%C", "")
+        .replace("%%d", "")
+        .replace("%%D", "")
+        .replace("%%p", "")
+        .replace("%%P", "");
+    let s = cleaned.trim();
+    let s = s.trim_start_matches(|c: char| {
+        matches!(c, 'R' | 'r' | 'D' | 'd' | 'M' | 'm' | '\u{00D8}' | '\u{00F8}' | '\u{03A6}' | '\u{03C6}' | '\u{2300}')
+            || c.is_whitespace()
+    });
+    // Extract the leading numeric token (optional sign, digits, optional decimal).
+    let mut end = 0usize;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for (idx, ch) in s.char_indices() {
+        if idx == 0 && (ch == '+' || ch == '-') {
+            end = idx + ch.len_utf8();
+        } else if ch.is_ascii_digit() {
+            saw_digit = true;
+            end = idx + ch.len_utf8();
+        } else if ch == '.' && !saw_dot {
+            saw_dot = true;
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let tail = s[end..].trim();
+    // Accept empty tail or standard unit suffixes only (reject compound prose like "3x100").
+    let valid_tail = tail.is_empty()
+        || matches!(
+            tail.to_ascii_lowercase().as_str(),
+            "mm" | "cm" | "m" | "in" | "ft" | "\"" | "'" | "\u{00B0}" | "deg"
+        );
+    if !valid_tail {
+        return None;
+    }
+    s[..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+pub(super) fn extract_dimensions(
+    doc: &CadDocument,
+    scene: &NormalizedScene,
+    layer_filter: &HashSet<String>,
+    include_hidden: bool,
+) -> Vec<Value> {
+    let scene_bbox_by_handle: HashMap<u64, [f64; 4]> = scene
+        .entities
+        .iter()
+        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
+        .map(|e| (e.handle, e.bbox))
+        .collect();
+
+    let mut out = Vec::new();
+    for e in doc.entities() {
+        let EntityType::Dimension(d) = e else {
+            continue;
+        };
+        let c = e.common();
+        if c.invisible {
+            continue;
+        }
+        let layer_hidden = scene.is_layer_hidden(&c.layer);
+        if layer_hidden && !include_hidden {
+            continue;
+        }
+        if !layer_filter.is_empty() && !layer_filter.contains(&c.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        let eff = crate::dimensions_scale::effective_dim(doc, d, 1.0);
+        let actual = if eff.measured_cad.is_finite() {
+            eff.measured_cad
+        } else {
+            let m = d.measurement();
+            if m.is_finite() { m } else { 0.0 }
+        };
+        let raw_override = d.base().text.trim();
+        let is_overridden = !raw_override.is_empty() && raw_override != "<>";
+        let display_text = if is_overridden {
+            eff.shown_text.clone()
+        } else if !eff.shown_text.is_empty() {
+            eff.shown_text.clone()
+        } else {
+            crate::dimensions_scale::format_dimension_number(actual)
+        };
+        let numeric_text = if is_overridden {
+            parse_numeric_dim_text(raw_override).or_else(|| parse_numeric_dim_text(&display_text))
+        } else {
+            Some(actual)
+        };
+        let mismatch_delta = match (is_overridden, numeric_text) {
+            (true, Some(num)) => (num - actual).abs(),
+            _ => 0.0,
+        };
+        let dim_type = match d.as_ref() {
+            acadrust::entities::Dimension::Linear(_) => "LINEAR",
+            acadrust::entities::Dimension::Aligned(_) => "ALIGNED",
+            acadrust::entities::Dimension::Radius(_) => "RADIUS",
+            acadrust::entities::Dimension::Diameter(_) => "DIAMETER",
+            acadrust::entities::Dimension::Angular2Ln(_)
+            | acadrust::entities::Dimension::Angular3Pt(_) => "ANGULAR",
+            acadrust::entities::Dimension::Ordinate(_) => "ORDINATE",
+            acadrust::entities::Dimension::Arc(_) => "ARC",
+            acadrust::entities::Dimension::LargeRadial(_) => "LARGE_RADIAL",
+        };
+        let bbox = scene_bbox_by_handle
+            .get(&c.handle.value())
+            .copied()
+            .unwrap_or_else(|| {
+                let p = d.base().text_middle_point;
+                if p.x.is_finite() && p.y.is_finite() {
+                    [p.x, p.y, p.x, p.y]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
+            });
+        out.push(json!({
+            "handle": format!("{:X}", c.handle.value()),
+            "type": dim_type,
+            "layer": scene.layers.canonical_name(&c.layer),
+            "layer_hidden": layer_hidden,
+            "display_text": display_text,
+            "raw_text": raw_override,
+            "numeric_text": numeric_text,
+            "actual_measurement": actual,
+            "is_overridden": is_overridden,
+            "mismatch_delta": mismatch_delta,
+            "bbox": bbox,
+        }));
+    }
+    out
+}
+
+pub(super) fn extract_inserts(
+    doc: &CadDocument,
+    parent_path: &Path,
+    scene: &NormalizedScene,
+    block_filter: Option<&str>,
+    layer_filter: &HashSet<String>,
+    include_hidden: bool,
+) -> Vec<Value> {
+    let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
+    let bbox_by_handle: HashMap<u64, [f64; 4]> = scene
+        .block_instances
+        .iter()
+        .map(|row| (row.handle, row.bbox))
+        .collect();
+    let blk_pat = block_filter.map(str::to_ascii_lowercase);
+
+    let mut out = Vec::new();
+    for e in doc.entities() {
+        let Some(ins) = cad_kernel::as_insert(e) else {
+            continue;
+        };
+        let c = &ins.common;
+        if c.invisible {
+            continue;
+        }
+        let layer_hidden = scene.is_layer_hidden(&c.layer);
+        if layer_hidden && !include_hidden {
+            continue;
+        }
+        if !layer_filter.is_empty() && !layer_filter.contains(&c.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(ref pat) = blk_pat {
+            if !ins.block_name.to_ascii_lowercase().contains(pat) {
+                continue;
+            }
+        }
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        for att in &ins.attributes {
+            let tag = decode_ctx.decode_text(&att.tag, "").trim().to_string();
+            let val = decode_ctx.decode_text(&att.value, "").trim().to_string();
+            if !tag.is_empty() {
+                attrs.insert(tag, val);
+            }
+        }
+        let x = ins.insert_point.x;
+        let y = ins.insert_point.y;
+        let bbox = bbox_by_handle
+            .get(&c.handle.value())
+            .copied()
+            .unwrap_or([x, y, x, y]);
+        out.push(json!({
+            "handle": format!("{:X}", c.handle.value()),
+            "block": ins.block_name,
+            "layer": scene.layers.canonical_name(&c.layer),
+            "layer_hidden": layer_hidden,
+            "x": x,
+            "y": y,
+            "scale": [ins.x_scale(), ins.y_scale()],
+            "rotation": ins.rotation.to_degrees(),
+            "bbox": bbox,
+            "attrs": attrs,
+        }));
+    }
+    out
+}
+
+pub(super) fn extract_segments(
+    scene: &NormalizedScene,
+    layer_filter: &HashSet<String>,
+) -> Vec<FlatSegment> {
+    let mut segs = Vec::new();
+    for e in &scene.entities {
+        if !layer_filter.is_empty() && !layer_filter.contains(&e.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        let kind = e.etype.to_ascii_uppercase();
+        if !matches!(kind.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE" | "POLYLINE2D") {
+            continue;
+        }
+        let pts = &e.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        let pair_count = if e.closed && pts.len() >= 3 {
+            pts.len()
+        } else {
+            pts.len() - 1
+        };
+        for i in 0..pair_count {
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % pts.len()];
+            let len = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+            if len <= 1e-12 || !len.is_finite() {
+                continue;
+            }
+            segs.push(FlatSegment {
+                handle: e.handle_hex.clone(),
+                layer: e.layer.clone(),
+                x1: p1[0],
+                y1: p1[1],
+                x2: p2[0],
+                y2: p2[1],
+                length: len,
+            });
+        }
+    }
+    segs
+}
+
+fn canonical_pair(s: &FlatSegment) -> ([f64; 2], [f64; 2]) {
+    let a = [s.x1, s.y1];
+    let b = [s.x2, s.y2];
+    if a[0] < b[0] || (a[0] == b[0] && a[1] <= b[1]) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+pub(super) fn scene_bbox(scene: &NormalizedScene) -> Option<[f64; 4]> {
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for e in &scene.entities {
+        if e.bbox.iter().all(|v| v.is_finite()) {
+            xmin = xmin.min(e.bbox[0]);
+            ymin = ymin.min(e.bbox[1]);
+            xmax = xmax.max(e.bbox[2]);
+            ymax = ymax.max(e.bbox[3]);
+        }
+    }
+    if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
+        Some([xmin, ymin, xmax, ymax])
+    } else {
+        None
+    }
+}
+
+pub(super) fn find_duplicate_segments(
+    segs: &[FlatSegment],
+    tol_opt: Option<f64>,
+    bbox: Option<[f64; 4]>,
+) -> Vec<Value> {
+    let diag = bbox
+        .map(|b| (b[2] - b[0]).hypot(b[3] - b[1]))
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(1000.0);
+    let tol = tol_opt
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or_else(|| (diag * 1e-6).clamp(1e-4, 0.25));
+
+    struct Cluster {
+        layer: String,
+        layer_low: String,
+        p1: [f64; 2],
+        p2: [f64; 2],
+        length: f64,
+        handles: Vec<String>,
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for s in segs {
+        let (p1, p2) = canonical_pair(s);
+        let layer_low = s.layer.to_ascii_lowercase();
+        let mut matched = false;
+        for c in &mut clusters {
+            if c.layer_low != layer_low {
+                continue;
+            }
+            let d1 = (c.p1[0] - p1[0]).hypot(c.p1[1] - p1[1]);
+            let d2 = (c.p2[0] - p2[0]).hypot(c.p2[1] - p2[1]);
+            if d1 <= tol && d2 <= tol {
+                c.handles.push(s.handle.clone());
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            clusters.push(Cluster {
+                layer: s.layer.clone(),
+                layer_low,
+                p1,
+                p2,
+                length: s.length,
+                handles: vec![s.handle.clone()],
+            });
+        }
+    }
+
+    clusters
+        .into_iter()
+        .filter(|c| c.handles.len() >= 2)
+        .map(|c| {
+            json!({
+                "layer": c.layer,
+                "p1": c.p1,
+                "p2": c.p2,
+                "length": c.length,
+                "count": c.handles.len(),
+                "handles": c.handles,
+            })
+        })
+        .collect()
+}
+
+/// Exact 2D ray-casting point-in-polygon check (inclusive of boundary within `1e-9`).
+pub(super) fn point_in_polygon(px: f64, py: f64, verts: &[[f64; 2]]) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = verts[i][0];
+        let yi = verts[i][1];
+        let xj = verts[j][0];
+        let yj = verts[j][1];
+        // On-segment check
+        let dx = xj - xi;
+        let dy = yj - yi;
+        let len2 = dx * dx + dy * dy;
+        if len2 > 0.0 {
+            let t = (((px - xi) * dx + (py - yi) * dy) / len2).clamp(0.0, 1.0);
+            let proj_x = xi + t * dx;
+            let proj_y = yi + t * dy;
+            if (px - proj_x).hypot(py - proj_y) <= 1e-9 {
+                return true;
+            }
+        }
+        let intersects = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+pub(super) fn entity_to_rich_json(
+    e: &SceneEntity,
+    doc: &CadDocument,
+    scene: &NormalizedScene,
+) -> Value {
+    let (layer_hidden, layer_frozen) = if scene.include_hidden_layers {
+        (scene.is_layer_hidden(&e.layer), scene.is_layer_frozen(&e.layer))
+    } else {
+        (false, false)
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("handle".into(), json!(e.handle_hex));
+    map.insert("type".into(), json!(e.etype));
+    map.insert("layer".into(), json!(e.layer));
+    map.insert("layer_hidden".into(), json!(layer_hidden));
+    map.insert("layer_frozen".into(), json!(layer_frozen));
+    map.insert("color".into(), json!(e.aci));
+    map.insert("bbox".into(), json!(e.bbox));
+    map.insert("length".into(), json!(e.length));
+    map.insert("area".into(), json!(e.area));
+    map.insert("closed".into(), json!(e.closed));
+    if let Some(ref txt) = e.text {
+        map.insert("text".into(), json!(txt));
+    }
+    if e.height > 0.0 {
+        map.insert("height".into(), json!(e.height));
+    }
+    if e.rotation_deg != 0.0 {
+        map.insert("rotation".into(), json!(e.rotation_deg));
+    }
+    if !e.points.is_empty() && e.points.len() <= 512 {
+        map.insert("vertices".into(), json!(e.points));
+    }
+    if let Some(raw) = doc.get_entity(acadrust::Handle::new(e.handle)) {
+        match raw {
+            EntityType::Line(l) => {
+                map.insert("start".into(), json!([l.start.x, l.start.y]));
+                map.insert("end".into(), json!([l.end.x, l.end.y]));
+            }
+            EntityType::Circle(c) => {
+                map.insert("center".into(), json!([c.center.x, c.center.y]));
+                map.insert("radius".into(), json!(c.radius));
+            }
+            EntityType::Arc(a) => {
+                map.insert("center".into(), json!([a.center.x, a.center.y]));
+                map.insert("radius".into(), json!(a.radius));
+                map.insert("start_angle".into(), json!(a.start_angle.to_degrees()));
+                map.insert("end_angle".into(), json!(a.end_angle.to_degrees()));
+            }
+            EntityType::Dimension(d) => {
+                let m = d.measurement();
+                if m.is_finite() {
+                    map.insert("measurement".into(), json!(m));
+                }
+            }
+            other => {
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    map.insert("block_name".into(), json!(ins.block_name));
+                    map.insert("center".into(), json!([ins.insert_point.x, ins.insert_point.y]));
+                    map.insert("scale".into(), json!([ins.x_scale(), ins.y_scale()]));
+                    map.insert("rotation".into(), json!(ins.rotation.to_degrees()));
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+#[derive(Debug, Clone)]
+struct ProtectedSig {
+    handle: String,
+    etype: String,
+    layer: String,
+    bbox: [f64; 4],
+    length: f64,
+    area: f64,
+    text: Option<String>,
+}
+
+fn collect_protected_sigs(
+    scene: &NormalizedScene,
+    layers: &HashSet<String>,
+    handles: &HashSet<String>,
+) -> BTreeMap<String, ProtectedSig> {
+    let mut out = BTreeMap::new();
+    for e in &scene.entities {
+        let h_up = e.handle_hex.to_ascii_uppercase();
+        let layer_hit = !layers.is_empty() && layers.contains(&e.layer.to_ascii_lowercase());
+        let handle_hit = !handles.is_empty() && handles.contains(&h_up);
+        if !layer_hit && !handle_hit {
+            continue;
+        }
+        let key = match &e.sub_id {
+            Some(sub) => format!("{h_up}#{sub}"),
+            None => h_up.clone(),
+        };
+        out.insert(
+            key,
+            ProtectedSig {
+                handle: h_up,
+                etype: e.etype.clone(),
+                layer: e.layer.clone(),
+                bbox: e.bbox,
+                length: e.length,
+                area: e.area,
+                text: e.text.clone(),
+            },
+        );
+    }
+    out
+}
+
+pub(super) fn verify_protected_geometry(
+    before_path: &str,
+    after_path: &str,
+    layers: &[String],
+    handles: &[String],
+    tol: f64,
+) -> Result<Value, String> {
+    if layers.is_empty() && handles.is_empty() {
+        return Ok(json!({ "ok": true, "checked": 0 }));
+    }
+    let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let handle_set: HashSet<String> = handles.iter().map(|s| s.to_ascii_uppercase()).collect();
+    let before_scene =
+        crate::scene_ir::load_scene_with_hidden_layers(before_path, "auto", false, true)?;
+    let after_scene =
+        crate::scene_ir::load_scene_with_hidden_layers(after_path, "auto", false, true)?;
+
+    let before = collect_protected_sigs(&before_scene, &layer_set, &handle_set);
+    let after = collect_protected_sigs(&after_scene, &layer_set, &handle_set);
+
+    let mut violations: Vec<Value> = Vec::new();
+    for (k, b) in &before {
+        match after.get(k) {
+            None => {
+                violations.push(json!({
+                    "kind": "removed",
+                    "handle": b.handle,
+                    "layer": b.layer,
+                    "type": b.etype,
+                }));
+            }
+            Some(a) => {
+                let bbox_drift = b
+                    .bbox
+                    .iter()
+                    .zip(a.bbox.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f64, f64::max);
+                let len_drift = (b.length - a.length).abs();
+                let area_drift = (b.area - a.area).abs();
+                if a.etype != b.etype
+                    || !a.layer.eq_ignore_ascii_case(&b.layer)
+                    || a.text != b.text
+                    || bbox_drift > tol
+                    || len_drift > tol
+                    || area_drift > tol.max(1e-3)
+                {
+                    violations.push(json!({
+                        "kind": "modified",
+                        "handle": b.handle,
+                        "layer": b.layer,
+                        "type": b.etype,
+                        "bbox_drift": bbox_drift,
+                        "length_drift": len_drift,
+                        "area_drift": area_drift,
+                    }));
+                }
+            }
+        }
+    }
+    for (k, a) in &after {
+        if !before.contains_key(k) {
+            violations.push(json!({
+                "kind": "unexpected_addition",
+                "handle": a.handle,
+                "layer": a.layer,
+                "type": a.etype,
+            }));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(
+            json!({
+                "code": "COACH_PROTECTED_GEOMETRY_MODIFIED",
+                "name": "CoachError",
+                "message": format!(
+                    "Protected geometry violated ({} change(s) across layers={:?}, handles={:?})",
+                    violations.len(),
+                    layers,
+                    handles
+                ),
+                "detail": {
+                    "violations": violations,
+                    "tol": tol,
+                }
+            })
+            .to_string(),
+        );
+    }
+
+    Ok(json!({
+        "ok": true,
+        "checked": before.len(),
+        "layers": layers,
+        "handles": handles,
+    }))
+}

@@ -1999,7 +1999,7 @@ def test_stalled_output_interrupts_read(server):
 
     fcntl.fcntl(server.stdout, fcntl.F_SETPIPE_SZ, 4096)
     start = time.monotonic()
-    server.stdin.write(_encode([{"jsonrpc": "2.0", "method": "tools/list", "id": 1}]))
+    server.stdin.write(_encode([{"jsonrpc": "2.0", "method": "tools/list", "id": i} for i in range(1, 31)]))
     server.stdin.flush()
     assert server.wait(timeout=6) != 0
     print("stalled output shutdown", time.monotonic() - start)

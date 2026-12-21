@@ -286,7 +286,7 @@ impl McpSession {
     /// 在封闭环境上再设置 env 后启动
     fn spawn(env: &[(&str, &str)]) -> Self {
         let mut child = hermetic_cmd()
-            .arg("mcp")
+            .args(["mcp", "--profile", "core"])
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

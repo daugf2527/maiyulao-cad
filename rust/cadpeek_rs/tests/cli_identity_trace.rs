@@ -128,13 +128,13 @@ fn write_r12_closure(dir: &Path) -> PathBuf {
         ]),
     ]
     .concat();
-    let mut child = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut child = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for y in ["0", "10", "20"] {
-        child += &dxf(&[
+        child.push_str(&dxf(&[
             "0", "LINE", "8", "0", "10", "0", "20", y, "30", "0", "11", "100", "21", y, "31", "0",
-        ]);
+        ]));
     }
-    child += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    child.push_str(&dxf(&["0", "ENDSEC", "0", "EOF"]));
     std::fs::write(dir.join("host.dxf"), host).expect("write host.dxf");
     std::fs::write(dir.join("child.dxf"), child).expect("write child.dxf");
     dir.join("host.dxf")
@@ -1415,20 +1415,20 @@ fn stage_catalog_dir(dir: &Path) -> PathBuf {
 /// 间距 100），多于 frames 检测保留的子视图上限 24，frames 以 sub_views_truncated 原因降级。返回路径
 fn write_sub_view_grid(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).expect("create sub-view grid dir");
-    let mut grid = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut grid = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for row in 0..5 {
         for col in 0..6 {
             let (x0, y0) = (col * 100, row * 100);
             let (x1, y1) = (x0 + 50, y0 + 50);
             for line in [[x0, y0, x1, y0], [x1, y0, x0, y1], [x0, y1, x1, y1]] {
                 let [xa, ya, xb, yb] = line.map(|v| v.to_string());
-                grid += &dxf(&[
+                grid.push_str(&dxf(&[
                     "0", "LINE", "8", "0", "10", &xa, "20", &ya, "30", "0", "11", &xb, "21", &yb, "31", "0",
-                ]);
+                ]));
             }
         }
     }
-    grid += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    grid.push_str(&dxf(&["0", "ENDSEC", "0", "EOF"]));
     let path = dir.join("grid.dxf");
     std::fs::write(&path, grid).expect("write grid.dxf");
     path

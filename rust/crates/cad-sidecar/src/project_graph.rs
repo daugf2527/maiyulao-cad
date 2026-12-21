@@ -1046,10 +1046,15 @@ fn join_summaries(mut extracted: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) 
                     (false, None, false)
                 }
                 Some(ts) => {
-                    let has_detail = detail_labels_by_sheet
-                        .get(&norm_target)
+                    // Only flag missing_target_detail when the target sheet defines parseable
+                    // detail labels; otherwise a sheet-level callout (e.g. "3/A-102") resolves
+                    // once its target sheet exists in the project.
+                    let target_labels = detail_labels_by_sheet.get(&norm_target);
+                    let has_defined_labels = target_labels.is_some_and(|set| !set.is_empty());
+                    let has_detail = target_labels
                         .is_some_and(|set| set.contains(&detail_label.to_ascii_uppercase()));
-                    if !has_detail {
+                    let missing_detail = has_defined_labels && !has_detail;
+                    if missing_detail {
                         graph.dangling_callout_refs.push(DanglingCalloutRef {
                             source_sheet: sh.record.drawing_no.clone(),
                             detail_label: detail_label.clone(),
@@ -1059,7 +1064,7 @@ fn join_summaries(mut extracted: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) 
                             location: loc,
                         });
                     }
-                    (has_detail, Some(ts.file_path.clone()), has_detail)
+                    (!missing_detail, Some(ts.file_path.clone()), has_detail)
                 }
             };
 

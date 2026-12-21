@@ -889,7 +889,7 @@ fn test_b4_command_spec_zero_flag_drift_and_all_required_flags() {
     let cli = generate_cli_schema_json();
     assert_eq!(cli["ok"], true);
     assert_eq!(cli["tool"], "maiyulao-cad");
-    assert_eq!(cli["commands"].as_array().unwrap().len(), 10);
+    assert_eq!(cli["commands"].as_array().unwrap().len(), 11);
     let top_names: Vec<&str> = cli["commands"]
         .as_array()
         .unwrap()
@@ -900,7 +900,7 @@ fn test_b4_command_spec_zero_flag_drift_and_all_required_flags() {
         top_names,
         vec![
             "inspect", "query", "measure", "render", "audit", "diff", "annotate", "doctor",
-            "schema", "mcp",
+            "schema", "mcp", "eval",
         ]
     );
     assert_eq!(cli["legacy_aliases"].as_array().unwrap().len(), 16);
@@ -992,11 +992,19 @@ fn test_b4_command_spec_zero_flag_drift_and_all_required_flags() {
 
 #[test]
 fn test_b4_mcp_profiles_core_aec_mcad_full() {
+    assert_eq!(McpProfile::default(), McpProfile::Compiler);
+    assert_eq!(McpProfile::parse(""), McpProfile::Compiler);
+    assert_eq!(McpProfile::parse("compiler"), McpProfile::Compiler);
+    assert_eq!(McpProfile::parse("core"), McpProfile::Core);
+
+    let default_tools = generate_mcp_tools_list(McpProfile::default());
     let core = generate_mcp_tools_list(McpProfile::Core);
     let aec = generate_mcp_tools_list(McpProfile::Aec);
     let mcad = generate_mcp_tools_list(McpProfile::Mcad);
     let full = generate_mcp_tools_list(McpProfile::Full);
     let extended = generate_mcp_tools_list(McpProfile::Extended);
+    let compiler = generate_mcp_tools_list(McpProfile::Compiler);
+    assert_eq!(default_tools, compiler);
 
     let names = |v: &Value| -> BTreeSet<String> {
         v.as_array()
@@ -1011,12 +1019,14 @@ fn test_b4_mcp_profiles_core_aec_mcad_full() {
     let mcad_names = names(&mcad);
     let full_names = names(&full);
     let ext_names = names(&extended);
+    let compiler_names = names(&compiler);
 
     assert_eq!(core_names.len(), 7);
     assert_eq!(aec_names.len(), 10);
     assert_eq!(mcad_names.len(), 8);
     assert_eq!(full_names.len(), 17);
     assert_eq!(ext_names.len(), 21);
+    assert_eq!(compiler_names, BTreeSet::from(["cad_eval".to_string()]));
 
     assert!(aec_names.is_superset(&core_names));
     assert!(aec_names.contains("cad_axes"));

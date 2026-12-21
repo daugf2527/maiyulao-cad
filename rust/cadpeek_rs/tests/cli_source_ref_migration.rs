@@ -71,34 +71,34 @@ fn r12_header() -> String {
 
 /// 只含 LINE 的 R12 图纸，每条 LINE 为 [x0, y0, x1, y1]
 fn r12_lines(lines: &[[&str; 4]]) -> String {
-    let mut text = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    let mut text = r12_header() + dxf(&["0", "SECTION", "2", "ENTITIES"]).as_str();
     for [x0, y0, x1, y1] in lines {
-        text += &dxf(&[
+        text.push_str(&dxf(&[
             "0", "LINE", "8", "0", "10", x0, "20", y0, "30", "0", "11", x1, "21", y1, "31", "0",
-        ]);
+        ]));
     }
-    text + &dxf(&["0", "ENDSEC", "0", "EOF"])
+    text + dxf(&["0", "ENDSEC", "0", "EOF"]).as_str()
 }
 
 /// 合成 R12 闭包：host.dxf 的块 CHILD1、CHILD2 为外参（70 = 4），经组码 1 分别引用同目录 c1.dxf 与子目录
 /// sub/c2.dxf，各插入一次，另有一条自身的 LINE；c1.dxf 与 sub/c2.dxf 各含 3 条 LINE。返回宿主路径
 fn write_closure(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir.join("sub")).expect("create synthetic closure dirs");
-    let mut host = r12_header() + &dxf(&["0", "SECTION", "2", "BLOCKS"]);
+    let mut host = r12_header() + dxf(&["0", "SECTION", "2", "BLOCKS"]).as_str();
     for (name, target) in [("CHILD1", "c1.dxf"), ("CHILD2", "sub/c2.dxf")] {
-        host += &dxf(&[
+        host.push_str(&dxf(&[
             "0", "BLOCK", "8", "0", "2", name, "70", "4", "10", "0.0", "20", "0.0", "30", "0.0", "3", name,
             "1", target, "0", "ENDBLK", "8", "0",
-        ]);
+        ]));
     }
-    host += &dxf(&["0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]);
+    host.push_str(&dxf(&["0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]));
     for (name, x) in [("CHILD1", "0.0"), ("CHILD2", "200.0")] {
-        host += &dxf(&["0", "INSERT", "8", "0", "2", name, "10", x, "20", "0.0", "30", "0.0"]);
+        host.push_str(&dxf(&["0", "INSERT", "8", "0", "2", name, "10", x, "20", "0.0", "30", "0.0"]));
     }
-    host += &dxf(&[
+    host.push_str(&dxf(&[
         "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "10", "21", "10", "31", "0", "0",
         "ENDSEC", "0", "EOF",
-    ]);
+    ]));
     std::fs::write(dir.join("host.dxf"), host).expect("write host.dxf");
     let c1 = r12_lines(&[["0", "0", "100", "0"], ["0", "10", "100", "10"], ["0", "20", "100", "20"]]);
     std::fs::write(dir.join("c1.dxf"), c1).expect("write c1.dxf");

@@ -534,3 +534,50 @@ fn test_project_graph_from_directory_and_dst_sheet_set() {
     assert_eq!(dir_graph.sheets.len(), 2);
     assert!(dir_graph.dangling_callout_refs.is_empty());
 }
+
+#[test]
+fn sheet_level_fraction_callout_resolves_without_target_detail_labels() {
+    assert_no_cadpeek_env();
+    install_hooks();
+
+    let mut plan_a101 = CadDocument::new();
+    add_text(&mut plan_a101, "DWG NO: A-101", 800.0, 20.0, 5.0, "TB");
+    add_text(&mut plan_a101, "TITLE: GROUND FLOOR PLAN", 800.0, 40.0, 8.0, "TB");
+    add_text(&mut plan_a101, "3/A-102", 200.0, 400.0, 3.5, "0");
+
+    let mut plan_a102 = CadDocument::new();
+    add_text(&mut plan_a102, "DWG NO: A-102", 800.0, 20.0, 5.0, "TB");
+    add_text(&mut plan_a102, "TITLE: LEVEL 1 PLAN", 800.0, 40.0, 8.0, "TB");
+
+    let clean_graph = ProjectGraph::from_documents(&[
+        ("10_a101.dxf", &plan_a101),
+        ("11_a102.dxf", &plan_a102),
+    ]);
+    assert!(
+        clean_graph.dangling_callout_refs.is_empty(),
+        "expected no dangling callouts on clean set, got {:?}",
+        clean_graph.dangling_callout_refs
+    );
+    assert_eq!(clean_graph.detail_callout_links.len(), 1);
+    let link = &clean_graph.detail_callout_links[0];
+    assert_eq!(link.source_sheet, "A-101");
+    assert_eq!(link.detail_label, "3");
+    assert_eq!(link.target_drawing_no, "A-102");
+    assert_eq!(link.raw_text, "3/A-102");
+    assert!(link.resolved);
+    assert_eq!(link.target_file_path.as_deref(), Some("11_a102.dxf"));
+    assert!(!link.target_detail_found);
+
+    add_text(&mut plan_a101, "3/A-999", 300.0, 400.0, 3.5, "0");
+    let dangling_graph = ProjectGraph::from_documents(&[
+        ("10_a101.dxf", &plan_a101),
+        ("11_a102.dxf", &plan_a102),
+    ]);
+    assert_eq!(dangling_graph.dangling_callout_refs.len(), 1);
+    let dangling = &dangling_graph.dangling_callout_refs[0];
+    assert_eq!(dangling.source_sheet, "A-101");
+    assert_eq!(dangling.detail_label, "3");
+    assert_eq!(dangling.target_drawing_no, "A-999");
+    assert_eq!(dangling.reason, "missing_target_sheet");
+    assert_eq!(dangling.raw_text, "3/A-999");
+}

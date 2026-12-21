@@ -39,6 +39,7 @@ pub use cad_kernel::{
 };
 pub use cad_runtime::agent_hints;
 pub use cad_runtime::block_defs;
+pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
 pub use cad_runtime::curve_cache;
 pub use cad_runtime::doc_identity;
