@@ -151,8 +151,20 @@ jobs:
 
   build-macos-cli:
     if: ${{ !inputs.python_only }}
-    name: Build CLI (darwin-arm64 + darwin-x86_64, macOS 11+)
-    runs-on: macos-15-intel
+    name: Build CLI (${{ matrix.asset_target }}, macOS 11+)
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            asset_target: darwin-arm64
+            native_exec: true
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+            asset_target: darwin-x86_64
+            native_exec: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -161,48 +173,50 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: macos-cli-dual
-      - name: Build, verify & package macOS arm64 + x86_64 CLIs (MACOSX_DEPLOYMENT_TARGET=11.0)
+          key: macos-cli-${{ matrix.arch }}
+      - name: Build, verify & package macOS ${{ matrix.arch }} CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           (
             cd rust/cadpeek_rs
-            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
-            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
+            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
           )
-          for spec in "aarch64-apple-darwin:darwin-arm64:arm64:false" "x86_64-apple-darwin:darwin-x86_64:x86_64:true"; do
-            IFS=: read -r rust_target asset_target lipo_arch native_exec <<< "$spec"
-            bin="rust/cadpeek_rs/target/${rust_target}/release/maiyulao-cad"
-            lipo "$bin" -verify_arch "$lipo_arch"
-            python3 scripts/ci/verify_platform_compat.py --macos-bin "$bin" --max-minos 11.0
-            if [ "$native_exec" = "true" ]; then
-              python3 scripts/ci/verify_standalone.py "$bin"
-            fi
-            rm -rf dist_bin && mkdir -p dist_bin
-            cp "$bin" dist_bin/
-            cp README.md README_ZH.md LICENSE dist_bin/
-            cp -R examples dist_bin/
-            tar -czf "maiyulao-cad-${TAG}-${asset_target}.tar.gz" -C dist_bin .
-          done
+          bin="rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad"
+          lipo "$bin" -verify_arch "${{ matrix.arch }}"
+          python3 scripts/ci/verify_platform_compat.py --macos-bin "$bin" --max-minos 11.0
+          if [ "${{ matrix.native_exec }}" = "true" ]; then
+            python3 scripts/ci/verify_standalone.py "$bin"
+          fi
+          rm -rf dist_bin && mkdir -p dist_bin
+          cp "$bin" dist_bin/
+          cp README.md README_ZH.md LICENSE dist_bin/
+          cp -R examples dist_bin/
+          tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-darwin-arm64
-          path: maiyulao-cad-*-darwin-arm64.tar.gz
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bin-darwin-x86_64
-          path: maiyulao-cad-*-darwin-x86_64.tar.gz
+          name: bin-${{ matrix.asset_target }}
+          path: maiyulao-cad-*-${{ matrix.asset_target }}.tar.gz
 
   build-macos-wheels:
     if: ${{ !inputs.python_only }}
-    name: Build Python Wheels (macos-15-intel / aarch64 + x86_64, macOS 11+)
-    runs-on: macos-15-intel
+    name: Build Python Wheels (macos-15 / ${{ matrix.maturin_target }}, macOS 11+)
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            maturin_target: aarch64
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+            maturin_target: x86_64
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -211,38 +225,31 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: macos-wheel-dual
+          key: macos-wheel-${{ matrix.arch }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Build macOS arm64 + x86_64 abi3 wheels and verify Mach-O architectures
+      - name: Build macOS ${{ matrix.arch }} abi3 wheel and verify Mach-O architecture
         shell: bash
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         run: |
           set -euo pipefail
           python -m pip install --quiet 'maturin>=1.7,<2'
-          for spec in "aarch64-apple-darwin:aarch64:arm64" "x86_64-apple-darwin:x86_64:x86_64"; do
-            IFS=: read -r rust_target maturin_target lipo_arch <<< "$spec"
-            out_dir="dist-${maturin_target}"
-            rm -rf "$out_dir" unpacked
-            maturin build --locked --release --target "$rust_target" --out "$out_dir"
-            unzip -q "${out_dir}"/*.whl -d unpacked
-            lipo unpacked/cadpeek/_rust_core*.so -verify_arch "$lipo_arch"
-            rm -rf unpacked
-          done
+          out_dir="dist-${{ matrix.maturin_target }}"
+          rm -rf "$out_dir" unpacked
+          maturin build --locked --release --target "${{ matrix.rust_target }}" --out "$out_dir"
+          unzip -q "${out_dir}"/*.whl -d unpacked
+          lipo unpacked/cadpeek/_rust_core*.so -verify_arch "${{ matrix.arch }}"
+          rm -rf unpacked
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-aarch64
-          path: dist-aarch64/*.whl
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheels-macos-x86_64
-          path: dist-x86_64/*.whl
+          name: wheels-macos-${{ matrix.maturin_target }}
+          path: dist-${{ matrix.maturin_target }}/*.whl
 
   build-android:
     if: ${{ !inputs.python_only }}
@@ -387,7 +394,7 @@ jobs:
   recover-arm-wheel:
     needs: recover-python
     if: ${{ needs.recover-python.outputs.missing_arm == 'true' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: read
     env:
@@ -403,8 +410,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Cross-compile the abi3 wheel and verify its Mach-O architecture
+      - name: Build the arm64 abi3 wheel and verify its Mach-O architecture
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         run: |
+          set -euo pipefail
           python -m pip install 'maturin>=1.7,<2'
           maturin build --locked --release --target aarch64-apple-darwin --out dist
           unzip -q dist/*macosx*arm64.whl -d unpacked
