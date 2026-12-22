@@ -150,6 +150,9 @@ impl Batch {
     pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
         self.created.push((i, kind, None, h));
     }
+    pub(super) fn created_handles(&self) -> Vec<Handle> {
+        self.created.iter().map(|(_, _, _, h)| *h).collect()
+    }
     pub(super) fn sample_handles(&self, max: usize) -> Vec<String> {
         self.created
             .iter()
