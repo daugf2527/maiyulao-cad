@@ -10,6 +10,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - A placeholder `LINE (0,0)-(0,0)` inside a block definition, or at the top level of a drawing framed under a rotated UCS, no longer pulls `inspect` / `render` bounding boxes back to the origin (#275). `query` still lists the entity.
 - Python API: `inspect_cad`, `query_entities`, `block_instances`, `stats_drawing`, `audit_drawing` and `diff_drawings` results now carry the top-level `doc_id` that CLI and MCP have returned since 11.5.0, plus `degraded_hints` whenever `degraded_reasons` is present; `inspect_cad` also returns `frames` and `multi_frame` (#274). Existing fields keep their values. `query_entities(dependencies=...)` and `query_entities(suggest_links=...)` still carry no `doc_id`, as in CLI and MCP.
 - Python `diff_drawings` runs the same command as CLI and MCP `diff`, so it also reads `.maiyulao-context.toml` and may return `context_applied` / `elicitation` (#274).
+- `install.sh` no longer hangs when a download connects but then stalls: a transfer below 1 KiB/s for 30 seconds is abandoned and the next source (direct GitHub or a mirror) is tried.
 
 ## [12.0.0] - 2026-12-21
 

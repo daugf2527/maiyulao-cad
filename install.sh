@@ -50,18 +50,18 @@ download_with_fallback() {
   if [ -n "$PROXY" ]; then
     url="${PROXY%/}/${raw_url}"
     echo "   Downloading: ${url}"
-    if curl -fL --connect-timeout 15 --progress-bar "$url" -o "$out_file"; then
+    if curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --progress-bar "$url" -o "$out_file"; then
       return 0
     fi
   fi
   echo "   Downloading: ${raw_url}"
-  if curl -fL --connect-timeout 15 --progress-bar "$raw_url" -o "$out_file"; then
+  if curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --progress-bar "$raw_url" -o "$out_file"; then
     return 0
   fi
   for mirror in "https://gh-proxy.com" "https://ghfast.top"; do
     url="${mirror}/${raw_url}"
     echo "   Direct failed, retrying mirror: ${url}" >&2
-    if curl -fL --connect-timeout 15 --progress-bar "$url" -o "$out_file"; then
+    if curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --progress-bar "$url" -o "$out_file"; then
       return 0
     fi
   done
@@ -434,7 +434,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "🐟 Installing 卖鱼佬看图王 (maiyulao-cad ${VERSION}) for ${OS_TAG}-${ARCH_TAG}..."
 if [ -n "${MAIYULAO_CAD_DOWNLOAD_BASE:-}" ]; then
-  curl -fL --connect-timeout 15 --progress-bar "${BASE}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+  curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --progress-bar "${BASE}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 else
   download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
 fi
