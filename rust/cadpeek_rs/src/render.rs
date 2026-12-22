@@ -3762,6 +3762,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             shx_dir: self.shx_dir.clone(),
             layer_filter: None,
             include_nonplot: false,
+            skip_acis_wireframe: false,
         };
         let ir = build_rich_scene_ir_prepared_with_font(
             self.doc,
@@ -3893,15 +3894,10 @@ pub fn render_scene(
             .collect();
         if s.is_empty() { None } else { Some(s) }
     });
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
-        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
-        shx_dir: shx_dir.map(String::from),
-        layer_filter,
-        ..RichBuildOptions::default()
-    };
+    let zbuf_3d_tris = if layers.is_none() && prepared.raw_layout.eq_ignore_ascii_case("Model") {
+        crate::render_3d_zbuf::composite_3d_solids_zbuf(&doc, &vp, theme_mode, &mut pixmap)?
+    } else { 0 };
+    let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, ..RichBuildOptions::default() };
     let (font_pair, font_warn) = load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
@@ -3933,8 +3929,7 @@ pub fn render_scene(
         &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
-    let (active_backend, backend_fallback) =
-        crate::render_vello::render_ir_with_backend(&mut emitter, renderer);
+    let (active_backend, backend_fallback) = crate::render_vello::render_ir_with_backend(&mut emitter, if zbuf_3d_tris > 0 { RenderBackend::TinySkia } else { renderer });
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
@@ -3997,13 +3992,13 @@ pub fn render_scene(
             }
         }
     }
-    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && prepared.visible_entities > 0 {
+    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && zbuf_3d_tris == 0 && prepared.visible_entities > 0 {
         fallback_reason = Some("zero_drawn_primitives".to_string());
     }
 
     let (size_kb, final_w, final_h) =
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
-    let drawn_primitives = emitter.canvas.drawn;
+    let drawn_primitives = emitter.canvas.drawn.saturating_add(zbuf_3d_tris);
     let text_drawn = emitter.canvas.text_drawn;
     let text_greeked = emitter.canvas.text_greeked;
     drop(emitter);

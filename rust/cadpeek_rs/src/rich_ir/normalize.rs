@@ -1315,6 +1315,7 @@ struct RichBuildCtx<'a> {
     generate_hatch_patterns: bool,
     decode_rasters: bool,
     include_nonplot: bool,
+    skip_acis_wireframe: bool,
 
     // Accumulated IR outputs
     styles: StyleTable,
@@ -3268,6 +3269,9 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Region(_)
             | EntityType::Surface(_)
             | EntityType::Body(_) => {
+                if self.skip_acis_wireframe && !matches!(e, EntityType::Region(_)) {
+                    return;
+                }
                 let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
                 if exploded.is_empty() {
                     self.note_unsupported("3DSOLID");
@@ -5207,6 +5211,7 @@ fn normalize_layout<'a>(
         generate_hatch_patterns: opts.generate_hatch_patterns,
         decode_rasters: opts.decode_rasters,
         include_nonplot: opts.include_nonplot,
+        skip_acis_wireframe: opts.skip_acis_wireframe,
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
