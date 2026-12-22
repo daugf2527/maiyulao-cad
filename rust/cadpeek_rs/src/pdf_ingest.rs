@@ -25,7 +25,7 @@ use acadrust::entities::{
 };
 use acadrust::tables::{Layer, LineType};
 use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
-use hayro_interpret::font::GlyphRun;
+use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
@@ -93,7 +93,9 @@ struct RawGlyph {
     uy: f64,
     angle_rad: f64,
     height_mm: f64,
+    width_factor: f64,
     adv_mm: f64,
+    has_pdf_advance: bool,
     layer: String,
     rgb: Option<[u8; 3]>,
 }
@@ -106,6 +108,7 @@ struct RawTextEntity {
     cx_mm: f64,
     cy_mm: f64,
     height_mm: f64,
+    width_factor: f64,
     angle_rad: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
@@ -714,6 +717,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
             let height_mm = if sy > 1e-4 { sy } else { sx }.clamp(0.1, 1000.0);
+            let width_factor = if sy > 1e-4 && sx > 1e-4 {
+                (sx / sy).clamp(0.1, 10.0)
+            } else {
+                1.0
+            };
             let (ux, uy, angle_rad) = if sx > 1e-6 {
                 let ux = (a * UNITS_PER_EM_F64) / sx;
                 let uy = (b * UNITS_PER_EM_F64) / sx;
@@ -721,7 +729,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
             } else {
                 (1.0, 0.0, 0.0)
             };
-            let adv_mm = estimate_glyph_advance_mm(&text_str, height_mm);
+            let pdf_adv_units = match &**g {
+                Glyph::Outline(og) => og.advance_width(),
+                Glyph::Type3(tg) => tg.advance_width(),
+            };
+            let (adv_mm, has_pdf_advance) = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
+                Some(w) => ((w as f64) * (sx / UNITS_PER_EM_F64), true),
+                None => (estimate_glyph_advance_mm(&text_str, height_mm) * width_factor, false),
+            };
             self.glyphs.push(RawGlyph {
                 text: text_str,
                 x_mm: origin.x,
@@ -730,7 +745,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 uy,
                 angle_rad,
                 height_mm,
+                width_factor,
                 adv_mm,
+                has_pdf_advance,
                 layer: layer.clone(),
                 rgb,
             });
@@ -801,6 +818,10 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     let mut uy = 0.0_f64;
     let mut angle = 0.0_f64;
     let mut height = 1.0_f64;
+    let mut width_factor = 1.0_f64;
+    let mut adv_sum = 0.0_f64;
+    let mut est_sum = 0.0_f64;
+    let mut all_pdf_adv = true;
     let mut layer = String::new();
     let mut rgb: Option<[u8; 3]> = None;
     let mut active = false;
@@ -815,6 +836,10 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                  ux: f64,
                  uy: f64,
                  height: f64,
+                 width_factor: f64,
+                 adv_sum: f64,
+                 est_sum: f64,
+                 all_pdf_adv: bool,
                  angle: f64,
                  layer: &str,
                  rgb: Option<[u8; 3]>| {
@@ -824,6 +849,11 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             let end_y = prev_y + uy * prev_adv;
             let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
             let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
+            let eff_wf = if all_pdf_adv && adv_sum > 0.0 && est_sum > 1e-6 {
+                (adv_sum / est_sum).clamp(0.25, 2.0)
+            } else {
+                width_factor
+            };
             out.push(RawTextEntity {
                 text: trimmed.to_string(),
                 x_mm: start_x,
@@ -831,6 +861,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 cx_mm: cx,
                 cy_mm: cy,
                 height_mm: height,
+                width_factor: eff_wf,
                 angle_rad: angle,
                 layer: layer.to_string(),
                 rgb,
@@ -871,11 +902,14 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 prev_x = g.x_mm;
                 prev_y = g.y_mm;
                 prev_adv = g.adv_mm;
+                adv_sum += g.adv_mm;
+                est_sum += estimate_glyph_advance_mm(&g.text, g.height_mm);
+                all_pdf_adv &= g.has_pdf_advance;
                 continue;
             }
             flush(
                 &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                angle, &layer, rgb,
+                width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
             );
         }
 
@@ -890,10 +924,14 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
         prev_x = g.x_mm;
         prev_y = g.y_mm;
         prev_adv = g.adv_mm;
+        adv_sum = g.adv_mm;
+        est_sum = estimate_glyph_advance_mm(&g.text, g.height_mm);
+        all_pdf_adv = g.has_pdf_advance;
         ux = g.ux;
         uy = g.uy;
         angle = g.angle_rad;
         height = g.height_mm;
+        width_factor = g.width_factor;
         layer = g.layer.clone();
         rgb = g.rgb;
     }
@@ -901,7 +939,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if active {
         flush(
             &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            angle, &layer, rgb,
+            width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
         );
     }
     out
@@ -1191,12 +1229,13 @@ fn append_decoded_page_to_doc(
             }
         }
         let h = (rt.height_mm * coord_scale).max(1e-3);
-        let t = CadText::with_value(
+        let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
         )
         .with_height(h)
         .with_rotation(rt.angle_rad.rem_euclid(TAU));
+        t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
         apply_common_style(&mut ent, &rt.layer, rt.rgb, None, false);
         add_ent(doc, ent);

@@ -240,7 +240,7 @@ fn member_title_candidates(
     }
     if let Some(frames) = frames.filter(|f| f.frames.len() >= 2) {
         for (i, frame) in frames.frames.iter().enumerate() {
-            push(&frames.active_layout, Some(i), frame.matched_title_block.as_ref());
+            push(&frames.active_layout, Some(i), frame.title_block.as_ref());
         }
     }
     Ok(out)

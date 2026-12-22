@@ -13,6 +13,124 @@ use crate::geometry_core::{BBoxDict, TextItem};
 use crate::inspect_engine::build_text_rows_rs;
 use crate::{advanced_tables, LayerState, MAX_BLOCK_DEPTH};
 
+#[derive(Clone, Copy)]
+struct OrthoSeg {
+    a: (f64, f64),
+    b: (f64, f64),
+    is_h: bool,
+    scope: usize,
+}
+
+struct GridSegCollector<'t> {
+    ortho_segs: Vec<OrthoSeg>,
+    oblique_segs: Vec<((f64, f64), (f64, f64), usize)>,
+    scope_ids: HashMap<String, usize>,
+    tf_ref: Option<(&'t rstar::RTree<[f64; 2]>, f64)>,
+    min_len: f64,
+    seg_limit: usize,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    max_poly_verts: Option<usize>,
+}
+
+impl GridSegCollector<'_> {
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.ortho_segs.len() > self.seg_limit || self.oblique_segs.len() > self.seg_limit
+    }
+
+    fn intern_scope(&mut self, insert_handle_path: &[String]) -> usize {
+        let Some(root_insert) = insert_handle_path.first() else {
+            return 0;
+        };
+        if let Some(&id) = self.scope_ids.get(root_insert) {
+            return id;
+        }
+        let next_id = self.scope_ids.len() + 1;
+        self.scope_ids.insert(root_insert.clone(), next_id);
+        next_id
+    }
+
+    fn push_world_seg(&mut self, p0_raw: (f64, f64), p1_raw: (f64, f64), scope: usize) {
+        if self.is_full() {
+            return;
+        }
+        let p0 = if self.do_rot {
+            rot_xy(p0_raw.0, p0_raw.1, self.cos_a, self.sin_a)
+        } else {
+            p0_raw
+        };
+        let p1 = if self.do_rot {
+            rot_xy(p1_raw.0, p1_raw.1, self.cos_a, self.sin_a)
+        } else {
+            p1_raw
+        };
+        let dx = (p1.0 - p0.0).abs();
+        let dy = (p1.1 - p0.1).abs();
+        let len = dx.hypot(dy);
+        if len < self.min_len {
+            return;
+        }
+        let is_h = dy <= len * 0.015 && dx >= self.min_len;
+        let is_v = !is_h && dx <= len * 0.015 && dy >= self.min_len;
+        if let Some((ttree, pad)) = self.tf_ref {
+            let env = rstar::AABB::from_corners(
+                [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
+                [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
+            );
+            if ttree.locate_in_envelope_intersecting(env).next().is_none() {
+                return;
+            }
+        }
+        if !is_h && !is_v {
+            self.oblique_segs.push((p0, p1, scope));
+            return;
+        }
+        if is_h {
+            let y = 0.5 * (p0.1 + p1.1);
+            self.ortho_segs.push(OrthoSeg {
+                a: (p0.0.min(p1.0), y),
+                b: (p0.0.max(p1.0), y),
+                is_h: true,
+                scope,
+            });
+        } else {
+            let x = 0.5 * (p0.0 + p1.0);
+            self.ortho_segs.push(OrthoSeg {
+                a: (x, p0.1.min(p1.1)),
+                b: (x, p0.1.max(p1.1)),
+                is_h: false,
+                scope,
+            });
+        }
+    }
+}
+
+impl<'a> cad_kernel::expander::SceneSink<'a> for GridSegCollector<'_> {
+    fn on_entity(
+        &mut self,
+        visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+    ) -> cad_kernel::WalkControl {
+        if self.is_full() {
+            return cad_kernel::WalkControl::Stop;
+        }
+        let scope = self.intern_scope(visit.insert_handle_path);
+        emit_entity_straight_segs(
+            visit.entity,
+            &visit.world_mat,
+            0.05,
+            self.max_poly_verts,
+            |a, b| self.push_world_seg(a, b, scope),
+        );
+        if self.is_full() {
+            cad_kernel::WalkControl::Stop
+        } else {
+            cad_kernel::WalkControl::Continue
+        }
+    }
+}
+
 /// Cell-face orthogonal grid table extractor (1-to-1 aligned with Old `geometry.py`,
 /// working on >=3 MB big drawings too and preserving merged-cell `rowspan`/`colspan`!).
 #[allow(clippy::too_many_arguments)]
@@ -92,96 +210,13 @@ pub(crate) fn extract_grid_tables_rs(
     let tf_ref = text_tree_opt.as_ref().map(|(t, p)| (t, *p));
     let max_poly_verts = tf_ref.map(|_| 16usize);
 
-    struct GridSegCollector<'t> {
-        ortho_segs: Vec<((f64, f64), (f64, f64), bool)>,
-        oblique_segs: Vec<((f64, f64), (f64, f64))>,
-        tf_ref: Option<(&'t RTree<[f64; 2]>, f64)>,
-        min_len: f64,
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-        max_poly_verts: Option<usize>,
-    }
-    impl GridSegCollector<'_> {
-        #[inline]
-        fn is_full(&self) -> bool {
-            self.ortho_segs.len() > SEGMENT_LIMIT || self.oblique_segs.len() > SEGMENT_LIMIT
-        }
-
-        fn push_world_seg(&mut self, p0_raw: (f64, f64), p1_raw: (f64, f64)) {
-            if self.is_full() {
-                return;
-            }
-            let p0 = if self.do_rot {
-                rot_xy(p0_raw.0, p0_raw.1, self.cos_a, self.sin_a)
-            } else {
-                p0_raw
-            };
-            let p1 = if self.do_rot {
-                rot_xy(p1_raw.0, p1_raw.1, self.cos_a, self.sin_a)
-            } else {
-                p1_raw
-            };
-            let dx = (p1.0 - p0.0).abs();
-            let dy = (p1.1 - p0.1).abs();
-            let len = dx.hypot(dy);
-            if len < self.min_len {
-                return;
-            }
-            let is_h = dy <= len * 0.015 && dx >= self.min_len;
-            let is_v = !is_h && dx <= len * 0.015 && dy >= self.min_len;
-            if let Some((ttree, pad)) = self.tf_ref {
-                let env = AABB::from_corners(
-                    [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
-                    [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
-                );
-                if ttree.locate_in_envelope_intersecting(env).next().is_none() {
-                    return;
-                }
-            }
-            if !is_h && !is_v {
-                self.oblique_segs.push((p0, p1));
-                return;
-            }
-            if is_h {
-                let y = 0.5 * (p0.1 + p1.1);
-                self.ortho_segs
-                    .push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
-            } else {
-                let x = 0.5 * (p0.0 + p1.0);
-                self.ortho_segs
-                    .push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
-            }
-        }
-    }
-    impl<'a> cad_kernel::expander::SceneSink<'a> for GridSegCollector<'_> {
-        fn on_entity(
-            &mut self,
-            visit: &cad_kernel::expander::EntityVisit<'a, '_>,
-        ) -> cad_kernel::WalkControl {
-            if self.is_full() {
-                return cad_kernel::WalkControl::Stop;
-            }
-            emit_entity_straight_segs(
-                visit.entity,
-                &visit.world_mat,
-                0.05,
-                self.max_poly_verts,
-                |a, b| self.push_world_seg(a, b),
-            );
-            if self.is_full() {
-                cad_kernel::WalkControl::Stop
-            } else {
-                cad_kernel::WalkControl::Continue
-            }
-        }
-    }
-
     let mut collector = GridSegCollector {
         ortho_segs: Vec::new(),
         oblique_segs: Vec::new(),
+        scope_ids: HashMap::new(),
         tf_ref,
         min_len: min_seg_len,
+        seg_limit: SEGMENT_LIMIT,
         do_rot,
         cos_a,
         sin_a,
@@ -193,8 +228,9 @@ pub(crate) fn extract_grid_tables_rs(
             if collector.is_full() {
                 break;
             }
+            let scope = collector.intern_scope(&ent.insert_handle_path);
             for_each_scene_straight_seg(ent, max_poly_verts, |a, b| {
-                collector.push_world_seg((a[0], a[1]), (b[0], b[1]));
+                collector.push_world_seg((a[0], a[1]), (b[0], b[1]), scope);
             });
         }
     } else {
@@ -229,7 +265,7 @@ pub(crate) fn extract_grid_tables_rs(
     }
 
     fn build_from_ortho(
-        ortho_segs: &[((f64, f64), (f64, f64), bool)],
+        ortho_segs: &[OrthoSeg],
         texts: &[TextItem],
         native_tables: &[NativeTableItem],
         smart_bbox: Option<&BBoxDict>,
@@ -245,7 +281,8 @@ pub(crate) fn extract_grid_tables_rs(
     let mut s_xmax = f64::NEG_INFINITY;
     let mut s_ymax = f64::NEG_INFINITY;
     let mut lens = Vec::with_capacity(ortho_segs.len());
-    for &(a, b, _) in ortho_segs {
+    for seg in ortho_segs {
+        let (a, b) = (seg.a, seg.b);
         s_xmin = s_xmin.min(a.0).min(b.0);
         s_ymin = s_ymin.min(a.1).min(b.1);
         s_xmax = s_xmax.max(a.0).max(b.0);
@@ -276,12 +313,14 @@ pub(crate) fn extract_grid_tables_rs(
         .max(geom_eps);
     let snap_tol = (p10_len * 0.025).clamp(geom_eps, max_snap);
 
-    // Connected components of orthogonal segments via R*-tree
+    // Connected components of orthogonal segments via R*-tree, strictly isolated per top-level
+    // INSERT instance scope so touching repeated sheet-border blocks never fuse into one grid.
     let n_segs = ortho_segs.len();
     let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = ortho_segs
         .iter()
         .enumerate()
-        .map(|(i, &(a, b, _))| {
+        .map(|(i, seg)| {
+            let (a, b) = (seg.a, seg.b);
             GeomWithData::new(
                 Rectangle::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)]),
                 i,
@@ -291,14 +330,15 @@ pub(crate) fn extract_grid_tables_rs(
     let seg_tree = RTree::bulk_load(seg_items);
 
     let mut parent = crate::components::UnionFind::new(n_segs);
-    for (i, &(a, b, _)) in ortho_segs.iter().enumerate() {
+    for (i, seg) in ortho_segs.iter().enumerate() {
+        let (a, b) = (seg.a, seg.b);
         let env = AABB::from_corners(
             [a.0.min(b.0) - snap_tol, a.1.min(b.1) - snap_tol],
             [a.0.max(b.0) + snap_tol, a.1.max(b.1) + snap_tol],
         );
         for cand in seg_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
-            if j > i {
+            if j > i && ortho_segs[i].scope == ortho_segs[j].scope {
                 parent.union(i, j);
             }
         }
@@ -306,12 +346,13 @@ pub(crate) fn extract_grid_tables_rs(
     let seg_comps = crate::components::groups(parent);
 
     // Polygonize each component into rectangular cell faces!
-    let mut raw_cells: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (x0, y0, x1, y1, area)
+    let mut raw_cells: Vec<(f64, f64, f64, f64, f64, usize)> = Vec::new(); // (x0, y0, x1, y1, area, scope)
     for idxs in &seg_comps {
         if idxs.len() < 6 || idxs.len() > 8_000 {
             continue;
         }
-        let n_h = idxs.iter().filter(|&&i| ortho_segs[i].2).count();
+        let comp_scope = ortho_segs[idxs[0]].scope;
+        let n_h = idxs.iter().filter(|&&i| ortho_segs[i].is_h).count();
         let n_v = idxs.len() - n_h;
         if n_h < 3 || n_v < 3 {
             continue;
@@ -322,7 +363,7 @@ pub(crate) fn extract_grid_tables_rs(
         let mut by1 = f64::NEG_INFINITY;
         let mut comp_segs = Vec::with_capacity(idxs.len());
         for &i in idxs {
-            let (a, b, _) = ortho_segs[i];
+            let (a, b) = (ortho_segs[i].a, ortho_segs[i].b);
             bx0 = bx0.min(a.0).min(b.0);
             by0 = by0.min(a.1).min(b.1);
             bx1 = bx1.max(a.0).max(b.0);
@@ -368,11 +409,12 @@ pub(crate) fn extract_grid_tables_rs(
             if area / (cw * ch).max(geom_eps * geom_eps) < 0.90 {
                 continue;
             }
-            raw_cells.push((cx0, cy0, cx1, cy1, area));
+            raw_cells.push((cx0, cy0, cx1, cy1, area, comp_scope));
         }
     }
     raw_cells.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.total_cmp(&b.0))
-        .then_with(|| a.4.total_cmp(&b.4)).then_with(|| a.2.total_cmp(&b.2)));
+        .then_with(|| a.4.total_cmp(&b.4)).then_with(|| a.2.total_cmp(&b.2))
+        .then_with(|| a.5.cmp(&b.5)));
     if raw_cells.len() < 4 {
         return Vec::new();
     }
@@ -388,7 +430,7 @@ pub(crate) fn extract_grid_tables_rs(
     };
     let has_sheet_void = raw_cells
         .iter()
-        .any(|&(x0, y0, x1, y1, area)| is_giant_void_cell(x1 - x0, y1 - y0, area));
+        .any(|&(x0, y0, x1, y1, area, _)| is_giant_void_cell(x1 - x0, y1 - y0, area));
     let has_ext = seg_comps.len() > 1
         || !native_tables.is_empty()
         || has_sheet_void
@@ -403,7 +445,8 @@ pub(crate) fn extract_grid_tables_rs(
     };
 
     let mut cell_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-    for (cx0, cy0, cx1, cy1, area) in raw_cells {
+    let mut cell_scopes: Vec<usize> = Vec::new();
+    for (cx0, cy0, cx1, cy1, area, scope) in raw_cells {
         let cw = cx1 - cx0;
         let ch = cy1 - cy0;
         // 1. Interior sheet-sized void rectangle
@@ -424,12 +467,13 @@ pub(crate) fn extract_grid_tables_rs(
             continue;
         }
         cell_boxes.push((cx0, cy0, cx1, cy1));
+        cell_scopes.push(scope);
     }
     if cell_boxes.len() < 4 {
         return Vec::new();
     }
 
-    // Group adjacent cells into individual tables
+    // Group adjacent cells into individual tables (strictly within the same INSERT scope).
     let min_cell_dim = cell_boxes
         .iter()
         .map(|b| (b.2 - b.0).min(b.3 - b.1))
@@ -449,7 +493,7 @@ pub(crate) fn extract_grid_tables_rs(
         let env = AABB::from_corners([x0 - cell_buf, y0 - cell_buf], [x1 + cell_buf, y1 + cell_buf]);
         for cand in cell_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
-            if j > i {
+            if j > i && cell_scopes[i] == cell_scopes[j] {
                 c_parent.union(i, j);
             }
         }
@@ -924,7 +968,7 @@ pub(crate) fn extract_grid_tables_rs(
     if oblique_segs.len() >= 6 {
         let mut bins: [Vec<usize>; 90] = std::array::from_fn(|_| Vec::new());
         let mut seg_angles: Vec<f64> = Vec::with_capacity(oblique_segs.len());
-        for (i, &(a, b)) in oblique_segs.iter().enumerate() {
+        for (i, &(a, b, _)) in oblique_segs.iter().enumerate() {
             let ang = (b.1 - a.1)
                 .atan2(b.0 - a.0)
                 .rem_euclid(std::f64::consts::FRAC_PI_2);
@@ -992,8 +1036,8 @@ pub(crate) fn extract_grid_tables_rs(
             let (cn, sn) = ((-theta).cos(), (-theta).sin());
             let (cp, sp) = (theta.cos(), theta.sin());
 
-            let mut rot_ortho: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
-            for &(a, b) in &oblique_segs {
+            let mut rot_ortho: Vec<OrthoSeg> = Vec::new();
+            for &(a, b, scope) in &oblique_segs {
                 let ra = rot_xy(a.0, a.1, cn, sn);
                 let rb = rot_xy(b.0, b.1, cn, sn);
                 let dx = (rb.0 - ra.0).abs();
@@ -1004,10 +1048,20 @@ pub(crate) fn extract_grid_tables_rs(
                 }
                 if dy <= len * 0.015 && dx >= min_seg_len {
                     let y = 0.5 * (ra.1 + rb.1);
-                    rot_ortho.push(((ra.0.min(rb.0), y), (ra.0.max(rb.0), y), true));
+                    rot_ortho.push(OrthoSeg {
+                        a: (ra.0.min(rb.0), y),
+                        b: (ra.0.max(rb.0), y),
+                        is_h: true,
+                        scope,
+                    });
                 } else if dx <= len * 0.015 && dy >= min_seg_len {
                     let x = 0.5 * (ra.0 + rb.0);
-                    rot_ortho.push(((x, ra.1.min(rb.1)), (x, ra.1.max(rb.1)), false));
+                    rot_ortho.push(OrthoSeg {
+                        a: (x, ra.1.min(rb.1)),
+                        b: (x, ra.1.max(rb.1)),
+                        is_h: false,
+                        scope,
+                    });
                 }
             }
             if rot_ortho.len() < 6 {
@@ -1106,7 +1160,7 @@ pub(crate) fn extract_grid_tables_rs(
         let col_3l = sctx_3l.collinear_tol();
         let min_rule_len = (med_th * 6.0).max(eps_3l);
         let mut h_rules: Vec<(f64, f64, f64)> = Vec::new();
-        for &(p0, p1, is_h) in &ortho_segs {
+        for &OrthoSeg { a: p0, b: p1, is_h, .. } in &ortho_segs {
             if !is_h {
                 continue;
             }
@@ -3414,6 +3468,62 @@ mod tests {
         assert!((tbl.bbox[1] - 75.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
         assert!((tbl.bbox[2] - 350.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
         assert!((tbl.bbox[3] - 225.0).abs() < 1e-3, "bbox={:?}", tbl.bbox);
+    }
+
+    #[test]
+    fn touching_insert_frame_blocks_stay_isolated_per_instance_scope() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("FRAME_WITH_TB");
+        br.handle = doc.allocate_handle();
+        doc.block_records.add(br).unwrap();
+        let mut blk_handles = Vec::new();
+        for &y in &[0.0, 20.0, 40.0, 200.0] {
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 300.0, y, 0.0)))
+                .unwrap();
+            blk_handles.push(h);
+        }
+        for &x in &[0.0, 220.0, 260.0, 300.0] {
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_coords(x, 0.0, 0.0, x, 200.0, 0.0)))
+                .unwrap();
+            blk_handles.push(h);
+        }
+        if let Some(model) = doc.block_records.get_mut("*Model_Space") {
+            model.entity_handles.retain(|h| !blk_handles.contains(h));
+        }
+        if let Some(blk) = doc.block_records.get_mut("FRAME_WITH_TB") {
+            blk.entity_handles.extend(blk_handles);
+        }
+        // Two identical frame blocks touching edge-to-edge at x=300.
+        let i1 = Insert::new("FRAME_WITH_TB", Vector3::new(0.0, 0.0, 0.0));
+        let i2 = Insert::new("FRAME_WITH_TB", Vector3::new(300.0, 0.0, 0.0));
+        doc.add_entity(EntityType::Insert(i1)).unwrap();
+        doc.add_entity(EntityType::Insert(i2)).unwrap();
+
+        let texts = vec![
+            mk_text(240.0, 10.0, 3.0, "A"),
+            mk_text(280.0, 10.0, 3.0, "1"),
+            mk_text(240.0, 30.0, 3.0, "B"),
+            mk_text(280.0, 30.0, 3.0, "2"),
+            mk_text(540.0, 10.0, 3.0, "C"),
+            mk_text(580.0, 10.0, 3.0, "3"),
+            mk_text(540.0, 30.0, 3.0, "D"),
+            mk_text(580.0, 30.0, 3.0, "4"),
+        ];
+        let ls = crate::build_layer_states(&doc);
+        let (_, _, ents, _) = crate::resolve_active_layout(&doc, "Model", &ls).unwrap();
+        let bb = BBoxDict::from_bounds(0.0, 0.0, 600.0, 200.0);
+        let (tables, _, _, _) = extract_grid_tables_rs(&doc, &ents, &ls, &texts, &[], Some(&bb), false, 1.0, 0.0);
+        assert!(
+            tables.iter().all(|t| (t.bbox[2] - t.bbox[0]) <= 301.0),
+            "touching INSERT instances must never merge into one cross-frame table: {:?}",
+            tables.iter().map(|t| t.bbox).collect::<Vec<_>>()
+        );
     }
 }
 

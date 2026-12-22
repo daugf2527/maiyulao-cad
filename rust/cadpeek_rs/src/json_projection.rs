@@ -160,14 +160,10 @@ pub fn apply_inspect_token_budget_map(
     if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
         if let Some(arr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
             let mut stripped_notes = false;
-            let mut stripped_tb = false;
             for f in arr.iter_mut() {
                 if let Some(fm) = f.as_object_mut() {
                     if fm.remove("design_notes").is_some() {
                         stripped_notes = true;
-                    }
-                    if fm.remove("matched_title_block").is_some() {
-                        stripped_tb = true;
                     }
                 }
             }
@@ -178,9 +174,6 @@ pub fn apply_inspect_token_budget_map(
                     "Use top-level design_notes indexed by frames[].design_note_indices"
                         .to_string(),
                 );
-            }
-            if stripped_tb {
-                pruned.push("frames[].matched_title_block".to_string());
             }
         }
     }

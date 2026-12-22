@@ -1,13 +1,14 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
 
-/// Share the solver between components but recompute its coordinate adapter.
-/// The input is moved for generated curves and borrowed for entity geometry.
-pub(super) fn overlay_components(
+/// Share the solver between components while reusing a caller-owned `FloatOverlay` allocation
+/// across multiple entities (zero `thread_local!`, thread-safe).
+pub(super) fn overlay_components_with_buf(
     rings: Vec<std::borrow::Cow<'_, [[f64; 2]]>>,
     style: acadrust::entities::HatchStyleType,
+    solver: &mut Option<FloatOverlay<[f64; 2], i64>>,
 ) -> (f64, usize) {
-    solve_components(rings, style, |_, _| {})
+    solve_components_inner(rings, style, true, solver, |_, _| {})
 }
 
 /// Keep the solver's opposite windings for shells and holes. Move output
@@ -17,7 +18,8 @@ pub fn hatch_fill_paths(
     style: acadrust::entities::HatchStyleType,
 ) -> Vec<Vec<[f64; 2]>> {
     let mut out = Vec::new();
-    solve_components(rings, style, |bb, shapes| {
+    let mut solver = None;
+    solve_components_inner(rings, style, false, &mut solver, |bb, shapes| {
         for mut ring in shapes.into_iter().flatten() {
             for [x, y] in &mut ring {
                 *x += bb[0];
@@ -30,8 +32,120 @@ pub fn hatch_fill_paths(
 }
 
 pub(super) fn solve_components(
+    rings: Vec<std::borrow::Cow<'_, [[f64; 2]]>>,
+    style: acadrust::entities::HatchStyleType,
+    emit: impl FnMut([f64; 4], Vec<Vec<Vec<[f64; 2]>>>),
+) -> (f64, usize) {
+    let mut solver = None;
+    solve_components_inner(rings, style, false, &mut solver, emit)
+}
+
+#[inline]
+fn robust_turn(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> f64 {
+    robust::orient2d(
+        robust::Coord { x: p0[0], y: p0[1] },
+        robust::Coord { x: p1[0], y: p1[1] },
+        robust::Coord { x: p2[0], y: p2[1] },
+    )
+}
+
+#[inline]
+fn is_collinear_backtrack(prev: [f64; 2], curr: [f64; 2]) -> bool {
+    (prev[0] > 0.0 && curr[0] < 0.0)
+        || (prev[0] < 0.0 && curr[0] > 0.0)
+        || (prev[1] > 0.0 && curr[1] < 0.0)
+        || (prev[1] < 0.0 && curr[1] > 0.0)
+}
+
+#[inline]
+fn update_axis_reversals(d: f64, first: &mut i8, prev: &mut i8, changes: &mut usize) {
+    if d == 0.0 {
+        return;
+    }
+    let s = if d > 0.0 { 1 } else { -1 };
+    if *first == 0 {
+        *first = s;
+    } else if *prev != s {
+        *changes += 1;
+    }
+    *prev = s;
+}
+
+/// Exact O(n), zero-allocation check for a single non-self-intersecting convex polygon
+/// (winding == 1) using Shewchuk's adaptive `robust::orient2d` predicate.
+/// Returns false on any non-finite coordinate, concavity, collinear backtrack, or
+/// multi-revolution loop (such as a pentagram), letting callers fall back to `i_overlay`.
+pub(super) fn is_simple_convex_ring(pts: &[[f64; 2]]) -> bool {
+    let mut end = pts.len();
+    while end > 1 && pts[end - 1] == pts[0] {
+        end -= 1;
+    }
+    if end < 3 {
+        return false;
+    }
+    let (mut first_seg, mut prev_seg): (Option<([f64; 2], [f64; 2])>, Option<([f64; 2], [f64; 2])>) =
+        (None, None);
+    let (mut first_x, mut prev_x, mut x_changes) = (0i8, 0i8, 0usize);
+    let (mut first_y, mut prev_y, mut y_changes) = (0i8, 0i8, 0usize);
+    let (mut turn_sign, mut edge_count) = (0i8, 0usize);
+    let mut step = |seg0: ([f64; 2], [f64; 2]), seg1: ([f64; 2], [f64; 2])| -> bool {
+        let orient = robust_turn(seg0.0, seg0.1, seg1.1);
+        if !orient.is_finite() {
+            return false;
+        }
+        if orient == 0.0 {
+            let prev_d = [seg0.1[0] - seg0.0[0], seg0.1[1] - seg0.0[1]];
+            let curr_d = [seg1.1[0] - seg1.0[0], seg1.1[1] - seg1.0[1]];
+            return !is_collinear_backtrack(prev_d, curr_d);
+        }
+        let s = if orient > 0.0 { 1 } else { -1 };
+        if turn_sign == 0 {
+            turn_sign = s;
+            true
+        } else {
+            turn_sign == s
+        }
+    };
+    for i in 0..end {
+        let (a, b) = (pts[i], pts[(i + 1) % end]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite()
+            || !dx.is_finite() || !dy.is_finite()
+        {
+            return false;
+        }
+        if a == b {
+            continue;
+        }
+        let seg = (a, b);
+        edge_count += 1;
+        if let Some(prev) = prev_seg {
+            if !step(prev, seg) {
+                return false;
+            }
+        } else {
+            first_seg = Some(seg);
+        }
+        prev_seg = Some(seg);
+        update_axis_reversals(dx, &mut first_x, &mut prev_x, &mut x_changes);
+        update_axis_reversals(dy, &mut first_y, &mut prev_y, &mut y_changes);
+    }
+    let (Some(first), Some(last)) = (first_seg, prev_seg) else {
+        return false;
+    };
+    if edge_count < 3 || !step(last, first) || turn_sign == 0 {
+        return false;
+    }
+    if first_x != 0 && prev_x != first_x { x_changes += 1; }
+    if first_y != 0 && prev_y != first_y { y_changes += 1; }
+    x_changes <= 2 && y_changes <= 2
+}
+
+fn solve_components_inner(
     mut rings: Vec<std::borrow::Cow<'_, [[f64; 2]]>>,
     style: acadrust::entities::HatchStyleType,
+    fast_area_only: bool,
+    solver: &mut Option<FloatOverlay<[f64; 2], i64>>,
     mut emit: impl FnMut([f64; 4], Vec<Vec<Vec<[f64; 2]>>>),
 ) -> (f64, usize) {
     use acadrust::entities::HatchStyleType;
@@ -46,11 +160,26 @@ pub(super) fn solve_components(
     });
     let mut total = 0.;
     let mut count = 0;
-    let mut solver = FloatOverlay::<[f64; 2], i64>::new_empty(Default::default(), Default::default(), 0);
     for group in partition_disjoint_bbox_components(&boxes, 1e-4) {
         let Some(bb) = group.iter().map(|&i| boxes[i]).reduce(union_box) else {
             continue;
         };
+        if fast_area_only && group.len() == 1 {
+            let ring = rings[group[0]].as_ref();
+            if is_simple_convex_ring(ring) {
+                let area = contour_signed_area(ring).abs();
+                let eps = (bb[2] - bb[0]).hypot(bb[3] - bb[1]) * 1e-6;
+                let (_, floor) = ring_tolerances(bb, eps);
+                if area.is_finite() && area > floor {
+                    total += area;
+                    count += 1;
+                    continue;
+                }
+                if style == HatchStyleType::Outer {
+                    continue;
+                }
+            }
+        }
         let mut local = Vec::with_capacity(group.len());
         for i in group {
             let mut pts = std::mem::take(&mut rings[i]);
@@ -65,6 +194,9 @@ pub(super) fn solve_components(
             }
             local.push(pts);
         }
+        let solver = solver.get_or_insert_with(|| {
+            FloatOverlay::<[f64; 2], i64>::new_empty(Default::default(), Default::default(), 0)
+        });
         let shapes = match style {
             HatchStyleType::Normal | HatchStyleType::Ignore => {
                 crate::cad_trace!("area.component_buffers",
@@ -3412,5 +3544,52 @@ pub(super) fn scaled_closed_loops(
         loop_work_used: cached.loop_work_used,
         loop_work_limit: cached.loop_work_limit,
         loop_elapsed_ms: cached.loop_elapsed_ms,
+    }
+}
+
+#[cfg(test)]
+mod convex_fast_path_tests {
+    use super::is_simple_convex_ring;
+
+    #[test]
+    fn accepts_simple_convex_polygons() {
+        assert!(is_simple_convex_ring(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]));
+        assert!(is_simple_convex_ring(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0], [0.0, 0.0]]));
+        assert!(is_simple_convex_ring(&[[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [5.0, 5.0]])); // collinear edge
+        assert!(is_simple_convex_ring(&[[0.0, 0.0], [1.0, 2.0], [0.0, 4.0], [-1.0, 2.0]])); // diamond
+        assert!(is_simple_convex_ring(&[[0.0, 0.0], [0.0, 5.0], [5.0, 0.0]])); // clockwise triangle
+    }
+
+    #[test]
+    fn rejects_concave_star_double_wrapped_and_degenerate() {
+        // Concave L-shape
+        assert!(!is_simple_convex_ring(&[
+            [0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0]
+        ]));
+        // Pentagram (constant turn sign, winding == 2!)
+        let star: Vec<[f64; 2]> = (0..5)
+            .map(|i| {
+                let a = (i * 2) as f64 * std::f64::consts::TAU / 5.0;
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        assert!(!is_simple_convex_ring(&star));
+        // Double-wrapped square
+        assert!(!is_simple_convex_ring(&[
+            [0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0],
+            [0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0],
+        ]));
+        // Collinear backtrack
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 4.0]]));
+        // Non-finite
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [f64::NAN, 0.0], [0.0, 1.0]]));
+        // Tiny concave dent at large coordinates where naive f64 cross products lose precision
+        let base = 1.0e8_f64;
+        assert!(!is_simple_convex_ring(&[
+            [base, base],
+            [base + 100.0, base + 100.0 - 1.0e-7],
+            [base + 200.0, base + 200.0],
+            [base + 200.0, base],
+        ]));
     }
 }
