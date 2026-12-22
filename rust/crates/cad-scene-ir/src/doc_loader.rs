@@ -310,37 +310,63 @@ pub fn walk_entity_cap() -> usize {
     }
 }
 
+fn is_single_child_leaf_insert(doc: &CadDocument, e: &EntityType) -> bool {
+    cad_kernel::as_insert(e)
+        .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
+        .is_some_and(|target| {
+            target.entity_handles.len() == 1
+                && doc
+                    .get_entity(target.entity_handles[0])
+                    .is_some_and(|ce| !cad_kernel::is_insert(ce))
+        })
+}
+
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
 /// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
 pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
+    let (total, non_pageable, clamped, _amp_est) = estimate_expanded_entities_breakdown(doc);
+    (total, non_pageable, clamped)
+}
+
+struct ExpansionEstimator<'a> {
+    doc: &'a CadDocument,
+    layer_states: HashMap<String, LayerState>,
+    memo: HashMap<(String, usize), (u64, usize)>,
+    stack: Vec<String>,
+    steps: usize,
+}
+
+impl<'a> ExpansionEstimator<'a> {
     // Hard step cap on unmemoized block-expansion traversals (guards cyclic multi-branch DAGs
     // where local cycles prevent memoization, without penalizing flat top-level entity scans).
     const MAX_ESTIMATOR_STEPS: usize = 2_000_000;
     const SATURATED_ESTIMATE: u64 = u64::MAX / 4;
-    let layer_states = build_layer_states(doc);
 
-    fn entity_cost(
-        doc: &CadDocument,
-        e: &EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        depth: usize,
-        memo: &mut HashMap<(String, usize), (u64, usize)>,
-        stack: &mut Vec<String>,
-        steps: &mut usize,
-    ) -> (u64, usize, Option<usize>) {
+    fn new(doc: &'a CadDocument) -> Self {
+        Self {
+            doc,
+            layer_states: build_layer_states(doc),
+            memo: HashMap::new(),
+            stack: Vec::with_capacity(MAX_BLOCK_DEPTH + 1),
+            steps: 0,
+        }
+    }
+
+    fn entity_cost(&mut self, e: &EntityType, depth: usize) -> (u64, usize, Option<usize>) {
         if e.common().invisible {
             return (0, 0, None);
         }
         let raw_ly = e.common().layer.as_str();
         if depth == 0 {
-            if !entity_is_visible(e, layer_states) {
+            if !entity_is_visible(e, &self.layer_states) {
                 return (0, 0, None);
             }
         } else if !raw_ly.is_empty()
             && raw_ly != "0"
-            && !layer_states
+            && !self
+                .layer_states
                 .get(&raw_ly.to_ascii_lowercase())
                 .map(|ls| ls.visible)
                 .unwrap_or(true)
@@ -351,8 +377,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
             let (rows, cols, clamped) =
                 cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
             let reps = (rows as u64).saturating_mul(cols as u64);
-            let (per, inner_clamped, cycle_idx) =
-                block_cost(doc, &ins.block_name, layer_states, depth, memo, stack, steps);
+            let (per, inner_clamped, cycle_idx) = self.block_cost(&ins.block_name, depth);
             let cost = 1u64
                 .saturating_add(reps.saturating_mul(per))
                 .saturating_add(ins.attributes.len() as u64);
@@ -362,52 +387,40 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
             (1, 0, None)
         }
     }
-    fn block_cost(
-        doc: &CadDocument,
-        name: &str,
-        layer_states: &HashMap<String, LayerState>,
-        depth: usize,
-        memo: &mut HashMap<(String, usize), (u64, usize)>,
-        stack: &mut Vec<String>,
-        steps: &mut usize,
-    ) -> (u64, usize, Option<usize>) {
-        match cad_kernel::check_block_expand(depth, name, stack) {
+
+    fn block_cost(&mut self, name: &str, depth: usize) -> (u64, usize, Option<usize>) {
+        match cad_kernel::check_block_expand(depth, name, &self.stack) {
             cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
-            cad_kernel::BlockExpandGuard::DepthExceeded => {
-                // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
-                // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
-                return (1, 0, None);
-            }
+            cad_kernel::BlockExpandGuard::DepthExceeded => return (1, 0, None),
             cad_kernel::BlockExpandGuard::CycleDetected => {
-                let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(name));
+                let cycle_idx = self.stack.iter().position(|s| s.eq_ignore_ascii_case(name));
                 return (1, 0, cycle_idx);
             }
             cad_kernel::BlockExpandGuard::Allow => {}
         }
         let key = name.to_ascii_lowercase();
         let rem = MAX_BLOCK_DEPTH - depth;
-        if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
+        if let Some(&(v, c)) = self.memo.get(&(key.clone(), rem)) {
             return (v, c, None);
         }
-        if *steps >= MAX_ESTIMATOR_STEPS {
-            return (SATURATED_ESTIMATE, 0, None);
+        if self.steps >= Self::MAX_ESTIMATOR_STEPS {
+            return (Self::SATURATED_ESTIMATE, 0, None);
         }
-        *steps += 1;
-        let my_idx = stack.len();
-        stack.push(key.clone());
+        self.steps += 1;
+        let my_idx = self.stack.len();
+        self.stack.push(key.clone());
         let mut total: u64 = 0;
         let mut clamped_total: usize = 0;
         let mut min_cycle: Option<usize> = None;
-        if let Some(br) = cad_kernel::resolve_block_record(doc, name) {
+        if let Some(br) = cad_kernel::resolve_block_record(self.doc, name) {
             for &h in &br.entity_handles {
-                if *steps >= MAX_ESTIMATOR_STEPS {
-                    total = total.saturating_add(SATURATED_ESTIMATE);
+                if self.steps >= Self::MAX_ESTIMATOR_STEPS {
+                    total = total.saturating_add(Self::SATURATED_ESTIMATE);
                     break;
                 }
-                *steps += 1;
-                if let Some(be) = doc.get_entity(h) {
-                    let (c, cl, cyc) =
-                        entity_cost(doc, be, layer_states, depth + 1, memo, stack, steps);
+                self.steps += 1;
+                if let Some(be) = self.doc.get_entity(h) {
+                    let (c, cl, cyc) = self.entity_cost(be, depth + 1);
                     total = total.saturating_add(c);
                     clamped_total = clamped_total.saturating_add(cl);
                     if let Some(idx) = cyc {
@@ -416,20 +429,25 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
                 }
             }
         }
-        stack.pop();
-        if *steps < MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
-            memo.insert((key, rem), (total, clamped_total));
+        self.stack.pop();
+        if self.steps < Self::MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
+            self.memo.insert((key, rem), (total, clamped_total));
         }
         (total, clamped_total, min_cycle.filter(|&idx| idx < my_idx))
     }
-    let mut memo: HashMap<(String, usize), (u64, usize)> = HashMap::new();
-    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
-    let mut steps: usize = 0;
+}
+
+/// Same as [`estimate_expanded_entities_with_clamped`], plus an amplification-check count that
+/// excludes flat top-level single-leaf `INSERT`/`MINSERT` arrays (already bounded by
+/// `MAX_MINSERT_DIM` per insert and by `DEFAULT_MAX_EXPANDED_ENTITIES` overall).
+fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, u64) {
+    let mut est = ExpansionEstimator::new(doc);
     let mut total: u64 = 0;
     let mut model_total: u64 = 0;
     let mut model_has_entities = false;
     let mut model_all_single_child_inserts = true;
     let mut clamped_total: usize = 0;
+    let mut amplification_total: u64 = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         let is_model = up.starts_with("*MODEL_SPACE");
@@ -438,28 +456,23 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                if !entity_is_visible(e, &layer_states) {
+                if !entity_is_visible(e, &est.layer_states) {
                     continue;
                 }
-                let (c, cl, _) =
-                    entity_cost(doc, e, &layer_states, 0, &mut memo, &mut stack, &mut steps);
+                let (c, cl, _) = est.entity_cost(e, 0);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
+                let single_child_grid = is_single_child_leaf_insert(doc, e);
+                amplification_total = amplification_total.saturating_add(if single_child_grid {
+                    1
+                } else {
+                    c
+                });
                 if is_model {
                     model_has_entities = true;
                     model_total = model_total.saturating_add(c);
-                    if model_all_single_child_inserts {
-                        let single_child_grid = cad_kernel::as_insert(e)
-                            .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
-                            .is_some_and(|target| {
-                                target.entity_handles.len() == 1
-                                    && doc
-                                        .get_entity(target.entity_handles[0])
-                                        .is_some_and(|ce| !cad_kernel::is_insert(ce))
-                            });
-                        if !single_child_grid {
-                            model_all_single_child_inserts = false;
-                        }
+                    if model_all_single_child_inserts && !single_child_grid {
+                        model_all_single_child_inserts = false;
                     }
                 }
             }
@@ -470,7 +483,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
     } else {
         model_total
     };
-    (total, non_pageable_model, clamped_total)
+    (total, non_pageable_model, clamped_total, amplification_total)
 }
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
@@ -486,6 +499,14 @@ pub fn check_expansion_budget_for_file(
     est: u64,
     file_size_bytes: Option<u64>,
 ) -> Result<u64, CadError> {
+    check_expansion_budget_with_amplification(est, est, file_size_bytes)
+}
+
+fn check_expansion_budget_with_amplification(
+    est: u64,
+    amplification_est: u64,
+    file_size_bytes: Option<u64>,
+) -> Result<u64, CadError> {
     let budget = max_expanded_entities();
     if budget == 0 {
         return Ok(est);
@@ -499,9 +520,9 @@ pub fn check_expansion_budget_for_file(
     }
     if let Some(size) = file_size_bytes {
         let ratio_limit = size.saturating_mul(MAX_EXPANDED_ENTITIES_PER_FILE_BYTE);
-        if est > MIN_AMPLIFICATION_CHECK_ENTITIES && est > ratio_limit {
+        if amplification_est > MIN_AMPLIFICATION_CHECK_ENTITIES && amplification_est > ratio_limit {
             return Err(CadError::expansion_budget_exceeded(format!(
-                "block (INSERT/MINSERT) expansion amplification too high (~{est} entities from \
+                "block (INSERT/MINSERT) expansion amplification too high (~{amplification_est} entities from \
                  {size} bytes, limit {ratio_limit} above {MIN_AMPLIFICATION_CHECK_ENTITIES} floor); \
                  the file may be a nested-block bomb. \
                  Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
@@ -1582,9 +1603,9 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                     _ => {}
                 }
             }
-            let (est, _non_pageable_model_expanded, minsert_clamped_count) =
-                estimate_expanded_entities_with_clamped(&doc);
-            check_expansion_budget_for_file(est, Some(size))?;
+            let (est, _non_pageable_model_expanded, minsert_clamped_count, amp_est) =
+                estimate_expanded_entities_breakdown(&doc);
+            check_expansion_budget_with_amplification(est, amp_est, Some(size))?;
             let mut probe = ProbeInfo {
                 version_code: ver,
                 tianzheng_suspected: tz,

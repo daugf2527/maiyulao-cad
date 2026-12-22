@@ -1280,6 +1280,7 @@ const EVAL_CLI_ARGS: &[ArgSpec] = &[
     flg_cli_only("dts", "--dts", None, ArgType::Boolean, false, Some("false"), &[], "Print the built-in compiler.d.ts API declaration to stdout and exit 0"),
     flg_cli_only("workspace", "--workspace", None, ArgType::Path, false, None, &[], "Base directory for resolving relative drawing paths"),
     flg_cli_only("max_instructions", "--max-instructions", None, ArgType::Integer, false, Some("5000000"), &[], "Deterministic VM instruction budget"),
+    flg_cli_only("max_open_bytes", "--max-open-bytes", None, ArgType::Integer, false, Some("134217728"), &[], "Open DrawingDoc total byte budget (default: 128 MiB, max: 1 GiB)"),
     ARG_JSON_CLI_ONLY,
 ];
 
