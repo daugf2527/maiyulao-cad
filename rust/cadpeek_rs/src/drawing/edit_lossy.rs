@@ -67,13 +67,14 @@ pub(crate) struct ProtectSpec {
     pub handles: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn edit_extended(
     file: &str,
     spec: &Value,
     out: &str,
     protect: &ProtectSpec,
 ) -> Result<Value, String> {
-    edit_extended_typed(file, spec, out, protect).map_err(String::from)
+    edit_extended_with_cached(file, spec, out, protect, None).map_err(String::from)
 }
 
 fn validate_request(req: &EditExtendedReq) -> Result<(usize, usize, usize), CadError> {
@@ -692,11 +693,26 @@ fn apply_batch_with_trace(
     Ok(ops_count)
 }
 
-pub(crate) fn edit_extended_typed(
+fn resolve_source_doc(
+    file: &str,
+    source: &Path,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
+) -> Result<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion), CadError> {
+    match preloaded {
+        Some((c, v)) => Ok((c, crate::cache_version::FileVersion::read(source, Some(v))?)),
+        None => {
+            let (c, _, v) = crate::doc_loader::load_versioned_doc(file, None)?;
+            Ok((c, v))
+        }
+    }
+}
+
+pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
     out: &str,
     protect: &ProtectSpec,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, CadError> {
     let t_edit = std::time::Instant::now();
     let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
@@ -712,7 +728,7 @@ pub(crate) fn edit_extended_typed(
             "edits require the same input and output format",
         ));
     }
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
+    let (cached, version) = resolve_source_doc(file, source, preloaded)?;
     let probe = &cached.probe;
     let original = &cached.doc;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(original, source);

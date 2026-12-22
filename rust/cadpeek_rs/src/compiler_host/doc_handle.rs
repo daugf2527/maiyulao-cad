@@ -22,6 +22,7 @@ pub(super) struct OpenDocHandle {
     pub auto_rotate: bool,
     pub default_include_hidden: bool,
     pub cached: Arc<CachedCadDoc>,
+    pub version: crate::cache_version::FileVersion,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -72,7 +73,7 @@ impl OpenDocHandle {
         include_hidden: bool,
     ) -> Result<Self, String> {
         let path_str = path.to_string_lossy().into_owned();
-        let cached = crate::doc_loader::load_cad_doc_cached_typed(&path_str)
+        let (cached, _, version) = crate::doc_loader::load_versioned_doc(&path_str, None)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             path,
@@ -81,6 +82,7 @@ impl OpenDocHandle {
             auto_rotate,
             default_include_hidden: include_hidden,
             cached,
+            version,
         })
     }
 
@@ -93,16 +95,13 @@ impl OpenDocHandle {
             .top_level_space_entities()
             .map(|v| v.len())
             .unwrap_or(0);
-        match self.scene(false) {
-            Ok(sc) => format!(
-                "{} vis={} hid={} raw={}",
-                sc.active_layout,
-                sc.entities.len(),
-                sc.hidden_layer_entity_count,
-                raw_cnt
-            ),
-            Err(_) => format!("{} raw={}", self.layout, raw_cnt),
-        }
+        format!(
+            "{} vis={} layers={} raw={}",
+            self.layout,
+            raw_cnt,
+            self.cached.doc.layers.len(),
+            raw_cnt
+        )
     }
 
     pub(super) fn call_method(
@@ -124,9 +123,9 @@ impl OpenDocHandle {
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
             "snapshotVersion" => {
-                let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
+                let fresh = crate::cache_version::FileVersion::read(&self.path, Some(self.version))
                     .map_err(|e| e.to_string())?;
-                Ok(Value::String(version.token()))
+                Ok(Value::String(fresh.token()))
             }
             "entities" => {
                 if opts
