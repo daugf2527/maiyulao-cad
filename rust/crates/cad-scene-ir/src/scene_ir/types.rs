@@ -21,7 +21,9 @@ pub(super) struct HatchMetric {
 }
 
 pub(super) fn measure_hatch(
-    h: &acadrust::entities::Hatch, plane: &Mat4,
+    h: &acadrust::entities::Hatch,
+    plane: &Mat4,
+    overlay_buf: &mut Option<FloatOverlay<[f64; 2], i64>>,
 ) -> (Vec<[f64; 2]>, Box<HatchPaths>, Box<crate::entity_geom::hatch::HatchGeometry>, f64) {
     use kurbo::Shape;
     use std::cell::Cell;
@@ -36,7 +38,7 @@ pub(super) fn measure_hatch(
         extra.set(extra.get().saturating_add(refined_steps(angle, n) - n));
         n
     }, |i| indices.push(i));
-    let sampled = compute_hatch_area_by_style(&rings, h.style);
+    let sampled = compute_hatch_area_by_style_with_buf(&rings, h.style, overlay_buf);
     let hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
         h, plane, &rings, &indices,
     ));
@@ -63,7 +65,7 @@ pub(super) fn measure_hatch(
         } else {
             let owned = refined.into_iter().filter(|r| r.len() >= 3)
                 .map(std::borrow::Cow::Owned).collect();
-            (overlay_components(owned, h.style).0, "i_overlay_i64_refined_conics", None)
+            (overlay_components_with_buf(owned, h.style, overlay_buf).0, "i_overlay_i64_refined_conics", None)
         }
     };
     let (area, method, fallback) = if area.is_finite() && area >= 0. {

@@ -25,7 +25,7 @@ use acadrust::entities::{
 };
 use acadrust::tables::{Layer, LineType};
 use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
-use hayro_interpret::font::GlyphRun;
+use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
@@ -95,6 +95,7 @@ struct RawGlyph {
     height_mm: f64,
     width_factor: f64,
     adv_mm: f64,
+    has_pdf_advance: bool,
     layer: String,
     rgb: Option<[u8; 3]>,
 }
@@ -728,7 +729,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
             } else {
                 (1.0, 0.0, 0.0)
             };
-            let adv_mm = estimate_glyph_advance_mm(&text_str, height_mm) * width_factor;
+            let pdf_adv_units = match &**g {
+                Glyph::Outline(og) => og.advance_width(),
+                Glyph::Type3(tg) => tg.advance_width(),
+            };
+            let (adv_mm, has_pdf_advance) = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
+                Some(w) => ((w as f64) * (sx / UNITS_PER_EM_F64), true),
+                None => (estimate_glyph_advance_mm(&text_str, height_mm) * width_factor, false),
+            };
             self.glyphs.push(RawGlyph {
                 text: text_str,
                 x_mm: origin.x,
@@ -739,6 +747,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 height_mm,
                 width_factor,
                 adv_mm,
+                has_pdf_advance,
                 layer: layer.clone(),
                 rgb,
             });
@@ -810,6 +819,9 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     let mut angle = 0.0_f64;
     let mut height = 1.0_f64;
     let mut width_factor = 1.0_f64;
+    let mut adv_sum = 0.0_f64;
+    let mut est_sum = 0.0_f64;
+    let mut all_pdf_adv = true;
     let mut layer = String::new();
     let mut rgb: Option<[u8; 3]> = None;
     let mut active = false;
@@ -825,6 +837,9 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                  uy: f64,
                  height: f64,
                  width_factor: f64,
+                 adv_sum: f64,
+                 est_sum: f64,
+                 all_pdf_adv: bool,
                  angle: f64,
                  layer: &str,
                  rgb: Option<[u8; 3]>| {
@@ -834,6 +849,11 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             let end_y = prev_y + uy * prev_adv;
             let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
             let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
+            let eff_wf = if all_pdf_adv && adv_sum > 0.0 && est_sum > 1e-6 {
+                (adv_sum / est_sum).clamp(0.25, 2.0)
+            } else {
+                width_factor
+            };
             out.push(RawTextEntity {
                 text: trimmed.to_string(),
                 x_mm: start_x,
@@ -841,7 +861,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 cx_mm: cx,
                 cy_mm: cy,
                 height_mm: height,
-                width_factor,
+                width_factor: eff_wf,
                 angle_rad: angle,
                 layer: layer.to_string(),
                 rgb,
@@ -882,11 +902,14 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 prev_x = g.x_mm;
                 prev_y = g.y_mm;
                 prev_adv = g.adv_mm;
+                adv_sum += g.adv_mm;
+                est_sum += estimate_glyph_advance_mm(&g.text, g.height_mm);
+                all_pdf_adv &= g.has_pdf_advance;
                 continue;
             }
             flush(
                 &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                width_factor, angle, &layer, rgb,
+                width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
             );
         }
 
@@ -901,6 +924,9 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
         prev_x = g.x_mm;
         prev_y = g.y_mm;
         prev_adv = g.adv_mm;
+        adv_sum = g.adv_mm;
+        est_sum = estimate_glyph_advance_mm(&g.text, g.height_mm);
+        all_pdf_adv = g.has_pdf_advance;
         ux = g.ux;
         uy = g.uy;
         angle = g.angle_rad;
@@ -913,7 +939,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if active {
         flush(
             &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            width_factor, angle, &layer, rgb,
+            width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
         );
     }
     out

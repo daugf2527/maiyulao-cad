@@ -171,9 +171,19 @@ pub fn compute_hatch_area_by_style(
     loops: &[Vec<[f64; 2]>],
     style: acadrust::entities::HatchStyleType,
 ) -> f64 {
+    let mut buf = None;
+    compute_hatch_area_by_style_with_buf(loops, style, &mut buf)
+}
+
+/// Same as [`compute_hatch_area_by_style`], reusing a caller-owned `FloatOverlay` buffer.
+pub(super) fn compute_hatch_area_by_style_with_buf(
+    loops: &[Vec<[f64; 2]>],
+    style: acadrust::entities::HatchStyleType,
+    overlay_buf: &mut Option<FloatOverlay<[f64; 2], i64>>,
+) -> f64 {
     let rings = loops.iter().filter(|l| l.len() >= 3)
         .map(|l| std::borrow::Cow::Borrowed(l.as_slice())).collect();
-    overlay_components(rings, style).0
+    overlay_components_with_buf(rings, style, overlay_buf).0
 }
 
 pub fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut crate::curve_cache::CurveCache) -> Option<SceneEntity> {

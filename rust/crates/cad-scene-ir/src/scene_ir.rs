@@ -219,6 +219,7 @@ struct BuildCtx<'a> {
     spline_errors: std::collections::BTreeSet<&'static str>,
     projection_errors: BTreeMap<&'static str, usize>,
     dim_samples: Vec<crate::DimScaleSample>,
+    hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
 }
 
 pub fn attdef_value(
@@ -894,6 +895,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             spline_errors: Default::default(),
             projection_errors: Default::default(),
             dim_samples: Vec::new(),
+            hatch_overlay: None,
         };
         let points = if parent_mat == Mat4::IDENTITY {
             probe_ctx.grid_points(ins, br)
@@ -1420,6 +1422,7 @@ fn build_scene_with_diagnostics(
         spline_errors: Default::default(),
         projection_errors: Default::default(),
         dim_samples: Vec::new(),
+        hatch_overlay: None,
     };
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
