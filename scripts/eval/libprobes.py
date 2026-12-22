@@ -5,7 +5,7 @@
   crafted   : hostile / degenerate inputs aimed at known upstream issues
   bigcoord  : translate to survey-grade coordinates (f32 / integer-snap stress)
 """
-import collections, concurrent.futures as cf, hashlib, json, math, os, re, subprocess, sys, tempfile, time
+import collections, concurrent.futures as cf, json, math, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -246,6 +246,6 @@ if __name__ == "__main__":
         files = [r["f"] for r in clean if not any((c or {}).get("untransformable") for c in r.get("checks", {}).values())][:15]
         fn, jobs = p_bigcoord, 3
     with open(OUT / f"{name}{TAG}.jsonl", "w", encoding="utf-8") as fh, cf.ThreadPoolExecutor(jobs) as ex:
-        for r in ex.map(lambda f: (lambda: fn(f))() if True else None, files):
+        for r in ex.map(fn, files):
             fh.write(json.dumps(r, ensure_ascii=False) + "\n"); fh.flush()
     print("done", name, len(files), file=sys.stderr)

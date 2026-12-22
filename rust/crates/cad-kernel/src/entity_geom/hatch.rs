@@ -94,7 +94,17 @@ pub fn project_hatch_loops(
         if loops.len() >= limit {
             break;
         }
-        let mut path_pts: Vec<[f64; 2]> = Vec::new();
+        let est_pts: usize = path
+            .edges
+            .iter()
+            .map(|edge| match edge {
+                BoundaryEdge::Polyline(hp) => hp.vertices.len().saturating_add(usize::from(hp.is_closed)),
+                BoundaryEdge::Line(_) => 2,
+                BoundaryEdge::CircularArc(_) | BoundaryEdge::EllipticArc(_) => 16,
+                BoundaryEdge::Spline(sp) => sp.control_points.len().saturating_mul(4).max(16),
+            })
+            .sum();
+        let mut path_pts: Vec<[f64; 2]> = Vec::with_capacity(est_pts);
         let mut push_ocs = |x: f64, y: f64| {
             if x.is_finite() && y.is_finite() {
                 let (wx, wy) = plane.apply_xy(x, y);

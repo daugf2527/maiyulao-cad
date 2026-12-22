@@ -87,7 +87,6 @@ pub struct FrameInfo {
     pub sub_views_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub total_sub_views_detected: usize,
-    pub matched_title_block: Option<TitleBlockInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
 }
@@ -2077,9 +2076,10 @@ pub fn detect_frames_from_loaded(
             .iter()
             .enumerate()
             .filter(|(_, gt)| {
-                let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
-                let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
-                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+                gt.bbox[0] >= xmin - pad
+                    && gt.bbox[2] <= xmax + pad
+                    && gt.bbox[1] >= ymin - pad
+                    && gt.bbox[3] <= ymax + pad
             })
             .collect();
         let frame_grid_tables: Vec<GridTableItem> = frame_grid_with_idx
@@ -2092,9 +2092,10 @@ pub fn detect_frames_from_loaded(
             .iter()
             .enumerate()
             .filter(|(_, nt)| {
-                let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
-                let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
-                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+                nt.bbox[0] >= xmin - pad
+                    && nt.bbox[2] <= xmax + pad
+                    && nt.bbox[1] >= ymin - pad
+                    && nt.bbox[3] <= ymax + pad
             })
             .collect();
         let frame_native_tables: Vec<NativeTableItem> = frame_native_with_idx
@@ -2111,9 +2112,10 @@ pub fn detect_frames_from_loaded(
             .iter()
             .enumerate()
             .filter(|(_, dn)| {
-                let cx = 0.5 * (dn.bbox[0] + dn.bbox[2]);
-                let cy = 0.5 * (dn.bbox[1] + dn.bbox[3]);
-                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+                dn.bbox[0] >= xmin - pad
+                    && dn.bbox[2] <= xmax + pad
+                    && dn.bbox[1] >= ymin - pad
+                    && dn.bbox[3] <= ymax + pad
             })
             .map(|(idx, _)| idx)
             .collect();
@@ -2221,7 +2223,6 @@ pub fn detect_frames_from_loaded(
             sub_views: Vec::new(),
             sub_views_truncated: false,
             total_sub_views_detected: 0,
-            matched_title_block: matched_tb.clone(),
             title_block: matched_tb,
         });
     }
@@ -2236,7 +2237,7 @@ pub fn detect_frames_from_loaded(
         let [fx0, fy0, fx1, fy1] = f.bbox;
         let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
         let area_ratio = f_area / smart_area;
-        if area_ratio < 0.35 && f.matched_title_block.is_none() {
+        if area_ratio < 0.35 && f.title_block.is_none() {
             let bbox_iou = |a: [f64; 4], b: [f64; 4]| -> f64 {
                 let ix0 = a[0].max(b[0]);
                 let iy0 = a[1].max(b[1]);
@@ -2356,7 +2357,7 @@ pub fn detect_frames_from_loaded(
                 })
                 .collect();
             let mut excl: Vec<[f64; 4]> = Vec::new();
-            if let Some(ref t) = f.matched_title_block {
+            if let Some(ref t) = f.title_block {
                 excl.push(t.bbox);
             }
             for gt in &inspect.grid_tables {
@@ -2404,10 +2405,6 @@ pub fn detect_frames_from_loaded(
             } else {
                 0.0
             };
-            if let Some(ref mut tb) = f.matched_title_block {
-                tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
-                tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, icos, isin));
-            }
             if let Some(ref mut tb) = f.title_block {
                 tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
                 tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, icos, isin));
@@ -2533,7 +2530,6 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             sub_views: sv_res.sub_views,
             sub_views_truncated: sv_res.truncated,
             total_sub_views_detected: sv_res.total_detected,
-            matched_title_block: tb.clone(),
             title_block: tb,
         },
         sv_res.geom_budget_capped,

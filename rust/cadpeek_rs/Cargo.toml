@@ -121,7 +121,6 @@ geo = { version = "0.34.0", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-hex = { version = "0.4.3", default-features = false }
 tempfile = { workspace = true }
 tiny-skia = "0.12"
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
