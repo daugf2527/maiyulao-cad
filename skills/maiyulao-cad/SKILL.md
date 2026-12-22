@@ -106,10 +106,10 @@ Query `--instances --layout Model --no-rotate --json` first. Match a unique plac
 
 ## 4. MCP Tool Discovery and Compatibility Profiles
 
-Start with `tools/list`: binaries built from the current source default to
-the `compiler` profile and expose only `cad_eval`. In that profile, call
+Start with `tools/list`: `v12.0.0` and binaries built from the current source
+default to the `compiler` profile and expose only `cad_eval`. In that profile, call
 `cad_eval` with `{"code":"return cad.dts();"}` to get the TypeScript API.
-The v11.7.0 release still defaults to the seven legacy JSON tools.
+Earlier releases (`v11.7.0` and prior) defaulted to the seven legacy JSON tools.
 
 If your workflow calls named JSON tools directly, choose a legacy profile
 explicitly. The `cad_annotate` examples above and the JSON-tool `context`

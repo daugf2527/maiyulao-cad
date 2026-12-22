@@ -46,11 +46,11 @@ Add the following entry to your MCP client configuration (no API keys or environ
 ### Discover the tools after connecting
 
 Run `tools/list` in your MCP client to see what the installed binary exposes.
-The current source defaults to the `compiler` profile, which exposes only
+`v12.0.0` and the current source default to the `compiler` profile, which exposes only
 `cad_eval`. To discover the CAD API, call `cad_eval` with
 `{"code":"return cad.dts();"}`.
 
-The v11.7.0 release instead defaults to the seven legacy JSON tools. On either
+Earlier releases (`v11.7.0` and prior) defaulted to the seven legacy JSON tools. On either
 build, integrations that call `cad_inspect`, `cad_query`, `cad_measure`,
 `cad_render`, `cad_audit`, `cad_diff`, or `cad_annotate` can pin the legacy
 profile with `"args": ["mcp", "--profile", "core"]`. Replace `core` with
