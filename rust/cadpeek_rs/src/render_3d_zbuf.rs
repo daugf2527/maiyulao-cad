@@ -43,6 +43,38 @@ pub(crate) fn doc_has_3d_solids(doc: &CadDocument) -> bool {
     })
 }
 
+/// Derive a screen-density-adaptive ACIS chord tolerance (`~0.75 px` in model units)
+/// so 3D solids stay silhouette-smooth without oversampling sub-pixel micro-triangles.
+fn adaptive_chord_tolerance(doc: &CadDocument, layout_name: &str, vp: &Viewport) -> f64 {
+    let model_scale = if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
+        1.0
+    } else {
+        let mut best_area = 0.0_f64;
+        let mut best_scale = 1.0_f64;
+        for br in doc.block_records.iter() {
+            if !br.name.starts_with("*Paper_Space") {
+                continue;
+            }
+            for h in &br.entity_handles {
+                let Some(EntityType::Viewport(v)) = doc.get_entity(*h) else {
+                    continue;
+                };
+                if v.id == 1 || v.view_height <= 1e-9 || v.height <= 1e-9 {
+                    continue;
+                }
+                let area = v.width.abs() * v.height.abs();
+                if area > best_area {
+                    best_area = area;
+                    best_scale = (v.height / v.view_height).abs().max(1e-9);
+                }
+            }
+        }
+        best_scale
+    };
+    let world_per_px = 1.0 / (vp.px_scale() * model_scale).max(1e-9);
+    (0.75 * world_per_px).max(1e-4)
+}
+
 /// Compile 3D solids via `acadrust::render::compile` (`ShadedWithEdges`) and composite them
 /// into `pixmap` using an `f32` Z-buffer + two-sided Gouraud headlight shading + depth-tested
 /// visible crease edges. Returns the number of rasterized triangles (`0` if no shaded 3D fills).
@@ -61,16 +93,29 @@ pub(crate) fn composite_3d_solids_zbuf(
     } else {
         DisplaySpace::Layout(layout_name.to_string())
     };
+    let chord_tol = adaptive_chord_tolerance(doc, layout_name, vp);
     let opts = CompileOptions {
         solid_style: SolidStyle::ShadedWithEdges,
         visual_style: VisualStyleRequest::Standard(StandardVisualStyle::ShadedWithEdges),
         space,
         skip_non_plot_layers: true,
         linetypes: Some(false),
-        max_vertices: Some(4_000_000),
+        chord_tolerance: Some(chord_tol),
+        max_vertices: Some(16_000_000),
         ..CompileOptions::default()
     };
     let scene = compile(doc, &opts);
+    let budget_hit = scene
+        .skipped
+        .iter()
+        .any(|s| s.reason == acadrust::render::VERTEX_BUDGET_EXCEEDED);
+    if budget_hit {
+        crate::cad_flow_step!(
+            "render.3d_zbuf",
+            format!("layout={layout_name},tol={chord_tol:.4}"),
+            "vertex_budget_exceeded"
+        );
+    }
     let mut solid_handles: HashSet<Handle> = HashSet::new();
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
@@ -108,6 +153,7 @@ pub(crate) fn composite_3d_solids_zbuf(
         }
         tris_drawn += rasterize_fill(&mut fb, fill, vp);
     }
+    // Scale-adaptive depth bias relative to scene Z span.
     let depth_bias = ((z_max - z_min).max(1e-3) * 1.5e-3) as f32;
     let edge_rgb = if theme == ThemeMode::Dark {
         [214u8, 222, 232]
