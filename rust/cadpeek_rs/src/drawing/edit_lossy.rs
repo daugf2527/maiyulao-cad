@@ -138,9 +138,14 @@ fn add_new_blocks(
     doc: &mut CadDocument,
     batch: &mut Batch,
     blocks: Vec<Block>,
+    ent_cap: usize,
     geom_budget: usize,
 ) -> Result<HashSet<String>, CadError> {
+    if blocks.len() > 1024 {
+        return Err(CadError::invalid_args("maximum 1024 new blocks per edit"));
+    }
     let mut added = HashSet::new();
+    let mut total_block_entities = 0usize;
     let mut depths = HashMap::<String, usize>::new();
     for block in blocks {
         if !valid_name(&block.name)
@@ -150,6 +155,12 @@ fn add_new_blocks(
             return Err(CadError::invalid_args(format!(
                 "invalid, empty or duplicate block {}",
                 block.name
+            )));
+        }
+        total_block_entities = total_block_entities.saturating_add(block.entities.len());
+        if total_block_entities > ent_cap {
+            return Err(CadError::invalid_args(format!(
+                "new block entities exceed max_entities ({ent_cap})"
             )));
         }
         let mut tags = HashSet::new();
@@ -218,6 +229,25 @@ fn add_new_blocks(
     Ok(added)
 }
 
+fn parse_protect_handles(protect: &ProtectSpec) -> Result<HashSet<Handle>, CadError> {
+    let mut out = HashSet::with_capacity(protect.handles.len());
+    for raw in &protect.handles {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex_part = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        let h = handle(hex_part).map_err(|e| {
+            CadError::invalid_args(format!("invalid protect handle '{trimmed}': {e}"))
+        })?;
+        out.insert(h);
+    }
+    Ok(out)
+}
+
 fn check_prewrite_protect(
     original: &CadDocument,
     working: &CadDocument,
@@ -233,11 +263,7 @@ fn check_prewrite_protect(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let prot_handles: HashSet<Handle> = protect
-        .handles
-        .iter()
-        .filter_map(|s| handle(s.trim()).ok())
-        .collect();
+    let prot_handles = parse_protect_handles(protect)?;
     for &h in batch.modified.iter().chain(batch.deleted.iter()) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
@@ -254,6 +280,15 @@ fn check_prewrite_protect(
                 )));
             }
         }
+        if let Some(ent) = working.get_entity(h) {
+            if prot_layers.contains(&ent.common().layer.to_ascii_lowercase()) {
+                return Err(CadError::invalid_args(format!(
+                    "COACH_PROTECTED_GEOMETRY_MODIFIED: edit moves/sets handle {:X} onto protected layer '{}'",
+                    h.value(),
+                    ent.common().layer
+                )));
+            }
+        }
     }
     for h in batch.created_handles() {
         if let Some(ent) = working.get_entity(h) {
@@ -264,6 +299,36 @@ fn check_prewrite_protect(
                     ent.common().layer
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+fn check_protected_entities_survive_preflight(
+    original: &CadDocument,
+    working: &CadDocument,
+    protect: &ProtectSpec,
+) -> Result<(), CadError> {
+    if protect.layers.is_empty() && protect.handles.is_empty() {
+        return Ok(());
+    }
+    let prot_layers: HashSet<String> = protect
+        .layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let prot_handles = parse_protect_handles(protect)?;
+    for ent in original.entities() {
+        let h = ent.common().handle;
+        let is_prot = prot_handles.contains(&h)
+            || prot_layers.contains(&ent.common().layer.to_ascii_lowercase());
+        if is_prot && working.get_entity(h).is_none() {
+            return Err(CadError::invalid_args(format!(
+                "COACH_PROTECTED_GEOMETRY_MODIFIED: preflight would strip protected entity {:X} on layer '{}'",
+                h.value(),
+                ent.common().layer
+            )));
         }
     }
     Ok(())
@@ -336,6 +401,14 @@ fn verify_touched_handles_readback(
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), CadError> {
+    for &h in &batch.deleted {
+        if read.get_entity(h).is_some() {
+            return Err(CadError::lossy_write_refused(format!(
+                "readback resurrected deleted entity {:X}",
+                h.value()
+            )));
+        }
+    }
     for h in batch.modified.iter().copied().chain(batch.created_handles()) {
         let Some(expected) = working.get_entity(h) else {
             continue;
@@ -346,11 +419,17 @@ fn verify_touched_handles_readback(
                 h.value()
             )));
         };
-        if expected.as_entity().entity_type() != actual.as_entity().entity_type()
-            || expected.common().layer != actual.common().layer
+        if crate::text_decode::entity_has_invalid_coords(actual) {
+            return Err(CadError::lossy_write_refused(format!(
+                "readback produced invalid coords on edited/added entity {:X}",
+                h.value()
+            )));
+        }
+        if !writeback::same_common(expected.common(), actual.common())
+            || !writeback::same_entity_geometry(working, read, expected, actual)
         {
             return Err(CadError::lossy_write_refused(format!(
-                "readback altered entity {:X} type/layer",
+                "readback altered edited/added entity {:X} geometry/common/attributes",
                 h.value()
             )));
         }
@@ -359,13 +438,17 @@ fn verify_touched_handles_readback(
 }
 
 fn has_non_ascii_additions(working: &CadDocument, batch: &Batch) -> bool {
-    batch.created_handles().into_iter().any(|h| {
-        working.get_entity(h).is_some_and(|e| match e {
-            EntityType::Text(t) => !t.value.is_ascii() || !t.common.layer.is_ascii(),
-            EntityType::MText(m) => !m.value.is_ascii() || !m.common.layer.is_ascii(),
-            _ => !e.common().layer.is_ascii(),
+    batch
+        .created_handles()
+        .into_iter()
+        .chain(batch.modified.iter().copied())
+        .any(|h| {
+            working.get_entity(h).is_some_and(|e| match e {
+                EntityType::Text(t) => !t.value.is_ascii() || !t.common.layer.is_ascii(),
+                EntityType::MText(m) => !m.value.is_ascii() || !m.common.layer.is_ascii(),
+                _ => !e.common().layer.is_ascii(),
+            })
         })
-    })
 }
 
 fn check_source_lossiness(
@@ -524,9 +607,7 @@ fn verify_stage_readback(
     for op in &ctx.batch.actions {
         op.verify(read).map_err(CadError::lossy_write_refused)?;
     }
-    if !ctx.allow_lossy {
-        associative::verify_readback(original, read, ctx.batch)?;
-    }
+    associative::verify_readback(original, read, ctx.batch)?;
     evidence::verify(original, working, read, ctx.batch, ctx.assertions)
         .map_err(CadError::invalid_args)
 }
@@ -788,6 +869,30 @@ fn collect_allowed_invalid_handles(
     Some(set)
 }
 
+fn apply_new_tables(
+    working: &mut CadDocument,
+    batch: &mut Batch,
+    layers: Vec<LayerSpec>,
+    blocks: Vec<Block>,
+    limits: (usize, usize),
+) -> Result<HashSet<String>, CadError> {
+    add_new_layers(working, layers)?;
+    add_new_blocks(working, batch, blocks, limits.0, limits.1)
+}
+
+fn validate_edit_paths<'a>(file: &str, out: &'a str) -> Result<(&'a Path, String), CadError> {
+    let (target, format) = new_target(out).map_err(CadError::invalid_args)?;
+    if !Path::new(file)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(&format))
+    {
+        return Err(CadError::invalid_args(
+            "edits require the same input and output format",
+        ));
+    }
+    Ok((target, format))
+}
+
 pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
@@ -799,16 +904,8 @@ pub(crate) fn edit_extended_with_cached(
     let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
         .map_err(|e| CadError::invalid_args(format!("edit: {e}")))?;
     let (_, ent_cap, geom_budget) = validate_request(&req)?;
-    let (target, format) = new_target(out).map_err(CadError::invalid_args)?;
+    let (target, format) = validate_edit_paths(file, out)?;
     let source = Path::new(file);
-    if !source
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(&format))
-    {
-        return Err(CadError::invalid_args(
-            "edits require the same input and output format",
-        ));
-    }
     let (cached, version) = resolve_source_doc(file, source, preloaded)?;
     let probe = &cached.probe;
     let original = &cached.doc;
@@ -833,15 +930,19 @@ pub(crate) fn edit_extended_with_cached(
     )?;
     let mut working = (**original).clone();
     check_cancelled()?;
-    add_new_layers(&mut working, std::mem::take(&mut req.layers))?;
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
-    let added_blocks =
-        add_new_blocks(&mut working, &mut batch, std::mem::take(&mut req.blocks), geom_budget)?;
+    let added_blocks = apply_new_tables(
+        &mut working,
+        &mut batch,
+        std::mem::take(&mut req.layers),
+        std::mem::take(&mut req.blocks),
+        (ent_cap, geom_budget),
+    )?;
     let ops_count =
         apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
+    associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
-        associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
         writeback::check_encoding(&working, dwg)?;
     }
     let preflight = prepare_working_for_stage(
@@ -856,6 +957,7 @@ pub(crate) fn edit_extended_with_cached(
         },
         &mut degraded_reasons,
     )?;
+    check_protected_entities_survive_preflight(original, &working, protect)?;
     let expected_changes = req
         .expected_changes
         .as_ref()
@@ -1142,5 +1244,102 @@ mod tests {
             err.contains(&format!("{:X}", new_bad_h.value())),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn protect_handles_0x_prefix_and_layer_move_and_readback_strict_geometry() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("prot.dxf");
+        let base_spec = json!({
+            "units": "mm",
+            "layers": [{ "name": "PROT", "color": 1 }, { "name": "FREE", "color": 3 }],
+            "entities": [
+                { "type": "line", "layer": "FREE", "from": [0.0, 0.0], "to": [10.0, 0.0] },
+                { "type": "line", "layer": "FREE", "from": [0.0, 5.0], "to": [10.0, 5.0] }
+            ],
+        });
+        let created = crate::drawing::create(&base_spec, &src.to_string_lossy()).unwrap();
+        let snap = created["snapshot_version"].as_str().unwrap().to_owned();
+        let h0 = created["entities"][0]["handle_hex"].as_str().unwrap().to_owned();
+
+        // 1. 0x-prefixed protect handle MUST block delete.
+        let req_del = json!({
+            "snapshot_version": snap,
+            "operations": [{ "op": "delete", "handle_hex": h0, "etype": "LINE" }],
+        });
+        let err_0x = edit_extended(
+            &src.to_string_lossy(),
+            &req_del,
+            &td.path().join("out_0x.dxf").to_string_lossy(),
+            &ProtectSpec {
+                layers: Vec::new(),
+                handles: vec![format!("0x{h0}")],
+            },
+        )
+        .unwrap_err();
+        assert!(err_0x.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"), "got: {err_0x}");
+
+        // 2. Malformed protect handle MUST error instead of silently disabling protection.
+        let err_bad = edit_extended(
+            &src.to_string_lossy(),
+            &req_del,
+            &td.path().join("out_bad.dxf").to_string_lossy(),
+            &ProtectSpec {
+                layers: Vec::new(),
+                handles: vec!["not_hex!".into()],
+            },
+        )
+        .unwrap_err();
+        assert!(err_bad.contains("invalid protect handle"), "got: {err_bad}");
+
+        // 3. Moving an unprotected entity ONTO a protected layer MUST be rejected.
+        let req_move_layer = json!({
+            "snapshot_version": snap,
+            "operations": [{ "op": "set", "handle_hex": h0, "layer": "PROT" }],
+        });
+        let err_layer = edit_extended(
+            &src.to_string_lossy(),
+            &req_move_layer,
+            &td.path().join("out_layer.dxf").to_string_lossy(),
+            &ProtectSpec {
+                layers: vec!["PROT".into()],
+                handles: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err_layer.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"), "got: {err_layer}");
+
+        // 4. verify_touched_handles_readback catches geometry alteration on allow_lossy.
+        let (cached, _, _) = crate::doc_loader::load_versioned_doc(&src.to_string_lossy(), None).unwrap();
+        let h_parsed = handle(&h0).unwrap();
+        let mut altered = (*cached.doc).clone();
+        if let Some(EntityType::Line(ln)) = altered.get_entity_mut(h_parsed) {
+            ln.end.x = 999.0;
+        }
+        let mut batch = Batch::new();
+        batch.modified.insert(h_parsed);
+        assert!(verify_touched_handles_readback(&cached.doc, &altered, &batch).is_err());
+
+        // 5. Cumulative block entity count respects max_entities.
+        let mut doc = CadDocument::new();
+        let mut b2 = Batch::new();
+        let blocks = vec![
+            Block {
+                name: "BLK1".into(),
+                base_point: None,
+                entities: vec![
+                    serde_json::from_value(json!({"type": "line", "from": [0.0, 0.0], "to": [1.0, 0.0]})).unwrap(),
+                    serde_json::from_value(json!({"type": "line", "from": [0.0, 1.0], "to": [1.0, 1.0]})).unwrap(),
+                ],
+            },
+            Block {
+                name: "BLK2".into(),
+                base_point: None,
+                entities: vec![
+                    serde_json::from_value(json!({"type": "line", "from": [0.0, 2.0], "to": [1.0, 2.0]})).unwrap(),
+                ],
+            },
+        ];
+        assert!(add_new_blocks(&mut doc, &mut b2, blocks, 2, 1000).is_err());
     }
 }

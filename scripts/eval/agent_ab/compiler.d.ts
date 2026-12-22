@@ -167,6 +167,8 @@ declare namespace cad {
     raw(specEntity: object): this;
     toSpec(): object;
     save(outPath: string, opts?: { include_entities?: boolean; include_changes?: boolean }): Result;
+    close(): Result;
+    dispose(): Result;
   }
 
   class EditTransaction {

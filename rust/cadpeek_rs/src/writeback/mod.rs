@@ -198,6 +198,7 @@ impl<'a> WritebackTransaction<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn stage_with_writer(
         &mut self,
         write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,

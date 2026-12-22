@@ -103,10 +103,12 @@ fn walk_extents_recursive(
                 continue;
             }
             state.stack.push(ins.block_name.to_ascii_lowercase());
-            let cols = ins.column_count.max(1);
-            let rows = ins.row_count.max(1);
+            let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 256);
             for r in 0..rows {
                 for c in 0..cols {
+                    if state.visited > 2_000_000 {
+                        return Err("extents walk exceeded 2000000 expanded entities".into());
+                    }
                     let child_m = world.child_insert_matrix(ins, br.base_point, r, c, None);
                     walk_extents_recursive(doc, &br.entity_handles, &child_m, ctx, state, depth + 1)?;
                 }
@@ -341,6 +343,7 @@ pub(crate) struct NativeDrawingBuilder {
     batch: Batch,
     layer_count: usize,
     block_count: usize,
+    block_entity_count: usize,
     block_depths: HashMap<String, usize>,
     linetypes: Vec<LineTypeSpec>,
     dimension_styles: Vec<Style>,
@@ -406,6 +409,7 @@ impl NativeDrawingBuilder {
             batch: Batch::with_limits(ent_cap, geom_budget),
             layer_count: 0,
             block_count: 0,
+            block_entity_count: 0,
             block_depths: HashMap::new(),
             linetypes: Vec::new(),
             dimension_styles: Vec::new(),
@@ -581,7 +585,13 @@ impl NativeDrawingBuilder {
                 return Err("nested block exceeds geometry budget or depth".into());
             }
         }
-        if self.immediate_count.saturating_add(block.entities.len()) > self.max_entities {
+        if self
+            .immediate_count
+            .saturating_add(self.deferred.len())
+            .saturating_add(self.block_entity_count)
+            .saturating_add(block.entities.len())
+            > self.max_entities
+        {
             return Err(format!(
                 "drawing exceeds max_entities ({})",
                 self.max_entities
@@ -606,6 +616,7 @@ impl NativeDrawingBuilder {
                 .flags
                 .has_attributes = true;
         }
+        let block_ent_added = block.entities.len();
         for (i, item) in block.entities.into_iter().enumerate() {
             if let Some(ref ly) = item.layer {
                 self.ensure_layer(ly)?;
@@ -620,6 +631,9 @@ impl NativeDrawingBuilder {
         }
         self.block_depths.insert(block.name.to_lowercase(), depth);
         self.batch.costs.insert(block.name.to_lowercase(), cost);
+        self.block_entity_count = self
+            .block_entity_count
+            .saturating_add(block_ent_added);
         self.block_count += 1;
         Ok(())
     }
@@ -647,6 +661,7 @@ impl NativeDrawingBuilder {
                 if self
                     .immediate_count
                     .saturating_add(self.deferred.len())
+                    .saturating_add(self.block_entity_count)
                     .saturating_add(1)
                     > self.max_entities
                 {
@@ -671,6 +686,17 @@ impl NativeDrawingBuilder {
             };
             let kind = item_kind_label(&item).to_owned();
             let idx = self.immediate_count;
+            if idx
+                .saturating_add(self.deferred.len())
+                .saturating_add(self.block_entity_count)
+                .saturating_add(1)
+                > self.max_entities
+            {
+                return Err(format!(
+                    "drawing exceeds max_entities ({})",
+                    self.max_entities
+                ));
+            }
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0)
                 .map_err(|e| format!("entities[{idx}]: {e}"))?;
@@ -942,5 +968,31 @@ mod tests {
         assert_eq!(res["entities_created"], 3);
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
+    }
+
+    #[test]
+    fn define_block_counts_against_max_entities() {
+        let mut opts = Map::new();
+        opts.insert("units".into(), json!("mm"));
+        opts.insert("max_entities".into(), json!(3));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        b.define_block(&json!({
+            "name": "B1",
+            "entities": [
+                {"type": "line", "from": [0.0, 0.0], "to": [1.0, 0.0]},
+                {"type": "line", "from": [0.0, 1.0], "to": [1.0, 1.0]}
+            ]
+        }))
+        .unwrap();
+        let err = b
+            .define_block(&json!({
+                "name": "B2",
+                "entities": [
+                    {"type": "line", "from": [0.0, 2.0], "to": [1.0, 2.0]},
+                    {"type": "line", "from": [0.0, 3.0], "to": [1.0, 3.0]}
+                ]
+            }))
+            .unwrap_err();
+        assert!(err.contains("max_entities"), "unexpected err: {err}");
     }
 }

@@ -19,9 +19,10 @@ fn expanded_block_cost(
     doc: &CadDocument,
     block_name: &str,
     memo: &mut HashMap<String, usize>,
+    depths: &mut HashMap<String, usize>,
     stack: &mut Vec<String>,
     depth: usize,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     match cad_kernel::check_block_expand(depth, block_name, stack) {
         cad_kernel::BlockExpandGuard::Allow => {}
         cad_kernel::BlockExpandGuard::EmptyName => return Err("empty block name".into()),
@@ -33,23 +34,31 @@ fn expanded_block_cost(
         }
     }
     let key = block_name.to_lowercase();
-    if let Some(&cost) = memo.get(&key) {
-        return Ok(cost);
+    if let (Some(&cost), Some(&sub_depth)) = (memo.get(&key), depths.get(&key)) {
+        if depth.saturating_add(sub_depth) > crate::MAX_BLOCK_DEPTH {
+            return Err("nested block exceeds geometry budget or depth".into());
+        }
+        return Ok((cost, sub_depth));
     }
     stack.push(key.clone());
-    let res = (|| -> Result<usize, String> {
+    let res = (|| -> Result<(usize, usize), String> {
         let blk = doc
             .block_records
             .get(block_name)
             .ok_or_else(|| format!("unknown block {block_name}"))?;
         let mut cost = 0usize;
+        let mut max_sub = 1usize;
         for &h in &blk.entity_handles {
             let Some(ent) = doc.get_entity(h) else {
                 continue;
             };
             let step = if let Some(ins) = cad_kernel::as_insert(ent) {
-                expanded_block_cost(doc, &ins.block_name, memo, stack, depth + 1)?
-                    .saturating_add(1)
+                let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 1024);
+                let mult = (rows as usize).saturating_mul(cols as usize).max(1);
+                let (child_cost, child_depth) =
+                    expanded_block_cost(doc, &ins.block_name, memo, depths, stack, depth + 1)?;
+                max_sub = max_sub.max(child_depth.saturating_add(1));
+                child_cost.saturating_add(1).saturating_mul(mult)
             } else {
                 1
             };
@@ -58,17 +67,19 @@ fn expanded_block_cost(
                 return Err("nested block exceeds geometry budget or depth".into());
             }
         }
-        Ok(cost)
+        Ok((cost, max_sub))
     })();
     stack.pop();
-    let total = res?;
-    memo.insert(key, total);
-    Ok(total)
+    let (total, sub_depth) = res?;
+    memo.insert(key.clone(), total);
+    depths.insert(key, sub_depth);
+    Ok((total, sub_depth))
 }
 
 #[derive(Default)]
 pub(super) struct Batch {
     pub costs: HashMap<String, usize>,
+    pub subtree_depths: HashMap<String, usize>,
     budget: usize,
     max_entities: usize,
     aliases: HashMap<String, Handle>,
@@ -314,8 +325,14 @@ impl Batch {
         let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let weight = match &item.shape {
             Shape::Insert { block, .. } => {
-                if let Some(cost) = self.costs.get(&block.to_lowercase()) {
-                    *cost
+                let key = block.to_lowercase();
+                if let Some(&cost) = self.costs.get(&key) {
+                    if let Some(&sub_depth) = self.subtree_depths.get(&key) {
+                        if sub_depth > crate::MAX_BLOCK_DEPTH {
+                            return Err("nested block exceeds geometry budget or depth".into());
+                        }
+                    }
+                    cost
                 } else {
                     let b = doc
                         .block_records
@@ -325,7 +342,15 @@ impl Batch {
                         return Err("expected static block".into());
                     }
                     let mut stack = Vec::new();
-                    expanded_block_cost(doc, block, &mut self.costs, &mut stack, 0)?
+                    expanded_block_cost(
+                        doc,
+                        block,
+                        &mut self.costs,
+                        &mut self.subtree_depths,
+                        &mut stack,
+                        0,
+                    )?
+                    .0
                 }
             }
             _ => document::weight(&item),
