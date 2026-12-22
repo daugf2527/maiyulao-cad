@@ -763,6 +763,31 @@ fn resolve_source_doc(
     }
 }
 
+fn collect_allowed_invalid_handles(
+    original: &CadDocument,
+    batch: &Batch,
+    allow_lossy: bool,
+    degraded_reasons: &mut Vec<String>,
+) -> Option<HashSet<Handle>> {
+    if !allow_lossy {
+        return None;
+    }
+    let mut set = HashSet::new();
+    for ent in original.entities() {
+        let h = ent.common().handle;
+        if crate::text_decode::entity_has_invalid_coords(ent)
+            && !batch.modified.contains(&h)
+            && !batch.deleted.contains(&h)
+        {
+            set.insert(h);
+        }
+    }
+    if !set.is_empty() {
+        degraded_reasons.push(format!("source_invalid_entities_preserved({})", set.len()));
+    }
+    Some(set)
+}
+
 pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
@@ -846,6 +871,8 @@ pub(crate) fn edit_extended_with_cached(
     let mut tx =
         writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
             .with_source(source, Some(version));
+    let allowed_invalid =
+        collect_allowed_invalid_handles(original, &batch, req.allow_lossy, &mut degraded_reasons);
     let vctx = StageVerifyCtx {
         allow_lossy: req.allow_lossy,
         target,
@@ -855,7 +882,7 @@ pub(crate) fn edit_extended_with_cached(
         degraded_reasons: std::cell::RefCell::new(&mut degraded_reasons),
         readback_lossy_entities: std::cell::Cell::new(0),
     };
-    tx.stage_document(&working, |read| {
+    tx.stage_document_with_allowed_invalid(&working, allowed_invalid.as_ref(), |read| {
         let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
         impact = verified;
         if expected_changes.is_some() {
@@ -1039,5 +1066,81 @@ mod tests {
         assert_eq!(res["degraded"], true, "missing xref must report degraded=true");
         let reasons = res["degraded_reasons"].to_string();
         assert!(reasons.contains("xref_missing"), "unexpected reasons: {reasons}");
+    }
+
+    #[test]
+    fn allow_lossy_preserves_preexisting_invalid_handle_but_blocks_equal_count_masking() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("dirty.dxf");
+        let mut doc = CadDocument::new();
+        let bad_line = acadrust::entities::Line::from_coords(1e20, 0.0, 0.0, 1e20 + 10.0, 0.0, 0.0);
+        let bad_h = doc.add_entity(EntityType::Line(bad_line)).unwrap();
+        let good_line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(good_line)).unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).unwrap();
+
+        let (_, _, ver) =
+            crate::doc_loader::load_versioned_doc(&src.to_string_lossy(), None).unwrap();
+        // 1. Adding a valid line under allow_lossy preserves bad_h cleanly with degraded flag.
+        let ok_out = td.path().join("dirty_ok.dxf");
+        let ok_req = json!({
+            "snapshot_version": ver.token(),
+            "allow_lossy": true,
+            "operations": [{ "op": "add", "type": "line", "from": [0.0, 5.0], "to": [10.0, 5.0] }],
+        });
+        let res = edit_extended(
+            &src.to_string_lossy(),
+            &ok_req,
+            &ok_out.to_string_lossy(),
+            &ProtectSpec::default(),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["degraded"], true);
+        assert!(
+            res["degraded_reasons"]
+                .to_string()
+                .contains("source_invalid_entities_preserved(1)"),
+            "reasons={}",
+            res["degraded_reasons"]
+        );
+
+        // 2. Deleting bad_h while trying to add a NEW invalid coordinate (1 -> 1) MUST be rejected.
+        let mask_out = td.path().join("dirty_mask.dxf");
+        let mask_req = json!({
+            "snapshot_version": ver.token(),
+            "allow_lossy": true,
+            "operations": [
+                { "op": "delete", "handle_hex": format!("{:X}", bad_h.value()), "etype": "LINE" },
+                { "op": "add", "type": "line", "from": [1e20, 0.0], "to": [1e20 + 5.0, 0.0] }
+            ],
+        });
+        assert!(
+            edit_extended(
+                &src.to_string_lossy(),
+                &mask_req,
+                &mask_out.to_string_lossy(),
+                &ProtectSpec::default(),
+            )
+            .is_err(),
+            "equal-count invalid replacement must be rejected"
+        );
+        // 3. Direct writeback policy check also refuses a different invalid handle even at equal count.
+        let mut reread = doc.clone();
+        let new_bad = acadrust::entities::Line::from_coords(1e20, 1.0, 0.0, 1e20 + 1.0, 1.0, 0.0);
+        let new_bad_h = reread.add_entity(EntityType::Line(new_bad)).unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(bad_h);
+        let probe = crate::doc_loader::ProbeInfo {
+            invalid_entities: 1,
+            ..Default::default()
+        };
+        let err = crate::writeback::check_readback_invalid_policy(&reread, &probe, Some(&allowed))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("{:X}", new_bad_h.value())),
+            "unexpected err: {err}"
+        );
     }
 }

@@ -463,5 +463,8 @@ pub(super) fn add_item(
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;
     }
+    if crate::text_decode::entity_has_invalid_coords(&e) {
+        return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
+    }
     doc.add_entity(e).map_err(|e| e.to_string())
 }
