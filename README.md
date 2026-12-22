@@ -105,3 +105,12 @@ Thanks also to the [LINUX DO](https://linux.do) community for feedback and suppo
   <a href="https://mcprush.com/to/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp?ref=badge"><img src="https://mcprush.com/badge/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp/card.svg" alt="MCPRush" width="380"></a>
 </p>
 
+
+<div align="center">
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/daugf2527/maiyulao-cad)](https://m8ven.ai/mcp/daugf2527/maiyulao-cad?s=readme)
+[mcpservers.org](https://mcpservers.org/zh-CN/servers/daugf2527/maiyulao-cad)
+
+</div>
+
+
