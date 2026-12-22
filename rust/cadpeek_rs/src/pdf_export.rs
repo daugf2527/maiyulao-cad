@@ -1640,6 +1640,106 @@ fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
     pdf_doc.set_outline(outline);
 }
 
+fn new_pdf_document(path: &Path) -> Document {
+    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
+        enable_tagging: true,
+        ..Default::default()
+    });
+    let pdf_title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CAD Drawing")
+        .to_string();
+    pdf_doc.set_metadata(
+        krilla::metadata::Metadata::new()
+            .title(pdf_title)
+            .creator("maiyulao-cad".to_string())
+            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
+    );
+    pdf_doc
+}
+
+fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
+    match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({p}: {err})"));
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+struct PdfSource<'a> {
+    path_str: &'a str,
+    out_path_str: &'a str,
+    doc: &'a CadDocument,
+    probe: &'a crate::ProbeInfo,
+    xref_status: &'a [crate::fidelity_ext::XrefStatusItem],
+    doc_hit: bool,
+    font_source: Option<String>,
+    degraded_reasons: Vec<String>,
+}
+
+fn finish_pdf(
+    source: PdfSource<'_>,
+    mut pdf_doc: Document,
+    pages: Vec<PdfPageInfo>,
+    pdf_layers: &Layers,
+) -> Result<PdfExportOutcome, String> {
+    let PdfSource {
+        path_str, out_path_str, doc, probe, xref_status, doc_hit, font_source, mut degraded_reasons,
+    } = source;
+    let path = Path::new(path_str);
+    attach_page_outlines(&mut pdf_doc, &pages);
+    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
+    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        doc,
+        probe,
+        xref_status,
+        None,
+        Some(path),
+        cycle_total,
+        depth_total,
+    );
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), pdf_layers, doc, &mut degraded_reasons)?;
+    let total_pages = pages.len();
+    let missing_glyphs = merge_missing_glyphs(
+        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
+    );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
+    }
+    let bbox = summary_pdf_bbox(&pages);
+    let degraded = !degraded_reasons.is_empty();
+    crate::cad_flow_step!(
+        "render.out",
+        format!(
+            "{}->{},pdf",
+            crate::cad_trace::compact_path(path_str),
+            crate::cad_trace::compact_path(out_path_str)
+        ),
+        format!("pages={total_pages},kb={size_kb}")
+    );
+    Ok(PdfExportOutcome {
+        ok: true,
+        out_path: out_path_str.to_string(),
+        bbox,
+        pages,
+        total_pages,
+        size_kb,
+        doc_cache_hit: doc_hit,
+        missing_glyphs,
+        font_source,
+        degraded,
+        degraded_reasons,
+    })
+}
+
 fn parse_theme(s: &str) -> ThemeMode {
     ThemeMode::parse(s)
 }
@@ -1760,16 +1860,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let theme = parse_theme(theme_str);
-    let ctb = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
-            Ok(m) => Some(m),
-            Err(err) => {
-                degraded_reasons.push(format!("ctb_unreadable({p}: {err})"));
-                None
-            }
-        },
-        None => None,
-    };
+    let ctb = load_pdf_ctb(ctb_path, &mut degraded_reasons);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
@@ -1779,21 +1870,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: true,
-        ..Default::default()
-    });
-    let pdf_title = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("CAD Drawing")
-        .to_string();
-    pdf_doc.set_metadata(
-        krilla::metadata::Metadata::new()
-            .title(pdf_title)
-            .creator("maiyulao-cad".to_string())
-            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
-    );
+    let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::new();
     let mut pdf_layers = Layers::new(layer_filter.is_some());
 
@@ -1885,51 +1962,10 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         pages.push(info);
     }
 
-    attach_page_outlines(&mut pdf_doc, &pages);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
-    crate::append_render_doc_degraded_reasons(
-        &mut degraded_reasons,
-        &doc,
-        &probe,
-        &xref_status,
-        None,
-        Some(path),
-        cycle_total,
-        depth_total,
-    );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
-    let total_pages = pages.len();
-    let missing_glyphs = merge_missing_glyphs(
-        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
-    );
-    if let Some(mg) = &missing_glyphs {
-        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
-    }
-    let bbox = summary_pdf_bbox(&pages);
-    let degraded = !degraded_reasons.is_empty();
-    crate::cad_flow_step!(
-        "render.out",
-        format!(
-            "{}->{},pdf",
-            crate::cad_trace::compact_path(path_str),
-            crate::cad_trace::compact_path(out_path_str)
-        ),
-        format!("pages={total_pages},kb={size_kb}")
-    );
-    Ok(PdfExportOutcome {
-        ok: true,
-        out_path: out_path_str.to_string(),
-        bbox,
-        pages,
-        total_pages,
-        size_kb,
-        doc_cache_hit: doc_hit,
-        missing_glyphs,
-        font_source,
-        degraded,
-        degraded_reasons,
-    })
+    finish_pdf(PdfSource {
+        path_str, out_path_str, doc: &doc, probe: &probe, xref_status: &xref_status,
+        doc_hit, font_source, degraded_reasons,
+    }, pdf_doc, pages, &pdf_layers)
 }
 
 /// Split-frame PDFs use the bounds of each detected sheet, not a single crop.
@@ -1978,16 +2014,7 @@ pub fn export_pdf_frames(
         false,
     )?;
     let theme = parse_theme(theme_str);
-    let ctb = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
-            Ok(m) => Some(m),
-            Err(err) => {
-                degraded_reasons.push(format!("ctb_unreadable({p}: {err})"));
-                None
-            }
-        },
-        None => None,
-    };
+    let ctb = load_pdf_ctb(ctb_path, &mut degraded_reasons);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
@@ -1997,21 +2024,7 @@ pub fn export_pdf_frames(
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: true,
-        ..Default::default()
-    });
-    let pdf_title = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("CAD Drawing")
-        .to_string();
-    pdf_doc.set_metadata(
-        krilla::metadata::Metadata::new()
-            .title(pdf_title)
-            .creator("maiyulao-cad".to_string())
-            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
-    );
+    let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::with_capacity(frames.len());
     let mut pdf_layers = Layers::new(false);
 
@@ -2038,51 +2051,10 @@ pub fn export_pdf_frames(
         pages.push(info);
     }
 
-    attach_page_outlines(&mut pdf_doc, &pages);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
-    crate::append_render_doc_degraded_reasons(
-        &mut degraded_reasons,
-        &doc,
-        &probe,
-        &xref_status,
-        None,
-        Some(path),
-        cycle_total,
-        depth_total,
-    );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
-    let total_pages = pages.len();
-    let missing_glyphs = merge_missing_glyphs(
-        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
-    );
-    if let Some(mg) = &missing_glyphs {
-        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
-    }
-    let bbox = summary_pdf_bbox(&pages);
-    let degraded = !degraded_reasons.is_empty();
-    crate::cad_flow_step!(
-        "render.out",
-        format!(
-            "{}->{},pdf",
-            crate::cad_trace::compact_path(path_str),
-            crate::cad_trace::compact_path(out_path_str)
-        ),
-        format!("pages={total_pages},kb={size_kb}")
-    );
-    Ok(PdfExportOutcome {
-        ok: true,
-        out_path: out_path_str.to_string(),
-        bbox,
-        pages,
-        total_pages,
-        size_kb,
-        doc_cache_hit: doc_hit,
-        missing_glyphs,
-        font_source,
-        degraded,
-        degraded_reasons,
-    })
+    finish_pdf(PdfSource {
+        path_str, out_path_str, doc: &doc, probe: &probe, xref_status: &xref_status,
+        doc_hit, font_source, degraded_reasons,
+    }, pdf_doc, pages, &pdf_layers)
 }
 
 /// Export a revision-diff redline vector PDF (drawing B + highlighted revcloud boxes).
@@ -2111,21 +2083,7 @@ pub fn export_diff_redline_pdf(
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: true,
-        ..Default::default()
-    });
-    let pdf_title = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("CAD Drawing")
-        .to_string();
-    pdf_doc.set_metadata(
-        krilla::metadata::Metadata::new()
-            .title(pdf_title)
-            .creator("maiyulao-cad".to_string())
-            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
-    );
+    let mut pdf_doc = new_pdf_document(path);
     let mut pdf_layers = Layers::new(false);
     let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,

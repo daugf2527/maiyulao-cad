@@ -1040,6 +1040,66 @@ pub struct AuditLayoutPrecomputed<'a> {
     pub scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
 }
 
+pub fn audit_all_layouts<'a>(
+    opts: AuditLayoutBuildOpts<'a>,
+    gap_tol: Option<f64>,
+    with_axes: bool,
+    json: bool,
+    bounds: impl Fn(&str) -> Result<Option<[f64; 4]>, CadError>,
+) -> Result<(crate::response_envelope::MultiLayoutAuditBody<'a, Value>, SceneSummarySignals, AuditComplianceMetrics), CadError> {
+    let names = crate::list_target_layouts_for_all_file(opts.file)?;
+    let mut body = crate::response_envelope::MultiLayoutAuditBody {
+        multi_layout: true,
+        active_layout: "all",
+        layout_count: names.len(),
+        domain: opts.domain,
+        total_dims: 0,
+        dim_anomalies_total: 0,
+        dim_anchor_anomalies_total: 0,
+        dim_chain_anomalies_total: 0,
+        layouts_data: Vec::with_capacity(names.len()),
+        native: None,
+    };
+    let mut metrics = AuditComplianceMetrics::default();
+    let mut signals = None;
+    for layout in &names {
+        let bbox_filter = bounds(layout)?;
+        let (res, health) = crate::health_annotate::audit_with_health(
+            opts.file, layout, opts.auto_rotate, bbox_filter, opts.layers, gap_tol,
+        )?;
+        body.total_dims += res.total_dims;
+        body.dim_anomalies_total += res.dim_anomalies.len();
+        body.dim_anchor_anomalies_total += res.dim_anchor_anomalies_total;
+        body.dim_chain_anomalies_total += res.dim_chain_anomalies_total;
+        let prepared = prepare_audit_layout(&res, &AuditLayoutBuildOpts { layout, bbox_filter, ..opts })?;
+        if json {
+            let (grid, summary) = resolve_audit_axis_grid(
+                with_axes, &prepared.domain_result, opts.file, layout, opts.auto_rotate, opts.pack,
+            )?;
+            let item = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                res: &res,
+                health: &health,
+                domain: opts.domain,
+                domain_payload: &prepared.domain_result.payload,
+                extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+                max_anomalies: opts.max_anomalies,
+                item_axis_grid: grid.as_deref(),
+                axis_grid_summary: summary,
+                native: None,
+                context: None,
+                line_faces: None,
+            });
+            body.layouts_data.push(
+                serde_json::to_value(AuditLayoutItemEnvelope { ok: true, body: item })
+                    .map_err(|e| CadError::runtime(format!("Failed serializing layout audit result: {e}")))?,
+            );
+        }
+        metrics.merge_from(&prepared.metrics);
+        signals.get_or_insert(prepared.signals);
+    }
+    Ok((body, signals.unwrap_or_else(|| SceneSummarySignals::from_file(opts.file)), metrics))
+}
+
 /// Compute vertical-domain audit enrichments, compliance metrics, and elicitation signals
 /// purely in typed Rust structs without intermediate `serde_json::Value` DOM construction.
 pub fn prepare_audit_layout(
@@ -3076,7 +3136,71 @@ pub struct MultiLayoutMeasureAggregator {
     pub linear_length_acc: f64,
 }
 
+impl MeasureFinalizeOpts<'_> {
+    pub fn finish(
+        &self,
+        active_layout: Option<&str>,
+        unit_name: Option<&str>,
+        region_bbox: Option<[f64; 4]>,
+        skip_block_enrichments: bool,
+    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+        finalize_measure_enrichments(&MeasureFinalizeOpts {
+            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
+        })
+    }
+}
+
+pub struct LayoutMeasureRequest<'a> {
+    pub file: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub layer_csv: Option<&'a str>,
+    pub min_area: f64,
+    pub include_vertices: bool,
+    pub limit: usize,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+    pub unit_from_context: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LayoutMeasurement {
+    Loops(ClosedLoopsResult),
+    Stats(StatsOutput),
+}
+
 impl MultiLayoutMeasureAggregator {
+    pub fn measure_layout(
+        &mut self,
+        req: &LayoutMeasureRequest<'_>,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<impl Serialize + use<>, CadError> {
+        let result = if self.is_loops_mode {
+            let mut res = extract_closed_loops_rs_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layers,
+                bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, None);
+            LayoutMeasurement::Loops(res)
+        } else {
+            let mut res = stats_impl_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, Some(res.total_linear_length));
+            LayoutMeasurement::Stats(res)
+        };
+        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
+    }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {
             is_loops_mode,

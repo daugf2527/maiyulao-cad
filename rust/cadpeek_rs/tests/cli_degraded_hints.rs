@@ -16,12 +16,13 @@ use cad_plugin_api::reason_codes::{classify, ReasonCode, ALL, REASON_CODES_VERSI
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// 6 个读动词（CLI 子命令名 = MCP 工具名去掉 cad_ 前缀）
 const VERBS: [&str; 6] = ["inspect", "query", "measure", "render", "audit", "diff"];
@@ -45,34 +46,10 @@ const LIVENESS: Duration = Duration::from_secs(120);
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量，CLI 与 MCP 子进程都经此创建
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录，作为 .maiyulao-context.toml 向上查找的边界，
-/// 避免系统临时目录的祖先目录里的规则包改写测试结果
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
 fn public_fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/public_dwgs")
         .join(rel)
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 /// 把文本中嵌入的临时目录绝对路径替换为 <tmp>（按 JSON 转义后的形式与原样各替换一次）
