@@ -322,6 +322,42 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
   );
 });
 
+test("offline npm rebuild can replace a running Linux vendor binary", {
+  skip: process.platform !== "linux" || !fs.existsSync("/bin/cat"),
+}, async () => {
+  const vendor = path.join(dir, "offline vendor");
+  const dest = path.join(vendor, "maiyulao-cad");
+  const install = source => execFileSync(process.execPath, [require.resolve("../npm/scripts/postinstall.js")], {
+    env: { ...process.env, MAIYULAO_CAD_SKIP_DOWNLOAD: "0", MAIYULAO_CAD_TARGET_PLATFORM: "linux",
+      MAIYULAO_CAD_TARGET_ARCH: "x64", MAIYULAO_CAD_BINARY_PATH: source, MAIYULAO_CAD_VENDOR_DIR: vendor },
+    stdio: "pipe",
+  });
+  install("/bin/cat");
+  const old = spawn(dest, [], { stdio: ["pipe", "pipe", "ignore"] });
+  const { once } = require("node:events");
+  const closed = once(old, "close");
+  try {
+    await once(old, "spawn");
+    const next = path.join(dir, "next version");
+    fs.writeFileSync(next, "#!/bin/sh\nprintf 'version two\\n'\n");
+    install(next);
+    assert.equal(execFileSync(dest, ["--version"], { encoding: "utf8" }), "version two\n");
+    const output = once(old.stdout, "data");
+    old.stdin.end("old binary still runs\n");
+    assert.equal(String((await output)[0]), "old binary still runs\n");
+    assert.deepEqual(await closed, [0, null]);
+    if (process.getuid() !== 0) {
+      fs.chmodSync(next, 0o000);
+      assert.throws(() => install(next), /EACCES/);
+      assert.equal(execFileSync(dest, ["--version"], { encoding: "utf8" }), "version two\n");
+    }
+    assert.deepEqual(fs.readdirSync(vendor), ["maiyulao-cad"]);
+  } finally {
+    old.kill();
+    await closed;
+  }
+});
+
 test("postinstall covers Win7 SHA-256 target and rejects tampered downloads fail-closed (#36, #40)", async () => {
   // 1. Verify Win7 target resolution and pinned SHA-256 coverage
   assert.equal(

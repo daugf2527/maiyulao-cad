@@ -401,9 +401,15 @@ async function runPostinstall() {
       process.exit(1);
     }
     fs.mkdirSync(vendorDir, { recursive: true });
-    fs.copyFileSync(preprovisioned, binDest);
-    if (platform !== "win32") {
-      fs.chmodSync(binDest, 0o755);
+    // Replace the directory entry, not the inode of a live POSIX MCP server.
+    const staging = fs.mkdtempSync(path.join(vendorDir, ".provision-"));
+    try {
+      const stagedBin = path.join(staging, spec.bin);
+      fs.copyFileSync(preprovisioned, stagedBin);
+      if (platform !== "win32") fs.chmodSync(stagedBin, 0o755);
+      fs.renameSync(stagedBin, binDest);
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
     }
     console.log(`[maiyulao-cad] Provisioned offline binary from MAIYULAO_CAD_BINARY_PATH -> ${binDest}`);
     return;
