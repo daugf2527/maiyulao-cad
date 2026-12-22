@@ -441,9 +441,66 @@ fn describe_entity_diff(
         return Some(format!("common[{}]", if diffs.is_empty() { "other".to_owned() } else { diffs.join(",") }));
     }
     if !writeback::same_entity_geometry(working, read, expected, actual) {
-        return Some("geometry/attributes".to_owned());
+        return Some(describe_geometry_diff(expected, actual));
     }
     None
+}
+
+fn describe_geometry_diff(expected: &EntityType, actual: &EntityType) -> String {
+    match (expected, actual) {
+        (EntityType::Text(x), EntityType::Text(y)) => {
+            let mut d = Vec::new();
+            if x.style != y.style {
+                d.push(format!("style({}->{})", x.style, y.style));
+            }
+            if x.value != y.value {
+                d.push("value".to_owned());
+            }
+            if x.horizontal_alignment != y.horizontal_alignment {
+                d.push("h_align".to_owned());
+            }
+            if x.vertical_alignment != y.vertical_alignment {
+                d.push("v_align".to_owned());
+            }
+            if x.alignment_point != y.alignment_point {
+                d.push("alignment_point".to_owned());
+            }
+            if x.generation_flags != y.generation_flags {
+                d.push("generation_flags".to_owned());
+            }
+            if (x.width_factor - y.width_factor).abs() > 1e-9 {
+                d.push("width_factor".to_owned());
+            }
+            if (x.oblique_angle - y.oblique_angle).abs() > 1e-9 {
+                d.push("oblique_angle".to_owned());
+            }
+            if !d.is_empty() {
+                return format!("text[{}]", d.join(","));
+            }
+        }
+        (EntityType::MText(x), EntityType::MText(y)) => {
+            let mut d = Vec::new();
+            if x.style != y.style {
+                d.push(format!("style({}->{})", x.style, y.style));
+            }
+            if x.value != y.value {
+                d.push("value".to_owned());
+            }
+            if (x.rectangle_width - y.rectangle_width).abs() > 1e-9 {
+                d.push("rectangle_width".to_owned());
+            }
+            if !d.is_empty() {
+                return format!("mtext[{}]", d.join(","));
+            }
+        }
+        (EntityType::AttributeDefinition(x), EntityType::AttributeDefinition(y))
+            if x.text_style != y.text_style =>
+        {
+            return format!("attdef[text_style({}->{})]", x.text_style, y.text_style);
+        }
+        _ => {}
+    }
+    "geometry/attributes".to_owned()
 }
 
 fn verify_touched_handles_readback(
@@ -1415,5 +1472,80 @@ mod tests {
         exp_thick.common.line_weight = acadrust::types::LineWeight::Value(50);
         assert!(describe_entity_diff(&w_doc, &r_r14, &EntityType::Line(exp_thick), &act_e)
             .is_some_and(|d| d.contains("line_weight")));
+    }
+
+    #[test]
+    fn text_entities_canonicalize_style_table_casing_on_dwg_roundtrip() {
+        for table_name in ["STANDARD", "standard"] {
+            let mut doc = CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1027;
+            if let Some(s) = doc.text_styles.get_mut("Standard") {
+                s.name = table_name.to_owned();
+            }
+            let td = tempfile::tempdir().unwrap();
+            let src = td.path().join("src.dwg");
+            let out = td.path().join("out.dwg");
+            acadrust::DwgWriter::write_to_file(&src, &doc).unwrap();
+            let (cached, _, ver) =
+                crate::doc_loader::load_versioned_doc(&src.to_string_lossy(), None).unwrap();
+            let req = json!({
+                "snapshot_version": ver.token(),
+                "allow_lossy": true,
+                "operations": [
+                    { "op": "add", "type": "text", "at": [10.0, 20.0], "value": "PROBE", "height": 3.0 },
+                    { "op": "add", "type": "mtext", "at": [10.0, 30.0], "value": "MPROBE", "height": 3.0, "width": 50.0 }
+                ],
+                "blocks": [
+                    {
+                        "name": "TAG_BLK",
+                        "entities": [
+                            { "type": "attdef", "tag": "NO", "at": [0.0, 0.0], "height": 2.5 }
+                        ]
+                    }
+                ]
+            });
+            let res = edit_extended_with_cached(
+                &src.to_string_lossy(),
+                &req,
+                &out.to_string_lossy(),
+                &ProtectSpec::default(),
+                Some((cached, ver)),
+            )
+            .unwrap();
+            assert_eq!(res["ok"], true, "table_name={table_name} res={res}");
+            let read_back = acadrust::DwgReader::from_file(&out).unwrap().read().unwrap();
+            let mut saw_text = false;
+            let mut saw_mtext = false;
+            let mut saw_attdef = false;
+            for e in read_back.entities() {
+                match e {
+                    EntityType::Text(t) => {
+                        assert_eq!(t.style, table_name);
+                        saw_text = true;
+                    }
+                    EntityType::MText(m) => {
+                        assert_eq!(m.style, table_name);
+                        saw_mtext = true;
+                    }
+                    EntityType::AttributeDefinition(a) => {
+                        assert_eq!(a.text_style, table_name);
+                        saw_attdef = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_text && saw_mtext && saw_attdef);
+        }
+    }
+
+    #[test]
+    fn describe_entity_diff_names_text_style_mismatch() {
+        let doc = CadDocument::new();
+        let mut a = acadrust::Text::with_value("X", acadrust::Vector3::ZERO);
+        a.style = "Standard".to_owned();
+        let mut b = a.clone();
+        b.style = "STANDARD".to_owned();
+        let diff = describe_entity_diff(&doc, &doc, &EntityType::Text(a), &EntityType::Text(b));
+        assert_eq!(diff.as_deref(), Some("text[style(Standard->STANDARD)]"));
     }
 }
