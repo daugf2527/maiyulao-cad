@@ -300,3 +300,130 @@ fn ocs_mirrored_bulge_polyline_exact_bbox() {
     let a1_pos = [0.0, -5.0, 10.0, 0.0];
     assert_bbox_close("+Z A1", handle_bbox(&qp, "A1"), a1_pos, 1e-9 * span(a1_pos));
 }
+
+/// 带 BLOCKS 段的合成图；ucs30 写入 $UCSXDIR = 30°，配合同向文字触发 UCS 旋转取景
+fn write_block_dxf(dir: &Path, name: &str, blocks: &[(&str, String)], ents: &str, ucs30: bool) -> PathBuf {
+    let ucs = if ucs30 {
+        "9\n$UCSXDIR\n10\n0.8660254037844387\n20\n0.5\n30\n0\n"
+    } else {
+        ""
+    };
+    let blocks: String = blocks
+        .iter()
+        .map(|(n, body)| {
+            format!("0\nBLOCK\n8\n0\n2\n{n}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{n}\n1\n\n{body}0\nENDBLK\n8\n0\n")
+        })
+        .collect();
+    let p = dir.join(name);
+    std::fs::write(
+        &p,
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n{ucs}0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{ents}{DXF_TAIL}"
+        ),
+    )
+    .expect("write synthetic block dxf");
+    p
+}
+
+fn dxf_line(handle: &str, a: [i64; 3], b: [i64; 3]) -> String {
+    format!(
+        "0\nLINE\n5\n{handle}\n8\n0\n10\n{}\n20\n{}\n30\n{}\n11\n{}\n21\n{}\n31\n{}\n",
+        a[0], a[1], a[2], b[0], b[1], b[2]
+    )
+}
+
+fn dxf_insert(handle: &str, block: &str, x: i64, y: i64, rot: i64) -> String {
+    format!("0\nINSERT\n5\n{handle}\n8\n0\n2\n{block}\n10\n{x}\n20\n{y}\n30\n0\n50\n{rot}\n")
+}
+
+/// inspect.bbox == render.bbox，返回该公共 bbox
+fn conserved_bbox(src: &Path) -> [f64; 4] {
+    let jpg = src.with_extension("jpg");
+    let ib = inspect_bbox4(&run_json(&["inspect", path_str(src), "--json"]));
+    let ren = run_json(&["render", path_str(src), "-o", path_str(&jpg), "--json"]);
+    let tag = format!("{}: inspect vs render", src.display());
+    assert_bbox_close(&tag, ib, bbox4(&ren["bbox"]), 1e-9 * span(ib));
+    ib
+}
+
+/// 位于 (500000, 200000) 附近的真实线段
+fn real_line() -> String {
+    dxf_line("A1", [500_000, 200_000, 0], [500_120, 200_080, 0])
+}
+
+/// INSERT 放置方式：(名称, 模型空间实体, 是否经外层块嵌套)
+fn placements() -> [(&'static str, String, bool); 4] {
+    [
+        ("origin", dxf_insert("B1", "BB", 0, 0, 0), false),
+        ("translated", dxf_insert("B1", "BB", 10, -20, 0), false),
+        ("rotated", dxf_insert("B1", "BB", 0, 0, 30), false),
+        ("nested", dxf_insert("B1", "OUTER", 7, 9, 15), true),
+    ]
+}
+
+fn placed_block_bbox(tmp: &Path, name: &str, body: String, ents: &str, nested: bool) -> ([f64; 4], PathBuf) {
+    let mut blocks = vec![("BB", body)];
+    if nested {
+        blocks.push(("OUTER", dxf_insert("B2", "BB", 3, 4, 30)));
+    }
+    let p = write_block_dxf(tmp, &format!("{name}.dxf"), &blocks, ents, false);
+    (conserved_bbox(&p), p)
+}
+
+/// 块内零点占位 LINE (0,0)-(0,0) 不参与 bbox 累加，但 query 仍列出该实体；
+/// 非原点零长度线与一端在原点的正常线段照常计入
+#[test]
+fn block_degenerate_origin_line_does_not_pull_bbox() {
+    let tmp = hermetic_tempdir();
+    for (name, ents, nested) in placements() {
+        let bbox_with = |tag: &str, extra: String| {
+            placed_block_bbox(tmp.path(), &format!("{name}_{tag}"), real_line() + &extra, &ents, nested)
+        };
+        let (want, _) = bbox_with("ctrl", String::new());
+        assert!(want[0] > 100_000.0, "{name}: control bbox must stay far from origin: {want:?}");
+
+        let (got, src) = bbox_with("degen", dxf_line("A2", [0; 3], [0; 3]));
+        assert_bbox_close(name, got, want, 1e-9 * span(want));
+        let q = run_json(&["query", path_str(&src), "--limit", "0", "--json"]);
+        handle_bbox(&q, "A2");
+
+        let far = [500_300, 200_000, 0];
+        let (point_line, _) = bbox_with("far_point", dxf_line("A2", far, far));
+        assert!(span(point_line) > span(want) + 1.0, "{name}: off-origin zero-length LINE dropped");
+        let (from_origin, _) = bbox_with("from_origin", dxf_line("A2", [0; 3], [500_000, 200_000, 0]));
+        assert!(span(from_origin) > 100_000.0, "{name}: LINE starting at origin dropped");
+    }
+}
+
+/// UCS 旋转取景下，顶层零点占位 LINE 同样不参与 bbox 累加。近原点图直接看 bbox；远离原点的图中
+/// 孤立的零点框会被 smart bbox 当离群值剔除，污染只体现在 extents_bbox 与 bbox_outliers_excluded
+#[test]
+fn top_level_degenerate_origin_line_is_filtered_under_rotated_ucs() {
+    let tmp = hermetic_tempdir();
+    for (x0, y0) in [(60, 40), (500_000, 200_000)] {
+        let mut ents = String::new();
+        for i in 0..4 {
+            let x = x0 + i * 10;
+            ents += &dxf_line(&format!("A{i}"), [x, y0, 0], [x + 5, y0 + 40, 0]);
+            ents += &format!(
+                "0\nTEXT\n5\nC{i}\n8\n0\n10\n{}\n20\n{y0}\n30\n0\n40\n2.5\n1\nT{i}\n50\n30\n",
+                x0 + i * 12
+            );
+        }
+        let framing = |name: &str, ents: &str| {
+            let src = write_block_dxf(tmp.path(), &format!("{name}_{x0}.dxf"), &[], ents, true);
+            conserved_bbox(&src);
+            let ins = run_json(&["inspect", path_str(&src), "--json"])["inspect"].take();
+            assert_eq!(ins["ucs_deg"].as_f64(), Some(30.0), "fixture must trigger UCS rotation");
+            let keys = ["bbox", "extents_bbox", "bbox_outliers_excluded"];
+            (keys.map(|k| ins[k].clone()), src)
+        };
+        let (want, _) = framing("ucs_ctrl", &ents);
+        ents += &dxf_line("AF", [0; 3], [0; 3]);
+        let (got, src) = framing("ucs_degen", &ents);
+        assert_eq!(got, want, "origin placeholder leaked into UCS framing at ({x0}, {y0})");
+        let q = run_json(&["query", path_str(&src), "--limit", "0", "--json"]);
+        handle_bbox(&q, "AF");
+    }
+}

@@ -6,6 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 - CLI `inspect --json` no longer repeats `elicitation` / `context_applied` at the top level; both appear only under `.inspect`, matching the MCP `cad_inspect` and PyO3 response roots (#273). Callers that read the top-level copies should read `.inspect.elicitation` / `.inspect.context_applied` instead.
 - Font fallback no longer spawns `fc-match`: when no well-known CJK font path exists, the renderer scans the user and system font directories in-process (bounded per root, symlink-cycle safe) and accepts a font by glyph coverage, so minimal containers without fontconfig still find installed CJK fonts (#269). Fonts installed only in custom fontconfig `<dir>` locations are no longer discovered; point `MAIYULAO_CAD_FONT` at them.
+- A placeholder `LINE (0,0)-(0,0)` inside a block definition, or at the top level of a drawing framed under a rotated UCS, no longer pulls `inspect` / `render` bounding boxes back to the origin (#275). `query` still lists the entity.
 
 ## [12.0.0] - 2026-12-21
 

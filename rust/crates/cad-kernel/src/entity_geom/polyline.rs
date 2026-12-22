@@ -56,6 +56,26 @@ pub fn ocs_plane_matrix(world: &Mat4, normal: Vector3, elevation: f64) -> Option
     )
 }
 
+/// Largest coordinate magnitude (drawing units) still treated as the exact origin by
+/// [`is_degenerate_origin_line`].
+const ORIGIN_PLACEHOLDER_EPS: f64 = 1e-12;
+
+/// Whether `ln` is a `(0,0)-(0,0)` placeholder that must not contribute to framing bboxes.
+///
+/// Judged on the entity's own coordinates, before `world`, so placement by an `INSERT` or a
+/// rotated UCS cannot disguise it. `world` only decides whether Z matters: a vertical `LINE`
+/// at the origin is a point in plan view but a real segment under a tilted `INSERT`.
+///
+/// Framing only: extraction and `query` keep reporting the entity.
+pub fn is_degenerate_origin_line(ln: &Line, world: &Mat4) -> bool {
+    let spans_origin_only = |a: f64, b: f64| {
+        a.min(b).abs() < ORIGIN_PLACEHOLDER_EPS && a.max(b).abs() < ORIGIN_PLACEHOLDER_EPS
+    };
+    spans_origin_only(ln.start.x, ln.end.x)
+        && spans_origin_only(ln.start.y, ln.end.y)
+        && (!world.projects_z() || spans_origin_only(ln.start.z, ln.end.z))
+}
+
 /// Extract canonical 2D projected `LINE` geometry under `world`.
 ///
 /// Computes edge length and rotation from the linear transform of `end - start` so large
@@ -255,6 +275,28 @@ mod tests {
 
         let bad = Line::from_coords(f64::NAN, 0.0, 0.0, 1.0, 1.0, 0.0);
         assert!(extract_line(&bad, &Mat4::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn degenerate_origin_line_is_judged_before_world_transform() {
+        let line = |a: [f64; 3], b: [f64; 3]| Line::from_coords(a[0], a[1], a[2], b[0], b[1], b[2]);
+        let zero = [0.0; 3];
+        let far = [5e5, 2e5, 0.0];
+        let placed = Mat4::translation(10.0, -20.0, 0.0);
+        let tilted = Mat4::from_ocs_arbitrary_axis(Vector3::new(1.0, 0.0, 0.0));
+        for world in [Mat4::IDENTITY, placed, tilted] {
+            assert!(is_degenerate_origin_line(&line(zero, zero), &world));
+            assert!(!is_degenerate_origin_line(&line(far, far), &world));
+            assert!(!is_degenerate_origin_line(&line(zero, far), &world));
+            assert!(!is_degenerate_origin_line(&line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), &world));
+        }
+        // Lands on the world origin, but is not an origin placeholder in its own coordinates.
+        let on_origin = line([-10.0, 20.0, 0.0], [-10.0, 20.0, 0.0]);
+        assert!(!is_degenerate_origin_line(&on_origin, &placed));
+
+        let vertical = line(zero, [0.0, 0.0, 100.0]);
+        assert!(is_degenerate_origin_line(&vertical, &placed));
+        assert!(!is_degenerate_origin_line(&vertical, &tilted));
     }
 
     #[test]

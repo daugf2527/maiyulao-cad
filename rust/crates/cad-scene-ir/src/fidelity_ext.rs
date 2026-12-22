@@ -992,7 +992,7 @@ pub fn collect_mesh_wireframe_edges_capped(
 }
 
 pub fn mesh_projection_uses_z(world: &Mat4) -> bool {
-    world.0[2] != 0.0 || world.0[6] != 0.0
+    world.projects_z()
 }
 
 /// Keep the historical local deduplication for planar transforms.

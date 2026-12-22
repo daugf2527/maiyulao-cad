@@ -228,6 +228,12 @@ impl Mat4 {
         (m[0] * x + m[1] * y + m[3], m[4] * x + m[5] * y + m[7])
     }
 
+    /// Whether local Z contributes to the projected XY plane (tilted OCS / 3D rotation).
+    #[inline]
+    pub fn projects_z(&self) -> bool {
+        self.0[2] != 0.0 || self.0[6] != 0.0
+    }
+
     /// Transform an entity-local OCS point `(x, y, elevation)` with extrusion `normal` through `self`.
     #[inline]
     pub fn apply_ocs_xy(&self, normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
