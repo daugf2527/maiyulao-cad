@@ -233,6 +233,7 @@ fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>) {
     emitter.canvas.pixmap.fill(bg);
     emitter.canvas.drawn = 0;
     emitter.canvas.text_drawn = 0;
+    emitter.canvas.text_greeked = 0;
     if let Some((ref mut grid, _, _)) = emitter.canvas.label_occ {
         grid.fill(0);
     }
@@ -922,8 +923,32 @@ impl<'a> VelloDriver<'a> {
                 h_abs,
                 pt.width_factor,
             ) {
-                if (h_abs * emitter.canvas.proj.px_scale()) < f64::from(emitter.canvas.min_text_px_h)
-                {
+                let em_px = (h_abs
+                    * emitter.canvas.proj.px_scale()
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                if em_px < emitter.canvas.min_text_px_h {
+                    let placement = crate::render::TextPlacement::from_rich(pt);
+                    if let Some((p0, p1, bar_w_px, alpha)) =
+                        crate::render::compute_text_greeking_bar(
+                            &placement,
+                            total_w,
+                            emitter.canvas.proj.px_scale(),
+                        )
+                    {
+                        self.stroke_world_pts(
+                            emitter,
+                            &[p0, p1],
+                            false,
+                            &VelloStrokeOpts {
+                                rgb,
+                                alpha,
+                                width: f64::from(bar_w_px),
+                                dash: None,
+                                force_butt_cap: true,
+                            },
+                        );
+                        emitter.canvas.text_greeked += 1;
+                    }
                     return;
                 }
                 let [wx, wy] = pt.anchor_world;
@@ -972,6 +997,41 @@ impl<'a> VelloDriver<'a> {
                 }
                 return;
             }
+        }
+        let em_px = (h_abs
+            * emitter.canvas.proj.px_scale()
+            * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        if em_px < emitter.canvas.min_text_px_h {
+            if let Some(font) = emitter.canvas.font {
+                let est_w = h_abs
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT
+                    * f64::from(crate::rich_ir::text_layout::horizontal_scale(pt.width_factor))
+                    * pt.text
+                        .chars()
+                        .map(|ch| font.advance_width(ch, 1.0) as f64)
+                        .sum::<f64>();
+                let placement = crate::render::TextPlacement::from_rich(pt);
+                if let Some((p0, p1, bar_w_px, alpha)) = crate::render::compute_text_greeking_bar(
+                    &placement,
+                    est_w,
+                    emitter.canvas.proj.px_scale(),
+                ) {
+                    self.stroke_world_pts(
+                        emitter,
+                        &[p0, p1],
+                        false,
+                        &VelloStrokeOpts {
+                            rgb,
+                            alpha,
+                            width: f64::from(bar_w_px),
+                            dash: None,
+                            force_butt_cap: true,
+                        },
+                    );
+                    emitter.canvas.text_greeked += 1;
+                }
+            }
+            return;
         }
         self.pending_ttf.push(PendingTtfText {
             data: pt,

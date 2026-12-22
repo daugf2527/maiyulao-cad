@@ -1590,6 +1590,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) scratch_mask: Option<Mask>,
     pub(crate) drawn: usize,
     pub(crate) text_drawn: usize,
+    pub(crate) text_greeked: usize,
 }
 
 const MAX_RASTER_CLIP_MASK_SLOTS: usize = 8;
@@ -2174,6 +2175,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
+            let est_w = height_world.abs()
+                * crate::rich_ir::text_layout::EM_PER_HEIGHT
+                * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
+                * text
+                    .chars()
+                    .map(|ch| font.advance_width(ch, 1.0) as f64)
+                    .sum::<f64>();
+            self.emit_text_greeking_bar(placement, est_w, rgb, clip_mask);
             return;
         }
         let max_h = self.max_text_px_h;
@@ -2452,6 +2461,37 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
+    fn emit_text_greeking_bar(
+        &mut self,
+        placement: &TextPlacement<'_>,
+        total_w_world: f64,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
+    ) {
+        let Some((p0, p1, bar_w_px, alpha)) =
+            compute_text_greeking_bar(placement, total_w_world, self.proj.px_scale())
+        else {
+            return;
+        };
+        let style = StrokeStyle {
+            rgb,
+            alpha,
+            width: bar_w_px,
+            dash: None,
+            force_butt_cap: true,
+        };
+        self.drawn += stroke_projected_styled(
+            &mut self.pixmap,
+            self.proj,
+            &[p0, p1],
+            false,
+            &style,
+            None,
+            clip_mask,
+        );
+        self.text_greeked += 1;
+    }
+
     pub(crate) fn draw_text_with_shx(
         &mut self,
         placement: &TextPlacement<'_>,
@@ -2486,7 +2526,11 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 h_abs,
                 width_factor,
             ) {
-                if (h_abs * self.proj.px_scale()) < (self.min_text_px_h as f64) {
+                let em_px = (h_abs
+                    * self.proj.px_scale()
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                if em_px < self.min_text_px_h {
+                    self.emit_text_greeking_bar(placement, total_w, rgb, clip_mask);
                     return;
                 }
                 let dx = -total_w * (align_x as f64);
@@ -2807,6 +2851,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 scratch_mask: None,
                 drawn: 0,
                 text_drawn: 0,
+                text_greeked: 0,
             },
             clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
             slots: MAX_RASTER_CLIP_MASK_SLOTS,
@@ -3109,6 +3154,42 @@ pub struct PixelMapping {
     pub pixel_basis: [[f64; 2]; 2],
 }
 
+/// Shared analytical text-greeking bar for sub-legibility text runs across raster & Vello backends.
+/// Returns `Some((world_p0, world_p1, bar_width_px, alpha))` conserving glyph ink energy.
+pub(crate) fn compute_text_greeking_bar(
+    placement: &TextPlacement<'_>,
+    total_w_world: f64,
+    px_scale: f64,
+) -> Option<([f64; 2], [f64; 2], f32, u8)> {
+    // Average sans/SHX glyph ink fill fraction over `(advance x cap_height)`.
+    const AVG_GLYPH_INK_DENSITY: f64 = 0.45;
+    let h_abs = placement.height_world.abs();
+    if !(h_abs.is_finite() && total_w_world.is_finite() && px_scale.is_finite() && px_scale > 0.0) {
+        return None;
+    }
+    let cap_px = h_abs * px_scale;
+    if cap_px < 0.15 {
+        return None;
+    }
+    let w_px = total_w_world * px_scale;
+    if w_px < 1.0 {
+        return None;
+    }
+    let bar_w_px = cap_px.clamp(0.55, 1.5) as f32;
+    let area_ratio = (cap_px / f64::from(bar_w_px)).min(1.0);
+    let alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
+        .round()
+        .clamp(16.0, 140.0) as u8;
+    let dx = -total_w_world * f64::from(placement.align_x);
+    let y_mid = h_abs * (0.5 - f64::from(placement.align_y));
+    let (sr, cr) = placement.rot_rad.sin_cos();
+    let [wx, wy] = placement.anchor_world;
+    let p0 = [wx + dx * cr - y_mid * sr, wy + dx * sr + y_mid * cr];
+    let x1 = dx + total_w_world;
+    let p1 = [wx + x1 * cr - y_mid * sr, wy + x1 * sr + y_mid * cr];
+    Some((p0, p1, bar_w_px, alpha))
+}
+
 #[derive(Serialize)]
 pub struct RenderOutcome {
     pub ok: bool,
@@ -3124,6 +3205,8 @@ pub struct RenderOutcome {
     pub visible_entities: usize,
     pub drawn_primitives: usize,
     pub text_drawn: usize,
+    #[serde(default)]
+    pub text_greeked: usize,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<String>,
     pub recommend_fallback: bool,
@@ -3872,6 +3955,7 @@ pub fn render_scene(
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
     let drawn_primitives = emitter.canvas.drawn;
     let text_drawn = emitter.canvas.text_drawn;
+    let text_greeked = emitter.canvas.text_greeked;
     drop(emitter);
     drop(glyph_cache);
     let out_bb = crate::round_bbox4_like_inspect([
@@ -3928,6 +4012,7 @@ pub fn render_scene(
         visible_entities: prepared.visible_entities,
         drawn_primitives,
         text_drawn,
+        text_greeked,
         unsupported_count: ir.unsupported_count,
         unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
@@ -4524,5 +4609,37 @@ mod tests {
             .count();
         assert!(filled >= 1, "expected FilledContours for wide bulged LwPolyline");
         assert_eq!(stroked, 0, "expected no redundant round-capped centerline stroke");
+    }
+
+    #[test]
+    fn text_greeking_bar_conserves_energy_and_respects_bounds() {
+        let mk = |h: f64| TextPlacement {
+            text: "NOTE",
+            anchor_world: [10.0, 20.0],
+            height_world: h,
+            rot_rad: 0.0,
+            width_factor: 1.0,
+            align_x: 0.0,
+            align_y: 0.0,
+            underlined: false,
+            primary_font: "",
+            big_font: "",
+        };
+        // Below 0.15 px cap height -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
+        // Sub-1px total width -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.50), 0.8, 1.0).is_none());
+        // Legible-silhouette sub-glyph run (0.5 px tall, 20 px wide) -> soft alpha bar.
+        let (p0, p1, bar_w, alpha) =
+            compute_text_greeking_bar(&mk(0.50), 20.0, 1.0).expect("greeking bar expected");
+        assert!((p0[0] - 10.0).abs() < 1e-6 && (p1[0] - 30.0).abs() < 1e-6);
+        assert!((p0[1] - 20.25).abs() < 1e-6 && (p1[1] - 20.25).abs() < 1e-6);
+        assert!((bar_w - 0.55).abs() < 1e-4);
+        assert!(alpha > 60 && alpha < 140, "unexpected alpha={alpha}");
+        // Taller 1.1 px run just under min_text_px_h=1.5 -> darker than 0.5 px run.
+        let (_, _, bar_w2, alpha2) =
+            compute_text_greeking_bar(&mk(1.10), 20.0, 1.0).expect("greeking bar expected");
+        assert!((bar_w2 - 1.10).abs() < 1e-4);
+        assert!(alpha2 >= alpha, "taller greeked run must not be fainter than shorter run");
     }
 }
