@@ -18,15 +18,15 @@ use crate::command_dispatch::{
     TileRenderRequest,
 };
 use crate::domains::{aec, locate_items_with_grid, AxisGridSummary};
-use crate::elicitation_eval::{self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals};
+use crate::elicitation_eval::{self, ContextEnvelope, EnvelopeFinalizeOpts};
 use crate::error_classify::{CadError, CadErrorCode};
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::native_enablers_bridge::{AuditComplianceMetrics, AuditNativeOpts};
+use crate::native_enablers_bridge::AuditNativeOpts;
 use crate::project_audit;
 use crate::render::resolve_raster_out_path;
 use crate::response_envelope::{
-    to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
-    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra, MultiLayoutAuditBody,
+    to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts,
+    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra,
     QueryPageBody, RenderLabelsExtra, ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::rule_pack_ctx;
@@ -2379,6 +2379,11 @@ fn measure_with_context(
         policy::validate_mcp_output_path(dir, OutputTargetKind::Directory, &[file], config)?;
     }
 
+    let finalize = MeasureFinalizeOpts {
+        file, active_layout: Some("all"), unit_name: None, region_bbox: None,
+        skip_block_enrichments: false, unit_from_context,
+        source_file: source_file.as_deref(), pack: &pack, save_context,
+    };
     if symbols {
         let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
         let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, !no_rotate, true)?;
@@ -2394,19 +2399,7 @@ fn measure_with_context(
                 pack: &pack,
             },
         )?;
-        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: Some(body.active_layout.as_str()),
-                unit_name: None,
-                region_bbox: bounds_arr,
-                skip_block_enrichments: true,
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bounds_arr, true)?;
         let doc_id = crate::request_doc_id_or_derive(file);
         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
         return serde_json::to_value(&env).map_err(|e| {
@@ -2430,19 +2423,7 @@ fn measure_with_context(
                 pack: &pack,
             },
         )?;
-        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: Some(body.active_layout.as_str()),
-                unit_name: None,
-                region_bbox: bounds_arr,
-                skip_block_enrichments: true,
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bounds_arr, true)?;
         let doc_id = crate::request_doc_id_or_derive(file);
         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
         return serde_json::to_value(&env).map_err(|e| {
@@ -2475,19 +2456,7 @@ fn measure_with_context(
             .and_then(|u| u.get("name"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: active_lay.as_deref(),
-                unit_name: unit_name.as_deref(),
-                region_bbox: bounds_arr,
-                skip_block_enrichments: mode == "lengths",
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (native, envelope) = finalize.finish(active_lay.as_deref(), unit_name.as_deref(), bounds_arr, mode == "lengths")?;
         let doc_id = crate::request_doc_id_or_derive(file);
         return serde_json::to_value(
             &TypedAgentEnvelope::with_doc_id(
@@ -2526,19 +2495,7 @@ fn measure_with_context(
                     )
                 },
             )?;
-            let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                &MeasureFinalizeOpts {
-                    file,
-                    active_layout: Some("all"),
-                    unit_name: None,
-                    region_bbox: None,
-                    skip_block_enrichments: false,
-                    unit_from_context,
-                    source_file: source_file.as_deref(),
-                    pack: &pack,
-                    save_context,
-                },
-            )?;
+            let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
             let doc_id = crate::request_doc_id_or_derive(file);
             return serde_json::to_value(
                 &TypedAgentEnvelope::with_doc_id(
@@ -2558,75 +2515,20 @@ fn measure_with_context(
 
         let mut layouts_data = Vec::with_capacity(layout_names.len());
         let mut agg = command_dispatch::MultiLayoutMeasureAggregator::new(loops);
+        let request = command_dispatch::LayoutMeasureRequest {
+            file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
+            min_area, include_vertices, limit, unit: eff_unit, scale: eff_scale,
+            include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+        };
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-            if loops {
-                let bb_arr = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let mut res = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
-                    file,
-                    lay,
-                    !no_rotate,
-                    &layers,
-                    bb_arr,
-                    min_area,
-                    include_vertices,
-                    limit,
-                    eff_unit,
-                    eff_scale,
-                    include_nonplot_layers,
-                    gap_tol,
-                    include_occluded,
-                )?;
-                command_dispatch::apply_measure_context_verified_to_loops(
-                    &mut res,
-                    unit_from_context,
-                );
-                agg.push_layout(lay, res.total_net_area, None);
-                layouts_data.push(
-                    serde_json::to_value(&TypedAgentEnvelope::hints_only(&res, EmptyExtra))
-                        .map_err(|e| {
-                            CadError::runtime(format!("Failed serializing layout loops: {e}"))
-                        })?,
-                );
-            } else {
-                let mut res = crate::stats_impl_with_all_opts(
-                    file,
-                    lay,
-                    !no_rotate,
-                    layer_csv.as_deref(),
-                    bbox,
-                    eff_unit,
-                    eff_scale,
-                    include_nonplot_layers,
-                    gap_tol,
-                    include_occluded,
-                )?;
-                command_dispatch::apply_measure_context_verified_to_stats(
-                    &mut res,
-                    unit_from_context,
-                );
-                agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
-                layouts_data.push(
-                    serde_json::to_value(&TypedAgentEnvelope::hints_only(&res, EmptyExtra))
-                        .map_err(|e| {
-                            CadError::runtime(format!("Failed serializing layout stats: {e}"))
-                        })?,
-                );
-            }
+            let result = agg.measure_layout(&request, lay, bbox)?;
+            layouts_data.push(serde_json::to_value(result).map_err(|e| {
+                let kind = if loops { "loops" } else { "stats" };
+                CadError::runtime(format!("Failed serializing layout {kind}: {e}"))
+            })?);
         }
-        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: Some("all"),
-                unit_name: None,
-                region_bbox: None,
-                skip_block_enrichments: false,
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
         let doc_id = crate::request_doc_id_or_derive(file);
         let body = agg
             .into_body(layouts_data)
@@ -2659,19 +2561,7 @@ fn measure_with_context(
             include_occluded,
         })?;
         command_dispatch::apply_measure_context_verified_to_loops(&mut res, unit_from_context);
-        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: Some(&res.active_layout),
-                unit_name: Some(&res.units.name),
-                region_bbox: bb_arr,
-                skip_block_enrichments: false,
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
         let faces = build_measure_faces_extra(
             args,
             file,
@@ -2708,19 +2598,7 @@ fn measure_with_context(
             limit,
         )?;
         let res = page.instances()?;
-        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-            &MeasureFinalizeOpts {
-                file,
-                active_layout: Some(&res.active_layout),
-                unit_name: Some(&res.units.name),
-                region_bbox: bb_arr,
-                skip_block_enrichments: false,
-                unit_from_context,
-                source_file: source_file.as_deref(),
-                pack: &pack,
-                save_context,
-            },
-        )?;
+        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
         let doc_id = crate::request_doc_id_or_derive(file);
         let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
             .with_measure_meta(
@@ -2753,19 +2631,7 @@ fn measure_with_context(
         include_occluded,
     })?;
     command_dispatch::apply_measure_context_verified_to_stats(&mut res, unit_from_context);
-    let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-        &MeasureFinalizeOpts {
-            file,
-            active_layout: Some(&res.active_layout),
-            unit_name: Some(&res.units.name),
-            region_bbox: bb_arr,
-            skip_block_enrichments: false,
-            unit_from_context,
-            source_file: source_file.as_deref(),
-            pack: &pack,
-            save_context,
-        },
-    )?;
+    let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
     let faces = build_measure_faces_extra(
         args,
         file,
@@ -3414,68 +3280,15 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
         };
 
         if layout.eq_ignore_ascii_case("all") {
-            let layout_names = list_target_layouts_for_all_file(file)?;
-            let mut layouts_data = Vec::with_capacity(layout_names.len());
-            let mut total_dims = 0usize;
-            let mut total_anomalies = 0usize;
-            let mut total_anchor_anomalies = 0usize;
-            let mut total_chain_anomalies = 0usize;
-            let mut agg_metrics = AuditComplianceMetrics::default();
-            let mut primary_signals: Option<SceneSummarySignals> = None;
-            for lay in &layout_names {
-                let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let (res, health) =
-                    audit_with_health(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
-                total_dims += res.total_dims;
-                total_anomalies += res.dim_anomalies.len();
-                total_anchor_anomalies += res.dim_anchor_anomalies_total;
-                total_chain_anomalies += res.dim_chain_anomalies_total;
-                let prepared = command_dispatch::prepare_audit_layout(
-                    &res,
-                    &AuditLayoutBuildOpts {
-                        file,
-                        layout: lay,
-                        auto_rotate: !no_rotate,
-                        domain,
-                        bbox_filter,
-                        layers: &layers,
-                        max_anomalies: Some(max_anomalies),
-                        pack: &pack,
-                    },
-                )?;
-                let (item_grid, axis_summary) = command_dispatch::resolve_audit_axis_grid(
-                    with_axes,
-                    &prepared.domain_result,
-                    file,
-                    lay,
-                    !no_rotate,
-                    &pack,
-                )?;
-                let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
-                    res: &res,
-                    health: &health,
-                    domain,
-                    domain_payload: &prepared.domain_result.payload,
-                    extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
-                    max_anomalies: Some(max_anomalies),
-                    item_axis_grid: item_grid.as_deref(),
-                    axis_grid_summary: axis_summary,
-                    native: None,
-                    context: None,
-                    line_faces: None,
-                });
-                let layout_val = serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
-                    .map_err(|e| {
-                        CadError::runtime(format!("Failed serializing layout audit result: {e}"))
-                    })?;
-                agg_metrics.merge_from(&prepared.metrics);
-                if primary_signals.is_none() {
-                    primary_signals = Some(prepared.signals);
-                }
-                layouts_data.push(layout_val);
-            }
-            let signals = primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(file));
+            let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+                AuditLayoutBuildOpts {
+                    file, layout, auto_rotate: !no_rotate, domain, bbox_filter: None,
+                    layers: &layers, max_anomalies: Some(max_anomalies), pack: &pack,
+                },
+                gap_tol, with_axes, true,
+                |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+            )?;
             let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
                 file,
                 &signals,
@@ -3485,18 +3298,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, CadError> {
                 true,
             )?;
             let doc_id = crate::request_doc_id_or_derive(file);
-            let multi_body = MultiLayoutAuditBody {
-                multi_layout: true,
-                active_layout: "all",
-                layout_count: layouts_data.len(),
-                domain,
-                total_dims,
-                dim_anomalies_total: total_anomalies,
-                dim_anchor_anomalies_total: total_anchor_anomalies,
-                dim_chain_anomalies_total: total_chain_anomalies,
-                layouts_data,
-                native: Some(&native),
-            };
+            multi_body.native = Some(&native);
             let env = ResponseEnvelope::with_context(
                 doc_id,
                 multi_body,
