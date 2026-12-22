@@ -310,14 +310,27 @@ pub fn walk_entity_cap() -> usize {
     }
 }
 
-fn is_single_child_leaf_insert(doc: &CadDocument, e: &EntityType) -> bool {
+/// Maximum cumulative flat single-leaf `MINSERT` instances exempted from the file-size
+/// amplification ratio check (4 full `MAX_MINSERT_DIM x MAX_MINSERT_DIM` grids = 160,000),
+/// covering legitimate multi-grid `array_page` fixtures while still blocking multi-dozen
+/// `MINSERT` bombs (e.g. 49 x `200x200` = 1.96M entities from a 3.2 KiB DXF).
+const MAX_EXEMPT_FLAT_GRID_ENTITIES: u64 =
+    4 * (cad_kernel::MAX_MINSERT_DIM as u64) * (cad_kernel::MAX_MINSERT_DIM as u64);
+
+fn is_lightweight_single_leaf_insert(doc: &CadDocument, e: &EntityType) -> bool {
     cad_kernel::as_insert(e)
         .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
         .is_some_and(|target| {
             target.entity_handles.len() == 1
-                && doc
-                    .get_entity(target.entity_handles[0])
-                    .is_some_and(|ce| !cad_kernel::is_insert(ce))
+                && doc.get_entity(target.entity_handles[0]).is_some_and(|ce| {
+                    matches!(
+                        ce,
+                        EntityType::Line(_)
+                            | EntityType::Point(_)
+                            | EntityType::Circle(_)
+                            | EntityType::Arc(_)
+                    )
+                })
         })
 }
 
@@ -463,6 +476,7 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
     let mut model_all_single_child_inserts = true;
     let mut clamped_total: usize = 0;
     let mut amplification_total: u64 = 0;
+    let mut exempt_flat_grid: u64 = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         let is_model = up.starts_with("*MODEL_SPACE");
@@ -477,12 +491,15 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
                 let (c, cl, _) = est.entity_cost(e, 0);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
-                let single_child_grid = is_single_child_leaf_insert(doc, e);
-                amplification_total = amplification_total.saturating_add(if single_child_grid {
-                    1
+                let single_child_grid = is_lightweight_single_leaf_insert(doc, e);
+                if single_child_grid
+                    && exempt_flat_grid.saturating_add(c) <= MAX_EXEMPT_FLAT_GRID_ENTITIES
+                {
+                    exempt_flat_grid = exempt_flat_grid.saturating_add(c);
+                    amplification_total = amplification_total.saturating_add(1);
                 } else {
-                    c
-                });
+                    amplification_total = amplification_total.saturating_add(c);
+                }
                 if is_model {
                     model_has_entities = true;
                     model_total = model_total.saturating_add(c);
@@ -493,7 +510,10 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
             }
         }
     }
-    let non_pageable_model = if model_has_entities && model_all_single_child_inserts {
+    let non_pageable_model = if model_has_entities
+        && model_all_single_child_inserts
+        && model_total <= MAX_EXEMPT_FLAT_GRID_ENTITIES
+    {
         0
     } else {
         model_total
@@ -3029,5 +3049,41 @@ mod tests {
         assert_eq!(check_expansion_budget_for_file(40_000, Some(512)).unwrap(), 40_000);
         assert_eq!(check_expansion_budget_for_file(80_000, Some(512)).unwrap(), 80_000);
         assert!(check_expansion_budget_for_file(98_303, Some(1_701)).is_err());
+    }
+
+    #[test]
+    fn multi_minsert_bomb_and_heavy_leaf_block_cannot_bypass_amplification_or_memory_guard() {
+        // 49 top-level 200x200 MINSERTs of a 1-line block (~1.96M entities from ~3.2 KiB DXF).
+        let mut inserts = String::new();
+        for i in 0..49usize {
+            inserts.push_str(&format!(
+                "0\nINSERT\n8\n0\n2\nL1\n10\n{i}\n20\n0\n70\n200\n71\n200\n44\n1\n45\n1\n"
+            ));
+        }
+        let dxf = format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nL1\n70\n0\n10\n0\n20\n0\n\
+             0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDBLK\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n{inserts}0\nENDSEC\n0\nEOF\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("minsert49.dxf");
+        fs::write(&p, &dxf).unwrap();
+        let (doc, _) = acadrust::DxfReader::from_file(&p).map(|r| (r.read().unwrap(), ())).unwrap();
+        let (total, non_pageable, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        assert!(total > 1_900_000, "unexpected total={total}");
+        assert!(non_pageable > 1_900_000, "memory admission bypassed: non_pageable={non_pageable}");
+        assert!(amp > 1_700_000, "amplification bypassed: amp={amp}");
+        let err = load_cad_doc(&p).err().expect("49-MINSERT bomb must be rejected");
+        assert!(err.contains("ExpansionBudgetExceeded"), "unexpected error: {err}");
+
+        // Heavy leaf entity (Spline) inside a single-child block must never qualify for exemption.
+        let mut sdoc = CadDocument::new();
+        let mut br = acadrust::tables::BlockRecord::new("SP");
+        let sh = sdoc.add_entity(EntityType::Spline(acadrust::entities::Spline::new())).unwrap();
+        br.entity_handles.push(sh);
+        sdoc.block_records.add(br).unwrap();
+        let ih = sdoc.add_entity(EntityType::Insert(acadrust::entities::Insert::new("SP", acadrust::types::Vector3::ZERO))).unwrap();
+        assert!(!is_lightweight_single_leaf_insert(&sdoc, sdoc.get_entity(ih).unwrap()));
     }
 }
