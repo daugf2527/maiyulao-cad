@@ -52,7 +52,7 @@ T5 的 quick 模式通过 5/5 解析算例，最大相对误差 3.12e-12。公�
 
 - **样条断点渲染修复**：旧渲染路径 `rich_ir/normalize.rs`（`EntityType::Spline`、`EntityType::Helix`）与 `rich_ir/explode_bridge.rs` 调用 `eval_spline_2d/3d`，在完整重节点（multiplicity = degree + 1）处返回空点集，导致整条样条从 PNG/PDF 渲染中凭空消失。现统一改为调用 `crate::curves::trace_spline` 分支逐段输出，既完整绘制全部连续分支，又绝不在断点间隙绘制虚假桥接线。
 - **DXF `ACDBASSOC*` 预检误杀修复**：AutoCAD 导出的真实 DXF 中 `ACDBASSOCPERSSUBENTMANAGER` 用 group 90 = `1000000000` 表示持久子实体基址，`ACDBASSOC*DEPENDENCY` 用 group 90 = `2147483647`（`i32::MAX`）表示默认 `order` 哨兵（与 `acadrust-0.6.9` `associative.rs` 源码核实一致，且上游已对真正计数做 `min(100_000)` 封顶）。`doc_loader.rs::check_dxf_preflight_limits` 现精准豁免这两类合法哨兵，同时保留对 `ACDBASSOCNETWORK` 等恶意计数炸弹（如 `500_000_000`）的 `ResourceLimitExceeded` 拦截；原被误杀的真实 DXF 样本复测 `inspect`/`measure` 恢复正常通过。
-- **新增解析真值回归**（[tests/test_geometry_and_pagination_phase4.py](../tests/test_geometry_and_pagination_phase4.py)，6/6 通过）：
+- **新增解析真值回归**（[tests/test_geometry_and_pagination_phase4.py](../../tests/test_geometry_and_pagination_phase4.py)，6/6 通过）：
   1. 断点样条：解析长度 `102.0`（相对误差 `< 1e-6`），PNG 像素采样证实左右两支均绘制且中段间隙 0 像素桥接，矢量 PDF 正常输出 `4` 图元。
   2. 跨层 4 级嵌套曲线孔岛（同心圆 R=100/60/30/10 交替落于两层）：`measure`/`loops`/`audit` 三入口净面积与 `π(100² - 60² + 30² - 10²) = 7200π` 一致。
   3. 镜像 + 非均匀缩放弯曲块 `INSERT`（`sx=-2, sy=3`）：验证面积按雅可比 `|det| = 6` 守恒且弧长符合椭圆积分真值。

@@ -110,7 +110,7 @@ Node 曾出现子进程已退出、目标 Writable 在 final 阶段仍然阻塞�
 
 ### 4. 三档限额、1/2/4 线程矩阵与 100 轮混合压测
 
-新增 [tests/test_runtime_stress.py](../tests/test_runtime_stress.py)（3/3 通过，总耗时 4.32 s）：
+新增 [tests/test_runtime_stress.py](../../tests/test_runtime_stress.py)（3/3 通过，总耗时 4.32 s）：
 - **三档 `RLIMIT_AS`（160 / 256 / 512 MiB × 3 轮）**：`doctor` 9/9 成功，`canteen.dwg` `inspect` 9/9 受控返回 `RESOURCE_LIMIT`，零信号崩溃。
 - **1/2/4 线程矩阵**：`RAYON_NUM_THREADS ∈ {1,2,4} × CADPEEK_MCP_WORKERS ∈ {1,2,4}` 共 9 组 × 8 请求 = 72/72 成功，ID 多重集一致，无死锁。
 - **100 轮混合压力**：冷暖交替 + `clear_caches` + 取消 + 断管（4 KiB 满缓冲不读超时退出）+ 同目标并发写回，验证退出码、文件完整性、线程/FD/子进程无泄漏且取消后无残留发布。

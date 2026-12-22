@@ -6,7 +6,15 @@
 
 **Free and open source · Works with any AI tool · Windows, macOS, Linux and Android phones · Drawings never upload**
 
-**English** | [简体中文](./README_ZH.md) · [Download](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [Changelog](./CHANGELOG.md)
+<p>
+  <a href="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml"><img src="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/releases/latest"><img src="https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?label=release" alt="Latest Release"></a>
+  <a href="https://pypi.org/project/maiyulao-cad/"><img src="https://img.shields.io/pypi/v/maiyulao-cad?label=PyPI" alt="PyPI"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg" alt="License: AGPL-3.0-only"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/stargazers"><img src="https://img.shields.io/github/stars/daugf2527/maiyulao-cad?style=flat" alt="GitHub Stars"></a>
+</p>
+
+**English** | [简体中文](./README_ZH.md) · [Download](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [Docs](./docs/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
 
 > **💎 Sponsored by [AIPayPro](https://aipaypro.net/?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)** · ChatGPT Plus / Pro top-up on your own account, no password needed, Alipay / WeChat / USDT, instant delivery, 30-day guarantee.
 >
@@ -79,9 +87,12 @@ Starting from `v12.0.0`, Maiyulao CAD is licensed under **`AGPL-3.0-only`** (GNU
 
 If it saved you from installing a multi-gigabyte CAD suite, or helped your AI read its first real DWG drawing, a star helps other engineers find it.
 
-## Keywords
+<details>
+<summary>Keywords</summary>
 
 AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence · TianZheng drawing will not open · view DWG without TianZheng · weld map drawing · pressure piping weld map · batch DWG to PDF · view DWG on Mac · read DWG without AutoCAD · quantity takeoff · AI drawing review · fake dimension audit · block counting · pipe length measurement · room area measurement · BOM extraction · drawing revision diff · redline comparison · sheet frame splitting · DWG MCP · CAD MCP · DWG viewer · DWG editor · AutoCAD alternative · local offline · drawings never upload · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 焊点图怎么画 · DWG批量转PDF · Mac看DWG图纸 · 自动算量 · AI审图 · 查假尺寸 · QQ群450053762
+
+</details>
 
 ## Acknowledgments
 

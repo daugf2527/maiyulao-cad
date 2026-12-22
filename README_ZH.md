@@ -6,7 +6,15 @@
 
 **免费开源 · 任何 AI 工具都能接 · Windows、Mac、Linux、安卓手机都能跑 · 图纸不上传**
 
-[English](./README.md) | **简体中文** · [下载](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [更新日志](./CHANGELOG.md)
+<p>
+  <a href="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml"><img src="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/releases/latest"><img src="https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?label=release" alt="最新版本"></a>
+  <a href="https://pypi.org/project/maiyulao-cad/"><img src="https://img.shields.io/pypi/v/maiyulao-cad?label=PyPI" alt="PyPI"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg" alt="协议: AGPL-3.0-only"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/stargazers"><img src="https://img.shields.io/github/stars/daugf2527/maiyulao-cad?style=flat" alt="GitHub Stars"></a>
+</p>
+
+[English](./README.md) | **简体中文** · [下载](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [文档索引](./docs/README.md) · [更新日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md) · [行为准则](./CODE_OF_CONDUCT.md)
 
 > **💎 本项目由 [AIPayPro](https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) 赞助** · ChatGPT Plus / Pro 免密码原号直充，支付宝 / 微信 / USDT 秒发，30 天质保。
 > <a href="https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
@@ -77,9 +85,12 @@ https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI �
 
 帮你省了装几个 G 的 CAD，或让你的 AI 第一次真正读懂 DWG 图纸的话，点个 Star 帮更多工程师找到它。
 
-## 关键词
+<details>
+<summary>搜索关键词</summary>
 
 AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 天正代理对象 · 焊点图怎么画 · 压力管道焊点图 · DWG批量转PDF · Mac看DWG图纸 · 不装AutoCAD看DWG · DWG打不开 · 自动算量 · AI审图 · 查假尺寸 · 数门窗 · 图块统计 · 管线长度统计 · 房间面积测量 · 工程量清单 · 图纸对比 · 红线对比 · 图框拆分 · text to CAD · DWG MCP · CAD MCP · quantity takeoff · fake dimension audit · AI读DWG图纸 · DWG查看器 · 免装CAD看图 · 手机看DWG · AutoCAD替代 · 本地运行 · 图纸不上传 · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · QQ群450053762
+
+</details>
 
 ## 致谢
 

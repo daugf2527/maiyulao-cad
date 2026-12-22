@@ -2864,4 +2864,4 @@ Truck 保留在有明确轮廓、洞口和上下标高的三维受控验证中�
 
 **每轮交付** 一张改动前后对照表。至少列出消除的重复转换、剩余手写实现、来源缺失、首次差异、误差范围、内存和耗时，以及尚未获得独立证据的样本。完成依据用可复查的分母和用例，替代单个主观百分比。
 
-**复核入口** [历史全库口径](engineering_refactor_progress.md)、[原图回归](../rust/cadpeek_rs/tests/raw_reference.rs)、[空间来源](../rust/cadpeek_rs/src/scene_ir/spatial.rs)、[分层复核](../rust/cadpeek_rs/src/scene_ir/mixed_faces_report.rs)、[新旧对照](../scripts/eval/mixed_shadow.py)、[首次分歧诊断](../scripts/eval/mixed_diagnose.py)。
+**复核入口** [历史全库口径](archive/engineering_refactor_progress.md)、[原图回归](../rust/cadpeek_rs/tests/raw_reference.rs)、[空间来源](../rust/cadpeek_rs/src/scene_ir/spatial.rs)、[分层复核](../rust/cadpeek_rs/src/scene_ir/mixed_faces_report.rs)、[新旧对照](../scripts/eval/mixed_shadow.py)、[首次分歧诊断](../scripts/eval/mixed_diagnose.py)。

@@ -21,7 +21,7 @@
 3. **无匹配实体不再静默吞掉**：
    - `DocumentEnablersReport` 新增 `unmatched_total` 与 `unmatched_samples`（含 `handle`、`dxf_name`、`cpp_class_name`、`source`、`has_proxy_graphics`、`usable_primitives`、`warnings`）；`v7_bridge.rs` 在 `matched_total > 0 || unmatched_total > 0` 时即对外输出 `custom_object_enablers`。
 4. **代理外框不得直接计净面积**：
-   - 核实 `scene_ir::compute_closed_loops_with_all_opts` 仅采纳原生闭合/开放几何类型，并补充 Rust 单元测试 `test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area` 与 CLI 端到端测试 [test_enablers_and_decoupling_phase5.py](../tests/test_enablers_and_decoupling_phase5.py)，覆盖仅 `Extents` 占位外框、带闭合 AcGi `Polygon` 的代理实体、`TCH_WALL` 自定义实体及混合原生闭合矩形场景，验证 `measure`、`measure --loops`、`audit` 三入口净面积零污染。
+   - 核实 `scene_ir::compute_closed_loops_with_all_opts` 仅采纳原生闭合/开放几何类型，并补充 Rust 单元测试 `test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area` 与 CLI 端到端测试 [test_enablers_and_decoupling_phase5.py](../../tests/test_enablers_and_decoupling_phase5.py)，覆盖仅 `Extents` 占位外框、带闭合 AcGi `Polygon` 的代理实体、`TCH_WALL` 自定义实体及混合原生闭合矩形场景，验证 `measure`、`measure --loops`、`audit` 三入口净面积零污染。
 
 ## 三、上游锁定版本核对与重复逻辑收敛清单
 

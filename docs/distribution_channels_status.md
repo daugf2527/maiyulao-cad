@@ -9,7 +9,7 @@
 
 | 渠道 | 实测状态 | 线上版本 | 本地配置 / 入口 | 同步与缺口说明 |
 |---|---|---|---|---|
-| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 已发布 `v11.4.0` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
+| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 以 [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准（快照时为 `v11.4.0`） | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
 | **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | [当前版本](https://pypi.org/project/maiyulao-cad/) | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |

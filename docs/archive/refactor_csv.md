@@ -1,6 +1,6 @@
 # C11 CSV 输出合并
 
-2026-12-12。CLI 的 `measure --json`、普通 `measure` 和隐藏的 `stats`，以及 MCP 的 `cad_measure`、`cad_stats`，统一调用 [write_stats_csv](../rust/cadpeek_rs/src/batch_frames/csv_export.rs)。目录索引通过同一个模块写出，复用字段转义。使用标准库 `BufWriter` 逐行写，完成后显式 flush 并检查错误，避免为整张统计表再建立一个 String。输入已由调用者计算，不再扫描文档。
+2026-12-12。CLI 的 `measure --json`、普通 `measure` 和隐藏的 `stats`，以及 MCP 的 `cad_measure`、`cad_stats`，统一调用 [write_stats_csv](../../rust/cadpeek_rs/src/batch_frames/csv_export.rs)。目录索引通过同一个模块写出，复用字段转义。使用标准库 `BufWriter` 逐行写，完成后显式 flush 并检查错误，避免为整张统计表再建立一个 String。输入已由调用者计算，不再扫描文档。
 
 | 文件 | 编码及行尾 | 字段约定 |
 |---|---|---|
