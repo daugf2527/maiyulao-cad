@@ -71,6 +71,7 @@ pub(crate) struct Run<'a> {
     pub text: String,
     pub x: f64,
     pub y: f64,
+    pub y_offset: f64,
     pub height: f64,
     pub width: f64,
     pub properties: &'a SpanProperties,
@@ -97,6 +98,65 @@ const RUN_CHARS: usize = 512;
 pub(crate) struct Layout<'a> {
     pub runs: Vec<Run<'a>>,
     pub incomplete: bool,
+}
+
+struct StackSpanCtx<'a> {
+    st: &'a acadrust::entities::mtext_format::StackingData,
+    properties: &'a SpanProperties,
+    height: f64,
+    width: f64,
+    vertical: bool,
+    column: f64,
+    line_pitch: f64,
+}
+
+fn push_stacked_span<'a>(
+    ctx: StackSpanCtx<'a>,
+    font: Option<&LazyFont>,
+    runs: &mut Vec<Run<'a>>,
+    cur: &mut (f64, f64, f64, f64, f64),
+) -> bool {
+    let sub_h = ctx.height * 0.65;
+    let sub_scale = sub_h * EM_PER_HEIGHT * f64::from(horizontal_scale(ctx.width));
+    let num_w = line_advance_em(font, &ctx.st.numerator) * sub_scale;
+    let den_w = line_advance_em(font, &ctx.st.denominator) * sub_scale;
+    let slot_w = num_w.max(den_w);
+    if runs.len() + 2 > MAX_RUNS {
+        return false;
+    }
+    let (pen, tallest, down, bottom, right) = cur;
+    let x_base = if ctx.vertical { ctx.column } else { *pen };
+    if !ctx.st.numerator.is_empty() {
+        runs.push(Run {
+            text: ctx.st.numerator.clone(),
+            x: x_base + 0.5 * (slot_w - num_w),
+            y: if ctx.vertical { -*down - sub_h } else { 0.0 },
+            y_offset: ctx.height * 0.45,
+            height: sub_h,
+            width: ctx.width,
+            properties: ctx.properties,
+        });
+    }
+    if !ctx.st.denominator.is_empty() {
+        runs.push(Run {
+            text: ctx.st.denominator.clone(),
+            x: x_base + 0.5 * (slot_w - den_w),
+            y: if ctx.vertical { -*down - sub_h } else { 0.0 },
+            y_offset: -ctx.height * 0.10,
+            height: sub_h,
+            width: ctx.width,
+            properties: ctx.properties,
+        });
+    }
+    *tallest = tallest.max(ctx.height);
+    if ctx.vertical {
+        *right = right.max(ctx.column + slot_w);
+        *bottom = bottom.max(*down + ctx.height);
+        *down += ctx.line_pitch;
+    } else {
+        *pen += slot_w;
+    }
+    true
 }
 
 fn height_of(properties: &SpanProperties, base: f64) -> f64 {
@@ -176,7 +236,7 @@ pub(crate) fn layout<'a>(
                         MTextLineAlignment::Top => h - run.height,
                     };
                     run.x += left;
-                    run.y = shift - baseline;
+                    run.y = shift - baseline + run.y_offset;
                 }
                 *bottom = bottom.max(baseline);
                 *down += spacing.line_pitch(spacing_h, factor);
@@ -189,6 +249,13 @@ pub(crate) fn layout<'a>(
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(base_width);
             let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
+            if let Some(ref st) = span.stacking {
+                let mut cur = (pen, tallest, down, bottom, right);
+                let sctx = StackSpanCtx { st, properties, height, width, vertical, column, line_pitch: spacing.line_pitch(height, factor) };
+                if !push_stacked_span(sctx, font, &mut runs, &mut cur) { incomplete = true; break 'paragraph; }
+                (pen, tallest, down, bottom, right) = cur;
+                continue;
+            }
             let mut in_run = 0usize;
             for (i, ch) in span.text.char_indices() {
                 let advance = advance_em(font, ch);
@@ -223,6 +290,7 @@ pub(crate) fn layout<'a>(
                         text: String::new(),
                         x: if vertical { column } else { pen },
                         y: if vertical { -down - height } else { 0.0 },
+                        y_offset: 0.0,
                         height,
                         width,
                         properties,
@@ -354,5 +422,22 @@ mod tests {
         m.drawing_direction = DrawingDirection::TopToBottom;
         let overflow = ctx.decode_mtext_spans(&"X".repeat(MAX_RUNS + 1), "");
         assert!(layout(&m, &overflow, 3.0, 1.0, None).incomplete);
+    }
+
+    #[test]
+    fn mtext_stacking_tolerance_emits_numerator_and_denominator_runs() {
+        let doc = DocDecodeCtx::default_western().decode_mtext_spans(r"10.0 \S+0.05/-0.02;", "");
+        let m = MText {
+            attachment_point: AttachmentPoint::TopLeft,
+            rectangle_width: 0.0,
+            ..MText::default()
+        };
+        let result = layout(&m, &doc, 4.0, 1.0, None);
+        let texts: Vec<&str> = result.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["10.0 ", "+0.05", "-0.02"]);
+        let num = &result.runs[1];
+        let den = &result.runs[2];
+        assert!(num.y > den.y, "numerator must sit above denominator: num={:?} den={:?}", num.y, den.y);
+        assert!((num.height - 2.6).abs() < 1e-6 && (den.height - 2.6).abs() < 1e-6);
     }
 }
