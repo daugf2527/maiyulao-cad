@@ -164,7 +164,7 @@ debug = 0
 
 [profile.release]
 opt-level = "z"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
