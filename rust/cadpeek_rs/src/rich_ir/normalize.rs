@@ -472,23 +472,109 @@ fn expand_sparse_inserts_into_boxes(
     }
 }
 
-/// Maximum absolute vertex width if this lightweight polyline takes the filled
-/// vertex-width path. Bulged or DXF constant-width polylines use a different
-/// rendering path and must not acquire this fill-specific culling padding.
+/// Maximum absolute width (world/local units) if this `LWPOLYLINE` uses the filled
+/// width path (uniform `constant_width` or per-vertex `start_width`/`end_width`, including
+/// bulged arc segments).
 fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
-    if lp.constant_width > 1e-6 || lp.constant_width.is_nan() {
+    if lp.constant_width.is_nan() {
         return None;
+    }
+    if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+        return Some(lp.constant_width.abs());
     }
     let mut positive = false;
     let mut max_width: f64 = 0.0;
     for v in &lp.vertices {
-        if v.bulge.abs() > 1e-6 {
-            return None;
-        }
-        positive |= v.start_width > 1e-6 || v.end_width > 1e-6;
+        positive |= v.start_width.abs() > 1e-6 || v.end_width.abs() > 1e-6;
         max_width = max_width.max(v.start_width.abs()).max(v.end_width.abs());
     }
     positive.then_some(max_width)
+}
+
+/// Tessellate a wide `LWPOLYLINE` (including bulged arcs and per-segment tapered widths)
+/// into `(wx, wy, w_start, w_end)` tuples for `build_var_width_quads` (`i_overlay`).
+fn tessellate_wide_lwpolyline_world(
+    lp: &LwPolyline,
+    spec: &cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mat_scale: f64,
+    px_scale: f64,
+) -> Vec<(f64, f64, f64, f64)> {
+    let verts = &lp.vertices;
+    let n = verts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let segs = if lp.is_closed { n } else { n - 1 };
+    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
+    let cw = if use_cw { lp.constant_width.abs() * mat_scale } else { 0.0 };
+    let policy = cad_kernel::curves::ArcStepPolicy::PixelAdaptive {
+        px_scale,
+        px_per_seg: 3.0,
+        min: 4,
+        max: 48,
+    };
+    let mut out = Vec::with_capacity(n + 8);
+    let mut seg_local = Vec::<[f64; 2]>::new();
+    for i in 0..segs {
+        let from = &verts[i];
+        let to = &verts[(i + 1) % n];
+        let (w0, w1) = if use_cw {
+            (cw, cw)
+        } else {
+            (from.start_width.abs() * mat_scale, from.end_width.abs() * mat_scale)
+        };
+        seg_local.clear();
+        let p0 = [from.location.x, from.location.y];
+        let p1 = [to.location.x, to.location.y];
+        seg_local.push(p0);
+        cad_kernel::curves::visit_bulge_segment(
+            p0,
+            p1,
+            from.bulge,
+            |sw, r| policy.steps(sw, r),
+            |p| seg_local.push(p),
+        );
+        let m = seg_local.len() - 1;
+        if m == 0 {
+            continue;
+        }
+        let world_pts: Vec<[f64; 2]> = seg_local
+            .iter()
+            .map(|&[x, y]| {
+                let (wx, wy) = spec.plane.apply_xy(x, y);
+                [wx, wy]
+            })
+            .collect();
+        if m == 1 || (w1 - w0).abs() <= 1e-12 {
+            for pt in &world_pts[..m] {
+                out.push((pt[0], pt[1], w0, w1));
+            }
+        } else {
+            let mut cum = Vec::with_capacity(m + 1);
+            cum.push(0.0_f64);
+            for pair in world_pts.windows(2) {
+                let d = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                cum.push(cum[cum.len() - 1] + d);
+            }
+            let total = cum[m];
+            for k in 0..m {
+                let (t0, t1) = if total > 1e-12 {
+                    (cum[k] / total, cum[k + 1] / total)
+                } else {
+                    (k as f64 / m as f64, (k + 1) as f64 / m as f64)
+                };
+                let wa = w0 + (w1 - w0) * t0;
+                let wb = w0 + (w1 - w0) * t1;
+                out.push((world_pts[k][0], world_pts[k][1], wa, wb));
+            }
+        }
+    }
+    if !lp.is_closed {
+        let last = &verts[n - 1];
+        let (wx, wy) = spec.plane.apply_xy(last.location.x, last.location.y);
+        out.push((wx, wy, 0.0, 0.0));
+    }
+    out
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
@@ -2878,48 +2964,38 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                if lwpolyline_filled_vertex_width(lp).is_some() {
-                    let wverts: Vec<(f64, f64, f64, f64)> = lp
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) = spec.plane.apply_xy(v.location.x, v.location.y);
-                            (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
-                        })
-                        .collect();
-                    let quads = build_var_width_quads(&wverts, lp.is_closed);
-                    if !quads.is_empty() {
-                        let contours: Vec<Vec<[f64; 2]>> = quads
-                            .into_iter()
-                            .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
-                            .collect();
-                        self.primitives.push(RichPrimitive::FilledContours {
-                            contours,
-                            fill_rule: RichFillRule::EvenOdd,
-                            use_fill_palette: false,
-                            alpha_override: None,
-                            gradient: None,
-                            style: style_id,
-                            clip_id,
-                        });
+                if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
+                    let is_dashed = !lt_name.is_empty()
+                        && !lt_name.eq_ignore_ascii_case("continuous")
+                        && !lt_name.eq_ignore_ascii_case("bylayer");
+                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
+                    let max_w_px = max_w * mat_scale * px_scale;
+                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w_px >= 0.75) {
+                        let wverts =
+                            tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
+                        let quads = build_var_width_quads(&wverts, lp.is_closed);
+                        if !quads.is_empty() {
+                            let contours: Vec<Vec<[f64; 2]>> = quads
+                                .into_iter()
+                                .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
+                                .collect();
+                            self.primitives.push(RichPrimitive::FilledContours {
+                                contours,
+                                fill_rule: RichFillRule::EvenOdd,
+                                use_fill_palette: false,
+                                alpha_override: None,
+                                gradient: None,
+                                style: style_id,
+                                clip_id,
+                            });
+                            return;
+                        }
                     }
-                    let center_pts: Vec<[f64; 2]> = wverts.iter().map(|v| [v.0, v.1]).collect();
-                    self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: center_pts,
-                        closed: lp.is_closed,
-                        style: style_id,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id,
-                    });
-                    return;
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width > 1e-6 {
-                    lp.constant_width * mat_scale
+                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+                    lp.constant_width.abs() * mat_scale
                 } else {
                     0.0
                 };

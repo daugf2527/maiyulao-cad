@@ -987,7 +987,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if pen.is_some() {
                             world
                         } else {
-                            world.clamp(base_lw, 4.)
+                            let max_pt = self.vp.width_pt.max(self.vp.height_pt).max(4.0);
+                            world.clamp(base_lw, max_pt)
                         }
                     } else {
                         stroke(*width_mul)

@@ -1001,9 +1001,12 @@ impl<'a> VelloDriver<'a> {
             return;
         };
         let rgb = emitter.canvas.lut.resolve_resolved(style.color);
-        let eff_mul = if *constant_width_world > 1e-6 {
+        let is_wide = *constant_width_world > 1e-6;
+        let (pw, ph) = emitter.canvas.proj.dims();
+        let max_mul = (pw.max(ph) as f32 / emitter.canvas.stroke_w.max(0.2)).max(6.0);
+        let eff_mul = if is_wide {
             let cw_px = (*constant_width_world * emitter.canvas.proj.px_scale()) as f32;
-            (cw_px / emitter.canvas.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+            (cw_px / emitter.canvas.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
         } else {
             base_lw * *width_mul
         };
@@ -1025,7 +1028,7 @@ impl<'a> VelloDriver<'a> {
                 alpha: stroke_alpha,
                 width,
                 dash: dash.as_deref(),
-                force_butt_cap: false,
+                force_butt_cap: is_wide,
             },
         );
     }
