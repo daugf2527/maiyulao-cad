@@ -90,3 +90,14 @@ AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 
 ## 许可证
 
 自 `v12.0.0` 起采用 [AGPL-3.0-only](./LICENSE)（GNU Affero General Public License v3.0）开源协议；历史版本 `<= v11.7.0` 仍保持 MIT 协议。如需闭源商业集成或私有化商业授权，请通过 [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues) 联系。
+
+## MCP Directories
+
+<div align="center">
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/daugf2527/maiyulao-cad)](https://m8ven.ai/mcp/daugf2527/maiyulao-cad?s=readme)
+[mcpservers.org](https://mcpservers.org/zh-CN/servers/daugf2527/maiyulao-cad)
+
+</div>
+
+
