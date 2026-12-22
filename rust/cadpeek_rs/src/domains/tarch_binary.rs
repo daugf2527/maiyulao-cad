@@ -1211,6 +1211,44 @@ pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64
 /// ordinate is the structural signature of a rotated artifact. Family B keeps
 /// the axis-sharing requirement on its end candidate because its artifact
 /// density proved higher in corpus validation.
+/// Trim runaway diagonal bookend vertices wrapping a rectilinear pipe core.
+/// In AC1018 inline `TCH_PIPE` bit-streams, a genuine rectilinear pipe run can be
+/// bracketed by bit-misread boundary triples that jump orders of magnitude away
+/// along a diagonal. Only trims a leading/trailing non-rectilinear segment whose
+/// length exceeds `50x` the longest rectilinear segment in the same chain, leaving
+/// legitimate diagonal pipes and proportional bends untouched.
+pub(crate) fn trim_diagonal_outlier_bookends(mut verts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if verts.len() < 3 {
+        return verts;
+    }
+    let is_rect = |a: [f64; 2], b: [f64; 2]| {
+        (a[0] - b[0]).abs() < 1e-6 || (a[1] - b[1]).abs() < 1e-6
+    };
+    let seg_len = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let max_rect_len = verts
+        .windows(2)
+        .filter(|w| is_rect(w[0], w[1]))
+        .map(|w| seg_len(w[0], w[1]))
+        .fold(0.0f64, f64::max);
+    if max_rect_len <= 1e-6 {
+        return verts;
+    }
+    let cap = max_rect_len * 50.0;
+    while verts.len() >= 3
+        && !is_rect(verts[0], verts[1])
+        && seg_len(verts[0], verts[1]) > cap
+    {
+        verts.remove(0);
+    }
+    while verts.len() >= 3
+        && !is_rect(verts[verts.len() - 2], verts[verts.len() - 1])
+        && seg_len(verts[verts.len() - 2], verts[verts.len() - 1]) > cap
+    {
+        verts.pop();
+    }
+    verts
+}
+
 pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2]>> {
     let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
         .iter()
@@ -1322,8 +1360,11 @@ pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2
                         .iter()
                         .any(|z| (v[0] - z).abs() < 1e-6 || (v[1] - z).abs() < 1e-6)
                 });
-            if z_consistent && !rotated && verts.len() > best.len() {
-                best = verts;
+            if z_consistent && !rotated {
+                let cleaned = trim_diagonal_outlier_bookends(verts);
+                if cleaned.len() >= 2 && cleaned.len() > best.len() {
+                    best = cleaned;
+                }
             }
         }
     }
@@ -3262,4 +3303,28 @@ mod tests {
         assert!(!decoded.trailing_stream_generation);
     }
 
+    #[test]
+    fn test_trim_diagonal_outlier_bookends_keeps_valid_diagonal_pipes() {
+        // Real rectilinear 2.55m sprinkler pipe bracketed by 2km/5km diagonal misread bookends.
+        let noisy = vec![
+            [5_348_633.78, -198.83],
+            [3_416_491.20, 379_942.74],
+            [3_416_491.20, 378_667.74],
+            [3_416_491.20, 381_217.74],
+            [8_596_019.56, -198.83],
+        ];
+        assert_eq!(
+            trim_diagonal_outlier_bookends(noisy),
+            vec![
+                [3_416_491.20, 379_942.74],
+                [3_416_491.20, 378_667.74],
+                [3_416_491.20, 381_217.74],
+            ]
+        );
+        // Legitimate 2-point diagonal pipe and proportional 45-degree bend must stay intact.
+        let diag2 = vec![[0.0, 0.0], [1000.0, 1000.0]];
+        assert_eq!(trim_diagonal_outlier_bookends(diag2.clone()), diag2);
+        let bend3 = vec![[0.0, 0.0], [1000.0, 0.0], [2000.0, 1000.0]];
+        assert_eq!(trim_diagonal_outlier_bookends(bend3.clone()), bend3);
+    }
 }

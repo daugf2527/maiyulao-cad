@@ -309,6 +309,36 @@ fn is_valid_axis_label(norm: &str) -> bool {
     false
 }
 
+/// True when `layer` carries an explicit non-axis annotation/dimension/planting token
+/// (split on CAD layer delimiters so e.g. `STREET` is not caught by `TREE` and
+/// `CONTEXT` / `SUBTEXT` are not caught by `TEXT`).
+fn is_non_axis_layer_name(layer: &str) -> bool {
+    let trimmed = layer.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("标注")
+        || trimmed.contains("尺寸")
+        || trimmed.contains("乔木")
+        || trimmed.contains("灌木")
+    {
+        return true;
+    }
+    trimmed
+        .split(|c: char| {
+            matches!(
+                c,
+                '-' | '_' | ' ' | '/' | '\\' | '|' | '.' | '(' | ')' | '（' | '）' | ':'
+            )
+        })
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "DIM" | "DIMS" | "TEXT" | "TXT" | "TREE" | "TREES" | "PLANT" | "PLANTS" | "SHRUB"
+            )
+        })
+}
+
 fn is_axis_layer_or_linetype(layer: &str, linetype: &str) -> bool {
     let ly = layer.to_ascii_uppercase();
     let lt = linetype.to_ascii_lowercase();
@@ -727,6 +757,9 @@ pub fn extract_axis_grid_from_ir_with_pack(
     let mut oblique_axes: Vec<ObliqueAxisLine> = Vec::new();
 
     for (a, b, layer, layer_hint) in &segs {
+        if !*layer_hint && is_non_axis_layer_name(layer) {
+            continue;
+        }
         let dx = (b[0] - a[0]).abs();
         let dy = (b[1] - a[1]).abs();
         let len = dx.hypot(dy);
@@ -841,9 +874,19 @@ pub fn extract_axis_grid_from_ir_with_pack(
 
     // Collect curved circular-arc axes linked to axis bubbles
     let mut arc_axes: Vec<ArcAxisLine> = Vec::new();
-    for (center, radius, ang0, ang1, p_start, p_end, layer, _hint) in &arc_cands {
-        let arc_span = ((ang1 - ang0).rem_euclid(360.0)).to_radians() * radius;
-        if arc_span.max((p_end[0] - p_start[0]).hypot(p_end[1] - p_start[1])) < min_axis_len * 0.25
+    for (center, radius, ang0, ang1, p_start, p_end, layer, hint) in &arc_cands {
+        if !*hint && is_non_axis_layer_name(layer) {
+            continue;
+        }
+        let sweep_rad = ((ang1 - ang0).rem_euclid(360.0)).to_radians();
+        let arc_span = sweep_rad * radius;
+        let chord = (p_end[0] - p_start[0]).hypot(p_end[1] - p_start[1]);
+        // A nearly closed ring (> 180 deg arc whose endpoints meet within endpoint_tol)
+        // is a closed symbol/canopy/callout circle, not an open curved grid axis.
+        if sweep_rad > std::f64::consts::PI && chord <= endpoint_tol {
+            continue;
+        }
+        if arc_span.max(chord) < min_axis_len * 0.25
         {
             continue;
         }
@@ -2557,5 +2600,22 @@ mod tests {
         assert!(c3.is_rebar && c3.inferred_by_name);
         let c4 = classify_rebar_shx_font("gbenor.shx", Some(&reg));
         assert!(!c4.is_rebar && !c4.inferred_by_name);
+    }
+
+    #[test]
+    fn test_is_non_axis_layer_name_token_boundaries() {
+        assert!(is_non_axis_layer_name("PUB_DIM"));
+        assert!(is_non_axis_layer_name("A-DIM-01"));
+        assert!(is_non_axis_layer_name("PUB_TEXT"));
+        assert!(is_non_axis_layer_name("L-TREE"));
+        assert!(is_non_axis_layer_name("00-ZD 灌木球"));
+        assert!(is_non_axis_layer_name("乔木"));
+        // Negative cases: substrings inside unrelated words must NOT be filtered
+        assert!(!is_non_axis_layer_name("STREET"));
+        assert!(!is_non_axis_layer_name("A-STREET-AXIS"));
+        assert!(!is_non_axis_layer_name("CONTEXT"));
+        assert!(!is_non_axis_layer_name("SUBTEXT"));
+        assert!(!is_non_axis_layer_name("AXIS"));
+        assert!(!is_non_axis_layer_name("A-GRID"));
     }
 }

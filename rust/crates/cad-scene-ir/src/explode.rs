@@ -661,30 +661,12 @@ pub fn project_exploded_entity_2d(
             cam,
         ),
         EntityType::Face3D(face) => {
-            let corners = [
-                face.first_corner,
-                face.second_corner,
-                face.third_corner,
-                face.fourth_corner,
-            ];
-            let invisible = [
-                face.invisible_edges.is_first_invisible(),
-                face.invisible_edges.is_second_invisible(),
-                face.invisible_edges.is_third_invisible(),
-                face.invisible_edges.is_fourth_invisible(),
-            ];
-            let mut out = Vec::new();
-            for i in 0..4 {
-                if !invisible[i] && (corners[i] - corners[(i + 1) % 4]).length() >= 1e-10 {
-                    if let (Some(p0), Some(p1)) = (
-                        project_vec3(cam, corners[i]),
-                        project_vec3(cam, corners[(i + 1) % 4]),
-                    ) {
-                        out.push((vec![p0, p1], false));
-                    }
-                }
-            }
-            out
+            cad_kernel::entity_geom::solid_mask::extract_face3d_visible_edges(face)
+                .filter(|&(a, b)| (a - b).length() >= 1e-10)
+                .filter_map(|(a, b)| {
+                    Some((vec![project_vec3(cam, a)?, project_vec3(cam, b)?], false))
+                })
+                .collect()
         }
         EntityType::Solid(so) => {
             let to_wcs = crate::transform::Mat4::from_ocs_arbitrary_axis(so.normal);
@@ -895,5 +877,66 @@ mod tests {
             text.contains("25000"),
             "acadrust #1177 DSTYLE DIMLFAC=1000 & DIMDEC=0 must render 25000, got '{text}'"
         );
+    }
+
+    /// `3DFACE` visible-edge extraction has three consumers that share corner order and
+    /// visibility flags but deliberately keep different zero-length / validity rules:
+    /// - kernel stroke edges: projected 2D length, corners bounded by `MAX_SAFE_COORD`;
+    /// - mesh wireframe: projected endpoints quantized for deduplication, Z ignored in plan;
+    /// - exploded projection: 3D length, so Z-only edges survive as zero-length 2D segments.
+    #[test]
+    fn face3d_visible_edge_consumers_keep_their_own_length_rules() {
+        use crate::fidelity_ext::collect_mesh_wireframe_edges;
+        use crate::transform::Mat4;
+        use acadrust::entities::{Face3D, InvisibleEdgeFlags};
+        use cad_kernel::entity_geom::solid_mask::extract_face3d_edges;
+
+        let v = Vector3::new;
+        let quad = |p1, p2| [v(0.0, 0.0, 0.0), p1, p2, v(0.0, 8.0, 5.0)];
+        // (corners, edges kept by: kernel stroke, mesh wireframe, exploded projection)
+        let cases = [
+            (quad(v(10.0, 0.0, 0.0), v(10.0, 9.0, 0.0)), 0b1111, 0b1111, 0b1111),
+            // Edge 1 is Z-only.
+            (quad(v(10.0, 0.0, 0.0), v(10.0, 0.0, 5.0)), 0b1101, 0b1101, 0b1111),
+            // Edge 0 is far shorter than any drawable length but not exactly zero.
+            (quad(v(5e-11, 0.0, 0.0), v(10.0, 9.0, 0.0)), 0b1111, 0b1110, 0b1110),
+            // Edges 1 and 2 touch a corner beyond `MAX_SAFE_COORD`.
+            (quad(v(10.0, 0.0, 0.0), v(2e15, 9.0, 0.0)), 0b1001, 0b1111, 0b1111),
+            // Edges 1 and 2 touch a corner with an undefined Z.
+            (quad(v(10.0, 0.0, 0.0), v(10.0, 9.0, f64::NAN)), 0b1001, 0b1111, 0b1001),
+        ];
+        let cam = OrthoCamera3D::top_down();
+        for (corners, stroke, wireframe, exploded) in cases {
+            for hidden in 0u8..16 {
+                let mut face = Face3D::new(corners[0], corners[1], corners[2], corners[3]);
+                face.invisible_edges = InvisibleEdgeFlags::from_bits(hidden);
+                let expected = |kept: u8| -> Vec<([f64; 2], [f64; 2])> {
+                    let xy = |i: usize| [corners[i % 4].x, corners[i % 4].y];
+                    (0..4)
+                        .filter(|i| kept & !hidden & (1 << i) != 0)
+                        .map(|i| (xy(i), xy(i + 1)))
+                        .collect()
+                };
+                let what = format!("corners {corners:?}, hidden {hidden:#06b}");
+                let got = extract_face3d_edges(&face, &Mat4::IDENTITY);
+                assert_eq!(got, expected(stroke), "stroke: {what}");
+
+                let ent = EntityType::Face3D(face);
+                let got: Vec<_> = collect_mesh_wireframe_edges(&ent)
+                    .into_iter()
+                    .map(|((ax, ay), (bx, by))| ([ax, ay], [bx, by]))
+                    .collect();
+                assert_eq!(got, expected(wireframe), "wireframe: {what}");
+
+                let got: Vec<_> = project_exploded_entity_2d(&ent, &cam)
+                    .into_iter()
+                    .map(|(pts, closed)| {
+                        assert!(!closed && pts.len() == 2, "exploded: {what}");
+                        (pts[0], pts[1])
+                    })
+                    .collect();
+                assert_eq!(got, expected(exploded), "exploded: {what}");
+            }
+        }
     }
 }

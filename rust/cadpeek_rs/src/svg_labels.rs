@@ -6,7 +6,7 @@
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
 use crate::render::{
-    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector,
+    load_cached_doc, load_font, resolve_linetype_dash_vector,
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
@@ -770,7 +770,10 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
         rendered_dims: (vp.width, vp.height),
         rendered_bbox: scene_bbox,
         font,
-        shx_registry: cached_shx_registry(shx_dir.map(Path::new)),
+        shx_registry: crate::render::cached_shx_registry_for_drawing(
+            shx_dir.map(Path::new),
+            Some(Path::new(path_str)),
+        ),
         allow_overwrite: false,
     })
 }
@@ -1992,6 +1995,7 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         &probe,
         &xref_status,
         None,
+        Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );

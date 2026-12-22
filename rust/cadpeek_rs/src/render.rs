@@ -39,8 +39,6 @@ struct CachedFont {
 static FONT_CACHE: OnceLock<Mutex<Vec<CachedFont>>> = OnceLock::new();
 static FONT_BUILD_LOCKS: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
 static FONT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct MissingGlyphsReport {
@@ -208,7 +206,9 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
+#[cfg(test)]
 pub(crate) use cad_shx::cached_shx_registry;
+pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
@@ -437,81 +437,26 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    let cell = FC_MATCH_ZH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(cached) = cell.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Some(cached);
+/// Font directories to scan, user directories first (XDG precedence).
+fn font_scan_roots(cfg: &cad_runtime::runtime_config::RuntimeConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = cfg.xdg_data_home.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(xdg).join("fonts"));
     }
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n", ":lang=zh"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    if !status.success() {
-        return None;
+    if let Some(home) = cfg.home_dir.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(home).join(".local/share/fonts"));
+        roots.push(Path::new(home).join(".fonts"));
     }
-    let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
-    let p = raw.trim().to_string();
-    let found = (!p.is_empty() && Path::new(&p).is_file()).then_some(p)?;
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-    Some(found)
+    roots.push(PathBuf::from("/usr/local/share/fonts"));
+    roots.push(PathBuf::from("/usr/share/fonts"));
+    roots
 }
 
-#[cfg(not(target_os = "linux"))]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    None
-}
-
-/// Scan user font directories (`$XDG_DATA_HOME/fonts`, `$HOME/.local/share/fonts`,
-/// `$HOME/.fonts`) for a CJK TrueType/OpenType font when `fc-match` is unavailable.
-fn discover_user_cjk_font() -> Option<String> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
-    if let Some(xdg) = cfg.xdg_data_home {
-        if !xdg.is_empty() {
-            roots.push(std::path::PathBuf::from(xdg).join("fonts"));
-        }
-    }
-    if let Some(home) = cfg.home_dir {
-        if !home.is_empty() {
-            let h = std::path::PathBuf::from(home);
-            roots.push(h.join(".local/share/fonts"));
-            roots.push(h.join(".fonts"));
-        }
-    }
-    discover_user_cjk_font_in_dirs(&roots)
-}
-
-pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<String> {
-    const MAX_DEPTH: usize = 3;
-    const MAX_ENTRIES: usize = 512;
-    let cjk_hints = [
+/// List the TrueType/OpenType fonts under `roots`, most likely CJK text font first.
+///
+/// File names only order the result; callers must verify glyph coverage.
+pub fn discover_fonts_in_dirs(roots: &[PathBuf]) -> Vec<String> {
+    const CJK_HINTS: [&str; 15] = [
         "notosanscjk",
         "notoserifcjk",
         "notosanssc",
@@ -528,55 +473,60 @@ pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<St
         "kaiti",
         "droidsansfallback",
     ];
-    let mut visited = 0usize;
-    let mut best: Option<(usize, String)> = None;
-    let mut stack: Vec<(std::path::PathBuf, usize)> = roots
-        .iter()
-        .rev()
-        .map(|p| (p.clone(), 0))
-        .collect();
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || visited >= MAX_ENTRIES {
+    let mut fonts: Vec<String> = roots.iter().flat_map(|root| list_font_files(root)).collect();
+    // Stable sort: equal keys keep root precedence, then shallow-first order.
+    fonts.sort_by_cached_key(|path| {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let hint = CJK_HINTS.iter().position(|h| stem.contains(h)).unwrap_or(CJK_HINTS.len());
+        // Without this, `-Black`/`-Bold` sort ahead of the regular weight.
+        let is_regular = stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "regular");
+        (hint, !is_regular)
+    });
+    fonts
+}
+
+/// Breadth-first listing of the font files under one root.
+///
+/// The entry budget is per root so a large system directory cannot starve the others.
+/// Directories are tracked by canonical path, so symlink cycles are entered only once.
+fn list_font_files(root: &Path) -> Vec<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_ENTRIES: usize = 4096;
+    let mut fonts = Vec::new();
+    let mut remaining = MAX_ENTRIES;
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front().filter(|_| remaining > 0) {
+        if !fs::canonicalize(&dir).is_ok_and(|real| seen.insert(real)) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut paths: Vec<std::path::PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        let mut paths: Vec<PathBuf> =
+            entries.take(remaining).filter_map(|e| e.ok().map(|e| e.path())).collect();
+        remaining -= paths.len();
         paths.sort();
-        for p in paths {
-            visited += 1;
-            if visited > MAX_ENTRIES {
-                break;
-            }
-            if p.is_dir() {
+        for path in paths {
+            if path.is_dir() {
                 if depth < MAX_DEPTH {
-                    stack.push((p, depth + 1));
+                    queue.push_back((path, depth + 1));
                 }
                 continue;
             }
-            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if !matches!(ext.to_ascii_lowercase().as_str(), "ttc" | "ttf" | "otf") {
-                continue;
-            }
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let low = fname.to_ascii_lowercase();
-            if let Some(rank) = cjk_hints.iter().position(|h| low.contains(h)) {
-                if let Some(path_str) = p.to_str() {
-                    if best.as_ref().is_none_or(|(b_rank, _)| rank < *b_rank) {
-                        best = Some((rank, path_str.to_string()));
-                    }
-                }
+            let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ["ttc", "ttf", "otf"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+            });
+            if let Some(path) = path.to_str().filter(|_| is_font) {
+                fonts.push(path.to_string());
             }
         }
     }
-    best.map(|(_, path)| path)
+    fonts
 }
 
 /// Face index 2 (Simplified Chinese) only applies to TrueType collections;
@@ -618,16 +568,22 @@ impl FontSource {
         }
     }
 
-    fn parseable(&self) -> bool {
-        self.read()
-            .and_then(|bytes| Font::from_bytes(bytes, 0))
-            .is_some()
+    /// Whether the font parses and maps `ch` to a real glyph. The file is memory-mapped
+    /// so probing a whole font directory only pages in the table headers and `cmap`.
+    fn maps_char(&self, ch: char) -> bool {
+        if let Some(data) = self.embedded {
+            return Font::bytes_map_char(data, ch);
+        }
+        let Ok(file) = fs::File::open(&self.path) else {
+            return false;
+        };
+        // SAFETY: read-only private mapping of an installed font, dropped before returning.
+        let mapped = unsafe { memmap2::Mmap::map(&file) };
+        mapped.is_ok_and(|data| Font::bytes_map_char(&data, ch))
     }
 
     fn covers_cjk(&self) -> bool {
-        self.read()
-            .and_then(|bytes| Font::from_bytes(bytes, 0))
-            .is_some_and(|f| f.lookup_glyph_index('中') != 0)
+        self.maps_char('中')
     }
 }
 
@@ -637,13 +593,14 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
 }
 
 fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
     let mut candidates: Vec<String> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
             candidates.push(p.to_string());
         }
     }
-    candidates.extend(cad_runtime::runtime_config::RuntimeConfig::from_env().font_paths);
+    candidates.extend(cfg.font_paths.iter().cloned());
     for p in [
         // Linux
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -674,16 +631,25 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
     if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
         return Some(source);
     }
-    // `fc-match ':lang=zh'` is only a hint: fontconfig may answer a Latin-only
-    // font (e.g. DejaVuSans) when no CJK font is registered system-wide, which
-    // would shadow user-installed or embedded CJK fonts. Verify glyph coverage.
-    // A Latin-only answer is still kept as a last-resort fallback so Latin text
-    // and digits keep rendering on hosts without any CJK font.
-    let fc_match_fallback = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file);
-    if let Some(source) = fc_match_fallback.as_ref().filter(|s| s.covers_cjk()) {
-        return Some(source.clone());
-    }
-    if let Some(source) = discover_user_cjk_font().and_then(FontSource::file) {
+    select_fallback_font_source(
+        &font_scan_roots(&cfg),
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ],
+    )
+}
+
+/// Fallback once no well-known CJK font path exists: scanned CJK font, embedded CJK font,
+/// well-known Latin font, then any scanned Latin font so Latin text and digits still render.
+fn select_fallback_font_source(roots: &[PathBuf], latin_paths: &[&str]) -> Option<FontSource> {
+    let scanned = discover_fonts_in_dirs(roots);
+    if let Some(source) =
+        scanned.iter().cloned().filter_map(FontSource::file).find(FontSource::covers_cjk)
+    {
         return Some(source);
     }
     #[cfg(feature = "embedded-cjk-font")]
@@ -701,24 +667,10 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             });
         }
     }
-    // An unparseable fc-match answer (e.g. Type 1 `.pfb`, which the font engine
-    // cannot load) must not shadow the working hardcoded Latin fallbacks below.
-    if let Some(source) = fc_match_fallback.filter(|s| s.parseable()) {
-        return Some(source);
-    }
-    for cand in [
-        // Latin fallbacks
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
-    ] {
-        if let Some(source) = FontSource::file(cand.to_owned()) {
-            return Some(source);
-        }
-    }
-    None
+    latin_paths
+        .iter()
+        .find_map(|path| FontSource::file((*path).to_string()))
+        .or_else(|| scanned.into_iter().filter_map(FontSource::file).find(|s| s.maps_char('A')))
 }
 
 pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
@@ -3608,8 +3560,10 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
         let (font_pair, _) = load_font_with_source_checked(opts.font_path);
         let font = font_pair.map(|(f, _)| f);
-        let shx_reg =
-            cached_shx_registry(opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+        let shx_reg = cached_shx_registry_for_drawing(
+            opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+            Some(path),
+        );
         Ok(Self {
             doc,
             path,
@@ -3691,6 +3645,18 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
         Ok(())
     }
+}
+
+/// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
+/// the drawing (same discovery as `inspect`/`query`), then `CADPEEK_SHX_DIR` and standard dirs.
+fn shx_registry_for_render(
+    shx_dir: Option<&str>,
+    path: &Path,
+) -> Arc<crate::shx_font::ShxFontRegistry> {
+    cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    )
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
@@ -3816,7 +3782,7 @@ pub fn render_scene(
     );
     ir.check_text_layout()?;
     let font = font_pair.map(|(f, _)| f);
-    let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_reg = shx_registry_for_render(shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font.as_ref().map(|f| f.as_ref()),
@@ -3923,7 +3889,7 @@ pub fn render_scene(
         &doc,
         &probe,
         &xref_status,
-        shx_dir,
+        shx_dir, Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
@@ -4338,18 +4304,151 @@ mod tests {
     }
 
     #[test]
-    fn fc_match_latin_false_positive_lacks_cjk_coverage() {
-        // Regression: fontconfig may resolve `:lang=zh` to DejaVuSans on hosts without
-        // a registered CJK font; the candidate must be rejected by glyph coverage so
-        // user-installed or embedded CJK fonts are not shadowed.
+    fn installed_latin_font_lacks_cjk_coverage() {
         for latin in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ] {
             if let Some(source) = FontSource::file(latin.to_string()) {
                 assert!(!source.covers_cjk(), "{latin} must not pass CJK coverage validation");
+                assert!(source.maps_char('A'), "{latin} must stay usable as a Latin fallback");
             }
         }
+    }
+
+    /// Smallest sfnt `ttf-parser` accepts, mapping only `ch` (to glyph 1).
+    fn minimal_font(ch: char) -> Vec<u8> {
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+            cmap.extend(v.to_be_bytes()); // one (Windows, full Unicode) format 12 subtable at 12
+        }
+        for v in [28u32, 0, 1, ch as u32, ch as u32, 1] {
+            cmap.extend(v.to_be_bytes());
+        }
+        let mut head = vec![0u8; 54];
+        head[..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+        let maxp = vec![0, 0, 0x50, 0, 0, 2];
+
+        let tables = [(b"cmap", cmap), (b"head", head), (b"hhea", hhea), (b"maxp", maxp)];
+        let mut out = vec![0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(*tag);
+            for v in [0, offset as u32, data.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            offset += data.len();
+        }
+        out.extend(tables.into_iter().flat_map(|(_, data)| data));
+        out
+    }
+
+    fn write_font(path: &Path, bytes: &[u8]) -> String {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn fallback_path(roots: &[PathBuf], latin: &[&str]) -> Option<String> {
+        select_fallback_font_source(roots, latin).map(|s| s.path)
+    }
+
+    #[test]
+    fn font_scan_accepts_cjk_coverage_not_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Best-looking names, none usable: Latin-only, corrupt, empty, and a directory.
+        write_font(&root.join("NotoSansCJK-Regular.ttc"), &minimal_font('A'));
+        write_font(&root.join("wqy-zenhei.ttc"), b"not a font");
+        write_font(&root.join("simhei.ttf"), b"");
+        fs::create_dir(root.join("msyh.ttf")).unwrap();
+        // `fc-match` used to find CJK fonts whose name is not in the hint list.
+        let unhinted = write_font(&root.join("lxgw/LXGWWenKai-Regular.ttf"), &minimal_font('中'));
+        let roots = [root];
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(unhinted.as_str()));
+
+        let hinted = write_font(&roots[0].join("arphic/ukai.ttc"), &minimal_font('中'));
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
+    }
+
+    #[test]
+    fn font_scan_prefers_regular_weight() {
+        let dir = tempfile::tempdir().unwrap();
+        for weight in ["Black", "Bold", "Irregular", "Regular", "Thin"] {
+            let name = format!("NotoSansCJK-{weight}.ttc");
+            write_font(&dir.path().join(name), &minimal_font('中'));
+        }
+        let picked = fallback_path(&[dir.path().to_path_buf()], &[]).unwrap();
+        assert!(picked.ends_with("NotoSansCJK-Regular.ttc"), "{picked}");
+    }
+
+    #[test]
+    fn missing_system_cjk_font_falls_back_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = [dir.path().join("missing"), dir.path().to_path_buf()];
+        let embedded = cfg!(feature = "embedded-cjk-font");
+        assert_eq!(fallback_path(&empty, &["/missing/latin.ttf"]).is_some(), embedded);
+        if embedded {
+            return;
+        }
+        // Symbol-only fonts are not a Latin fallback; any scanned Latin font is.
+        write_font(&dir.path().join("Emoji.ttf"), &minimal_font('\u{1F600}'));
+        assert_eq!(fallback_path(&empty, &[]), None);
+        let scanned = write_font(&dir.path().join("Some-Latin.ttf"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[]).as_deref(), Some(scanned.as_str()));
+        // A well-known Latin path still outranks an arbitrary scanned one.
+        let known = write_font(&dir.path().join("known/latin.dat"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[&known]).as_deref(), Some(known.as_str()));
+    }
+
+    #[test]
+    fn font_scan_budget_is_per_root_and_depth_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crowded, small) = (dir.path().join("crowded"), dir.path().join("small"));
+        fs::create_dir_all(&crowded).unwrap();
+        for i in 0..4100 {
+            fs::write(crowded.join(format!("{i}.ttf")), b"").unwrap();
+        }
+        let reachable = write_font(&small.join("1/2/3/a.ttf"), b"x");
+        write_font(&small.join("1/2/3/4/too-deep.ttf"), b"x");
+        assert_eq!(discover_fonts_in_dirs(std::slice::from_ref(&crowded)).len(), 4096);
+        let fonts = discover_fonts_in_dirs(&[crowded, small]);
+        assert_eq!(fonts.len(), 4097);
+        assert!(fonts.contains(&reachable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn font_scan_enters_symlink_cycles_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("fonts");
+        // Shallow enough to be listed again through `a/z` and `b/z` without the guard.
+        let font = write_font(&root.join("z/a.ttf"), b"x");
+        for link in ["a", "b"] {
+            std::os::unix::fs::symlink(&root, root.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling.ttf")).unwrap();
+        let fonts = discover_fonts_in_dirs(std::slice::from_ref(&root));
+        assert_eq!(fonts.iter().filter(|f| f.ends_with("a.ttf")).collect::<Vec<_>>(), [&font]);
+        assert_eq!(fallback_path(&[root], &[]).is_some(), cfg!(feature = "embedded-cjk-font"));
+    }
+
+    #[test]
+    fn font_scan_roots_follow_runtime_config() {
+        let system = ["/usr/local/share/fonts", "/usr/share/fonts"].map(PathBuf::from);
+        let roots = |xdg: &'static str, home: &'static str| {
+            font_scan_roots(&cad_runtime::runtime_config::RuntimeConfig::from_lookup(|k| match k {
+                "XDG_DATA_HOME" => Some(xdg),
+                "HOME" => Some(home),
+                _ => None,
+            }))
+        };
+        assert_eq!(roots("", ""), system);
+        let user = ["/x/fonts", "/h/.local/share/fonts", "/h/.fonts"].map(PathBuf::from);
+        assert_eq!(roots("/x", "/h"), [&user[..], &system[..]].concat());
     }
 
     #[test]

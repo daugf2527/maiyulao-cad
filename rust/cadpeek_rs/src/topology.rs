@@ -321,6 +321,33 @@ fn parse_claimed_area_m2(s: &str) -> Option<f64> {
     crate::format_units::parse_claimed_area_m2(s)
 }
 
+/// Deterministic zero-regex lexer for parametric ratio/product dimension formulas
+/// such as `DN/2`, `L/3`, `H/4`, `2*D`, or `D*2`. Intentionally excludes `-` and `+`
+/// so ordinary axis/component codes (`A-1`, `M-20`, `P+1`, `B-12`) are never skipped.
+fn is_symbolic_formula_dim(s: &str) -> bool {
+    let is_var = |t: &str| {
+        !t.is_empty() && t.len() <= 4 && t.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    let is_num = |t: &str| {
+        !t.is_empty()
+            && t.bytes().any(|b| b.is_ascii_digit())
+            && t.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+    };
+    for part in s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let p = part.trim();
+        for op in ['/', '*'] {
+            if let Some((lhs, rhs)) = p.split_once(op) {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if (is_var(lhs) && is_num(rhs)) || (is_num(lhs) && is_var(rhs)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_descriptive_or_range_dim(s: &str) -> bool {
     static RANGE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let range_re = RANGE_RE
@@ -330,7 +357,7 @@ fn is_descriptive_or_range_dim(s: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if range_re.is_some_and(|r| r.is_match(trimmed)) {
+    if range_re.is_some_and(|r| r.is_match(trimmed)) || is_symbolic_formula_dim(trimmed) {
         return true;
     }
     // Structural prose detector: remove digits, common engineering unit/symbol tokens and punctuation;
@@ -5350,5 +5377,25 @@ mod tests {
             out.unchanged
         );
         assert_eq!(out.unchanged, 0);
+    }
+
+    #[test]
+    fn test_symbolic_formula_dim_lexer() {
+        // Positive formula cases
+        assert!(is_descriptive_or_range_dim("DN/2"));
+        assert!(is_descriptive_or_range_dim("L/3"));
+        assert!(is_descriptive_or_range_dim("H/4"));
+        assert!(is_descriptive_or_range_dim("2*D"));
+        assert!(is_descriptive_or_range_dim("D*2"));
+        // Negative cases: part/axis codes and normal dimensions must NOT be treated as formulas
+        assert!(!is_descriptive_or_range_dim("A-1"));
+        assert!(!is_descriptive_or_range_dim("M-20"));
+        assert!(!is_descriptive_or_range_dim("M-12"));
+        assert!(!is_descriptive_or_range_dim("B-2"));
+        assert!(!is_descriptive_or_range_dim("B-12"));
+        assert!(!is_descriptive_or_range_dim("P+1"));
+        assert!(!is_descriptive_or_range_dim("1500"));
+        assert!(!is_descriptive_or_range_dim("1200mm"));
+        assert!(!is_descriptive_or_range_dim("DN100"));
     }
 }

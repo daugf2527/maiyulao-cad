@@ -1894,6 +1894,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         &probe,
         &xref_status,
         None,
+        Some(path),
         cycle_total,
         depth_total,
     );
@@ -2046,6 +2047,7 @@ pub fn export_pdf_frames(
         &probe,
         &xref_status,
         None,
+        Some(path),
         cycle_total,
         depth_total,
     );
@@ -2150,6 +2152,7 @@ pub fn export_diff_redline_pdf(
         &probe,
         &xref_status,
         None,
+        Some(path),
         info.cycle_refs_count,
         info.depth_truncated_count,
     );

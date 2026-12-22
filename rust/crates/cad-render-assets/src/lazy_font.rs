@@ -74,6 +74,12 @@ impl LazyFont {
         })
     }
 
+    /// Whether `data` parses as a font whose first face maps `ch` to a real glyph,
+    /// without taking ownership of (or reading all of) the font bytes.
+    pub fn bytes_map_char(data: &[u8], ch: char) -> bool {
+        Face::parse(data, 0).is_ok_and(|face| face.glyph_index(ch).is_some_and(|gid| gid.0 != 0))
+    }
+
     /// Shared zero-copy backing bytes for `krilla::text::Font::new`.
     #[inline]
     pub fn krilla_data(&self) -> krilla::Data {

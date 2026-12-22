@@ -7,7 +7,15 @@ const { Readable, Writable } = require("stream");
 const { pipeline } = require("stream/promises");
 
 const maxBuffer = 64 * 1024 * 1024;
-const concurrency = Number(process.env.CADPEEK_NODE_CONCURRENCY ?? 2);
+const DEFAULT_CONCURRENCY = 2;
+function parseConcurrency(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_CONCURRENCY;
+  const text = String(raw).trim();
+  if (text === "") return DEFAULT_CONCURRENCY;
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value >= 1 ? value : NaN;
+}
+const concurrency = parseConcurrency(process.env.CADPEEK_NODE_CONCURRENCY);
 let running = 0;
 
 function safeRealpath(target) {

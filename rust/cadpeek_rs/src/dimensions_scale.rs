@@ -735,6 +735,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
     probe: &ProbeInfo,
     xref_status: &[fidelity_ext::XrefStatusItem],
     shx_dir: Option<&str>,
+    drawing_path: Option<&std::path::Path>,
     cycle_refs_count: usize,
     depth_truncated_count: usize,
 ) {
@@ -764,8 +765,9 @@ pub(crate) fn append_render_doc_degraded_reasons(
     if depth_truncated_count > 0 {
         push_unique(format!("block_depth_truncated({depth_truncated_count})"));
     }
-    let shx_reg = crate::render::cached_shx_registry(
+    let shx_reg = crate::render::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+        drawing_path,
     );
     let missing_shx = crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
     if !missing_shx.is_empty() {
