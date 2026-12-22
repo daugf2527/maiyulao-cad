@@ -421,7 +421,11 @@ fn expand_sparse_inserts_into_boxes(
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
-        if !entity_is_visible(e, layer_states) {
+        if cad_kernel::is_insert(e) {
+            if crate::doc_loader::entity_blocks_container(e, layer_states) {
+                continue;
+            }
+        } else if !entity_is_visible(e, layer_states) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
@@ -1212,6 +1216,7 @@ struct RichBuildCtx<'a> {
     expand_complex_linetypes: bool,
     generate_hatch_patterns: bool,
     decode_rasters: bool,
+    include_nonplot: bool,
 
     // Accumulated IR outputs
     styles: StyleTable,
@@ -2616,6 +2621,10 @@ impl<'a> RichBuildCtx<'a> {
         let n = self.origins.ranges.len();
         let eff_layer = visit.effective_layer;
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if !self.include_nonplot && visit.nonplot_in_source {
+            self.skip_entity(e, "nonplot");
+            return;
+        }
         if let Some(ref lf) = self.layer_filter {
             if !lf.contains(&eff_layer_lower) {
                 self.skip_entity(e, "layer_filter");
@@ -5081,6 +5090,7 @@ fn normalize_layout<'a>(
         expand_complex_linetypes: opts.expand_complex_linetypes,
         generate_hatch_patterns: opts.generate_hatch_patterns,
         decode_rasters: opts.decode_rasters,
+        include_nonplot: opts.include_nonplot,
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),

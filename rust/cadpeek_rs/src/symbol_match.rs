@@ -1381,6 +1381,7 @@ pub fn match_symbol_file_paged_rs(
         decode_rasters: false,
         shx_dir: None,
         layer_filter: None,
+        include_nonplot: false,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
     let matches = ranked_matches(&ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;

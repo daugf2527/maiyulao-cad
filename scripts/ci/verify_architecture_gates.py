@@ -1410,7 +1410,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-plugin-api/src/command_spec.rs", "verify_single_spec_parity"): 178,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
     ("rust/crates/cad-runtime/src/block_defs.rs", "collect_block_def_postorder"): 234,
-    ("rust/crates/cad-scene-ir/src/doc_loader.rs", "estimate_expanded_entities_with_clamped"): 158,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "load_cad_doc_typed"): 258,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "reconcile_block_record_owners"): 215,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "scan_dxf_preflight"): 291,

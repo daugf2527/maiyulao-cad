@@ -3612,6 +3612,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             decode_rasters: true,
             shx_dir: self.shx_dir.clone(),
             layer_filter: None,
+            include_nonplot: false,
         };
         let ir = build_rich_scene_ir_prepared_with_font(
             self.doc,
@@ -3748,13 +3749,9 @@ pub fn render_scene(
         cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
         view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
         allow_subpixel_cull: true,
-        allow_mega_guard: false,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: true,
         shx_dir: shx_dir.map(String::from),
         layer_filter,
+        ..RichBuildOptions::default()
     };
     let (font_pair, font_warn) = load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
