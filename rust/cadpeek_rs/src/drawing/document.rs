@@ -257,7 +257,8 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
     }
     if !standard_font_set {
         if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "msyh.ttc".into();
+            style.font_file = "simplex.shx".into();
+            style.big_font_file = "gbcbig.shx".into();
         }
     }
     let [x0, y0, x1, y1] = model_extents(&doc)?;

@@ -1447,7 +1447,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
     ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
-    ("rust/crates/cad-shx/src/lib.rs", "exec_special"): 235,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "call_by_name"): 541,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "eval_inner"): 350,
