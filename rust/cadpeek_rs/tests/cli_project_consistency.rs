@@ -12,10 +12,11 @@
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// CLI 调用的存活性上限（存活性检查，非性能断言）：实测公开集目录 audit 约 3 s（debug 构建），120 s ≥ 15×
 const LIVENESS: Duration = Duration::from_secs(120);
@@ -36,31 +37,8 @@ const XREF_OFFICE: [&str; 3] = [
     "title-block.dwg",
 ];
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录，作为 .maiyulao-context.toml 向上查找的边界
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
 fn public_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/public_dwgs")
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 /// 复制 xref_office 三件到 tmp/name，返回该目录

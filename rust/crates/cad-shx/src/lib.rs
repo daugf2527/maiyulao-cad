@@ -1208,7 +1208,7 @@ impl ShxFontRegistry {
         for d in extra_dirs {
             reg.add_dir(d);
         }
-        if let Some(env_dirs) = std::env::var_os("CADPEEK_SHX_DIR") {
+        if let Some(env_dirs) = cadpeek_shx_dir_env() {
             for dir in shx_dirs_from_env(&env_dirs) {
                 reg.add_dir(dir);
             }
@@ -1908,6 +1908,67 @@ fn normalize_shx_key(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     let lower = base.to_ascii_lowercase();
     lower.strip_suffix(".shx").unwrap_or(&lower).to_string()
+}
+
+/// The raw `CADPEEK_SHX_DIR` value, read in one place so SHX lookup and the `doctor` font
+/// diagnostics (#133) share a single environment read.
+fn cadpeek_shx_dir_env() -> Option<std::ffi::OsString> {
+    std::env::var_os("CADPEEK_SHX_DIR")
+}
+
+/// One SHX search directory as reported by `doctor` font diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShxSearchDirReport {
+    pub path: PathBuf,
+    /// `CADPEEK_SHX_DIR` or `default`.
+    pub source: &'static str,
+    pub exists: bool,
+    /// File names with a `.shx` extension (any case) directly inside the directory, sorted.
+    pub shx_files: Vec<String>,
+}
+
+/// Read-only list of the SHX directories a registry built without `--shx-dir` searches, in
+/// search order: every non-empty `CADPEEK_SHX_DIR` entry (split like the registry splits it),
+/// then the standard OS directories. Directories that do not exist are kept with
+/// `exists = false`. Nothing is created or written. Drawing-directory discovery
+/// (`for_doc_dir`) is per drawing and therefore not listed here.
+pub fn shx_search_dir_report() -> (Option<String>, Vec<ShxSearchDirReport>) {
+    let env_value = cadpeek_shx_dir_env()
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|v| !v.trim().is_empty());
+    let mut out: Vec<ShxSearchDirReport> = Vec::new();
+    let mut push = |dir: PathBuf, source: &'static str| {
+        if out.iter().any(|d| d.path == dir) {
+            return;
+        }
+        let exists = dir.is_dir();
+        let mut shx_files: Vec<String> = Vec::new();
+        if exists {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let fp = entry.path();
+                    let is_shx = fp
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("shx"));
+                    if is_shx && fp.is_file() {
+                        shx_files.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        shx_files.sort();
+        out.push(ShxSearchDirReport { path: dir, source, exists, shx_files });
+    };
+    if let Some(v) = cadpeek_shx_dir_env().filter(|_| env_value.is_some()) {
+        for dir in shx_dirs_from_env(&v) {
+            push(dir, "CADPEEK_SHX_DIR");
+        }
+    }
+    for d in standard_shx_dirs() {
+        push(d, "default");
+    }
+    (env_value, out)
 }
 
 /// Split a `CADPEEK_SHX_DIR` value into directories using the platform path-list separator
