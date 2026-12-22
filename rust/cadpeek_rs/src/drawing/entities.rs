@@ -96,12 +96,14 @@ pub(super) fn add_item(
     index: usize,
 ) -> Result<Handle, String> {
     let layer = item.layer.unwrap_or_else(|| "0".into());
-    let layer = doc
+    let layer_ref = doc
         .layers
         .get(&layer)
-        .ok_or_else(|| format!("unknown layer {layer}"))?
-        .name
-        .clone();
+        .ok_or_else(|| format!("unknown layer {layer}"))?;
+    if layer_ref.is_locked() {
+        return Err(format!("locked layer {}", layer_ref.name));
+    }
+    let layer = layer_ref.name.clone();
     use Shape::*;
     let mut e = match item.shape {
         Point { at } => EntityType::Point(acadrust::entities::Point::at(point(at))),

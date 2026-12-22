@@ -51,12 +51,13 @@ fn read_spec(input: &str) -> Result<Value, String> {
         Box::new(std::fs::File::open(input).map_err(|e| format!("Read {input}: {e}"))?)
     };
     let mut data = Vec::new();
+    const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
     reader
-        .take(16 * 1024 * 1024 + 1)
+        .take(MAX_SPEC_JSON_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    if data.len() > 16 * 1024 * 1024 {
-        return Err("InvalidArgs: drawing JSON exceeds 16 MiB".into());
+    if data.len() as u64 > MAX_SPEC_JSON_BYTES {
+        return Err("InvalidArgs: drawing JSON exceeds 64 MiB".into());
     }
     let spec =
         serde_json::from_slice(&data).map_err(|e| format!("InvalidArgs: drawing JSON: {e}"))?;
