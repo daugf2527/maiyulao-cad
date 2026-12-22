@@ -1315,15 +1315,14 @@ struct Pyo3InspectFrames<'a> {
     frames: Option<InspectFramesSection<'a>>,
 }
 
-/// Serialize a PyO3 result with the request's `doc_id` after `ok`, live `degraded_hints` after
+/// Serialize a PyO3 result with `doc_id` after `ok`, live `degraded_hints` after
 /// `degraded_reasons`, and the `extra` fields appended, like the CLI and MCP responses.
 fn pyo3_agent_json(
-    path: &str,
+    doc_id: Option<&str>,
     body: &impl Serialize,
     extra: impl Serialize,
 ) -> Result<String, CadError> {
-    let doc_id = crate::request_doc_id_or_derive(path);
-    serde_json::to_string(&TypedAgentEnvelope::with_doc_id(body, doc_id.as_deref(), extra))
+    serde_json::to_string(&TypedAgentEnvelope::with_doc_id(body, doc_id, extra))
         .map_err(|e| CadError::runtime(e.to_string()))
 }
 
@@ -1466,7 +1465,8 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
             save_context: false,
             fields_filter: None,
         })?;
-        return pyo3_agent_json(opts.path, &value, &envelope).map(|s| (s, 0));
+        let doc_id = crate::request_doc_id_or_derive(opts.path);
+        return pyo3_agent_json(doc_id.as_deref(), &value, &envelope).map(|s| (s, 0));
     }
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
@@ -1495,7 +1495,8 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         pack: &pack,
         save_context: false,
     })?;
-    let out = pyo3_agent_json(opts.path, &res, Chain2 { a: &native, b: &envelope })?;
+    let doc_id = crate::request_doc_id_or_derive(opts.path);
+    let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))
 }
 
@@ -1548,10 +1549,11 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         // Edit-preparation results carry no doc_id on any of the three surfaces.
         return Ok(query(opts.path, key, opts.layout, filters)?.to_string());
     }
-    crate::with_request_layout_snapshot(opts.path, opts.layout, || pyo3_query_in_request(opts))
+    pyo3_query_rows_json(opts)
 }
 
-fn pyo3_query_in_request(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
+/// Query results already carry the drawing identity as `snapshot_version`; `doc_id` repeats it.
+fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     let file_path = Path::new(opts.path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
 
@@ -1585,7 +1587,7 @@ fn pyo3_query_in_request(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        return pyo3_agent_json(opts.path, &value, &envelope);
+        return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
     let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
@@ -1617,7 +1619,7 @@ fn pyo3_query_in_request(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        return pyo3_agent_json(opts.path, &value, &envelope);
+        return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
     let query = crate::scene_ir::QueryPage::load(
@@ -1667,7 +1669,7 @@ fn pyo3_query_in_request(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             },
         )?;
         res.dynamic_blocks = dyn_blocks;
-        return pyo3_agent_json(opts.path, &res, &envelope);
+        return pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope);
     }
 
     let page = query.entities(opts.include_points, opts.include_occluded)?;
@@ -1683,7 +1685,7 @@ fn pyo3_query_in_request(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
         },
     )?;
-    pyo3_agent_json(opts.path, &page, &envelope)
+    pyo3_agent_json(page.snapshot_version.as_deref(), &page, &envelope)
 }
 
 /// Options for [`pyo3_block_instances_json`].
@@ -1702,14 +1704,6 @@ pub struct Pyo3BlockInstancesOpts<'a> {
 /// Core implementation of PyO3 `block_instances_file`, wired into read-only
 /// `.maiyulao-context.toml` discovery, typed `dynamic_blocks`, and [`ContextEnvelope`].
 pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<String, CadError> {
-    crate::with_request_layout_snapshot(opts.path, opts.layout, || {
-        pyo3_block_instances_in_request(opts)
-    })
-}
-
-fn pyo3_block_instances_in_request(
-    opts: &Pyo3BlockInstancesOpts<'_>,
-) -> Result<String, CadError> {
     let file_path = Path::new(opts.path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
     let mut res = crate::scene_ir::list_block_instances_rs_paged(
@@ -1735,7 +1729,7 @@ fn pyo3_block_instances_in_request(
         },
     )?;
     res.dynamic_blocks = dyn_blocks;
-    pyo3_agent_json(opts.path, &res, &envelope)
+    pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope)
 }
 
 /// Core implementation of PyO3 `audit_file`, wired into read-only `.maiyulao-context.toml`
