@@ -75,18 +75,25 @@ fn adaptive_chord_tolerance(doc: &CadDocument, layout_name: &str, vp: &Viewport)
     (0.75 * world_per_px).max(1e-4)
 }
 
+/// Output of [`composite_3d_solids_zbuf`]: rasterized triangle count plus host handles shaded.
+#[derive(Default)]
+pub(crate) struct ZBuf3dOutput {
+    pub tris: usize,
+    pub shaded_handles: HashSet<Handle>,
+}
+
 /// Compile 3D solids via `acadrust::render::compile` (`ShadedWithEdges`) and composite them
 /// into `pixmap` using an `f32` Z-buffer + two-sided Gouraud headlight shading + depth-tested
-/// visible crease edges. Returns the number of rasterized triangles (`0` if no shaded 3D fills).
+/// visible crease edges.
 pub(crate) fn composite_3d_solids_zbuf(
     doc: &CadDocument,
     layout_name: &str,
     vp: &Viewport,
     theme: ThemeMode,
     pixmap: &mut Pixmap,
-) -> Result<usize, String> {
+) -> Result<ZBuf3dOutput, String> {
     if !doc_has_3d_solids(doc) {
-        return Ok(0);
+        return Ok(ZBuf3dOutput::default());
     }
     let space = if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
         DisplaySpace::Model
@@ -132,7 +139,7 @@ pub(crate) fn composite_3d_solids_zbuf(
         }
     }
     if solid_handles.is_empty() {
-        return Ok(0);
+        return Ok(ZBuf3dOutput::default());
     }
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
@@ -148,24 +155,29 @@ pub(crate) fn composite_3d_solids_zbuf(
         theme,
     };
     for fill in &scene.fills {
+        crate::cache_version::check_cancelled()?;
         if fill.background || fill.normals.is_empty() || fill.triangles.len() < 3 {
             continue;
         }
-        tris_drawn += rasterize_fill(&mut fb, fill, vp);
+        tris_drawn += rasterize_fill(&mut fb, fill, vp)?;
     }
     // Scale-adaptive depth bias relative to scene Z span.
     let depth_bias = ((z_max - z_min).max(1e-3) * 1.5e-3) as f32;
-    let edge_rgb = if theme == ThemeMode::Dark {
-        [214u8, 222, 232]
-    } else {
-        [38u8, 46, 56]
+    let edge_rgb = match theme {
+        ThemeMode::Dark => [214u8, 222, 232],
+        ThemeMode::Bw => [16u8, 16, 16],
+        ThemeMode::Light => [38u8, 46, 56],
     };
     for stroke in &scene.strokes {
+        crate::cache_version::check_cancelled()?;
         if stroke.path == DrawPath::Dedicated && solid_handles.contains(&stroke.source.handle) {
             rasterize_stroke_ztested(&mut fb, stroke, vp, depth_bias, edge_rgb);
         }
     }
-    Ok(tris_drawn)
+    Ok(ZBuf3dOutput {
+        tris: tris_drawn,
+        shaded_handles: solid_handles,
+    })
 }
 
 struct ZBufTarget<'a> {
@@ -210,27 +222,37 @@ fn unit_vec3(v: Vector3) -> [f32; 3] {
 }
 
 fn fill_base_rgb(fill: &Fill, idx: usize, theme: ThemeMode) -> [u8; 3] {
-    if let Some(&c) = fill.vertex_rgb.get(idx) {
-        return c;
-    }
-    if fill.style.aci7 {
-        if theme == ThemeMode::Dark {
-            [188, 198, 210]
-        } else {
-            [196, 204, 214]
+    let raw = if let Some(&c) = fill.vertex_rgb.get(idx) {
+        c
+    } else if fill.style.aci7 {
+        match theme {
+            ThemeMode::Dark => [188, 198, 210],
+            ThemeMode::Bw => [212, 212, 212],
+            ThemeMode::Light => [196, 204, 214],
         }
     } else {
         fill.style.rgb
+    };
+    if theme == ThemeMode::Bw {
+        let luma = (0.299 * f32::from(raw[0]) + 0.587 * f32::from(raw[1]) + 0.114 * f32::from(raw[2]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        [luma, luma, luma]
+    } else {
+        raw
     }
 }
 
-fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> usize {
+fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> Result<usize, String> {
     let mut drawn = 0usize;
     let has_vnorm = fill.normals.len() == fill.triangles.len();
     let wf = fb.w as i32;
     let hf = fb.h as i32;
     let tri_count = fill.triangles.len() / 3;
     for t in 0..tri_count {
+        if t & 4095 == 0 {
+            crate::cache_version::check_cancelled()?;
+        }
         let i0 = t * 3;
         let (a, b, c) = (fill.triangles[i0], fill.triangles[i0 + 1], fill.triangles[i0 + 2]);
         if !(a.x.is_finite() && a.y.is_finite() && a.z.is_finite()
@@ -296,7 +318,7 @@ fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> usize 
         }
         drawn += 1;
     }
-    drawn
+    Ok(drawn)
 }
 
 fn rasterize_stroke_ztested(
@@ -371,9 +393,17 @@ mod tests {
         let mut pixmap = Pixmap::new(pw, ph).unwrap();
         pixmap.fill(tiny_skia::Color::WHITE);
 
-        let tris = composite_3d_solids_zbuf(&doc, "Model", &vp, ThemeMode::Light, &mut pixmap)
+        let out = composite_3d_solids_zbuf(&doc, "Model", &vp, ThemeMode::Light, &mut pixmap)
             .expect("zbuf render");
-        assert!(tris >= 8, "expected >= 8 non-degenerate top/bottom box triangles, got {tris}");
+        assert!(
+            out.tris >= 8,
+            "expected >= 8 non-degenerate top/bottom box triangles, got {}",
+            out.tris
+        );
+        assert!(
+            !out.shaded_handles.is_empty(),
+            "expected shaded solid handle to be recorded"
+        );
 
         let (cx, cy) = vp.to_px_f64(50.0, 50.0);
         let idx = (cy.round() as usize * pw as usize + cx.round() as usize) * 4;

@@ -1317,6 +1317,7 @@ struct RichBuildCtx<'a> {
     decode_rasters: bool,
     include_nonplot: bool,
     skip_acis_wireframe: bool,
+    shaded_3d_handles: Option<&'a std::collections::HashSet<acadrust::Handle>>,
 
     // Accumulated IR outputs
     styles: StyleTable,
@@ -3326,7 +3327,13 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Region(_)
             | EntityType::Surface(_)
             | EntityType::Body(_) => {
-                if self.skip_acis_wireframe && !matches!(e, EntityType::Region(_)) {
+                let shaded_by_zbuf = !self.in_xref
+                    && !matches!(e, EntityType::Region(_))
+                    && match self.shaded_3d_handles {
+                        Some(handles) => handles.contains(&e.common().handle),
+                        None => self.skip_acis_wireframe,
+                    };
+                if shaded_by_zbuf {
                     return;
                 }
                 let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
@@ -3564,7 +3571,7 @@ impl<'a> RichBuildCtx<'a> {
                     } else {
                         self.primitives.push(RichPrimitive::FilledContours {
                             contours: loops,
-                            fill_rule: RichFillRule::EvenOdd,
+                            fill_rule,
                             use_fill_palette: true,
                             alpha_override: Some(alpha_u8),
                             gradient: None,
@@ -3600,7 +3607,10 @@ impl<'a> RichBuildCtx<'a> {
             )
         }).flatten();
         let cov = match res {
-            Some(HatchPatternOutput::Segments(segments)) if !segments.is_empty() => {
+            Some(HatchPatternOutput::Segments(segments)) if segments.is_empty() => {
+                return;
+            }
+            Some(HatchPatternOutput::Segments(segments)) => {
                 self.hatch_segments_total = self.hatch_segments_total.saturating_add(segments.len());
                 self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
                     crate::rich_ir::StrokeSegmentsData {
@@ -3616,20 +3626,28 @@ impl<'a> RichBuildCtx<'a> {
                 return;
             }
             Some(HatchPatternOutput::SolidCoverage(c)) => c,
-            _ => cad_scene_ir::hatch_table::analytical_hatch_coverage(
-                &crate::presentation::pattern_lines(h),
-                self.px_per_unit,
-                meta.stroke_px,
-            ),
+            None => {
+                let m = &meta.world.0;
+                let raw_scale = 0.5 * (m[0].hypot(m[4]) + m[1].hypot(m[5]));
+                let w_scale = if raw_scale.is_finite() && raw_scale > 1e-12 {
+                    raw_scale
+                } else {
+                    1.0
+                };
+                cad_scene_ir::hatch_table::analytical_hatch_coverage(
+                    &cad_scene_ir::hatch_table::resolve_hatch_lines(h),
+                    self.px_per_unit * w_scale,
+                    meta.stroke_px,
+                )
+            }
         };
-        let a = if cov > 0.0 {
-            ((meta.alpha_u8 as f64) * cov).round().clamp(1.0, 255.0) as u8
-        } else {
-            meta.alpha_u8
-        };
+        if !cov.is_finite() || cov <= 0.0 {
+            return;
+        }
+        let a = ((meta.alpha_u8 as f64) * cov).round().clamp(1.0, 255.0) as u8;
         self.primitives.push(RichPrimitive::FilledContours {
             contours: loops,
-            fill_rule: RichFillRule::EvenOdd,
+            fill_rule,
             use_fill_palette: true,
             alpha_override: Some(a),
             gradient: None,
@@ -5271,6 +5289,7 @@ fn normalize_layout<'a>(
         decode_rasters: opts.decode_rasters,
         include_nonplot: opts.include_nonplot,
         skip_acis_wireframe: opts.skip_acis_wireframe,
+        shaded_3d_handles: opts.shaded_3d_handles.as_ref(),
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),

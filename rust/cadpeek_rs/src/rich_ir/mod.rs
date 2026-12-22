@@ -540,6 +540,8 @@ pub struct RichBuildOptions {
     /// Skip emitting 2D wireframe strokes for `3DSOLID`/`SURFACE`/`BODY` when already rendered
     /// by the shaded Z-buffer pass (`render_3d_zbuf`).
     pub skip_acis_wireframe: bool,
+    /// Host document handles actually shaded by `render_3d_zbuf` (never XREF child solids).
+    pub shaded_3d_handles: Option<std::collections::HashSet<acadrust::Handle>>,
 }
 
 impl Default for RichBuildOptions {
@@ -558,6 +560,7 @@ impl Default for RichBuildOptions {
             layer_filter: None,
             include_nonplot: false,
             skip_acis_wireframe: false,
+            shaded_3d_handles: None,
         }
     }
 }

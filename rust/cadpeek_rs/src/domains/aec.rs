@@ -1303,6 +1303,7 @@ pub(crate) fn extract_axis_grid_with_doc(
         layer_filter: None,
         include_nonplot: false,
         skip_acis_wireframe: false,
+        shaded_3d_handles: None,
     };
     let ir = build_rich_scene_ir_prepared(doc, path, &prepared, &opts);
     let do_rot = prepared.ucs_deg.abs() > 1.0;
@@ -2037,6 +2038,7 @@ pub fn overlay_check_rs_with_pack(
             layer_filter: None,
             include_nonplot: false,
             skip_acis_wireframe: false,
+        shaded_3d_handles: None,
         };
         let ir = build_rich_scene_ir_prepared(&doc, p, &prepared, &opts);
         let do_rot = prepared.ucs_deg.abs() > 1.0;

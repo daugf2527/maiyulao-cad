@@ -127,22 +127,24 @@ fn push_stacked_span<'a>(
     let (pen, tallest, down, bottom, right) = cur;
     let x_base = if ctx.vertical { ctx.column } else { *pen };
     if !ctx.st.numerator.is_empty() {
+        let off = ctx.height * 0.45;
         runs.push(Run {
             text: ctx.st.numerator.clone(),
             x: x_base + 0.5 * (slot_w - num_w),
-            y: if ctx.vertical { -*down - sub_h } else { 0.0 },
-            y_offset: ctx.height * 0.45,
+            y: if ctx.vertical { -*down - sub_h + off } else { 0.0 },
+            y_offset: if ctx.vertical { 0.0 } else { off },
             height: sub_h,
             width: ctx.width,
             properties: ctx.properties,
         });
     }
     if !ctx.st.denominator.is_empty() {
+        let off = -ctx.height * 0.10;
         runs.push(Run {
             text: ctx.st.denominator.clone(),
             x: x_base + 0.5 * (slot_w - den_w),
-            y: if ctx.vertical { -*down - sub_h } else { 0.0 },
-            y_offset: -ctx.height * 0.10,
+            y: if ctx.vertical { -*down - sub_h + off } else { 0.0 },
+            y_offset: if ctx.vertical { 0.0 } else { off },
             height: sub_h,
             width: ctx.width,
             properties: ctx.properties,
@@ -439,5 +441,15 @@ mod tests {
         let den = &result.runs[2];
         assert!(num.y > den.y, "numerator must sit above denominator: num={:?} den={:?}", num.y, den.y);
         assert!((num.height - 2.6).abs() < 1e-6 && (den.height - 2.6).abs() < 1e-6);
+
+        let mv = MText {
+            attachment_point: AttachmentPoint::TopLeft,
+            drawing_direction: DrawingDirection::TopToBottom,
+            ..MText::default()
+        };
+        let vres = layout(&mv, &doc, 4.0, 1.0, None);
+        let vnum = vres.runs.iter().find(|r| r.text == "+0.05").expect("vertical numerator");
+        let vden = vres.runs.iter().find(|r| r.text == "-0.02").expect("vertical denominator");
+        assert!(vnum.y > vden.y, "vertical stacked runs must not overlap: vnum={:?} vden={:?}", vnum.y, vden.y);
     }
 }

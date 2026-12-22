@@ -3783,6 +3783,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             layer_filter: None,
             include_nonplot: false,
             skip_acis_wireframe: false,
+            shaded_3d_handles: None,
         };
         let ir = build_rich_scene_ir_prepared_with_font(
             self.doc,
@@ -3824,6 +3825,19 @@ fn shx_registry_for_render(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(path),
     )
+}
+
+/// Composite 3D ACIS solids when no layer filter is active and return `(tris, shaded_handles)`.
+fn composite_3d_layer(
+    doc: &CadDocument,
+    raw_layout: &str,
+    vp: &Viewport,
+    theme_mode: ThemeMode,
+    pixmap: &mut Pixmap,
+) -> Result<(usize, Option<std::collections::HashSet<acadrust::types::Handle>>), String> {
+    let out = crate::render_3d_zbuf::composite_3d_solids_zbuf(doc, raw_layout, vp, theme_mode, pixmap)?;
+    let handles = (!out.shaded_handles.is_empty()).then_some(out.shaded_handles);
+    Ok((out.tris, handles))
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
@@ -3926,10 +3940,12 @@ pub fn render_scene(
             .collect();
         if s.is_empty() { None } else { Some(s) }
     });
-    let zbuf_3d_tris = if layers.is_none() {
-        crate::render_3d_zbuf::composite_3d_solids_zbuf(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
-    } else { 0 };
-    let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, ..RichBuildOptions::default() };
+    let (zbuf_3d_tris, shaded_3d_handles) = if layers.is_none() {
+        composite_3d_layer(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
+    } else {
+        (0, None)
+    };
+    let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, shaded_3d_handles, ..RichBuildOptions::default() };
     let (font_pair, font_warn) = load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);

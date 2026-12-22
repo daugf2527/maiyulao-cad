@@ -1504,6 +1504,7 @@ fn render_prepared_into_pdf_doc(
         layer_filter: layer_filter.cloned(),
         include_nonplot: false,
         skip_acis_wireframe: false,
+        shaded_3d_handles: None,
     };
     let ir = build_rich_scene_ir_prepared_with_font(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),

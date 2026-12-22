@@ -2900,6 +2900,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         layer_filter,
         include_nonplot: false,
         skip_acis_wireframe: false,
+        shaded_3d_handles: None,
     };
     let font = load_tile_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());

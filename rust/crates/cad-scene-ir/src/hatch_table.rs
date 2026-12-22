@@ -600,7 +600,7 @@ pub fn analytical_hatch_coverage(
     (1.0 - unfilled).clamp(0.0, 1.0)
 }
 
-fn resolve_hatch_lines(h: &Hatch) -> Vec<HatchPatternLine> {
+pub fn resolve_hatch_lines(h: &Hatch) -> Vec<HatchPatternLine> {
     let native = crate::presentation::pattern_lines(h);
     let mut lines: Vec<HatchPatternLine> = if !native.is_empty() {
         native.to_vec()
@@ -652,9 +652,17 @@ pub fn generate_hatch_pattern_or_coverage(
     if lines.is_empty() {
         return None;
     }
+    let m = &world.0;
+    let raw_scale = 0.5 * (m[0].hypot(m[4]) + m[1].hypot(m[5]));
+    let world_scale = if raw_scale.is_finite() && raw_scale > 1e-12 {
+        raw_scale
+    } else {
+        1.0
+    };
+    let eff_px_per_unit = params.px_per_unit * world_scale;
     let w_px = params.stroke_px.max(0.5);
     if bw * params.px_per_unit < 2.0 * w_px && bh * params.px_per_unit < 2.0 * w_px {
-        let cov = analytical_hatch_coverage(&lines, params.px_per_unit, w_px);
+        let cov = analytical_hatch_coverage(&lines, eff_px_per_unit, w_px);
         return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
     }
 
@@ -670,9 +678,10 @@ pub fn generate_hatch_pattern_or_coverage(
         if !step_perp.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        let d_px = step_perp * params.px_per_unit;
+        let step_perp_w = step_perp * world_scale;
+        let d_px = step_perp_w * params.px_per_unit;
         let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
-        let est_lines = (diag / step_perp).ceil();
+        let est_lines = (diag / step_perp_w).ceil();
         if d_px < 2.0 * w_px || est_total_lines + est_lines > (params.max_segs as f64).max(1000.0) {
             unfilled *= 1.0 - cov_k;
             continue;
@@ -724,7 +733,13 @@ pub fn generate_hatch_pattern_or_coverage(
     }
     if segs.is_empty() {
         let cov = (1.0 - unfilled).clamp(0.0, 1.0);
-        (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov))
+        if cov > 0.0 {
+            Some(HatchPatternOutput::SolidCoverage(cov))
+        } else {
+            // Pattern lines were resolvable but missed this polygon (sparse gap): emit nothing
+            // rather than signalling missing-pattern fallback to an opaque solid fill.
+            Some(HatchPatternOutput::Segments(Vec::new()))
+        }
     } else {
         Some(HatchPatternOutput::Segments(segs))
     }
@@ -1130,5 +1145,23 @@ mod tests {
         )
         .expect("resolvable hatch must produce Segments");
         assert!(matches!(wide, HatchPatternOutput::Segments(ref s) if s.len() >= 40));
+
+        // 1000x scaled INSERT turns local spacing 3.175 into 3175 world units (resolvable, NOT solid).
+        let scaled_1000 = crate::transform::Mat4::from_affine2d([1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0]);
+        let scaled_out = generate_hatch_pattern_or_coverage(
+            &h,
+            HatchRenderParams {
+                wcs_bbox: (0.0, 0.0, 100_000.0, 100_000.0),
+                px_per_unit: 0.002,
+                max_segs: 3500,
+                stroke_px: 0.95,
+            },
+            &scaled_1000,
+        )
+        .expect("1000x scaled hatch");
+        assert!(
+            matches!(scaled_out, HatchPatternOutput::Segments(_)),
+            "1000x scaled INSERT hatch must use world spacing, not collapse to SolidCoverage: {scaled_out:?}"
+        );
     }
 }

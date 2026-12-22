@@ -987,22 +987,38 @@ pub fn block_may_have_explicit_layer(
     cache: &mut HashMap<String, bool>,
     stack: &mut Vec<String>,
 ) -> bool {
+    block_may_have_explicit_layer_inner(doc, block_name, cache, stack).0
+}
+
+fn block_may_have_explicit_layer_inner(
+    doc: &CadDocument,
+    block_name: &str,
+    cache: &mut HashMap<String, bool>,
+    stack: &mut Vec<String>,
+) -> (bool, bool) {
     if block_name.is_empty() {
-        return false;
+        return (false, false);
     }
     let key = block_name.to_ascii_lowercase();
     if let Some(&cached) = cache.get(&key) {
-        return cached;
+        return (cached, false);
     }
     if stack.iter().any(|s| s == &key) {
-        return false;
+        return (false, true);
     }
     let Some(br) = resolve_block_record(doc, block_name) else {
         cache.insert(key, false);
-        return false;
+        return (false, false);
     };
+    // External references appear as empty stubs in the host document; their real entities
+    // live in the child document and may reside on ON layers even when the host INSERT layer is OFF.
+    if br.flags.is_xref || br.flags.is_xref_overlay {
+        cache.insert(key, true);
+        return (true, false);
+    }
     stack.push(key.clone());
     let mut found = false;
+    let mut hit_cycle = false;
     for &h in &br.entity_handles {
         let Some(be) = doc.get_entity(h) else {
             continue;
@@ -1017,16 +1033,25 @@ pub fn block_may_have_explicit_layer(
                 .attributes
                 .iter()
                 .any(|a| !a.common.layer.is_empty() && a.common.layer != "0")
-                || block_may_have_explicit_layer(doc, &ins.block_name, cache, stack)
             {
+                found = true;
+                break;
+            }
+            let (child_found, child_cycle) =
+                block_may_have_explicit_layer_inner(doc, &ins.block_name, cache, stack);
+            hit_cycle |= child_cycle;
+            if child_found {
                 found = true;
                 break;
             }
         }
     }
     stack.pop();
-    cache.insert(key, found);
-    found
+    // Never poison the memo cache with `false` when a cycle back-edge truncated traversal.
+    if found || !hit_cycle {
+        cache.insert(key, found);
+    }
+    (found, hit_cycle)
 }
 
 /// Single authoritative push-based CAD scene expansion state machine.
@@ -2439,5 +2464,37 @@ mod tests {
         walker.walk_entities(&doc, acadrust::Handle::NULL, &ents, &ls, Mat4::IDENTITY, "Model", &mut hooks, &mut sink);
         assert_eq!(sink.insert_hidden, vec![("OFF_CONT".to_string(), true)]);
         assert_eq!(sink.leaves, vec![("ON_CHILD".to_string(), 1.0)]);
+    }
+
+    #[test]
+    fn block_may_have_explicit_layer_keeps_xref_stubs_and_does_not_poison_cycles() {
+        let mut doc = CadDocument::new();
+        // Empty XREF stub must return true so OFF-layer XREF INSERTs still expand child docs.
+        let mut xref = acadrust::tables::BlockRecord::new("XREF_CHILD");
+        xref.flags.is_xref = true;
+        doc.block_records.add(xref).expect("add xref");
+        let mut cache = HashMap::new();
+        let mut stack = Vec::new();
+        assert!(block_may_have_explicit_layer(&doc, "XREF_CHILD", &mut cache, &mut stack));
+
+        // Mutual cycle A -> B -> A where A has an explicit-layer entity after INSERT B:
+        // checking A must NOT permanently cache `false` for B.
+        let mut br_a = acadrust::tables::BlockRecord::new("CYC_A");
+        let ins_b = acadrust::entities::Insert::new("CYC_B", acadrust::types::Vector3::ZERO);
+        br_a.entity_handles.push(doc.add_entity(EntityType::Insert(ins_b)).expect("ins_b"));
+        let mut line_on = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line_on.common.layer = "EXPLICIT".to_string();
+        br_a.entity_handles.push(doc.add_entity(EntityType::Line(line_on)).expect("line_on"));
+        doc.block_records.add(br_a).expect("add A");
+
+        let mut br_b = acadrust::tables::BlockRecord::new("CYC_B");
+        let ins_a = acadrust::entities::Insert::new("CYC_A", acadrust::types::Vector3::ZERO);
+        br_b.entity_handles.push(doc.add_entity(EntityType::Insert(ins_a)).expect("ins_a"));
+        doc.block_records.add(br_b).expect("add B");
+
+        cache.clear();
+        stack.clear();
+        assert!(block_may_have_explicit_layer(&doc, "CYC_A", &mut cache, &mut stack));
+        assert!(block_may_have_explicit_layer(&doc, "CYC_B", &mut cache, &mut stack));
     }
 }

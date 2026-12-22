@@ -760,6 +760,7 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
         layer_filter,
         include_nonplot: false,
         skip_acis_wireframe: false,
+        shaded_3d_handles: None,
     };
     let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
@@ -1926,6 +1927,7 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         layer_filter,
         include_nonplot: false,
         skip_acis_wireframe: false,
+        shaded_3d_handles: None,
     };
     let (font_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
