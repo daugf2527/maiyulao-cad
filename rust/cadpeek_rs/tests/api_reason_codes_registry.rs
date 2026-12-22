@@ -14,14 +14,14 @@
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
 
 use cad_plugin_api::reason_codes::{
-    classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, REASON_CODES_VERSION,
+    classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 3] = [FROZEN_V1, FROZEN_V2, FROZEN_V3];
+const SNAPSHOTS: [&[&str]; 4] = [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -219,6 +219,7 @@ fn frozen_v1_matches_independent_snapshot() {
 /// 在 ALL 末尾追加码却不新增快照、新增快照却不递增版本、递增版本却不新增快照，都会失败
 #[test]
 fn version_matches_frozen_snapshots() {
+    assert_eq!(&FROZEN_V2[FROZEN_V1_EXPECTED.len()..], &["xref_cycle_truncated"]);
     assert_eq!(
         REASON_CODES_VERSION as usize,
         SNAPSHOTS.len(),

@@ -1,14 +1,21 @@
 name: Docker image (GHCR / Docker Hub)
 
 # Publishes a multi-arch GHCR (and optional Docker Hub) image.
-# - Release tags (release: [published] or workflow_dispatch with tag=vX.Y.Z):
-#   reuses the already-built, glibc<=2.35-verified GitHub Release Linux binaries
-#   via Dockerfile.prebuilt (~1 min, zero Rust recompilation, SHA-256 verified).
+# - Release tags (release: [published], repository_dispatch from release.yml,
+#   or workflow_dispatch with tag=vX.Y.Z): reuses the already-built,
+#   glibc<=2.35-verified GitHub Release Linux binaries via Dockerfile.prebuilt
+#   (~1 min, zero Rust recompilation, SHA-256 verified).
 # - Non-tag manual dispatch (e.g. main without tag): builds from source via Dockerfile.
+# Note: a Release created with the workflow GITHUB_TOKEN does not emit
+# `release: published` to other workflows. repository_dispatch is an explicit
+# GITHUB_TOKEN exception, so release.yml dispatches this workflow after the
+# GitHub Release is published.
 
 on:
   release:
     types: [published]
+  repository_dispatch:
+    types: [docker-publish]
   workflow_dispatch:
     inputs:
       tag:
@@ -20,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-publish-${{ inputs.tag || github.ref_name }}
+  group: docker-publish-${{ github.event.client_payload.tag || inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -55,12 +62,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
           ASSET_TARGET: ${{ matrix.asset_target }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             ASSET="maiyulao-cad-${TAG}-${ASSET_TARGET}.tar.gz"
             mkdir -p /tmp/release-dl prebuilt
             ok=0
@@ -171,16 +178,22 @@ jobs:
       - name: Resolve effective version tags
         id: ver
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+          if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
             echo "is_release=true" >> "$GITHUB_OUTPUT"
-            echo "version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
+            echo "version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}" >> "$GITHUB_OUTPUT"
             echo "minor=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+            if [ -n "${BASH_REMATCH[4]}" ]; then
+              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "version=sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
             echo "minor=" >> "$GITHUB_OUTPUT"
           fi
@@ -205,7 +218,7 @@ jobs:
         run: |
           IMAGE="ghcr.io/daugf2527/maiyulao-cad"
           TAGS=(-t "${IMAGE}:${{ steps.ver.outputs.version }}")
-          if [ "${{ steps.ver.outputs.is_release }}" = "true" ]; then
+          if [ "${{ steps.ver.outputs.is_release }}" = "true" ] && [ "${{ steps.ver.outputs.is_prerelease }}" != "true" ]; then
             TAGS+=(-t "${IMAGE}:${{ steps.ver.outputs.minor }}" -t "${IMAGE}:latest")
           fi
           SOURCES=()
@@ -236,7 +249,7 @@ jobs:
         run: |
           IMAGE="docker.io/${DOCKERHUB_USERNAME}/maiyulao-cad"
           TAGS=(-t "${IMAGE}:${{ steps.ver.outputs.version }}")
-          if [ "${{ steps.ver.outputs.is_release }}" = "true" ]; then
+          if [ "${{ steps.ver.outputs.is_release }}" = "true" ] && [ "${{ steps.ver.outputs.is_prerelease }}" != "true" ]; then
             TAGS+=(-t "${IMAGE}:${{ steps.ver.outputs.minor }}" -t "${IMAGE}:latest")
           fi
           SOURCES=()

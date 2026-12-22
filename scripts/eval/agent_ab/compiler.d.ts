@@ -115,7 +115,7 @@ declare namespace cad {
   interface DrawingDoc {
     readonly path: string;
     readonly layout: string;
-    summary(): DocSummary;
+    summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
     entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
@@ -129,8 +129,6 @@ declare namespace cad {
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
     decompile(opts?: { include_hidden?: boolean }): { snapshot_version: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string };
-    /** Stream active layout directly to a DrawingSpec JSON file inside workspace (bypasses JS heap limits). */
-    exportSpec(outPath: string, opts?: { include_hidden?: boolean }): { ok: boolean; path: string; snapshot_version: string; layout: string; units: string; layer_count: number; block_count: number; block_entity_count: number; entity_count: number; total_entity_count: number; bytes: number; loss_report: object };
     /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
@@ -143,7 +141,7 @@ declare namespace cad {
   }
 
   class Drawing {
-    constructor(opts?: { units?: string; base_spec?: string });
+    constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
     line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
@@ -168,17 +166,27 @@ declare namespace cad {
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
     toSpec(): object;
-    save(outPath: string, opts?: Opts): Result;
+    save(outPath: string, opts?: { include_entities?: boolean; include_changes?: boolean }): Result;
+    close(): Result;
+    dispose(): Result;
   }
 
   class EditTransaction {
+    layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
+    block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
+    add(entitySpec: object): this;
+    line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
+    circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
+    polyline(points: Pt[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
+    text(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string }): this;
+    insert(blockName: string, x: number | Pt, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
     move(targets: string | EntityInfo | Array<string | EntityInfo>, dx: number, dy: number): this;
     rotate(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, angleDeg: number): this;
     scale(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, factor: number): this;
     delete(targets: string | EntityInfo | Array<string | EntityInfo>): this;
     set(target: string | EntityInfo, patch: Opts): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
-    commit(outPath: string): Result;
+    commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
   }
 
   interface SketchConstraintOpts { priority?: number; weight?: number; label?: string; }
@@ -257,7 +265,7 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
-  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean }): DrawingDoc;
+  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
   function ir(opts?: { units?: string }): ConstructionIR;

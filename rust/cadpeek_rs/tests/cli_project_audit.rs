@@ -16,14 +16,12 @@ use acadrust::sheet_set::{LayoutReference, SheetSetDatabase};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// CLI 调用与 MCP 读取 / 退出等待的存活性上限（存活性检查，非性能断言）：
 /// 实测最慢一次调用约 0.3 s（xref_office 三图目录 audit，debug 构建），60 s 远超 15×
@@ -35,7 +33,9 @@ const POLL: Duration = Duration::from_millis(20);
 /// 失败消息中引用的 stderr 尾部字节数
 const STDERR_TAIL_BYTES: usize = 2000;
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+#[path = "support/directory.rs"]
+mod directory;
+use directory::{ reasons, stderr_tail, write_line_dxf, McpSession};
 
 /// 公开样本 xref_office 的三张图纸
 const XREF_OFFICE: [&str; 3] = [
@@ -43,60 +43,6 @@ const XREF_OFFICE: [&str; 3] = [
     "Landscaping_REV1.dwg",
     "title-block.dwg",
 ];
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量，CLI 与 MCP 子进程都经此创建
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录，作为 .maiyulao-context.toml 向上查找的边界
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
-}
-
-/// 读取 stderr 捕获文件的末尾约 STDERR_TAIL_BYTES 字节，临时目录绝对路径替换为 <tmp>
-fn stderr_tail(path: &Path, tmp: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    let start = bytes.len().saturating_sub(STDERR_TAIL_BYTES);
-    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
-    let quoted = serde_json::to_string(path_str(tmp)).expect("serialize tmp path");
-    text.replace(&quoted[1..quoted.len() - 1], "<tmp>")
-        .replace(path_str(tmp), "<tmp>")
-}
-
-/// 组码与值各占一行的 DXF 片段
-fn dxf(items: &[&str]) -> String {
-    items.iter().map(|item| format!("{item}\n")).collect()
-}
-
-/// R12 图纸：$ACADVER AC1009、$INSUNITS 4（毫米），ENTITIES 中一条从 (0,0) 到 (len,len) 的 LINE
-fn write_line_dxf(path: &Path, len: &str) {
-    let body = [
-        dxf(&[
-            "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009", "9", "$INSUNITS", "70",
-            "4", "0", "ENDSEC",
-        ]),
-        dxf(&[
-            "0", "SECTION", "2", "ENTITIES", "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0",
-            "11", len, "21", len, "31", "0", "0", "ENDSEC", "0", "EOF",
-        ]),
-    ]
-    .concat();
-    std::fs::write(path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-}
 
 /// 有界运行 CLI（可指定工作目录）：stdout / stderr 重定向到临时目录根部的文件，每 POLL 轮询
 /// try_wait；超过 LIVENESS 先 kill + wait 回收再 panic。返回 (退出状态, stdout 文本, stderr 尾部)
@@ -155,14 +101,6 @@ fn sheet<'a>(v: &'a Value, name: &str) -> &'a Value {
     let hits: Vec<&Value> = sheets(v).iter().filter(|s| s["file_path"] == name).collect();
     assert_eq!(hits.len(), 1, "exactly one sheet for {name}: {hits:?}");
     hits[0]
-}
-
-/// 根对象 degraded_reasons（缺省视为空）
-fn reasons(v: &Value) -> Vec<&str> {
-    v["degraded_reasons"]
-        .as_array()
-        .map(|a| a.iter().map(|r| r.as_str().expect("reason is a string")).collect())
-        .unwrap_or_default()
 }
 
 /// 断言根对象含 expected 原因、degraded == true，同下标提示的 reason_code 为 code，提示与原因 1:1
@@ -226,168 +164,6 @@ fn stage_sheet_set(tmp: &Path) -> PathBuf {
     }
     db.write(path_str(&dst_path)).expect("write project.dst");
     proj
-}
-
-/// `maiyulao-cad mcp --profile core` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc，
-/// stderr 重定向到临时目录内的文件；一次只发一个请求，下一行响应的 id 必须与之相同
-struct McpSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    reader: Option<JoinHandle<()>>,
-    tmp: PathBuf,
-    stderr_path: PathBuf,
-}
-
-impl McpSession {
-    fn spawn(tmp: &Path) -> Self {
-        let stderr_path = tmp.join("mcp.stderr");
-        // 审计目录在临时目录内，用 --workspace 放行
-        let mut child = hermetic_cmd()
-            .args(["mcp", "--profile", "core", "--workspace"])
-            .arg(tmp)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(File::create(&stderr_path).expect("create MCP stderr capture"))
-            .spawn()
-            .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        McpSession {
-            child,
-            stdin,
-            lines,
-            reader: Some(reader),
-            tmp: tmp.to_path_buf(),
-            stderr_path,
-        }
-    }
-
-    /// 先 kill + wait 回收子进程，再带 stderr 尾部 panic
-    fn fail(&mut self, msg: &str) -> ! {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        panic!("{msg}; MCP stderr tail: {}", stderr_tail(&self.stderr_path, &self.tmp))
-    }
-
-    /// 读取下一行输出并解析为 JSON；recv_timeout 只作存活性守卫
-    fn recv(&mut self) -> Value {
-        let line = match self.lines.recv_timeout(LIVENESS) {
-            Ok(Ok(line)) => line,
-            Ok(Err(e)) => self.fail(&format!("MCP stdout read failed: {e}")),
-            Err(RecvTimeoutError::Timeout) => {
-                self.fail(&format!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)"))
-            }
-            Err(RecvTimeoutError::Disconnected) => self.fail("MCP server closed stdout before responding"),
-        };
-        match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => self.fail(&format!("MCP output line is not JSON: {e}")),
-        }
-    }
-
-    /// 发送一行纯 JSON 请求并读取响应，响应 id 必须与请求一致
-    fn call(&mut self, req: Value) -> Value {
-        let written = match self.stdin.as_mut() {
-            Some(stdin) => writeln!(stdin, "{req}").and_then(|()| stdin.flush()),
-            None => self.fail("MCP stdin is closed"),
-        };
-        if let Err(e) = written {
-            self.fail(&format!("write MCP request failed: {e}"));
-        }
-        let resp = self.recv();
-        assert_eq!(resp["id"], req["id"], "MCP response id does not match {} request", req["method"]);
-        resp
-    }
-
-    fn initialize(&mut self) {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "cli_project_audit", "version": "0"}
-            }
-        }));
-        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION, "negotiated protocol version");
-    }
-
-    /// tools/call：断言 isError == false，content[0].text 解析为 JSON 返回
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let Some(text) = resp["result"]["content"][0]["text"].as_str() else {
-            self.fail(&format!("{name}: no content[0].text"))
-        };
-        if resp["result"]["isError"] != false {
-            let head: String = text.chars().take(200).collect();
-            self.fail(&format!("{name} failed: {}", head.replace(path_str(&self.tmp), "<tmp>")));
-        }
-        match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(e) => self.fail(&format!("{name}: content[0].text is not JSON: {e}")),
-        }
-    }
-
-    /// 关闭 stdin（EOF）→ 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 且没有多余输出行
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + LIVENESS;
-        let exit = loop {
-            if let Some(exit) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
-                break exit;
-            }
-            if Instant::now() > deadline {
-                self.fail(&format!(
-                    "MCP server still running {LIVENESS:?} after stdin EOF (存活性检查，非性能断言)"
-                ));
-            }
-            std::thread::sleep(POLL);
-        };
-        if !exit.success() {
-            self.fail(&format!("MCP server exited with {exit}"));
-        }
-        let mut extra = 0usize;
-        loop {
-            match self.lines.recv_timeout(LIVENESS) {
-                Ok(_) => extra += 1,
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => self.fail(&format!(
-                    "MCP stdout still open {LIVENESS:?} after exit (存活性检查，非性能断言)"
-                )),
-            }
-        }
-        assert_eq!(extra, 0, "unexpected extra MCP output lines");
-        self.reader
-            .take()
-            .expect("reader thread handle")
-            .join()
-            .expect("MCP reader thread panicked");
-    }
-}
-
-/// 测试中途 panic 时也回收 MCP 子进程。drop 中不能再 panic，故忽略结果；
-/// finish() 之后子进程已回收，此时 kill / wait 均为无操作
-impl Drop for McpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 #[test]

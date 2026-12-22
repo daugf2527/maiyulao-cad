@@ -23,9 +23,9 @@ use cad_plugin_api::command_spec::{
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// JSON Schema 的类型名（type 关键字的合法取值）
 const JSON_TYPES: [&str; 7] = ["object", "array", "string", "integer", "number", "boolean", "null"];
@@ -249,26 +249,6 @@ fn conforms(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 会从图纸所在目录逐级向上查找 .maiyulao-context.toml，
-/// 遇到含 .git 的目录即停止；没有这个边界时，系统临时目录祖先目录里的规则包会改写测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
@@ -283,10 +263,6 @@ fn stage(src: &Path, dst: &Path) {
         let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         panic!("stage {name}: {e}")
     });
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 /// 把文本中嵌入的临时目录绝对路径替换为 <tmp>（同时处理原样与 JSON 转义两种形式）

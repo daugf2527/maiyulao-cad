@@ -27,6 +27,13 @@ pub(super) fn non_negative(v: f64, field: &str) -> Result<f64, String> {
     }
 }
 
+fn canonical_text_style_name(doc: &CadDocument, name: &str) -> String {
+    doc.text_styles
+        .get(name)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
@@ -96,12 +103,14 @@ pub(super) fn add_item(
     index: usize,
 ) -> Result<Handle, String> {
     let layer = item.layer.unwrap_or_else(|| "0".into());
-    let layer = doc
+    let layer_ref = doc
         .layers
         .get(&layer)
-        .ok_or_else(|| format!("unknown layer {layer}"))?
-        .name
-        .clone();
+        .ok_or_else(|| format!("unknown layer {layer}"))?;
+    if layer_ref.is_locked() {
+        return Err(format!("locked layer {}", layer_ref.name));
+    }
+    let layer = layer_ref.name.clone();
     use Shape::*;
     let mut e = match item.shape {
         Point { at } => EntityType::Point(acadrust::entities::Point::at(point(at))),
@@ -219,6 +228,7 @@ pub(super) fn add_item(
             let mut t = acadrust::Text::with_value(value, point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
+            t.style = canonical_text_style_name(doc, &t.style);
             if let Some(j) = justify {
                 super::properties::justify(&mut t, &j)?;
             }
@@ -245,6 +255,7 @@ pub(super) fn add_item(
                 .with_position(point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation_degrees(rotation_deg.rem_euclid(360.));
+            def.text_style = canonical_text_style_name(doc, &def.text_style);
             def.set_invisible(invisible);
             // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
             def.alignment_point = Vector3::ZERO;
@@ -347,6 +358,7 @@ pub(super) fn add_item(
             let mut m = acadrust::entities::MText::with_value(content, point(at))
                 .with_height(positive(height, "height")?)
                 .with_width(non_negative(width, "width")?);
+            m.style = canonical_text_style_name(doc, &m.style);
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
             EntityType::MText(Box::new(m))
         }
@@ -460,6 +472,9 @@ pub(super) fn add_item(
     e.common_mut().layer = layer;
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;
+    }
+    if crate::text_decode::entity_has_invalid_coords(&e) {
+        return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
     }
     doc.add_entity(e).map_err(|e| e.to_string())
 }

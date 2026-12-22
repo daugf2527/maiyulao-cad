@@ -109,6 +109,11 @@ pub(crate) fn tb_is_title_key(k: &str) -> bool {
 }
 
 #[inline]
+pub(crate) fn tb_is_explicit_title_label(s: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_explicit_title_label)(s))
+}
+
+#[inline]
 pub(crate) fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
     tb_hooks().and_then(|h| (h.lookup_canonical_field)(fields, slot))
 }
@@ -3510,7 +3515,11 @@ fn build_tb_from_fields(
         None
     } else {
         match tb_lookup_slot(&fields, CanonicalTbSlot::DrawingTitle) {
-            Some(v) => {
+            Some(raw_v) => {
+                let v = tb_hooks()
+                    .and_then(|h| (h.strip_title_prefix)(&raw_v))
+                    .map(str::to_string)
+                    .unwrap_or(raw_v);
                 if let Some(reason) = tb_boilerplate_reason(&v) {
                     crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                     fields_rejected.push(RejectedTitleField {
@@ -3555,7 +3564,11 @@ fn build_tb_from_fields(
     } else {
         tb_lookup_slot(&fields, CanonicalTbSlot::Scale)
     } {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = tb_hooks()
+                .and_then(|h| (h.strip_scale_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = validate_scale_bnf(&v) {
                 crate::rule_telemetry::record_hit("titleblock.reject_scale");
                 fields_rejected.push(RejectedTitleField {

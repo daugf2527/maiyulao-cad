@@ -866,9 +866,9 @@ fn exact_insert_leaf_bbox_mat4(
 /// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
 /// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
 ///
-/// When `is_identity_world == true`, preserves degenerate `[0, 0, 0, 0]` origin filtering for
-/// `LINE` and fallback `e.bounding_box()` entities (including `3DFACE`) so origin placeholders
-/// never pull large-coordinate sheets back to `(0, 0)`.
+/// Degenerate origin `LINE`s (`is_degenerate_origin_line`) and `[0, 0, 0, 0]` fallback
+/// `e.bounding_box()` entities (including `3DFACE`) are filtered on their own coordinates, so
+/// origin placeholders never pull large-coordinate sheets back to `(0, 0)`.
 pub fn leaf_entity_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
@@ -907,17 +907,12 @@ pub fn leaf_entity_bbox_mat4(
             is_finite_box(b).then_some(b)
         }
         EntityType::Line(l) => {
+            if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, world) {
+                return None;
+            }
             let (x0, y0) = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
             let (x1, y1) = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
             let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
-            if is_identity_world
-                && b.0.abs() < 1e-12
-                && b.1.abs() < 1e-12
-                && b.2.abs() < 1e-12
-                && b.3.abs() < 1e-12
-            {
-                return None;
-            }
             is_finite_box(b).then_some(b)
         }
         EntityType::Text(t) => text_visual_corners_2d(t, decode_ctx).and_then(|pts| box_of_4(pts)),
@@ -1939,6 +1934,80 @@ pub struct SmartBBoxResult {
     pub sheet: (f64, f64, f64, f64),
     pub extents: (f64, f64, f64, f64),
     pub outliers_excluded: usize,
+    pub excluded_outlier_clusters: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CompBox {
+    count: usize,
+    bb: (f64, f64, f64, f64),
+    all_text: bool,
+}
+
+#[inline]
+fn rect_gap_dist(b: (f64, f64, f64, f64), m: (f64, f64, f64, f64)) -> f64 {
+    let dx = (m.0 - b.2).max(0.0).max(b.0 - m.2);
+    let dy = (m.1 - b.3).max(0.0).max(b.1 - m.3);
+    dx.hypot(dy)
+}
+
+#[inline]
+fn safe_box_area(bb: (f64, f64, f64, f64)) -> f64 {
+    let w = (bb.2 - bb.0).max(0.0);
+    let h = (bb.3 - bb.1).max(0.0);
+    let diag = w.hypot(h).max(1e-6);
+    w.max(diag * 1e-3).max(1e-6) * h.max(diag * 1e-3).max(1e-6)
+}
+
+/// Anti-masking cluster-level outlier predicate: identifies small (`< 5%`), remote (`> 3x`
+/// main-cluster diagonal) disconnected components that inflate bbox area by `> 10x` relative
+/// to the majority cluster (while protecting enclosing outer borders/frames and ultra-dense
+/// multi-sheet layouts). Comparing each cluster directly against `main_bb` prevents multiple
+/// remote outlier clusters from masking one another.
+fn mark_outlier_clusters(
+    comps: &std::collections::BTreeMap<usize, CompBox>,
+    main_root: usize,
+    total_count: usize,
+) -> std::collections::HashSet<usize> {
+    let mut ejected = std::collections::HashSet::new();
+    let Some(main_c) = comps.get(&main_root) else {
+        return ejected;
+    };
+    let main_bb = main_c.bb;
+    let main_diag = (main_bb.2 - main_bb.0).hypot(main_bb.3 - main_bb.1).max(1e-6);
+    let main_area = safe_box_area(main_bb);
+    let tol = (main_diag * 1e-6).max(1e-6);
+
+    for (&root, c) in comps {
+        if root == main_root {
+            continue;
+        }
+        // Protect non-trivial sub-sheets (>= 5% of all entities or > 1/8 of main cluster).
+        if c.count * 20 >= total_count || c.count * 8 > main_c.count {
+            continue;
+        }
+        let encloses_main = c.bb.0 <= main_bb.0 + tol
+            && c.bb.1 <= main_bb.1 + tol
+            && c.bb.2 >= main_bb.2 - tol
+            && c.bb.3 >= main_bb.3 - tol;
+        if encloses_main && !c.all_text {
+            continue;
+        }
+        let dist = rect_gap_dist(c.bb, main_bb);
+        let union_bb = (
+            main_bb.0.min(c.bb.0),
+            main_bb.1.min(c.bb.1),
+            main_bb.2.max(c.bb.2),
+            main_bb.3.max(c.bb.3),
+        );
+        let area_ratio = safe_box_area(union_bb) / main_area;
+        let is_remote_inflator = dist > 3.0 * main_diag && area_ratio > 10.0;
+        let is_extreme_island = c.count <= 2 && dist > 20.0 * main_diag;
+        if is_remote_inflator || is_extreme_island {
+            ejected.insert(root);
+        }
+    }
+    ejected
 }
 
 #[inline]
@@ -2003,10 +2072,12 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
             sheet: extents,
             extents,
             outliers_excluded: 0,
+            excluded_outlier_clusters: 0,
         });
     }
 
     let mut excluded_mask = vec![false; n];
+    let mut excluded_outlier_clusters = 0usize;
     let mut fallback_main_bb = extents;
 
     if n >= 8 {
@@ -2109,16 +2180,13 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         }
 
         let labels = groups.into_labeling();
-        struct CompBox {
-            count: usize,
-            bb: (f64, f64, f64, f64),
-        }
         let mut comps = std::collections::BTreeMap::<usize, CompBox>::new();
         for (i, s) in seeds.iter().enumerate() {
             let root = labels[i];
             let ent = comps.entry(root).or_insert(CompBox {
                 count: 0,
                 bb: s.bb,
+                all_text: text_like.is_some(),
             });
             ent.count += s.count;
             ent.bb.0 = ent.bb.0.min(s.bb.0);
@@ -2126,44 +2194,49 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
             ent.bb.2 = ent.bb.2.max(s.bb.2);
             ent.bb.3 = ent.bb.3.max(s.bb.3);
         }
+        if let Some(flags) = text_like {
+            for (i, &is_t) in flags.iter().enumerate().take(n) {
+                if !is_t {
+                    if let Some(c) = comps.get_mut(&labels[box_to_seed[i]]) {
+                        c.all_text = false;
+                    }
+                }
+            }
+        }
 
-        let (main_count, main_bb) = comps
-            .values()
-            .max_by(|a, b| {
-                a.count.cmp(&b.count).then_with(|| {
-                    let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
-                    let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
-                    aa.total_cmp(&ba)
-                })
+        let Some((&main_root, main_comp)) = comps.iter().max_by(|(_, a), (_, b)| {
+            a.count.cmp(&b.count).then_with(|| {
+                let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
+                let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
+                aa.total_cmp(&ba)
             })
-            .map(|c| (c.count, c.bb))
-            .unwrap_or((n, (p25_x, p25_y, p75_x, p75_y)));
+        }) else {
+            return Some(SmartBBoxResult {
+                sheet: extents,
+                extents,
+                outliers_excluded: 0,
+                excluded_outlier_clusters: 0,
+            });
+        };
+        let main_bb = main_comp.bb;
         fallback_main_bb = main_bb;
         let main_cluster_diag = (main_bb.2 - main_bb.0)
             .hypot(main_bb.3 - main_bb.1)
             .max(core_diag)
             .max(1e-6);
 
-        let rect_dist = |b: (f64, f64, f64, f64), m: (f64, f64, f64, f64)| -> f64 {
-            let dx = (m.0 - b.2).max(0.0).max(b.0 - m.2);
-            let dy = (m.1 - b.3).max(0.0).max(b.1 - m.3);
-            dx.hypot(dy)
-        };
+        let ejected_clusters = mark_outlier_clusters(&comps, main_root, n);
+        excluded_outlier_clusters = ejected_clusters.len();
 
         let tiny_diag_thresh = median_entity_span * 0.05;
         let far_dist_thresh = 8.0 * main_cluster_diag;
-        let remote_island_thresh = 20.0 * main_cluster_diag;
 
         for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
             let root = labels[box_to_seed[i]];
-            let comp = &comps[&root];
             let d = (x1 - x0).hypot(y1 - y0);
             let is_tiny_far =
-                d < tiny_diag_thresh && rect_dist((x0, y0, x1, y1), main_bb) > far_dist_thresh;
-            let is_remote_stray_island = comp.count <= 2
-                && comp.count * 8 <= main_count
-                && rect_dist(comp.bb, main_bb) > remote_island_thresh;
-            if is_tiny_far || is_remote_stray_island {
+                d < tiny_diag_thresh && rect_gap_dist((x0, y0, x1, y1), main_bb) > far_dist_thresh;
+            if is_tiny_far || ejected_clusters.contains(&root) {
                 excluded_mask[i] = true;
             }
         }
@@ -2302,6 +2375,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         sheet,
         extents,
         outliers_excluded: excluded,
+        excluded_outlier_clusters,
     })
 }
 
@@ -2483,6 +2557,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
                 }
                 EntityType::Line(l) => {
                     *leaf_budget = leaf_budget.saturating_sub(1);
+                    if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, &cell_m) {
+                        continue;
+                    }
                     let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
                     let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
                     if cell_clips.is_empty() {
@@ -2707,6 +2784,57 @@ mod leaf_bbox_tests {
     }
 
     #[test]
+    fn degenerate_origin_line_filtered_under_rotated_world_and_inside_insert() {
+        let ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let line = |a: Vector3, b: Vector3| {
+            EntityType::Line(Line::from_coords(a.x, a.y, a.z, b.x, b.y, b.z))
+        };
+        let far = Vector3::new(500_000.0, 200_000.0, 0.0);
+        let rot = crate::transform::Mat4::from_affine2d([0.8, -0.6, 0.6, 0.8, 0.0, 0.0]);
+        let rotated = |e: &EntityType| leaf_entity_bbox_mat4(e, &rot, false, &ctx);
+        assert_eq!(rotated(&line(Vector3::ZERO, Vector3::ZERO)), None);
+        assert!(rotated(&line(far, far)).is_some());
+        assert!(rotated(&line(Vector3::ZERO, far)).is_some());
+
+        let insert_bbox = |child: EntityType, normal: Vector3| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("BLK");
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            doc.block_records.add(br).expect("add block record");
+            let mut ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
+            ins.normal = normal;
+            exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &ins,
+                &crate::transform::Mat4::IDENTITY,
+                None,
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 16,
+                0,
+            )
+        };
+        let plan = Vector3::new(0.0, 0.0, 1.0);
+        let tilted = Vector3::new(1.0, 0.0, 0.0);
+        let up = Vector3::new(0.0, 0.0, 100.0);
+        let empty = ExactInsertBbox::Computed(None);
+        for normal in [plan, tilted] {
+            assert_eq!(insert_bbox(line(Vector3::ZERO, Vector3::ZERO), normal), empty);
+            assert_ne!(insert_bbox(line(far, far), normal), empty);
+        }
+        // A vertical LINE at the origin is a placeholder point in plan view only: a tilted
+        // INSERT projects its Z extent onto the sheet as a real segment.
+        assert_eq!(insert_bbox(line(Vector3::ZERO, up), plan), empty);
+        match insert_bbox(line(Vector3::ZERO, up), tilted) {
+            ExactInsertBbox::Computed(Some((x0, _, x1, _))) => {
+                assert!((x1 - x0 - 100.0).abs() < 1e-9, "Z extent lost: {x0}..{x1}")
+            }
+            other => panic!("tilted vertical LINE dropped: {other:?}"),
+        }
+    }
+
+    #[test]
     fn face3d_invisible_edges_preserves_bounding_box_semantics() {
         let mut face = Face3D::new(
             Vector3::new(10.0, 20.0, 0.0),
@@ -2765,5 +2893,35 @@ mod leaf_bbox_tests {
         assert!((bb.1 - p0y.min(p1y)).abs() < 1e-12);
         assert!((bb.2 - p0x.max(p1x)).abs() < 1e-12);
         assert!((bb.3 - p0y.max(p1y)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn anti_masking_ejects_remote_ten_text_outlier_cluster_and_preserves_frames() {
+        let mut boxes = Vec::new();
+        let mut is_text = Vec::new();
+        // Main dense cluster: 200 small entities inside [2_424_487..2_483_887, 229_208..418_786].
+        for k in 0..200 {
+            let x = 2_425_000.0 + ((k % 20) as f64) * 2_800.0;
+            let y = 230_000.0 + ((k / 20) as f64) * 18_000.0;
+            boxes.push((x, y, x + 2_000.0, y + 10_000.0));
+            is_text.push(false);
+        }
+        // Enclosing outer sheet frame around main cluster (must NEVER be ejected).
+        boxes.push((2_424_487.0, 229_208.0, 2_483_887.0, 418_786.0));
+        is_text.push(false);
+        // Remote 10-text outlier cluster mirroring real substation HVAC drawing.
+        for k in 0..10 {
+            let x = 1_169_089.0 + (k as f64) * 2_000.0;
+            boxes.push((x, 160_383.0, x + 1_500.0, 166_596.0));
+            is_text.push(true);
+        }
+        let res = compute_smart_bbox_with_stats_and_kinds(&boxes, Some(&is_text))
+            .expect("smart bbox");
+        assert_eq!(res.excluded_outlier_clusters, 1);
+        assert_eq!(res.outliers_excluded, 10);
+        assert!((res.sheet.0 - 2_424_487.0).abs() < 1e-6);
+        assert!((res.sheet.2 - 2_483_887.0).abs() < 1e-6);
+        // Raw extents_bbox MUST remain completely untouched.
+        assert!((res.extents.0 - 1_169_089.0).abs() < 1e-6);
     }
 }

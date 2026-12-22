@@ -296,7 +296,7 @@ pub(crate) fn extract_grid_tables_rs(
     } else {
         let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
             max_depth: MAX_BLOCK_DEPTH,
-            max_entities: usize::MAX,
+            max_entities: crate::doc_loader::walk_entity_cap(),
             max_block_entities: 4000,
             track_paths: true,
             emit_attribs_on_skip_children: false,
@@ -2376,20 +2376,14 @@ pub(crate) fn extract_title_block_rs(
     extract_title_block_rs_with_aliases(texts, grid_tables, bbox, None)
 }
 
-pub(crate) fn extract_title_block_rs_with_aliases(
-    texts: &[TextItem],
-    grid_tables: &[GridTableItem],
-    bbox: Option<&BBoxDict>,
+fn select_best_titleblock_grid<'a>(
+    grid_tables: &'a [GridTableItem],
+    bb: &BBoxDict,
+    ablated: bool,
     aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
-) -> Option<TitleBlockInfo> {
-    let bb = bbox?;
-    let ablated = crate::cad_protocol::tb_ablated();
+) -> Option<&'a GridTableItem> {
     let grid_label_lookup =
         |s: &str| crate::cad_protocol::exact_grid_tb_label_with_aliases(s, aliases);
-    let canon_label_lookup =
-        |s: &str| crate::cad_protocol::exact_tb_label_with_aliases(s, aliases);
-    // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
-    //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
     let mut best_score = 0usize;
     for gt in grid_tables {
@@ -2435,8 +2429,7 @@ pub(crate) fn extract_title_block_rs_with_aliases(
                     }
                 }
             }
-            let is_br =
-                cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
+            let is_br = cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
             let compact = gw <= bb.width * 0.65 && gh <= bb.height * 0.45;
             if non_empty >= 4 && ((is_br && compact) || bnf_hits >= 1 || covers_most_of_bbox) {
                 bnf_hits * 40 + if is_br { 30 } else { 0 } + non_empty.min(25)
@@ -2449,6 +2442,22 @@ pub(crate) fn extract_title_block_rs_with_aliases(
             best_gt = Some(gt);
         }
     }
+    best_gt
+}
+
+pub(crate) fn extract_title_block_rs_with_aliases(
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    bbox: Option<&BBoxDict>,
+    aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
+) -> Option<TitleBlockInfo> {
+    let bb = bbox?;
+    let ablated = crate::cad_protocol::tb_ablated();
+    let grid_label_lookup =
+        |s: &str| crate::cad_protocol::exact_grid_tb_label_with_aliases(s, aliases);
+    let canon_label_lookup =
+        |s: &str| crate::cad_protocol::exact_tb_label_with_aliases(s, aliases);
+    let best_gt = select_best_titleblock_grid(grid_tables, bb, ablated, aliases);
 
     let use_grid_lookup = best_gt.is_some();
     let exact_key_label = |raw: &str| {
@@ -2750,13 +2759,25 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_title_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = boilerplate_reason(&v) {
                 rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                 fields_rejected.push(RejectedTitleField {
                     field: "drawing_title".to_string(),
                     value: v,
                     reason,
+                });
+                None
+            } else if crate::cad_protocol::tb_is_explicit_title_label(&v) {
+                rule_telemetry::record_hit("titleblock.reject_title_label_key");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_title".to_string(),
+                    value: v,
+                    reason: "label_key_not_value",
                 });
                 None
             } else {
@@ -2788,7 +2809,11 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Scale,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_scale_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = validate_title_scale(&v) {
                 rule_telemetry::record_hit("titleblock.reject_scale");
                 fields_rejected.push(RejectedTitleField {
@@ -3416,6 +3441,17 @@ mod tests {
             "outlier giant room heading must not hijack ungridded title candidate: {:?}",
             tb.drawing_title_candidate
         );
+    }
+
+    #[test]
+    fn explicit_title_label_rejects_bilingual_header_labels_only() {
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图纸名称"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Drawing Title"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("DRAWING TITLE"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图名"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Sheet Title"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("屋顶平面图"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("Ground Floor Plan"));
     }
 
     #[test]

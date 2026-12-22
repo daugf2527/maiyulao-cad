@@ -534,6 +534,12 @@ pub struct RichBuildOptions {
     pub shx_dir: Option<String>,
     /// Optional case-insensitive layer allowlist restricting emitted non-Insert primitives.
     pub layer_filter: Option<std::collections::HashSet<String>>,
+    /// Include entities on non-plotting layers (`Defpoints` or `Layer.is_plottable == false`).
+    /// Defaults to `false`, matching AutoCAD / BricsCAD Plot and PDF output semantics.
+    pub include_nonplot: bool,
+    /// Skip emitting 2D wireframe strokes for `3DSOLID`/`SURFACE`/`BODY` when already rendered
+    /// by the shaded Z-buffer pass (`render_3d_zbuf`).
+    pub skip_acis_wireframe: bool,
 }
 
 impl Default for RichBuildOptions {
@@ -550,6 +556,8 @@ impl Default for RichBuildOptions {
             decode_rasters: true,
             shx_dir: None,
             layer_filter: None,
+            include_nonplot: false,
+            skip_acis_wireframe: false,
         }
     }
 }

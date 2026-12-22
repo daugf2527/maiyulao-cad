@@ -48,12 +48,12 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         || d.entities.len()
             + d.operations.len()
             + d.blocks.iter().map(|b| b.entities.len()).sum::<usize>()
-            > 50000
+            > super::MAX_DRAWING_ENTITIES
     {
-        return Err(
-            "need at least one model entity, max 50000 entities, 1024 blocks and 1024 layers"
-                .into(),
-        );
+        return Err(format!(
+            "need at least one model entity, max {} entities, 1024 blocks and 1024 layers",
+            super::MAX_DRAWING_ENTITIES
+        ));
     }
     {
         let h = d.dimension_height.unwrap_or_else(|| {
@@ -257,7 +257,8 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
     }
     if !standard_font_set {
         if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "msyh.ttc".into();
+            style.font_file = "simplex.shx".into();
+            style.big_font_file = "gbcbig.shx".into();
         }
     }
     let [x0, y0, x1, y1] = model_extents(&doc)?;

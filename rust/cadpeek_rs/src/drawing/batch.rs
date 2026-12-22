@@ -13,10 +13,75 @@ pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
 
+const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
+
+fn expanded_block_cost(
+    doc: &CadDocument,
+    block_name: &str,
+    memo: &mut HashMap<String, usize>,
+    depths: &mut HashMap<String, usize>,
+    stack: &mut Vec<String>,
+    depth: usize,
+) -> Result<(usize, usize), String> {
+    match cad_kernel::check_block_expand(depth, block_name, stack) {
+        cad_kernel::BlockExpandGuard::Allow => {}
+        cad_kernel::BlockExpandGuard::EmptyName => return Err("empty block name".into()),
+        cad_kernel::BlockExpandGuard::DepthExceeded => {
+            return Err("nested block exceeds geometry budget or depth".into())
+        }
+        cad_kernel::BlockExpandGuard::CycleDetected => {
+            return Err(format!("cyclic block reference {block_name}"))
+        }
+    }
+    let key = block_name.to_lowercase();
+    if let (Some(&cost), Some(&sub_depth)) = (memo.get(&key), depths.get(&key)) {
+        if depth.saturating_add(sub_depth) > crate::MAX_BLOCK_DEPTH {
+            return Err("nested block exceeds geometry budget or depth".into());
+        }
+        return Ok((cost, sub_depth));
+    }
+    stack.push(key.clone());
+    let res = (|| -> Result<(usize, usize), String> {
+        let blk = doc
+            .block_records
+            .get(block_name)
+            .ok_or_else(|| format!("unknown block {block_name}"))?;
+        let mut cost = 0usize;
+        let mut max_sub = 1usize;
+        for &h in &blk.entity_handles {
+            let Some(ent) = doc.get_entity(h) else {
+                continue;
+            };
+            let step = if let Some(ins) = cad_kernel::as_insert(ent) {
+                let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 1024);
+                let mult = (rows as usize).saturating_mul(cols as usize).max(1);
+                let (child_cost, child_depth) =
+                    expanded_block_cost(doc, &ins.block_name, memo, depths, stack, depth + 1)?;
+                max_sub = max_sub.max(child_depth.saturating_add(1));
+                child_cost.saturating_add(1).saturating_mul(mult)
+            } else {
+                1
+            };
+            cost = cost.saturating_add(step);
+            if cost > MAX_EXPANDED_BLOCK_COST {
+                return Err("nested block exceeds geometry budget or depth".into());
+            }
+        }
+        Ok((cost, max_sub))
+    })();
+    stack.pop();
+    let (total, sub_depth) = res?;
+    memo.insert(key.clone(), total);
+    depths.insert(key, sub_depth);
+    Ok((total, sub_depth))
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     pub costs: HashMap<String, usize>,
+    pub subtree_depths: HashMap<String, usize>,
     budget: usize,
+    max_entities: usize,
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
@@ -62,8 +127,13 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 
 impl Batch {
     pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
-        if self.created.len().saturating_add(count) > 50000 {
-            return Err("maximum 50000 generated Model entities".into());
+        let cap = if self.max_entities == 0 {
+            super::MAX_DRAWING_ENTITIES
+        } else {
+            self.max_entities
+        };
+        if self.created.len().saturating_add(count) > cap {
+            return Err(format!("maximum {cap} generated Model entities"));
         }
         self.budget = self
             .budget
@@ -74,8 +144,32 @@ impl Batch {
     pub fn new() -> Self {
         Self {
             budget: 500_000,
+            max_entities: super::MAX_DRAWING_ENTITIES,
             ..Self::default()
         }
+    }
+    pub(super) fn with_limits(max_entities: usize, budget: usize) -> Self {
+        Self {
+            budget,
+            max_entities,
+            ..Self::default()
+        }
+    }
+    pub(super) fn created_count(&self) -> usize {
+        self.created.len()
+    }
+    pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
+        self.created.push((i, kind, None, h));
+    }
+    pub(super) fn created_handles(&self) -> Vec<Handle> {
+        self.created.iter().map(|(_, _, _, h)| *h).collect()
+    }
+    pub(super) fn sample_handles(&self, max: usize) -> Vec<String> {
+        self.created
+            .iter()
+            .take(max)
+            .map(|(_, _, _, h)| hex(*h))
+            .collect()
     }
     pub fn reference(&self, key: &str) -> Result<Handle, String> {
         if let Some(h) = self.aliases.get(key) {
@@ -188,8 +282,8 @@ impl Batch {
     }
     pub fn dimension_index(&mut self, doc: &CadDocument) -> Result<usize, String> {
         self.dims += 1;
-        if self.dims > 1024 {
-            return Err("maximum 1024 dimensions".into());
+        if self.dims > 16_384 {
+            return Err("maximum 16384 dimensions".into());
         }
         self.next_dim += 1;
         while doc.block_records.contains(&format!("*D{}", self.next_dim)) {
@@ -231,8 +325,14 @@ impl Batch {
         let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let weight = match &item.shape {
             Shape::Insert { block, .. } => {
-                if let Some(cost) = self.costs.get(&block.to_lowercase()) {
-                    *cost
+                let key = block.to_lowercase();
+                if let Some(&cost) = self.costs.get(&key) {
+                    if let Some(&sub_depth) = self.subtree_depths.get(&key) {
+                        if sub_depth > crate::MAX_BLOCK_DEPTH {
+                            return Err("nested block exceeds geometry budget or depth".into());
+                        }
+                    }
+                    cost
                 } else {
                     let b = doc
                         .block_records
@@ -241,7 +341,16 @@ impl Batch {
                     if !self.editing || b.is_anonymous() || doc.is_dynamic_block(b.handle) {
                         return Err("expected static block".into());
                     }
-                    b.entity_handles.len()
+                    let mut stack = Vec::new();
+                    expanded_block_cost(
+                        doc,
+                        block,
+                        &mut self.costs,
+                        &mut self.subtree_depths,
+                        &mut stack,
+                        0,
+                    )?
+                    .0
                 }
             }
             _ => document::weight(&item),

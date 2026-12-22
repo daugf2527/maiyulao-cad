@@ -109,6 +109,9 @@ pub struct RuntimeConfig {
     pub accore_commands: Option<String>,
     pub keep_accore_sandbox: bool,
     pub font_paths: Vec<String>,
+    /// Environment variable that supplied each entry of [`Self::font_paths`], in the same
+    /// order (`MAIYULAO_CAD_FONT` or `CADPEEK_CJK_FONT`); used by `doctor` font diagnostics.
+    pub font_path_sources: Vec<&'static str>,
     pub xdg_data_home: Option<String>,
     pub home_dir: Option<String>,
     pub noding_budget_ms: u64,
@@ -176,9 +179,11 @@ impl RuntimeConfig {
             .and_then(|v| v.into_string().ok())
             .and_then(|v| v.trim().parse::<usize>().ok());
         let mut font_paths = Vec::new();
+        let mut font_path_sources = Vec::new();
         for k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
             if let Some(v) = env.text(k, None).filter(|s| !s.is_empty()) {
                 font_paths.push(v);
+                font_path_sources.push(k);
             }
         }
         Self {
@@ -213,6 +218,7 @@ impl RuntimeConfig {
             accore_commands: env.text("MAIYULAO_ACCORE_COMMANDS", None),
             keep_accore_sandbox: env.text("MAIYULAO_KEEP_ACCORE_SANDBOX", None).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")),
             font_paths,
+            font_path_sources,
             xdg_data_home: env.text("XDG_DATA_HOME", None),
             home_dir: env.text("HOME", None),
             noding_budget_ms: env.u64_opt("MAIYULAO_NODING_BUDGET_MS", Some("CADPEEK_NODING_BUDGET_MS")).unwrap_or(DEFAULT_NODING_BUDGET_MS),

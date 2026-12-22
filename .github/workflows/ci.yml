@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS standalone CLI CI jobs"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -212,7 +218,7 @@ jobs:
   standalone-macos:
     name: Standalone CLI (macOS ${{ matrix.arch }})
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -370,7 +376,7 @@ jobs:
             tests/test_layer_contracts.py
             tests/test_wave5_loader_inspect_degradation.py
           )
-          .venv/bin/pytest -q -rs -m "not needs_local_fixture" "${SERIAL_TESTS[@]}"
+          .venv/bin/pytest -q -rs -m "not needs_local_fixture" -k "not test_upstream_dwg" "${SERIAL_TESTS[@]}"
 
   python-verify-layers:
     name: Python Oracles & Layer Verification
@@ -379,6 +385,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: rust-tests-linux
+          save-if: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

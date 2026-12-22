@@ -3,8 +3,8 @@
 
 mod construction_ir;
 mod decompiler;
-mod decompiler_spec;
 mod doc_handle;
+mod drawing_session;
 mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
@@ -74,6 +74,7 @@ const NATIVE_METHODS: &[&str] = &[
     "render",
     "schema",
     "compileDrawing",
+    "drawingCreate",
     "commitEdit",
     "note",
     "assertProtected",
@@ -91,6 +92,7 @@ const NATIVE_METHODS: &[&str] = &[
 pub struct CompilerEvalOpts {
     pub workspace: Option<PathBuf>,
     pub max_instructions: usize,
+    pub max_open_doc_bytes: u64,
     pub filename: String,
 }
 
@@ -99,6 +101,7 @@ impl Default for CompilerEvalOpts {
         Self {
             workspace: None,
             max_instructions: cad_vm::DEFAULT_MAX_INSTRUCTIONS,
+            max_open_doc_bytes: DEFAULT_MAX_OPEN_DOC_BYTES,
             filename: "script.js".to_owned(),
         }
     }
@@ -120,7 +123,7 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
         ..CadVmConfig::default()
     };
     let vm = CadVm::new(cfg);
-    let mut host = CadCompilerHost::new(opts.workspace.clone());
+    let mut host = CadCompilerHost::new(opts.workspace.clone(), opts.max_open_doc_bytes);
     match vm.eval_with_module_bootstrap("cad", CAD_STDLIB_JS, source, &mut host) {
         Ok(out) => {
             record_vm_phase_traces(Some(&out.telemetry), None);
@@ -244,12 +247,14 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
 }
 
 const MAX_OPEN_DOCS: usize = 16;
-const MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const HARD_MAX_OPEN_DOC_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_OPEN_IRS: usize = 32;
-const MAX_TOTAL_IR_ENTITIES: usize = 100_000;
+const MAX_TOTAL_IR_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 
 struct CadCompilerHost {
     workspace: Option<PathBuf>,
+    max_open_doc_bytes: u64,
     next_id: u64,
     next_ir_id: u64,
     docs: HashMap<String, OpenDocHandle>,
@@ -258,13 +263,21 @@ struct CadCompilerHost {
     irs: HashMap<String, ConstructionIr>,
     ir_entity_counts: HashMap<String, usize>,
     total_ir_entities: usize,
+    sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
+    next_session_id: u64,
     checkpoints: CheckpointTracker,
 }
 
 impl CadCompilerHost {
-    fn new(workspace: Option<PathBuf>) -> Self {
+    fn new(workspace: Option<PathBuf>, max_open_doc_bytes: u64) -> Self {
+        let clamped_budget = if max_open_doc_bytes == 0 {
+            DEFAULT_MAX_OPEN_DOC_BYTES
+        } else {
+            max_open_doc_bytes.min(HARD_MAX_OPEN_DOC_BYTES)
+        };
         Self {
             workspace,
+            max_open_doc_bytes: clamped_budget,
             next_id: 1,
             next_ir_id: 0,
             docs: HashMap::new(),
@@ -273,6 +286,8 @@ impl CadCompilerHost {
             irs: HashMap::new(),
             ir_entity_counts: HashMap::new(),
             total_ir_entities: 0,
+            sessions: HashMap::new(),
+            next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
         }
     }
@@ -368,14 +383,31 @@ impl CadCompilerHost {
             .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let requested_budget = match opts.and_then(|o| o.get("max_file_bytes")) {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw_n = v.as_u64().ok_or_else(|| {
+                    "InvalidArgs: max_file_bytes must be a positive integer".to_owned()
+                })?;
+                if raw_n == 0 || raw_n > HARD_MAX_OPEN_DOC_BYTES {
+                    return Err(format!(
+                        "InvalidArgs: max_file_bytes must be in 1..={HARD_MAX_OPEN_DOC_BYTES}"
+                    ));
+                }
+                Some(raw_n)
+            }
+        };
+        let effective_limit = requested_budget
+            .map(|b| self.max_open_doc_bytes.max(b))
+            .unwrap_or(self.max_open_doc_bytes);
         let path = self.resolve_path(raw)?;
         let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if self.open_doc_bytes.saturating_add(file_bytes) > MAX_OPEN_DOC_BYTES {
+        if self.open_doc_bytes.saturating_add(file_bytes) > effective_limit {
             return Err(json!({
                 "code": "HEAP_LIMIT_EXCEEDED",
                 "name": "RangeError",
                 "message": format!(
-                    "open DrawingDoc byte budget exceeded ({} + {file_bytes} > {MAX_OPEN_DOC_BYTES} bytes); call doc.close() when done",
+                    "open DrawingDoc byte budget exceeded ({} + {file_bytes} > {effective_limit} bytes; cap {HARD_MAX_OPEN_DOC_BYTES}); pass --max-open-bytes or cad.open(..., {{ max_file_bytes }}) or call doc.close()",
                     self.open_doc_bytes
                 )
             })
@@ -460,14 +492,7 @@ impl CadCompilerHost {
                     .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
                 let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
                 let out_path = self.resolve_str(out_raw)?;
-                let res = if let Some(base_raw) = spec.get("base_spec").and_then(Value::as_str) {
-                    let base_path = self.resolve_str(base_raw)?;
-                    let merged =
-                        decompiler_spec::load_and_merge_base_spec(Path::new(&base_path), spec)?;
-                    crate::drawing::create(&merged, &out_path)?
-                } else {
-                    crate::drawing::create(spec, &out_path)?
-                };
+                let res = crate::drawing::create(spec, &out_path)?;
                 Ok(HostReturn::Json(res))
             }
             "commitEdit" => {
@@ -479,7 +504,13 @@ impl CadCompilerHost {
                 let protect = args.get(3).and_then(Value::as_object);
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
-                let res = commit_edit_in_process(&src_path, tx_val, &out_path, protect)?;
+                let preloaded = self
+                    .docs
+                    .values()
+                    .find(|d| d.path_str == src_path)
+                    .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
+                let res =
+                    commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
                 Ok(HostReturn::Json(res))
             }
             "note" => {
@@ -513,6 +544,7 @@ impl CadCompilerHost {
                 verify_protected_geometry(&before, &after, &layers, &handles, tol)
                     .map(HostReturn::Json)
             }
+            "drawingCreate" => self.handle_drawing_create(args),
             "solveSketch" => {
                 let spec = args
                     .first()
@@ -535,6 +567,29 @@ impl CadCompilerHost {
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        if self.sessions.len() >= drawing_session::MAX_OPEN_SESSIONS {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!(
+                    "too many open DrawingSession handles (max {}); call save() or close()",
+                    drawing_session::MAX_OPEN_SESSIONS
+                )
+            })
+            .to_string());
+        }
+        let handle = drawing_session::DrawingSessionHandle::create(args)?;
+        let id = format!("draw-{}", self.next_session_id);
+        self.next_session_id += 1;
+        self.sessions.insert(id.clone(), handle);
+        Ok(HostReturn::Handle {
+            handle_type: "DrawingSession".to_owned(),
+            handle_id: id,
+            properties: Map::new(),
+        })
     }
 
     fn register_ir_handle(&mut self, ir: ConstructionIr) -> Result<HostReturn, String> {
@@ -748,8 +803,10 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        let step = build_module_trace(method, &args, json_out, open_summary, err_str);
-        self.checkpoints.record_step(step);
+        if method != "drawingCreate" {
+            let step = build_module_trace(method, &args, json_out, open_summary, err_str);
+            self.checkpoints.record_step(step);
+        }
         res
     }
 
@@ -760,6 +817,38 @@ impl CadVmHost for CadCompilerHost {
         method: &str,
         args: Vec<Value>,
     ) -> Result<HostReturn, String> {
+        if handle_type == "DrawingSession" {
+            let ws = self.workspace.as_deref();
+            let res = if let Some(sess) = self.sessions.get_mut(handle_id) {
+                let out = sess
+                    .call_method(method, &args, |raw| resolve_relative(ws, raw))
+                    .map(HostReturn::Json);
+                if !sess.is_open() {
+                    self.sessions.remove(handle_id);
+                }
+                out
+            } else {
+                Err(format!(
+                    "ReferenceError: DrawingSession handle '{handle_id}' not found"
+                ))
+            };
+            if method == "save" {
+                let (json_out, err_str) = match &res {
+                    Ok(HostReturn::Json(v)) => (Some(v), None),
+                    Ok(HostReturn::Handle { .. }) => (None, None),
+                    Err(e) => (None, Some(e.as_str())),
+                };
+                let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
+                self.checkpoints.record_step(build_module_trace(
+                    "compileDrawing",
+                    &synthetic_args,
+                    json_out,
+                    None,
+                    err_str,
+                ));
+            }
+            return res;
+        }
         if handle_type == "ConstructionIR" {
             let res = self
                 .dispatch_ir_handle_call(handle_id, method, &args)
@@ -870,14 +959,40 @@ fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, 
 /// Auto-enrich edit transaction operations against the loaded source document so
 /// callers can pass `{ op: "move", handle_hex: "A1", delta: [100, 0] }` without
 /// manually guessing `etype` or `move_insert` vs `move`.
-fn enrich_edit_operations(src_path: &str, tx_val: &Value) -> Result<Value, String> {
+fn enrich_edit_operations(
+    src_path: &str,
+    tx_val: &Value,
+    cached_opt: Option<&std::sync::Arc<crate::doc_loader::CachedCadDoc>>,
+) -> Result<Value, String> {
     let mut tx = tx_val.clone();
     let Some(obj) = tx.as_object_mut() else {
         return Err("InvalidArgs: edit transaction must be a JSON object".to_owned());
     };
-    let cached = crate::doc_loader::load_cad_doc_cached_typed(src_path)
-        .map_err(|e| e.to_string())?;
-    let doc = &cached.doc;
+    let needs_lookup = obj
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|ops| {
+            ops.iter().any(|op| {
+                let Some(o) = op.as_object() else {
+                    return false;
+                };
+                let name = o.get("op").and_then(Value::as_str).unwrap_or("");
+                matches!(name, "move" | "copy" | "rotate" | "scale" | "delete")
+                    && o.get("handle_hex").and_then(Value::as_str).is_some()
+            })
+        });
+    if !needs_lookup {
+        return Ok(tx);
+    }
+    let loaded;
+    let doc = match cached_opt {
+        Some(c) => &c.doc,
+        None => {
+            loaded = crate::doc_loader::load_cad_doc_cached_typed(src_path)
+                .map_err(|e| e.to_string())?;
+            &loaded.doc
+        }
+    };
     if let Some(ops) = obj.get_mut("operations").and_then(Value::as_array_mut) {
         for op_val in ops.iter_mut() {
             let Some(op_obj) = op_val.as_object_mut() else {
@@ -923,21 +1038,37 @@ fn commit_edit_in_process(
     tx_val: &Value,
     out_path: &str,
     protect: Option<&Map<String, Value>>,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, String> {
-    let enriched = enrich_edit_operations(src_path, tx_val)?;
-    let res = crate::drawing::edit(src_path, &enriched, out_path)?;
-    if let Some(p) = protect {
-        let layers = parse_string_list(p.get("layers"));
-        let handles = parse_string_list(p.get("handles"));
-        let tol = p.get("tol").and_then(Value::as_f64).unwrap_or(1e-4);
-        if !layers.is_empty() || !handles.is_empty() {
-            if let Err(err) = verify_protected_geometry(src_path, out_path, &layers, &handles, tol) {
-                let _ = std::fs::remove_file(out_path);
-                return Err(err);
-            }
+    let enriched = enrich_edit_operations(src_path, tx_val, preloaded.as_ref().map(|(c, _)| c))?;
+    let protect_spec = crate::drawing::edit_lossy::ProtectSpec {
+        layers: protect
+            .map(|p| parse_string_list(p.get("layers")))
+            .unwrap_or_default(),
+        handles: protect
+            .map(|p| parse_string_list(p.get("handles")))
+            .unwrap_or_default(),
+    };
+    crate::drawing::edit_lossy::edit_extended_with_cached(
+        src_path,
+        &enriched,
+        out_path,
+        &protect_spec,
+        preloaded,
+    )
+    .map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("COACH_PROTECTED_GEOMETRY_MODIFIED") {
+            json!({
+                "code": "COACH_PROTECTED_GEOMETRY_MODIFIED",
+                "name": "CoachError",
+                "message": msg,
+            })
+            .to_string()
+        } else {
+            msg
         }
-    }
-    Ok(res)
+    })
 }
 
 pub(super) fn call_inspect_in_process(
@@ -1547,7 +1678,7 @@ mod tests {
 
     #[test]
     fn host_tracks_and_releases_ir_entity_budget() {
-        let mut host = CadCompilerHost::new(None);
+        let mut host = CadCompilerHost::new(None, DEFAULT_MAX_OPEN_DOC_BYTES);
         let mut ir = ConstructionIr::new("mm");
         ir.cached_entities
             .insert("n1".to_owned(), vec![json!({ "type": "point" }); 10]);

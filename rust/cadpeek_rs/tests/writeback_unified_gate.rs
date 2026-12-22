@@ -22,20 +22,9 @@ use acadrust::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
+pub mod support;
+use support::hermetic_cmd;
 
 #[cfg(unix)]
 fn expected_umask_mode() -> u32 {

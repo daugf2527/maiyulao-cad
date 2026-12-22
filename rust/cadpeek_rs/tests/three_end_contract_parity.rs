@@ -6,7 +6,6 @@
 //! `BlockDefinitionOut`, and pre-serialization `save_context` finalization.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use acadrust::entities::{
     AttributeDefinition, AttributeEntity, Circle, Dimension, DimensionAligned, Insert, Line, Text,
@@ -24,24 +23,8 @@ use _rust_core::command_dispatch::{
 use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
 use _rust_core::{clear_cad_doc_cache, elicitation_eval, scene_ir};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir};
 
 fn run_cli_json(args: &[&str]) -> (i32, Value) {
     let out = hermetic_cmd()

@@ -128,7 +128,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
+        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
       - name: Verify PE import table contains zero Win8/10+ static APIs
         shell: pwsh
         run: |
@@ -149,9 +149,9 @@ jobs:
           name: bin-windows-x86_64-win7
           path: maiyulao-cad-*.zip
 
-  build-macos-cli:
+  build-macos:
     if: ${{ !inputs.python_only }}
-    name: Build CLI (${{ matrix.asset_target }}, macOS 11+)
+    name: Build CLI + Wheel (macos-15 / ${{ matrix.asset_target }}, macOS 11+)
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -160,10 +160,12 @@ jobs:
           - arch: arm64
             rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
+            maturin_target: aarch64
             native_exec: true
           - arch: x86_64
             rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
+            maturin_target: x86_64
             native_exec: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -177,7 +179,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: macos-cli-${{ matrix.arch }}
+          key: macos-release-${{ matrix.arch }}
       - name: Build, verify & package macOS ${{ matrix.arch }} CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
         shell: bash
         run: |
@@ -202,34 +204,6 @@ jobs:
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*-${{ matrix.asset_target }}.tar.gz
-
-  build-macos-wheels:
-    if: ${{ !inputs.python_only }}
-    name: Build Python Wheels (macos-15 / ${{ matrix.maturin_target }}, macOS 11+)
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            maturin_target: aarch64
-          - arch: x86_64
-            rust_target: x86_64-apple-darwin
-            maturin_target: x86_64
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          targets: ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-          key: macos-wheel-${{ matrix.arch }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -325,7 +299,7 @@ jobs:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i ${{ matrix.py }}
+          args: --locked --release --out dist -i ${{ matrix.py }}
           manylinux: ${{ matrix.manylinux }}
       - uses: actions/upload-artifact@v7
         with:
@@ -370,9 +344,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
-          gh release download "$TAG" -p SHA256SUMS.txt -p "maiyulao_cad-${TAG#v}-*.whl" -p "maiyulao_cad-${TAG#v}.tar.gz"
+          # Use version-agnostic asset globs: PEP 440 normalizes prerelease
+          # versions (e.g. 12.1.0-rc.1 -> 12.1.0rc1) in wheel/sdist filenames,
+          # and every downloaded file is still verified against SHA256SUMS.txt.
+          gh release download "$TAG" -p SHA256SUMS.txt -p "maiyulao_cad-*.whl" -p "maiyulao_cad-*.tar.gz"
           shopt -s nullglob
           files=(maiyulao_cad-*.whl maiyulao_cad-*.tar.gz)
           test "${#files[@]}" -gt 0
@@ -461,7 +438,13 @@ jobs:
         working-directory: dist
         run: |
           gh release download "$TAG" -p SHA256SUMS.txt
-          wheel="maiyulao_cad-${TAG#v}-cp310-abi3-macosx_11_0_arm64.whl"
+          shopt -s nullglob
+          wheels=(*.whl)
+          if [ "${#wheels[@]}" -ne 1 ] || [[ "${wheels[0]}" != *macosx*arm64.whl ]]; then
+            echo "::error::Expected exactly one macOS arm64 wheel in dist/, found: ${wheels[*]:-none}"
+            exit 1
+          fi
+          wheel="${wheels[0]}"
           sha256sum "$wheel" >> SHA256SUMS.txt
           gh release upload "$TAG" "$wheel"
           gh release upload "$TAG" SHA256SUMS.txt --clobber
@@ -472,7 +455,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
+    needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -528,11 +511,30 @@ jobs:
           overwrite_files: true
           body_path: release-notes.md
           generate_release_notes: true
+      # A Release created with the workflow GITHUB_TOKEN does not emit
+      # `release: published` to other workflows; repository_dispatch is an
+      # explicit GITHUB_TOKEN exception (covered by contents: write).
+      - name: Trigger docker-publish for this release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          for attempt in 1 2 3; do
+            if jq -n --arg tag "$TAG" '{event_type:"docker-publish", client_payload:{tag:$tag}}' \
+              | gh api "repos/${{ github.repository }}/dispatches" --input -; then
+              echo "Dispatched docker-publish for $TAG"
+              exit 0
+            fi
+            echo "Attempt $attempt: dispatch failed; retrying..."
+            sleep 5
+          done
+          echo "::warning::Failed to dispatch docker-publish for $TAG; run workflow_dispatch manually."
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos-wheels, build-wheels, build-sdist, publish-github-release]
-    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
+    needs: [build-macos, build-wheels, build-sdist, publish-github-release]
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -610,7 +612,12 @@ jobs:
       - name: Preflight verify crates.io publishability
         shell: bash
         run: |
-          if grep -Eq 'git\s*=' rust/Cargo.toml rust/cadpeek_rs/Cargo.toml; then
+          shopt -s nullglob
+          manifests=(rust/cadpeek_rs/Cargo.toml)
+          for m in rust/crates/*/Cargo.toml; do
+            manifests+=("$m")
+          done
+          if grep -En '\bgit[[:space:]]*=' "${manifests[@]}"; then
             echo "::error::Cannot publish to crates.io while Cargo.toml contains git dependencies (e.g. acadrust) or unversioned path crates."
             exit 1
           fi

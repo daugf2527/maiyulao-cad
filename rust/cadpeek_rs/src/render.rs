@@ -40,8 +40,6 @@ struct CachedFont {
 static FONT_CACHE: OnceLock<Mutex<Vec<CachedFont>>> = OnceLock::new();
 static FONT_BUILD_LOCKS: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
 static FONT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct MissingGlyphsReport {
@@ -207,7 +205,9 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
+#[cfg(test)]
 pub(crate) use cad_shx::cached_shx_registry;
+pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
@@ -458,81 +458,26 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    let cell = FC_MATCH_ZH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(cached) = cell.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Some(cached);
+/// Font directories to scan, user directories first (XDG precedence).
+fn font_scan_roots(cfg: &cad_runtime::runtime_config::RuntimeConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = cfg.xdg_data_home.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(xdg).join("fonts"));
     }
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n", ":lang=zh"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    if !status.success() {
-        return None;
+    if let Some(home) = cfg.home_dir.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(home).join(".local/share/fonts"));
+        roots.push(Path::new(home).join(".fonts"));
     }
-    let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
-    let p = raw.trim().to_string();
-    let found = (!p.is_empty() && Path::new(&p).is_file()).then_some(p)?;
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-    Some(found)
+    roots.push(PathBuf::from("/usr/local/share/fonts"));
+    roots.push(PathBuf::from("/usr/share/fonts"));
+    roots
 }
 
-#[cfg(not(target_os = "linux"))]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    None
-}
-
-/// Scan user font directories (`$XDG_DATA_HOME/fonts`, `$HOME/.local/share/fonts`,
-/// `$HOME/.fonts`) for a CJK TrueType/OpenType font when `fc-match` is unavailable.
-fn discover_user_cjk_font() -> Option<String> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
-    if let Some(xdg) = cfg.xdg_data_home {
-        if !xdg.is_empty() {
-            roots.push(std::path::PathBuf::from(xdg).join("fonts"));
-        }
-    }
-    if let Some(home) = cfg.home_dir {
-        if !home.is_empty() {
-            let h = std::path::PathBuf::from(home);
-            roots.push(h.join(".local/share/fonts"));
-            roots.push(h.join(".fonts"));
-        }
-    }
-    discover_user_cjk_font_in_dirs(&roots)
-}
-
-pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<String> {
-    const MAX_DEPTH: usize = 3;
-    const MAX_ENTRIES: usize = 512;
-    let cjk_hints = [
+/// List the TrueType/OpenType fonts under `roots`, most likely CJK text font first.
+///
+/// File names only order the result; callers must verify glyph coverage.
+pub fn discover_fonts_in_dirs(roots: &[PathBuf]) -> Vec<String> {
+    const CJK_HINTS: [&str; 15] = [
         "notosanscjk",
         "notoserifcjk",
         "notosanssc",
@@ -549,55 +494,60 @@ pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<St
         "kaiti",
         "droidsansfallback",
     ];
-    let mut visited = 0usize;
-    let mut best: Option<(usize, String)> = None;
-    let mut stack: Vec<(std::path::PathBuf, usize)> = roots
-        .iter()
-        .rev()
-        .map(|p| (p.clone(), 0))
-        .collect();
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || visited >= MAX_ENTRIES {
+    let mut fonts: Vec<String> = roots.iter().flat_map(|root| list_font_files(root)).collect();
+    // Stable sort: equal keys keep root precedence, then shallow-first order.
+    fonts.sort_by_cached_key(|path| {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let hint = CJK_HINTS.iter().position(|h| stem.contains(h)).unwrap_or(CJK_HINTS.len());
+        // Without this, `-Black`/`-Bold` sort ahead of the regular weight.
+        let is_regular = stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "regular");
+        (hint, !is_regular)
+    });
+    fonts
+}
+
+/// Breadth-first listing of the font files under one root.
+///
+/// The entry budget is per root so a large system directory cannot starve the others.
+/// Directories are tracked by canonical path, so symlink cycles are entered only once.
+fn list_font_files(root: &Path) -> Vec<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_ENTRIES: usize = 4096;
+    let mut fonts = Vec::new();
+    let mut remaining = MAX_ENTRIES;
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front().filter(|_| remaining > 0) {
+        if !fs::canonicalize(&dir).is_ok_and(|real| seen.insert(real)) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut paths: Vec<std::path::PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        let mut paths: Vec<PathBuf> =
+            entries.take(remaining).filter_map(|e| e.ok().map(|e| e.path())).collect();
+        remaining -= paths.len();
         paths.sort();
-        for p in paths {
-            visited += 1;
-            if visited > MAX_ENTRIES {
-                break;
-            }
-            if p.is_dir() {
+        for path in paths {
+            if path.is_dir() {
                 if depth < MAX_DEPTH {
-                    stack.push((p, depth + 1));
+                    queue.push_back((path, depth + 1));
                 }
                 continue;
             }
-            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if !matches!(ext.to_ascii_lowercase().as_str(), "ttc" | "ttf" | "otf") {
-                continue;
-            }
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let low = fname.to_ascii_lowercase();
-            if let Some(rank) = cjk_hints.iter().position(|h| low.contains(h)) {
-                if let Some(path_str) = p.to_str() {
-                    if best.as_ref().is_none_or(|(b_rank, _)| rank < *b_rank) {
-                        best = Some((rank, path_str.to_string()));
-                    }
-                }
+            let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ["ttc", "ttf", "otf"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+            });
+            if let Some(path) = path.to_str().filter(|_| is_font) {
+                fonts.push(path.to_string());
             }
         }
     }
-    best.map(|(_, path)| path)
+    fonts
 }
 
 /// Face index 2 (Simplified Chinese) only applies to TrueType collections;
@@ -639,16 +589,22 @@ impl FontSource {
         }
     }
 
-    fn parseable(&self) -> bool {
-        self.read()
-            .and_then(|bytes| Font::from_bytes(bytes, 0))
-            .is_some()
+    /// Whether the font parses and maps `ch` to a real glyph. The file is memory-mapped
+    /// so probing a whole font directory only pages in the table headers and `cmap`.
+    fn maps_char(&self, ch: char) -> bool {
+        if let Some(data) = self.embedded {
+            return Font::bytes_map_char(data, ch);
+        }
+        let Ok(file) = fs::File::open(&self.path) else {
+            return false;
+        };
+        // SAFETY: read-only private mapping of an installed font, dropped before returning.
+        let mapped = unsafe { memmap2::Mmap::map(&file) };
+        mapped.is_ok_and(|data| Font::bytes_map_char(&data, ch))
     }
 
     fn covers_cjk(&self) -> bool {
-        self.read()
-            .and_then(|bytes| Font::from_bytes(bytes, 0))
-            .is_some_and(|f| f.lookup_glyph_index('中') != 0)
+        self.maps_char('中')
     }
 }
 
@@ -658,13 +614,30 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
 }
 
 fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
-    let mut candidates: Vec<String> = Vec::with_capacity(28);
+    select_font_source_traced(font_path).map(|(source, _)| source)
+}
+
+/// Same selection as [`select_font_source`], also returning where the chosen font came from:
+/// `explicit`, `env:MAIYULAO_CAD_FONT`, `env:CADPEEK_CJK_FONT`, `system`, `scanned`,
+/// `embedded` or `latin-fallback`.
+fn select_font_source_traced(
+    font_path: Option<&str>,
+) -> Option<(FontSource, &'static str)> {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    let mut candidates: Vec<(String, &'static str)> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
-            candidates.push(p.to_string());
+            candidates.push((p.to_string(), "explicit"));
         }
     }
-    candidates.extend(cad_runtime::runtime_config::RuntimeConfig::from_env().font_paths);
+    for (p, key) in cfg.font_paths.iter().zip(cfg.font_path_sources.iter()) {
+        let origin = if *key == "MAIYULAO_CAD_FONT" {
+            "env:MAIYULAO_CAD_FONT"
+        } else {
+            "env:CADPEEK_CJK_FONT"
+        };
+        candidates.push((p.clone(), origin));
+    }
     for p in [
         // Linux
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -690,22 +663,37 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
         "/system/fonts/NotoSansSC-Regular.otf",
         "/system/fonts/DroidSansFallback.ttf",
     ] {
-        candidates.push(p.to_string());
+        candidates.push((p.to_string(), "system"));
     }
-    if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
-        return Some(source);
+    if let Some(found) = candidates
+        .into_iter()
+        .find_map(|(p, origin)| FontSource::file(p).map(|s| (s, origin)))
+    {
+        return Some(found);
     }
-    // `fc-match ':lang=zh'` is only a hint: fontconfig may answer a Latin-only
-    // font (e.g. DejaVuSans) when no CJK font is registered system-wide, which
-    // would shadow user-installed or embedded CJK fonts. Verify glyph coverage.
-    // A Latin-only answer is still kept as a last-resort fallback so Latin text
-    // and digits keep rendering on hosts without any CJK font.
-    let fc_match_fallback = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file);
-    if let Some(source) = fc_match_fallback.as_ref().filter(|s| s.covers_cjk()) {
-        return Some(source.clone());
-    }
-    if let Some(source) = discover_user_cjk_font().and_then(FontSource::file) {
-        return Some(source);
+    select_fallback_font_source(
+        &font_scan_roots(&cfg),
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ],
+    )
+}
+
+/// Fallback once no well-known CJK font path exists: scanned CJK font, embedded CJK font,
+/// well-known Latin font, then any scanned Latin font so Latin text and digits still render.
+fn select_fallback_font_source(
+    roots: &[PathBuf],
+    latin_paths: &[&str],
+) -> Option<(FontSource, &'static str)> {
+    let scanned = discover_fonts_in_dirs(roots);
+    if let Some(source) =
+        scanned.iter().cloned().filter_map(FontSource::file).find(FontSource::covers_cjk)
+    {
+        return Some((source, "scanned"));
     }
     #[cfg(feature = "embedded-cjk-font")]
     {
@@ -715,31 +703,40 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             include_str!(concat!(env!("OUT_DIR"), "/embedded_cjk_font_idx.txt"));
         if !EMBEDDED_CJK_BYTES.is_empty() {
             let idx = EMBEDDED_CJK_IDX_STR.trim().parse::<u32>().unwrap_or(0);
-            return Some(FontSource {
-                embedded: Some(EMBEDDED_CJK_BYTES),
-                index: idx,
-                path: "<embedded-cjk-font>".to_string(),
-            });
+            return Some((
+                FontSource {
+                    embedded: Some(EMBEDDED_CJK_BYTES),
+                    index: idx,
+                    path: "<embedded-cjk-font>".to_string(),
+                },
+                "embedded",
+            ));
         }
     }
-    // An unparseable fc-match answer (e.g. Type 1 `.pfb`, which the font engine
-    // cannot load) must not shadow the working hardcoded Latin fallbacks below.
-    if let Some(source) = fc_match_fallback.filter(|s| s.parseable()) {
-        return Some(source);
-    }
-    for cand in [
-        // Latin fallbacks
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
-    ] {
-        if let Some(source) = FontSource::file(cand.to_owned()) {
-            return Some(source);
-        }
-    }
-    None
+    latin_paths
+        .iter()
+        .find_map(|path| FontSource::file((*path).to_string()))
+        .or_else(|| scanned.into_iter().filter_map(FontSource::file).find(|s| s.maps_char('A')))
+        .map(|source| (source, "latin-fallback"))
+}
+
+/// Read-only description of the TTF/OTF/TTC font rendering selects when `--font` is not given.
+#[derive(Debug, Clone)]
+pub struct FontSelectionReport {
+    pub path: String,
+    pub source: &'static str,
+    pub face_index: u32,
+    pub covers_cjk: bool,
+}
+
+pub fn diagnose_font_selection() -> Option<FontSelectionReport> {
+    let (source, origin) = select_font_source_traced(None)?;
+    Some(FontSelectionReport {
+        covers_cjk: source.covers_cjk(),
+        path: source.path.clone(),
+        source: origin,
+        face_index: source.index,
+    })
 }
 
 pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
@@ -809,7 +806,7 @@ impl PaletteLut {
                         );
                     }
                     if let Some(mm) = st.lineweight_mm {
-                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 3.2);
+                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 2.11 / 0.25);
                         lw_explicit[i as usize] = true;
                     }
                 }
@@ -902,6 +899,10 @@ impl PaletteLut {
     }
 
     pub(crate) fn effective_lw_mul(&self, style: &StyleEntry) -> f32 {
+        // ISO/AutoCAD default lineweight is 0.25 mm (`acadrust-0.6.9` does not expose `$LWDEFAULT`);
+        // DXF ISO lineweights span [0.00 mm hairline, 2.11 mm max].
+        const DEFAULT_LW_MM: f64 = 0.25;
+        const MAX_LW_MM: f64 = 2.11;
         let aci = match style.color {
             ResolvedColor::Aci(idx) => idx as usize,
             ResolvedColor::Rgb(_) | ResolvedColor::FixedRgb(_) => 7,
@@ -910,8 +911,10 @@ impl PaletteLut {
         if !self.aci_lw_explicit[aci] {
             if let Some(mm_x100) = style.lineweight_mm_x100 {
                 let mm = (mm_x100 as f64) / 100.0;
-                if mm > 0.0 {
-                    lw_mul = (mm / 0.25).clamp(0.55, 2.8) as f32;
+                if mm == 0.0 {
+                    lw_mul = 0.55;
+                } else if mm > 0.0 {
+                    lw_mul = (mm / DEFAULT_LW_MM).clamp(0.55, MAX_LW_MM / DEFAULT_LW_MM) as f32;
                 }
             }
         }
@@ -1395,6 +1398,7 @@ pub(crate) struct StrokeStyle<'a> {
     pub(crate) alpha: u8,
     pub(crate) width: f32,
     pub(crate) dash: Option<&'a [f32]>,
+    pub(crate) force_butt_cap: bool,
 }
 
 /// Shared text placement primitive across raster (`render.rs`), SVG/labels (`svg_labels.rs`),
@@ -1654,6 +1658,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) scratch_mask: Option<Mask>,
     pub(crate) drawn: usize,
     pub(crate) text_drawn: usize,
+    pub(crate) text_greeked: usize,
 }
 
 const MAX_RASTER_CLIP_MASK_SLOTS: usize = 8;
@@ -1783,6 +1788,7 @@ pub(crate) fn stroke_projected(
             alpha,
             width,
             dash: None,
+            force_butt_cap: false,
         },
         dash,
         clip_mask,
@@ -1830,7 +1836,7 @@ pub(crate) fn stroke_projected_styled(
             paint.anti_alias = true;
             let stroke = Stroke {
                 width: style.width,
-                line_cap: if dash.is_some() {
+                line_cap: if dash.is_some() || style.force_butt_cap {
                     LineCap::Butt
                 } else {
                     LineCap::Round
@@ -2237,6 +2243,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
+            let est_w = height_world.abs()
+                * crate::rich_ir::text_layout::EM_PER_HEIGHT
+                * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
+                * text
+                    .chars()
+                    .map(|ch| font.advance_width(ch, 1.0) as f64)
+                    .sum::<f64>();
+            self.emit_text_greeking_bar(placement, est_w, rgb, clip_mask);
             return;
         }
         let max_h = self.max_text_px_h;
@@ -2515,6 +2529,37 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
+    fn emit_text_greeking_bar(
+        &mut self,
+        placement: &TextPlacement<'_>,
+        total_w_world: f64,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
+    ) {
+        let Some((p0, p1, bar_w_px, alpha)) =
+            compute_text_greeking_bar(placement, total_w_world, self.proj.px_scale())
+        else {
+            return;
+        };
+        let style = StrokeStyle {
+            rgb,
+            alpha,
+            width: bar_w_px,
+            dash: None,
+            force_butt_cap: true,
+        };
+        self.drawn += stroke_projected_styled(
+            &mut self.pixmap,
+            self.proj,
+            &[p0, p1],
+            false,
+            &style,
+            None,
+            clip_mask,
+        );
+        self.text_greeked += 1;
+    }
+
     pub(crate) fn draw_text_with_shx(
         &mut self,
         placement: &TextPlacement<'_>,
@@ -2549,7 +2594,11 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 h_abs,
                 width_factor,
             ) {
-                if (h_abs * self.proj.px_scale()) < (self.min_text_px_h as f64) {
+                let em_px = (h_abs
+                    * self.proj.px_scale()
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                if em_px < self.min_text_px_h {
+                    self.emit_text_greeking_bar(placement, total_w, rgb, clip_mask);
                     return;
                 }
                 let dx = -total_w * (align_x as f64);
@@ -2561,6 +2610,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     alpha: 255,
                     width: self.shx_stroke_mul,
                     dash: None,
+                    force_butt_cap: false,
                 };
                 let mut any = false;
                 for poly in &polylines {
@@ -2623,9 +2673,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 ..
             } => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let eff_mul = if *constant_width_world > 1e-6 {
+                let is_wide = *constant_width_world > 1e-6;
+                let (pw, ph) = self.proj.dims();
+                let max_mul = (pw.max(ph) as f32 / self.stroke_w.max(0.2)).max(6.0);
+                let eff_mul = if is_wide {
                     let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
-                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
                 } else {
                     base_lw * *width_mul
                 };
@@ -2638,6 +2691,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha: stroke_alpha,
                         width: eff_mul,
                         dash: None,
+                        force_butt_cap: is_wide,
                     },
                     dash,
                     clip_mask,
@@ -2699,6 +2753,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha: stroke_alpha,
                         width: base_lw * *width_mul,
                         dash: None,
+                        force_butt_cap: false,
                     },
                     dash,
                     clip_mask,
@@ -2732,6 +2787,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha,
                         width: eff_mul,
                         dash: None,
+                        force_butt_cap: false,
                     },
                     dash,
                     clip_mask,
@@ -2790,6 +2846,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     alpha: stroke_alpha,
                     width: 0.75,
                     dash: None,
+                    force_butt_cap: false,
                 };
                 self.stroke_world_pts(
                     &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
@@ -2862,6 +2919,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 scratch_mask: None,
                 drawn: 0,
                 text_drawn: 0,
+                text_greeked: 0,
             },
             clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
             slots: MAX_RASTER_CLIP_MASK_SLOTS,
@@ -3164,6 +3222,42 @@ pub struct PixelMapping {
     pub pixel_basis: [[f64; 2]; 2],
 }
 
+/// Shared analytical text-greeking bar for sub-legibility text runs across raster & Vello backends.
+/// Returns `Some((world_p0, world_p1, bar_width_px, alpha))` conserving glyph ink energy.
+pub(crate) fn compute_text_greeking_bar(
+    placement: &TextPlacement<'_>,
+    total_w_world: f64,
+    px_scale: f64,
+) -> Option<([f64; 2], [f64; 2], f32, u8)> {
+    // Average sans/SHX glyph ink fill fraction over `(advance x cap_height)`.
+    const AVG_GLYPH_INK_DENSITY: f64 = 0.45;
+    let h_abs = placement.height_world.abs();
+    if !(h_abs.is_finite() && total_w_world.is_finite() && px_scale.is_finite() && px_scale > 0.0) {
+        return None;
+    }
+    let cap_px = h_abs * px_scale;
+    if cap_px < 0.15 {
+        return None;
+    }
+    let w_px = total_w_world * px_scale;
+    if w_px < 1.0 {
+        return None;
+    }
+    let bar_w_px = cap_px.clamp(0.55, 1.5) as f32;
+    let area_ratio = (cap_px / f64::from(bar_w_px)).min(1.0);
+    let alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
+        .round()
+        .clamp(16.0, 140.0) as u8;
+    let dx = -total_w_world * f64::from(placement.align_x);
+    let y_mid = h_abs * (0.5 - f64::from(placement.align_y));
+    let (sr, cr) = placement.rot_rad.sin_cos();
+    let [wx, wy] = placement.anchor_world;
+    let p0 = [wx + dx * cr - y_mid * sr, wy + dx * sr + y_mid * cr];
+    let x1 = dx + total_w_world;
+    let p1 = [wx + x1 * cr - y_mid * sr, wy + x1 * sr + y_mid * cr];
+    Some((p0, p1, bar_w_px, alpha))
+}
+
 #[derive(Serialize)]
 pub struct RenderOutcome {
     pub ok: bool,
@@ -3179,6 +3273,8 @@ pub struct RenderOutcome {
     pub visible_entities: usize,
     pub drawn_primitives: usize,
     pub text_drawn: usize,
+    #[serde(default)]
+    pub text_greeked: usize,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<String>,
     pub recommend_fallback: bool,
@@ -3629,8 +3725,10 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
         let (font_pair, _) = load_font_with_source_checked(opts.font_path);
         let font = font_pair.map(|(f, _)| f);
-        let shx_reg =
-            cached_shx_registry(opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+        let shx_reg = cached_shx_registry_for_drawing(
+            opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+            Some(path),
+        );
         Ok(Self {
             doc,
             path,
@@ -3683,6 +3781,8 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             decode_rasters: true,
             shx_dir: self.shx_dir.clone(),
             layer_filter: None,
+            include_nonplot: false,
+            skip_acis_wireframe: false,
         };
         let ir = build_rich_scene_ir_prepared_with_font(
             self.doc,
@@ -3712,6 +3812,18 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
         Ok(())
     }
+}
+
+/// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
+/// the drawing (same discovery as `inspect`/`query`), then `CADPEEK_SHX_DIR` and standard dirs.
+fn shx_registry_for_render(
+    shx_dir: Option<&str>,
+    path: &Path,
+) -> Arc<crate::shx_font::ShxFontRegistry> {
+    cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    )
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
@@ -3814,19 +3926,10 @@ pub fn render_scene(
             .collect();
         if s.is_empty() { None } else { Some(s) }
     });
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
-        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
-        allow_mega_guard: false,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: true,
-        shx_dir: shx_dir.map(String::from),
-        layer_filter,
-    };
+    let zbuf_3d_tris = if layers.is_none() {
+        crate::render_3d_zbuf::composite_3d_solids_zbuf(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
+    } else { 0 };
+    let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, ..RichBuildOptions::default() };
     let (font_pair, font_warn) = load_font_with_source_checked(font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
@@ -3837,7 +3940,7 @@ pub fn render_scene(
     );
     ir.check_text_layout()?;
     let font = font_pair.map(|(f, _)| f);
-    let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_reg = shx_registry_for_render(shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font.as_ref().map(|f| f.as_ref()),
@@ -3858,8 +3961,13 @@ pub fn render_scene(
         &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
-    let (active_backend, backend_fallback) =
-        crate::render_vello::render_ir_with_backend(&mut emitter, renderer);
+    let (active_backend, mut backend_fallback) = crate::render_vello::render_ir_with_backend(
+        &mut emitter,
+        if zbuf_3d_tris > 0 { RenderBackend::TinySkia } else { renderer },
+    );
+    if zbuf_3d_tris > 0 && renderer == RenderBackend::Vello && backend_fallback.is_none() {
+        backend_fallback = Some("zbuf_3d_solids".to_string());
+    }
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
@@ -3922,14 +4030,15 @@ pub fn render_scene(
             }
         }
     }
-    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && prepared.visible_entities > 0 {
+    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && zbuf_3d_tris == 0 && prepared.visible_entities > 0 {
         fallback_reason = Some("zero_drawn_primitives".to_string());
     }
 
     let (size_kb, final_w, final_h) =
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
-    let drawn_primitives = emitter.canvas.drawn;
+    let drawn_primitives = emitter.canvas.drawn.saturating_add(zbuf_3d_tris);
     let text_drawn = emitter.canvas.text_drawn;
+    let text_greeked = emitter.canvas.text_greeked;
     drop(emitter);
     drop(glyph_cache);
     let out_bb = crate::round_bbox4_like_inspect([
@@ -3944,7 +4053,7 @@ pub fn render_scene(
         &doc,
         &probe,
         &xref_status,
-        shx_dir,
+        shx_dir, Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
@@ -3986,6 +4095,7 @@ pub fn render_scene(
         visible_entities: prepared.visible_entities,
         drawn_primitives,
         text_drawn,
+        text_greeked,
         unsupported_count: ir.unsupported_count,
         unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
@@ -4411,18 +4521,151 @@ mod tests {
     }
 
     #[test]
-    fn fc_match_latin_false_positive_lacks_cjk_coverage() {
-        // Regression: fontconfig may resolve `:lang=zh` to DejaVuSans on hosts without
-        // a registered CJK font; the candidate must be rejected by glyph coverage so
-        // user-installed or embedded CJK fonts are not shadowed.
+    fn installed_latin_font_lacks_cjk_coverage() {
         for latin in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ] {
             if let Some(source) = FontSource::file(latin.to_string()) {
                 assert!(!source.covers_cjk(), "{latin} must not pass CJK coverage validation");
+                assert!(source.maps_char('A'), "{latin} must stay usable as a Latin fallback");
             }
         }
+    }
+
+    /// Smallest sfnt `ttf-parser` accepts, mapping only `ch` (to glyph 1).
+    fn minimal_font(ch: char) -> Vec<u8> {
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+            cmap.extend(v.to_be_bytes()); // one (Windows, full Unicode) format 12 subtable at 12
+        }
+        for v in [28u32, 0, 1, ch as u32, ch as u32, 1] {
+            cmap.extend(v.to_be_bytes());
+        }
+        let mut head = vec![0u8; 54];
+        head[..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+        let maxp = vec![0, 0, 0x50, 0, 0, 2];
+
+        let tables = [(b"cmap", cmap), (b"head", head), (b"hhea", hhea), (b"maxp", maxp)];
+        let mut out = vec![0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(*tag);
+            for v in [0, offset as u32, data.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            offset += data.len();
+        }
+        out.extend(tables.into_iter().flat_map(|(_, data)| data));
+        out
+    }
+
+    fn write_font(path: &Path, bytes: &[u8]) -> String {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn fallback_path(roots: &[PathBuf], latin: &[&str]) -> Option<String> {
+        select_fallback_font_source(roots, latin).map(|(s, _)| s.path)
+    }
+
+    #[test]
+    fn font_scan_accepts_cjk_coverage_not_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Best-looking names, none usable: Latin-only, corrupt, empty, and a directory.
+        write_font(&root.join("NotoSansCJK-Regular.ttc"), &minimal_font('A'));
+        write_font(&root.join("wqy-zenhei.ttc"), b"not a font");
+        write_font(&root.join("simhei.ttf"), b"");
+        fs::create_dir(root.join("msyh.ttf")).unwrap();
+        // `fc-match` used to find CJK fonts whose name is not in the hint list.
+        let unhinted = write_font(&root.join("lxgw/LXGWWenKai-Regular.ttf"), &minimal_font('中'));
+        let roots = [root];
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(unhinted.as_str()));
+
+        let hinted = write_font(&roots[0].join("arphic/ukai.ttc"), &minimal_font('中'));
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
+    }
+
+    #[test]
+    fn font_scan_prefers_regular_weight() {
+        let dir = tempfile::tempdir().unwrap();
+        for weight in ["Black", "Bold", "Irregular", "Regular", "Thin"] {
+            let name = format!("NotoSansCJK-{weight}.ttc");
+            write_font(&dir.path().join(name), &minimal_font('中'));
+        }
+        let picked = fallback_path(&[dir.path().to_path_buf()], &[]).unwrap();
+        assert!(picked.ends_with("NotoSansCJK-Regular.ttc"), "{picked}");
+    }
+
+    #[test]
+    fn missing_system_cjk_font_falls_back_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = [dir.path().join("missing"), dir.path().to_path_buf()];
+        let embedded = cfg!(feature = "embedded-cjk-font");
+        assert_eq!(fallback_path(&empty, &["/missing/latin.ttf"]).is_some(), embedded);
+        if embedded {
+            return;
+        }
+        // Symbol-only fonts are not a Latin fallback; any scanned Latin font is.
+        write_font(&dir.path().join("Emoji.ttf"), &minimal_font('\u{1F600}'));
+        assert_eq!(fallback_path(&empty, &[]), None);
+        let scanned = write_font(&dir.path().join("Some-Latin.ttf"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[]).as_deref(), Some(scanned.as_str()));
+        // A well-known Latin path still outranks an arbitrary scanned one.
+        let known = write_font(&dir.path().join("known/latin.dat"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[&known]).as_deref(), Some(known.as_str()));
+    }
+
+    #[test]
+    fn font_scan_budget_is_per_root_and_depth_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crowded, small) = (dir.path().join("crowded"), dir.path().join("small"));
+        fs::create_dir_all(&crowded).unwrap();
+        for i in 0..4100 {
+            fs::write(crowded.join(format!("{i}.ttf")), b"").unwrap();
+        }
+        let reachable = write_font(&small.join("1/2/3/a.ttf"), b"x");
+        write_font(&small.join("1/2/3/4/too-deep.ttf"), b"x");
+        assert_eq!(discover_fonts_in_dirs(std::slice::from_ref(&crowded)).len(), 4096);
+        let fonts = discover_fonts_in_dirs(&[crowded, small]);
+        assert_eq!(fonts.len(), 4097);
+        assert!(fonts.contains(&reachable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn font_scan_enters_symlink_cycles_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("fonts");
+        // Shallow enough to be listed again through `a/z` and `b/z` without the guard.
+        let font = write_font(&root.join("z/a.ttf"), b"x");
+        for link in ["a", "b"] {
+            std::os::unix::fs::symlink(&root, root.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling.ttf")).unwrap();
+        let fonts = discover_fonts_in_dirs(std::slice::from_ref(&root));
+        assert_eq!(fonts.iter().filter(|f| f.ends_with("a.ttf")).collect::<Vec<_>>(), [&font]);
+        assert_eq!(fallback_path(&[root], &[]).is_some(), cfg!(feature = "embedded-cjk-font"));
+    }
+
+    #[test]
+    fn font_scan_roots_follow_runtime_config() {
+        let system = ["/usr/local/share/fonts", "/usr/share/fonts"].map(PathBuf::from);
+        let roots = |xdg: &'static str, home: &'static str| {
+            font_scan_roots(&cad_runtime::runtime_config::RuntimeConfig::from_lookup(|k| match k {
+                "XDG_DATA_HOME" => Some(xdg),
+                "HOME" => Some(home),
+                _ => None,
+            }))
+        };
+        assert_eq!(roots("", ""), system);
+        let user = ["/x/fonts", "/h/.local/share/fonts", "/h/.fonts"].map(PathBuf::from);
+        assert_eq!(roots("/x", "/h"), [&user[..], &system[..]].concat());
     }
 
     #[test]
@@ -4440,5 +4683,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effective_lw_mul_preserves_hairline_and_thick_dxf_weights() {
+        let lut = PaletteLut::new(ThemeMode::Light);
+        let mk = |mm_x100: Option<u16>| crate::rich_ir::StyleEntry {
+            layer_name: "0".to_string(),
+            color: ResolvedColor::Aci(7),
+            alpha: 255,
+            lineweight_mm_x100: mm_x100,
+            linetype_name: "continuous".to_string(),
+            linetype_scale_bits: crate::rich_ir::StyleEntry::encode_lt_scale(1.0),
+        };
+        assert!((lut.effective_lw_mul(&mk(Some(0))) - 0.55).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(25))) - 1.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(100))) - 4.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(211))) - (2.11 / 0.25) as f32).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wide_bulged_lwpolyline_emits_filled_contours() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut lp = acadrust::entities::LwPolyline::default();
+        lp.constant_width = 4.0;
+        lp.vertices = vec![
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(0.0, 0.0),
+                bulge: 0.5,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 0,
+            },
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(100.0, 0.0),
+                bulge: 0.0,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 1,
+            },
+        ];
+        doc.add_entity(acadrust::EntityType::LwPolyline(lp)).unwrap();
+        let ir = crate::rich_ir::build_rich_scene_ir(
+            &doc,
+            std::path::Path::new("/tmp/wide_bulge.dwg"),
+            "Model",
+            false,
+            None,
+        )
+        .unwrap();
+        let filled = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::FilledContours { .. }))
+            .count();
+        let stroked = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::StrokePolyline { .. }))
+            .count();
+        assert!(filled >= 1, "expected FilledContours for wide bulged LwPolyline");
+        assert_eq!(stroked, 0, "expected no redundant round-capped centerline stroke");
+    }
+
+    #[test]
+    fn text_greeking_bar_conserves_energy_and_respects_bounds() {
+        let mk = |h: f64| TextPlacement {
+            text: "NOTE",
+            anchor_world: [10.0, 20.0],
+            height_world: h,
+            rot_rad: 0.0,
+            width_factor: 1.0,
+            align_x: 0.0,
+            align_y: 0.0,
+            underlined: false,
+            primary_font: "",
+            big_font: "",
+        };
+        // Below 0.15 px cap height -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
+        // Sub-1px total width -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.50), 0.8, 1.0).is_none());
+        // Legible-silhouette sub-glyph run (0.5 px tall, 20 px wide) -> soft alpha bar.
+        let (p0, p1, bar_w, alpha) =
+            compute_text_greeking_bar(&mk(0.50), 20.0, 1.0).expect("greeking bar expected");
+        assert!((p0[0] - 10.0).abs() < 1e-6 && (p1[0] - 30.0).abs() < 1e-6);
+        assert!((p0[1] - 20.25).abs() < 1e-6 && (p1[1] - 20.25).abs() < 1e-6);
+        assert!((bar_w - 0.55).abs() < 1e-4);
+        assert!(alpha > 60 && alpha < 140, "unexpected alpha={alpha}");
+        // Taller 1.1 px run just under min_text_px_h=1.5 -> darker than 0.5 px run.
+        let (_, _, bar_w2, alpha2) =
+            compute_text_greeking_bar(&mk(1.10), 20.0, 1.0).expect("greeking bar expected");
+        assert!((bar_w2 - 1.10).abs() < 1e-4);
+        assert!(alpha2 >= alpha, "taller greeked run must not be fainter than shorter run");
     }
 }

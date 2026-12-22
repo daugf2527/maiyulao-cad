@@ -8,7 +8,7 @@
 
 use crate::ctb::CtbMap;
 use crate::render::{
-    cached_shx_registry, load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
+    load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
@@ -2922,6 +2922,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         decode_rasters: fmt != "geojson",
         shx_dir: shx_dir.map(String::from),
         layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
     };
     let font = load_tile_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
@@ -3211,7 +3213,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             .map_err(|e| format!("mkdir tile dir failed: {e}"))?;
     }
 
-    let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_registry = crate::render::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    );
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();
@@ -3312,6 +3317,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             scratch_mask: None,
                             drawn: 0,
                             text_drawn: 0,
+                            text_greeked: 0,
                         },
                         MAX_TILE_CLIP_MASKS,
                     );

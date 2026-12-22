@@ -275,10 +275,23 @@ fn scan_file_header(path: &Path) -> (Option<String>, Vec<u8>, u64, bool) {
 
 /// Default ceiling on the number of entities that INSERT/MINSERT expansion may produce for a
 /// single drawing. Real drawings stay orders of magnitude below this (largest public sample:
-/// ~43k expanded entities); a few-KB nested-block "decompression bomb" (e.g. 4 inserts per block,
-/// 12 levels = 16.7M leaves) would otherwise drive every expansion pipeline to unbounded memory.
-/// Override with `MAIYULAO_CAD_MAX_EXPANDED=<n>` (0 disables the guard).
-pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 = 2_000_000;
+/// ~200k; largest observed private site plan: ~928k on 72.4 MiB); a few-KB nested-block
+/// "decompression bomb" would otherwise drive every expansion pipeline to unbounded CPU/memory.
+/// Override with `MAIYULAO_CAD_MAX_EXPANDED=<n>` (0 disables both cap and amplification guard).
+pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 =
+    cad_kernel::expander::DEFAULT_MAX_EXPANDED_ENTITIES as u64;
+
+/// Activation floor for the file-size amplification guard: two full legal
+/// `MAX_MINSERT_DIM x MAX_MINSERT_DIM` grids (80,000 entities), so small synthetic `MINSERT`
+/// fixtures are never rejected (mirrors `libexpat`'s activation-threshold + ratio model).
+const MIN_AMPLIFICATION_CHECK_ENTITIES: u64 =
+    2 * (cad_kernel::MAX_MINSERT_DIM as u64) * (cad_kernel::MAX_MINSERT_DIM as u64);
+
+/// Maximum expanded entities per input file byte above [`MIN_AMPLIFICATION_CHECK_ENTITIES`].
+/// At >=100 B/entity materialized working set, 1 entity/byte matches `libexpat 2.4+`'s 100x
+/// amplification cap; densest real corpus drawing observed is 0.063 entities/byte (16x below),
+/// whereas a 2.1 KiB 20-level binary-tree DXF bomb reaches 747 entities/byte.
+const MAX_EXPANDED_ENTITIES_PER_FILE_BYTE: u64 = 1;
 
 pub fn max_expanded_entities() -> u64 {
     cad_runtime::runtime_config::RuntimeConfig::from_env()
@@ -286,49 +299,100 @@ pub fn max_expanded_entities() -> u64 {
         .unwrap_or(DEFAULT_MAX_EXPANDED_ENTITIES)
 }
 
+/// Convert [`max_expanded_entities`] into a [`cad_kernel::expander::WalkOptions::max_entities`]
+/// cap (`0` explicitly disables the cap).
+pub fn walk_entity_cap() -> usize {
+    let budget = max_expanded_entities();
+    if budget == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(budget).unwrap_or(usize::MAX)
+    }
+}
+
+fn is_single_child_leaf_insert(doc: &CadDocument, e: &EntityType) -> bool {
+    cad_kernel::as_insert(e)
+        .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
+        .is_some_and(|target| {
+            target.entity_handles.len() == 1
+                && doc
+                    .get_entity(target.entity_handles[0])
+                    .is_some_and(|ce| !cad_kernel::is_insert(ce))
+        })
+}
+
+fn entity_blocked_for_estimate(
+    e: &EntityType,
+    layer_states: &HashMap<String, LayerState>,
+    depth: usize,
+) -> bool {
+    let raw_ly = e.common().layer.as_str();
+    let is_ins = cad_kernel::is_insert(e);
+    if depth == 0 {
+        return if is_ins {
+            entity_blocks_container(e, layer_states)
+        } else {
+            !entity_is_visible(e, layer_states)
+        };
+    }
+    if raw_ly.is_empty() || raw_ly == "0" {
+        return false;
+    }
+    get_ascii_ci(layer_states, raw_ly)
+        .map(|ls| {
+            if is_ins {
+                cad_kernel::expander::layer_blocks_container(ls)
+            } else {
+                cad_kernel::expander::layer_hides_leaf(ls)
+            }
+        })
+        .unwrap_or(false)
+}
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
 /// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
 pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
+    let (total, non_pageable, clamped, _amp_est) = estimate_expanded_entities_breakdown(doc);
+    (total, non_pageable, clamped)
+}
+
+struct ExpansionEstimator<'a> {
+    doc: &'a CadDocument,
+    layer_states: HashMap<String, LayerState>,
+    memo: HashMap<(String, usize), (u64, usize)>,
+    stack: Vec<String>,
+    steps: usize,
+}
+
+impl<'a> ExpansionEstimator<'a> {
     // Hard step cap on unmemoized block-expansion traversals (guards cyclic multi-branch DAGs
     // where local cycles prevent memoization, without penalizing flat top-level entity scans).
     const MAX_ESTIMATOR_STEPS: usize = 2_000_000;
     const SATURATED_ESTIMATE: u64 = u64::MAX / 4;
-    let layer_states = build_layer_states(doc);
 
-    fn entity_cost(
-        doc: &CadDocument,
-        e: &EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        depth: usize,
-        memo: &mut HashMap<(String, usize), (u64, usize)>,
-        stack: &mut Vec<String>,
-        steps: &mut usize,
-    ) -> (u64, usize, Option<usize>) {
+    fn new(doc: &'a CadDocument) -> Self {
+        Self {
+            doc,
+            layer_states: build_layer_states(doc),
+            memo: HashMap::new(),
+            stack: Vec::with_capacity(MAX_BLOCK_DEPTH + 1),
+            steps: 0,
+        }
+    }
+
+    fn entity_cost(&mut self, e: &EntityType, depth: usize) -> (u64, usize, Option<usize>) {
         if e.common().invisible {
             return (0, 0, None);
         }
-        let raw_ly = e.common().layer.as_str();
-        if depth == 0 {
-            if !entity_is_visible(e, layer_states) {
-                return (0, 0, None);
-            }
-        } else if !raw_ly.is_empty()
-            && raw_ly != "0"
-            && !layer_states
-                .get(&raw_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
+        if entity_blocked_for_estimate(e, &self.layer_states, depth) {
             return (0, 0, None);
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
             let (rows, cols, clamped) =
                 cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
             let reps = (rows as u64).saturating_mul(cols as u64);
-            let (per, inner_clamped, cycle_idx) =
-                block_cost(doc, &ins.block_name, layer_states, depth, memo, stack, steps);
+            let (per, inner_clamped, cycle_idx) = self.block_cost(&ins.block_name, depth);
             let cost = 1u64
                 .saturating_add(reps.saturating_mul(per))
                 .saturating_add(ins.attributes.len() as u64);
@@ -338,52 +402,40 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
             (1, 0, None)
         }
     }
-    fn block_cost(
-        doc: &CadDocument,
-        name: &str,
-        layer_states: &HashMap<String, LayerState>,
-        depth: usize,
-        memo: &mut HashMap<(String, usize), (u64, usize)>,
-        stack: &mut Vec<String>,
-        steps: &mut usize,
-    ) -> (u64, usize, Option<usize>) {
-        match cad_kernel::check_block_expand(depth, name, stack) {
+
+    fn block_cost(&mut self, name: &str, depth: usize) -> (u64, usize, Option<usize>) {
+        match cad_kernel::check_block_expand(depth, name, &self.stack) {
             cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
-            cad_kernel::BlockExpandGuard::DepthExceeded => {
-                // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
-                // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
-                return (1, 0, None);
-            }
+            cad_kernel::BlockExpandGuard::DepthExceeded => return (1, 0, None),
             cad_kernel::BlockExpandGuard::CycleDetected => {
-                let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(name));
+                let cycle_idx = self.stack.iter().position(|s| s.eq_ignore_ascii_case(name));
                 return (1, 0, cycle_idx);
             }
             cad_kernel::BlockExpandGuard::Allow => {}
         }
         let key = name.to_ascii_lowercase();
         let rem = MAX_BLOCK_DEPTH - depth;
-        if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
+        if let Some(&(v, c)) = self.memo.get(&(key.clone(), rem)) {
             return (v, c, None);
         }
-        if *steps >= MAX_ESTIMATOR_STEPS {
-            return (SATURATED_ESTIMATE, 0, None);
+        if self.steps >= Self::MAX_ESTIMATOR_STEPS {
+            return (Self::SATURATED_ESTIMATE, 0, None);
         }
-        *steps += 1;
-        let my_idx = stack.len();
-        stack.push(key.clone());
+        self.steps += 1;
+        let my_idx = self.stack.len();
+        self.stack.push(key.clone());
         let mut total: u64 = 0;
         let mut clamped_total: usize = 0;
         let mut min_cycle: Option<usize> = None;
-        if let Some(br) = cad_kernel::resolve_block_record(doc, name) {
+        if let Some(br) = cad_kernel::resolve_block_record(self.doc, name) {
             for &h in &br.entity_handles {
-                if *steps >= MAX_ESTIMATOR_STEPS {
-                    total = total.saturating_add(SATURATED_ESTIMATE);
+                if self.steps >= Self::MAX_ESTIMATOR_STEPS {
+                    total = total.saturating_add(Self::SATURATED_ESTIMATE);
                     break;
                 }
-                *steps += 1;
-                if let Some(be) = doc.get_entity(h) {
-                    let (c, cl, cyc) =
-                        entity_cost(doc, be, layer_states, depth + 1, memo, stack, steps);
+                self.steps += 1;
+                if let Some(be) = self.doc.get_entity(h) {
+                    let (c, cl, cyc) = self.entity_cost(be, depth + 1);
                     total = total.saturating_add(c);
                     clamped_total = clamped_total.saturating_add(cl);
                     if let Some(idx) = cyc {
@@ -392,20 +444,25 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
                 }
             }
         }
-        stack.pop();
-        if *steps < MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
-            memo.insert((key, rem), (total, clamped_total));
+        self.stack.pop();
+        if self.steps < Self::MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
+            self.memo.insert((key, rem), (total, clamped_total));
         }
         (total, clamped_total, min_cycle.filter(|&idx| idx < my_idx))
     }
-    let mut memo: HashMap<(String, usize), (u64, usize)> = HashMap::new();
-    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
-    let mut steps: usize = 0;
+}
+
+/// Same as [`estimate_expanded_entities_with_clamped`], plus an amplification-check count that
+/// excludes flat top-level single-leaf `INSERT`/`MINSERT` arrays (already bounded by
+/// `MAX_MINSERT_DIM` per insert and by `DEFAULT_MAX_EXPANDED_ENTITIES` overall).
+fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, u64) {
+    let mut est = ExpansionEstimator::new(doc);
     let mut total: u64 = 0;
     let mut model_total: u64 = 0;
     let mut model_has_entities = false;
     let mut model_all_single_child_inserts = true;
     let mut clamped_total: usize = 0;
+    let mut amplification_total: u64 = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         let is_model = up.starts_with("*MODEL_SPACE");
@@ -414,28 +471,23 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                if !entity_is_visible(e, &layer_states) {
+                if entity_blocked_for_estimate(e, &est.layer_states, 0) {
                     continue;
                 }
-                let (c, cl, _) =
-                    entity_cost(doc, e, &layer_states, 0, &mut memo, &mut stack, &mut steps);
+                let (c, cl, _) = est.entity_cost(e, 0);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
+                let single_child_grid = is_single_child_leaf_insert(doc, e);
+                amplification_total = amplification_total.saturating_add(if single_child_grid {
+                    1
+                } else {
+                    c
+                });
                 if is_model {
                     model_has_entities = true;
                     model_total = model_total.saturating_add(c);
-                    if model_all_single_child_inserts {
-                        let single_child_grid = cad_kernel::as_insert(e)
-                            .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
-                            .is_some_and(|target| {
-                                target.entity_handles.len() == 1
-                                    && doc
-                                        .get_entity(target.entity_handles[0])
-                                        .is_some_and(|ce| !cad_kernel::is_insert(ce))
-                            });
-                        if !single_child_grid {
-                            model_all_single_child_inserts = false;
-                        }
+                    if model_all_single_child_inserts && !single_child_grid {
+                        model_all_single_child_inserts = false;
                     }
                 }
             }
@@ -446,7 +498,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
     } else {
         model_total
     };
-    (total, non_pageable_model, clamped_total)
+    (total, non_pageable_model, clamped_total, amplification_total)
 }
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
@@ -456,18 +508,48 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
     estimate_expanded_entities_with_clamped(doc).0
 }
 
-/// Typed variant of [`check_expansion_budget`].
-pub fn check_expansion_budget_typed(doc: &CadDocument) -> Result<u64, CadError> {
-    let est = estimate_expanded_entities(doc);
+/// Check both the absolute expanded-entity ceiling and (when `file_size_bytes` is known) the
+/// file-size amplification ceiling so tiny nested-block bombs below the absolute cap fail fast.
+pub fn check_expansion_budget_for_file(
+    est: u64,
+    file_size_bytes: Option<u64>,
+) -> Result<u64, CadError> {
+    check_expansion_budget_with_amplification(est, est, file_size_bytes)
+}
+
+fn check_expansion_budget_with_amplification(
+    est: u64,
+    amplification_est: u64,
+    file_size_bytes: Option<u64>,
+) -> Result<u64, CadError> {
     let budget = max_expanded_entities();
-    if budget > 0 && est > budget {
+    if budget == 0 {
+        return Ok(est);
+    }
+    if est > budget {
         return Err(CadError::expansion_budget_exceeded(format!(
             "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
              above the safety budget of {budget}; the file may be a nested-block bomb. \
              Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
         )));
     }
+    if let Some(size) = file_size_bytes {
+        let ratio_limit = size.saturating_mul(MAX_EXPANDED_ENTITIES_PER_FILE_BYTE);
+        if amplification_est > MIN_AMPLIFICATION_CHECK_ENTITIES && amplification_est > ratio_limit {
+            return Err(CadError::expansion_budget_exceeded(format!(
+                "block (INSERT/MINSERT) expansion amplification too high (~{amplification_est} entities from \
+                 {size} bytes, limit {ratio_limit} above {MIN_AMPLIFICATION_CHECK_ENTITIES} floor); \
+                 the file may be a nested-block bomb. \
+                 Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
+            )));
+        }
+    }
     Ok(est)
+}
+
+/// Typed variant of [`check_expansion_budget`].
+pub fn check_expansion_budget_typed(doc: &CadDocument) -> Result<u64, CadError> {
+    check_expansion_budget_for_file(estimate_expanded_entities(doc), None)
 }
 
 /// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
@@ -1536,16 +1618,9 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                     _ => {}
                 }
             }
-            let (est, _non_pageable_model_expanded, minsert_clamped_count) =
-                estimate_expanded_entities_with_clamped(&doc);
-            let budget = max_expanded_entities();
-            if budget > 0 && est > budget {
-                return Err(CadError::expansion_budget_exceeded(format!(
-                    "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
-                     above the safety budget of {budget}; the file may be a nested-block bomb. \
-                     Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
-                )));
-            }
+            let (est, _non_pageable_model_expanded, minsert_clamped_count, amp_est) =
+                estimate_expanded_entities_breakdown(&doc);
+            check_expansion_budget_with_amplification(est, amp_est, Some(size))?;
             let mut probe = ProbeInfo {
                 version_code: ver,
                 tianzheng_suspected: tz,
@@ -2459,8 +2534,22 @@ pub fn entity_is_visible(e: &EntityType, layer_states: &HashMap<String, LayerSta
         return false;
     }
     get_ascii_ci(layer_states, &c.layer)
-        .map(|ls| ls.visible)
+        .map(|ls| !cad_kernel::expander::layer_hides_leaf(ls))
         .unwrap_or(true)
+}
+
+/// AutoCAD container predicate: returns `true` only when `e` is explicitly invisible or on a
+/// `FROZEN` layer. An `OFF` (unfrozen) `INSERT` MUST still be expanded for explicit non-`"0"` children.
+pub fn entity_blocks_container(
+    e: &EntityType,
+    layer_states: &HashMap<String, LayerState>,
+) -> bool {
+    let c = e.common();
+    if c.invisible {
+        return true;
+    }
+    get_ascii_ci(layer_states, &c.layer)
+        .is_some_and(cad_kernel::expander::layer_blocks_container)
 }
 
 pub fn entity_aci_rs(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> u16 {
@@ -2886,5 +2975,59 @@ mod tests {
                 .sum()
         });
         assert_eq!(cancel_hits, 16, "cancellation flag must propagate to every Rayon task");
+    }
+
+    fn binary_tree_block_bomb_dxf(levels: usize) -> String {
+        let mut blocks = String::from(
+            "0\nBLOCK\n2\nB0\n70\n0\n10\n0\n20\n0\n30\n0\n\
+             0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDBLK\n",
+        );
+        for i in 1..levels {
+            let prev = i - 1;
+            blocks.push_str(&format!(
+                "0\nBLOCK\n2\nB{i}\n70\n0\n10\n0\n20\n0\n30\n0\n\
+                 0\nINSERT\n8\n0\n2\nB{prev}\n10\n0\n20\n0\n\
+                 0\nINSERT\n8\n0\n2\nB{prev}\n10\n1\n20\n0\n0\nENDBLK\n"
+            ));
+        }
+        let top = levels - 1;
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB{top}\n10\n0\n20\n0\n\
+             0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn nested_block_bomb20_and_bomb16_rejected_under_500ms_by_amplification_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        for levels in [16usize, 20usize] {
+            let p = dir.path().join(format!("bomb{levels}.dxf"));
+            fs::write(&p, binary_tree_block_bomb_dxf(levels)).unwrap();
+            let t0 = std::time::Instant::now();
+            let err = load_cad_doc(&p)
+                .err()
+                .expect("nested-block bomb must be rejected");
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "bomb{levels} took {:?} (> 500ms)",
+                t0.elapsed()
+            );
+            assert!(
+                err.contains("ExpansionBudgetExceeded") && err.contains("amplification"),
+                "unexpected error for bomb{levels}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn amplification_guard_preserves_large_real_drawings_and_single_minsert_floor() {
+        assert_eq!(check_expansion_budget_for_file(928_334, Some(75_885_000)).unwrap(), 928_334);
+        assert_eq!(check_expansion_budget_for_file(199_228, Some(3_166_000)).unwrap(), 199_228);
+        assert_eq!(check_expansion_budget_for_file(93_877, Some(82_785_000)).unwrap(), 93_877);
+        assert_eq!(check_expansion_budget_for_file(40_000, Some(512)).unwrap(), 40_000);
+        assert_eq!(check_expansion_budget_for_file(80_000, Some(512)).unwrap(), 80_000);
+        assert!(check_expansion_budget_for_file(98_303, Some(1_701)).is_err());
     }
 }

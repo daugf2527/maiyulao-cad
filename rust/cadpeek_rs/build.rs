@@ -302,4 +302,12 @@ fn main() {
     {
         println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
     }
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Match Linux/macOS 8 MiB default main-thread stack so unoptimized dev builds
+        // and deep nested-block/XREF DWGs do not overflow Windows' 1 MiB default stack.
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
 }

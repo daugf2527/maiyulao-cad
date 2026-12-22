@@ -520,7 +520,8 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
     else:
         toml_text = kernel_toml.read_text(encoding="utf-8")
-        for forbidden in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar", "maiyulao-cad"):
+        # `regex` is forbidden too (#279): kernel unit/area parsing uses deterministic lexers.
+        for forbidden in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar", "maiyulao-cad", "regex"):
             if re.search(rf"(?m)^\s*{re.escape(forbidden)}\s*=", toml_text):
                 errors.append(f"[P2-KERNEL-DEP] rust/crates/cad-kernel/Cargo.toml must not depend on `{forbidden}`")
     scene_toml = SCENE_IR_CRATE_ROOT / "Cargo.toml"
@@ -1410,7 +1411,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-plugin-api/src/command_spec.rs", "verify_single_spec_parity"): 178,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
     ("rust/crates/cad-runtime/src/block_defs.rs", "collect_block_def_postorder"): 234,
-    ("rust/crates/cad-scene-ir/src/doc_loader.rs", "estimate_expanded_entities_with_clamped"): 158,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "load_cad_doc_typed"): 258,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "reconcile_block_record_owners"): 215,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "scan_dxf_preflight"): 291,
@@ -1447,7 +1447,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
     ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
-    ("rust/crates/cad-shx/src/lib.rs", "exec_special"): 235,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "call_by_name"): 541,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "eval_inner"): 350,

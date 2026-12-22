@@ -91,7 +91,6 @@ fn user_font_dir_discovery_prefers_cjk_fonts_in_nested_dirs() {
     let cjk = noto_dir.join("NotoSansCJK-Regular.ttc");
     std::fs::write(&cjk, b"fake").expect("write cjk");
 
-    let found = _rust_core::render::discover_user_cjk_font_in_dirs(&[user_fonts])
-        .expect("should discover CJK font");
-    assert_eq!(found, cjk.to_string_lossy());
+    let found = _rust_core::render::discover_fonts_in_dirs(&[user_fonts]);
+    assert_eq!(found.first().expect("should discover CJK font"), &cjk.to_string_lossy());
 }
