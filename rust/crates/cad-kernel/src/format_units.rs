@@ -4,8 +4,6 @@
 //! bilingual engineering length-unit format tokens (`mm`/`毫米`, `cm`/`厘米`, `m`/`米`,
 //! `in`/`ft`, and standard GB/ISO scope clauses such as elevation/station exemptions).
 
-use regex::Regex;
-use std::sync::OnceLock;
 
 /// Tri-state whole-drawing declared-unit vote (`P1-6`):
 /// Distinguishes "no unit note found", "single unambiguous declared unit", and
@@ -135,37 +133,6 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
     has_bbox_filter: bool,
 ) -> DeclaredUnitVote {
     let ablated = crate::domain_lexicons_disabled();
-    static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static M_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static IN_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static FT_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static PRED_RE: OnceLock<Option<Regex>> = OnceLock::new();
-
-    // Order matters: match mm / cm / dm before single-letter `m`, with explicit boundary checks.
-    let mm_re = MM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:mm|毫米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let cm_re = CM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:cm|厘米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let dm_re = DM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:dm|分米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let m_re = M_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注)|(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let in_re = IN_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:in\.?|inch(?:es)?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*inch(?:es)?(?:[^A-Za-z]|$))").ok()
-    });
-    let ft_re = FT_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:ft\.?|feet)(?:[^A-Za-z]|$)|units?\s*[:=]\s*feet(?:[^A-Za-z]|$))").ok()
-    });
-    let pred_re = PRED_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:单位\s*[：:为]\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|(?:以|按|为|采用)\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+|units?\s*[:=]\s*)").ok()
-    });
-
     let has_strong_global_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
         if ablated {
@@ -198,10 +165,8 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
         if ablated {
             return false;
         }
-        let subj_raw = pred_re
-            .as_ref()
-            .and_then(|r| r.find(cl))
-            .map(|m| cl[..m.start()].trim())
+        let subj_raw = unit_note::predicate_start(cl)
+            .map(|start| cl[..start].trim())
             .unwrap_or_else(|| cl.trim());
         if subj_raw.contains('除') && subj_raw.contains('外') {
             return false;
@@ -254,22 +219,22 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
 
     type UnitTuple = (i16, &'static str, f64, f64);
     let match_clause_unit = |cl: &str| -> Option<UnitTuple> {
-        if mm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::MM) {
             return Some((4, "millimeters", 1e-3, 1e-6));
         }
-        if cm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::CM) {
             return Some((5, "centimeters", 1e-2, 1e-4));
         }
-        if dm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::DM) {
             return Some((14, "decimeters", 1e-1, 1e-2));
         }
-        if in_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::IN) {
             return Some((1, "inches", 0.0254, 0.0254 * 0.0254));
         }
-        if ft_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::FT) {
             return Some((2, "feet", 0.3048, 0.3048 * 0.3048));
         }
-        if m_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+        if unit_note::declares(cl, &unit_note::M) {
             return Some((6, "meters", 1.0, 1.0));
         }
         None
@@ -300,10 +265,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
                     .iter()
                     .filter_map(|kw| raw_cl.find(kw))
                     .filter(|&pos| {
-                        pos > 0
-                            && pred_re
-                                .as_ref()
-                                .is_some_and(|r| r.is_match(&raw_cl[..pos]))
+                        pos > 0 && unit_note::predicate_start(&raw_cl[..pos]).is_some()
                     })
                     .min();
                 if let Some(pos) = split_at {
@@ -369,18 +331,9 @@ pub const CLAIMED_AREA_LABEL_PREFIXES: &[&str] = &["面积", "S", "A"];
 /// Parse an explicit claimed area value in square meters from a CAD annotation
 /// (e.g. `"1,200.50 m²"`, `"1.200,5 m²"`, `"S: 0,500 ㎡"`, `"面积=12.5 m2"`).
 pub fn parse_claimed_area_m2(s: &str) -> Option<f64> {
-    static AREA_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = AREA_RE
-        .get_or_init(|| {
-            let pat = format!(
-                r"(?i)(?:{})\s*[=：:]?\s*(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)|(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)",
-                CLAIMED_AREA_LABEL_PREFIXES.join("|")
-            );
-            Regex::new(&pat).ok()
-        })
-        .as_ref()?;
-    let caps = re.captures(s)?;
-    let raw = caps.get(1).or_else(|| caps.get(2))?.as_str();
+    let raw = s
+        .char_indices()
+        .find_map(|(start, _)| unit_note::claimed_area_number_at(s, start))?;
     let normalized = match (raw.rfind(','), raw.rfind('.')) {
         (Some(c_pos), Some(d_pos)) => {
             if c_pos > d_pos {
@@ -443,6 +396,278 @@ pub fn is_standard_dim_annotation_token(tok: &str) -> bool {
     )
 }
 
+/// Deterministic, allocation-free matchers for the unit-declaration note grammar and the
+/// claimed-area annotation grammar (#279 phase 1: `cad-kernel` carries no `regex` engine).
+///
+/// Each matcher is a small backtracking recognizer written in continuation-passing style over
+/// UTF-8 byte offsets: a step consumes its token and hands every possible end offset to the
+/// next step. ASCII keywords compare case-insensitively; whitespace is Unicode `White_Space`.
+mod unit_note {
+    use super::{UNIT_CM_ZH, UNIT_MM_ZH, UNIT_M_ZH};
+
+    /// Optional subject that may precede the unit verb ("其余尺寸均以…", "图中尺寸按…").
+    const SUBJECT_PREFIXES: &str =
+        "其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用";
+    /// Unit verbs: "以 cm 计", "按 mm", "为 m", "采用 mm".
+    const UNIT_VERBS: &str = "以|按|为|采用";
+    /// Explicit suffixes that make a bare `m` / `米` a unit declaration ("以m计", "以米为单位").
+    const METER_TAILS: &str = "计|为单位|作单位|标注";
+    const UNIT_LABEL: &str = "单位";
+    const UNIT_DM_ZH: &str = "分米";
+    /// Clause delimiters the optional subject span may not cross.
+    const SUBJECT_SPAN_STOPS: [char; 6] = ['\n', '。', '；', ';', '，', ','];
+    const SUBJECT_SPAN_MAX_CHARS: usize = 16;
+
+    type Next<'a> = &'a dyn Fn(usize) -> bool;
+
+    /// One declarable length unit.
+    pub(super) struct UnitSpec {
+        /// Short symbol and CJK name accepted after a verb or `单位：` (`None` for imperial units).
+        short: Option<(&'static str, &'static str)>,
+        /// Names accepted after "all dimensions (are) in".
+        english: &'static [&'static str],
+        /// Names accepted after "unit(s) :" / "unit(s) =" (empty when not declarable that way).
+        units_field: &'static [&'static str],
+        /// `m` alone is too ambiguous after a bare verb: require an explicit tail or a subject.
+        meter_rules: bool,
+    }
+
+    pub(super) const MM: UnitSpec = UnitSpec {
+        short: Some(("mm", UNIT_MM_ZH)),
+        english: &["mm", "millimeter", "millimeters"],
+        units_field: &["mm", "millimeter", "millimeters"],
+        meter_rules: false,
+    };
+    pub(super) const CM: UnitSpec = UnitSpec {
+        short: Some(("cm", UNIT_CM_ZH)),
+        english: &["cm", "centimeter", "centimeters"],
+        units_field: &["cm", "centimeter", "centimeters"],
+        meter_rules: false,
+    };
+    pub(super) const DM: UnitSpec = UnitSpec {
+        short: Some(("dm", UNIT_DM_ZH)),
+        english: &["dm", "decimeter", "decimeters"],
+        units_field: &[],
+        meter_rules: false,
+    };
+    pub(super) const M: UnitSpec = UnitSpec {
+        short: Some(("m", UNIT_M_ZH)),
+        english: &["m", "meter", "meters"],
+        units_field: &["m", "meter", "meters"],
+        meter_rules: true,
+    };
+    pub(super) const IN: UnitSpec = UnitSpec {
+        short: None,
+        english: &["in", "in.", "inch", "inches"],
+        units_field: &["inch", "inches"],
+        meter_rules: false,
+    };
+    pub(super) const FT: UnitSpec = UnitSpec {
+        short: None,
+        english: &["ft", "ft.", "feet"],
+        units_field: &["feet"],
+        meter_rules: false,
+    };
+
+    fn next_char(s: &str, i: usize) -> Option<char> {
+        s.get(i..).and_then(|rest| rest.chars().next())
+    }
+
+    /// Literal token at `i`, ASCII case-insensitive; returns its end offset.
+    fn token(s: &str, i: usize, tok: &str) -> Option<usize> {
+        let end = i.checked_add(tok.len())?;
+        let bytes = s.as_bytes().get(i..end)?;
+        bytes.eq_ignore_ascii_case(tok.as_bytes()).then_some(end)
+    }
+
+    fn any_token<'t>(s: &str, i: usize, toks: impl IntoIterator<Item = &'t str>, k: Next) -> bool {
+        toks.into_iter().any(|t| token(s, i, t).is_some_and(k))
+    }
+
+    fn piped(s: &str, i: usize, toks: &str, k: Next) -> bool {
+        any_token(s, i, toks.split('|'), k)
+    }
+
+    fn opt_token(s: &str, i: usize, tok: &str, k: Next) -> bool {
+        k(i) || token(s, i, tok).is_some_and(k)
+    }
+
+    /// `\s*`
+    fn spaces(s: &str, i: usize, k: Next) -> bool {
+        let mut j = i;
+        loop {
+            if k(j) {
+                return true;
+            }
+            match next_char(s, j) {
+                Some(c) if c.is_whitespace() => j += c.len_utf8(),
+                _ => return false,
+            }
+        }
+    }
+
+    /// `\s+`
+    fn spaces1(s: &str, i: usize, k: Next) -> bool {
+        match next_char(s, i) {
+            Some(c) if c.is_whitespace() => spaces(s, i + c.len_utf8(), k),
+            _ => false,
+        }
+    }
+
+    fn one_of(s: &str, i: usize, set: &[char], k: Next) -> bool {
+        next_char(s, i).is_some_and(|c| set.contains(&c) && k(i + c.len_utf8()))
+    }
+
+    /// `(?:[^A-Za-z]|$)`: the unit is not glued to a following ASCII letter.
+    fn word_end(s: &str, i: usize, k: Next) -> bool {
+        match next_char(s, i) {
+            None => k(i),
+            Some(c) => !c.is_ascii_alphabetic() && k(i + c.len_utf8()),
+        }
+    }
+
+    /// Up to 16 characters that stay inside one clause.
+    fn subject_span(s: &str, i: usize, k: Next) -> bool {
+        let mut j = i;
+        for _ in 0..=SUBJECT_SPAN_MAX_CHARS {
+            if k(j) {
+                return true;
+            }
+            match next_char(s, j) {
+                Some(c) if !SUBJECT_SPAN_STOPS.contains(&c) => j += c.len_utf8(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// `(?:以|按|为|采用)\s*`
+    fn verb(s: &str, i: usize, k: Next) -> bool {
+        piped(s, i, UNIT_VERBS, &|j| spaces(s, j, k))
+    }
+
+    /// `单位\s*[：:为]\s*`
+    fn unit_label(s: &str, i: usize, k: Next) -> bool {
+        token(s, i, UNIT_LABEL).is_some_and(|j| {
+            spaces(s, j, &|j| one_of(s, j, &['：', ':', '为'], &|j| spaces(s, j, k)))
+        })
+    }
+
+    /// `all\s+dimensions?\s+(?:are\s+)?in\s+`
+    fn all_dimensions_in(s: &str, i: usize, k: Next) -> bool {
+        let after_are = |j: usize| token(s, j, "in").is_some_and(|j| spaces1(s, j, k));
+        token(s, i, "all").is_some_and(|j| {
+            spaces1(s, j, &|j| {
+                token(s, j, "dimension").is_some_and(|j| {
+                    opt_token(s, j, "s", &|j| {
+                        spaces1(s, j, &|j| {
+                            after_are(j)
+                                || token(s, j, "are").is_some_and(|j| spaces1(s, j, &after_are))
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    /// `units?\s*[:=]\s*`
+    fn units_field(s: &str, i: usize, k: Next) -> bool {
+        token(s, i, "unit").is_some_and(|j| {
+            opt_token(s, j, "s", &|j| {
+                spaces(s, j, &|j| one_of(s, j, &[':', '='], &|j| spaces(s, j, k)))
+            })
+        })
+    }
+
+    fn declares_at(s: &str, i: usize, u: &UnitSpec) -> bool {
+        let end = |j: usize| word_end(s, j, &|_| true);
+        if let Some((sym, zh)) = u.short {
+            let short = |j: usize, k: Next| any_token(s, j, [sym, zh], k);
+            let after_verb = if u.meter_rules {
+                // "以m计" / "以米为单位": a bare meter needs an explicit tail ...
+                verb(s, i, &|j| short(j, &|j| spaces(s, j, &|j| piped(s, j, METER_TAILS, &|_| true))))
+                    // ... or a leading subject such as "其余尺寸均以m".
+                    || piped(s, i, SUBJECT_PREFIXES, &|j| {
+                        subject_span(s, j, &|j| verb(s, j, &|j| short(j, &end)))
+                    })
+            } else {
+                verb(s, i, &|j| short(j, &end))
+            };
+            if after_verb || unit_label(s, i, &|j| short(j, &end)) {
+                return true;
+            }
+        }
+        all_dimensions_in(s, i, &|j| any_token(s, j, u.english.iter().copied(), &end))
+            || (!u.units_field.is_empty()
+                && units_field(s, i, &|j| any_token(s, j, u.units_field.iter().copied(), &end)))
+    }
+
+    /// Whether `clause` declares unit `u` anywhere.
+    pub(super) fn declares(clause: &str, u: &UnitSpec) -> bool {
+        clause.char_indices().any(|(i, _)| declares_at(clause, i, u))
+    }
+
+    fn any_metric_unit(s: &str, i: usize, k: Next) -> bool {
+        any_token(s, i, ["mm", "cm", "dm", "m", UNIT_MM_ZH, UNIT_CM_ZH, UNIT_DM_ZH, UNIT_M_ZH], k)
+    }
+
+    /// Byte offset where the first unit predicate ("以cm", "单位：mm", "all dimensions in",
+    /// "units:") starts; the text before it is the clause subject.
+    pub(super) fn predicate_start(clause: &str) -> Option<usize> {
+        let end = |j: usize| word_end(clause, j, &|_| true);
+        clause.char_indices().map(|(i, _)| i).find(|&i| {
+            unit_label(clause, i, &|j| any_metric_unit(clause, j, &end))
+                || verb(clause, i, &|j| any_metric_unit(clause, j, &end))
+                || all_dimensions_in(clause, i, &|_| true)
+                || units_field(clause, i, &|_| true)
+        })
+    }
+
+    /// `\d+(?:[.,]\d+)*` starting at `i` (ASCII digits); returns its end offset.
+    fn number_end(s: &str, i: usize) -> Option<usize> {
+        let b = s.as_bytes();
+        let digits = |from: usize| from + b.get(from..).map_or(0, |r| r.iter().take_while(|c| c.is_ascii_digit()).count());
+        let mut j = digits(i);
+        if j == i {
+            return None;
+        }
+        while matches!(b.get(j), Some(b'.' | b',')) && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
+            j = digits(j + 1);
+        }
+        Some(j)
+    }
+
+    fn skip_spaces(s: &str, mut i: usize) -> usize {
+        while let Some(c) = next_char(s, i).filter(|c| c.is_whitespace()) {
+            i += c.len_utf8();
+        }
+        i
+    }
+
+    /// `<number>\s*(?:m2|m²|㎡)` at `i`; returns the number text.
+    fn area_number(s: &str, i: usize) -> Option<&str> {
+        let end = number_end(s, i)?;
+        let unit_at = skip_spaces(s, end);
+        ["m2", "m²", "㎡"]
+            .iter()
+            .any(|u| token(s, unit_at, u).is_some())
+            .then(|| &s[i..end])
+    }
+
+    /// Claimed-area match starting at `i`: an optional label (`面积`, `S`, `A`) with an
+    /// optional `=`/`:`, then the number and its square-meter unit.
+    pub(super) fn claimed_area_number_at(s: &str, i: usize) -> Option<&str> {
+        let labelled = super::CLAIMED_AREA_LABEL_PREFIXES.iter().find_map(|label| {
+            let mut j = skip_spaces(s, token(s, i, label)?);
+            if let Some(c) = next_char(s, j).filter(|c| matches!(c, '=' | '：' | ':')) {
+                j = skip_spaces(s, j + c.len_utf8());
+            }
+            area_number(s, j)
+        });
+        labelled.or_else(|| area_number(s, i))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +680,28 @@ mod tests {
         assert_eq!(parse_claimed_area_m2("面积=12,345,678 m2"), Some(12_345_678.0));
         assert_eq!(parse_claimed_area_m2("S: 0,500 ㎡"), Some(0.5));
         assert_eq!(parse_claimed_area_m2("plain text"), None);
+    }
+
+    #[test]
+    fn unit_note_lexer_matches_declaration_grammar() {
+        use unit_note::{declares, predicate_start, CM, DM, FT, IN, M, MM};
+        assert!(declares("其余尺寸均以cm计", &CM));
+        assert!(declares("单位：mm", &MM));
+        assert!(declares("All Dimensions are in Millimeters", &MM));
+        assert!(declares("UNITS = cm", &CM));
+        assert!(declares("尺寸以分米计", &DM));
+        assert!(!declares("units: dm", &DM));
+        assert!(declares("ALL DIMENSIONS IN IN.", &IN));
+        assert!(declares("units: feet", &FT));
+        // A bare meter needs an explicit tail or a leading subject.
+        assert!(declares("高程以m计", &M));
+        assert!(declares("其余尺寸均以m", &M));
+        assert!(!declares("以m", &M));
+        assert!(!declares("以mm计", &M));
+        assert!(!declares("以mmx", &MM));
+        assert_eq!(predicate_start("图中高程以m计"), Some("图中高程".len()));
+        assert_eq!(predicate_start("ELEV units: m"), Some("ELEV ".len()));
+        assert_eq!(predicate_start("plain text"), None);
     }
 
     #[test]
