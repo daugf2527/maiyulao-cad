@@ -7,7 +7,7 @@ use super::geometry_audit::{
 };
 use crate::doc_loader::CachedCadDoc;
 use crate::scene_ir::{
-    extract_closed_loops_in_scene_with_all_opts, load_scene_with_hidden_layers, NormalizedScene,
+    extract_closed_loops_in_scene_with_all_opts, load_scene_snapshot_with_hidden, NormalizedScene,
     PageCursor, SceneQueryFilter,
 };
 use serde_json::{json, Value};
@@ -343,7 +343,13 @@ impl OpenDocHandle {
     }
 
     fn scene(&self, include_hidden: bool) -> Result<Arc<NormalizedScene>, String> {
-        load_scene_with_hidden_layers(&self.path_str, &self.layout, self.auto_rotate, include_hidden)
+        load_scene_snapshot_with_hidden(
+            &self.path_str,
+            &self.layout,
+            self.auto_rotate,
+            Some((&self.cached, self.version)),
+            include_hidden,
+        )
     }
 
     pub(super) fn open_trace_summary(&self) -> String {
@@ -625,7 +631,6 @@ impl OpenDocHandle {
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
     ) -> Result<Value, String> {
-        let sc = self.scene(false)?;
         let layer_states = self.cached.layer_states();
         let decode_ctx =
             crate::decode_ctx::DocDecodeCtx::from_doc(&self.cached.doc, Some(self.path.as_path()));
@@ -661,12 +666,13 @@ impl OpenDocHandle {
         for e in self.top_level_space_entities()? {
             let c = e.common();
             let raw_layer = if c.layer.is_empty() { "0" } else { c.layer.as_str() };
-            let layer_hidden = sc.is_layer_hidden(raw_layer);
-            let layer_frozen = sc.is_layer_frozen(raw_layer);
+            let ls = layer_states.get(&raw_layer.to_ascii_lowercase());
+            let layer_hidden = ls.is_some_and(|s| !s.visible);
+            let layer_frozen = ls.is_some_and(|s| s.frozen);
             if (c.invisible || layer_hidden) && !include_hidden {
                 continue;
             }
-            let canon_layer = sc.layers.canonical_name(raw_layer);
+            let canon_layer = ls.map_or(raw_layer, |s| s.canonical_name.as_str());
             if !layers.is_empty() && !layers.contains(&canon_layer.to_ascii_lowercase()) {
                 continue;
             }

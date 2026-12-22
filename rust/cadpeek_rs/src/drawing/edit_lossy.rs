@@ -1027,11 +1027,9 @@ pub(crate) fn edit_extended_with_cached(
         writeback::check_encoding(original, dwg)?;
     }
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
-    let _budget = crate::memory_budget::reserve(
-        "edit clone & encode",
-        estimate
-            .saturating_mul(2)
-            .saturating_add(req.operations.len().saturating_mul(256)),
+    let _working_budget = crate::memory_budget::reserve(
+        "edit working copy",
+        estimate.saturating_add(req.operations.len().saturating_mul(256)),
     )?;
     let mut working = (**original).clone();
     check_cancelled()?;
@@ -1089,15 +1087,21 @@ pub(crate) fn edit_extended_with_cached(
         degraded_reasons: std::cell::RefCell::new(&mut degraded_reasons),
         readback_lossy_entities: std::cell::Cell::new(0),
     };
-    tx.stage_document_with_allowed_invalid(&working, allowed_invalid.as_ref(), |read| {
-        let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
-        impact = verified;
-        if expected_changes.is_some() {
-            readback_modified = modified;
-            staged_model = closed_world::model_handles(read)?;
-        }
-        Ok(())
-    })?;
+    let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
+    tx.stage_document_with_encode_budget(
+        &working,
+        allowed_invalid.as_ref(),
+        Some(encode_budget),
+        |read| {
+            let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
+            impact = verified;
+            if expected_changes.is_some() {
+                readback_modified = modified;
+                staged_model = closed_world::model_handles(read)?;
+            }
+            Ok(())
+        },
+    )?;
     let readback_lossy_entities = vctx.readback_lossy_entities.get();
     drop(vctx);
     let closed_world = finish_closed_world(

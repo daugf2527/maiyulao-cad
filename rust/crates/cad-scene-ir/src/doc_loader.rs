@@ -2461,19 +2461,6 @@ fn load_versioned_doc_inner(
         let (doc, probe) = loaded?;
         let est_bytes = estimate_doc_bytes_for_probe(&probe, &doc);
         let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
-        let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
-        if non_pageable_model_expanded > 0 {
-            // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
-            // so non-pageable high-expansion drawings fail fast before allocating runaway rows.
-            // Calibrated to actual `estimate_scene_bytes` (~640 B/entity) plus headroom so a 1M
-            // flat drawing fits within the default 2048 MiB working-set budget alongside the cached
-            // `CadDocument`, while tight budgets (e.g. 36 MiB on medium DWGs) still reject early.
-            let ws_bytes = usize::try_from(non_pageable_model_expanded)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(768);
-            let _ws_guard =
-                crate::memory_budget::reserve_typed("expanded scene workspace", ws_bytes)?;
-        }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
         let layer_states = Arc::new(build_layer_states(&doc));
         let cached = Arc::new(CachedCadDoc {

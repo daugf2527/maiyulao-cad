@@ -226,6 +226,24 @@ pub(super) struct QueryWindow {
     pub(super) pruned: std::cell::Cell<bool>,
 }
 
+pub(super) fn check_non_pageable_model_budget(doc: &CadDocument) -> Result<(), String> {
+    // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
+    // lives here rather than in `load_versioned_doc_inner` so callers that never build a
+    // `NormalizedScene` (`cad.open`, `summary`, `raw_entities`, `edit`) are not charged for it.
+    // Drop immediately to match the admission probe contract without double-charging `_building`.
+    let non_pageable_model_expanded =
+        crate::doc_loader::estimate_expanded_entities_with_clamped(doc).1;
+    if non_pageable_model_expanded > 0 {
+        let ws_bytes = usize::try_from(non_pageable_model_expanded)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(768);
+        let _ws_guard =
+            crate::memory_budget::reserve_typed("expanded scene workspace", ws_bytes)
+                .map_err(String::from)?;
+    }
+    Ok(())
+}
+
 fn record_scene_build_flow(scene: &NormalizedScene, layout: &str, hid: bool, kind: &str) {
     crate::cad_flow_step!(
         "scene.build",

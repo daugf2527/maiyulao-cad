@@ -75,6 +75,26 @@ pub fn load_scene_with_hidden_layers(
     cache::load_snapshot_with_hidden(path_str, layout, auto_rotate, None, None, include_hidden_layers)
 }
 
+/// Load (or hit the LRU scene cache for) a [`NormalizedScene`] using an already-open
+/// `CachedCadDoc` snapshot so large documents that bypass `CORE_DOC_CACHE` are not re-parsed
+/// from disk (#288).
+pub fn load_scene_snapshot_with_hidden(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
+    include_hidden_layers: bool,
+) -> Result<Arc<NormalizedScene>, String> {
+    cache::load_snapshot_with_hidden(
+        path_str,
+        layout,
+        auto_rotate,
+        snapshot,
+        None,
+        include_hidden_layers,
+    )
+}
+
 /// Build a [`NormalizedScene`] directly from an in-memory `CadDocument` with explicit control
 /// over frozen/off/viewport-frozen layer inclusion (for in-process callers like `cad.open(path)`).
 pub fn build_normalized_scene_with_hidden_layers(

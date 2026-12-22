@@ -213,6 +213,16 @@ impl<'a> WritebackTransaction<'a> {
         allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
+        self.stage_with_writer_budget(write, allowed_invalid, None, verify)
+    }
+
+    fn stage_with_writer_budget(
+        &mut self,
+        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
+        encode_budget: Option<crate::memory_budget::Reservation<'_>>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
         if let Some(src) = self.source {
             if same_target_path(src.path, self.target) {
                 return Err(crate::CadError::runtime(
@@ -220,7 +230,12 @@ impl<'a> WritebackTransaction<'a> {
                 ));
             }
         }
-        let path = stage_drawing_inner(self.target, self.is_dwg, write, allowed_invalid, verify)?;
+        let policy = StagePolicy {
+            is_dwg: self.is_dwg,
+            allowed_invalid,
+            encode_budget,
+        };
+        let path = stage_drawing_inner(self.target, policy, write, verify)?;
         self.staged = Some(path);
         Ok(())
     }
@@ -239,8 +254,18 @@ impl<'a> WritebackTransaction<'a> {
         allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
+        self.stage_document_with_encode_budget(doc, allowed_invalid, None, verify)
+    }
+
+    pub(crate) fn stage_document_with_encode_budget(
+        &mut self,
+        doc: &CadDocument,
+        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
+        encode_budget: Option<crate::memory_budget::Reservation<'_>>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
-        self.stage_with_writer_policy(
+        self.stage_with_writer_budget(
             |writer| {
                 if is_dwg {
                     DwgWriter::write_to_writer(writer, doc)
@@ -252,6 +277,7 @@ impl<'a> WritebackTransaction<'a> {
                 }
             },
             allowed_invalid,
+            encode_budget,
             verify,
         )
     }
@@ -400,11 +426,16 @@ pub(crate) fn check_readback_invalid_policy(
     Ok(())
 }
 
+struct StagePolicy<'a> {
+    is_dwg: bool,
+    allowed_invalid: Option<&'a std::collections::HashSet<acadrust::Handle>>,
+    encode_budget: Option<crate::memory_budget::Reservation<'a>>,
+}
+
 fn stage_drawing_inner(
     target: &Path,
-    is_dwg: bool,
+    policy: StagePolicy<'_>,
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
-    allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
     verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
 ) -> Result<tempfile::TempPath, crate::CadError> {
     use crate::cache_version::check_cancelled;
@@ -418,7 +449,7 @@ fn stage_drawing_inner(
     check_cancelled()?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".cad-review-")
-        .suffix(if is_dwg { ".dwg" } else { ".dxf" })
+        .suffix(if policy.is_dwg { ".dwg" } else { ".dxf" })
         .tempfile_in(parent)
         .map_err(|e| crate::CadError::runtime(format!("Annotation temporary file: {e}")))?;
     {
@@ -432,11 +463,13 @@ fn stage_drawing_inner(
     tmp.as_file()
         .sync_all()
         .map_err(|e| crate::CadError::runtime(format!("Annotation sync: {e}")))?;
+    // Release the transient encoder reservation before parsing the staged file back into memory.
+    drop(policy.encode_budget);
     let path = tmp.into_temp_path();
     {
         let (reread, probe) = crate::load_cad_doc(&path)
             .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
-        check_readback_invalid_policy(&reread, &probe, allowed_invalid)?;
+        check_readback_invalid_policy(&reread, &probe, policy.allowed_invalid)?;
         verify(&reread)?;
     }
     check_cancelled()?;
@@ -457,4 +490,49 @@ pub(crate) fn publish_new(
     crate::cache_version::persist_noclobber_with_umask(path, target)
         .map_err(|e| crate::CadError::runtime(format!("Drawing publication failed: {}", e.error)))?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_document_releases_encode_budget_before_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("staged.dxf");
+        let doc = CadDocument::with_version(acadrust::DxfVersion::AC1027);
+        let sentinel_bytes = 512 * 1024 * 1024usize;
+        let encode_budget =
+            crate::memory_budget::reserve("test encode buffer", sentinel_bytes).unwrap();
+        let mut observed_during_write = 0usize;
+        let mut observed_during_readback = 0usize;
+        let policy = StagePolicy {
+            is_dwg: false,
+            allowed_invalid: None,
+            encode_budget: Some(encode_budget),
+        };
+        let _staged = stage_drawing_inner(
+            &target,
+            policy,
+            |writer| {
+                observed_during_write = crate::memory_budget::current_total_reserved();
+                DxfWriter::new(&doc)
+                    .write_to_writer(writer)
+                    .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
+            },
+            |_reread| {
+                observed_during_readback = crate::memory_budget::current_total_reserved();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            observed_during_write >= sentinel_bytes,
+            "encode budget must stay live during write (got {observed_during_write})"
+        );
+        assert!(
+            observed_during_write >= observed_during_readback.saturating_add(sentinel_bytes / 2),
+            "encode budget must be released before readback (write={observed_during_write}, readback={observed_during_readback})"
+        );
+    }
 }

@@ -89,7 +89,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     }
     drop(members);
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
-    let _budget = crate::memory_budget::reserve("edit clone & encode", estimate.saturating_mul(2))?;
+    let _working_budget = crate::memory_budget::reserve("edit working copy", estimate)?;
     let mut working = (**original).clone();
     check_cancelled()?;
     let mut batch = Batch::new();
@@ -157,7 +157,8 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let mut impact = Value::Null;
     let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
         .with_source(source, Some(version));
-    tx.stage_document(&working, |read| {
+    let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
+    tx.stage_document_with_encode_budget(&working, None, Some(encode_budget), |read| {
         super::parameters::verify(&working, read)?;
         let issues = writeback::writeback_differences(&working, read);
         if !issues.is_empty() {

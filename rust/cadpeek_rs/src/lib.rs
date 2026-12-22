@@ -126,6 +126,26 @@ pub mod scene_ir {
         )
     }
 
+    pub fn load_scene_snapshot_with_hidden(
+        path_str: &str,
+        layout: &str,
+        auto_rotate: bool,
+        snapshot: Option<(
+            &std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>,
+            cad_scene_ir::cache_version::FileVersion,
+        )>,
+        include_hidden_layers: bool,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_scene_snapshot_with_hidden(
+            path_str,
+            layout,
+            auto_rotate,
+            snapshot,
+            include_hidden_layers,
+        )
+    }
+
     pub fn build_normalized_scene_with_hidden_layers(
         doc: &acadrust::CadDocument,
         parent_path: Option<&std::path::Path>,
