@@ -1225,14 +1225,19 @@ pub(crate) fn trim_diagonal_outlier_bookends(mut verts: Vec<[f64; 2]>) -> Vec<[f
         (a[0] - b[0]).abs() < 1e-6 || (a[1] - b[1]).abs() < 1e-6
     };
     let seg_len = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
-    let max_rect_len = verts
+    let mut rect_lens: Vec<f64> = verts
         .windows(2)
         .filter(|w| is_rect(w[0], w[1]))
         .map(|w| seg_len(w[0], w[1]))
-        .fold(0.0f64, f64::max);
-    if max_rect_len <= 1e-6 {
+        .filter(|&len| len > 1e-6)
+        .collect();
+    // Require >= 2 rectilinear segments before treating diagonal endpoints as bit-stream outliers
+    // so a legitimate 45° pipe ending in a short rectilinear stub is never trimmed.
+    if rect_lens.len() < 2 {
         return verts;
     }
+    rect_lens.sort_by(f64::total_cmp);
+    let max_rect_len = *rect_lens.last().unwrap_or(&0.0);
     let cap = max_rect_len * 50.0;
     while verts.len() >= 3
         && !is_rect(verts[0], verts[1])
@@ -3326,5 +3331,8 @@ mod tests {
         assert_eq!(trim_diagonal_outlier_bookends(diag2.clone()), diag2);
         let bend3 = vec![[0.0, 0.0], [1000.0, 0.0], [2000.0, 1000.0]];
         assert_eq!(trim_diagonal_outlier_bookends(bend3.clone()), bend3);
+        // Legitimate 1.41m 45° pipe + 10mm rectilinear stub must NOT be trimmed.
+        let diag_with_stub = vec![[0.0, 0.0], [1000.0, 1000.0], [1010.0, 1000.0]];
+        assert_eq!(trim_diagonal_outlier_bookends(diag_with_stub.clone()), diag_with_stub);
     }
 }

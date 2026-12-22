@@ -331,9 +331,7 @@ pub const CLAIMED_AREA_LABEL_PREFIXES: &[&str] = &["面积", "S", "A"];
 /// Parse an explicit claimed area value in square meters from a CAD annotation
 /// (e.g. `"1,200.50 m²"`, `"1.200,5 m²"`, `"S: 0,500 ㎡"`, `"面积=12.5 m2"`).
 pub fn parse_claimed_area_m2(s: &str) -> Option<f64> {
-    let raw = s
-        .char_indices()
-        .find_map(|(start, _)| unit_note::claimed_area_number_at(s, start))?;
+    let raw = unit_note::find_claimed_area_number(s)?;
     let normalized = match (raw.rfind(','), raw.rfind('.')) {
         (Some(c_pos), Some(d_pos)) => {
             if c_pos > d_pos {
@@ -644,27 +642,81 @@ mod unit_note {
         i
     }
 
-    /// `<number>\s*(?:m2|m²|㎡)` at `i`; returns the number text.
-    fn area_number(s: &str, i: usize) -> Option<&str> {
-        let end = number_end(s, i)?;
-        let unit_at = skip_spaces(s, end);
-        ["m2", "m²", "㎡"]
-            .iter()
-            .any(|u| token(s, unit_at, u).is_some())
-            .then(|| &s[i..end])
+    fn prev_char(s: &str, i: usize) -> Option<char> {
+        s.get(..i).and_then(|head| head.chars().next_back())
     }
 
-    /// Claimed-area match starting at `i`: an optional label (`面积`, `S`, `A`) with an
-    /// optional `=`/`:`, then the number and its square-meter unit.
-    pub(super) fn claimed_area_number_at(s: &str, i: usize) -> Option<&str> {
-        let labelled = super::CLAIMED_AREA_LABEL_PREFIXES.iter().find_map(|label| {
-            let mut j = skip_spaces(s, token(s, i, label)?);
-            if let Some(c) = next_char(s, j).filter(|c| matches!(c, '=' | '：' | ':')) {
-                j = skip_spaces(s, j + c.len_utf8());
+    fn is_area_unit_boundary(s: &str, after: usize) -> bool {
+        match next_char(s, after) {
+            None => true,
+            Some(c) => !c.is_ascii_alphanumeric() && c != '/',
+        }
+    }
+
+    /// `<number>\s*(?:m2|m²|㎡)` at `i` with strict left/right token boundaries;
+    /// returns `Ok(number_slice)` on match or `Err(number_end)` to advance past the digits in O(N).
+    fn area_number(s: &str, i: usize, check_left: bool) -> Result<&str, Option<usize>> {
+        if check_left
+            && prev_char(s, i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
+            return Err(None);
+        }
+        let Some(end) = number_end(s, i) else {
+            return Err(None);
+        };
+        let unit_at = skip_spaces(s, end);
+        for u in ["m2", "m²", "㎡"] {
+            if let Some(after) = token(s, unit_at, u) {
+                if u != "m2" || is_area_unit_boundary(s, after) {
+                    return Ok(&s[i..end]);
+                }
             }
-            area_number(s, j)
-        });
-        labelled.or_else(|| area_number(s, i))
+        }
+        Err(Some(end))
+    }
+
+    /// Linear-time claimed-area scan: supports optional label (`面积`, `S`, `A`) with `=`/`:`
+    /// and rejects glued identifiers such as `"12 m23"`, `"4 M20"`, `"12 m2/h"`, and `"A12 m²"`.
+    pub(super) fn find_claimed_area_number(s: &str) -> Option<&str> {
+        let mut i = 0usize;
+        while i < s.len() {
+            let labelled = prev_char(s, i)
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+                .then(|| {
+                    super::CLAIMED_AREA_LABEL_PREFIXES.iter().find_map(|label| {
+                        let after_label = token(s, i, label)?;
+                        let mut j = skip_spaces(s, after_label);
+                        let has_space = j > after_label;
+                        let has_sep = if let Some(c) =
+                            next_char(s, j).filter(|c| matches!(c, '=' | '：' | ':'))
+                        {
+                            j = skip_spaces(s, j + c.len_utf8());
+                            true
+                        } else {
+                            false
+                        };
+                        // ASCII labels (`A`, `S`) require a separator or space so identifiers like
+                        // `"A12 m²"` are never misread as label `A` + area `12`.
+                        if label.is_ascii() && !has_space && !has_sep {
+                            return None;
+                        }
+                        area_number(s, j, false).ok()
+                    })
+                })
+                .flatten();
+            if let Some(raw) = labelled {
+                return Some(raw);
+            }
+            match area_number(s, i, true) {
+                Ok(raw) => return Some(raw),
+                Err(Some(num_end)) if num_end > i => i = num_end,
+                Err(_) => {
+                    let step = next_char(s, i).map_or(1, char::len_utf8);
+                    i += step;
+                }
+            }
+        }
+        None
     }
 }
 
@@ -680,6 +732,25 @@ mod tests {
         assert_eq!(parse_claimed_area_m2("面积=12,345,678 m2"), Some(12_345_678.0));
         assert_eq!(parse_claimed_area_m2("S: 0,500 ㎡"), Some(0.5));
         assert_eq!(parse_claimed_area_m2("plain text"), None);
+        // Negative cases: thread callouts, rates, glued suffixes/prefixes & exponents.
+        assert_eq!(parse_claimed_area_m2("4 M20"), None);
+        assert_eq!(parse_claimed_area_m2("螺栓 8 M20"), None);
+        assert_eq!(parse_claimed_area_m2("12 m23"), None);
+        assert_eq!(parse_claimed_area_m2("12 m2x"), None);
+        assert_eq!(parse_claimed_area_m2("12 m2/h"), None);
+        assert_eq!(parse_claimed_area_m2("2^16"), None);
+        assert_eq!(parse_claimed_area_m2("10^12"), None);
+        assert_eq!(parse_claimed_area_m2("A-1"), None);
+        assert_eq!(parse_claimed_area_m2("M-20"), None);
+        assert_eq!(parse_claimed_area_m2("AS 10 m²"), Some(10.0));
+        assert_eq!(parse_claimed_area_m2("A12 m²"), None);
+        assert_eq!(parse_claimed_area_m2("-12 m²"), None);
+        assert_eq!(parse_claimed_area_m2("12m2)。"), Some(12.0));
+        // Linear O(N) guard on a long digit run without a trailing unit.
+        let long_digits = "1".repeat(50_000);
+        let t0 = std::time::Instant::now();
+        assert_eq!(parse_claimed_area_m2(&long_digits), None);
+        assert!(t0.elapsed().as_millis() < 200);
     }
 
     #[test]

@@ -1110,12 +1110,21 @@ fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
 
 fn strip_title_prefix_domain(body: &str) -> Option<&str> {
     let upper = body.to_ascii_uppercase();
-    for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
-        if upper.starts_with(prefix) && body.len() > prefix.len() + 2 {
+    // Explicit colon prefixes (ASCII or full-width) unambiguously separate label from value.
+    for prefix in ["DRAWING TITLE:", "DRAWING TITLE：", "TITLE:", "TITLE："] {
+        if upper.starts_with(prefix) && body.len() > prefix.len() {
             let rest = body[prefix.len()..].trim();
             if !rest.is_empty() {
                 return Some(rest);
             }
+        }
+    }
+    // Colon-less `"DRAWING TITLE <CJK...>"` occurs on bilingual headers; never strip plain
+    // English noun phrases such as `"TITLE SHEET"` or `"Title Page"`.
+    if upper.starts_with("DRAWING TITLE ") && body.len() > "DRAWING TITLE ".len() {
+        let rest = body["DRAWING TITLE ".len()..].trim();
+        if rest.chars().next().is_some_and(|c| !c.is_ascii()) {
+            return Some(rest);
         }
     }
     None
@@ -1349,5 +1358,12 @@ mod tests {
             Some("墓穴总平面图")
         );
         assert_eq!(strip_title_prefix_domain("DRAWING TITLE"), None);
+        assert_eq!(strip_title_prefix_domain("TITLE: Floor Plan"), Some("Floor Plan"));
+        assert_eq!(strip_title_prefix_domain("TITLE：一层平面图"), Some("一层平面图"));
+        assert_eq!(strip_title_prefix_domain("DRAWING TITLE：总图"), Some("总图"));
+        assert_eq!(strip_title_prefix_domain("TITLE SHEET"), None);
+        assert_eq!(strip_title_prefix_domain("Title Page"), None);
+        assert_eq!(strip_title_prefix_domain("Title & General Notes"), None);
+        assert_eq!(strip_title_prefix_domain("DRAWING TITLE SHEET"), None);
     }
 }

@@ -366,19 +366,27 @@ fn is_symbolic_formula_dim(s: &str) -> bool {
             && t.bytes().any(|b| b.is_ascii_digit())
             && t.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
     };
+    let mut has_formula = false;
     for part in s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
         let p = part.trim();
-        for op in ['/', '*'] {
-            if let Some((lhs, rhs)) = p.split_once(op) {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                if (is_var(lhs) && is_num(rhs)) || (is_num(lhs) && is_var(rhs)) {
-                    return true;
-                }
-            }
+        if p.is_empty() {
+            continue;
+        }
+        let part_is_formula = ['/', '*'].into_iter().any(|op| {
+            p.split_once(op).is_some_and(|(lhs, rhs)| {
+                let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                (is_var(lhs) && is_num(rhs)) || (is_num(lhs) && is_var(rhs))
+            })
+        });
+        if part_is_formula {
+            has_formula = true;
+        } else if is_num(p) {
+            // Standalone numeric value alongside a parenthesized detail/grid callout such as
+            // "3600 (B/2)" or "2400 (A/3)" is a real measurable dimension, not a formula.
+            return false;
         }
     }
-    false
+    has_formula
 }
 
 fn is_descriptive_or_range_dim(s: &str) -> bool {
@@ -5426,5 +5434,8 @@ mod tests {
         assert!(!is_descriptive_or_range_dim("1500"));
         assert!(!is_descriptive_or_range_dim("1200mm"));
         assert!(!is_descriptive_or_range_dim("DN100"));
+        // Real measurable dimensions alongside parenthesized detail/grid callouts
+        assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
+        assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
     }
 }
