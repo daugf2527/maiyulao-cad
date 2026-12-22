@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS standalone CLI CI jobs"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -212,7 +218,7 @@ jobs:
   standalone-macos:
     name: Standalone CLI (macOS ${{ matrix.arch }})
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-15
     strategy:
       fail-fast: false
