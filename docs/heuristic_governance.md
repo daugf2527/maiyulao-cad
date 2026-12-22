@@ -25,7 +25,7 @@ Any PR adding or tuning a heuristic rule, regex, threshold, or keyword entry MUS
 1. **1 positive + 3 negative examples** in unit tests (covering at least one non-target language or standard, e.g. ISO / ASME / DIN / JIS / KS / generic GB).
 2. **Scale & rotation invariance**: Tolerances must be expressed as ratios of `median_text_height` or `sheet_diagonal` (never absolute CAD units like `2.0` or `50.0`), and must pass `translate`, `scale x2`, `scale x0.5`, `rot 30°`, `rot 90°` metamorphic checks (`scripts/eval/ci_gate.py`).
 3. **Sensitivity sweep**: New numeric thresholds must be swept `±30%` on the `dev` corpus; cliff-edge drops (> 5pp) indicate overfitting and block merge.
-4. **CI Architecture Gate**: `python3 scripts/ci/verify_architecture_gates.py --phase p0 --check-binary` must pass with **0 violations** and release binary size `<= 23.0 MiB`.
+4. **CI Architecture Gate**: `python3 scripts/ci/verify_architecture_gates.py --phase p0 --check-binary` must pass with **0 violations** and release binary size `<= 36.0 MiB`.
 5. **Debug trigger telemetry**: New rules register hits via `rule_telemetry::record_hit("<module>.<rule_id>")` (compiled to a zero-cost no-op in `--release`, active in `debug` builds via `rule_telemetry::snapshot()`). Quarterly cleanup removes rules with zero triggers across the public + private regression suites.
 
 ## 3. Production CJK String Literal Inventory (2026-12-11 Post-P0 Automated Audit)

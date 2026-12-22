@@ -525,7 +525,6 @@ impl Runtime {
             return Ok(());
         }
         if let Some(pending) = self.inflight_async.get(id).cloned() {
-            self.refresh_instruction_segment();
             let outcome = if failed { super::promise::Outcome::Rejected(self.host_error(value, &pending.action.at)) }
                 else { super::promise::Outcome::Fulfilled(self.heap.from_json(&value)?) };
             self.promises.settle_heap_promise(&mut self.heap, pending.promise, outcome)?;
@@ -549,7 +548,6 @@ impl Runtime {
             return Ok(());
         }
         ensure!(self.pending.is_some(),"no suspended effect");
-        self.refresh_instruction_segment();
         if !self.active_async_batch.is_empty() {
             let action = self.pending.as_ref().context("no suspended batch")?.clone();
             let results = if failed {

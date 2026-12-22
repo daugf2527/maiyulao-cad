@@ -246,7 +246,7 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
 const MAX_OPEN_DOCS: usize = 16;
 const MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OPEN_IRS: usize = 32;
-const MAX_TOTAL_IR_ENTITIES: usize = 100_000;
+const MAX_TOTAL_IR_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 
 struct CadCompilerHost {
     workspace: Option<PathBuf>,

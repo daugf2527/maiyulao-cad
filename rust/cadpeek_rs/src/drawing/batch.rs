@@ -13,6 +13,59 @@ pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
 
+const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
+
+fn expanded_block_cost(
+    doc: &CadDocument,
+    block_name: &str,
+    memo: &mut HashMap<String, usize>,
+    stack: &mut Vec<String>,
+    depth: usize,
+) -> Result<usize, String> {
+    match cad_kernel::check_block_expand(depth, block_name, stack) {
+        cad_kernel::BlockExpandGuard::Allow => {}
+        cad_kernel::BlockExpandGuard::EmptyName => return Err("empty block name".into()),
+        cad_kernel::BlockExpandGuard::DepthExceeded => {
+            return Err("nested block exceeds geometry budget or depth".into())
+        }
+        cad_kernel::BlockExpandGuard::CycleDetected => {
+            return Err(format!("cyclic block reference {block_name}"))
+        }
+    }
+    let key = block_name.to_lowercase();
+    if let Some(&cost) = memo.get(&key) {
+        return Ok(cost);
+    }
+    stack.push(key.clone());
+    let res = (|| -> Result<usize, String> {
+        let blk = doc
+            .block_records
+            .get(block_name)
+            .ok_or_else(|| format!("unknown block {block_name}"))?;
+        let mut cost = 0usize;
+        for &h in &blk.entity_handles {
+            let Some(ent) = doc.get_entity(h) else {
+                continue;
+            };
+            let step = if let Some(ins) = cad_kernel::as_insert(ent) {
+                expanded_block_cost(doc, &ins.block_name, memo, stack, depth + 1)?
+                    .saturating_add(1)
+            } else {
+                1
+            };
+            cost = cost.saturating_add(step);
+            if cost > MAX_EXPANDED_BLOCK_COST {
+                return Err("nested block exceeds geometry budget or depth".into());
+            }
+        }
+        Ok(cost)
+    })();
+    stack.pop();
+    let total = res?;
+    memo.insert(key, total);
+    Ok(total)
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     pub costs: HashMap<String, usize>,
@@ -244,7 +297,8 @@ impl Batch {
                     if !self.editing || b.is_anonymous() || doc.is_dynamic_block(b.handle) {
                         return Err("expected static block".into());
                     }
-                    b.entity_handles.len()
+                    let mut stack = Vec::new();
+                    expanded_block_cost(doc, block, &mut self.costs, &mut stack, 0)?
                 }
             }
             _ => document::weight(&item),
