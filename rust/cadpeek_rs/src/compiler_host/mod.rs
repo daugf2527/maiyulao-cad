@@ -477,7 +477,13 @@ impl CadCompilerHost {
                 let protect = args.get(3).and_then(Value::as_object);
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
-                let res = commit_edit_in_process(&src_path, tx_val, &out_path, protect)?;
+                let preloaded = self
+                    .docs
+                    .values()
+                    .find(|d| d.path_str == src_path)
+                    .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
+                let res =
+                    commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
                 Ok(HostReturn::Json(res))
             }
             "note" => {
@@ -926,14 +932,40 @@ fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, 
 /// Auto-enrich edit transaction operations against the loaded source document so
 /// callers can pass `{ op: "move", handle_hex: "A1", delta: [100, 0] }` without
 /// manually guessing `etype` or `move_insert` vs `move`.
-fn enrich_edit_operations(src_path: &str, tx_val: &Value) -> Result<Value, String> {
+fn enrich_edit_operations(
+    src_path: &str,
+    tx_val: &Value,
+    cached_opt: Option<&std::sync::Arc<crate::doc_loader::CachedCadDoc>>,
+) -> Result<Value, String> {
     let mut tx = tx_val.clone();
     let Some(obj) = tx.as_object_mut() else {
         return Err("InvalidArgs: edit transaction must be a JSON object".to_owned());
     };
-    let cached = crate::doc_loader::load_cad_doc_cached_typed(src_path)
-        .map_err(|e| e.to_string())?;
-    let doc = &cached.doc;
+    let needs_lookup = obj
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|ops| {
+            ops.iter().any(|op| {
+                let Some(o) = op.as_object() else {
+                    return false;
+                };
+                let name = o.get("op").and_then(Value::as_str).unwrap_or("");
+                matches!(name, "move" | "copy" | "rotate" | "scale" | "delete")
+                    && o.get("handle_hex").and_then(Value::as_str).is_some()
+            })
+        });
+    if !needs_lookup {
+        return Ok(tx);
+    }
+    let loaded;
+    let doc = match cached_opt {
+        Some(c) => &c.doc,
+        None => {
+            loaded = crate::doc_loader::load_cad_doc_cached_typed(src_path)
+                .map_err(|e| e.to_string())?;
+            &loaded.doc
+        }
+    };
     if let Some(ops) = obj.get_mut("operations").and_then(Value::as_array_mut) {
         for op_val in ops.iter_mut() {
             let Some(op_obj) = op_val.as_object_mut() else {
@@ -979,8 +1011,9 @@ fn commit_edit_in_process(
     tx_val: &Value,
     out_path: &str,
     protect: Option<&Map<String, Value>>,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, String> {
-    let enriched = enrich_edit_operations(src_path, tx_val)?;
+    let enriched = enrich_edit_operations(src_path, tx_val, preloaded.as_ref().map(|(c, _)| c))?;
     let protect_spec = crate::drawing::edit_lossy::ProtectSpec {
         layers: protect
             .map(|p| parse_string_list(p.get("layers")))
@@ -989,19 +1022,26 @@ fn commit_edit_in_process(
             .map(|p| parse_string_list(p.get("handles")))
             .unwrap_or_default(),
     };
-    crate::drawing::edit_lossy::edit_extended(src_path, &enriched, out_path, &protect_spec)
-        .map_err(|err| {
-            if err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED") {
-                json!({
-                    "code": "COACH_PROTECTED_GEOMETRY_MODIFIED",
-                    "name": "CoachError",
-                    "message": err,
-                })
-                .to_string()
-            } else {
-                err
-            }
-        })
+    crate::drawing::edit_lossy::edit_extended_with_cached(
+        src_path,
+        &enriched,
+        out_path,
+        &protect_spec,
+        preloaded,
+    )
+    .map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("COACH_PROTECTED_GEOMETRY_MODIFIED") {
+            json!({
+                "code": "COACH_PROTECTED_GEOMETRY_MODIFIED",
+                "name": "CoachError",
+                "message": msg,
+            })
+            .to_string()
+        } else {
+            msg
+        }
+    })
 }
 
 pub(super) fn call_inspect_in_process(
