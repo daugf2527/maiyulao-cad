@@ -359,6 +359,39 @@ async function resolveExpectedSha256(asset, officialSumsUrl, proxy) {
   throw new Error(`No valid 64-hex SHA256 entry found for ${asset} in SHA256SUMS.txt`);
 }
 
+function withStagingDir(vendorDir, fn) {
+  fs.mkdirSync(vendorDir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(vendorDir, ".provision-"));
+  try {
+    return fn(staging);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+// Promote extracted files into vendorDir, moving the primary executable last so
+// a live POSIX MCP server keeps its old inode and readers never observe a partial tree.
+function promoteStagedTree(staging, vendorDir, binName, platform = process.platform) {
+  const stagedBin = path.join(staging, binName);
+  let st;
+  try {
+    st = fs.lstatSync(stagedBin);
+  } catch (_err) {
+    st = null;
+  }
+  if (!st || !st.isFile()) {
+    throw new Error(`Staged archive is missing expected binary: ${binName}`);
+  }
+  if (platform !== "win32") {
+    fs.chmodSync(stagedBin, 0o755);
+  }
+  for (const entry of fs.readdirSync(staging)) {
+    if (entry === binName) continue;
+    fs.renameSync(path.join(staging, entry), path.join(vendorDir, entry));
+  }
+  fs.renameSync(stagedBin, path.join(vendorDir, binName));
+}
+
 async function runPostinstall() {
   if (process.env.MAIYULAO_CAD_SKIP_DOWNLOAD === "1") {
     return;
@@ -400,17 +433,11 @@ async function runPostinstall() {
       console.error(`[maiyulao-cad] ERROR: MAIYULAO_CAD_BINARY_PATH does not point to a file: ${preprovisioned}`);
       process.exit(1);
     }
-    fs.mkdirSync(vendorDir, { recursive: true });
-    // Replace the directory entry, not the inode of a live POSIX MCP server.
-    const staging = fs.mkdtempSync(path.join(vendorDir, ".provision-"));
-    try {
+    withStagingDir(vendorDir, (staging) => {
       const stagedBin = path.join(staging, spec.bin);
       fs.copyFileSync(preprovisioned, stagedBin);
-      if (platform !== "win32") fs.chmodSync(stagedBin, 0o755);
-      fs.renameSync(stagedBin, binDest);
-    } finally {
-      fs.rmSync(staging, { recursive: true, force: true });
-    }
+      promoteStagedTree(staging, vendorDir, spec.bin, platform);
+    });
     console.log(`[maiyulao-cad] Provisioned offline binary from MAIYULAO_CAD_BINARY_PATH -> ${binDest}`);
     return;
   }
@@ -483,27 +510,27 @@ async function runPostinstall() {
       }
     }
 
-    if (spec.ext === "tar.gz") {
-      execFileSync("tar", ["-xzf", archivePath, "-C", vendorDir], { stdio: "inherit" });
-    } else {
-      execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Expand-Archive -LiteralPath $env:MYL_ARCHIVE -DestinationPath $env:MYL_DEST -Force",
-        ],
-        {
-          stdio: "inherit",
-          env: { ...process.env, MYL_ARCHIVE: archivePath, MYL_DEST: vendorDir },
-        }
-      );
-    }
+    withStagingDir(vendorDir, (staging) => {
+      if (spec.ext === "tar.gz") {
+        execFileSync("tar", ["-xzf", archivePath, "-C", staging], { stdio: "inherit" });
+      } else {
+        execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:MYL_ARCHIVE -DestinationPath $env:MYL_DEST -Force",
+          ],
+          {
+            stdio: "inherit",
+            env: { ...process.env, MYL_ARCHIVE: archivePath, MYL_DEST: staging },
+          }
+        );
+      }
+      promoteStagedTree(staging, vendorDir, spec.bin, platform);
+    });
     fs.rmSync(archivePath, { force: true });
-    if (platform !== "win32" && fs.existsSync(binDest)) {
-      fs.chmodSync(binDest, 0o755);
-    }
     console.log(`[maiyulao-cad] Installed native binary -> ${binDest}`);
   } catch (err) {
     fs.rmSync(archivePath, { force: true });
@@ -531,5 +558,7 @@ module.exports = {
   parseSha256Sums,
   fileSha256,
   resolveExpectedSha256,
+  withStagingDir,
+  promoteStagedTree,
   runPostinstall,
 };

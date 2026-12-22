@@ -388,6 +388,26 @@ test("offline npm rebuild can replace a running Linux vendor binary", {
   }
 });
 
+test("postinstall staging leaves vendorDir clean when archive lacks expected binary", () => {
+  const { withStagingDir, promoteStagedTree } = require("../npm/scripts/postinstall.js");
+  const vendor = path.join(dir, "staged-vendor");
+  assert.throws(
+    () => withStagingDir(vendor, (staging) => {
+      fs.writeFileSync(path.join(staging, "extra.txt"), "partial");
+      promoteStagedTree(staging, vendor, "maiyulao-cad", "linux");
+    }),
+    /missing expected binary/
+  );
+  assert.deepEqual(fs.readdirSync(vendor), []);
+
+  withStagingDir(vendor, (staging) => {
+    fs.writeFileSync(path.join(staging, "README.txt"), "docs");
+    fs.writeFileSync(path.join(staging, "maiyulao-cad"), "#!/bin/sh\necho ok\n");
+    promoteStagedTree(staging, vendor, "maiyulao-cad", "linux");
+  });
+  assert.deepEqual(fs.readdirSync(vendor).sort(), ["README.txt", "maiyulao-cad"]);
+});
+
 test("postinstall covers Win7 SHA-256 target and rejects tampered downloads fail-closed (#36, #40)", async () => {
   // 1. Verify Win7 target resolution and pinned SHA-256 coverage
   assert.equal(
