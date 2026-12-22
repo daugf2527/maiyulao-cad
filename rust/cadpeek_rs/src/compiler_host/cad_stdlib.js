@@ -227,8 +227,6 @@ class Drawing {
     this._layouts = [];
     this._session = null;
     this._streamed = false;
-    this._baseSpec =
-      typeof o.base_spec === "string" && o.base_spec.trim() ? o.base_spec : null;
   }
 
   _ensureSession() {
@@ -276,7 +274,7 @@ class Drawing {
 
   _pushEntity(ent) {
     this._entities.push(ent);
-    if (!this._collector && !this._baseSpec && this._entities.length >= __DRAWING_CHUNK_SIZE) {
+    if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
       this._flushChunk();
     }
   }
@@ -750,12 +748,11 @@ class Drawing {
     if (this._dimensionStyles.length > 0) spec.dimension_styles = this._dimensionStyles;
     if (this._textStyles.length > 0) spec.text_styles = this._textStyles;
     if (this._layouts.length > 0) spec.layouts = this._layouts;
-    if (this._baseSpec) spec.base_spec = this._baseSpec;
     return spec;
   }
 
   save(outPath, opts) {
-    if (this._baseSpec || this._collector) {
+    if (this._collector) {
       return __native.compileDrawing(this.toSpec(), outPath, opts || {});
     }
     const sess = this._ensureSession();
@@ -816,7 +813,81 @@ class EditTransaction {
     this._path = path;
     this._snapshotVersion = snapshotVersion;
     this._ops = [];
+    this._layers = [];
+    this._blocks = [];
     this._protect = null;
+  }
+
+  layer(name, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string");
+    }
+    const o = opts || {};
+    const spec = { name: name, color: __isFiniteNum(o.color) ? o.color : 7 };
+    if (o.linetype) spec.linetype = o.linetype;
+    if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+    if (typeof o.plot === "boolean") spec.plot = o.plot;
+    this._layers.push(spec);
+    return this;
+  }
+
+  block(name, builderOrEntities, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
+    }
+    const o = opts || {};
+    let ents;
+    if (typeof builderOrEntities === "function") {
+      const sub = new Drawing({ units: "mm", _collector: true });
+      builderOrEntities(sub);
+      ents = sub._entities;
+    } else if (Array.isArray(builderOrEntities)) {
+      ents = builderOrEntities;
+    } else {
+      throw new CoachError("COACH_INVALID_BLOCK", "block expects builder function or entity array");
+    }
+    const blk = { name: name, entities: ents };
+    if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
+    this._blocks.push(blk);
+    return this;
+  }
+
+  add(entitySpec) {
+    if (!entitySpec || typeof entitySpec !== "object") {
+      throw new CoachError("COACH_INVALID_ENTITY", "add() expects an entity spec object");
+    }
+    this._ops.push(Object.assign({ op: "add" }, entitySpec));
+    return this;
+  }
+
+  line(x1, y1, x2, y2, opts) {
+    const tmp = new Drawing({ _collector: true });
+    tmp.line(x1, y1, x2, y2, opts);
+    return this.add(tmp._entities[0]);
+  }
+
+  circle(cx, cy, r, opts) {
+    const tmp = new Drawing({ _collector: true });
+    tmp.circle(cx, cy, r, opts);
+    return this.add(tmp._entities[0]);
+  }
+
+  polyline(points, opts) {
+    const tmp = new Drawing({ _collector: true });
+    tmp.polyline(points, opts);
+    return this.add(tmp._entities[0]);
+  }
+
+  text(x, y, value, opts) {
+    const tmp = new Drawing({ _collector: true });
+    tmp.text(x, y, value, opts);
+    return this.add(tmp._entities[0]);
+  }
+
+  insert(blockName, x, y, opts) {
+    const tmp = new Drawing({ _collector: true });
+    tmp.insert(blockName, x, y, opts);
+    return this.add(tmp._entities[0]);
   }
 
   move(targets, dx, dy) {
@@ -912,11 +983,21 @@ class EditTransaction {
     return this;
   }
 
-  commit(outPath) {
+  commit(outPath, opts) {
+    const o = opts || {};
     const tx = {
       snapshot_version: this._snapshotVersion,
       operations: this._ops,
     };
+    if (this._layers.length > 0) tx.layers = this._layers;
+    if (this._blocks.length > 0) tx.blocks = this._blocks;
+    if (o.allow_lossy === true) tx.allow_lossy = true;
+    if (o.dry_run === true) tx.dry_run = true;
+    if (__isFiniteNum(o.max_operations)) tx.max_operations = o.max_operations;
+    if (__isFiniteNum(o.max_entities)) tx.max_entities = o.max_entities;
+    if (__isFiniteNum(o.max_geometry_budget)) tx.max_geometry_budget = o.max_geometry_budget;
+    if (o.include_entities === true) tx.include_entities = true;
+    if (o.include_changes === true) tx.include_changes = true;
     return __native.commitEdit(this._path, tx, outPath, this._protect);
   }
 }
@@ -940,7 +1021,6 @@ class DrawingDoc {
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
   decompile(opts) { return this._h.decompile(opts || {}); }
-  exportSpec(outPath, opts) { return this._h.exportSpec(outPath, opts || {}); }
   decompileIR(opts) { return new ConstructionIR(__native.irLoad(this._h.decompileIR(opts || {}))); }
   beginEdit() { return new EditTransaction(this.path, this.snapshotVersion()); }
   inspect(opts) { return this._h.inspect(opts || {}); }

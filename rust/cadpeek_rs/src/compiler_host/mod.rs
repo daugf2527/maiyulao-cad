@@ -3,7 +3,6 @@
 
 mod construction_ir;
 mod decompiler;
-mod decompiler_spec;
 mod doc_handle;
 mod drawing_session;
 mod geometry_audit;
@@ -466,14 +465,7 @@ impl CadCompilerHost {
                     .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
                 let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
                 let out_path = self.resolve_str(out_raw)?;
-                let res = if let Some(base_raw) = spec.get("base_spec").and_then(Value::as_str) {
-                    let base_path = self.resolve_str(base_raw)?;
-                    let merged =
-                        decompiler_spec::load_and_merge_base_spec(Path::new(&base_path), spec)?;
-                    crate::drawing::create(&merged, &out_path)?
-                } else {
-                    crate::drawing::create(spec, &out_path)?
-                };
+                let res = crate::drawing::create(spec, &out_path)?;
                 Ok(HostReturn::Json(res))
             }
             "commitEdit" => {
@@ -984,19 +976,15 @@ fn commit_edit_in_process(
     protect: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
     let enriched = enrich_edit_operations(src_path, tx_val)?;
-    let res = crate::drawing::edit(src_path, &enriched, out_path)?;
-    if let Some(p) = protect {
-        let layers = parse_string_list(p.get("layers"));
-        let handles = parse_string_list(p.get("handles"));
-        let tol = p.get("tol").and_then(Value::as_f64).unwrap_or(1e-4);
-        if !layers.is_empty() || !handles.is_empty() {
-            if let Err(err) = verify_protected_geometry(src_path, out_path, &layers, &handles, tol) {
-                let _ = std::fs::remove_file(out_path);
-                return Err(err);
-            }
-        }
-    }
-    Ok(res)
+    let protect_spec = crate::drawing::edit_lossy::ProtectSpec {
+        layers: protect
+            .map(|p| parse_string_list(p.get("layers")))
+            .unwrap_or_default(),
+        handles: protect
+            .map(|p| parse_string_list(p.get("handles")))
+            .unwrap_or_default(),
+    };
+    crate::drawing::edit_lossy::edit_extended(src_path, &enriched, out_path, &protect_spec)
 }
 
 pub(super) fn call_inspect_in_process(

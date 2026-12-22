@@ -8,6 +8,7 @@ mod dependencies;
 mod derive;
 mod dimensions;
 mod document;
+pub(crate) mod edit_lossy;
 mod entities;
 mod evidence;
 mod expected;

@@ -13,6 +13,7 @@ pub(crate) use fidelity::{
 };
 pub(crate) use preflight::{
     check_encoding, prepare_document_for_write, purge_dangling_handles, PreflightOptions,
+    PreflightOutcome,
 };
 pub use preflight::sanitize_doc_for_dwg_write;
 pub(crate) use references::{check_references, check_references_typed};

@@ -1,0 +1,769 @@
+//! Extended transactional editing supporting:
+//! - Optional new layers and blocks alongside `op: "add"` and geometric edits.
+//! - Configurable operation/entity/geometry budgets (default 10k ops / 120k ents, opt-in 500k).
+//! - Pre-write in-memory `protect` enforcement (zero post-write `remove_file` exposure window).
+//! - Controlled `allow_lossy: true` editing on real-world dirty/TArch/XRef drawings with
+//!   strict ordering: edit -> `std::ptr::eq` untouched-entity proof -> preflight sanitize ->
+//!   two-tier readback (100% strict on edited/added handles, fidelity report on legacy records).
+//! - Summary-only responses by default so large edits cannot blow up the 64 MiB JS heap.
+
+use super::{
+    associative,
+    batch::{handle, Batch},
+    closed_world, document,
+    entities::{add_item, block_record, point, valid_name},
+    evidence, new_target, properties,
+    schema::{Block, LayerSpec, Shape},
+    session::{self, parse_drawing_limits},
+    validation,
+};
+use crate::{cache_version::check_cancelled, writeback, CadError};
+use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
+use cad_scene_ir::decode_ctx::DocDecodeCtx;
+use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
+use cad_scene_ir::transform::Mat4;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+pub(crate) const DEFAULT_MAX_EDIT_OPS: usize = 10_000;
+pub(crate) const HARD_MAX_EDIT_OPS: usize = 500_000;
+const MAX_RETURN_ITEMS: usize = 10_000;
+const MAX_SAMPLE_HANDLES: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditExtendedReq {
+    snapshot_version: String,
+    operations: Vec<Value>,
+    #[serde(default)]
+    layers: Vec<LayerSpec>,
+    #[serde(default)]
+    blocks: Vec<Block>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    allow_lossy: bool,
+    #[serde(default)]
+    max_operations: Option<usize>,
+    #[serde(default)]
+    max_entities: Option<usize>,
+    #[serde(default)]
+    max_geometry_budget: Option<usize>,
+    #[serde(default)]
+    include_entities: bool,
+    #[serde(default)]
+    include_changes: bool,
+    #[serde(default)]
+    assertions: Vec<evidence::Assertion>,
+    #[serde(default)]
+    expected_changes: Option<closed_world::ExpectedChanges>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProtectSpec {
+    pub layers: Vec<String>,
+    pub handles: Vec<String>,
+}
+
+pub(crate) fn edit_extended(
+    file: &str,
+    spec: &Value,
+    out: &str,
+    protect: &ProtectSpec,
+) -> Result<Value, String> {
+    edit_extended_typed(file, spec, out, protect).map_err(String::from)
+}
+
+fn validate_request(req: &EditExtendedReq) -> Result<(usize, usize, usize), CadError> {
+    if req.assertions.len() > 1024 {
+        return Err(CadError::invalid_args(
+            "edit accepts at most 1024 assertions",
+        ));
+    }
+    let op_cap = req.max_operations.unwrap_or(DEFAULT_MAX_EDIT_OPS);
+    if op_cap == 0 || op_cap > HARD_MAX_EDIT_OPS {
+        return Err(CadError::invalid_args(format!(
+            "max_operations must be within 1..={HARD_MAX_EDIT_OPS} (got {op_cap})"
+        )));
+    }
+    if req.snapshot_version.trim().is_empty()
+        || req.operations.is_empty()
+        || req.operations.len() > op_cap
+    {
+        return Err(CadError::invalid_args(format!(
+            "edit requires snapshot_version and 1..={op_cap} operations (got {})",
+            req.operations.len()
+        )));
+    }
+    let (ent_cap, geom_budget) = parse_drawing_limits(req.max_entities, req.max_geometry_budget)
+        .map_err(CadError::invalid_args)?;
+    Ok((op_cap, ent_cap, geom_budget))
+}
+
+fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), CadError> {
+    for layer in layers {
+        if !valid_name(&layer.name) || layer.color == 0 {
+            return Err(CadError::invalid_args(format!(
+                "invalid layer '{}' (color must be 1..255)",
+                layer.name
+            )));
+        }
+        if doc.layers.contains(&layer.name) {
+            return Err(CadError::invalid_args(format!(
+                "duplicate layer '{}' already exists in source drawing",
+                layer.name
+            )));
+        }
+        let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
+        if let Some(w) = layer.lineweight {
+            l.line_weight = w.native().map_err(CadError::invalid_args)?;
+        }
+        if let Some(name) = layer.linetype {
+            l.line_type = properties::line_type(doc, &name).map_err(CadError::invalid_args)?;
+        }
+        if let Some(plot) = layer.plot {
+            l.is_plottable = plot;
+        }
+        l.handle = doc.allocate_handle();
+        doc.layers
+            .add(l)
+            .map_err(|e| CadError::invalid_args(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn add_new_blocks(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    blocks: Vec<Block>,
+    geom_budget: usize,
+) -> Result<HashSet<String>, CadError> {
+    let mut added = HashSet::new();
+    let mut depths = HashMap::<String, usize>::new();
+    for block in blocks {
+        if !valid_name(&block.name)
+            || doc.block_records.contains(&block.name)
+            || block.entities.is_empty()
+        {
+            return Err(CadError::invalid_args(format!(
+                "invalid, empty or duplicate block {}",
+                block.name
+            )));
+        }
+        let mut tags = HashSet::new();
+        let mut depth = 1usize;
+        let mut cost = 0usize;
+        for item in &block.entities {
+            if let Shape::Attdef { tag, .. } = &item.shape {
+                if !tags.insert(tag.to_uppercase()) {
+                    return Err(CadError::invalid_args(format!(
+                        "duplicate attribute tag {tag}"
+                    )));
+                }
+            }
+            let units = if let Shape::Insert { block: child, .. } = &item.shape {
+                let key = child.to_lowercase();
+                let child_depth = depths.get(&key).ok_or_else(|| {
+                    CadError::invalid_args(format!("expected earlier new block {child}"))
+                })?;
+                depth = depth.max(1 + child_depth);
+                batch.costs[&key].saturating_add(1)
+            } else {
+                document::weight(item)
+            };
+            cost = cost.saturating_add(units);
+            if cost > geom_budget
+                || cad_kernel::check_block_expand(depth.saturating_sub(1), &block.name, &[])
+                    != cad_kernel::BlockExpandGuard::Allow
+            {
+                return Err(CadError::invalid_args(
+                    "nested block exceeds geometry budget or depth",
+                ));
+            }
+        }
+        let owner = block_record(doc, &block.name, false).map_err(CadError::invalid_args)?;
+        if let Some(bp) = block.base_point {
+            if !bp[0].is_finite() || !bp[1].is_finite() {
+                return Err(CadError::invalid_args(format!(
+                    "block {} base_point must be finite",
+                    block.name
+                )));
+            }
+            if let Some(br) = doc.block_records.get_mut(&block.name) {
+                br.base_point = point(bp);
+            }
+        }
+        if !tags.is_empty() {
+            if let Some(br) = doc.block_records.get_mut(&block.name) {
+                br.flags.has_attributes = true;
+            }
+        }
+        for (i, item) in block.entities.into_iter().enumerate() {
+            let dim = if matches!(item.shape, Shape::Dimension { .. }) {
+                batch.dimension_index(doc).map_err(CadError::invalid_args)?
+            } else {
+                0
+            };
+            add_item(doc, item, Some(owner), dim).map_err(|e| {
+                CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name))
+            })?;
+        }
+        let key = block.name.to_lowercase();
+        depths.insert(key.clone(), depth);
+        batch.costs.insert(key.clone(), cost);
+        added.insert(key);
+    }
+    Ok(added)
+}
+
+fn check_prewrite_protect(
+    original: &CadDocument,
+    working: &CadDocument,
+    batch: &Batch,
+    protect: &ProtectSpec,
+) -> Result<(), CadError> {
+    if protect.layers.is_empty() && protect.handles.is_empty() {
+        return Ok(());
+    }
+    let prot_layers: HashSet<String> = protect
+        .layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let prot_handles: HashSet<Handle> = protect
+        .handles
+        .iter()
+        .filter_map(|s| handle(s.trim()).ok())
+        .collect();
+    for &h in batch.modified.iter().chain(batch.deleted.iter()) {
+        if prot_handles.contains(&h) {
+            return Err(CadError::invalid_args(format!(
+                "PROTECT_VIOLATION: edit modifies protected handle {:X}",
+                h.value()
+            )));
+        }
+        if let Some(ent) = original.get_entity(h) {
+            if prot_layers.contains(&ent.common().layer.to_ascii_lowercase()) {
+                return Err(CadError::invalid_args(format!(
+                    "PROTECT_VIOLATION: edit touches handle {:X} on protected layer '{}'",
+                    h.value(),
+                    ent.common().layer
+                )));
+            }
+        }
+    }
+    for h in batch.created_handles() {
+        if let Some(ent) = working.get_entity(h) {
+            if prot_layers.contains(&ent.common().layer.to_ascii_lowercase()) {
+                return Err(CadError::invalid_args(format!(
+                    "PROTECT_VIOLATION: added entity {:X} lands on protected layer '{}'",
+                    h.value(),
+                    ent.common().layer
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_untouched_cow(
+    original: &CadDocument,
+    working: &CadDocument,
+    batch: &Batch,
+    added_blocks: &HashSet<String>,
+) -> Result<(), CadError> {
+    for entity in original.entities() {
+        let h = entity.common().handle;
+        if !batch.modified.contains(&h)
+            && !working
+                .get_entity(h)
+                .is_some_and(|saved| std::ptr::eq(entity, saved))
+        {
+            return Err(CadError::lossy_write_refused(format!(
+                "unintended edit at {h}"
+            )));
+        }
+    }
+    for block in original
+        .block_records
+        .iter()
+        .filter(|b| !b.is_model_space())
+    {
+        if added_blocks.contains(&block.name.to_lowercase()) {
+            continue;
+        }
+        if working.block_records.get(&block.name) != Some(block) {
+            return Err(CadError::lossy_write_refused(format!(
+                "unintended block edit at {}",
+                block.handle
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn expand_extents_incremental(doc: &mut CadDocument, handles: &[Handle]) {
+    let decode = DocDecodeCtx::from_doc(doc, None);
+    let mut acc: Option<[f64; 4]> = None;
+    for &h in handles {
+        let Some(ent) = doc.get_entity(h) else {
+            continue;
+        };
+        if let Some(b) = leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &decode) {
+            if b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite() {
+                acc = Some(match acc {
+                    Some(a) => [a[0].min(b.0), a[1].min(b.1), a[2].max(b.2), a[3].max(b.3)],
+                    None => [b.0, b.1, b.2, b.3],
+                });
+            }
+        }
+    }
+    if let Some([x0, y0, x1, y1]) = acc {
+        let min = &mut doc.header.model_space_extents_min;
+        min.x = min.x.min(x0);
+        min.y = min.y.min(y0);
+        let max = &mut doc.header.model_space_extents_max;
+        max.x = max.x.max(x1);
+        max.y = max.y.max(y1);
+    }
+}
+
+fn verify_touched_handles_readback(
+    working: &CadDocument,
+    read: &CadDocument,
+    batch: &Batch,
+) -> Result<(), CadError> {
+    for h in batch.modified.iter().copied().chain(batch.created_handles()) {
+        let Some(expected) = working.get_entity(h) else {
+            continue;
+        };
+        let Some(actual) = read.get_entity(h) else {
+            return Err(CadError::lossy_write_refused(format!(
+                "readback dropped edited/added entity {:X}",
+                h.value()
+            )));
+        };
+        if expected.as_entity().entity_type() != actual.as_entity().entity_type()
+            || expected.common().layer != actual.common().layer
+        {
+            return Err(CadError::lossy_write_refused(format!(
+                "readback altered entity {:X} type/layer",
+                h.value()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn has_non_ascii_additions(working: &CadDocument, batch: &Batch) -> bool {
+    batch.created_handles().into_iter().any(|h| {
+        working.get_entity(h).is_some_and(|e| match e {
+            EntityType::Text(t) => !t.value.is_ascii() || !t.common.layer.is_ascii(),
+            EntityType::MText(m) => !m.value.is_ascii() || !m.common.layer.is_ascii(),
+            _ => !e.common().layer.is_ascii(),
+        })
+    })
+}
+
+fn check_source_lossiness(
+    allow_lossy: bool,
+    probe: &crate::doc_loader::ProbeInfo,
+    xref_status: &[crate::fidelity_ext::XrefStatusItem],
+    degraded_reasons: &mut Vec<String>,
+) -> Result<(), CadError> {
+    if allow_lossy {
+        crate::append_doc_degraded_reasons(degraded_reasons, probe, xref_status);
+        return Ok(());
+    }
+    if probe.skipped_records
+        + probe.recovered_errors
+        + probe.invalid_entities
+        + probe.unknown_entities
+        != 0
+    {
+        return Err(CadError::lossy_write_refused(
+            "source drawing contains unknown/recovered records; pass allow_lossy: true to opt in",
+        ));
+    }
+    if !xref_status.is_empty() {
+        return Err(CadError::invalid_args(
+            "edits of drawings with external references require allow_lossy: true",
+        ));
+    }
+    Ok(())
+}
+
+fn update_working_extents(
+    working: &mut CadDocument,
+    batch: &Batch,
+    allow_lossy: bool,
+) -> Result<(), CadError> {
+    if allow_lossy {
+        let touched: Vec<Handle> = batch
+            .modified
+            .iter()
+            .copied()
+            .chain(batch.created_handles())
+            .collect();
+        expand_extents_incremental(working, &touched);
+    } else if working
+        .block_records
+        .get("*Model_Space")
+        .is_some_and(|b| !b.entity_handles.is_empty())
+    {
+        let [x0, y0, x1, y1] =
+            session::fast_model_extents(working).map_err(CadError::invalid_args)?;
+        let min = &mut working.header.model_space_extents_min;
+        min.x = min.x.min(x0);
+        min.y = min.y.min(y0);
+        let max = &mut working.header.model_space_extents_max;
+        max.x = max.x.max(x1);
+        max.y = max.y.max(y1);
+    }
+    Ok(())
+}
+
+fn verify_stage_readback(
+    original: &CadDocument,
+    working: &CadDocument,
+    read: &CadDocument,
+    ctx: &StageVerifyCtx<'_>,
+) -> Result<(Value, BTreeSet<Handle>), CadError> {
+    verify_touched_handles_readback(working, read, ctx.batch)?;
+    if ctx.allow_lossy {
+        if !ctx.xref_status.is_empty() {
+            let saved_refs = crate::fidelity_ext::collect_xref_status_rs(read, ctx.target);
+            let changed_refs = ctx
+                .xref_status
+                .iter()
+                .filter(|a| {
+                    !saved_refs.iter().any(|b| {
+                        a.block_name == b.block_name
+                            && a.resolved_path == b.resolved_path
+                            && a.blocked_by_sandbox == b.blocked_by_sandbox
+                    })
+                })
+                .count();
+            if changed_refs > 0 {
+                ctx.degraded_reasons
+                    .borrow_mut()
+                    .push(format!("writeback_xref_resolution_changed({changed_refs})"));
+            }
+        }
+        let fidelity = writeback::writeback_fidelity_report(working, read);
+        if !fidelity.issues.is_empty() {
+            ctx.degraded_reasons
+                .borrow_mut()
+                .push(format!("readback_diff({})", fidelity.issues.join(", ")));
+        }
+    } else {
+        super::parameters::verify(working, read).map_err(CadError::lossy_write_refused)?;
+        let issues = writeback::writeback_differences(working, read);
+        if !issues.is_empty() {
+            return Err(CadError::lossy_write_refused(issues.join(", ")));
+        }
+        writeback::verify_doc_settings(working, read)
+            .map_err(|e| CadError::lossy_write_refused(e.to_string()))?;
+        validation::verify(working, read).map_err(CadError::lossy_write_refused)?;
+    }
+    for op in &ctx.batch.actions {
+        op.verify(read).map_err(CadError::lossy_write_refused)?;
+    }
+    if !ctx.allow_lossy {
+        associative::verify_readback(original, read, ctx.batch)?;
+    }
+    evidence::verify(original, working, read, ctx.batch, ctx.assertions)
+        .map_err(CadError::invalid_args)
+}
+
+struct StageVerifyCtx<'a> {
+    allow_lossy: bool,
+    target: &'a Path,
+    xref_status: &'a [crate::fidelity_ext::XrefStatusItem],
+    batch: &'a Batch,
+    assertions: &'a [evidence::Assertion],
+    degraded_reasons: std::cell::RefCell<&'a mut Vec<String>>,
+}
+
+struct EditOutcomeMeta<'a> {
+    out: &'a str,
+    format: String,
+    input_snapshot: String,
+    output_version: Option<String>,
+    assertions_checked: usize,
+    degraded_reasons: Vec<String>,
+    preflight: writeback::PreflightOutcome,
+    closed_world: Option<Value>,
+}
+
+fn build_edit_response(
+    req: &EditExtendedReq,
+    working: &CadDocument,
+    batch: Batch,
+    impact: &Value,
+    meta: EditOutcomeMeta<'_>,
+) -> Value {
+    let added_count = impact["added"].as_array().map_or(0, Vec::len);
+    let modified_count = impact["modified"].as_array().map_or(0, Vec::len);
+    let removed_count = impact["removed"].as_array().map_or(0, Vec::len);
+    let sample_handles = batch.sample_handles(MAX_SAMPLE_HANDLES);
+    let mut response = json!({
+        "ok": true,
+        "mode": "edit",
+        "out_path": meta.output_version.as_ref().map(|_| meta.out),
+        "format": meta.format,
+        "published": meta.output_version.is_some(),
+        "assertions_checked": meta.assertions_checked,
+        "input_snapshot_version": meta.input_snapshot,
+        "snapshot_version": meta.output_version,
+        "readback_verified": true,
+        "degraded": !meta.degraded_reasons.is_empty(),
+        "degraded_reasons": meta.degraded_reasons,
+        "omitted_arch_records": meta.preflight.omitted_arch_records,
+        "lossy_entities_count": meta.preflight.omitted_entities_count,
+        "write_warnings": meta.preflight.write_warnings,
+        "entities_created": batch.created_count(),
+        "changes_count": batch.changes.len(),
+        "impact_summary": {
+            "added_count": added_count,
+            "modified_count": modified_count,
+            "removed_count": removed_count,
+            "sample_handles": sample_handles,
+        },
+        "scope": if batch.changes.len() == batch.actions.len()
+            && batch.actions.iter().all(|op| op.legacy())
+        {
+            "model_insert_only"
+        } else {
+            "model_entities"
+        },
+        "associations_updated": batch.associations_updated,
+        "executed": true,
+    });
+    if req.include_entities && batch.created_count() <= MAX_RETURN_ITEMS {
+        response["entities"] = batch.entities(working);
+    } else {
+        response["entities_omitted"] = json!(true);
+    }
+    if req.include_changes && batch.changes.len() <= MAX_RETURN_ITEMS {
+        response["changes"] = Value::Array(batch.changes);
+    }
+    if let Some(cw) = meta.closed_world {
+        response["closed_world"] = cw;
+    }
+    response
+}
+
+pub(crate) fn edit_extended_typed(
+    file: &str,
+    spec: &Value,
+    out: &str,
+    protect: &ProtectSpec,
+) -> Result<Value, CadError> {
+    let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
+        .map_err(|e| CadError::invalid_args(format!("edit: {e}")))?;
+    let (_, ent_cap, geom_budget) = validate_request(&req)?;
+    let (target, format) = new_target(out).map_err(CadError::invalid_args)?;
+    let source = Path::new(file);
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(&format))
+    {
+        return Err(CadError::invalid_args(
+            "edits require the same input and output format",
+        ));
+    }
+    let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
+    let probe = &cached.probe;
+    let original = &cached.doc;
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(original, source);
+    let mut degraded_reasons = Vec::new();
+    check_source_lossiness(req.allow_lossy, probe, &xref_status, &mut degraded_reasons)?;
+    if req.snapshot_version != version.token() {
+        return Err(CadError::input_changed(
+            "query --instances again before editing",
+        ));
+    }
+    let dwg = format == "dwg";
+    if !req.allow_lossy {
+        writeback::check_encoding(original, dwg)?;
+    }
+    let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
+    let _budget = crate::memory_budget::reserve(
+        "edit clone & encode",
+        estimate
+            .saturating_mul(2)
+            .saturating_add(req.operations.len().saturating_mul(256)),
+    )?;
+    let mut working = (**original).clone();
+    check_cancelled()?;
+    add_new_layers(&mut working, std::mem::take(&mut req.layers))?;
+    let mut batch = Batch::with_limits(ent_cap, geom_budget);
+    let added_blocks =
+        add_new_blocks(&mut working, &mut batch, std::mem::take(&mut req.blocks), geom_budget)?;
+    batch
+        .run(&mut working, std::mem::take(&mut req.operations), true)
+        .map_err(CadError::invalid_args)?;
+    check_prewrite_protect(original, &working, &batch, protect)?;
+    if !req.allow_lossy {
+        associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+        writeback::check_encoding(&working, dwg)?;
+    }
+    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
+    writeback::check_references_typed(
+        original,
+        &batch.deleted,
+        &batch.modified,
+        &propagated_hatches,
+    )?;
+    // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
+    // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
+    verify_untouched_cow(original, &working, &batch, &added_blocks)?;
+    update_working_extents(&mut working, &batch, req.allow_lossy)?;
+    let non_ascii = has_non_ascii_additions(&working, &batch);
+    let preflight = writeback::prepare_document_for_write(
+        &mut working,
+        target,
+        writeback::PreflightOptions {
+            is_dwg_out: dwg,
+            has_non_ascii_additions: non_ascii,
+            allow_lossy_dwg: req.allow_lossy,
+            strict_lossless: !req.allow_lossy,
+        },
+        &mut degraded_reasons,
+    )?;
+    let expected_changes = req
+        .expected_changes
+        .as_ref()
+        .map(|e| e.resolve(&batch))
+        .transpose()?;
+    let source_model: BTreeSet<Handle> = match expected_changes {
+        Some(_) => closed_world::model_handles(original)?,
+        None => BTreeSet::new(),
+    };
+    let mut staged_model = BTreeSet::new();
+    let mut readback_modified = BTreeSet::new();
+    let mut impact = Value::Null;
+    let mut tx =
+        writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
+            .with_source(source, Some(version));
+    let vctx = StageVerifyCtx {
+        allow_lossy: req.allow_lossy,
+        target,
+        xref_status: &xref_status,
+        batch: &batch,
+        assertions: &req.assertions,
+        degraded_reasons: std::cell::RefCell::new(&mut degraded_reasons),
+    };
+    tx.stage_document(&working, |read| {
+        let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
+        impact = verified;
+        if expected_changes.is_some() {
+            readback_modified = modified;
+            staged_model = closed_world::model_handles(read)?;
+        }
+        Ok(())
+    })?;
+    drop(vctx);
+    let closed_world = match &expected_changes {
+        Some(exp) => {
+            let staged_path = tx.staged_path().ok_or_else(|| {
+                CadError::runtime("Writeback transaction missing staged file")
+            })?;
+            Some(closed_world::compare(
+                file,
+                staged_path,
+                &source_model,
+                &staged_model,
+                &readback_modified,
+                exp,
+            )?)
+        }
+        None => None,
+    };
+    let output_version = if req.dry_run {
+        tx.verify_source_and_abort()?;
+        None
+    } else {
+        Some(tx.commit(|| Ok(()))?)
+    };
+    Ok(build_edit_response(
+        &req,
+        &working,
+        batch,
+        &impact,
+        EditOutcomeMeta {
+            out,
+            format,
+            input_snapshot: req.snapshot_version.clone(),
+            output_version,
+            assertions_checked: req.assertions.len(),
+            degraded_reasons,
+            preflight,
+            closed_world,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_extended_adds_layer_entity_enforces_protect_and_returns_summary() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let base_spec = json!({
+            "units": "mm",
+            "layers": [{ "name": "WALL", "color": 1 }],
+            "entities": [{ "type": "line", "layer": "WALL", "from": [0.0, 0.0], "to": [100.0, 0.0] }],
+        });
+        let created = crate::drawing::create(&base_spec, &src.to_string_lossy()).unwrap();
+        let snap = created["snapshot_version"].as_str().unwrap().to_owned();
+
+        // Pre-write protect rejects adding onto protected layer without creating output file.
+        let blocked_out = td.path().join("blocked.dxf");
+        let blocked_req = json!({
+            "snapshot_version": snap,
+            "operations": [{ "op": "add", "type": "line", "layer": "WALL", "from": [0.0, 10.0], "to": [10.0, 10.0] }],
+        });
+        let err = edit_extended(
+            &src.to_string_lossy(),
+            &blocked_req,
+            &blocked_out.to_string_lossy(),
+            &ProtectSpec {
+                layers: vec!["WALL".into()],
+                handles: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("PROTECT_VIOLATION"), "unexpected err: {err}");
+        assert!(!blocked_out.exists(), "blocked edit must not write output file");
+
+        // Adding a new layer + line succeeds and returns summary-only by default.
+        let ok_out = td.path().join("edited.dxf");
+        let ok_req = json!({
+            "snapshot_version": snap,
+            "layers": [{ "name": "PIPE", "color": 3 }],
+            "operations": [{ "op": "add", "type": "line", "layer": "PIPE", "from": [0.0, 20.0], "to": [50.0, 20.0] }],
+        });
+        let res = edit_extended(
+            &src.to_string_lossy(),
+            &ok_req,
+            &ok_out.to_string_lossy(),
+            &ProtectSpec {
+                layers: vec!["WALL".into()],
+                handles: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["entities_created"], 1);
+        assert_eq!(res["readback_verified"], true);
+        assert_eq!(res["entities_omitted"], true);
+        assert!(res.get("changes").is_none());
+    }
+}
