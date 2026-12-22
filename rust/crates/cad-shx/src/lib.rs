@@ -121,7 +121,10 @@ impl ShxFont {
     /// Parse an AutoCAD `.shx` binary buffer (Shapes 1.0/1.1 & Unifont 1.0 via `acadrust::shx`).
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         let name = name.into();
-        let (kind, _body_offset) = parse_shx_header(bytes)?;
+        let (kind, body_offset) = parse_shx_header(bytes)?;
+        if kind == ShxFontKind::Bigfont {
+            validate_bigfont_payload_budget(&name, bytes, body_offset)?;
+        }
         let native = acadrust::shx::ShxFont::parse(bytes)
             .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
         let mut above = 8.0f64;
@@ -319,6 +322,51 @@ impl ShxFont {
         })
     }
 
+}
+
+/// Cap total referenced BigFont glyph payload bytes (32 MiB) before delegating to
+/// `acadrust::shx` so overlapping-offset bombs cannot amplify a tiny file into GiBs.
+fn validate_bigfont_payload_budget(
+    name: &str,
+    full_bytes: &[u8],
+    body_offset: usize,
+) -> Result<(), String> {
+    const MAX_BIGFONT_TOTAL_GLYPH_BYTES: usize = 32 * 1024 * 1024;
+    let body = full_bytes
+        .get(body_offset..)
+        .ok_or_else(|| "BigFont SHX body too short".to_string())?;
+    if body.len() < 6 {
+        return Err("BigFont SHX body too short".to_string());
+    }
+    let count = u16::from_le_bytes([body[2], body[3]]) as usize;
+    let change_number = u16::from_le_bytes([body[4], body[5]]) as usize;
+    let mut off = 6usize.saturating_add(change_number.saturating_mul(4));
+    if off > body.len() {
+        return Err("BigFont change table truncated".to_string());
+    }
+    let mut total_glyph_bytes = 0usize;
+    for _ in 0..count {
+        let Some(rec) = body.get(off..off + 8) else {
+            break;
+        };
+        off += 8;
+        let code = u16::from_le_bytes([rec[0], rec[1]]);
+        let len = u16::from_le_bytes([rec[2], rec[3]]) as usize;
+        let abs_offset = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+        if code == 0 || len == 0 {
+            continue;
+        }
+        if abs_offset.saturating_add(len) > full_bytes.len() {
+            continue;
+        }
+        total_glyph_bytes = total_glyph_bytes.saturating_add(len);
+        if total_glyph_bytes > MAX_BIGFONT_TOTAL_GLYPH_BYTES {
+            return Err(format!(
+                "BigFont '{name}' glyph payload exceeds 32 MiB safety budget (overlapping-offset bomb guard)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
