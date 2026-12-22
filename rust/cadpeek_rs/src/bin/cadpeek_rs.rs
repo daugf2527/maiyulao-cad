@@ -1357,6 +1357,9 @@ AI AGENT NOTES:
         /// Deterministic VM instruction budget (default: 5_000_000)
         #[arg(long, default_value_t = 5_000_000)]
         max_instructions: usize,
+        /// Open DrawingDoc total byte budget (default: 128 MiB, max: 1 GiB)
+        #[arg(long, default_value_t = 134_217_728)]
+        max_open_bytes: u64,
         /// Output machine-readable JSON (eval always emits JSON when executing scripts)
         #[arg(long)]
         json: bool,
@@ -5326,9 +5329,18 @@ fn run() -> Result<(), CadError> {
             dts,
             workspace,
             max_instructions,
+            max_open_bytes,
             json: _,
         } => {
-            if !run_eval_cmd(EvalCmdArgs { input, code, file, dts, workspace, max_instructions })? {
+            if !run_eval_cmd(EvalCmdArgs {
+                input,
+                code,
+                file,
+                dts,
+                workspace,
+                max_instructions,
+                max_open_bytes,
+            })? {
                 drop(_identity_trace);
                 std::process::exit(1);
             }
@@ -5703,12 +5715,27 @@ struct EvalCmdArgs {
     dts: bool,
     workspace: Option<String>,
     max_instructions: usize,
+    max_open_bytes: u64,
 }
 
 fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
     #[cfg(feature = "agent-compiler")]
     {
-        let EvalCmdArgs { input, code, file, dts, workspace, max_instructions } = args;
+        let EvalCmdArgs {
+            input,
+            code,
+            file,
+            dts,
+            workspace,
+            max_instructions,
+            max_open_bytes,
+        } = args;
+        let hard_cap = _rust_core::compiler_host::HARD_MAX_OPEN_DOC_BYTES;
+        if max_open_bytes == 0 || max_open_bytes > hard_cap {
+            return Err(CadError::invalid_args(format!(
+                "eval: --max-open-bytes must be in 1..={hard_cap} (got {max_open_bytes})"
+            )));
+        }
         if dts {
             print!("{}", _rust_core::compiler_host::COMPILER_DTS);
             return Ok(true);
@@ -5752,6 +5779,7 @@ fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
         let opts = _rust_core::compiler_host::CompilerEvalOpts {
             workspace: ws,
             max_instructions,
+            max_open_doc_bytes: max_open_bytes,
             filename,
         };
         match _rust_core::compiler_host::eval_cad_script(&source, &opts) {

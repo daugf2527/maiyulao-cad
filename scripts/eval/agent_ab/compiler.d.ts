@@ -115,7 +115,7 @@ declare namespace cad {
   interface DrawingDoc {
     readonly path: string;
     readonly layout: string;
-    summary(): DocSummary;
+    summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
     entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
@@ -265,7 +265,7 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
-  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean }): DrawingDoc;
+  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
   function ir(opts?: { units?: string }): ConstructionIR;
