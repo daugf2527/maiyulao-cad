@@ -2750,13 +2750,25 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_title_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = boilerplate_reason(&v) {
                 rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                 fields_rejected.push(RejectedTitleField {
                     field: "drawing_title".to_string(),
                     value: v,
                     reason,
+                });
+                None
+            } else if crate::cad_protocol::tb_is_explicit_title_label(&v) {
+                rule_telemetry::record_hit("titleblock.reject_title_label_key");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_title".to_string(),
+                    value: v,
+                    reason: "label_key_not_value",
                 });
                 None
             } else {
@@ -2788,7 +2800,11 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Scale,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_scale_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = validate_title_scale(&v) {
                 rule_telemetry::record_hit("titleblock.reject_scale");
                 fields_rejected.push(RejectedTitleField {
@@ -3416,6 +3432,17 @@ mod tests {
             "outlier giant room heading must not hijack ungridded title candidate: {:?}",
             tb.drawing_title_candidate
         );
+    }
+
+    #[test]
+    fn explicit_title_label_rejects_bilingual_header_labels_only() {
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图纸名称"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Drawing Title"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("DRAWING TITLE"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图名"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Sheet Title"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("屋顶平面图"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("Ground Floor Plan"));
     }
 
     #[test]

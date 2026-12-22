@@ -92,41 +92,47 @@ pub fn extract_wipeout(w: &Wipeout, world: &Mat4) -> Option<ExtractedPolygon> {
     })
 }
 
-/// Extract visible projected wireframe edges of a `3DFACE` entity under `world`,
-/// honoring `InvisibleEdgeFlags` and rejecting non-finite or zero-length edges.
-pub fn extract_face3d_edges(face: &Face3D, world: &Mat4) -> Vec<([f64; 2], [f64; 2])> {
-    let corners = [
+/// Return the 4 WCS corner vertices of a `3DFACE` in perimeter order.
+///
+/// The face occupies all 4 corners regardless of `InvisibleEdgeFlags`, which only hide strokes.
+#[inline]
+pub fn extract_face3d_vertices(face: &Face3D) -> [Vector3; 4] {
+    [
         face.first_corner,
         face.second_corner,
         face.third_corner,
         face.fourth_corner,
-    ];
-    let proj: Vec<Option<[f64; 2]>> = corners
-        .iter()
-        .map(|p| {
-            let (wx, wy) = world.apply_xyz_xy(p.x, p.y, p.z);
-            (coord_is_valid(wx) && coord_is_valid(wy)).then_some([wx, wy])
-        })
-        .collect();
+    ]
+}
+
+/// Visible WCS edges of a `3DFACE` in perimeter order, honoring `InvisibleEdgeFlags`.
+///
+/// Zero-length and non-finite edges are kept: each consumer applies its own rule after
+/// projection (2D length, quantized deduplication, or 3D length).
+pub fn extract_face3d_visible_edges(face: &Face3D) -> impl Iterator<Item = (Vector3, Vector3)> {
+    let corners = extract_face3d_vertices(face);
     let invisible = [
         face.invisible_edges.is_first_invisible(),
         face.invisible_edges.is_second_invisible(),
         face.invisible_edges.is_third_invisible(),
         face.invisible_edges.is_fourth_invisible(),
     ];
-    let mut edges = Vec::with_capacity(4);
-    for i in 0..4 {
-        if invisible[i] {
-            continue;
-        }
-        let j = (i + 1) % 4;
-        if let (Some(a), Some(b)) = (proj[i], proj[j]) {
-            if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-12 {
-                edges.push((a, b));
-            }
-        }
-    }
-    edges
+    (0..4)
+        .filter(move |&i| !invisible[i])
+        .map(move |i| (corners[i], corners[(i + 1) % 4]))
+}
+
+/// Extract visible projected wireframe edges of a `3DFACE` entity under `world`,
+/// honoring `InvisibleEdgeFlags` and rejecting non-finite or zero-length edges.
+pub fn extract_face3d_edges(face: &Face3D, world: &Mat4) -> Vec<([f64; 2], [f64; 2])> {
+    let project = |p: Vector3| {
+        let (wx, wy) = world.apply_xyz_xy(p.x, p.y, p.z);
+        (coord_is_valid(wx) && coord_is_valid(wy)).then_some([wx, wy])
+    };
+    extract_face3d_visible_edges(face)
+        .filter_map(|(a, b)| Some((project(a)?, project(b)?)))
+        .filter(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-12)
+        .collect()
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
 
 use acadrust::{CadDocument, EntityType, TextStyle};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
 pub mod builtin_shx;
@@ -1288,15 +1288,25 @@ impl ShxFontRegistry {
     /// `doc_dir` (plus case-insensitive `fonts/` and `shx/` subdirectories) without needing
     /// `CADPEEK_SHX_DIR` (`V6-20`).
     pub fn for_doc_dir(doc_dir: Option<&Path>) -> Arc<Self> {
+        let local_dirs = Self::doc_dir_shx_dirs(doc_dir);
+        if local_dirs.is_empty() {
+            return Self::global_snapshot();
+        }
+        Arc::new(Self::with_dirs(&local_dirs))
+    }
+
+    /// Directories beside a drawing that hold `.shx` files: `doc_dir` itself plus its
+    /// case-insensitive `fonts/` and `shx/` subdirectories (only those containing `.shx`).
+    /// Empty when the drawing directory has no bundled SHX fonts.
+    pub fn doc_dir_shx_dirs(doc_dir: Option<&Path>) -> Vec<PathBuf> {
         let normalized = match doc_dir {
             Some(d) if d.as_os_str().is_empty() => Some(Path::new(".")),
             other => other,
         };
         let Some(dir) = normalized.filter(|d| d.is_dir()) else {
-            return Self::global_snapshot();
+            return Vec::new();
         };
         let mut local_dirs: Vec<PathBuf> = Vec::new();
-        let mut has_local_shx = false;
         let dir_has_shx = |d: &Path| -> bool {
             fs::read_dir(d)
                 .ok()
@@ -1313,7 +1323,6 @@ impl ShxFontRegistry {
         };
         if dir_has_shx(dir) {
             local_dirs.push(dir.to_path_buf());
-            has_local_shx = true;
         }
         if let Ok(entries) = fs::read_dir(dir) {
             let mut subdirs: Vec<PathBuf> = entries
@@ -1332,14 +1341,10 @@ impl ShxFontRegistry {
             for sd in subdirs {
                 if dir_has_shx(&sd) {
                     local_dirs.push(sd);
-                    has_local_shx = true;
                 }
             }
         }
-        if !has_local_shx {
-            return Self::global_snapshot();
-        }
-        Arc::new(Self::with_dirs(&local_dirs))
+        local_dirs
     }
 
     /// Layout `text` into world-unit baseline polylines `(strokes, total_width)` using `.shx` fonts.
@@ -1505,9 +1510,13 @@ fn lock_shx_cache(
     })
 }
 
+fn shx_env_dir_key() -> String {
+    std::env::var("CADPEEK_SHX_DIR").unwrap_or_default()
+}
+
 /// Return a process-cached [`ShxFontRegistry`] keyed by `(CADPEEK_SHX_DIR, extra_dir)`.
 pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
-    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
+    let env_key = shx_env_dir_key();
     let extra_key = extra_dir
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1526,6 +1535,78 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
         Some(dir) => ShxFontRegistry::with_dirs([dir]),
         None => ShxFontRegistry::new(),
     });
+    let evicted = {
+        let mut guard = lock_shx_cache(map);
+        let mut ev = Vec::new();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            ev.push(guard.remove(pos));
+        }
+        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
+            ev.push(guard.remove(0));
+        }
+        guard.push((cache_key, Arc::clone(&reg)));
+        ev
+    };
+    drop(evicted);
+    reg
+}
+
+/// Parent directory of a drawing path, mapping a bare filename (`"d.dxf"`) to `"."`.
+fn drawing_parent_dir(drawing_path: &Path) -> Option<&Path> {
+    match drawing_path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    }
+}
+
+/// Return a process-cached [`ShxFontRegistry`] for rendering `drawing_path`.
+///
+/// Search order: explicit `extra_dir` (`--shx-dir`), then `.shx` files bundled beside the
+/// drawing (its directory plus case-insensitive `fonts/` and `shx/` subdirectories, the same
+/// discovery `inspect`/`query` use via [`ShxFontRegistry::for_doc_dir`]), then
+/// `CADPEEK_SHX_DIR`, then the standard directories. When the drawing has no bundled SHX
+/// fonts this is exactly [`cached_shx_registry`]. The cache key includes the bundled
+/// directories, so registries of different drawing directories are never mixed, and the
+/// shared cache keeps its `MAX_SHX_CACHE_ENTRIES` bound.
+pub fn cached_shx_registry_for_drawing(
+    extra_dir: Option<&Path>,
+    drawing_path: Option<&Path>,
+) -> Arc<ShxFontRegistry> {
+    let local_dirs = ShxFontRegistry::doc_dir_shx_dirs(drawing_path.and_then(drawing_parent_dir));
+    if local_dirs.is_empty() {
+        return cached_shx_registry(extra_dir);
+    }
+    let env_key = shx_env_dir_key();
+    let extra_key = extra_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let local_key = local_dirs
+        .iter()
+        .map(|d| {
+            fs::canonicalize(d)
+                .unwrap_or_else(|_| d.clone())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\u{1}");
+    let cache_key = format!("{env_key}|{extra_key}|doc:{local_key}");
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut guard = lock_shx_cache(map);
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            let entry = guard.remove(pos);
+            let out = Arc::clone(&entry.1);
+            guard.push(entry);
+            return out;
+        }
+    }
+    let mut dirs: Vec<&Path> = Vec::with_capacity(local_dirs.len() + 1);
+    if let Some(dir) = extra_dir {
+        dirs.push(dir);
+    }
+    dirs.extend(local_dirs.iter().map(PathBuf::as_path));
+    let reg = Arc::new(ShxFontRegistry::with_dirs(dirs));
     let evicted = {
         let mut guard = lock_shx_cache(map);
         let mut ev = Vec::new();
@@ -1639,7 +1720,31 @@ pub fn find_missing_shx_fonts_with_registry(
         }
     }
 
-    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let mut missing: BTreeMap<String, String> = BTreeMap::new();
+    let mut record_missing = |raw: &str| {
+        let label = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        let key = normalize_shx_key(label);
+        if key.is_empty() {
+            return;
+        }
+        let candidate = label.to_string();
+        missing
+            .entry(key)
+            .and_modify(|existing| {
+                // Prefer explicit `.shx` lowercase form over bare uppercase stem (e.g. `gbcbig.shx` over `GBCBIG`).
+                let cand_shx = candidate.to_ascii_lowercase().ends_with(".shx");
+                let cur_shx = existing.to_ascii_lowercase().ends_with(".shx");
+                let cand_lower = candidate == candidate.to_ascii_lowercase();
+                let cur_lower = *existing == existing.to_ascii_lowercase();
+                if (cand_shx && !cur_shx)
+                    || (cand_shx == cur_shx && cand_lower && !cur_lower)
+                    || (cand_shx == cur_shx && cand_lower == cur_lower && candidate < *existing)
+                {
+                    *existing = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    };
     for style in doc.text_styles.iter() {
         let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
         let primary = style.font_file.trim();
@@ -1654,8 +1759,7 @@ pub fn find_missing_shx_fonts_with_registry(
                         && is_known_shx_stem(&stem)
                         && (stem != "txt" || style_used));
                 if check_primary && !shx_ref_exists_on_disk(primary, reg) {
-                    let label = primary.rsplit(['/', '\\']).next().unwrap_or(primary).trim();
-                    missing.insert(label.to_string());
+                    record_missing(primary);
                 }
             }
         }
@@ -1665,12 +1769,13 @@ pub fn find_missing_shx_fonts_with_registry(
             let lower = big.to_ascii_lowercase();
             let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
             if !is_ttf && !shx_ref_exists_on_disk(big, reg) {
-                let label = big.rsplit(['/', '\\']).next().unwrap_or(big).trim();
-                missing.insert(label.to_string());
+                record_missing(big);
             }
         }
     }
-    missing.into_iter().collect()
+    let mut out: Vec<String> = missing.into_values().collect();
+    out.sort();
+    out
 }
 
 /// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
@@ -2391,5 +2496,78 @@ mod tests {
             ]
         );
         assert!(autocad_font_dirs(&root.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn find_missing_shx_fonts_deduplicates_stem_and_prefers_lowercase_shx() {
+        use acadrust::tables::TextStyle;
+        let mut doc = CadDocument::new();
+        let mut s1 = TextStyle::new("S1");
+        s1.font_file = "SIMPLEX".to_string();
+        s1.big_font_file = "GBCBIG".to_string();
+        let mut s2 = TextStyle::new("S2");
+        s2.font_file = "simplex.shx".to_string();
+        s2.big_font_file = "gbcbig.shx".to_string();
+        let mut s3 = TextStyle::new("S3");
+        s3.font_file = "SIMPLEX.SHX".to_string();
+        let _ = doc.text_styles.add(s1);
+        let _ = doc.text_styles.add(s2);
+        let _ = doc.text_styles.add(s3);
+
+        let reg = ShxFontRegistry::default();
+        let missing = find_missing_shx_fonts_with_registry(&doc, &reg);
+        assert_eq!(missing, vec!["gbcbig.shx".to_string(), "simplex.shx".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod drawing_dir_registry_tests {
+    use super::*;
+
+    fn write_font(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).expect("create font dir");
+        fs::write(dir.join(name), acadrust::render::acadrust_shx()).expect("write shx");
+    }
+
+    #[test]
+    fn drawing_beside_shx_is_found_and_kept_per_drawing_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = tmp.path().join("drawing_a");
+        let b = tmp.path().join("drawing_b");
+        let c = tmp.path().join("drawing_c");
+        write_font(&a.join("Fonts"), "beside_a_only.shx");
+        write_font(&b.join("shx"), "beside_b_only.shx");
+        fs::create_dir_all(&c).expect("create c");
+        let doc_a = a.join("a.dxf");
+        let doc_b = b.join("b.dxf");
+        let doc_c = c.join("c.dxf");
+
+        let reg_a = cached_shx_registry_for_drawing(None, Some(&doc_a));
+        assert!(reg_a.get("beside_a_only.shx").is_some(), "fonts/ beside drawing A");
+        assert!(reg_a.get("beside_b_only").is_none());
+
+        let reg_b = cached_shx_registry_for_drawing(None, Some(&doc_b));
+        assert!(reg_b.get("beside_b_only").is_some(), "shx/ beside drawing B");
+        assert!(
+            reg_b.get("beside_a_only").is_none(),
+            "drawing B must not reuse drawing A's cached registry"
+        );
+
+        // Cached hit returns the same registry for the same drawing directory.
+        let reg_a2 = cached_shx_registry_for_drawing(None, Some(&a.join("other.dxf")));
+        assert!(Arc::ptr_eq(&reg_a, &reg_a2));
+
+        // A drawing without bundled SHX fonts keeps the plain registry behaviour.
+        let reg_c = cached_shx_registry_for_drawing(None, Some(&doc_c));
+        assert!(reg_c.get("beside_a_only").is_none());
+        assert!(reg_c.get("beside_b_only").is_none());
+        assert!(Arc::ptr_eq(&reg_c, &cached_shx_registry(None)));
+
+        // Explicit --shx-dir still applies together with the drawing directory.
+        let explicit = tmp.path().join("explicit");
+        write_font(&explicit, "explicit_only.shx");
+        let reg_ax = cached_shx_registry_for_drawing(Some(&explicit), Some(&doc_a));
+        assert!(reg_ax.get("explicit_only").is_some());
+        assert!(reg_ax.get("beside_a_only").is_some());
     }
 }

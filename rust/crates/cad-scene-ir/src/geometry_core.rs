@@ -866,9 +866,9 @@ fn exact_insert_leaf_bbox_mat4(
 /// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
 /// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
 ///
-/// When `is_identity_world == true`, preserves degenerate `[0, 0, 0, 0]` origin filtering for
-/// `LINE` and fallback `e.bounding_box()` entities (including `3DFACE`) so origin placeholders
-/// never pull large-coordinate sheets back to `(0, 0)`.
+/// Degenerate origin `LINE`s (`is_degenerate_origin_line`) and `[0, 0, 0, 0]` fallback
+/// `e.bounding_box()` entities (including `3DFACE`) are filtered on their own coordinates, so
+/// origin placeholders never pull large-coordinate sheets back to `(0, 0)`.
 pub fn leaf_entity_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
@@ -907,17 +907,12 @@ pub fn leaf_entity_bbox_mat4(
             is_finite_box(b).then_some(b)
         }
         EntityType::Line(l) => {
+            if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, world) {
+                return None;
+            }
             let (x0, y0) = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
             let (x1, y1) = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
             let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
-            if is_identity_world
-                && b.0.abs() < 1e-12
-                && b.1.abs() < 1e-12
-                && b.2.abs() < 1e-12
-                && b.3.abs() < 1e-12
-            {
-                return None;
-            }
             is_finite_box(b).then_some(b)
         }
         EntityType::Text(t) => text_visual_corners_2d(t, decode_ctx).and_then(|pts| box_of_4(pts)),
@@ -2562,6 +2557,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
                 }
                 EntityType::Line(l) => {
                     *leaf_budget = leaf_budget.saturating_sub(1);
+                    if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, &cell_m) {
+                        continue;
+                    }
                     let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
                     let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
                     if cell_clips.is_empty() {
@@ -2783,6 +2781,57 @@ mod leaf_bbox_tests {
         assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
         assert!((bb.2 - 500_120.0).abs() < 1e-9);
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn degenerate_origin_line_filtered_under_rotated_world_and_inside_insert() {
+        let ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let line = |a: Vector3, b: Vector3| {
+            EntityType::Line(Line::from_coords(a.x, a.y, a.z, b.x, b.y, b.z))
+        };
+        let far = Vector3::new(500_000.0, 200_000.0, 0.0);
+        let rot = crate::transform::Mat4::from_affine2d([0.8, -0.6, 0.6, 0.8, 0.0, 0.0]);
+        let rotated = |e: &EntityType| leaf_entity_bbox_mat4(e, &rot, false, &ctx);
+        assert_eq!(rotated(&line(Vector3::ZERO, Vector3::ZERO)), None);
+        assert!(rotated(&line(far, far)).is_some());
+        assert!(rotated(&line(Vector3::ZERO, far)).is_some());
+
+        let insert_bbox = |child: EntityType, normal: Vector3| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("BLK");
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            doc.block_records.add(br).expect("add block record");
+            let mut ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
+            ins.normal = normal;
+            exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &ins,
+                &crate::transform::Mat4::IDENTITY,
+                None,
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 16,
+                0,
+            )
+        };
+        let plan = Vector3::new(0.0, 0.0, 1.0);
+        let tilted = Vector3::new(1.0, 0.0, 0.0);
+        let up = Vector3::new(0.0, 0.0, 100.0);
+        let empty = ExactInsertBbox::Computed(None);
+        for normal in [plan, tilted] {
+            assert_eq!(insert_bbox(line(Vector3::ZERO, Vector3::ZERO), normal), empty);
+            assert_ne!(insert_bbox(line(far, far), normal), empty);
+        }
+        // A vertical LINE at the origin is a placeholder point in plan view only: a tilted
+        // INSERT projects its Z extent onto the sheet as a real segment.
+        assert_eq!(insert_bbox(line(Vector3::ZERO, up), plan), empty);
+        match insert_bbox(line(Vector3::ZERO, up), tilted) {
+            ExactInsertBbox::Computed(Some((x0, _, x1, _))) => {
+                assert!((x1 - x0 - 100.0).abs() < 1e-9, "Z extent lost: {x0}..{x1}")
+            }
+            other => panic!("tilted vertical LINE dropped: {other:?}"),
+        }
     }
 
     #[test]

@@ -1089,6 +1089,22 @@ fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
             }
         }
     }
+    let upper = body.to_ascii_uppercase();
+    for pre in ["SCALE:", "SCALE：", "SCALE "] {
+        if upper.starts_with(pre) {
+            let r = body[pre.len()..].trim();
+            if !r.is_empty()
+                && (pre != "SCALE "
+                    || r.as_bytes()[0].is_ascii_digit()
+                    || r.eq_ignore_ascii_case("NTS")
+                    || r.eq_ignore_ascii_case("N.T.S")
+                    || r.eq_ignore_ascii_case("N.T.S.")
+                    || is_non_numeric_scale_zh(&compact_zh(r)))
+            {
+                return Some(r);
+            }
+        }
+    }
     None
 }
 
@@ -1312,5 +1328,26 @@ mod tests {
         assert!(!is_titleblock_boilerplate("ROOF"));
         assert!(!is_titleblock_boilerplate("SITE"));
         assert!(!is_titleblock_boilerplate("INDEX"));
+    }
+
+    #[test]
+    fn test_bilingual_title_and_scale_prefix_stripping() {
+        assert_eq!(strip_scale_prefix_zh("SCALE 1:20"), Some("1:20"));
+        assert_eq!(strip_scale_prefix_zh("scale: 1:200"), Some("1:200"));
+        assert_eq!(strip_scale_prefix_zh("SCALE NTS"), Some("NTS"));
+        assert_eq!(strip_scale_prefix_zh("比例 1:100"), Some("1:100"));
+        // Negative cases: ordinary prose starting with "Scale " must NOT be stripped
+        assert_eq!(strip_scale_prefix_zh("Scale Model House"), None);
+        assert_eq!(strip_scale_prefix_zh("SCALE"), None);
+
+        assert_eq!(
+            strip_title_prefix_domain("DRAWING TITLE 仿木纹水泥防护栏杆详图"),
+            Some("仿木纹水泥防护栏杆详图")
+        );
+        assert_eq!(
+            strip_title_prefix_domain("Drawing Title 墓穴总平面图"),
+            Some("墓穴总平面图")
+        );
+        assert_eq!(strip_title_prefix_domain("DRAWING TITLE"), None);
     }
 }

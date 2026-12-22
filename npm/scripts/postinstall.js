@@ -12,6 +12,45 @@ const VERSION = pkg.version;
 const REPO = "daugf2527/maiyulao-cad";
 const MAX_REDIRECTS = 10;
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const CARGO_INSTALL_HINT =
+  "cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad";
+
+// Extract a ZIP without relying on Expand-Archive (PowerShell 5+ only; absent
+// on stock Windows 7/8). Prefer .NET ZipFile (PS 2.0 + .NET 4.5+), then fall
+// back to the Shell.Application COM extractor available since Windows XP.
+const WINDOWS_ZIP_EXTRACT_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$archive = $env:MYL_ARCHIVE",
+  "$dest = $env:MYL_DEST",
+  "$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('myl-zip-' + [System.Guid]::NewGuid().ToString('N'))",
+  "$extracted = $false",
+  "try {",
+  "  [void][System.Reflection.Assembly]::LoadWithPartialName('System.IO.Compression.FileSystem')",
+  "  [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $tmp)",
+  "  Get-ChildItem -LiteralPath $tmp -Force | ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $dest -Force }",
+  "  $extracted = $true",
+  "} catch {",
+  "  $extracted = $false",
+  "} finally {",
+  "  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }",
+  "}",
+  "if (-not $extracted) {",
+  "  $shell = New-Object -ComObject Shell.Application",
+  "  $zip = $shell.NameSpace($archive)",
+  "  $dst = $shell.NameSpace($dest)",
+  "  if ($zip -eq $null -or $dst -eq $null) { throw ('Unable to open archive: ' + $archive) }",
+  "  $expected = @($zip.Items()).Count",
+  "  foreach ($item in @($zip.Items())) { $dst.CopyHere($item, 0x14) }",
+  "  $deadline = (Get-Date).AddSeconds(120)",
+  "  while ((Get-Date) -lt $deadline) {",
+  "    $count = @(Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue).Count",
+  "    if ($count -ge $expected) { break }",
+  "    Start-Sleep -Milliseconds 200",
+  "  }",
+  "  $count = @(Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue).Count",
+  "  if ($count -lt $expected) { throw ('Timed out extracting archive: ' + $archive) }",
+  "}",
+].join("\n");
 
 const TARGET_MAP = {
   "linux:x64": { target: "linux-x86_64", ext: "tar.gz", bin: "maiyulao-cad" },
@@ -301,7 +340,7 @@ async function download(targetUrl, destPath) {
     const out = fs.createWriteStream(destPath);
     res.pipe(out);
     res.on("error", reject);
-    out.on("finish", () => out.close(resolve));
+    out.on("finish", () => out.close((closeErr) => (closeErr ? reject(closeErr) : resolve())));
     out.on("error", reject);
   });
 }
@@ -369,6 +408,27 @@ function withStagingDir(vendorDir, fn) {
   }
 }
 
+// Move one staged entry over an existing destination. POSIX rename(2) replaces
+// an existing file atomically, but fails on non-empty directories (ENOTEMPTY)
+// and on type mismatches; Windows rename fails whenever the destination exists.
+function replaceEntry(src, dest, platform) {
+  let dst = null;
+  try {
+    dst = fs.lstatSync(dest);
+  } catch (_err) {
+    dst = null;
+  }
+  if (dst) {
+    const srcStat = fs.lstatSync(src);
+    if (dst.isDirectory() || !srcStat.isFile() || !dst.isFile()) {
+      fs.rmSync(dest, { recursive: true, force: true });
+    } else if (platform === "win32") {
+      fs.rmSync(dest, { force: true });
+    }
+  }
+  fs.renameSync(src, dest);
+}
+
 // Promote extracted files into vendorDir, moving the primary executable last so
 // a live POSIX MCP server keeps its old inode and readers never observe a partial tree.
 function promoteStagedTree(staging, vendorDir, binName, platform = process.platform) {
@@ -387,9 +447,31 @@ function promoteStagedTree(staging, vendorDir, binName, platform = process.platf
   }
   for (const entry of fs.readdirSync(staging)) {
     if (entry === binName) continue;
-    fs.renameSync(path.join(staging, entry), path.join(vendorDir, entry));
+    replaceEntry(path.join(staging, entry), path.join(vendorDir, entry), platform);
   }
-  fs.renameSync(stagedBin, path.join(vendorDir, binName));
+  replaceEntry(stagedBin, path.join(vendorDir, binName), platform);
+}
+
+function outputMatchesVersion(output, version) {
+  if (typeof output !== "string" || !version) return false;
+  const escaped = String(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Accept the plain version, semver build metadata (+...), or the pure-Rust
+  // build suffix (-pure-rust-...) emitted by the shipped binary; reject other
+  // prereleases and numeric prefix/suffix collisions (e.g. 112.0.0, 12.0.01).
+  return new RegExp(`(^|[^0-9A-Za-z.])v?${escaped}(?=$|[\\s+]|-pure-rust)`).test(output);
+}
+
+function binaryMatchesVersion(binPath, version) {
+  try {
+    const out = execFileSync(binPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 10000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return outputMatchesVersion(out, version);
+  } catch (_err) {
+    return false;
+  }
 }
 
 async function runPostinstall() {
@@ -411,7 +493,7 @@ async function runPostinstall() {
   if (!spec) {
     console.warn(
       `[maiyulao-cad] No prebuilt binary for ${key}. You can build from source with:\n` +
-        `  cargo install maiyulao-cad --no-default-features --features cli`
+        `  ${CARGO_INSTALL_HINT}`
     );
     return;
   }
@@ -443,7 +525,12 @@ async function runPostinstall() {
   }
 
   if (fs.existsSync(binDest)) {
-    return;
+    if (binaryMatchesVersion(binDest, VERSION)) {
+      return;
+    }
+    console.warn(
+      `[maiyulao-cad] Existing binary at ${binDest} does not report v${VERSION}; replacing it.`
+    );
   }
 
   const asset = `maiyulao-cad-v${VERSION}-${spec.target}.${spec.ext}`;
@@ -519,8 +606,10 @@ async function runPostinstall() {
           [
             "-NoProfile",
             "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
             "-Command",
-            "Expand-Archive -LiteralPath $env:MYL_ARCHIVE -DestinationPath $env:MYL_DEST -Force",
+            WINDOWS_ZIP_EXTRACT_SCRIPT,
           ],
           {
             stdio: "inherit",
@@ -541,7 +630,7 @@ async function runPostinstall() {
     console.warn(
       `[maiyulao-cad] Warning: could not download prebuilt binary (${err.message}).\n` +
         `  China mirror tip: GH_PROXY=https://gh-proxy.com MAIYULAO_ALLOW_MIRROR=1 npm rebuild maiyulao-cad\n` +
-        `  Or install via Cargo: cargo install maiyulao-cad --no-default-features --features cli`
+        `  Or install from source via Cargo: ${CARGO_INSTALL_HINT}`
     );
   }
 }
@@ -560,5 +649,9 @@ module.exports = {
   resolveExpectedSha256,
   withStagingDir,
   promoteStagedTree,
+  outputMatchesVersion,
+  binaryMatchesVersion,
+  CARGO_INSTALL_HINT,
+  WINDOWS_ZIP_EXTRACT_SCRIPT,
   runPostinstall,
 };
