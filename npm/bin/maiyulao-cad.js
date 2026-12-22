@@ -3,6 +3,7 @@
 
 const { spawnSync } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const INSTALL_HELP =
@@ -203,10 +204,16 @@ if (res.error) {
 }
 
 // A supervisor can distinguish an interrupted CAD job from a CLI error. Re-raise
-// common cancellation signals rather than flattening the child's exit to 1.
-if (process.platform !== "win32" && (res.signal === "SIGINT" || res.signal === "SIGTERM")) {
-  process.exitCode = res.signal === "SIGINT" ? 130 : 143;
-  process.kill(process.pid, res.signal);
+// every terminating signal the child reported rather than flattening it to 1.
+if (process.platform !== "win32" && res.signal) {
+  const signal = res.signal;
+  const signalNumber = os.constants.signals && os.constants.signals[signal];
+  process.exitCode = signalNumber ? 128 + signalNumber : 1;
+  try {
+    process.kill(process.pid, signal);
+  } catch (_err) {
+    process.exit(process.exitCode);
+  }
 } else {
   process.exit(res.status === null ? 1 : res.status);
 }
