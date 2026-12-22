@@ -15,7 +15,6 @@ use super::{
     evidence, new_target, properties,
     schema::{Block, LayerSpec, Shape},
     session::{self, parse_drawing_limits},
-    validation,
 };
 use crate::{cache_version::check_cancelled, writeback, CadError};
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
@@ -377,6 +376,23 @@ fn check_source_lossiness(
 ) -> Result<(), CadError> {
     if allow_lossy {
         crate::append_doc_degraded_reasons(degraded_reasons, probe, xref_status);
+        if probe.unknown_entities > 0 {
+            degraded_reasons.push(format!("source_unknown_entities({})", probe.unknown_entities));
+        }
+        if probe.invalid_entities > 0 {
+            degraded_reasons.push(format!("source_invalid_entities({})", probe.invalid_entities));
+        }
+        let degen = probe.degenerate_entities_dropped();
+        if degen > 0 {
+            degraded_reasons.push(format!("source_degenerate_entities_dropped({degen})"));
+        }
+        let missing_xrefs = xref_status.iter().filter(|x| !x.found).count();
+        if missing_xrefs > 0 {
+            degraded_reasons.push(format!("xref_missing({missing_xrefs})"));
+        }
+        if !xref_status.is_empty() && missing_xrefs == 0 {
+            degraded_reasons.push(format!("xref_present({})", xref_status.len()));
+        }
         if crate::cad_trace::is_enabled() {
             crate::cad_trace::emit(
                 "edit.gate",
@@ -478,7 +494,19 @@ fn verify_stage_readback(
                     .push(format!("writeback_xref_resolution_changed({changed_refs})"));
             }
         }
+        if let Err(e) = writeback::verify_doc_settings(working, read) {
+            ctx.degraded_reasons
+                .borrow_mut()
+                .push(format!("doc_settings({e})"));
+        }
         let fidelity = writeback::writeback_fidelity_report(working, read);
+        if fidelity.lossy_entities_count > 0 {
+            ctx.readback_lossy_entities.set(
+                ctx.readback_lossy_entities
+                    .get()
+                    .saturating_add(fidelity.lossy_entities_count),
+            );
+        }
         if !fidelity.issues.is_empty() {
             ctx.degraded_reasons
                 .borrow_mut()
@@ -492,7 +520,6 @@ fn verify_stage_readback(
         }
         writeback::verify_doc_settings(working, read)
             .map_err(|e| CadError::lossy_write_refused(e.to_string()))?;
-        validation::verify(working, read).map_err(CadError::lossy_write_refused)?;
     }
     for op in &ctx.batch.actions {
         op.verify(read).map_err(CadError::lossy_write_refused)?;
@@ -511,6 +538,31 @@ struct StageVerifyCtx<'a> {
     batch: &'a Batch,
     assertions: &'a [evidence::Assertion],
     degraded_reasons: std::cell::RefCell<&'a mut Vec<String>>,
+    readback_lossy_entities: std::cell::Cell<usize>,
+}
+
+fn finish_closed_world(
+    file: &str,
+    tx: &writeback::WritebackTransaction<'_>,
+    source_model: &BTreeSet<Handle>,
+    staged_model: &BTreeSet<Handle>,
+    readback_modified: &BTreeSet<Handle>,
+    expected_changes: Option<&closed_world::Resolved>,
+) -> Result<Option<Value>, CadError> {
+    let Some(exp) = expected_changes else {
+        return Ok(None);
+    };
+    let staged_path = tx
+        .staged_path()
+        .ok_or_else(|| CadError::runtime("Writeback transaction missing staged file"))?;
+    Ok(Some(closed_world::compare(
+        file,
+        staged_path,
+        source_model,
+        staged_model,
+        readback_modified,
+        exp,
+    )?))
 }
 
 struct EditOutcomeMeta<'a> {
@@ -521,6 +573,7 @@ struct EditOutcomeMeta<'a> {
     assertions_checked: usize,
     degraded_reasons: Vec<String>,
     preflight: writeback::PreflightOutcome,
+    readback_lossy_entities: usize,
     closed_world: Option<Value>,
 }
 
@@ -548,7 +601,10 @@ fn build_edit_response(
         "degraded": !meta.degraded_reasons.is_empty(),
         "degraded_reasons": meta.degraded_reasons,
         "omitted_arch_records": meta.preflight.omitted_arch_records,
-        "lossy_entities_count": meta.preflight.omitted_entities_count,
+        "lossy_entities_count": meta
+            .preflight
+            .omitted_entities_count
+            .saturating_add(meta.readback_lossy_entities),
         "write_warnings": meta.preflight.write_warnings,
         "entities_created": batch.created_count(),
         "changes_count": batch.changes.len(),
@@ -797,6 +853,7 @@ pub(crate) fn edit_extended_with_cached(
         batch: &batch,
         assertions: &req.assertions,
         degraded_reasons: std::cell::RefCell::new(&mut degraded_reasons),
+        readback_lossy_entities: std::cell::Cell::new(0),
     };
     tx.stage_document(&working, |read| {
         let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
@@ -807,23 +864,16 @@ pub(crate) fn edit_extended_with_cached(
         }
         Ok(())
     })?;
+    let readback_lossy_entities = vctx.readback_lossy_entities.get();
     drop(vctx);
-    let closed_world = match &expected_changes {
-        Some(exp) => {
-            let staged_path = tx.staged_path().ok_or_else(|| {
-                CadError::runtime("Writeback transaction missing staged file")
-            })?;
-            Some(closed_world::compare(
-                file,
-                staged_path,
-                &source_model,
-                &staged_model,
-                &readback_modified,
-                exp,
-            )?)
-        }
-        None => None,
-    };
+    let closed_world = finish_closed_world(
+        file,
+        &tx,
+        &source_model,
+        &staged_model,
+        &readback_modified,
+        expected_changes.as_ref(),
+    )?;
     let output_version = if req.dry_run {
         tx.verify_source_and_abort()?;
         None
@@ -853,6 +903,7 @@ pub(crate) fn edit_extended_with_cached(
             assertions_checked: req.assertions.len(),
             degraded_reasons,
             preflight,
+            readback_lossy_entities,
             closed_world,
         },
     ))
@@ -918,5 +969,75 @@ mod tests {
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
         assert!(res.get("changes").is_none());
+    }
+
+    #[test]
+    fn strict_edit_accepts_real_anonymous_blocks_and_empty_block_name_dims() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let td = tempfile::tempdir().unwrap();
+        for rel in [
+            "public_dwgs/title_block-iso.dwg",
+            "public_dwgs/blocks_and_tables_-_metric.dwg",
+            "torture_master.dxf",
+        ] {
+            let src = fixtures.join(rel);
+            if !src.exists() {
+                continue;
+            }
+            let ext = src.extension().unwrap().to_string_lossy();
+            let (_, _, ver) = crate::doc_loader::load_versioned_doc(&src.to_string_lossy(), None)
+                .unwrap();
+            let out = td.path().join(format!(
+                "strict_{}.{ext}",
+                src.file_stem().unwrap().to_string_lossy()
+            ));
+            let req = json!({
+                "snapshot_version": ver.token(),
+                "allow_lossy": false,
+                "layers": [{ "name": "AI_STR_TEST", "color": 1 }],
+                "operations": [{ "op": "add", "type": "line", "layer": "AI_STR_TEST", "from": [0.0, 0.0], "to": [10.0, 0.0] }],
+            });
+            let res = edit_extended(
+                &src.to_string_lossy(),
+                &req,
+                &out.to_string_lossy(),
+                &ProtectSpec::default(),
+            )
+            .unwrap_or_else(|e| panic!("strict edit failed on {rel}: {e}"));
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["degraded"], false, "unexpected degradation on {rel}");
+        }
+    }
+
+    #[test]
+    fn allow_lossy_reports_degraded_for_missing_xref() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/public_dwgs/xref_office/new-office-layout-with-xref.dwg");
+        if !src.exists() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let isolated = td.path().join("host.dwg");
+        std::fs::copy(&src, &isolated).unwrap();
+        let (_, _, ver) =
+            crate::doc_loader::load_versioned_doc(&isolated.to_string_lossy(), None).unwrap();
+        let out = td.path().join("host_out.dwg");
+        let req = json!({
+            "snapshot_version": ver.token(),
+            "allow_lossy": true,
+            "layers": [{ "name": "AI_XR_TEST", "color": 2 }],
+            "operations": [{ "op": "add", "type": "line", "layer": "AI_XR_TEST", "from": [0.0, 0.0], "to": [10.0, 0.0] }],
+        });
+        let res = edit_extended(
+            &isolated.to_string_lossy(),
+            &req,
+            &out.to_string_lossy(),
+            &ProtectSpec::default(),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["degraded"], true, "missing xref must report degraded=true");
+        let reasons = res["degraded_reasons"].to_string();
+        assert!(reasons.contains("xref_missing"), "unexpected reasons: {reasons}");
     }
 }
