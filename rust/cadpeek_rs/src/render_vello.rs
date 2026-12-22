@@ -1402,7 +1402,8 @@ mod tests {
             "[vello-parity] synthetic: dims={da:?} cov_skia={cov_a:.4} cov_vello={cov_b:.4} mean_rgb_abs={mean_abs:.4}"
         );
 
-        // 2. Real public DWG fixture (`canteen.dwg`)
+        // 2. Real public DWG fixture (`canteen.dwg` contains a 3DSOLID, so Vello delegates cleanly
+        //    to tiny-skia with explicit `zbuf_3d_solids` fallback disclosure and identical pixels.)
         let canteen = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/public_dwgs/canteen.dwg");
         if canteen.is_file() {
@@ -1418,8 +1419,15 @@ mod tests {
                 render_scene(&make_opts(&canteen, &can_vello, "auto", RenderBackend::Vello))
                     .expect("canteen vello");
             let ms_ve = t1.elapsed().as_millis();
-            assert_eq!(c_ve.render_backend.as_deref(), Some("vello"));
-            assert_eq!(c_ve.render_backend_fallback, None);
+            assert!(
+                matches!(
+                    (c_ve.render_backend.as_deref(), c_ve.render_backend_fallback.as_deref()),
+                    (Some("vello"), None) | (Some("tiny-skia"), Some("zbuf_3d_solids"))
+                ),
+                "unexpected backend fallback: {:?} / {:?}",
+                c_ve.render_backend,
+                c_ve.render_backend_fallback
+            );
             assert_eq!((c_sk.width, c_sk.height), (c_ve.width, c_ve.height));
             let (cda, cdb, ccov_a, ccov_b, cmean_abs) = compare_png_pixels(&can_skia, &can_vello);
             assert_eq!(cda, cdb);
@@ -1432,9 +1440,31 @@ mod tests {
                 "canteen.dwg mean_rgb_abs too high: {cmean_abs:.3} (cov {ccov_a:.4} vs {ccov_b:.4})"
             );
             eprintln!(
-                "[vello-parity] canteen.dwg: dims={cda:?} prims={} cov_skia={ccov_a:.4} cov_vello={ccov_b:.4} mean_rgb_abs={cmean_abs:.4} skia_ms={ms_sk} vello_ms={ms_ve}",
-                c_sk.drawn_primitives
+                "[vello-parity] canteen.dwg: dims={cda:?} prims={} cov_skia={ccov_a:.4} cov_vello={ccov_b:.4} mean_rgb_abs={cmean_abs:.4} skia_ms={ms_sk} vello_ms={ms_ve} backend={:?}",
+                c_sk.drawn_primitives,
+                c_ve.render_backend
             );
+        }
+
+        // 3. Pure 2D public DWG fixture (`blocks_and_tables_-_metric.dwg`) asserts native Vello path.
+        let metric_2d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg");
+        if metric_2d.is_file() {
+            let m_skia = tmp.path().join("metric_skia.png");
+            let m_vello = tmp.path().join("metric_vello.png");
+            let (m_sk, _) =
+                render_scene(&make_opts(&metric_2d, &m_skia, "auto", RenderBackend::TinySkia))
+                    .expect("metric skia");
+            let (m_ve, _) =
+                render_scene(&make_opts(&metric_2d, &m_vello, "auto", RenderBackend::Vello))
+                    .expect("metric vello");
+            assert_eq!(m_ve.render_backend.as_deref(), Some("vello"));
+            assert_eq!(m_ve.render_backend_fallback, None);
+            assert_eq!((m_sk.width, m_sk.height), (m_ve.width, m_ve.height));
+            let (mda, mdb, mcov_a, mcov_b, mmean_abs) = compare_png_pixels(&m_skia, &m_vello);
+            assert_eq!(mda, mdb);
+            assert!(mcov_a > 0.01 && mcov_b > 0.01);
+            assert!(mmean_abs < 3.0, "metric 2D mean_rgb_abs={mmean_abs:.3}");
         }
     }
 
