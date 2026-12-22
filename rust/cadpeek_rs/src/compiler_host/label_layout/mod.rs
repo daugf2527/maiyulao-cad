@@ -94,6 +94,7 @@ pub struct LayoutOptions {
     pub seed: u64,
     pub max_iterations: usize,
     pub leader_threshold: Option<f64>,
+    pub obstacle_segments: Vec<[f64; 4]>,
 }
 
 impl Default for LayoutOptions {
@@ -105,6 +106,7 @@ impl Default for LayoutOptions {
             seed: DEFAULT_SEED,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             leader_threshold: None,
+            obstacle_segments: Vec::new(),
         }
     }
 }
@@ -212,6 +214,11 @@ pub fn solve_label_layout(
         });
     }
 
+    if opts.obstacle_segments.len() > MAX_OBSTACLES {
+        return Err(CadError::resource_limit(format!(
+            "layoutLabels exceeds maximum obstacle segment count ({MAX_OBSTACLES})"
+        )));
+    }
     let norm_obs = normalize_obstacles(obstacles)?;
     let median_h = median_positive(labels.iter().map(|l| l.height));
     let margin = opts.margin.unwrap_or_else(|| (median_h * 0.15).max(1e-3));
@@ -381,6 +388,32 @@ fn parse_options(opts: Option<&serde_json::Map<String, Value>>) -> Result<Layout
         }
         out.leader_threshold = Some(lt);
     }
+    if let Some(segs) = o.get("obstacle_segments") {
+        if !segs.is_null() {
+            let Some(arr) = segs.as_array() else {
+                return Err(CadError::invalid_args(
+                    "layoutLabels obstacle_segments must be an array of [x0, y0, x1, y1] segments",
+                ));
+            };
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_array().ok_or_else(|| {
+                    CadError::invalid_args(format!("obstacle_segments[{idx}] must be [x0,y0,x1,y1]"))
+                })?;
+                if s.len() != 4 {
+                    return Err(CadError::invalid_args(format!(
+                        "obstacle_segments[{idx}] must have 4 finite numbers"
+                    )));
+                }
+                let mut seg = [0.0; 4];
+                for (k, val) in s.iter().enumerate() {
+                    seg[k] = val.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        CadError::invalid_args(format!("obstacle_segments[{idx}][{k}] must be finite"))
+                    })?;
+                }
+                out.obstacle_segments.push(seg);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -461,8 +494,20 @@ pub(super) fn median_positive(iter: impl Iterator<Item = f64>) -> f64 {
 
 
 pub(super) fn evaluate_final_overlaps(
+    placements: Vec<LabelPlacement>,
+    obstacles: &[[f64; 4]],
+    mode: LayoutMode,
+    seed: u64,
+    iterations: usize,
+) -> LayoutResult {
+    let seg_tree = interior::build_segment_rtree(&[]);
+    evaluate_final_overlaps_with_segments(placements, obstacles, &seg_tree, mode, seed, iterations)
+}
+
+pub(super) fn evaluate_final_overlaps_with_segments(
     mut placements: Vec<LabelPlacement>,
     obstacles: &[[f64; 4]],
+    seg_tree: &RTree<interior::SegItem>,
     mode: LayoutMode,
     seed: u64,
     iterations: usize,
@@ -493,6 +538,12 @@ pub(super) fn evaluate_final_overlaps(
         let ov_obs = obs_tree.locate_in_envelope_intersecting(env).any(|hit| {
             let g = hit.geom();
             boxes_intersect_inclusive(b, [g.lower()[0], g.lower()[1], g.upper()[0], g.upper()[1]])
+        }) || seg_tree.locate_in_envelope_intersecting(env).any(|hit| {
+            let g = hit.geom();
+            interior::segment_intersects_box(
+                [g.from[0], g.from[1], g.to[0], g.to[1]],
+                b,
+            )
         });
         placements[i].overlaps_label = ov_lbl;
         placements[i].overlaps_obstacle = ov_obs;
@@ -550,6 +601,32 @@ mod tests {
     }
 
     #[test]
+    fn interior_hollow_rect_and_diagonal_segment_keep_room_open_conflict_free() {
+        let labels = vec![
+            LabelInput { id: "L1".into(), anchor: [150.0, 200.0], width: 60.0, height: 24.0, priority: 1.0, preferred_side: PreferredSide::Auto },
+            LabelInput { id: "L2".into(), anchor: [450.0, 200.0], width: 80.0, height: 24.0, priority: 1.0, preferred_side: PreferredSide::Auto },
+            LabelInput { id: "L3".into(), anchor: [300.0, 200.0], width: 80.0, height: 24.0, priority: 1.0, preferred_side: PreferredSide::Auto },
+        ];
+        let boxes = vec![
+            [100.0, 150.0, 200.0, 250.0],
+            [390.0, 140.0, 510.0, 260.0],
+            [282.0, 182.0, 318.0, 218.0],
+        ];
+        let segs = vec![
+            [0.0, 0.0, 600.0, 0.0],
+            [600.0, 0.0, 600.0, 400.0],
+            [600.0, 400.0, 0.0, 400.0],
+            [0.0, 400.0, 0.0, 0.0],
+            [0.0, 0.0, 600.0, 400.0],
+            [300.0, -80.0, 300.0, 480.0],
+        ];
+        let opts = LayoutOptions { obstacle_segments: segs, ..LayoutOptions::default() };
+        let res = solve_label_layout(&labels, &boxes, &opts).unwrap();
+        assert_eq!(res.placed_conflict_free, 3, "res={res:?}");
+        assert_eq!(res.remaining_overlaps, 0);
+    }
+
+    #[test]
     fn interior_50_clustered_labels_with_obstacles_reduces_conflicts_and_is_deterministic() {
         let mut rng = SplitMix64::new(0x1234_5678);
         let mut labels = Vec::with_capacity(50);
@@ -594,6 +671,7 @@ mod tests {
             seed: DEFAULT_SEED,
             max_iterations: 4_000,
             leader_threshold: None,
+            obstacle_segments: Vec::new(),
         };
         let res1 = solve_label_layout(&labels, &obstacles, &opts).expect("layout run 1");
         let res2 = solve_label_layout(&labels, &obstacles, &opts).expect("layout run 2");
@@ -637,6 +715,7 @@ mod tests {
             seed: DEFAULT_SEED,
             max_iterations: 100,
             leader_threshold: None,
+            obstacle_segments: Vec::new(),
         };
         let res = solve_label_layout(&labels, &[], &opts).expect("boundary layout");
         assert_eq!(res.total, 20);

@@ -173,42 +173,6 @@ function layoutLabels(labels, obstacles, opts) {
   return __native.layoutLabels(labels, obstacles || [], opts || {});
 }
 
-function __entityObstacleBox(ent) {
-  if (!ent || typeof ent !== "object") return null;
-  if (ent.type === "line" && Array.isArray(ent.from) && Array.isArray(ent.to)) {
-    return [
-      Math.min(ent.from[0], ent.to[0]),
-      Math.min(ent.from[1], ent.to[1]),
-      Math.max(ent.from[0], ent.to[0]),
-      Math.max(ent.from[1], ent.to[1]),
-    ];
-  }
-  if (ent.type === "circle" && Array.isArray(ent.center) && __isFiniteNum(ent.radius)) {
-    const r = ent.radius;
-    return [ent.center[0] - r, ent.center[1] - r, ent.center[0] + r, ent.center[1] + r];
-  }
-  if (ent.type === "polyline" && Array.isArray(ent.points) && ent.points.length > 0) {
-    let x0 = Infinity;
-    let y0 = Infinity;
-    let x1 = -Infinity;
-    let y1 = -Infinity;
-    for (let i = 0; i < ent.points.length; i++) {
-      const p = ent.points[i];
-      if (p[0] < x0) x0 = p[0];
-      if (p[1] < y0) y0 = p[1];
-      if (p[0] > x1) x1 = p[0];
-      if (p[1] > y1) y1 = p[1];
-    }
-    return [x0, y0, x1, y1];
-  }
-  if (ent.type === "text" && Array.isArray(ent.at) && __isFiniteNum(ent.height)) {
-    const h = ent.height;
-    const w = Math.max(h, String(ent.value || "").length * h * 0.65);
-    return [ent.at[0], ent.at[1], ent.at[0] + w, ent.at[1] + h];
-  }
-  return null;
-}
-
 const __DRAWING_CHUNK_SIZE = 2048;
 
 class Drawing {
@@ -505,23 +469,12 @@ class Drawing {
   autoLayoutLabels(labels, opts) {
     const o = opts || {};
     let res;
-    if (this._streamed && o.include_entities !== false) {
+    if (o.include_entities !== false) {
       this._flushChunk();
       const extraObs = Array.isArray(o.obstacles) ? o.obstacles : [];
       res = this._ensureSession().layoutLabels(labels, extraObs, o);
     } else {
-      const obstacles = [];
-      if (o.include_entities !== false) {
-        for (let i = 0; i < this._entities.length; i++) {
-          const box = __entityObstacleBox(this._entities[i]);
-          if (box) obstacles.push(box);
-        }
-      }
-      if (Array.isArray(o.obstacles)) {
-        for (let i = 0; i < o.obstacles.length; i++) {
-          obstacles.push(o.obstacles[i]);
-        }
-      }
+      const obstacles = Array.isArray(o.obstacles) ? o.obstacles : [];
       res = layoutLabels(labels, obstacles, o);
     }
     if (o.draw !== false) {

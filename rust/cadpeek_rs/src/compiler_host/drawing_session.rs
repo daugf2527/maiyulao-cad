@@ -104,7 +104,15 @@ impl DrawingSessionHandle {
                 if let Some(extra) = args.get(1).and_then(Value::as_array) {
                     obs.extend(extra.iter().cloned());
                 }
-                let opts = args.get(2).cloned().unwrap_or_else(|| json!({}));
+                let mut opts = args.get(2).cloned().unwrap_or_else(|| json!({}));
+                if let Some(obj) = opts.as_object_mut() {
+                    let segs = obj
+                        .entry("obstacle_segments".to_owned())
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = segs.as_array_mut() {
+                        arr.extend(b.obstacle_segments().iter().map(|s| json!(s)));
+                    }
+                }
                 label_layout::eval_layout_labels(&[labels, Value::Array(obs), opts])
                     .map_err(|e| e.to_string())
             }
