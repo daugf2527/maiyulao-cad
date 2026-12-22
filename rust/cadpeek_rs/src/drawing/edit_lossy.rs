@@ -241,14 +241,14 @@ fn check_prewrite_protect(
     for &h in batch.modified.iter().chain(batch.deleted.iter()) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
-                "PROTECT_VIOLATION: edit modifies protected handle {:X}",
+                "COACH_PROTECTED_GEOMETRY_MODIFIED: edit modifies protected handle {:X}",
                 h.value()
             )));
         }
         if let Some(ent) = original.get_entity(h) {
             if prot_layers.contains(&ent.common().layer.to_ascii_lowercase()) {
                 return Err(CadError::invalid_args(format!(
-                    "PROTECT_VIOLATION: edit touches handle {:X} on protected layer '{}'",
+                    "COACH_PROTECTED_GEOMETRY_MODIFIED: edit touches handle {:X} on protected layer '{}'",
                     h.value(),
                     ent.common().layer
                 )));
@@ -259,7 +259,7 @@ fn check_prewrite_protect(
         if let Some(ent) = working.get_entity(h) {
             if prot_layers.contains(&ent.common().layer.to_ascii_lowercase()) {
                 return Err(CadError::invalid_args(format!(
-                    "PROTECT_VIOLATION: added entity {:X} lands on protected layer '{}'",
+                    "COACH_PROTECTED_GEOMETRY_MODIFIED: added entity {:X} lands on protected layer '{}'",
                     h.value(),
                     ent.common().layer
                 )));
@@ -740,7 +740,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("PROTECT_VIOLATION"), "unexpected err: {err}");
+        assert!(
+            err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"),
+            "unexpected err: {err}"
+        );
         assert!(!blocked_out.exists(), "blocked edit must not write output file");
 
         // Adding a new layer + line succeeds and returns summary-only by default.

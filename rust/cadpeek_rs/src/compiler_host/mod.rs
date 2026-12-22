@@ -770,8 +770,10 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        let step = build_module_trace(method, &args, json_out, open_summary, err_str);
-        self.checkpoints.record_step(step);
+        if method != "drawingCreate" {
+            let step = build_module_trace(method, &args, json_out, open_summary, err_str);
+            self.checkpoints.record_step(step);
+        }
         res
     }
 
@@ -797,18 +799,21 @@ impl CadVmHost for CadCompilerHost {
                     "ReferenceError: DrawingSession handle '{handle_id}' not found"
                 ))
             };
-            let (json_out, err_str) = match &res {
-                Ok(HostReturn::Json(v)) => (Some(v), None),
-                Ok(HostReturn::Handle { .. }) => (None, None),
-                Err(e) => (None, Some(e.as_str())),
-            };
-            self.checkpoints.record_step(build_handle_trace(
-                Some("DrawingSession"),
-                method,
-                &args,
-                json_out,
-                err_str,
-            ));
+            if method == "save" {
+                let (json_out, err_str) = match &res {
+                    Ok(HostReturn::Json(v)) => (Some(v), None),
+                    Ok(HostReturn::Handle { .. }) => (None, None),
+                    Err(e) => (None, Some(e.as_str())),
+                };
+                let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
+                self.checkpoints.record_step(build_module_trace(
+                    "compileDrawing",
+                    &synthetic_args,
+                    json_out,
+                    None,
+                    err_str,
+                ));
+            }
             return res;
         }
         if handle_type == "ConstructionIR" {
@@ -985,6 +990,18 @@ fn commit_edit_in_process(
             .unwrap_or_default(),
     };
     crate::drawing::edit_lossy::edit_extended(src_path, &enriched, out_path, &protect_spec)
+        .map_err(|err| {
+            if err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED") {
+                json!({
+                    "code": "COACH_PROTECTED_GEOMETRY_MODIFIED",
+                    "name": "CoachError",
+                    "message": err,
+                })
+                .to_string()
+            } else {
+                err
+            }
+        })
 }
 
 pub(super) fn call_inspect_in_process(
