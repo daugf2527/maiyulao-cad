@@ -11,6 +11,7 @@ pub mod agent_hints;
 pub mod block_defs;
 pub mod cache_version;
 pub mod cad_trace;
+pub mod compute_pool;
 pub mod curve_cache;
 pub mod doc_identity;
 pub mod runtime_config;

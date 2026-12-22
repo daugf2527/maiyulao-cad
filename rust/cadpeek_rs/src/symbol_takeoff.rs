@@ -1206,14 +1206,16 @@ fn match_legend_templates_parallel(
     let per_tpl: Vec<Result<RawLegendResult, String>> =
         if legend_templates.len() >= PARALLEL_LEGEND_THRESHOLD {
             let request = cad_kernel::request_ctx::RequestContext::capture();
-            legend_templates
-                .par_iter()
-                .map(|tpl| {
-                    request.run(|| {
-                        match_one_legend_template(index, tpl, match_opts, bbox_filter, work_budget)
+            cad_runtime::compute_pool::run_in_compute_pool(|| {
+                legend_templates
+                    .par_iter()
+                    .map(|tpl| {
+                        request.run(|| {
+                            match_one_legend_template(index, tpl, match_opts, bbox_filter, work_budget)
+                        })
                     })
-                })
-                .collect()
+                    .collect()
+            })
         } else {
             legend_templates
                 .iter()

@@ -54,7 +54,23 @@ fn python_pool() -> Result<&'static rayon::ThreadPool, String> {
         .build()
         .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
     crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
+    cad_runtime::compute_pool::register_compute_pool(run_on_python_pool, python_pool_threads);
     Ok(POOL.get_or_init(|| pool))
+}
+
+fn run_on_python_pool(job: &mut (dyn FnMut() + Send)) {
+    if rayon::current_thread_index().is_some() {
+        job();
+        return;
+    }
+    match python_pool() {
+        Ok(pool) => pool.install(job),
+        Err(_) => job(),
+    }
+}
+
+fn python_pool_threads() -> usize {
+    python_pool().map_or(1, rayon::ThreadPool::current_num_threads)
 }
 
 fn compute(
@@ -63,17 +79,17 @@ fn compute(
 ) -> Result<String, String> {
     py.detach(move || {
         check_process()?;
-        let pool = python_pool()?;
+        let _pool = python_pool()?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
-        pool.install(move || {
-            context.run(move || {
-                let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
-                let res = run();
-                if let Err(ref e) = res {
-                    crate::cad_trace::mark_outcome(false, e);
-                }
-                res
-            })
+        // Keep outer orchestration, blocking KeyLocks, and ScopedThreadSlot state on the
+        // caller's OS thread; pure-CPU parallel phases enter `python_pool` via `cad_runtime::compute_pool`.
+        context.run(move || {
+            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
+            let res = run();
+            if let Err(ref e) = res {
+                crate::cad_trace::mark_outcome(false, e);
+            }
+            res
         })
     })
 }
@@ -84,17 +100,15 @@ fn compute_typed(
 ) -> Result<String, CadError> {
     py.detach(move || {
         check_process().map_err(CadError::runtime)?;
-        let pool = python_pool().map_err(CadError::runtime)?;
+        let _pool = python_pool().map_err(CadError::runtime)?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
-        pool.install(move || {
-            context.run(move || {
-                let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
-                let res = run();
-                if let Err(ref e) = res {
-                    crate::cad_trace::mark_outcome(false, e.code().as_str());
-                }
-                res
-            })
+        context.run(move || {
+            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
+            let res = run();
+            if let Err(ref e) = res {
+                crate::cad_trace::mark_outcome(false, e.code().as_str());
+            }
+            res
         })
     })
 }

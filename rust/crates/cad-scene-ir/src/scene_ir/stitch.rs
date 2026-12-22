@@ -671,7 +671,9 @@ fn stitch_with_budget(
             && cluster_jobs.len() >= 2
             && finite_segs.len() >= 256
         {
-            cluster_jobs.into_par_iter().map(run_cluster).collect()
+            cad_runtime::compute_pool::run_in_compute_pool(|| {
+                cluster_jobs.into_par_iter().map(run_cluster).collect()
+            })
         } else {
             cluster_jobs.into_iter().map(run_cluster).collect()
         };

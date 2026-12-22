@@ -165,22 +165,24 @@ pub(super) fn side_by_side(
         );
     }
     let skips = stitch::Skips::default();
-    let (current, candidate) = rayon::join(
-        || {
-            stitch::stitch(
-                scene,
-                segments,
-                scene.space_scale(space),
-                med,
-                None,
-                false,
-                false,
-                audit.then_some(&skips),
-                None,
-            )
-        },
-        || partition_in(&entities, frame),
-    );
+    let (current, candidate) = cad_runtime::compute_pool::run_in_compute_pool(|| {
+        rayon::join(
+            || {
+                stitch::stitch(
+                    scene,
+                    segments,
+                    scene.space_scale(space),
+                    med,
+                    None,
+                    false,
+                    false,
+                    audit.then_some(&skips),
+                    None,
+                )
+            },
+            || partition_in(&entities, frame),
+        )
+    });
     let data = candidate?;
     let incomplete = current.any_step_trunc
         || !current.reasons.is_empty()

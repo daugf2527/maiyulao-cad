@@ -208,16 +208,20 @@ pub(super) fn evaluate(
         let parallel = !budget.loop_work.is_active()
             && unions >= 2
             && points >= 2048
-            && rayon::current_num_threads() > 1;
+            && cad_runtime::compute_pool::compute_pool_threads()
+                .unwrap_or_else(rayon::current_num_threads)
+                > 1;
         let room = parallel
             .then(|| crate::memory_budget::try_scratch(points * 128))
             .flatten();
         let results: Vec<_> = if room.is_some() {
             crate::cad_trace!("area.parallel_groups", "unions"=>unions, "points"=>points);
             let request = cad_kernel::request_ctx::RequestContext::capture();
-            jobs.par_iter()
-                .map(|job| request.run(|| job.solve()))
-                .collect()
+            cad_runtime::compute_pool::run_in_compute_pool(|| {
+                jobs.par_iter()
+                    .map(|job| request.run(|| job.solve()))
+                    .collect()
+            })
         } else {
             jobs.iter().map(Job::solve).collect()
         };

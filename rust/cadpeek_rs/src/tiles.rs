@@ -3198,7 +3198,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
-    let results: Result<Vec<_>, String> = jobs
+    let results: Result<Vec<_>, String> =
+        cad_runtime::compute_pool::run_in_compute_pool(|| {
+            jobs
         .par_iter()
         .map_init(
             || (HashMap::new(), None, None),
@@ -3341,10 +3343,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 }
             }),
         )
-        .collect();
+        .collect()
+        });
     let results = results?;
     crate::cache_version::check_cancelled()?;
-    rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
+    cad_runtime::compute_pool::run_in_compute_pool(|| {
+        rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
+    });
 
     let mut generated_tiles = Vec::new();
     let mut skipped_after_render = 0usize;

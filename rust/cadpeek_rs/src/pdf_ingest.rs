@@ -1262,7 +1262,9 @@ fn decode_all_pdf_pages_parallel(
     has_dashed: &mut bool,
 ) -> Result<PdfParallelFoldResult, CadError> {
     let total_pages = pages.len();
-    let batch_size = rayon::current_num_threads().clamp(2, 8);
+    let batch_size = cad_runtime::compute_pool::compute_pool_threads()
+        .unwrap_or_else(rayon::current_num_threads)
+        .clamp(2, 8);
     let shared_budget = AtomicUsize::new(entity_budget);
     let mut out = PdfParallelFoldResult {
         total_vectors: 0,
@@ -1286,19 +1288,22 @@ fn decode_all_pdf_pages_parallel(
             break;
         }
         let page_end = (page_start + batch_size).min(total_pages);
-        let batch_decoded: Vec<DecodedPdfPage> = (page_start..page_end)
-            .into_par_iter()
-            .map(|idx| {
-                decode_single_pdf_page(
-                    pdf,
-                    &pages[idx],
-                    idx,
-                    entity_budget,
-                    Some(&shared_budget),
-                    settings,
-                )
-            })
-            .collect();
+        let batch_decoded: Vec<DecodedPdfPage> =
+            cad_runtime::compute_pool::run_in_compute_pool(|| {
+                (page_start..page_end)
+                    .into_par_iter()
+                    .map(|idx| {
+                        decode_single_pdf_page(
+                            pdf,
+                            &pages[idx],
+                            idx,
+                            entity_budget,
+                            Some(&shared_budget),
+                            settings,
+                        )
+                    })
+                    .collect()
+            });
 
         for decoded in batch_decoded {
             if decoded.page_idx == 0 {

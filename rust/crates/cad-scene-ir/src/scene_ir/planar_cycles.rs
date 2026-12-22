@@ -418,7 +418,9 @@ pub(super) fn node_open_segments_local_with_limits(
         Ok(())
     };
     let collected = if n >= 2048 && max_pair_checks.is_none() {
-        splits.par_iter_mut().enumerate().try_for_each(gather)
+        cad_runtime::compute_pool::run_in_compute_pool(|| {
+            splits.par_iter_mut().enumerate().try_for_each(gather)
+        })
     } else {
         splits.iter_mut().enumerate().try_for_each(gather)
     };

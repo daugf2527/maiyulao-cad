@@ -1549,7 +1549,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         // Edit-preparation results carry no doc_id on any of the three surfaces.
         return Ok(query(opts.path, key, opts.layout, filters)?.to_string());
     }
-    pyo3_query_rows_json(opts)
+    crate::with_request_layout_snapshot(opts.path, opts.layout, || pyo3_query_rows_json(opts))
 }
 
 /// Query results already carry the drawing identity as `snapshot_version`; `doc_id` repeats it.
