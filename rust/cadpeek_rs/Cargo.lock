@@ -330,7 +330,6 @@ dependencies = [
  "acadrust",
  "kurbo",
  "polycool",
- "regex",
  "rstar 0.14.0",
  "serde",
 ]
