@@ -42,13 +42,22 @@ const WINDOWS_ZIP_EXTRACT_SCRIPT = [
   "  $expected = @($zip.Items()).Count",
   "  foreach ($item in @($zip.Items())) { $dst.CopyHere($item, 0x14) }",
   "  $deadline = (Get-Date).AddSeconds(120)",
+  "  $prevBytes = -1",
+  "  $stable = 0",
   "  while ((Get-Date) -lt $deadline) {",
+  "    $files = @(Get-ChildItem -LiteralPath $dest -Recurse -Force -File -ErrorAction SilentlyContinue)",
   "    $count = @(Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue).Count",
-  "    if ($count -ge $expected) { break }",
+  "    $bytes = ($files | Measure-Object -Property Length -Sum).Sum",
+  "    if ($null -eq $bytes) { $bytes = 0 }",
+  "    if ($count -ge $expected) {",
+  "      if ($bytes -eq $prevBytes -and $bytes -gt 0) { $stable++ } else { $stable = 0 }",
+  "      if ($stable -ge 2) { break }",
+  "    }",
+  "    $prevBytes = $bytes",
   "    Start-Sleep -Milliseconds 200",
   "  }",
   "  $count = @(Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue).Count",
-  "  if ($count -lt $expected) { throw ('Timed out extracting archive: ' + $archive) }",
+  "  if ($count -lt $expected -or $stable -lt 2) { throw ('Timed out extracting archive: ' + $archive) }",
   "}",
 ].join("\n");
 
@@ -431,7 +440,7 @@ function replaceEntry(src, dest, platform) {
 
 // Promote extracted files into vendorDir, moving the primary executable last so
 // a live POSIX MCP server keeps its old inode and readers never observe a partial tree.
-function promoteStagedTree(staging, vendorDir, binName, platform = process.platform) {
+function promoteStagedTree(staging, vendorDir, binName, platform = process.platform, expectedVersion = null) {
   const stagedBin = path.join(staging, binName);
   let st;
   try {
@@ -444,6 +453,9 @@ function promoteStagedTree(staging, vendorDir, binName, platform = process.platf
   }
   if (platform !== "win32") {
     fs.chmodSync(stagedBin, 0o755);
+  }
+  if (expectedVersion && !binaryMatchesVersion(stagedBin, expectedVersion)) {
+    throw new Error(`Staged binary ${binName} failed version verification for v${expectedVersion}`);
   }
   for (const entry of fs.readdirSync(staging)) {
     if (entry === binName) continue;
@@ -558,7 +570,8 @@ async function runPostinstall() {
   }
 
   fs.mkdirSync(vendorDir, { recursive: true });
-  const archivePath = path.join(vendorDir, asset);
+  const archiveDir = fs.mkdtempSync(path.join(vendorDir, ".dl-"));
+  const archivePath = path.join(archiveDir, asset);
   let verifyFailed = false;
   try {
     console.log(`[maiyulao-cad] Downloading ${asset}...`);
@@ -617,12 +630,12 @@ async function runPostinstall() {
           }
         );
       }
-      promoteStagedTree(staging, vendorDir, spec.bin, platform);
+      promoteStagedTree(staging, vendorDir, spec.bin, platform, VERSION);
     });
-    fs.rmSync(archivePath, { force: true });
+    fs.rmSync(archiveDir, { recursive: true, force: true });
     console.log(`[maiyulao-cad] Installed native binary -> ${binDest}`);
   } catch (err) {
-    fs.rmSync(archivePath, { force: true });
+    fs.rmSync(archiveDir, { recursive: true, force: true });
     if (verifyFailed) {
       console.error(`[maiyulao-cad] ERROR: ${err.message}`);
       process.exit(1);

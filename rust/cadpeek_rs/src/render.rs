@@ -62,7 +62,7 @@ pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
 pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
-    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files via --shx-dir / CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts/ / shx/ subfolder), via --shx-dir, or CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
 
 pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
     format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
@@ -322,9 +322,8 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
             continue;
         }
         let font_bytes = bytes.len();
-        let font = Font::from_bytes(bytes.clone(), source.index)
-            .or_else(|| if source.index != 0 { Font::from_bytes(bytes, 0) } else { None })
-            .map(Arc::new)?;
+        // `LazyFont::from_bytes` falls back to face 0 internally without cloning the TTC buffer.
+        let font = Font::from_bytes(bytes, source.index).map(Arc::new)?;
         let limits = font_cache_limits();
         let evicted = {
             let mut g = lock_vec_cache(cache);
@@ -583,24 +582,32 @@ impl FontSource {
     }
 
     fn read(&self) -> Option<Vec<u8>> {
-        match self.embedded {
-            Some(data) => Some(data.to_vec()),
-            None => fs::read(&self.path).ok(),
+        const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        if let Some(data) = self.embedded {
+            return Some(data.to_vec());
         }
+        use std::io::Read;
+        let file = fs::File::open(&self.path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_FONT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > MAX_FONT_FILE_BYTES {
+            return None;
+        }
+        Some(buf)
     }
 
     /// Whether the font parses and maps `ch` to a real glyph. The file is memory-mapped
     /// so probing a whole font directory only pages in the table headers and `cmap`.
     fn maps_char(&self, ch: char) -> bool {
         if let Some(data) = self.embedded {
-            return Font::bytes_map_char(data, ch);
+            return Font::bytes_map_char_at(data, self.index, ch);
         }
         let Ok(file) = fs::File::open(&self.path) else {
             return false;
         };
         // SAFETY: read-only private mapping of an installed font, dropped before returning.
         let mapped = unsafe { memmap2::Mmap::map(&file) };
-        mapped.is_ok_and(|data| Font::bytes_map_char(&data, ch))
+        mapped.is_ok_and(|data| Font::bytes_map_char_at(&data, self.index, ch))
     }
 
     fn covers_cjk(&self) -> bool {

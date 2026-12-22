@@ -120,12 +120,17 @@ fn convert_acadrust_shx_strokes(ns: acadrust::shx::ShxStrokes, above: f64) -> Sh
 impl ShxFont {
     /// Parse an AutoCAD `.shx` binary buffer (Shapes 1.0/1.1 & Unifont 1.0 via `acadrust::shx`).
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_shared(name, Arc::from(bytes))
+    }
+
+    /// Zero-copy variant backed by shared bytes (`acadrust::shx::ShxFont::from_shared`).
+    pub fn parse_shared(name: impl Into<String>, bytes: Arc<[u8]>) -> Result<Self, String> {
         let name = name.into();
-        let (kind, body_offset) = parse_shx_header(bytes)?;
+        let (kind, body_offset) = parse_shx_header(&bytes)?;
         if kind == ShxFontKind::Bigfont {
-            validate_bigfont_payload_budget(&name, bytes, body_offset)?;
+            validate_bigfont_payload_budget(&name, &bytes, body_offset)?;
         }
-        let native = acadrust::shx::ShxFont::parse(bytes)
+        let native = acadrust::shx::ShxFont::from_shared(bytes)
             .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
         let mut above = 8.0f64;
         let mut below = 2.0f64;
@@ -162,43 +167,43 @@ impl ShxFont {
         })
     }
 
-    /// Hard per-file byte limit (32 MiB) when loading untrusted `.shx` files from disk.
-    const MAX_SHX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    /// Hard per-file byte limit aligned with upstream `acadrust::shx::MAX_FILE_BYTES` (8 MiB).
+    const MAX_SHX_FILE_BYTES: u64 = acadrust::shx::MAX_FILE_BYTES as u64;
 
-    /// Load and parse an AutoCAD `.shx` file from disk.
+    /// Load and parse an AutoCAD `.shx` file from disk using bounded I/O (`Read::take`).
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("Failed to stat SHX file '{}': {e}", path.display()))?;
-        if meta.len() > Self::MAX_SHX_FILE_BYTES {
+        use std::io::Read;
+        let file = fs::File::open(path)
+            .map_err(|e| format!("Failed to open SHX file '{}': {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(Self::MAX_SHX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to read SHX file '{}': {e}", path.display()))?;
+        if (bytes.len() as u64) > Self::MAX_SHX_FILE_BYTES {
             return Err(format!(
-                "SHX file '{}' exceeds 32 MiB safety limit ({} bytes)",
+                "SHX file '{}' exceeds 8 MiB safety limit (>{} bytes)",
                 path.display(),
-                meta.len()
+                Self::MAX_SHX_FILE_BYTES
             ));
         }
-        let bytes = fs::read(path)
-            .map_err(|e| format!("Failed to read SHX file '{}': {e}", path.display()))?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_ascii_lowercase();
-        Self::parse(name, &bytes)
+        Self::parse_shared(name, Arc::from(bytes))
     }
 
     /// Number of glyph/shape entries indexed in this font.
     pub fn glyph_count(&self) -> usize {
-        self.native.glyphs().count()
+        self.native.glyphs().len()
     }
 
-    /// Approximate heap bytes retained by this font's glyph programs and index.
+    /// O(1) approximate heap bytes retained by this font's zero-copy backing buffer and index.
     fn estimated_bytes(&self) -> usize {
         const NATIVE_RECORD_BYTES: usize = 20;
-        let native: usize = self
-            .native
-            .glyphs()
-            .map(|g| g.definition.len() + g.name.len() + NATIVE_RECORD_BYTES)
-            .sum();
+        let native = self.native.bytes().len()
+            + self.native.glyphs().len() * NATIVE_RECORD_BYTES;
         let names = self.names.capacity() * std::mem::size_of::<(String, u16)>()
             + self.names.keys().map(String::capacity).sum::<usize>();
         std::mem::size_of::<Self>() + native + names
@@ -369,10 +374,11 @@ fn validate_bigfont_payload_budget(
         if code == 0 || len == 0 {
             continue;
         }
-        if abs_offset.saturating_add(len) > full_bytes.len() {
+        let effective_len = full_bytes.len().saturating_sub(abs_offset).min(len);
+        if effective_len == 0 {
             continue;
         }
-        total_glyph_bytes = total_glyph_bytes.saturating_add(len);
+        total_glyph_bytes = total_glyph_bytes.saturating_add(effective_len);
         if total_glyph_bytes > MAX_BIGFONT_TOTAL_GLYPH_BYTES {
             return Err(format!(
                 "BigFont '{name}' glyph payload exceeds 32 MiB safety budget (overlapping-offset bomb guard)"
@@ -454,16 +460,19 @@ impl ShxFontRegistry {
         let Ok(entries) = fs::read_dir(&p) else {
             return;
         };
-        for entry in entries.flatten() {
-            let fp = entry.path();
-            let is_shx = fp
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("shx"))
-                .unwrap_or(false);
-            if !is_shx || !fp.is_file() {
-                continue;
-            }
+        let mut candidates: Vec<PathBuf> = entries
+            .take(MAX_SHX_DIR_ENTRIES)
+            .flatten()
+            .map(|e| e.path())
+            .filter(|fp| {
+                fp.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("shx"))
+                    && fp.is_file()
+            })
+            .collect();
+        candidates.sort();
+        for fp in candidates {
             if let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) {
                 let key = stem.to_ascii_lowercase();
                 if self.fonts.contains_key(&key) {
@@ -513,15 +522,11 @@ impl ShxFontRegistry {
         cached_shx_registry(None)
     }
 
-    /// Build or reuse a registry that automatically discovers `.shx` files bundled in
+    /// Build or reuse a cached registry that automatically discovers `.shx` files bundled in
     /// `doc_dir` (plus case-insensitive `fonts/` and `shx/` subdirectories) without needing
     /// `CADPEEK_SHX_DIR` (`V6-20`).
     pub fn for_doc_dir(doc_dir: Option<&Path>) -> Arc<Self> {
-        let local_dirs = Self::doc_dir_shx_dirs(doc_dir);
-        if local_dirs.is_empty() {
-            return Self::global_snapshot();
-        }
-        Arc::new(Self::with_dirs(&local_dirs))
+        cached_shx_registry_for_doc_dir(None, doc_dir)
     }
 
     /// Directories beside a drawing that hold `.shx` files: `doc_dir` itself plus its
@@ -541,6 +546,7 @@ impl ShxFontRegistry {
                 .ok()
                 .into_iter()
                 .flatten()
+                .take(MAX_SHX_DIR_ENTRIES)
                 .flatten()
                 .any(|e| {
                     let p = e.path();
@@ -555,6 +561,7 @@ impl ShxFontRegistry {
         }
         if let Ok(entries) = fs::read_dir(dir) {
             let mut subdirs: Vec<PathBuf> = entries
+                .take(MAX_SHX_DIR_ENTRIES)
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
@@ -847,11 +854,83 @@ fn drawing_parent_dir(drawing_path: &Path) -> Option<&Path> {
 /// fonts this is exactly [`cached_shx_registry`]. The cache key includes the bundled
 /// directories, so registries of different drawing directories are never mixed, and the
 /// shared cache keeps its [`CacheLimits`] entry-count and estimated-byte bounds.
+const MAX_SHX_DIR_ENTRIES: usize = 4096;
+const MAX_DOC_DIR_DISCOVERY_CACHE: usize = 64;
+
+type DirStamp = Vec<(PathBuf, Option<std::time::SystemTime>)>;
+
+struct DocDirDiscoveryEntry {
+    canon_dir: PathBuf,
+    stamp: DirStamp,
+    local_dirs: Vec<PathBuf>,
+}
+
+static DOC_DIR_DISCOVERY_CACHE: OnceLock<Mutex<Vec<DocDirDiscoveryEntry>>> = OnceLock::new();
+
+fn dir_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn stamp_matches(stamp: &[(PathBuf, Option<std::time::SystemTime>)]) -> bool {
+    stamp.iter().all(|(p, prev)| dir_mtime(p) == *prev)
+}
+
+fn cached_doc_dir_shx_dirs(doc_dir: Option<&Path>) -> Vec<PathBuf> {
+    let normalized = match doc_dir {
+        Some(d) if d.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    };
+    let Some(dir) = normalized.filter(|d| d.is_dir()) else {
+        return Vec::new();
+    };
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let cache = DOC_DIR_DISCOVERY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|e| e.canon_dir == canon_dir) {
+            if stamp_matches(&guard[pos].stamp) {
+                let entry = guard.remove(pos);
+                let out = entry.local_dirs.clone();
+                guard.push(entry);
+                return out;
+            }
+            guard.remove(pos);
+        }
+    }
+    let local_dirs = ShxFontRegistry::doc_dir_shx_dirs(Some(&canon_dir));
+    let mut stamp: DirStamp = Vec::with_capacity(local_dirs.len() + 1);
+    stamp.push((canon_dir.clone(), dir_mtime(&canon_dir)));
+    for ld in &local_dirs {
+        if ld != &canon_dir {
+            stamp.push((ld.clone(), dir_mtime(ld)));
+        }
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|e| e.canon_dir != canon_dir);
+    guard.push(DocDirDiscoveryEntry {
+        canon_dir,
+        stamp,
+        local_dirs: local_dirs.clone(),
+    });
+    if guard.len() > MAX_DOC_DIR_DISCOVERY_CACHE {
+        let excess = guard.len() - MAX_DOC_DIR_DISCOVERY_CACHE;
+        guard.drain(0..excess);
+    }
+    local_dirs
+}
+
 pub fn cached_shx_registry_for_drawing(
     extra_dir: Option<&Path>,
     drawing_path: Option<&Path>,
 ) -> Arc<ShxFontRegistry> {
-    let local_dirs = ShxFontRegistry::doc_dir_shx_dirs(drawing_path.and_then(drawing_parent_dir));
+    cached_shx_registry_for_doc_dir(extra_dir, drawing_path.and_then(drawing_parent_dir))
+}
+
+fn cached_shx_registry_for_doc_dir(
+    extra_dir: Option<&Path>,
+    doc_dir: Option<&Path>,
+) -> Arc<ShxFontRegistry> {
+    let local_dirs = cached_doc_dir_shx_dirs(doc_dir);
     if local_dirs.is_empty() {
         return cached_shx_registry(extra_dir);
     }
@@ -861,12 +940,7 @@ pub fn cached_shx_registry_for_drawing(
         .unwrap_or_default();
     let local_key = local_dirs
         .iter()
-        .map(|d| {
-            fs::canonicalize(d)
-                .unwrap_or_else(|_| d.clone())
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|d| d.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("\u{1}");
     let cache_key = format!("{env_key}|{extra_key}|doc:{local_key}");
@@ -903,6 +977,9 @@ pub fn clear_shx_registry_cache() {
     if let Some(m) = SHX_REGISTRY_CACHE.get() {
         let mut g = lock_shx_cache(m);
         dropped_shx = std::mem::take(&mut *g);
+    }
+    if let Some(m) = DOC_DIR_DISCOVERY_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     drop(dropped_shx);
 }
@@ -1219,7 +1296,7 @@ pub fn shx_search_dir_report() -> (Option<String>, Vec<ShxSearchDirReport>) {
         let mut shx_files: Vec<String> = Vec::new();
         if exists {
             if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
+                for entry in entries.take(MAX_SHX_DIR_ENTRIES).flatten() {
                     let fp = entry.path();
                     let is_shx = fp
                         .extension()
