@@ -220,6 +220,32 @@ test("SDK Windows lookup honors mixed-case keys in a plain environment object", 
     .map(name => fs.realpathSync(name)));
 });
 
+test("npm CLI preserves POSIX native cancellation signals and ordinary exit codes", {
+  skip: process.platform === "win32",
+}, () => {
+  const cli = path.join(__dirname, "../npm/bin/maiyulao-cad.js");
+  const child = path.join(dir, "cancel-fixture");
+  fs.writeFileSync(child, `#!/bin/sh
+case "$1" in
+  INT|TERM) kill -"$1" "$$";;
+  *) exit "$1";;
+esac
+`, { mode: 0o755 });
+  const env = { ...process.env, MAIYULAO_CAD_BINARY_PATH: child };
+  const cases = [
+    ["0", 0, null], ["7", 7, null],
+    ["TERM", null, "SIGTERM"], ["INT", null, "SIGINT"],
+  ];
+  for (const [arg, status, signal] of cases) {
+    const direct = spawnSync(child, [arg], { env, timeout: 5000 });
+    const wrapped = spawnSync(process.execPath, [cli, arg], { env, timeout: 5000 });
+    assert.ifError(direct.error);
+    assert.ifError(wrapped.error);
+    assert.deepEqual([direct.status, direct.signal], [status, signal], arg);
+    assert.deepEqual([wrapped.status, wrapped.signal], [status, signal], arg);
+  }
+});
+
 test("CLI wrapper and SDK never self-recurse when vendor binary is missing and npm/bin leads PATH (#30)", () => {
   const iso = fs.mkdtempSync(path.join(dir, "no-vendor-"));
   const pkgNpm = path.join(iso, "pkg", "npm");

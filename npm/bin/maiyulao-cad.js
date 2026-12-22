@@ -202,4 +202,11 @@ if (res.error) {
   process.exit(1);
 }
 
-process.exit(res.status === null ? 1 : res.status);
+// A supervisor can distinguish an interrupted CAD job from a CLI error. Re-raise
+// common cancellation signals rather than flattening the child's exit to 1.
+if (process.platform !== "win32" && (res.signal === "SIGINT" || res.signal === "SIGTERM")) {
+  process.exitCode = res.signal === "SIGINT" ? 130 : 143;
+  process.kill(process.pid, res.signal);
+} else {
+  process.exit(res.status === null ? 1 : res.status);
+}
