@@ -320,6 +320,23 @@ class Drawing {
   }
 
   line(x1, y1, x2, y2, opts) {
+    if (
+      typeof x1 === "number" &&
+      typeof y1 === "number" &&
+      typeof x2 === "number" &&
+      typeof y2 === "number"
+    ) {
+      if (x1 - x1 !== 0 || y1 - y1 !== 0 || x2 - x2 !== 0 || y2 - y2 !== 0) {
+        throw new CoachError("COACH_INVALID_POINT", "line coordinates must be finite numbers");
+      }
+      const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
+      if (opts) this._applyCommon(ent, opts);
+      this._entities.push(ent);
+      if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
+        this._flushChunk();
+      }
+      return this;
+    }
     let fromPt;
     let toPt;
     let o;
