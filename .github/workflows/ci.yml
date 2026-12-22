@@ -181,6 +181,14 @@ jobs:
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
           python3 scripts/ci/verify_standalone.py rust/cadpeek_rs/target/release/maiyulao-cad
+      - name: Upload Linux Release CLI artifact
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cli-release
+          path: rust/cadpeek_rs/target/release/maiyulao-cad
+          retention-days: 3
+          if-no-files-found: error
 
   standalone-windows:
     name: Standalone CLI (x86_64-pc-windows-msvc)
