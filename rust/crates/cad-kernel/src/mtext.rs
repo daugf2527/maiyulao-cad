@@ -524,7 +524,8 @@ mod tests {
         assert_eq!(strip_mtext_codes(r"A\tB\~C"), "A B C");
         assert_eq!(strip_mtext_codes("hello\r\nworld"), "hello\nworld");
         assert_eq!(strip_mtext_codes("hello\rworld"), "helloworld");
-        assert_eq!(strip_mtext_codes("a\n\nb"), "a\n\nb");
+        assert_eq!(strip_mtext_codes("a\n\nb"), "a\nb");
+        assert_eq!(strip_mtext_codes("a\n\nb"), strip_mtext_codes(r"a\P\Pb"));
         assert_eq!(
             strip_mtext_codes("\u{5206}\u{5757}\r\n\u{957F}\u{5EA6}"),
             "\u{5206}\u{5757}\n\u{957F}\u{5EA6}"
