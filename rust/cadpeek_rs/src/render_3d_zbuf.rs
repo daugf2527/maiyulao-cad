@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use acadrust::render::{
-    compile, CompileOptions, DrawPath, Fill, SolidStyle, StandardVisualStyle, Stroke,
+    compile, CompileOptions, DisplaySpace, DrawPath, Fill, SolidStyle, StandardVisualStyle, Stroke,
     VisualStyleRequest,
 };
 use acadrust::types::{Handle, Vector3};
@@ -48,6 +48,7 @@ pub(crate) fn doc_has_3d_solids(doc: &CadDocument) -> bool {
 /// visible crease edges. Returns the number of rasterized triangles (`0` if no shaded 3D fills).
 pub(crate) fn composite_3d_solids_zbuf(
     doc: &CadDocument,
+    layout_name: &str,
     vp: &Viewport,
     theme: ThemeMode,
     pixmap: &mut Pixmap,
@@ -55,9 +56,15 @@ pub(crate) fn composite_3d_solids_zbuf(
     if !doc_has_3d_solids(doc) {
         return Ok(0);
     }
+    let space = if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
+        DisplaySpace::Model
+    } else {
+        DisplaySpace::Layout(layout_name.to_string())
+    };
     let opts = CompileOptions {
         solid_style: SolidStyle::ShadedWithEdges,
         visual_style: VisualStyleRequest::Standard(StandardVisualStyle::ShadedWithEdges),
+        space,
         skip_non_plot_layers: true,
         linetypes: Some(false),
         max_vertices: Some(4_000_000),
@@ -318,7 +325,7 @@ mod tests {
         let mut pixmap = Pixmap::new(pw, ph).unwrap();
         pixmap.fill(tiny_skia::Color::WHITE);
 
-        let tris = composite_3d_solids_zbuf(&doc, &vp, ThemeMode::Light, &mut pixmap)
+        let tris = composite_3d_solids_zbuf(&doc, "Model", &vp, ThemeMode::Light, &mut pixmap)
             .expect("zbuf render");
         assert!(tris >= 8, "expected >= 8 non-degenerate top/bottom box triangles, got {tris}");
 

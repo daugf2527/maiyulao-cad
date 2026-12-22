@@ -3844,8 +3844,8 @@ pub fn render_scene(
             .collect();
         if s.is_empty() { None } else { Some(s) }
     });
-    let zbuf_3d_tris = if layers.is_none() && prepared.raw_layout.eq_ignore_ascii_case("Model") {
-        crate::render_3d_zbuf::composite_3d_solids_zbuf(&doc, &vp, theme_mode, &mut pixmap)?
+    let zbuf_3d_tris = if layers.is_none() {
+        crate::render_3d_zbuf::composite_3d_solids_zbuf(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
     } else { 0 };
     let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, ..RichBuildOptions::default() };
     let (font_pair, font_warn) = load_font_with_source_checked(font_path);
