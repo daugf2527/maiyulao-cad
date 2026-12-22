@@ -365,6 +365,24 @@ fn entity_blocked_for_estimate(
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
 /// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
+pub fn check_non_pageable_model_budget(doc: &CadDocument) -> Result<(), String> {
+    // Pre-flight admission for full Model materialization (`SceneEntity` / `inspect` walk)
+    // lives on scene and inspect entry points rather than `load_versioned_doc_inner`, so callers
+    // that never build a `NormalizedScene` (`cad.open`, `summary`, `rawEntities`, `edit`) are not
+    // charged for it. Drop immediately to match the admission probe contract without
+    // double-charging `_building` or `_inspection`.
+    let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(doc).1;
+    if non_pageable_model_expanded > 0 {
+        let ws_bytes = usize::try_from(non_pageable_model_expanded)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(768);
+        let _ws_guard =
+            crate::memory_budget::reserve_typed("expanded scene workspace", ws_bytes)
+                .map_err(String::from)?;
+    }
+    Ok(())
+}
+
 pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
     let (total, non_pageable, clamped, _amp_est) = estimate_expanded_entities_breakdown(doc);
     (total, non_pageable, clamped)

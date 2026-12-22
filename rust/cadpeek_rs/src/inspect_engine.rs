@@ -569,6 +569,7 @@ fn inspect_with_rows_inner(
 ) -> Result<InspectOutput, String> {
     crate::cache_version::check_cancelled()?;
     crate::cad_trace!("inspect.extract", "retain_rows" => opts.retain_rows);
+    crate::doc_loader::check_non_pageable_model_budget(doc)?;
     let _inspection =
         crate::memory_budget::reserve("inspect", doc.entities().count().saturating_mul(512))?;
     let path = Path::new(path_str);

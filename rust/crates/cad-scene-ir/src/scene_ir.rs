@@ -1312,6 +1312,7 @@ fn build_scene_with_diagnostics(
     window: Option<&QueryWindow>,
     include_hidden_layers: bool,
 ) -> Result<NormalizedScene, String> {
+    crate::doc_loader::check_non_pageable_model_budget(doc)?;
     let _building = crate::memory_budget::reserve("scene", doc.entities().count().saturating_mul(1024))?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
     let canonical_layer_states = crate::build_layer_states(doc);
@@ -1361,7 +1362,6 @@ fn build_scene_with_diagnostics(
     let documents = ordered_xref_documents(resolved_xrefs);
     let window = window.filter(|_| is_model && array_bounds::independent(doc)
         && documents.values().all(|xref| array_bounds::independent(xref)));
-    if is_model && window.is_none() { cache::check_non_pageable_model_budget(doc)?; }
     let document_ids: BTreeMap<_, _> = documents
         .into_keys().enumerate().map(|(index, path)| (path, index + 1)).collect();
     let mut next_prep_id = 1usize;
