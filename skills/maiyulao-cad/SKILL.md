@@ -133,7 +133,9 @@ arguments in §1 use these profiles.
 ## 6. Failure Handling & Exit Codes
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
 - **Structured `--json` errors**: inspect `error_code` (`FILE_NOT_FOUND`, `INVALID_BBOX`, `INVALID_ARGS`, `EMPTY_DRAWING`, `UNSUPPORTED_FORMAT`, `PARSE_ERROR`, `RUNTIME_ERROR`) and `hint`.
-- **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json`, pass `--font <path>` or `--shx-dir <dir>` (or set `CADPEEK_SHX_DIR`). Built-in single-line `.shx` fallback is bundled automatically.
+- **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json` and read `fonts`: `fonts.shx.search_dirs` lists the SHX search directories in lookup order (`CADPEEK_SHX_DIR` entries first, then the OS defaults), whether each exists and the `.shx` files inside; `fonts.ttf` shows the TTF/CJK font rendering selects without `--font` and where it came from. `doctor` prints the same information as text. Then pass `--font <path>` or `--shx-dir <dir>` (or set `CADPEEK_SHX_DIR`). When a drawing reports `missing_shx_fonts`, the font names are in that array and `degraded_hints` points to it.
+- **SHX lookup**: `--shx-dir <dir>`, then `CADPEEK_SHX_DIR` (several directories separated by the platform path separator; `;` is also accepted outside Windows), then OS defaults such as `~/.local/share/cadpeek/shx`. Some commands also look in the drawing's own directory and its `fonts/` and `shx/` subdirectories; `doctor` does not list those per-drawing directories.
+- **Licensing**: no SHX font files and no CJK font are bundled or downloaded. Get commercial SHX fonts (for example AutoCAD or Chinese BigFont files) yourself from a source you are licensed to use. Open-source CJK fonts such as Noto Sans CJK can be installed system-wide or pointed to with `--font` / `MAIYULAO_CAD_FONT`.
 
 ## 6. Quick Start Prompts & Recipes (中英文典型使用示例)
 - **BOM 算量 & 净面积 / BOM & Net Area**:

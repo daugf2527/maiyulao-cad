@@ -520,7 +520,8 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
     else:
         toml_text = kernel_toml.read_text(encoding="utf-8")
-        for forbidden in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar", "maiyulao-cad"):
+        # `regex` is forbidden too (#279): kernel unit/area parsing uses deterministic lexers.
+        for forbidden in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar", "maiyulao-cad", "regex"):
             if re.search(rf"(?m)^\s*{re.escape(forbidden)}\s*=", toml_text):
                 errors.append(f"[P2-KERNEL-DEP] rust/crates/cad-kernel/Cargo.toml must not depend on `{forbidden}`")
     scene_toml = SCENE_IR_CRATE_ROOT / "Cargo.toml"
