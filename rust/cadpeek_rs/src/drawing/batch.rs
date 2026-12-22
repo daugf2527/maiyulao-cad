@@ -70,6 +70,7 @@ fn expanded_block_cost(
 pub(super) struct Batch {
     pub costs: HashMap<String, usize>,
     budget: usize,
+    max_entities: usize,
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
@@ -115,11 +116,13 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 
 impl Batch {
     pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
-        if self.created.len().saturating_add(count) > super::MAX_DRAWING_ENTITIES {
-            return Err(format!(
-                "maximum {} generated Model entities",
-                super::MAX_DRAWING_ENTITIES
-            ));
+        let cap = if self.max_entities == 0 {
+            super::MAX_DRAWING_ENTITIES
+        } else {
+            self.max_entities
+        };
+        if self.created.len().saturating_add(count) > cap {
+            return Err(format!("maximum {cap} generated Model entities"));
         }
         self.budget = self
             .budget
@@ -130,8 +133,29 @@ impl Batch {
     pub fn new() -> Self {
         Self {
             budget: 500_000,
+            max_entities: super::MAX_DRAWING_ENTITIES,
             ..Self::default()
         }
+    }
+    pub(super) fn with_limits(max_entities: usize, budget: usize) -> Self {
+        Self {
+            budget,
+            max_entities,
+            ..Self::default()
+        }
+    }
+    pub(super) fn created_count(&self) -> usize {
+        self.created.len()
+    }
+    pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
+        self.created.push((i, kind, None, h));
+    }
+    pub(super) fn sample_handles(&self, max: usize) -> Vec<String> {
+        self.created
+            .iter()
+            .take(max)
+            .map(|(_, _, _, h)| hex(*h))
+            .collect()
     }
     pub fn reference(&self, key: &str) -> Result<Handle, String> {
         if let Some(h) = self.aliases.get(key) {
@@ -244,8 +268,8 @@ impl Batch {
     }
     pub fn dimension_index(&mut self, doc: &CadDocument) -> Result<usize, String> {
         self.dims += 1;
-        if self.dims > 1024 {
-            return Err("maximum 1024 dimensions".into());
+        if self.dims > 16_384 {
+            return Err("maximum 16384 dimensions".into());
         }
         self.next_dim += 1;
         while doc.block_records.contains(&format!("*D{}", self.next_dim)) {

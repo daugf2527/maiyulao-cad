@@ -143,7 +143,7 @@ declare namespace cad {
   }
 
   class Drawing {
-    constructor(opts?: { units?: string; base_spec?: string });
+    constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; wipeout_frame?: number; base_spec?: string });
     layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
     line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
@@ -168,7 +168,7 @@ declare namespace cad {
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
     toSpec(): object;
-    save(outPath: string, opts?: Opts): Result;
+    save(outPath: string, opts?: { include_entities?: boolean; include_changes?: boolean }): Result;
   }
 
   class EditTransaction {

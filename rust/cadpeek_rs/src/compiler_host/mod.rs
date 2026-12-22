@@ -5,6 +5,7 @@ mod construction_ir;
 mod decompiler;
 mod decompiler_spec;
 mod doc_handle;
+mod drawing_session;
 mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
@@ -74,6 +75,7 @@ const NATIVE_METHODS: &[&str] = &[
     "render",
     "schema",
     "compileDrawing",
+    "drawingCreate",
     "commitEdit",
     "note",
     "assertProtected",
@@ -258,6 +260,8 @@ struct CadCompilerHost {
     irs: HashMap<String, ConstructionIr>,
     ir_entity_counts: HashMap<String, usize>,
     total_ir_entities: usize,
+    sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
+    next_session_id: u64,
     checkpoints: CheckpointTracker,
 }
 
@@ -273,6 +277,8 @@ impl CadCompilerHost {
             irs: HashMap::new(),
             ir_entity_counts: HashMap::new(),
             total_ir_entities: 0,
+            sessions: HashMap::new(),
+            next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
         }
     }
@@ -513,6 +519,7 @@ impl CadCompilerHost {
                 verify_protected_geometry(&before, &after, &layers, &handles, tol)
                     .map(HostReturn::Json)
             }
+            "drawingCreate" => self.handle_drawing_create(args),
             "solveSketch" => {
                 let spec = args
                     .first()
@@ -535,6 +542,29 @@ impl CadCompilerHost {
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        if self.sessions.len() >= drawing_session::MAX_OPEN_SESSIONS {
+            return Err(json!({
+                "code": "HEAP_LIMIT_EXCEEDED",
+                "name": "RangeError",
+                "message": format!(
+                    "too many open DrawingSession handles (max {}); call save() or close()",
+                    drawing_session::MAX_OPEN_SESSIONS
+                )
+            })
+            .to_string());
+        }
+        let handle = drawing_session::DrawingSessionHandle::create(args)?;
+        let id = format!("draw-{}", self.next_session_id);
+        self.next_session_id += 1;
+        self.sessions.insert(id.clone(), handle);
+        Ok(HostReturn::Handle {
+            handle_type: "DrawingSession".to_owned(),
+            handle_id: id,
+            properties: Map::new(),
+        })
     }
 
     fn register_ir_handle(&mut self, ir: ConstructionIr) -> Result<HostReturn, String> {
@@ -760,6 +790,35 @@ impl CadVmHost for CadCompilerHost {
         method: &str,
         args: Vec<Value>,
     ) -> Result<HostReturn, String> {
+        if handle_type == "DrawingSession" {
+            let ws = self.workspace.as_deref();
+            let res = if let Some(sess) = self.sessions.get_mut(handle_id) {
+                let out = sess
+                    .call_method(method, &args, |raw| resolve_relative(ws, raw))
+                    .map(HostReturn::Json);
+                if !sess.is_open() {
+                    self.sessions.remove(handle_id);
+                }
+                out
+            } else {
+                Err(format!(
+                    "ReferenceError: DrawingSession handle '{handle_id}' not found"
+                ))
+            };
+            let (json_out, err_str) = match &res {
+                Ok(HostReturn::Json(v)) => (Some(v), None),
+                Ok(HostReturn::Handle { .. }) => (None, None),
+                Err(e) => (None, Some(e.as_str())),
+            };
+            self.checkpoints.record_step(build_handle_trace(
+                Some("DrawingSession"),
+                method,
+                &args,
+                json_out,
+                err_str,
+            ));
+            return res;
+        }
         if handle_type == "ConstructionIR" {
             let res = self
                 .dispatch_ir_handle_call(handle_id, method, &args)
