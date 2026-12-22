@@ -1309,7 +1309,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/cad_protocol.rs", "extract_protocol_title_block"): 541,
     ("rust/cadpeek_rs/src/cad_protocol.rs", "extract_pslg_title_block_with_aliases"): 1427,
     ("rust/cadpeek_rs/src/cad_protocol.rs", "parse_scale_bnf"): 155,
-    ("rust/cadpeek_rs/src/command_dispatch.rs", "pyo3_query_json"): 166,
     ("rust/cadpeek_rs/src/dim_audit.rs", "audit_dim_chains"): 300,
     ("rust/cadpeek_rs/src/dimensions_scale.rs", "detect_dominant_text_angle_with_samples"): 243,
     ("rust/cadpeek_rs/src/domains/aec.rs", "cross_check_schedule_with_context"): 222,

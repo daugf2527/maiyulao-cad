@@ -71,14 +71,15 @@ def test_move_one_of_three_same_name_inserts(tmp_path, ext):
     source, before, spec = prepare(tmp_path, ext)
     original = sha256(source.read_bytes()).digest()
     handle = spec["operations"][0]["handle_hex"]
-    # CLI and MCP query add a top-level doc_id right after ok; the Python API keeps the
-    # scene result as is, so compare everything else and the doc_id value separately.
+    # CLI, MCP and the Python API return the same query result, with doc_id right after ok.
     for listed in (run("query", source, "--instances", "--layout", "Model", "--json"),
-                   mcp("cad_query", file=str(source), instances=True, layout="Model")):
+                   mcp("cad_query", file=str(source), instances=True, layout="Model"), before):
         keys = list(listed)
         assert "doc_id" in listed and keys.index("doc_id") == keys.index("ok") + 1
-        assert listed.pop("doc_id") == before["snapshot_version"]
+        assert listed["doc_id"] == before["snapshot_version"]
         assert listed == before
+    # The Python diff runs the CLI diff command, so both return the same object.
+    assert cadpeek.diff_drawings(source, source) == run("diff", source, source, "--json")
     assert "operations" in run("schema", "annotate")["edit_schema"]["required"]
     info = run("inspect", source, "--json")["inspect"]
     assert len(info["dims"]) == 6
