@@ -92,6 +92,7 @@ const NATIVE_METHODS: &[&str] = &[
 pub struct CompilerEvalOpts {
     pub workspace: Option<PathBuf>,
     pub max_instructions: usize,
+    pub max_open_doc_bytes: u64,
     pub filename: String,
 }
 
@@ -100,6 +101,7 @@ impl Default for CompilerEvalOpts {
         Self {
             workspace: None,
             max_instructions: cad_vm::DEFAULT_MAX_INSTRUCTIONS,
+            max_open_doc_bytes: DEFAULT_MAX_OPEN_DOC_BYTES,
             filename: "script.js".to_owned(),
         }
     }
@@ -121,7 +123,7 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
         ..CadVmConfig::default()
     };
     let vm = CadVm::new(cfg);
-    let mut host = CadCompilerHost::new(opts.workspace.clone());
+    let mut host = CadCompilerHost::new(opts.workspace.clone(), opts.max_open_doc_bytes);
     match vm.eval_with_module_bootstrap("cad", CAD_STDLIB_JS, source, &mut host) {
         Ok(out) => {
             record_vm_phase_traces(Some(&out.telemetry), None);
@@ -245,12 +247,14 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
 }
 
 const MAX_OPEN_DOCS: usize = 16;
-const MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const HARD_MAX_OPEN_DOC_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_OPEN_IRS: usize = 32;
 const MAX_TOTAL_IR_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 
 struct CadCompilerHost {
     workspace: Option<PathBuf>,
+    max_open_doc_bytes: u64,
     next_id: u64,
     next_ir_id: u64,
     docs: HashMap<String, OpenDocHandle>,
@@ -265,9 +269,15 @@ struct CadCompilerHost {
 }
 
 impl CadCompilerHost {
-    fn new(workspace: Option<PathBuf>) -> Self {
+    fn new(workspace: Option<PathBuf>, max_open_doc_bytes: u64) -> Self {
+        let clamped_budget = if max_open_doc_bytes == 0 {
+            DEFAULT_MAX_OPEN_DOC_BYTES
+        } else {
+            max_open_doc_bytes.min(HARD_MAX_OPEN_DOC_BYTES)
+        };
         Self {
             workspace,
+            max_open_doc_bytes: clamped_budget,
             next_id: 1,
             next_ir_id: 0,
             docs: HashMap::new(),
@@ -373,14 +383,31 @@ impl CadCompilerHost {
             .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let requested_budget = match opts.and_then(|o| o.get("max_file_bytes")) {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw_n = v.as_u64().ok_or_else(|| {
+                    "InvalidArgs: max_file_bytes must be a positive integer".to_owned()
+                })?;
+                if raw_n == 0 || raw_n > HARD_MAX_OPEN_DOC_BYTES {
+                    return Err(format!(
+                        "InvalidArgs: max_file_bytes must be in 1..={HARD_MAX_OPEN_DOC_BYTES}"
+                    ));
+                }
+                Some(raw_n)
+            }
+        };
+        let effective_limit = requested_budget
+            .map(|b| self.max_open_doc_bytes.max(b))
+            .unwrap_or(self.max_open_doc_bytes);
         let path = self.resolve_path(raw)?;
         let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if self.open_doc_bytes.saturating_add(file_bytes) > MAX_OPEN_DOC_BYTES {
+        if self.open_doc_bytes.saturating_add(file_bytes) > effective_limit {
             return Err(json!({
                 "code": "HEAP_LIMIT_EXCEEDED",
                 "name": "RangeError",
                 "message": format!(
-                    "open DrawingDoc byte budget exceeded ({} + {file_bytes} > {MAX_OPEN_DOC_BYTES} bytes); call doc.close() when done",
+                    "open DrawingDoc byte budget exceeded ({} + {file_bytes} > {effective_limit} bytes; cap {HARD_MAX_OPEN_DOC_BYTES}); pass --max-open-bytes or cad.open(..., {{ max_file_bytes }}) or call doc.close()",
                     self.open_doc_bytes
                 )
             })
@@ -1651,7 +1678,7 @@ mod tests {
 
     #[test]
     fn host_tracks_and_releases_ir_entity_budget() {
-        let mut host = CadCompilerHost::new(None);
+        let mut host = CadCompilerHost::new(None, DEFAULT_MAX_OPEN_DOC_BYTES);
         let mut ir = ConstructionIr::new("mm");
         ir.cached_entities
             .insert("n1".to_owned(), vec![json!({ "type": "point" }); 10]);

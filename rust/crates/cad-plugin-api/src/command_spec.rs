@@ -1308,8 +1308,8 @@ const CAD_EVAL_MCP_DESCRIPTION: &str = "\
 Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad` (zero external Node.js, zero Python/ODA). Return any JSON value or use `console.log()`. Call `cad.dts()` or `cad.help()` at runtime for the full TypeScript declaration. Returning a raster render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) automatically attaches the rendered image inline for visual inspection.
 
 API CONTRACT (`globalThis.cad`):
-- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden? })` -> `DrawingDoc`:
-  - `doc.summary()` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count }`
+- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
+  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)

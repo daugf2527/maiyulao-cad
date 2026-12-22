@@ -1038,7 +1038,7 @@ class DrawingDoc {
     this.path = nativeHandle.path;
     this.layout = nativeHandle.layout;
   }
-  summary() { return this._h.summary(); }
+  summary(opts) { return this._h.summary(opts || {}); }
   hiddenLayers() { return this._h.hiddenLayers(); }
   snapshotVersion() { return this._h.snapshotVersion(); }
   entities(opts) { return this._h.entities(opts || {}); }

@@ -71,76 +71,168 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
     }
 }
 
-fn walk_extents_recursive(
-    doc: &CadDocument,
-    handles: &[Handle],
+const EXTENTS_MAX_EXPANDED: usize = 2_000_000;
+const EXTENTS_MAX_MEMO_ENTRIES: usize = 50_000;
+
+#[derive(Clone, Copy, Default)]
+struct BlockExtent {
+    bbox: Option<[f64; 4]>,
+    visited: usize,
+    max_subdepth: usize,
+    any_entity: bool,
+    any_non_point: bool,
+}
+
+struct ExtentsCtx<'a> {
+    doc: &'a CadDocument,
+    decode: &'a DocDecodeCtx,
+    stack: Vec<String>,
+    memo: HashMap<String, BlockExtent>,
+}
+
+fn is_planar_xy(m: &Mat4) -> bool {
+    m.0[2] == 0.0 && m.0[6] == 0.0
+}
+
+fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
+    dst.any_entity |= src.any_entity;
+    dst.any_non_point |= src.any_non_point;
+    let Some([x0, y0, x1, y1]) = src.bbox else {
+        return;
+    };
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| world.apply_xy(x, y));
+    let mut b = (corners[0].0, corners[0].1, corners[0].0, corners[0].1);
+    for (x, y) in &corners[1..] {
+        b.0 = b.0.min(*x);
+        b.1 = b.1.min(*y);
+        b.2 = b.2.max(*x);
+        b.3 = b.3.max(*y);
+    }
+    union_bbox(&mut dst.bbox, b);
+}
+
+fn get_or_compute_block_extent(
+    br: &acadrust::tables::BlockRecord,
+    b_low: &str,
+    ctx: &mut ExtentsCtx<'_>,
+    depth: usize,
+) -> Result<BlockExtent, String> {
+    if let Some(&cached) = ctx.memo.get(b_low) {
+        return Ok(cached);
+    }
+    let mut local = BlockExtent::default();
+    ctx.stack.push(b_low.to_owned());
+    let res = walk_extents_recursive(&br.entity_handles, &Mat4::IDENTITY, ctx, &mut local, depth + 1);
+    ctx.stack.pop();
+    res?;
+    if ctx.memo.len() < EXTENTS_MAX_MEMO_ENTRIES {
+        ctx.memo.insert(b_low.to_owned(), local);
+    }
+    Ok(local)
+}
+
+fn expand_insert_extents(
+    ins: &acadrust::entities::Insert,
     world: &Mat4,
-    ctx: &ExtentsWalkCtx<'_>,
-    state: &mut ExtentsWalkState,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
     depth: usize,
 ) -> Result<(), String> {
-    let is_identity = depth == 0;
+    match cad_kernel::check_block_expand(depth, &ins.block_name, &ctx.stack) {
+        cad_kernel::BlockExpandGuard::Allow => {}
+        cad_kernel::BlockExpandGuard::EmptyName => return Ok(()),
+        cad_kernel::BlockExpandGuard::DepthExceeded
+        | cad_kernel::BlockExpandGuard::CycleDetected => {
+            return Err("nested block exceeds geometry budget or depth".into())
+        }
+    }
+    let Some(br) = cad_kernel::resolve_insert_block(ctx.doc, ins) else {
+        return Ok(());
+    };
+    if crate::fidelity_ext::is_xref_block(br) {
+        return Ok(());
+    }
+    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 256);
+    let cell_count = usize::from(rows).saturating_mul(usize::from(cols));
+    let sample_m = world.child_insert_matrix(ins, br.base_point, 0, 0, None);
+    let b_low = ins.block_name.to_ascii_lowercase();
+    if is_planar_xy(&sample_m) {
+        let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
+        if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
+            return Err("nested block exceeds geometry budget or depth".into());
+        }
+        acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
+        acc.visited = acc.visited.saturating_add(local.visited.saturating_mul(cell_count));
+        if acc.visited > EXTENTS_MAX_EXPANDED {
+            return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
+        }
+        merge_block_extent(acc, local, &sample_m);
+        if cols > 1 {
+            let m = world.child_insert_matrix(ins, br.base_point, 0, cols - 1, None);
+            merge_block_extent(acc, local, &m);
+        }
+        if rows > 1 {
+            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, 0, None);
+            merge_block_extent(acc, local, &m);
+        }
+        if rows > 1 && cols > 1 {
+            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, cols - 1, None);
+            merge_block_extent(acc, local, &m);
+        }
+        return Ok(());
+    }
+    ctx.stack.push(b_low);
+    let res = (|| -> Result<(), String> {
+        for r in 0..rows {
+            for c in 0..cols {
+                if acc.visited > EXTENTS_MAX_EXPANDED {
+                    return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
+                }
+                let child_m = world.child_insert_matrix(ins, br.base_point, r, c, None);
+                walk_extents_recursive(&br.entity_handles, &child_m, ctx, acc, depth + 1)?;
+            }
+        }
+        Ok(())
+    })();
+    ctx.stack.pop();
+    res
+}
+
+fn walk_extents_recursive(
+    handles: &[Handle],
+    world: &Mat4,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<(), String> {
+    let is_identity = depth == 0 || is_planar_identity(world);
     for &h in handles {
-        if state.visited % 2048 == 0 {
+        if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
         }
-        let Some(ent) = doc.get_entity(h) else {
+        let Some(ent) = ctx.doc.get_entity(h) else {
             continue;
         };
         if let Some(ins) = cad_kernel::as_insert(ent) {
-            match cad_kernel::check_block_expand(depth, &ins.block_name, &state.stack) {
-                cad_kernel::BlockExpandGuard::Allow => {}
-                cad_kernel::BlockExpandGuard::EmptyName => continue,
-                cad_kernel::BlockExpandGuard::DepthExceeded
-                | cad_kernel::BlockExpandGuard::CycleDetected => {
-                    return Err("nested block exceeds geometry budget or depth".into())
-                }
-            }
-            let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
-                continue;
-            };
-            if crate::fidelity_ext::is_xref_block(br) {
-                continue;
-            }
-            state.stack.push(ins.block_name.to_ascii_lowercase());
-            let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 256);
-            for r in 0..rows {
-                for c in 0..cols {
-                    if state.visited > 2_000_000 {
-                        return Err("extents walk exceeded 2000000 expanded entities".into());
-                    }
-                    let child_m = world.child_insert_matrix(ins, br.base_point, r, c, None);
-                    walk_extents_recursive(doc, &br.entity_handles, &child_m, ctx, state, depth + 1)?;
-                }
-            }
-            state.stack.pop();
+            expand_insert_extents(ins, world, ctx, acc, depth)?;
             continue;
         }
-        state.visited = state.visited.saturating_add(1);
+        acc.visited = acc.visited.saturating_add(1);
         if let EntityType::Point(_) = ent {
-            state.any_entity = true;
+            acc.any_entity = true;
         } else {
-            state.any_entity = true;
-            state.any_non_point = true;
+            acc.any_entity = true;
+            acc.any_non_point = true;
         }
         if let Some(b) = leaf_entity_bbox_mat4(ent, world, is_identity, ctx.decode) {
-            union_bbox(&mut state.bbox, b);
+            union_bbox(&mut acc.bbox, b);
         }
     }
     Ok(())
 }
 
-struct ExtentsWalkCtx<'a> {
-    decode: &'a DocDecodeCtx,
-}
-
-#[derive(Default)]
-struct ExtentsWalkState {
-    stack: Vec<String>,
-    bbox: Option<[f64; 4]>,
-    visited: usize,
-    any_entity: bool,
-    any_non_point: bool,
+fn is_planar_identity(m: &Mat4) -> bool {
+    m.0 == Mat4::IDENTITY.0
 }
 
 /// Compute Model-Space extents directly from `CadDocument` without allocating a
@@ -151,23 +243,29 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
     };
     let decode = DocDecodeCtx::from_doc(doc, None);
     let t0 = std::time::Instant::now();
-    let ctx = ExtentsWalkCtx { decode: &decode };
-    let mut state = ExtentsWalkState::default();
-    walk_extents_recursive(doc, &ms.entity_handles, &Mat4::IDENTITY, &ctx, &mut state, 0)?;
-    if !state.any_entity {
+    let mut ctx = ExtentsCtx {
+        doc,
+        decode: &decode,
+        stack: Vec::new(),
+        memo: HashMap::new(),
+    };
+    let mut acc = BlockExtent::default();
+    walk_extents_recursive(&ms.entity_handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
+    if !acc.any_entity {
         return Err("incomplete or invalid Model geometry".into());
     }
-    let [x0, y0, x1, y1] = state.bbox.ok_or("missing Model extents")?;
+    let [x0, y0, x1, y1] = acc.bbox.ok_or("missing Model extents")?;
     let span = (x1 - x0).max(y1 - y0);
-    if !span.is_finite() || (span <= 0.0 && state.any_non_point) {
+    if !span.is_finite() || (span <= 0.0 && acc.any_non_point) {
         return Err("Model has no representable extent".into());
     }
     if crate::cad_trace::is_enabled() {
         crate::cad_trace::emit(
             "draw.extents.fast",
             json!({
-                "visited": state.visited,
-                "any_non_point": state.any_non_point,
+                "visited": acc.visited,
+                "cached_blocks": ctx.memo.len(),
+                "any_non_point": acc.any_non_point,
                 "bbox": [x0, y0, x1, y1],
                 "elapsed_us": t0.elapsed().as_micros() as u64,
             }),
@@ -994,5 +1092,42 @@ mod tests {
             }))
             .unwrap_err();
         assert!(err.contains("max_entities"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn fast_extents_memoizes_nested_rotated_and_minsert_blocks() {
+        let mut opts = Map::new();
+        opts.insert("units".into(), json!("mm"));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        b.define_block(&json!({
+            "name": "UNIT_BAR",
+            "entities": [{"type": "line", "from": [0.0, 0.0], "to": [10.0, 0.0]}]
+        }))
+        .unwrap();
+        b.push_chunk(vec![
+            json!({"type": "insert", "block": "UNIT_BAR", "at": [100.0, 0.0], "rotation_deg": 90.0}),
+            json!({"type": "insert", "block": "UNIT_BAR", "at": [0.0, 50.0]}),
+            json!({"type": "insert", "block": "UNIT_BAR", "at": [0.0, 0.0]}),
+        ])
+        .unwrap();
+        let ms_handles = b.doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
+        let mut insert_idx = 0usize;
+        for h in ms_handles {
+            if let Some(EntityType::Insert(ins)) = b.doc.get_entity_mut(h) {
+                insert_idx += 1;
+                if insert_idx == 2 {
+                    ins.row_count = 2;
+                    ins.row_spacing = 20.0;
+                } else if insert_idx == 3 {
+                    ins.column_count = 3;
+                    ins.column_spacing = 15.0;
+                }
+            }
+        }
+        let ext = fast_model_extents(&b.doc).unwrap();
+        assert!((ext[0] - 0.0).abs() < 1e-6, "xmin={}", ext[0]);
+        assert!((ext[1] - 0.0).abs() < 1e-6, "ymin={}", ext[1]);
+        assert!((ext[2] - 100.0).abs() < 1e-6, "xmax={}", ext[2]);
+        assert!((ext[3] - 70.0).abs() < 1e-6, "ymax={}", ext[3]);
     }
 }

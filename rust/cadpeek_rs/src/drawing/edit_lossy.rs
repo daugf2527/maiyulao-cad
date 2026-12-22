@@ -396,6 +396,56 @@ fn expand_extents_incremental(doc: &mut CadDocument, handles: &[Handle]) {
     }
 }
 
+fn normalize_common_for_version<'a>(
+    version: acadrust::DxfVersion,
+    expected: &acadrust::entities::EntityCommon,
+    actual: &'a acadrust::entities::EntityCommon,
+) -> std::borrow::Cow<'a, acadrust::entities::EntityCommon> {
+    // R14 (AC1014) and earlier DWG formats have no per-entity lineweight field;
+    // acadrust's R14 writer returns early and its reader populates Value(0).
+    if version <= acadrust::DxfVersion::AC1014
+        && expected.line_weight == acadrust::types::LineWeight::ByLayer
+        && actual.line_weight == acadrust::types::LineWeight::Value(0)
+    {
+        let mut norm = actual.clone();
+        norm.line_weight = acadrust::types::LineWeight::ByLayer;
+        return std::borrow::Cow::Owned(norm);
+    }
+    std::borrow::Cow::Borrowed(actual)
+}
+
+fn describe_entity_diff(
+    working: &CadDocument,
+    read: &CadDocument,
+    expected: &EntityType,
+    actual: &EntityType,
+) -> Option<String> {
+    let a = expected.common();
+    let b_cow = normalize_common_for_version(read.version, a, actual.common());
+    let b = b_cow.as_ref();
+    if !writeback::same_common(a, b) {
+        let mut diffs = Vec::new();
+        if a.handle != b.handle { diffs.push(format!("handle({:?}->{:?})", a.handle, b.handle)); }
+        if a.owner_handle != b.owner_handle { diffs.push(format!("owner({:?}->{:?})", a.owner_handle, b.owner_handle)); }
+        if a.layer != b.layer { diffs.push(format!("layer({}->{} )", a.layer, b.layer)); }
+        if a.color != b.color { diffs.push(format!("color({:?}->{:?})", a.color, b.color)); }
+        if a.color_name != b.color_name { diffs.push(format!("color_name({:?}->{:?})", a.color_name, b.color_name)); }
+        if a.line_weight != b.line_weight { diffs.push(format!("line_weight({:?}->{:?})", a.line_weight, b.line_weight)); }
+        if a.invisible != b.invisible { diffs.push(format!("invisible({}->{})", a.invisible, b.invisible)); }
+        if a.transparency != b.transparency { diffs.push(format!("transparency({:?}->{:?})", a.transparency, b.transparency)); }
+        if a.linetype != b.linetype { diffs.push(format!("linetype({}->{} )", a.linetype, b.linetype)); }
+        if (a.linetype_scale - b.linetype_scale).abs() > 1e-9 { diffs.push(format!("linetype_scale({}->{})", a.linetype_scale, b.linetype_scale)); }
+        if a.material_handle != b.material_handle { diffs.push(format!("material({:?}->{:?})", a.material_handle, b.material_handle)); }
+        if a.xdictionary_handle != b.xdictionary_handle { diffs.push(format!("xdict({:?}->{:?})", a.xdictionary_handle, b.xdictionary_handle)); }
+        if a.reactors != b.reactors { diffs.push(format!("reactors({:?}->{:?})", a.reactors, b.reactors)); }
+        return Some(format!("common[{}]", if diffs.is_empty() { "other".to_owned() } else { diffs.join(",") }));
+    }
+    if !writeback::same_entity_geometry(working, read, expected, actual) {
+        return Some("geometry/attributes".to_owned());
+    }
+    None
+}
+
 fn verify_touched_handles_readback(
     working: &CadDocument,
     read: &CadDocument,
@@ -425,11 +475,9 @@ fn verify_touched_handles_readback(
                 h.value()
             )));
         }
-        if !writeback::same_common(expected.common(), actual.common())
-            || !writeback::same_entity_geometry(working, read, expected, actual)
-        {
+        if let Some(diff) = describe_entity_diff(working, read, expected, actual) {
             return Err(CadError::lossy_write_refused(format!(
-                "readback altered edited/added entity {:X} geometry/common/attributes",
+                "readback altered edited/added entity {:X} {diff}",
                 h.value()
             )));
         }
@@ -1341,5 +1389,31 @@ mod tests {
             },
         ];
         assert!(add_new_blocks(&mut doc, &mut b2, blocks, 2, 1000).is_err());
+    }
+
+    #[test]
+    fn r14_lineweight_normalization_only_allows_bylayer_to_zero_on_ac1014() {
+        let mut exp = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        exp.common.line_weight = acadrust::types::LineWeight::ByLayer;
+        let mut act = exp.clone();
+        act.common.line_weight = acadrust::types::LineWeight::Value(0);
+        let exp_e = EntityType::Line(exp.clone());
+        let act_e = EntityType::Line(act.clone());
+
+        let mut w_doc = CadDocument::new();
+        w_doc.version = acadrust::DxfVersion::AC1014;
+        let mut r_r14 = CadDocument::new();
+        r_r14.version = acadrust::DxfVersion::AC1014;
+        assert!(describe_entity_diff(&w_doc, &r_r14, &exp_e, &act_e).is_none());
+
+        let mut r_r2000 = CadDocument::new();
+        r_r2000.version = acadrust::DxfVersion::AC1015;
+        assert!(describe_entity_diff(&w_doc, &r_r2000, &exp_e, &act_e)
+            .is_some_and(|d| d.contains("line_weight")));
+
+        let mut exp_thick = exp;
+        exp_thick.common.line_weight = acadrust::types::LineWeight::Value(50);
+        assert!(describe_entity_diff(&w_doc, &r_r14, &EntityType::Line(exp_thick), &act_e)
+            .is_some_and(|d| d.contains("line_weight")));
     }
 }
