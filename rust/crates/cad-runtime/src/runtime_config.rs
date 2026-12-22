@@ -17,6 +17,10 @@ pub const DEFAULT_WORKING_SET_MB: usize = 2048;
 pub const DEFAULT_DOC_CACHE_MB: usize = 192;
 pub const DEFAULT_SCENE_CACHE_MB: usize = 128;
 pub const DEFAULT_SURFACE_CACHE_MB: usize = 16;
+pub const DEFAULT_FONT_CACHE_ENTRIES: usize = 4;
+pub const DEFAULT_FONT_CACHE_MB: usize = 64;
+pub const DEFAULT_SHX_CACHE_ENTRIES: usize = 8;
+pub const DEFAULT_SHX_CACHE_MB: usize = 128;
 pub const DEFAULT_MAX_DWG_DECOMPRESSED_MB: usize = 512;
 pub const DEFAULT_MCP_INPUT_MB: usize = 64;
 pub const DEFAULT_MCP_OUTPUT_MB: usize = 64;
@@ -46,6 +50,10 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_DOC_CACHE_MB", legacy_alias: Some("CADPEEK_DOC_CACHE_MB"), description: "In-memory parsed CAD document LRU cache budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_SCENE_CACHE_MB", legacy_alias: Some("CADPEEK_SCENE_CACHE_MB"), description: "NormalizedScene LRU cache budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D surface explode cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_ENTRIES", legacy_alias: None, description: "Max TrueType/OpenType fonts kept in the process font cache (the newest is always kept)" },
+    EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_MB", legacy_alias: None, description: "Process font cache budget in MiB (the newest font is always kept)" },
+    EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_ENTRIES", legacy_alias: None, description: "Max SHX font registries kept in the process cache (the newest is always kept)" },
+    EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_MB", legacy_alias: None, description: "SHX font registry cache budget in MiB (the newest registry is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_MAX_DWG_DECOMPRESSED_MB", legacy_alias: Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB"), description: "DWG decompression ceiling in MiB" },
     EnvVarSpec { primary: "MAIYULAO_TRACE_JSONL", legacy_alias: Some("CADPEEK_TRACE_JSONL"), description: "Optional JSONL path for structured runtime traces" },
     EnvVarSpec { primary: "MAIYULAO_MEASURE_CACHE_DIR", legacy_alias: Some("CADPEEK_MEASURE_CACHE_DIR"), description: "Opt-in disk directory for CLI measure cache" },
@@ -83,6 +91,10 @@ pub struct RuntimeConfig {
     pub doc_cache_mb: usize,
     pub scene_cache_mb: usize,
     pub surface_cache_mb: usize,
+    pub font_cache_entries: usize,
+    pub font_cache_mb: usize,
+    pub shx_cache_entries: usize,
+    pub shx_cache_mb: usize,
     pub max_dwg_decompressed_mb: usize,
     pub trace_jsonl: Option<String>,
     pub measure_cache_dir: Option<OsString>,
@@ -183,6 +195,10 @@ impl RuntimeConfig {
             doc_cache_mb: env.usize_opt("MAIYULAO_DOC_CACHE_MB", Some("CADPEEK_DOC_CACHE_MB")).unwrap_or(DEFAULT_DOC_CACHE_MB),
             scene_cache_mb: env.usize_opt("MAIYULAO_SCENE_CACHE_MB", Some("CADPEEK_SCENE_CACHE_MB")).unwrap_or(DEFAULT_SCENE_CACHE_MB),
             surface_cache_mb: env.usize_opt("MAIYULAO_SURFACE_CACHE_MB", Some("CADPEEK_SURFACE_CACHE_MB")).unwrap_or(DEFAULT_SURFACE_CACHE_MB),
+            font_cache_entries: env.usize_opt("MAIYULAO_FONT_CACHE_ENTRIES", None).unwrap_or(DEFAULT_FONT_CACHE_ENTRIES),
+            font_cache_mb: env.usize_opt("MAIYULAO_FONT_CACHE_MB", None).unwrap_or(DEFAULT_FONT_CACHE_MB),
+            shx_cache_entries: env.usize_opt("MAIYULAO_SHX_CACHE_ENTRIES", None).unwrap_or(DEFAULT_SHX_CACHE_ENTRIES),
+            shx_cache_mb: env.usize_opt("MAIYULAO_SHX_CACHE_MB", None).unwrap_or(DEFAULT_SHX_CACHE_MB),
             max_dwg_decompressed_mb: env.usize_opt("MAIYULAO_MAX_DWG_DECOMPRESSED_MB", Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB")).unwrap_or(DEFAULT_MAX_DWG_DECOMPRESSED_MB),
             trace_jsonl: env.text("MAIYULAO_TRACE_JSONL", Some("CADPEEK_TRACE_JSONL")).filter(|v| !v.trim().is_empty()),
             measure_cache_dir: env.os("MAIYULAO_MEASURE_CACHE_DIR", Some("CADPEEK_MEASURE_CACHE_DIR")).filter(|v| !v.is_empty()),
@@ -226,6 +242,16 @@ impl RuntimeConfig {
     #[inline]
     pub fn surface_cache_bytes(&self) -> usize {
         self.surface_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn font_cache_bytes(&self) -> usize {
+        self.font_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    #[inline]
+    pub fn shx_cache_bytes(&self) -> usize {
+        self.shx_cache_mb.saturating_mul(1024 * 1024)
     }
 
     #[inline]
@@ -298,8 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn font_and_shx_cache_limits_are_configurable() {
+        let cfg = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_FONT_CACHE_ENTRIES" => Some("2"),
+            "MAIYULAO_FONT_CACHE_MB" => Some("32"),
+            "MAIYULAO_SHX_CACHE_ENTRIES" => Some("3"),
+            "MAIYULAO_SHX_CACHE_MB" => Some("not a number"),
+            _ => None,
+        });
+        assert_eq!((cfg.font_cache_entries, cfg.font_cache_bytes()), (2, 32 << 20));
+        assert_eq!((cfg.shx_cache_entries, cfg.shx_cache_mb), (3, DEFAULT_SHX_CACHE_MB));
+    }
+
+    #[test]
     fn runtime_config_defaults_match_documented_budgets() {
         let cfg = RuntimeConfig::from_lookup(|_| None);
+        assert_eq!((cfg.font_cache_entries, cfg.font_cache_mb), (DEFAULT_FONT_CACHE_ENTRIES, DEFAULT_FONT_CACHE_MB));
+        assert_eq!((cfg.shx_cache_entries, cfg.shx_cache_mb), (DEFAULT_SHX_CACHE_ENTRIES, DEFAULT_SHX_CACHE_MB));
         assert_eq!(cfg.working_set_mb, DEFAULT_WORKING_SET_MB);
         assert_eq!(cfg.doc_cache_mb, DEFAULT_DOC_CACHE_MB);
         assert_eq!(cfg.scene_cache_mb, DEFAULT_SCENE_CACHE_MB);

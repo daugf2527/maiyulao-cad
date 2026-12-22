@@ -4,6 +4,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- The process font cache and SHX registry cache now evict by estimated bytes as well as entry count, so long-running MCP servers no longer hold every large CJK font or SHX directory they have seen (#265). Defaults are 4 fonts / 64 MiB and 8 registries / 128 MiB; override them with `MAIYULAO_FONT_CACHE_ENTRIES`, `MAIYULAO_FONT_CACHE_MB`, `MAIYULAO_SHX_CACHE_ENTRIES` and `MAIYULAO_SHX_CACHE_MB`. The newest entry is always kept.
 - CLI `inspect --json` no longer repeats `elicitation` / `context_applied` at the top level; both appear only under `.inspect`, matching the MCP `cad_inspect` and PyO3 response roots (#273). Callers that read the top-level copies should read `.inspect.elicitation` / `.inspect.context_applied` instead.
 
 ## [12.0.0] - 2026-12-21

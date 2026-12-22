@@ -33,6 +33,7 @@ struct CachedFont {
     source: String,
     requested_face: u32,
     version: Option<crate::cache_version::FileVersion>,
+    bytes: usize,
     font: Arc<Font>,
 }
 
@@ -198,8 +199,6 @@ pub(crate) fn scan_ir_missing_glyphs(
     })
 }
 
-const MAX_FONT_CACHE_ENTRIES: usize = 4;
-
 fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     m.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
@@ -240,6 +239,27 @@ pub fn clear_font_caches() {
 }
 
 pub use crate::doc_loader::load_cached_doc;
+
+fn font_cache_limits() -> cad_shx::CacheLimits {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    cad_shx::CacheLimits { max_entries: cfg.font_cache_entries, max_bytes: cfg.font_cache_bytes() }
+}
+
+/// Insert `entry` as the newest one, returning the entries it replaced or pushed out.
+fn insert_cached_font(
+    cache: &mut Vec<CachedFont>,
+    entry: CachedFont,
+    limits: &cad_shx::CacheLimits,
+) -> Vec<CachedFont> {
+    let replaced = cache
+        .iter()
+        .position(|e| e.source == entry.source && e.requested_face == entry.requested_face)
+        .map(|pos| cache.remove(pos));
+    cache.push(entry);
+    let mut evicted = limits.evict_oldest(cache, |e| e.bytes);
+    evicted.extend(replaced);
+    evicted
+}
 
 pub(crate) fn load_font_with_source_checked(
     font_path: Option<&str>,
@@ -301,23 +321,24 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
         if version.is_some_and(|v| !v.unchanged(path)) {
             continue;
         }
+        let font_bytes = bytes.len();
         let font = Font::from_bytes(bytes.clone(), source.index)
             .or_else(|| if source.index != 0 { Font::from_bytes(bytes, 0) } else { None })
             .map(Arc::new)?;
+        let limits = font_cache_limits();
         let evicted = {
             let mut g = lock_vec_cache(cache);
             if FONT_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
                 return Some((font, source.path));
             }
-            let pos = g.iter().position(matches).or_else(|| (g.len() >= MAX_FONT_CACHE_ENTRIES).then_some(0));
-            let evicted = pos.map(|pos| g.remove(pos));
-            g.push(CachedFont {
+            let entry = CachedFont {
                 source: source.path.clone(),
                 requested_face: source.index,
                 version,
+                bytes: font_bytes,
                 font: Arc::clone(&font),
-            });
-            evicted
+            };
+            insert_cached_font(&mut g, entry, &limits)
         };
         drop(evicted);
         return Some((font, source.path));
@@ -4121,6 +4142,58 @@ mod tests {
         let (new, _) = load_font_with_source(custom).unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         assert!(new.pdf_font().is_some());
+    }
+
+    #[test]
+    fn font_cache_evicts_to_limits_and_keeps_borrowed_fonts_usable() {
+        let Some((data, index, _)) = load_font_bytes_with_source(None) else {
+            return;
+        };
+        let font = || Arc::new(Font::from_bytes(data.clone(), index).unwrap());
+        let entry = |source: &str, bytes, font| CachedFont {
+            source: source.into(), requested_face: 0, version: None, bytes, font,
+        };
+        let limits = cad_shx::CacheLimits { max_entries: 3, max_bytes: 100 };
+        let sources = |cache: &[CachedFont]| cache.iter().map(|e| e.source.clone()).collect::<Vec<_>>();
+
+        let mut cache = Vec::new();
+        let borrowed = font();
+        drop(insert_cached_font(&mut cache, entry("a", 60, Arc::clone(&borrowed)), &limits));
+        drop(insert_cached_font(&mut cache, entry("b", 60, font()), &limits));
+        assert_eq!(sources(&cache), ["b"]);
+        assert_eq!(Arc::strong_count(&borrowed), 1);
+        assert_ne!(borrowed.lookup_glyph_index('A'), 0);
+
+        // Replacing a source must not count its old bytes against the budget.
+        drop(insert_cached_font(&mut cache, entry("x", 40, font()), &limits));
+        drop(insert_cached_font(&mut cache, entry("b", 60, font()), &limits));
+        assert_eq!(sources(&cache), ["x", "b"]);
+        for source in ["c", "d", "e"] {
+            drop(insert_cached_font(&mut cache, entry(source, 20, font()), &limits));
+            assert!(cache.len() <= limits.max_entries);
+            assert!(cache.iter().map(|e| e.bytes).sum::<usize>() <= limits.max_bytes);
+        }
+        assert_eq!(sources(&cache), ["c", "d", "e"]);
+
+        // The newest font stays even when it is larger than the whole budget.
+        drop(insert_cached_font(&mut cache, entry("huge", 500, font()), &limits));
+        assert_eq!(sources(&cache), ["huge"]);
+    }
+
+    #[test]
+    fn clear_font_caches_releases_fonts_and_shx_registries() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::downgrade(&cached_shx_registry(Some(dir.path())));
+        let path = dir.path().join("user.ttf");
+        let font = load_font_bytes_with_source(None).map(|(bytes, _, _)| {
+            fs::write(&path, bytes).unwrap();
+            let (font, source) = load_font_with_source(path.to_str()).unwrap();
+            assert_eq!(Some(source.as_str()), path.to_str());
+            Arc::downgrade(&font)
+        });
+        clear_font_caches();
+        assert!(registry.upgrade().is_none());
+        assert!(font.is_none_or(|font| font.upgrade().is_none()));
     }
 
     #[test]

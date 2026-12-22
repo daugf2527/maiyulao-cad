@@ -215,6 +215,19 @@ impl ShxFont {
         }
     }
 
+    /// Approximate heap bytes retained by this font's glyph programs and index.
+    fn estimated_bytes(&self) -> usize {
+        const NATIVE_RECORD_BYTES: usize = 20;
+        let native: usize = self.native.as_ref().map_or(0, |font| {
+            font.glyphs().map(|g| g.definition.len() + g.name.len() + NATIVE_RECORD_BYTES).sum()
+        });
+        let glyphs = self.glyphs.capacity() * std::mem::size_of::<(u16, Vec<u8>)>()
+            + self.glyphs.values().map(Vec::capacity).sum::<usize>();
+        let names = self.names.capacity() * std::mem::size_of::<(String, u16)>()
+            + self.names.keys().map(String::capacity).sum::<usize>();
+        std::mem::size_of::<Self>() + native + glyphs + names
+    }
+
     /// Check whether a raw shape/character code is present.
     pub fn has_code(&self, code: u16) -> bool {
         if let Some(ref native) = self.native {
@@ -1251,6 +1264,10 @@ impl ShxFontRegistry {
         }
     }
 
+    fn estimated_bytes(&self) -> usize {
+        self.fonts.values().map(ShxFont::estimated_bytes).sum()
+    }
+
     /// Insert a pre-parsed `ShxFont` directly (keyed by lowercase basename without `.shx`).
     pub fn register_font(&mut self, font: ShxFont) {
         let key = normalize_shx_key(&font.name);
@@ -1490,14 +1507,56 @@ impl ShxFontRegistry {
     }
 }
 
-const MAX_SHX_CACHE_ENTRIES: usize = 8;
+/// Entry-count and estimated-byte limits of a process-level LRU cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
 
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<ShxFontRegistry>)>>> =
-    OnceLock::new();
+impl CacheLimits {
+    /// Remove the oldest (front) entries until `cache` fits both limits.
+    ///
+    /// The newest entry always stays, even when it exceeds the limits on its own. Evicted
+    /// entries are returned so the caller can drop them after releasing the cache lock.
+    #[must_use = "drop evicted entries after releasing the cache lock"]
+    pub fn evict_oldest<T>(&self, cache: &mut Vec<T>, bytes_of: impl Fn(&T) -> usize) -> Vec<T> {
+        let mut bytes = cache.iter().fold(0usize, |sum, entry| sum.saturating_add(bytes_of(entry)));
+        let mut excess = 0;
+        while cache.len() - excess > 1
+            && (cache.len() - excess > self.max_entries || bytes > self.max_bytes)
+        {
+            bytes = bytes.saturating_sub(bytes_of(&cache[excess]));
+            excess += 1;
+        }
+        cache.drain(..excess).collect()
+    }
+}
+
+/// Used until the host registers its own limits. The byte limit leaves room for two large
+/// registries (with and without `--shx-dir`), which one request can look up alternately.
+const DEFAULT_SHX_CACHE_LIMITS: CacheLimits =
+    CacheLimits { max_entries: 8, max_bytes: 128 * 1024 * 1024 };
+
+static SHX_CACHE_LIMITS: OnceLock<CacheLimits> = OnceLock::new();
+
+/// Set the process-wide SHX registry cache limits; only the first call takes effect.
+/// This crate sits below `cad-runtime`, so the host passes in its `RuntimeConfig` values.
+pub fn register_shx_cache_limits(limits: CacheLimits) {
+    let _ = SHX_CACHE_LIMITS.set(limits);
+}
+
+struct CachedRegistry {
+    key: String,
+    bytes: usize,
+    registry: Arc<ShxFontRegistry>,
+}
+
+static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedRegistry>>> = OnceLock::new();
 
 fn lock_shx_cache(
-    m: &Mutex<Vec<(String, Arc<ShxFontRegistry>)>>,
-) -> std::sync::MutexGuard<'_, Vec<(String, Arc<ShxFontRegistry>)>> {
+    m: &Mutex<Vec<CachedRegistry>>,
+) -> std::sync::MutexGuard<'_, Vec<CachedRegistry>> {
     m.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
         g.clear();
@@ -1515,9 +1574,9 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
     let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
         let mut guard = lock_shx_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
             let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
+            let out = Arc::clone(&entry.registry);
             guard.push(entry);
             return out;
         }
@@ -1526,20 +1585,28 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
         Some(dir) => ShxFontRegistry::with_dirs([dir]),
         None => ShxFontRegistry::new(),
     });
-    let evicted = {
-        let mut guard = lock_shx_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
+    let entry = CachedRegistry {
+        key: cache_key,
+        bytes: reg.estimated_bytes(),
+        registry: Arc::clone(&reg),
     };
+    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
+    let evicted = insert_registry(&mut lock_shx_cache(map), entry, limits);
     drop(evicted);
     reg
+}
+
+/// Insert `entry` as the newest one, returning the entries it replaced or pushed out.
+fn insert_registry(
+    cache: &mut Vec<CachedRegistry>,
+    entry: CachedRegistry,
+    limits: &CacheLimits,
+) -> Vec<CachedRegistry> {
+    let replaced = cache.iter().position(|e| e.key == entry.key).map(|pos| cache.remove(pos));
+    cache.push(entry);
+    let mut evicted = limits.evict_oldest(cache, |e| e.bytes);
+    evicted.extend(replaced);
+    evicted
 }
 
 /// Drop all cached [`ShxFontRegistry`] snapshots (used by memory-pressure trimmers).
@@ -2391,5 +2458,52 @@ mod tests {
             ]
         );
         assert!(autocad_font_dirs(&root.path().join("missing")).is_empty());
+    }
+
+    fn registry_entry(key: &str, glyph_bytes: usize) -> CachedRegistry {
+        let mut glyph = vec![0x10u8; glyph_bytes];
+        glyph[0] = 0; // empty Unifont shape name
+        let mut registry = ShxFontRegistry::default();
+        for (name, bin) in [
+            ("uni", build_unifont_shx("u", 10, 2, 0, &[(0x41, &glyph)])),
+            ("big", build_bigfont_shx("b", 10, 2, 0, &[(0xB0A1, &glyph)])),
+        ] {
+            registry.register_font(ShxFont::parse(name, &bin).unwrap());
+        }
+        let bytes = registry.estimated_bytes();
+        CachedRegistry { key: key.into(), bytes, registry: Arc::new(registry) }
+    }
+
+    #[test]
+    fn shx_registry_cache_evicts_to_limits_and_keeps_borrowed_registries_usable() {
+        const GLYPH: usize = 10_000;
+        let size = registry_entry("size", GLYPH).bytes;
+        // Both the native and the BigFont glyph payloads are charged, with modest overhead.
+        assert!((2 * GLYPH..3 * GLYPH).contains(&size), "{size}");
+
+        let keys = |cache: &[CachedRegistry]| cache.iter().map(|e| e.key.clone()).collect::<Vec<_>>();
+        let limits = CacheLimits { max_entries: 3, max_bytes: 2 * size };
+        let mut cache = Vec::new();
+        let first = registry_entry("a", GLYPH);
+        let borrowed = Arc::clone(&first.registry);
+        drop(insert_registry(&mut cache, first, &limits));
+        for key in ["b", "b", "c"] {
+            drop(insert_registry(&mut cache, registry_entry(key, GLYPH), &limits));
+            assert!(cache.iter().map(|e| e.bytes).sum::<usize>() <= limits.max_bytes);
+        }
+        assert_eq!(keys(&cache), ["b", "c"]);
+        assert_eq!(Arc::strong_count(&borrowed), 1);
+        assert!(borrowed.get("big.shx").is_some_and(|font| font.has_code(0xB0A1)));
+
+        for key in ["d", "e", "f", "g"] {
+            drop(insert_registry(&mut cache, registry_entry(key, 1), &limits));
+            assert!(cache.len() <= limits.max_entries);
+        }
+        assert_eq!(keys(&cache), ["e", "f", "g"]);
+
+        // The newest registry stays even under limits nothing can satisfy.
+        let zero = CacheLimits { max_entries: 0, max_bytes: 0 };
+        assert_eq!(insert_registry(&mut cache, registry_entry("h", GLYPH), &zero).len(), 3);
+        assert_eq!(keys(&cache), ["h"]);
     }
 }

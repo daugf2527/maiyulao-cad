@@ -302,6 +302,11 @@ pub(crate) fn ensure_cache_eviction_hooks_registered() {
         cad_runtime::memory_budget::register_font_cache_clear_hook(
             crate::render::clear_font_caches,
         );
+        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+        cad_shx::register_shx_cache_limits(cad_shx::CacheLimits {
+            max_entries: cfg.shx_cache_entries,
+            max_bytes: cfg.shx_cache_bytes(),
+        });
     });
 }
 
