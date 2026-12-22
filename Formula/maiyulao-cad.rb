@@ -1,26 +1,26 @@
 class MaiyulaoCad < Formula
   desc "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) viewer, renderer, vector PDF, Scene-IR & MCP CLI"
   homepage "https://github.com/daugf2527/maiyulao-cad"
-  version "11.7.0"
+  version "12.0.0"
   license "AGPL-3.0-only"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.7.0/maiyulao-cad-v11.7.0-darwin-arm64.tar.gz"
-      sha256 "be66298cd6f9469b332faea8d41121a730c732e09605f804ae0b06ba490c98d9"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.0.0/maiyulao-cad-v12.0.0-darwin-arm64.tar.gz"
+      sha256 "b9d894686cbf13bd963af7b6fdcf6927e8a7ac4536ed5d5305ba9bb58af207e6"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.7.0/maiyulao-cad-v11.7.0-darwin-x86_64.tar.gz"
-      sha256 "b2821a4f47d59a1374c345c9dba7c7cc2d7a6d59a130b0a3b69f923e983500c6"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.0.0/maiyulao-cad-v12.0.0-darwin-x86_64.tar.gz"
+      sha256 "f962e6f1eaffb89c646714af1da2acfe19b2825ce54aa5a0d85c4c52c6a1513a"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.7.0/maiyulao-cad-v11.7.0-linux-aarch64.tar.gz"
-      sha256 "b566373bb590e657c35bc3de1539713623ed8e8df7226a7fc37626bdaf392dcc"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.0.0/maiyulao-cad-v12.0.0-linux-aarch64.tar.gz"
+      sha256 "928885c0bb04f78ce3714c295e3d36d84251e7b1f7d04578a7fd94d90f2c90dd"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.7.0/maiyulao-cad-v11.7.0-linux-x86_64.tar.gz"
-      sha256 "0059698a7faa348aeaf19e362db23e24e908844abb048b5137841e8dfe2e8d87"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.0.0/maiyulao-cad-v12.0.0-linux-x86_64.tar.gz"
+      sha256 "486a1187429b89cfddefd849efade6fdc928f84421be8a9dad12b489ba263da2"
     end
   end
 
