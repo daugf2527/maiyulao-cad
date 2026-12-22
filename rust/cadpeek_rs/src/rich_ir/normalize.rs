@@ -24,7 +24,8 @@ use super::{
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
 use crate::hatch_table::{
     build_var_width_quads, fit_table_cell_lines,
-    generate_hatch_pattern_segments, vertex_width_stroke_pad, MergedTableLayout,
+    generate_hatch_pattern_or_coverage, vertex_width_stroke_pad, HatchPatternOutput,
+    HatchRenderParams, MergedTableLayout,
 };
 use crate::render::{
     build_linetype_tables, build_text_style_font_map,
@@ -421,7 +422,11 @@ fn expand_sparse_inserts_into_boxes(
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
-        if !entity_is_visible(e, layer_states) {
+        if cad_kernel::is_insert(e) {
+            if crate::doc_loader::entity_blocks_container(e, layer_states) {
+                continue;
+            }
+        } else if !entity_is_visible(e, layer_states) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
@@ -467,23 +472,109 @@ fn expand_sparse_inserts_into_boxes(
     }
 }
 
-/// Maximum absolute vertex width if this lightweight polyline takes the filled
-/// vertex-width path. Bulged or DXF constant-width polylines use a different
-/// rendering path and must not acquire this fill-specific culling padding.
+/// Maximum absolute width (world/local units) if this `LWPOLYLINE` uses the filled
+/// width path (uniform `constant_width` or per-vertex `start_width`/`end_width`, including
+/// bulged arc segments).
 fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
-    if lp.constant_width > 1e-6 || lp.constant_width.is_nan() {
+    if lp.constant_width.is_nan() {
         return None;
+    }
+    if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+        return Some(lp.constant_width.abs());
     }
     let mut positive = false;
     let mut max_width: f64 = 0.0;
     for v in &lp.vertices {
-        if v.bulge.abs() > 1e-6 {
-            return None;
-        }
-        positive |= v.start_width > 1e-6 || v.end_width > 1e-6;
+        positive |= v.start_width.abs() > 1e-6 || v.end_width.abs() > 1e-6;
         max_width = max_width.max(v.start_width.abs()).max(v.end_width.abs());
     }
     positive.then_some(max_width)
+}
+
+/// Tessellate a wide `LWPOLYLINE` (including bulged arcs and per-segment tapered widths)
+/// into `(wx, wy, w_start, w_end)` tuples for `build_var_width_quads` (`i_overlay`).
+fn tessellate_wide_lwpolyline_world(
+    lp: &LwPolyline,
+    spec: &cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mat_scale: f64,
+    px_scale: f64,
+) -> Vec<(f64, f64, f64, f64)> {
+    let verts = &lp.vertices;
+    let n = verts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let segs = if lp.is_closed { n } else { n - 1 };
+    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
+    let cw = if use_cw { lp.constant_width.abs() * mat_scale } else { 0.0 };
+    let policy = cad_kernel::curves::ArcStepPolicy::PixelAdaptive {
+        px_scale,
+        px_per_seg: 3.0,
+        min: 4,
+        max: 48,
+    };
+    let mut out = Vec::with_capacity(n + 8);
+    let mut seg_local = Vec::<[f64; 2]>::new();
+    for i in 0..segs {
+        let from = &verts[i];
+        let to = &verts[(i + 1) % n];
+        let (w0, w1) = if use_cw {
+            (cw, cw)
+        } else {
+            (from.start_width.abs() * mat_scale, from.end_width.abs() * mat_scale)
+        };
+        seg_local.clear();
+        let p0 = [from.location.x, from.location.y];
+        let p1 = [to.location.x, to.location.y];
+        seg_local.push(p0);
+        cad_kernel::curves::visit_bulge_segment(
+            p0,
+            p1,
+            from.bulge,
+            |sw, r| policy.steps(sw, r),
+            |p| seg_local.push(p),
+        );
+        let m = seg_local.len() - 1;
+        if m == 0 {
+            continue;
+        }
+        let world_pts: Vec<[f64; 2]> = seg_local
+            .iter()
+            .map(|&[x, y]| {
+                let (wx, wy) = spec.plane.apply_xy(x, y);
+                [wx, wy]
+            })
+            .collect();
+        if m == 1 || (w1 - w0).abs() <= 1e-12 {
+            for pt in &world_pts[..m] {
+                out.push((pt[0], pt[1], w0, w1));
+            }
+        } else {
+            let mut cum = Vec::with_capacity(m + 1);
+            cum.push(0.0_f64);
+            for pair in world_pts.windows(2) {
+                let d = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                cum.push(cum[cum.len() - 1] + d);
+            }
+            let total = cum[m];
+            for k in 0..m {
+                let (t0, t1) = if total > 1e-12 {
+                    (cum[k] / total, cum[k + 1] / total)
+                } else {
+                    (k as f64 / m as f64, (k + 1) as f64 / m as f64)
+                };
+                let wa = w0 + (w1 - w0) * t0;
+                let wb = w0 + (w1 - w0) * t1;
+                out.push((world_pts[k][0], world_pts[k][1], wa, wb));
+            }
+        }
+    }
+    if !lp.is_closed {
+        let last = &verts[n - 1];
+        let (wx, wy) = spec.plane.apply_xy(last.location.x, last.location.y);
+        out.push((wx, wy, 0.0, 0.0));
+    }
+    out
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
@@ -617,11 +708,13 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                     sheet: union_box_opt(Some(r.sheet), vb),
                     extents: union_box_opt(Some(r.extents), vb),
                     outliers_excluded: r.outliers_excluded,
+                    excluded_outlier_clusters: r.excluded_outlier_clusters,
                 },
                 None => SmartBBoxResult {
                     sheet: vb,
                     extents: vb,
                     outliers_excluded: 0,
+                    excluded_outlier_clusters: 0,
                 },
             });
         }
@@ -1171,6 +1264,15 @@ impl<'a> PreparedRichXref<'a> {
     }
 }
 
+struct HatchBodyMeta<'w> {
+    rem_hatch_segs: usize,
+    stroke_px: f64,
+    alpha_u8: u8,
+    style_id: crate::rich_ir::StyleId,
+    clip_id: Option<u32>,
+    world: &'w cad_kernel::transform::Mat4,
+}
+
 struct RichBuildCtx<'a> {
     curves: crate::curve_cache::CurveCache,
     doc: &'a CadDocument,
@@ -1213,6 +1315,8 @@ struct RichBuildCtx<'a> {
     expand_complex_linetypes: bool,
     generate_hatch_patterns: bool,
     decode_rasters: bool,
+    include_nonplot: bool,
+    skip_acis_wireframe: bool,
 
     // Accumulated IR outputs
     styles: StyleTable,
@@ -2673,6 +2777,10 @@ impl<'a> RichBuildCtx<'a> {
         let n = self.origins.ranges.len();
         let eff_layer = visit.effective_layer;
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if !self.include_nonplot && visit.nonplot_in_source {
+            self.skip_entity(e, "nonplot");
+            return;
+        }
         if let Some(ref lf) = self.layer_filter {
             if !lf.contains(&eff_layer_lower) {
                 self.skip_entity(e, "layer_filter");
@@ -2916,48 +3024,38 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                if lwpolyline_filled_vertex_width(lp).is_some() {
-                    let wverts: Vec<(f64, f64, f64, f64)> = lp
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) = spec.plane.apply_xy(v.location.x, v.location.y);
-                            (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
-                        })
-                        .collect();
-                    let quads = build_var_width_quads(&wverts, lp.is_closed);
-                    if !quads.is_empty() {
-                        let contours: Vec<Vec<[f64; 2]>> = quads
-                            .into_iter()
-                            .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
-                            .collect();
-                        self.primitives.push(RichPrimitive::FilledContours {
-                            contours,
-                            fill_rule: RichFillRule::EvenOdd,
-                            use_fill_palette: false,
-                            alpha_override: None,
-                            gradient: None,
-                            style: style_id,
-                            clip_id,
-                        });
+                if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
+                    let is_dashed = !lt_name.is_empty()
+                        && !lt_name.eq_ignore_ascii_case("continuous")
+                        && !lt_name.eq_ignore_ascii_case("bylayer");
+                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
+                    let max_w_px = max_w * mat_scale * px_scale;
+                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w_px >= 0.75) {
+                        let wverts =
+                            tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
+                        let quads = build_var_width_quads(&wverts, lp.is_closed);
+                        if !quads.is_empty() {
+                            let contours: Vec<Vec<[f64; 2]>> = quads
+                                .into_iter()
+                                .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
+                                .collect();
+                            self.primitives.push(RichPrimitive::FilledContours {
+                                contours,
+                                fill_rule: RichFillRule::EvenOdd,
+                                use_fill_palette: false,
+                                alpha_override: None,
+                                gradient: None,
+                                style: style_id,
+                                clip_id,
+                            });
+                            return;
+                        }
                     }
-                    let center_pts: Vec<[f64; 2]> = wverts.iter().map(|v| [v.0, v.1]).collect();
-                    self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: center_pts,
-                        closed: lp.is_closed,
-                        style: style_id,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id,
-                    });
-                    return;
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width > 1e-6 {
-                    lp.constant_width * mat_scale
+                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+                    lp.constant_width.abs() * mat_scale
                 } else {
                     0.0
                 };
@@ -3228,6 +3326,9 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Region(_)
             | EntityType::Surface(_)
             | EntityType::Body(_) => {
+                if self.skip_acis_wireframe && !matches!(e, EntityType::Region(_)) {
+                    return;
+                }
                 let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
                 if exploded.is_empty() {
                     self.note_unsupported("3DSOLID");
@@ -3449,64 +3550,92 @@ impl<'a> RichBuildCtx<'a> {
                         let rem_hatch_segs = MAX_TOTAL_HATCH_SEGMENTS
                             .saturating_sub(self.hatch_segments_total)
                             .min(3500);
-                        if rem_hatch_segs > 0 {
-                            if let Some(segments) = generate_hatch_pattern_segments(
-                                h,
-                                loops.iter().flatten().fold(
-                                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                                    |(a,b,c,d), &[x,y]| (a.min(x), b.min(y), c.max(x), d.max(y)),
-                                ),
-                                self.px_per_unit,
-                                rem_hatch_segs,
-                                &world,
-                            ) {
-                                if !segments.is_empty() {
-                                    self.hatch_segments_total =
-                                        self.hatch_segments_total.saturating_add(segments.len());
-                                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
-                                        segments,
-                                        style: style_id,
-                                        width_mul: 0.62,
-                                        force_solid: true,
-                                        hatch_clip_loops: Some((loops, fill_rule)),
-                                        hatch_tiling,
-                                        clip_id,
-                                    })));
-                                }
-                            } else {
-                                self.primitives.push(RichPrimitive::FilledContours {
-                                    contours: loops,
-                                    fill_rule: RichFillRule::EvenOdd,
-                                    use_fill_palette: false,
-                                    alpha_override: Some(36),
-                                    gradient: None,
-                                    style: style_id,
-                                    clip_id,
-                                });
-                            }
-                        } else {
-                            self.primitives.push(RichPrimitive::FilledContours {
-                                contours: loops,
-                                fill_rule: RichFillRule::EvenOdd,
-                                use_fill_palette: false,
-                                alpha_override: Some(36),
-                                gradient: None,
-                                style: style_id,
-                                clip_id,
-                            });
-                        }
+                        let stroke_px = lw_mm_x100
+                            .map(|m| ((m as f64) / 25.0).max(0.55) * 0.95)
+                            .unwrap_or(0.95);
+                        self.emit_pattern_hatch_body(h, loops, fill_rule, hatch_tiling, HatchBodyMeta {
+                            rem_hatch_segs,
+                            stroke_px,
+                            alpha_u8,
+                            style_id,
+                            clip_id,
+                            world: &world,
+                        });
                     } else {
                         self.primitives.push(RichPrimitive::FilledContours {
                             contours: loops,
                             fill_rule: RichFillRule::EvenOdd,
-                            use_fill_palette: false,
-                            alpha_override: Some(36),
+                            use_fill_palette: true,
+                            alpha_override: Some(alpha_u8),
                             gradient: None,
                             style: style_id,
                             clip_id,
                         });
                     }
                 }
+    }
+
+    fn emit_pattern_hatch_body(
+        &mut self,
+        h: &acadrust::entities::Hatch,
+        loops: Vec<Vec<[f64; 2]>>,
+        fill_rule: RichFillRule,
+        hatch_tiling: Option<Vec<HatchTilingLine>>,
+        meta: HatchBodyMeta<'_>,
+    ) {
+        let wcs_bbox = loops.iter().flatten().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(a, b, c, d), &[x, y]| (a.min(x), b.min(y), c.max(x), d.max(y)),
+        );
+        let res = (meta.rem_hatch_segs > 0).then(|| {
+            generate_hatch_pattern_or_coverage(
+                h,
+                HatchRenderParams {
+                    wcs_bbox,
+                    px_per_unit: self.px_per_unit,
+                    max_segs: meta.rem_hatch_segs,
+                    stroke_px: meta.stroke_px,
+                },
+                meta.world,
+            )
+        }).flatten();
+        let cov = match res {
+            Some(HatchPatternOutput::Segments(segments)) if !segments.is_empty() => {
+                self.hatch_segments_total = self.hatch_segments_total.saturating_add(segments.len());
+                self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
+                    crate::rich_ir::StrokeSegmentsData {
+                        segments,
+                        style: meta.style_id,
+                        width_mul: 1.0,
+                        force_solid: true,
+                        hatch_clip_loops: Some((loops, fill_rule)),
+                        hatch_tiling,
+                        clip_id: meta.clip_id,
+                    },
+                )));
+                return;
+            }
+            Some(HatchPatternOutput::SolidCoverage(c)) => c,
+            _ => cad_scene_ir::hatch_table::analytical_hatch_coverage(
+                &crate::presentation::pattern_lines(h),
+                self.px_per_unit,
+                meta.stroke_px,
+            ),
+        };
+        let a = if cov > 0.0 {
+            ((meta.alpha_u8 as f64) * cov).round().clamp(1.0, 255.0) as u8
+        } else {
+            meta.alpha_u8
+        };
+        self.primitives.push(RichPrimitive::FilledContours {
+            contours: loops,
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: Some(a),
+            gradient: None,
+            style: meta.style_id,
+            clip_id: meta.clip_id,
+        });
     }
 
     fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>) {
@@ -5140,6 +5269,8 @@ fn normalize_layout<'a>(
         expand_complex_linetypes: opts.expand_complex_linetypes,
         generate_hatch_patterns: opts.generate_hatch_patterns,
         decode_rasters: opts.decode_rasters,
+        include_nonplot: opts.include_nonplot,
+        skip_acis_wireframe: opts.skip_acis_wireframe,
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
