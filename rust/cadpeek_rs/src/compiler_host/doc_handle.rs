@@ -206,6 +206,7 @@ impl OpenDocHandle {
                 )))
             }
             "decompile" => self.method_decompile_opts(include_hidden, opts),
+            "exportSpec" => self.method_export_spec(args, resolve_path),
             "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => super::call_inspect_in_process(&self.path_str, opts),
             "query" => super::call_query_in_process(&self.path_str, opts),
@@ -242,9 +243,37 @@ impl OpenDocHandle {
                 )
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, exportSpec, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
             )),
         }
+    }
+
+    fn method_export_spec(
+        &self,
+        args: &[Value],
+        resolve_path: impl Fn(&str) -> Result<PathBuf, String>,
+    ) -> Result<Value, String> {
+        let out_raw = args
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| "InvalidArgs: exportSpec(out, opts?) requires output path".to_owned())?;
+        let out_path = resolve_path(out_raw)?;
+        let exp_hidden = args
+            .get(1)
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("include_hidden"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sc = self.scene(exp_hidden)?;
+        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
+            .map_err(|e| e.to_string())?;
+        super::decompiler_spec::export_drawing_spec_file(
+            &self.cached.doc,
+            &sc,
+            &version.token(),
+            &out_path,
+            exp_hidden,
+        )
     }
 
     fn method_decompile_opts(

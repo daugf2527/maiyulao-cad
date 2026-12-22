@@ -1321,6 +1321,7 @@ API CONTRACT (`globalThis.cad`):
   - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
   - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
   - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
+  - `doc.exportSpec(out, { include_hidden? })` -> streams active layout to a `DrawingSpec` JSON file inside workspace (bypasses JS 4 MiB / 64 MiB limits)
   - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
   - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
   - `doc.inspect(opts?)`, `doc.query(opts?)`, `doc.measure(opts?)`, `doc.audit(opts?)`, `doc.render(out, opts?)`, `doc.note(out, notes, opts?)`

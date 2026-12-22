@@ -129,6 +129,8 @@ declare namespace cad {
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
     decompile(opts?: { include_hidden?: boolean }): { snapshot_version: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string };
+    /** Stream active layout directly to a DrawingSpec JSON file inside workspace (bypasses JS heap limits). */
+    exportSpec(outPath: string, opts?: { include_hidden?: boolean }): { ok: boolean; path: string; snapshot_version: string; layout: string; units: string; layer_count: number; block_count: number; block_entity_count: number; entity_count: number; total_entity_count: number; bytes: number; loss_report: object };
     /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
@@ -141,7 +143,7 @@ declare namespace cad {
   }
 
   class Drawing {
-    constructor(opts?: { units?: string });
+    constructor(opts?: { units?: string; base_spec?: string });
     layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
     line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
