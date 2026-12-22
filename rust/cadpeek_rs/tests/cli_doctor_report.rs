@@ -17,7 +17,7 @@ use std::process::{Command, Output, Stdio};
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
 
 /// doctor --json 的顶层键序（以测试内常量为准）：v11.3.1 的 12 个键之后是 5 个运行时键
-const DOCTOR_KEYS: [&str; 17] = [
+const DOCTOR_KEYS: [&str; 18] = [
     "ok",
     "version",
     "build_id",
@@ -35,6 +35,7 @@ const DOCTOR_KEYS: [&str; 17] = [
     "xref_policy",
     "mcp",
     "ablation",
+    "fonts",
 ];
 
 /// engines 的键序：v11.3.1 的 10 个键之后是 parser_git_rev 与 font_raster
@@ -54,7 +55,7 @@ const ENGINE_KEYS: [&str; 12] = [
 ];
 
 /// 文本输出逐行的标签（以测试内常量为准）：v11.3.1 的 7 行之后依次为 6 行运行时信息，最后仍是 CJK Font 行
-const TEXT_LABELS: [&str; 14] = [
+const TEXT_LABELS: [&str; 17] = [
     "cadpeek-rs ",
     "Runtime     : ",
     "Allocator   : ",
@@ -69,6 +70,9 @@ const TEXT_LABELS: [&str; 14] = [
     "Identity    : ",
     "Ablation    : ",
     "CJK Font    : ",
+    "SHX dirs    : ",
+    "TTF font    : ",
+    "Font setup  : ",
 ];
 
 /// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_XREF_ROOT / CADPEEK_DOC_CACHE_MB），

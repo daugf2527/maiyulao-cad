@@ -591,14 +591,30 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
 }
 
 fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
+    select_font_source_traced(font_path).map(|(source, _)| source)
+}
+
+/// Same selection as [`select_font_source`], also returning where the chosen font came from:
+/// `explicit`, `env:MAIYULAO_CAD_FONT`, `env:CADPEEK_CJK_FONT`, `system`, `scanned`,
+/// `embedded` or `latin-fallback`.
+fn select_font_source_traced(
+    font_path: Option<&str>,
+) -> Option<(FontSource, &'static str)> {
     let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
-    let mut candidates: Vec<String> = Vec::with_capacity(28);
+    let mut candidates: Vec<(String, &'static str)> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
-            candidates.push(p.to_string());
+            candidates.push((p.to_string(), "explicit"));
         }
     }
-    candidates.extend(cfg.font_paths.iter().cloned());
+    for (p, key) in cfg.font_paths.iter().zip(cfg.font_path_sources.iter()) {
+        let origin = if *key == "MAIYULAO_CAD_FONT" {
+            "env:MAIYULAO_CAD_FONT"
+        } else {
+            "env:CADPEEK_CJK_FONT"
+        };
+        candidates.push((p.clone(), origin));
+    }
     for p in [
         // Linux
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -624,10 +640,13 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
         "/system/fonts/NotoSansSC-Regular.otf",
         "/system/fonts/DroidSansFallback.ttf",
     ] {
-        candidates.push(p.to_string());
+        candidates.push((p.to_string(), "system"));
     }
-    if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
-        return Some(source);
+    if let Some(found) = candidates
+        .into_iter()
+        .find_map(|(p, origin)| FontSource::file(p).map(|s| (s, origin)))
+    {
+        return Some(found);
     }
     select_fallback_font_source(
         &font_scan_roots(&cfg),
@@ -643,12 +662,15 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
 
 /// Fallback once no well-known CJK font path exists: scanned CJK font, embedded CJK font,
 /// well-known Latin font, then any scanned Latin font so Latin text and digits still render.
-fn select_fallback_font_source(roots: &[PathBuf], latin_paths: &[&str]) -> Option<FontSource> {
+fn select_fallback_font_source(
+    roots: &[PathBuf],
+    latin_paths: &[&str],
+) -> Option<(FontSource, &'static str)> {
     let scanned = discover_fonts_in_dirs(roots);
     if let Some(source) =
         scanned.iter().cloned().filter_map(FontSource::file).find(FontSource::covers_cjk)
     {
-        return Some(source);
+        return Some((source, "scanned"));
     }
     #[cfg(feature = "embedded-cjk-font")]
     {
@@ -658,17 +680,40 @@ fn select_fallback_font_source(roots: &[PathBuf], latin_paths: &[&str]) -> Optio
             include_str!(concat!(env!("OUT_DIR"), "/embedded_cjk_font_idx.txt"));
         if !EMBEDDED_CJK_BYTES.is_empty() {
             let idx = EMBEDDED_CJK_IDX_STR.trim().parse::<u32>().unwrap_or(0);
-            return Some(FontSource {
-                embedded: Some(EMBEDDED_CJK_BYTES),
-                index: idx,
-                path: "<embedded-cjk-font>".to_string(),
-            });
+            return Some((
+                FontSource {
+                    embedded: Some(EMBEDDED_CJK_BYTES),
+                    index: idx,
+                    path: "<embedded-cjk-font>".to_string(),
+                },
+                "embedded",
+            ));
         }
     }
     latin_paths
         .iter()
         .find_map(|path| FontSource::file((*path).to_string()))
         .or_else(|| scanned.into_iter().filter_map(FontSource::file).find(|s| s.maps_char('A')))
+        .map(|source| (source, "latin-fallback"))
+}
+
+/// Read-only description of the TTF/OTF/TTC font rendering selects when `--font` is not given.
+#[derive(Debug, Clone)]
+pub struct FontSelectionReport {
+    pub path: String,
+    pub source: &'static str,
+    pub face_index: u32,
+    pub covers_cjk: bool,
+}
+
+pub fn diagnose_font_selection() -> Option<FontSelectionReport> {
+    let (source, origin) = select_font_source_traced(None)?;
+    Some(FontSelectionReport {
+        covers_cjk: source.covers_cjk(),
+        path: source.path.clone(),
+        source: origin,
+        face_index: source.index,
+    })
 }
 
 pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
@@ -4337,7 +4382,7 @@ mod tests {
     }
 
     fn fallback_path(roots: &[PathBuf], latin: &[&str]) -> Option<String> {
-        select_fallback_font_source(roots, latin).map(|s| s.path)
+        select_fallback_font_source(roots, latin).map(|(s, _)| s.path)
     }
 
     #[test]

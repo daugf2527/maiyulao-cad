@@ -773,7 +773,7 @@ enum Commands {
 EXAMPLES:
   maiyulao-cad doctor --json
 JSON OUTPUT:
-  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation }")]
+  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation, fonts }")]
     Doctor {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -2055,9 +2055,90 @@ fn build_doctor_json() -> Value {
     });
     if let Value::Object(map) = &mut obj {
         map.extend(_rust_core::runtime_report::doctor_runtime_fields(measure_cache::enabled()));
+        // Appended last so every existing key keeps its position.
+        map.insert("fonts".to_string(), build_doctor_fonts_json());
     }
     obj
 }
+
+/// Read-only font diagnostics for `doctor` (#133): SHX search directories and the TTF font
+/// rendering selects without `--font`. Nothing is created, downloaded or written.
+fn build_doctor_fonts_json() -> Value {
+    let (shx_env, dirs) = _rust_core::shx_font::shx_search_dir_report();
+    let search_dirs: Vec<Value> = dirs
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "path": d.path.to_string_lossy(),
+                "source": d.source,
+                "exists": d.exists,
+                "shx_files": d.shx_files,
+            })
+        })
+        .collect();
+    let shx_found: usize = dirs.iter().map(|d| d.shx_files.len()).sum();
+    let ttf = match _rust_core::render::diagnose_font_selection() {
+        Some(f) => serde_json::json!({
+            "path": f.path,
+            "source": f.source,
+            "face_index": f.face_index,
+            "covers_cjk": f.covers_cjk,
+        }),
+        None => Value::Null,
+    };
+    serde_json::json!({
+        "shx": {
+            "env_var": "CADPEEK_SHX_DIR",
+            "env_value": shx_env,
+            "search_dirs": search_dirs,
+            "shx_files_found": shx_found,
+            "drawing_dir_note": "Some commands also look for .shx files in the drawing directory and its fonts/ and shx/ subdirectories; doctor does not list those per-drawing directories",
+        },
+        "ttf": ttf,
+        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set CADPEEK_SHX_DIR. For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
+    })
+}
+
+/// Append the font diagnostic lines to the `doctor` text report.
+fn print_doctor_font_lines(obj: &Value) {
+    fn text(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
+    }
+    let fonts = &obj["fonts"];
+    let shx = &fonts["shx"];
+    let dirs: Vec<String> = shx["search_dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let files: Vec<&str> = d["shx_files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let state = if d["exists"].as_bool() == Some(true) {
+                if files.is_empty() { "exists, no .shx".to_string() } else { format!("exists, .shx: {}", files.join(", ")) }
+            } else {
+                "missing".to_string()
+            };
+            format!("{} [{}, {}]", text(&d["path"]), text(&d["source"]), state)
+        })
+        .collect();
+    println!(
+        "SHX dirs    : CADPEEK_SHX_DIR={}; {}",
+        shx["env_value"].as_str().unwrap_or("(not set)"),
+        dirs.join("; ")
+    );
+    let ttf = &fonts["ttf"];
+    if ttf.is_object() {
+        println!(
+            "TTF font    : {} (source {}, CJK {})",
+            text(&ttf["path"]),
+            text(&ttf["source"]),
+            if ttf["covers_cjk"].as_bool() == Some(true) { "covered" } else { "not covered" }
+        );
+    } else {
+        println!("TTF font    : none found");
+    }
+    println!("Font setup  : {}", text(&fonts["setup_hint"]));
+}
+
 
 fn execute_batch_cmd(
     input_dir: &str,
@@ -2687,6 +2768,7 @@ fn run() -> Result<(), CadError> {
                     on_off(&obj["ablation"]["verify_content"])
                 );
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
+                print_doctor_font_lines(&obj);
             }
         }
         Commands::Inspect(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
