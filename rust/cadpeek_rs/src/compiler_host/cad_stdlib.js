@@ -798,6 +798,19 @@ class Drawing {
     this._streamed = true;
     return sess.save(outPath, opts || {});
   }
+
+  close() {
+    if (this._session) {
+      const s = this._session;
+      this._session = null;
+      return s.close();
+    }
+    return { ok: true, closed: false };
+  }
+
+  dispose() {
+    return this.close();
+  }
 }
 
 function __normalizeTarget(item) {

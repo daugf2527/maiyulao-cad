@@ -228,6 +228,10 @@ impl Runtime {
         }
 
         self.frames.len().hash(&mut h);
+        for f in &self.frames {
+            f.function.hash(&mut h);
+            f.pc.hash(&mut h);
+        }
         self.log_bytes.hash(&mut h);
         self.async_actions.len().hash(&mut h);
         self.inflight_async.len().hash(&mut h);
