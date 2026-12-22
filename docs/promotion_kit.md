@@ -23,7 +23,7 @@
 > **极速体验**：
 > ```bash
 > # Linux / macOS / Android（国内镜像加速）
-> GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+> curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | GH_PROXY=https://gh-proxy.com sh
 >
 > # Windows PowerShell
 > irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
