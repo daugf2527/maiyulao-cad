@@ -13,10 +13,19 @@ try {
 } catch {}
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v11.7.0"
+$FallbackVersion = "v12.0.0"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v12.0.0" = @{
+        "maiyulao-cad-v12.0.0-android-aarch64.tar.gz" = "75eb1cbca061aa867fdb29ec36f1e7f1dff69bfa7b4755edb5cbf9c0d45ab361"
+        "maiyulao-cad-v12.0.0-darwin-arm64.tar.gz" = "b9d894686cbf13bd963af7b6fdcf6927e8a7ac4536ed5d5305ba9bb58af207e6"
+        "maiyulao-cad-v12.0.0-darwin-x86_64.tar.gz" = "f962e6f1eaffb89c646714af1da2acfe19b2825ce54aa5a0d85c4c52c6a1513a"
+        "maiyulao-cad-v12.0.0-linux-aarch64.tar.gz" = "928885c0bb04f78ce3714c295e3d36d84251e7b1f7d04578a7fd94d90f2c90dd"
+        "maiyulao-cad-v12.0.0-linux-x86_64.tar.gz" = "486a1187429b89cfddefd849efade6fdc928f84421be8a9dad12b489ba263da2"
+        "maiyulao-cad-v12.0.0-windows-x86_64.zip" = "79f54ec51bd602f2ac6b1a3a634ffe06c2aca63a0891a2bb3e23d4cb4fc1b109"
+        "maiyulao-cad-v12.0.0-windows-x86_64-win7.zip" = "87e5d7cdce5f097177698e74a383ac6e1645ff71db1cb5bc08884922320bd24f"
+    }
     "v11.7.0" = @{
         "maiyulao-cad-v11.7.0-android-aarch64.tar.gz" = "829bd365b9b372d8b3d79b2251717f7f16cc54ff5f4005455aec100ef76a1793"
         "maiyulao-cad-v11.7.0-darwin-arm64.tar.gz" = "be66298cd6f9469b332faea8d41121a730c732e09605f804ae0b06ba490c98d9"
