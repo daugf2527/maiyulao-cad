@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 pub(super) const MAX_EMITTED_LAYERS: usize = 1024;
 pub(super) const MAX_EMITTED_BLOCKS: usize = 1024;
-pub(super) const MAX_EMITTED_ENTITIES: usize = 50_000;
+pub(super) const MAX_EMITTED_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 pub(super) const MIN_WRITER_SCALE: f64 = 1e-12;
 
 /// Options controlling how much payload `decompile_document_with_opts` returns into JS heap.

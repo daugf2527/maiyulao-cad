@@ -32,6 +32,10 @@ pub use dependencies::dependencies;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::edit;
 
+/// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
+/// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
+pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
+
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create(&read_spec(input)?, out)
 }
