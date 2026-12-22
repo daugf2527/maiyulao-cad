@@ -179,7 +179,10 @@ impl<'a> DocViewContext<'a> {
         for fz in &vp_frozen {
             vp_layer_states
                 .entry(fz.clone())
-                .and_modify(|ls| ls.visible = false)
+                .and_modify(|ls| {
+                    ls.visible = false;
+                    ls.frozen = true;
+                })
                 .or_insert(LayerState {
                     visible: false,
                     frozen: true,
