@@ -6,10 +6,8 @@
 
 use acadrust::entities::ExtendedEntityData;
 use acadrust::EntityType;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 // ===========================================================================
 // 1. Custom Proxy DXF Group-Code Geometry Decoder (TCH_* / TDb*)
@@ -387,14 +385,32 @@ fn map_gdt_char_symbol(ch: char) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Next GDT font span `{\Fgdt;...}` (or `{\fgdt;...}`) at or after byte `from`:
+/// `(span start, span end, inner text)`. Zero-regex lexer (#279).
+fn next_gdt_span(raw: &str, from: usize) -> Option<(usize, usize, &str)> {
+    let mut search = from;
+    loop {
+        let start = search + raw.get(search..)?.find("{\\")?;
+        let rest = raw.get(start + 2..)?;
+        if let Some(body) = rest.strip_prefix("Fgdt;").or_else(|| rest.strip_prefix("fgdt;")) {
+            // `[^}]*` up to the first `}`; with no `}` left, no later span can close either.
+            let close = body.find('}')?;
+            let inner_start = start + 2 + "Fgdt;".len();
+            return Some((start, inner_start + close + 1, &body[..close]));
+        }
+        search = start + 1;
+    }
+}
+
 fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
-    static GDT_SPAN_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = GDT_SPAN_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
     let mut diameter = false;
     let mut modifier: Option<String> = None;
-    let decoded = if let Some(re) = re {
-        re.replace_all(raw, |caps: &regex::Captures| {
-            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let decoded = {
+        let mut decoded = String::with_capacity(raw.len());
+        let mut last = 0;
+        while let Some((start, end, inner)) = next_gdt_span(raw, last) {
+            decoded.push_str(&raw[last..start]);
+            last = end;
             let mut out = String::new();
             for ch in inner.chars() {
                 match ch {
@@ -427,11 +443,10 @@ fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
                     }
                 }
             }
-            out
-        })
-        .into_owned()
-    } else {
-        raw.to_string()
+            decoded.push_str(&out);
+        }
+        decoded.push_str(&raw[last..]);
+        decoded
     };
 
     if decoded.contains('⌀')
@@ -455,9 +470,6 @@ fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
 
 /// Parse an AutoCAD `TOLERANCE` feature control frame string (`{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB%%vC^J...`).
 pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
-    static GDT_CODE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let gdt_re = GDT_CODE_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
-
     let mut rows: Vec<GdtRow> = Vec::new();
     let normalized = raw.replace("^J", "\n").replace("\\P", "\n");
     for line in normalized.lines() {
@@ -480,11 +492,9 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
 
         let first = parts[0].trim();
         let mut char_hit: Option<(&'static str, &'static str)> = None;
-        if let Some(re) = gdt_re {
-            if let Some(c) = re.captures(first).and_then(|m| m.get(1)) {
-                if let Some(ch) = c.as_str().chars().next() {
-                    char_hit = map_gdt_char_symbol(ch);
-                }
+        if let Some((_, _, inner)) = next_gdt_span(first, 0) {
+            if let Some(ch) = inner.chars().next() {
+                char_hit = map_gdt_char_symbol(ch);
             }
         }
         if char_hit.is_none() {

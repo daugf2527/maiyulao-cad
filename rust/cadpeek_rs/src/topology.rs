@@ -14,14 +14,12 @@ use crate::{
     entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
-use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
-use std::sync::OnceLock;
 
 // ===========================================================================
 // 1. MULTI-FRAME SHEET DETECTION (`frames`)
@@ -309,12 +307,47 @@ pub struct AuditOutcome {
     pub paper_space_breakdown: Option<crate::scene_ir::PaperSpaceMeasureBreakdown>,
 }
 
-fn parse_first_number(s: &str) -> Option<f64> {
-    static NUM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = NUM_RE
-        .get_or_init(|| Regex::new(r"[-+]?\d+(?:\.\d+)?").ok())
-        .as_ref()?;
-    re.find(s)?.as_str().parse::<f64>().ok()
+/// Decimal digit for dimension text: ASCII `0-9` and full-width `０-９`.
+fn is_dim_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('０'..='９').contains(&c)
+}
+
+/// End offset of the run of [`is_dim_digit`] characters starting at `i` (`i` when none).
+fn dim_digits_end(s: &str, i: usize) -> usize {
+    s.get(i..).map_or(i, |rest| {
+        i + rest.chars().take_while(|&c| is_dim_digit(c)).map(char::len_utf8).sum::<usize>()
+    })
+}
+
+/// Leftmost `[-+]?digits(.digits)?` token in `s` (zero-regex lexer, #279).
+fn first_number_token(s: &str) -> Option<&str> {
+    s.char_indices().find_map(|(i, c)| {
+        let digits_at = if matches!(c, '-' | '+') { i + 1 } else { i };
+        let int_end = dim_digits_end(s, digits_at);
+        if int_end == digits_at {
+            return None;
+        }
+        let frac_end = match s.get(int_end..).and_then(|r| r.strip_prefix('.')) {
+            Some(_) if dim_digits_end(s, int_end + 1) > int_end + 1 => dim_digits_end(s, int_end + 1),
+            _ => int_end,
+        };
+        s.get(i..frac_end)
+    })
+}
+
+/// First signed decimal number in a dimension text (`"R12.5"` -> 12.5); `None` when the
+/// first number token does not parse (full-width digits).
+pub(crate) fn parse_first_number(s: &str) -> Option<f64> {
+    first_number_token(s)?.parse::<f64>().ok()
+}
+
+/// `digits ~ digits` range such as `10～15` (zero-regex lexer, #279).
+fn has_numeric_range(s: &str) -> bool {
+    s.char_indices().any(|(i, c)| {
+        matches!(c, '~' | '～')
+            && s[..i].trim_end().chars().next_back().is_some_and(is_dim_digit)
+            && s[i + c.len_utf8()..].trim_start().chars().next().is_some_and(is_dim_digit)
+    })
 }
 
 fn parse_claimed_area_m2(s: &str) -> Option<f64> {
@@ -349,15 +382,11 @@ fn is_symbolic_formula_dim(s: &str) -> bool {
 }
 
 fn is_descriptive_or_range_dim(s: &str) -> bool {
-    static RANGE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let range_re = RANGE_RE
-        .get_or_init(|| Regex::new(r"\d+(?:\.\d+)?\s*[~～]\s*\d+(?:\.\d+)?").ok())
-        .as_ref();
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if range_re.is_some_and(|r| r.is_match(trimmed)) || is_symbolic_formula_dim(trimmed) {
+    if has_numeric_range(trimmed) || is_symbolic_formula_dim(trimmed) {
         return true;
     }
     // Structural prose detector: remove digits, common engineering unit/symbol tokens and punctuation;

@@ -29,7 +29,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ===========================================================================
@@ -1075,10 +1074,6 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    static NUM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let num_re = NUM_RE
-        .get_or_init(|| Regex::new(r"[-+]?\d+(?:\.\d+)?").ok())
-        .as_ref()?;
     let std_scales = [
         0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
         1000.0,
@@ -1092,7 +1087,7 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        let Some(cap) = num_re.find(&d.shown).and_then(|mm| mm.as_str().parse::<f64>().ok()) else {
+        let Some(cap) = crate::topology::parse_first_number(&d.shown) else {
             continue;
         };
         if !cap.is_finite() || cap <= 0.0 {

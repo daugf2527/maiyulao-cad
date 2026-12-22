@@ -18,7 +18,6 @@ use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 use crate::lazy_font::LazyFont as Font;
 use rayon::prelude::*;
-use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
@@ -30,6 +29,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::{Color as SkColor, Pixmap};
+
+mod wkt_lex;
 
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
@@ -317,44 +318,19 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
 
     // 2. WKT1 (`PROJCS`/`GEOGCS`) and WKT2 (`PROJCRS`/`GEOGCRS`) CRS Name fallback
     if crs_name.is_none() {
-        static WKT_NAME_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) = WKT_NAME_RE
-            .get_or_init(|| Regex::new(r#"(?i)(?:PROJCRS|PROJCS|GEOGCRS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
-        {
-            crs_name = re
-                .captures(trimmed)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().trim().to_string())
-                .filter(|s| !s.is_empty());
-        }
+        crs_name = wkt_lex::crs_name(trimmed)
+            .map(|name| name.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     // WKT1 outer AUTHORITY["EPSG","xxxx"] and WKT2 ID["EPSG",xxxx] (last match is top-level CRS authority)
     if epsg.is_none() {
-        static WKT_AUTH_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) = WKT_AUTH_RE.get_or_init(|| {
-            Regex::new(r#"(?i)(?:AUTHORITY|ID)\s*\[\s*"EPSG"\s*,\s*"?([0-9]{4,5})"?\s*\]"#).ok()
-        }) {
-            for cap in re.captures_iter(trimmed) {
-                if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    epsg = Some(code);
-                }
-            }
-        }
+        epsg = wkt_lex::last_epsg_authority(trimmed);
     }
 
     // Generic EPSG[^0-9]*([0-9]{4,5}) (bounded <=16 non-digit chars so MapGuide <Namespace>EPSG Code</Namespace> never bleeds into Datum/Ellipsoid)
     if epsg.is_none() {
-        static GENERIC_EPSG_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) =
-            GENERIC_EPSG_RE.get_or_init(|| Regex::new(r"(?i)EPSG[^0-9A-Za-z<]{0,16}([0-9]{4,5})").ok())
-        {
-            if let Some(cap) = re.captures(trimmed) {
-                if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    epsg = Some(code);
-                }
-            }
-        }
+        epsg = wkt_lex::generic_epsg(trimmed);
     }
 
     // 3. Bare CS-Map / short CRS identifier (common in R2007/R2009 GEODATA v1 group code 301)
