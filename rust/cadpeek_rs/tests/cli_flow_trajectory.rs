@@ -6,9 +6,10 @@
 use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::hermetic_cmd;
 
 const IDENTITY_SUMMARY_FIELDS: [&str; 12] = [
     "verb",
@@ -24,17 +25,6 @@ const IDENTITY_SUMMARY_FIELDS: [&str; 12] = [
     "identity_us",
     "total_us",
 ];
-
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
 
 fn temp_ws() -> tempfile::TempDir {
     let tmp = match tempfile::TempDir::new() {

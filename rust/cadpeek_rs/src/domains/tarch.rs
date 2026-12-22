@@ -485,13 +485,13 @@ fn find_annotation_scale(raw: &[u8], position_start: i64) -> Option<f64> {
     None
 }
 
-fn decode_text_height(
+fn decode_text_height_with_source(
     raw: &[u8],
     class_name: &str,
     entity_mode: Option<u8>,
     point: crate::domains::tarch_binary::TchPoint,
     stream_start: Option<i64>,
-) -> Option<f64> {
+) -> Option<(f64, Option<f64>, Option<&'static str>)> {
     let up = class_name.to_ascii_uppercase();
     if !(up == "TCH_TEXT" || up == "TCH_MTEXT") {
         return None;
@@ -510,14 +510,43 @@ fn decode_text_height(
     // while model/block-owned entities (2/0) use the drawing annotation scale; the
     // common omitted default for these T8 objects is 1:100. Keep paper entities at
     // scale 1 so paper-space sheet text is not inflated by the model annotation scale.
+    if let Some(scale) = find_annotation_scale(raw, point.start_bit) {
+        let height = scaled * scale;
+        return (height.is_finite() && height > 0.0 && height < 1.0e7)
+            .then_some((height, Some(scale), Some("inline_scale")));
+    }
     let default_scale = match entity_mode {
         Some(1) => 1.0,
         Some(0) | Some(2) => 100.0,
         _ => 1.0,
     };
-    let scale = find_annotation_scale(raw, point.start_bit).unwrap_or(default_scale);
-    let height = scaled * scale;
-    (height.is_finite() && height > 0.0 && height < 1.0e7).then_some(height)
+    // When no inline annotation scale is stored and the raw height already exceeds
+    // 50 paper units (strictly above physical sheet text heights in mm, inches, or
+    // metres), the value is already in model units and must not be multiplied again
+    // by the omitted default scale.
+    if default_scale > 1.0 && scaled > 50.0 {
+        return Some((scaled, Some(1.0), Some("model_height")));
+    }
+    let height = scaled * default_scale;
+    let source = if default_scale > 1.0 {
+        Some("default_scale")
+    } else {
+        None
+    };
+    (height.is_finite() && height > 0.0 && height < 1.0e7)
+        .then_some((height, Some(default_scale), source))
+}
+
+#[cfg(test)]
+fn decode_text_height(
+    raw: &[u8],
+    class_name: &str,
+    entity_mode: Option<u8>,
+    point: crate::domains::tarch_binary::TchPoint,
+    stream_start: Option<i64>,
+) -> Option<f64> {
+    decode_text_height_with_source(raw, class_name, entity_mode, point, stream_start)
+        .map(|(h, _, _)| h)
 }
 
 /// Decode the deterministic portions of a raw binary Tianzheng object: its string
@@ -765,7 +794,7 @@ pub fn decode_binary_tarch_fields(
     } else {
         choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
     };
-    let raw_ml_height = || {
+    let raw_ml_height = || -> Option<(f64, Option<f64>, Option<&'static str>)> {
         // Raw-family multileader: the stored height is the paper height in
         // millimetres, so unlike the compressed-triple family — whose field is
         // already in final drawing units — it must be scaled by the drawing's
@@ -782,15 +811,20 @@ pub fn decode_binary_tarch_fields(
             1.0
         };
         let h = paper * scale;
-        (h.is_finite() && h > 0.0 && h < 1.0e7).then_some(h)
+        (h.is_finite() && h > 0.0 && h < 1.0e7).then_some((h, Some(scale), Some("dim_scale")))
     };
-    let height = if raw_ml_point.is_some() {
-        raw_ml_height()
+    let (height, text_object_scale, text_object_scale_source) = if raw_ml_point.is_some() {
+        match raw_ml_height() {
+            Some((h, sc, src)) => (Some(h), sc, src),
+            None => (None, None, None),
+        }
+    } else if let Some((h, sc, src)) = points
+        .first()
+        .and_then(|p| decode_text_height_with_source(raw, dxf_name, entity_mode, *p, stream_start))
+    {
+        (Some(h), sc, src)
     } else {
-        points
-            .first()
-            .and_then(|p| decode_text_height(raw, dxf_name, entity_mode, *p, stream_start))
-            .or_else(|| raw_elevation_point.and_then(|p| p.height_after))
+        (raw_elevation_point.and_then(|p| p.height_after), None, None)
     };
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
@@ -1124,8 +1158,8 @@ pub fn decode_binary_tarch_fields(
         dimline_offset: None,
         measurements: Vec::new(),
         measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
+        object_scale: text_object_scale,
+        object_scale_source: text_object_scale_source.map(str::to_string),
         dimline_offset_unavailable_reason: None,
         dimension_run_unavailable_reason: None,
     })
@@ -1965,6 +1999,30 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn test_decode_text_height_does_not_rescale_model_unit_height() {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        let point_start = raw.bits as i64;
+        raw.bit_double(202180.0);
+        raw.bit_double(142037.0);
+        raw.bit_double(0.0);
+        let point_end = raw.bits as i64;
+        raw.bit_double(704.0);
+        let point = crate::domains::tarch_binary::TchPoint {
+            x: 202180.0,
+            y: 142037.0,
+            z: 0.0,
+            start_bit: point_start,
+            end_bit: point_end,
+            order: "xyz",
+        };
+        assert_eq!(
+            decode_text_height_with_source(&raw.bytes, "TCH_TEXT", Some(2), point, None),
+            Some((704.0, Some(1.0), Some("model_height")))
+        );
     }
 
     fn raw_double(out: &mut TestBitWriter, value: f64) {

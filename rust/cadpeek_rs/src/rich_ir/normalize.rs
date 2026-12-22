@@ -1187,6 +1187,7 @@ struct RichBuildCtx<'a> {
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
+    is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
@@ -1937,6 +1938,53 @@ impl<'a> RichBuildCtx<'a> {
         true
     }
 
+    /// Resolve world text height for decoded custom annotations using the decoder's
+    /// explicit `object_scale` + `object_scale_source` (zero hardcoded scale divisors).
+    fn resolve_custom_text_height_world(
+        &self,
+        base_h: f64,
+        object_scale: Option<f64>,
+        object_scale_source: Option<&str>,
+        scale_est: f64,
+        clip_id: Option<u32>,
+    ) -> f64 {
+        let applied = object_scale.filter(|s| s.is_finite() && *s > 0.0);
+        if self.is_paper_space && self.in_xref && clip_id.is_none() {
+            if object_scale_source == Some("default_scale") {
+                if let Some(s) = applied.filter(|&s| s > 1.0) {
+                    return (base_h / s) * scale_est;
+                }
+            }
+        } else if self.is_paper_space
+            && !self.in_xref
+            && clip_id.is_some()
+            && object_scale_source == Some("dim_scale")
+        {
+            if let Some(s) = applied {
+                return base_h / s;
+            }
+        }
+        base_h * scale_est
+    }
+
+    /// Resolve label height for decoded dimension chains. When `label_height` is
+    /// absent (unresolved object scale), reuse the standard 3.0 mm paper height
+    /// directly in Paper Space viewports (matching `DIMENSION2_LABEL_PAPER_HEIGHT_MM`),
+    /// or scale by `max($DIMSCALE, 1)` in Model Space.
+    fn resolve_custom_dim_label_height_world(
+        &self,
+        label_height: Option<f64>,
+        scale_est: f64,
+        clip_id: Option<u32>,
+    ) -> f64 {
+        const FALLBACK_PAPER_HEIGHT_MM: f64 = 3.0;
+        match label_height {
+            Some(h) => h * scale_est,
+            None if self.is_paper_space && clip_id.is_some() => FALLBACK_PAPER_HEIGHT_MM,
+            None => FALLBACK_PAPER_HEIGHT_MM * self.doc.header.dim_scale.max(1.0) * scale_est,
+        }
+    }
+
     fn emit_tarch_dxf_fallback(
         &mut self,
         e: &EntityType,
@@ -1966,7 +2014,13 @@ impl<'a> RichBuildCtx<'a> {
             // Multi-line callouts (T20 multileader joins payload lines with '\n'):
             // the glyph drawing loop is single-line only, so emit one positioned
             // text per line stacked downward at 1.5x the text height.
-            let height_world = base_h * mat.scale_est();
+            let height_world = self.resolve_custom_text_height_world(
+                base_h,
+                dec.object_scale,
+                dec.object_scale_source.as_deref(),
+                mat.scale_est(),
+                clip_id,
+            );
             let line_step = height_world * 1.5;
             let lines: Vec<&str> = text.split('\n').collect();
             let non_empty = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
@@ -2068,8 +2122,11 @@ impl<'a> RichBuildCtx<'a> {
                 // Decoded label height when present; otherwise a fixed 3.0 paper-unit
                 // height x max($DIMSCALE, 1), the fixed fallback for decoded dimension
                 // runs. Unlike TOLERANCE it is not derived from $DIMTXT/$INSUNITS.
-                let height_world =
-                    chain.label_height.unwrap_or(3.0 * self.doc.header.dim_scale.max(1.0)) * mat.scale_est();
+                let height_world = self.resolve_custom_dim_label_height_world(
+                    chain.label_height,
+                    mat.scale_est(),
+                    clip_id,
+                );
                 let dir = dec.direction_rad.unwrap_or(0.0);
                 for (mid, content) in &chain.labels {
                     let (wx, wy) = mat.apply(mid[0], mid[1]);
@@ -5057,6 +5114,7 @@ fn normalize_layout<'a>(
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
+        is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
         layout_font,
         global_lt_scale,

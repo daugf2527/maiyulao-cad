@@ -2376,20 +2376,14 @@ pub(crate) fn extract_title_block_rs(
     extract_title_block_rs_with_aliases(texts, grid_tables, bbox, None)
 }
 
-pub(crate) fn extract_title_block_rs_with_aliases(
-    texts: &[TextItem],
-    grid_tables: &[GridTableItem],
-    bbox: Option<&BBoxDict>,
+fn select_best_titleblock_grid<'a>(
+    grid_tables: &'a [GridTableItem],
+    bb: &BBoxDict,
+    ablated: bool,
     aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
-) -> Option<TitleBlockInfo> {
-    let bb = bbox?;
-    let ablated = crate::cad_protocol::tb_ablated();
+) -> Option<&'a GridTableItem> {
     let grid_label_lookup =
         |s: &str| crate::cad_protocol::exact_grid_tb_label_with_aliases(s, aliases);
-    let canon_label_lookup =
-        |s: &str| crate::cad_protocol::exact_tb_label_with_aliases(s, aliases);
-    // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
-    //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
     let mut best_score = 0usize;
     for gt in grid_tables {
@@ -2435,8 +2429,7 @@ pub(crate) fn extract_title_block_rs_with_aliases(
                     }
                 }
             }
-            let is_br =
-                cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
+            let is_br = cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
             let compact = gw <= bb.width * 0.65 && gh <= bb.height * 0.45;
             if non_empty >= 4 && ((is_br && compact) || bnf_hits >= 1 || covers_most_of_bbox) {
                 bnf_hits * 40 + if is_br { 30 } else { 0 } + non_empty.min(25)
@@ -2449,6 +2442,22 @@ pub(crate) fn extract_title_block_rs_with_aliases(
             best_gt = Some(gt);
         }
     }
+    best_gt
+}
+
+pub(crate) fn extract_title_block_rs_with_aliases(
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    bbox: Option<&BBoxDict>,
+    aliases: Option<&crate::cad_protocol::TitleBlockAliasMap>,
+) -> Option<TitleBlockInfo> {
+    let bb = bbox?;
+    let ablated = crate::cad_protocol::tb_ablated();
+    let grid_label_lookup =
+        |s: &str| crate::cad_protocol::exact_grid_tb_label_with_aliases(s, aliases);
+    let canon_label_lookup =
+        |s: &str| crate::cad_protocol::exact_tb_label_with_aliases(s, aliases);
+    let best_gt = select_best_titleblock_grid(grid_tables, bb, ablated, aliases);
 
     let use_grid_lookup = best_gt.is_some();
     let exact_key_label = |raw: &str| {

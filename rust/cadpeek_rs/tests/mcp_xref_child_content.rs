@@ -12,12 +12,13 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, path_str};
 
 /// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：实测最慢一次 tools/call 约 0.02 s
 /// （cad_measure，debug 构建），60 s >= 15x
@@ -25,27 +26,11 @@ const LIVENESS: Duration = Duration::from_secs(60);
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
 /// 测试临时目录：根部放一个空的 .git 目录，作为上下文文件向上查找的边界
 fn hermetic_tempdir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
     dir
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 /// 最后约 2000 字节（按字符边界截取）

@@ -865,7 +865,24 @@ impl<'a> BuildCtx<'a> {
                 if !txt.trim().is_empty() {
                     if let Some(base_h) = dec.height.filter(|v| v.is_finite() && *v > 0.0) {
                         let (wx, wy) = leaf.mat.apply(center[0], center[1]);
-                        let h = base_h * leaf.mat.scale_est().max(1e-9);
+                        let scale_est = leaf.mat.scale_est().max(1e-9);
+                        let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
+                        let applied = dec.object_scale.filter(|s| s.is_finite() && *s > 0.0);
+                        let h = if is_paper
+                            && !leaf.block_path.is_empty()
+                            && dec.object_scale_source.as_deref() == Some("default_scale")
+                        {
+                            applied
+                                .filter(|&s| s > 1.0)
+                                .map_or(base_h * scale_est, |s| (base_h / s) * scale_est)
+                        } else if is_paper
+                            && leaf.block_path.is_empty()
+                            && dec.object_scale_source.as_deref() == Some("dim_scale")
+                        {
+                            applied.map_or(base_h * scale_est, |s| base_h / s)
+                        } else {
+                            base_h * scale_est
+                        };
                         // Multi-line callouts stay a single scene row — splitting them would break
                         // inspect/query pagination parity and handle-based source lookups.
                         let lines: Vec<&str> = txt.split('\n').collect();

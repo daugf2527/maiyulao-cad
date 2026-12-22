@@ -21,7 +21,7 @@ use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
 use _rust_core::native_enablers_bridge::{
-    self, AuditComplianceMetrics, AuditNativeOpts, InspectNativeEnrichments, InspectNativeOpts,
+    self, AuditNativeOpts, InspectNativeEnrichments, InspectNativeOpts,
 };
 use _rust_core::project_audit::{self, ProjectAuditOptions};
 use _rust_core::rule_pack_ctx;
@@ -46,9 +46,9 @@ use _rust_core::scene_ir::{
 };
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::response_envelope::{
-    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
+    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts,
     BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, InspectBody, InspectCliEnvelope,
-    InspectFormatOpts, MeasureFacesExtra, MultiLayoutAuditBody, QueryPageBody, RenderLabelsExtra,
+    InspectFormatOpts, MeasureFacesExtra, QueryPageBody, RenderLabelsExtra,
     ResponseEnvelope, TypedAgentEnvelope,
 };
 use _rust_core::{
@@ -403,13 +403,10 @@ struct InspectArgs {
 }
 
 #[derive(Args)]
-struct PdfArgs {
+struct RenderCommonArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Output PDF path (or output directory when --split-frames is set)
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
+    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
     #[arg(long, default_value = "auto")]
     layout: String,
     /// Disable automatic UCS rotation normalization
@@ -418,12 +415,24 @@ struct PdfArgs {
     /// Color theme: color | dark | bw
     #[arg(long, default_value = "color")]
     theme: String,
-    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-    #[arg(long, allow_hyphen_values = true)]
-    bbox: Option<String>,
     /// Optional AutoCAD .ctb plot-style file
     #[arg(long)]
     ctb: Option<String>,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PdfArgs {
+    #[command(flatten)]
+    common: RenderCommonArgs,
+    /// Output PDF path (or output directory when --split-frames is set)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -433,15 +442,12 @@ struct PdfArgs {
     /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
     #[arg(long)]
     split_frames: bool,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct SvgArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output SVG file path
     #[arg(short = 'o', long = "out")]
     out: String,
@@ -451,24 +457,9 @@ struct SvgArgs {
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output viewport edge in SVG pixels (8..4096)
     #[arg(long, default_value_t = 1600)]
     max_px: u32,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
@@ -568,8 +559,8 @@ struct RenderArgs {
     /// JSON object mapping CAD layers to named STB styles (PDF plot only)
     #[arg(long,requires_all=["plot","ctb"])]
     stb_layers: Option<String>,
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Highlight a native entity or viewport path by source_ref in an isolated PNG
     #[arg(long, conflicts_with_all = ["preview","tiles","split_frames","export_cad_dir","grid","ctb","layer","bbox","norm","labels_json"])]
     source: Option<String>,
@@ -582,9 +573,6 @@ struct RenderArgs {
     /// Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)
     #[arg(long)]
     chord_tol: Option<f64>,
-    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
-    #[arg(long, default_value = "auto")]
-    layout: String,
     /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
     #[arg(long, allow_hyphen_values = true)]
     bbox: Option<String>,
@@ -594,21 +582,12 @@ struct RenderArgs {
     /// Optional layer filter
     #[arg(long)]
     layer: Vec<String>,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -662,15 +641,12 @@ struct RenderArgs {
     /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
     #[arg(long)]
     save_context: bool,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct CropArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output JPEG path (or output directory when --split-frames is set)
     #[arg(short = 'o', long = "out")]
     out: String,
@@ -680,24 +656,12 @@ struct CropArgs {
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
@@ -713,27 +677,15 @@ struct CropArgs {
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
     #[arg(long)]
     labels_json: Option<String>,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 struct TileArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
+    #[command(flatten)]
+    common: RenderCommonArgs,
     /// Output directory for tile pyramid, tilemap.json & index.html
     #[arg(short = 'o', long = "out")]
     out: String,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Minimum zoom level (inclusive)
     #[arg(long, default_value_t = 0)]
     min_zoom: u32,
@@ -752,18 +704,12 @@ struct TileArgs {
     /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Optional explicit TTF/TTC/OTF CJK font file path
     #[arg(long)]
     font: Option<String>,
     /// Directory containing AutoCAD .shx fonts
     #[arg(long)]
     shx_dir: Option<String>,
-    /// Output machine-readable JSON summary
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -773,7 +719,7 @@ enum Commands {
 EXAMPLES:
   maiyulao-cad doctor --json
 JSON OUTPUT:
-  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation }")]
+  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation, fonts }")]
     Doctor {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -1892,12 +1838,7 @@ fn print_finalized_query_value(
 
 struct QueryStreamOpts<'a> {
     axes: Option<(&'a str, bool)>,
-    file: &'a str,
-    layout: &'a str,
-    auto_rotate: bool,
-    source_file: Option<&'a Path>,
-    pack: &'a cad_plugin_api::RulePack,
-    save_context: bool,
+    finalize: QueryFinalizeOpts<'a>,
     expected: Option<&'a str>,
 }
 
@@ -1907,25 +1848,17 @@ fn print_query_entities_page<Row: serde::Serialize + _rust_core::domains::HasAxi
     opts: QueryStreamOpts<'_>,
 ) -> Result<(), String> {
     let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
     let (_, envelope) = command_dispatch::finalize_query_context_and_enrich(
         &res.missing_shx_fonts,
-        &QueryFinalizeOpts {
-            file: opts.file,
-            layout: opts.layout,
-            auto_rotate: opts.auto_rotate,
-            instances: false,
-            source_file: opts.source_file,
-            pack: opts.pack,
-            save_context: opts.save_context,
-        },
+        &QueryFinalizeOpts { instances: false, ..opts.finalize },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
         let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.file,
+            opts.finalize.file,
             ax_layout,
             ax_rotate,
-            Some(opts.pack),
+            Some(opts.finalize.pack),
         )?;
         let annotated = locate_items_with_grid(res.entities.as_slice(), &grid);
         let body =
@@ -1946,25 +1879,17 @@ fn print_block_instances_page<Row: serde::Serialize + _rust_core::domains::HasAx
     opts: QueryStreamOpts<'_>,
 ) -> Result<(), String> {
     let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.file), opts.expected)?;
+        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
     let (dyn_blocks, envelope) = command_dispatch::finalize_query_context_and_enrich(
         &[],
-        &QueryFinalizeOpts {
-            file: opts.file,
-            layout: opts.layout,
-            auto_rotate: opts.auto_rotate,
-            instances: true,
-            source_file: opts.source_file,
-            pack: opts.pack,
-            save_context: opts.save_context,
-        },
+        &QueryFinalizeOpts { instances: true, ..opts.finalize },
     )?;
     if let Some((ax_layout, ax_rotate)) = opts.axes {
         let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.file,
+            opts.finalize.file,
             ax_layout,
             ax_rotate,
-            Some(opts.pack),
+            Some(opts.finalize.pack),
         )?;
         let annotated = locate_items_with_grid(res.instances.as_slice(), &grid);
         let body = BlockInstancesPageBody::from_instances_result_mapped(
@@ -2055,9 +1980,90 @@ fn build_doctor_json() -> Value {
     });
     if let Value::Object(map) = &mut obj {
         map.extend(_rust_core::runtime_report::doctor_runtime_fields(measure_cache::enabled()));
+        // Appended last so every existing key keeps its position.
+        map.insert("fonts".to_string(), build_doctor_fonts_json());
     }
     obj
 }
+
+/// Read-only font diagnostics for `doctor` (#133): SHX search directories and the TTF font
+/// rendering selects without `--font`. Nothing is created, downloaded or written.
+fn build_doctor_fonts_json() -> Value {
+    let (shx_env, dirs) = _rust_core::shx_font::shx_search_dir_report();
+    let search_dirs: Vec<Value> = dirs
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "path": d.path.to_string_lossy(),
+                "source": d.source,
+                "exists": d.exists,
+                "shx_files": d.shx_files,
+            })
+        })
+        .collect();
+    let shx_found: usize = dirs.iter().map(|d| d.shx_files.len()).sum();
+    let ttf = match _rust_core::render::diagnose_font_selection() {
+        Some(f) => serde_json::json!({
+            "path": f.path,
+            "source": f.source,
+            "face_index": f.face_index,
+            "covers_cjk": f.covers_cjk,
+        }),
+        None => Value::Null,
+    };
+    serde_json::json!({
+        "shx": {
+            "env_var": "CADPEEK_SHX_DIR",
+            "env_value": shx_env,
+            "search_dirs": search_dirs,
+            "shx_files_found": shx_found,
+            "drawing_dir_note": "Some commands also look for .shx files in the drawing directory and its fonts/ and shx/ subdirectories; doctor does not list those per-drawing directories",
+        },
+        "ttf": ttf,
+        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set CADPEEK_SHX_DIR. For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
+    })
+}
+
+/// Append the font diagnostic lines to the `doctor` text report.
+fn print_doctor_font_lines(obj: &Value) {
+    fn text(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
+    }
+    let fonts = &obj["fonts"];
+    let shx = &fonts["shx"];
+    let dirs: Vec<String> = shx["search_dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let files: Vec<&str> = d["shx_files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let state = if d["exists"].as_bool() == Some(true) {
+                if files.is_empty() { "exists, no .shx".to_string() } else { format!("exists, .shx: {}", files.join(", ")) }
+            } else {
+                "missing".to_string()
+            };
+            format!("{} [{}, {}]", text(&d["path"]), text(&d["source"]), state)
+        })
+        .collect();
+    println!(
+        "SHX dirs    : CADPEEK_SHX_DIR={}; {}",
+        shx["env_value"].as_str().unwrap_or("(not set)"),
+        dirs.join("; ")
+    );
+    let ttf = &fonts["ttf"];
+    if ttf.is_object() {
+        println!(
+            "TTF font    : {} (source {}, CJK {})",
+            text(&ttf["path"]),
+            text(&ttf["source"]),
+            if ttf["covers_cjk"].as_bool() == Some(true) { "covered" } else { "not covered" }
+        );
+    } else {
+        println!("TTF font    : none found");
+    }
+    println!("Font setup  : {}", text(&fonts["setup_hint"]));
+}
+
 
 fn execute_batch_cmd(
     input_dir: &str,
@@ -2557,6 +2563,27 @@ fn execute_tile_cmd(
     Ok(())
 }
 
+fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
+    if let Some(ref sa) = native.standards_audit {
+        if let Ok(v) = serde_json::to_value(sa) {
+            println!("  [STANDARDS] {v}");
+        }
+    }
+    if let Some(ref ls) = native.layer_state_audit {
+        if let Ok(v) = serde_json::to_value(ls) {
+            println!("  [LAYER-STATE] {v}");
+        }
+    }
+    if let Some(ref lp) = native.lisp_probe {
+        if let Ok(v) = serde_json::to_value(lp) {
+            println!("  [LISP] {v}");
+        }
+    }
+    if let Some(ref ap) = native.accore_plugin {
+        println!("  [ACCORE] {ap}");
+    }
+}
+
 fn run() -> Result<(), CadError> {
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(ver_out) = format_top_level_version_args(&raw_args) {
@@ -2687,6 +2714,7 @@ fn run() -> Result<(), CadError> {
                     on_off(&obj["ablation"]["verify_content"])
                 );
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
+                print_doctor_font_lines(&obj);
             }
         }
         Commands::Inspect(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
@@ -3120,6 +3148,14 @@ fn run() -> Result<(), CadError> {
             .validate()?;
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let stream = QueryStreamOpts {
+                axes: with_axes.then_some((&layout, !no_rotate)),
+                finalize: QueryFinalizeOpts {
+                    file: &file, layout: &layout, auto_rotate: !no_rotate, instances: false,
+                    source_file: source_file.as_deref(), pack: &pack, save_context,
+                },
+                expected: snapshot_version.as_deref(),
+            };
             if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
@@ -3196,15 +3232,7 @@ fn run() -> Result<(), CadError> {
                     print_finalized_query_value(
                         &val,
                         None,
-                        &QueryFinalizeOpts {
-                            file: &file,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            instances: false,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
-                        },
+                        &stream.finalize,
                         snapshot_version.as_deref(),
                     )?;
                 } else {
@@ -3281,10 +3309,7 @@ fn run() -> Result<(), CadError> {
                     if json {
                         print_finalized_query_value(
                             &val, None,
-                            &QueryFinalizeOpts {
-                                file: &file, layout: "all", auto_rotate: !no_rotate, instances: false,
-                                source_file: source_file.as_deref(), pack: &pack, save_context,
-                            },
+                            &QueryFinalizeOpts { layout: "all", instances: false, ..stream.finalize },
                             snapshot_version.as_deref(),
                         )?;
                     } else {
@@ -3316,16 +3341,7 @@ fn run() -> Result<(), CadError> {
                         print_query_entities_page(
                             &res,
                             Some(pattern),
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         if save_context {
@@ -3368,10 +3384,7 @@ fn run() -> Result<(), CadError> {
                     let blocks = (instances && include_blocks).then(|| extract_blocks_for_instances_val(&file, &val)).flatten();
                     print_finalized_query_value(
                         &val, blocks.as_deref(),
-                        &QueryFinalizeOpts {
-                            file: &file, layout: "all", auto_rotate: !no_rotate, instances,
-                            source_file: source_file.as_deref(), pack: &pack, save_context,
-                        },
+                        &QueryFinalizeOpts { layout: "all", instances, ..stream.finalize },
                         snapshot_version.as_deref(),
                     )?;
                 } else {
@@ -3426,16 +3439,7 @@ fn run() -> Result<(), CadError> {
                         print_block_instances_page(
                             &res,
                             blocks.as_deref(),
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3468,16 +3472,7 @@ fn run() -> Result<(), CadError> {
                         print_query_entities_page(
                             &res,
                             None,
-                            QueryStreamOpts {
-                                axes: with_axes.then_some((&layout, !no_rotate)),
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                                expected: snapshot_version.as_deref(),
-                            },
+                            stream,
                         )?;
                     } else {
                         if save_context {
@@ -3602,6 +3597,11 @@ fn run() -> Result<(), CadError> {
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let (eff_unit, eff_scale, unit_from_context) =
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
+            let finalize = MeasureFinalizeOpts {
+                file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
+                skip_block_enrichments: false, unit_from_context,
+                source_file: source_file.as_deref(), pack: &pack, save_context,
+            };
             if layout.eq_ignore_ascii_case("all") {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
@@ -3618,19 +3618,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         print_json_pretty(
                             &TypedAgentEnvelope::with_doc_id(
@@ -3652,76 +3640,12 @@ fn run() -> Result<(), CadError> {
                             layout_names.len(), val["total"], val["offset"], val["returned"]
                         );
                     }
-                } else if loops {
-                    let mut layouts_data = Vec::with_capacity(layout_names.len());
-                    for lay in &layout_names {
-                        let bb = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?;
-                        let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let mut res = extract_closed_loops_rs_with_all_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            !no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        command_dispatch::apply_measure_context_verified_to_loops(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        agg.push_layout(lay, res.total_net_area, None);
-                        if json {
-                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
-                        }
-                    }
-                    let (summary_net_area, _) = agg.resolved_net_area();
-                    let (summary_linear_len, _) = agg.resolved_linear_length();
-                    if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let body = agg
-                            .into_body(layouts_data)
-                            .with_measure_finalize(unit_from_context, Some(native));
-                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-                        print_json_pretty(&env)?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
-                            layout_names.len(),
-                            summary_linear_len,
-                            summary_net_area
-                        );
-                    }
                 } else {
+                    let request = command_dispatch::LayoutMeasureRequest {
+                        file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
+                        min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
+                        include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    };
                     let mut layouts_data = Vec::with_capacity(layout_names.len());
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
@@ -3732,43 +3656,15 @@ fn run() -> Result<(), CadError> {
                             norm.as_deref(),
                             true,
                         )?;
-                        let mut res = stats_impl_with_all_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        command_dispatch::apply_measure_context_verified_to_stats(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
+                        let result = agg.measure_layout(&request, lay, bb)?;
                         if json {
-                            layouts_data.push(TypedAgentEnvelope::hints_only(res, EmptyExtra));
+                            layouts_data.push(result);
                         }
                     }
                     let (summary_net_area, _) = agg.resolved_net_area();
                     let (summary_linear_len, _) = agg.resolved_linear_length();
                     if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some("all"),
-                                unit_name: None,
-                                region_bbox: None,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let body = agg
                             .into_body(layouts_data)
@@ -3834,19 +3730,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(body.active_layout.as_str()),
-                                unit_name: None,
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: true,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
                         print_json_pretty(&env)?;
@@ -3886,19 +3770,7 @@ fn run() -> Result<(), CadError> {
                         },
                     )?;
                     if json {
-                        let (_, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(body.active_layout.as_str()),
-                                unit_name: None,
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: true,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let env = ResponseEnvelope::with_context(doc_id, body, envelope);
                         print_json_pretty(&env)?;
@@ -3958,19 +3830,7 @@ fn run() -> Result<(), CadError> {
                         .and_then(|u| u.get("name"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                        &MeasureFinalizeOpts {
-                            file: &file,
-                            active_layout: active_lay.as_deref(),
-                            unit_name: unit_name.as_deref(),
-                            region_bbox: bb_arr,
-                            skip_block_enrichments: mode == "lengths",
-                            unit_from_context,
-                            source_file: source_file.as_deref(),
-                            pack: &pack,
-                            save_context,
-                        },
-                    )?;
+                    let (native, envelope) = finalize.finish(active_lay.as_deref(), unit_name.as_deref(), bb_arr, mode == "lengths")?;
                     let doc_id = _rust_core::request_doc_id_or_derive(&file);
                     print_json_pretty(
                         &TypedAgentEnvelope::with_doc_id(
@@ -4037,19 +3897,7 @@ fn run() -> Result<(), CadError> {
                             &mut res,
                             unit_from_context,
                         );
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let faces = build_faces(&res.active_layout)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let cache_summary = json!({
@@ -4095,19 +3943,7 @@ fn run() -> Result<(), CadError> {
                         let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
                             block.as_deref(), None, true, offset, limit)?;
                         let res = page.instances()?;
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
                             .with_measure_meta(
@@ -4160,19 +3996,7 @@ fn run() -> Result<(), CadError> {
                             &mut res,
                             unit_from_context,
                         );
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(
-                            &MeasureFinalizeOpts {
-                                file: &file,
-                                active_layout: Some(&res.active_layout),
-                                unit_name: Some(&res.units.name),
-                                region_bbox: bb_arr,
-                                skip_block_enrichments: false,
-                                unit_from_context,
-                                source_file: source_file.as_deref(),
-                                pack: &pack,
-                                save_context,
-                            },
-                        )?;
+                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let faces = build_faces(&res.active_layout)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
                         let cache_summary = json!({
@@ -4215,104 +4039,68 @@ fn run() -> Result<(), CadError> {
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
-            let RenderArgs {
-                plot,
-                stb_layers,
-                file,
-                source,
-                out,
-                preview,
-                chord_tol,
-                layout,
-                bbox,
-                norm,
-                layer,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                shx_dir,
-                labels_json,
-                split_frames,
-                export_cad_dir,
-                cad_format,
-                tiles,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                renderer,
-                context,
-                save_context,
-                json,
-            } = *boxed;
-            let renderer_backend = renderer
+        Commands::Render(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
+            let renderer_backend = args
+                .renderer
                 .parse::<RenderBackend>()
                 .map_err(CadError::invalid_args)?;
-            let bbox_parsed = bbox.as_deref().map(parse_bbox4).transpose()?;
-            let norm_parsed = norm.as_deref().map(parse_bbox4).transpose()?;
-            let layers = parse_csv_list(&layer);
+            let bbox_parsed = args.bbox.as_deref().map(parse_bbox4).transpose()?;
+            let norm_parsed = args.norm.as_deref().map(parse_bbox4).transpose()?;
+            let layers = parse_csv_list(&args.layer);
             let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-            let render_req = RenderRequest {
-                file: &file,
-                out: &out,
-                layout: &layout,
-                auto_rotate: !no_rotate,
-                theme: &theme,
+            let req = RenderRequest {
+                file: &args.common.file,
+                out: &args.out,
+                layout: &args.common.layout,
+                auto_rotate: !args.common.no_rotate,
+                theme: &args.common.theme,
                 bbox: bbox_parsed,
                 norm: norm_parsed,
                 layers: &layers,
-                max_px,
-                max_kb,
-                ctb: ctb.as_deref(),
-                grid,
-                font: font.as_deref(),
-                shx_dir: shx_dir.as_deref(),
-                labels_json: labels_json.as_deref(),
+                max_px: args.max_px,
+                max_kb: args.max_kb,
+                ctb: args.common.ctb.as_deref(),
+                grid: args.grid,
+                font: args.font.as_deref(),
+                shx_dir: args.shx_dir.as_deref(),
+                labels_json: args.labels_json.as_deref(),
                 overwrite: false,
-                plot,
-                stb_layers: stb_layers.as_deref(),
-                source: source.as_deref(),
-                preview,
-                chord_tol,
+                plot: args.plot,
+                stb_layers: args.stb_layers.as_deref(),
+                source: args.source.as_deref(),
+                preview: args.preview,
+                chord_tol: args.chord_tol,
                 close_gaps: None,
-                split_frames,
-                export_cad_dir: export_cad_dir.as_deref(),
-                cad_format: &cad_format,
-                tiles,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format: format.as_deref(),
-                epsg,
+                split_frames: args.split_frames,
+                export_cad_dir: args.export_cad_dir.as_deref(),
+                cad_format: &args.cad_format,
+                tiles: args.tiles,
+                min_zoom: args.min_zoom,
+                max_zoom: args.max_zoom,
+                tile_size: args.tile_size,
+                format: args.format.as_deref(),
+                epsg: args.epsg,
                 renderer: renderer_backend,
                 ctx: ContextOpts {
-                    context: context.as_deref(),
-                    save_context,
+                    context: args.context.as_deref(),
+                    save_context: args.save_context,
                 },
             };
-            let route = render_req.validate_and_route()?;
-            if route == RenderRoute::Source {
-                let id = source.expect("route Source");
+            let route = req.validate_and_route()?;
+            if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    &id,
+                    req.file,
+                    req.layout,
+                    req.auto_rotate,
+                    id,
                     Action::Render {
-                        out: &out,
-                        max_px,
+                        out: req.out,
+                        max_px: req.max_px,
                         render: _rust_core::render::render_source_entity_highlight,
                     },
                 )?;
-                let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                let doc_id = _rust_core::request_doc_id_or_derive(req.file);
                 print_json_pretty(&TypedAgentEnvelope::with_doc_id(
                     &val,
                     doc_id.as_deref(),
@@ -4321,14 +4109,14 @@ fn run() -> Result<(), CadError> {
                 return Ok(());
             }
             let (source_file, pack) =
-                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(req.file), args.context.as_deref())?;
+            let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
-                RenderRoute::Source => unreachable!(),
+                RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
                 RenderRoute::Preview => {
-                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
-                    if json {
-                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
+                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
+                    if args.common.json {
+                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {
                         println!(
                             "Preview extracted [{}]: {} ({:.2} KB)",
@@ -4337,105 +4125,73 @@ fn run() -> Result<(), CadError> {
                     }
                 }
                 RenderRoute::Tiles => {
-                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
-                    for raw in &gcp {
+                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(args.gcp.len());
+                    for raw in &args.gcp {
                         gcps.push(parse_gcp_arg(raw)?);
                     }
                     execute_tile_cmd(
                         &TileRenderRequest {
-                            file: &file,
-                            out: &out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            min_zoom,
-                            max_zoom,
-                            tile_size,
-                            format: format.as_deref().unwrap_or("png"),
-                            epsg,
+                            file: req.file,
+                            out: req.out,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            min_zoom: req.min_zoom,
+                            max_zoom: req.max_zoom,
+                            tile_size: req.tile_size,
+                            format: req.format.unwrap_or("png"),
+                            epsg: req.epsg,
                             gcps: &gcps,
-                            ctb: ctb.as_deref(),
-                            font: font.as_deref(),
-                            shx_dir: shx_dir.as_deref(),
+                            ctb: req.ctb,
+                            font: req.font,
+                            shx_dir: req.shx_dir,
                             layers: layers_opt,
                         },
-                        json,
+                        args.common.json,
                         v7_ctx,
                     )?;
                 }
                 RenderRoute::ExportCad => {
-                    let out_is_pdf = Path::new(&out)
+                    let out_is_pdf = Path::new(req.out)
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
-                    let exp_dir = if split_frames && !out_is_pdf {
-                        Some(out.as_str())
-                    } else {
-                        None
-                    };
-                    let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
+                    let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(req.out);
                     let res = export_frames_unified_with_cad_rs(
-                        &file,
-                        &layout,
-                        !no_rotate,
+                        req.file,
+                        req.layout,
+                        req.auto_rotate,
                         exp_dir,
                         exp_pdf,
-                        export_cad_dir.as_deref(),
-                        &cad_format,
-                        &theme,
-                        max_px,
-                        max_kb,
-                        ctb.as_deref(),
-                        font.as_deref(),
-                        grid,
+                        req.export_cad_dir,
+                        req.cad_format,
+                        req.theme,
+                        req.max_px,
+                        req.max_kb,
+                        req.ctb,
+                        req.font,
+                        req.grid,
                     )?;
-                    if json {
-                        print_render_outcome(&res, &res.active_layout, &file, v7_ctx)?;
+                    if args.common.json {
+                        print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
                     } else {
                         println!(
                             "SplitFrames CAD [{}]: {} frames -> {:?}",
-                            res.active_layout, res.frame_count, export_cad_dir
+                            res.active_layout, res.frame_count, args.export_cad_dir
                         );
                     }
                 }
-                RenderRoute::SplitFrames { export_pdf } => {
-                    execute_crop_cmd(
-                        &RasterRenderRequest {
-                            file: &file,
-                            out: &out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            bbox: bbox_parsed,
-                            norm: norm_parsed,
-                            max_px,
-                            max_kb,
-                            ctb: ctb.as_deref(),
-                            grid,
-                            font: font.as_deref(),
-                            split_frames: true,
-                            split_frames_pdf: export_pdf,
-                            shx_dir: shx_dir.as_deref(),
-                            labels_json: None,
-                            allow_labels_overwrite: false,
-                            revclouds: &[],
-                            layers: layers_opt,
-                            renderer: renderer_backend,
-                        },
-                        json,
-                        v7_ctx,
-                    )?;
-                }
                 RenderRoute::Glb => {
                     let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
-                        &file,
-                        &out,
-                        chord_tol,
+                        req.file,
+                        req.out,
+                        req.chord_tol,
                         None,
                     )?;
-                    if json {
-                        print_render_outcome(&res, "auto", &file, v7_ctx)?;
+                    if args.common.json {
+                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {
                         println!(
                             "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
@@ -4449,75 +4205,80 @@ fn run() -> Result<(), CadError> {
                 }
                 RenderRoute::Pdf => execute_pdf_cmd(
                     &PdfRenderRequest {
-                        file: &file,
-                        out: &out,
-                        layout: &layout,
-                        auto_rotate: !no_rotate,
-                        theme: &theme,
-                        bbox: bbox_parsed,
-                        norm: norm_parsed,
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
                         full_norm_unbounded: false,
-                        ctb: ctb.as_deref(),
-                        grid,
-                        font: font.as_deref(),
+                        ctb: req.ctb,
+                        grid: req.grid,
+                        font: req.font,
                         split_frames: false,
                         layers: layers_opt,
-                        plot,
-                        stb_layers: stb_layers.as_deref(),
+                        plot: req.plot,
+                        stb_layers: req.stb_layers,
                     },
-                    json,
+                    args.common.json,
                     v7_ctx,
                 )?,
                 RenderRoute::Svg => execute_svg_cmd(
                     &SvgRenderRequest {
-                        file: &file,
-                        out: &out,
-                        layout: &layout,
-                        auto_rotate: !no_rotate,
-                        theme: &theme,
-                        bbox: bbox_parsed,
-                        norm: norm_parsed,
-                        max_px,
-                        ctb: ctb.as_deref(),
-                        font: font.as_deref(),
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
+                        max_px: req.max_px,
+                        ctb: req.ctb,
+                        font: req.font,
                         layers: layers_opt,
                     },
-                    json,
+                    args.common.json,
                     v7_ctx,
                 )?,
-                RenderRoute::Raster => {
-                    let eff_out =
-                        _rust_core::render::resolve_raster_out_path(&out, format.as_deref())?;
+                RenderRoute::Raster | RenderRoute::SplitFrames { .. } => {
+                    let resolved;
+                    let output: &str = if req.split_frames {
+                        req.out
+                    } else {
+                        resolved = _rust_core::render::resolve_raster_out_path(req.out, req.format)?;
+                        &resolved
+                    };
                     execute_crop_cmd(
                         &RasterRenderRequest {
-                            file: &file,
-                            out: &eff_out,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            theme: &theme,
-                            bbox: bbox_parsed,
-                            norm: norm_parsed,
-                            max_px,
-                            max_kb,
-                            ctb: ctb.as_deref(),
-                            grid,
-                            font: font.as_deref(),
-                            split_frames: false,
-                            split_frames_pdf: false,
-                            shx_dir: shx_dir.as_deref(),
-                            labels_json: labels_json.as_deref(),
+                            file: req.file,
+                            out: output,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            bbox: req.bbox,
+                            norm: req.norm,
+                            max_px: req.max_px,
+                            max_kb: req.max_kb,
+                            ctb: req.ctb,
+                            grid: req.grid,
+                            font: req.font,
+                            split_frames: req.split_frames,
+                            split_frames_pdf: matches!(route, RenderRoute::SplitFrames { export_pdf: true }),
+                            shx_dir: req.shx_dir,
+                            labels_json: if req.split_frames { None } else { req.labels_json },
                             allow_labels_overwrite: false,
                             revclouds: &[],
                             layers: layers_opt,
                             renderer: renderer_backend,
                         },
-                        json,
+                        args.common.json,
                         v7_ctx,
                     )?;
                 }
             }
-            if !json && save_context {
-                rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+            if !args.common.json && args.save_context {
+                rule_pack_ctx::persist_rule_pack_context(Path::new(req.file), &pack)?;
             }
             Ok(())
         })?,
@@ -4560,86 +4321,55 @@ fn run() -> Result<(), CadError> {
                 json,
             )?;
         }
-        Commands::Crop(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
-            let CropArgs {
-                file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                shx_dir,
-                labels_json,
-                json,
-            } = *boxed;
+        Commands::Crop(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_crop_cmd(
                 &RasterRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
-                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
-                    max_px,
-                    max_kb,
-                    ctb: ctb.as_deref(),
-                    grid,
-                    font: font.as_deref(),
-                    split_frames,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: args.norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px: args.max_px,
+                    max_kb: args.max_kb,
+                    ctb: args.common.ctb.as_deref(),
+                    grid: args.grid,
+                    font: args.font.as_deref(),
+                    split_frames: args.split_frames,
                     split_frames_pdf: false,
-                    shx_dir: shx_dir.as_deref(),
-                    labels_json: labels_json.as_deref(),
+                    shx_dir: args.shx_dir.as_deref(),
+                    labels_json: args.labels_json.as_deref(),
                     allow_labels_overwrite: false,
                     revclouds: &[],
                     layers: None,
                     renderer: RenderBackend::TinySkia,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
         })?,
-        Commands::Pdf(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
-            let PdfArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                bbox,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                json,
-            } = *args;
+        Commands::Pdf(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_pdf_cmd(
                 &PdfRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
                     norm: None,
                     full_norm_unbounded: false,
-                    ctb: ctb.as_deref(),
-                    grid,
-                    font: font.as_deref(),
-                    split_frames,
+                    ctb: args.common.ctb.as_deref(),
+                    grid: args.grid,
+                    font: args.font.as_deref(),
+                    split_frames: args.split_frames,
                     layers: None,
                     plot: false,
                     stb_layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
@@ -4835,85 +4565,16 @@ fn run() -> Result<(), CadError> {
                     fields_filter: None,
                 };
                 if layout.eq_ignore_ascii_case("all") {
-                    let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                    let mut total_dims = 0usize;
-                    let mut total_anomalies = 0usize;
-                    let mut total_anchor_anomalies = 0usize;
-                    let mut total_chain_anomalies = 0usize;
-                    let mut agg_metrics = AuditComplianceMetrics::default();
-                    let mut primary_signals: Option<SceneSummarySignals> = None;
-                    for lay in &layout_names {
-                        let bbox_arr = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let (res, health) = audit_with_health(
-                            &file, lay, !no_rotate, bbox_arr, &layers, gap_tol,
-                        )?;
-                        total_dims += res.total_dims;
-                        total_anomalies += res.dim_anomalies.len();
-                        total_anchor_anomalies += res.dim_anchor_anomalies_total;
-                        total_chain_anomalies += res.dim_chain_anomalies_total;
-                        let prepared = command_dispatch::prepare_audit_layout(
-                            &res,
-                            &AuditLayoutBuildOpts {
-                                file: &file,
-                                layout: lay,
-                                auto_rotate: !no_rotate,
-                                domain: &eff_domain,
-                                bbox_filter: bbox_arr,
-                                layers: &layers,
-                                max_anomalies: None,
-                                pack: &pack,
-                            },
-                        )?;
-                        if json {
-                            let (item_grid, axis_summary) =
-                                command_dispatch::resolve_audit_axis_grid(
-                                    with_axes,
-                                    &prepared.domain_result,
-                                    &file,
-                                    lay,
-                                    !no_rotate,
-                                    &pack,
-                                )?;
-                            let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
-                                res: &res,
-                                health: &health,
-                                domain: &eff_domain,
-                                domain_payload: &prepared.domain_result.payload,
-                                extra_degraded_reasons: &prepared
-                                    .domain_result
-                                    .extra_degraded_reasons,
-                                max_anomalies: None,
-                                item_axis_grid: item_grid.as_deref(),
-                                axis_grid_summary: axis_summary,
-                                native: None,
-                                context: None,
-                                line_faces: None,
-                            });
-                            layouts_data.push(
-                                serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
-                                    .map_err(|e| {
-                                        CadError::runtime(format!(
-                                            "Failed serializing layout audit result: {e}"
-                                        ))
-                                    })?,
-                            );
-                        }
-                        agg_metrics.merge_from(&prepared.metrics);
-                        if primary_signals.is_none() {
-                            primary_signals = Some(prepared.signals);
-                        }
-                    }
-                    let signals =
-                        primary_signals.unwrap_or_else(|| SceneSummarySignals::from_file(&file));
+                    let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+                        AuditLayoutBuildOpts {
+                            file: &file, layout: "all", auto_rotate: !no_rotate, domain: &eff_domain,
+                            bbox_filter: None, layers: &layers, max_anomalies: None, pack: &pack,
+                        },
+                        gap_tol, with_axes, json,
+                        |lay| Ok(resolve_bbox_or_norm_opts(
+                            &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+                        )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+                    )?;
                     let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
                         &file,
                         &signals,
@@ -4924,18 +4585,7 @@ fn run() -> Result<(), CadError> {
                     )?;
                     if json {
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let multi_body = MultiLayoutAuditBody {
-                            multi_layout: true,
-                            active_layout: "all",
-                            layout_count: layouts_data.len(),
-                            domain: &eff_domain,
-                            total_dims,
-                            dim_anomalies_total: total_anomalies,
-                            dim_anchor_anomalies_total: total_anchor_anomalies,
-                            dim_chain_anomalies_total: total_chain_anomalies,
-                            layouts_data,
-                            native: Some(&native),
-                        };
+                        multi_body.native = Some(&native);
                         let env = ResponseEnvelope::with_context(
                             doc_id,
                             multi_body,
@@ -4945,31 +4595,14 @@ fn run() -> Result<(), CadError> {
                     } else {
                         println!(
                             "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={} | anchor_anomalies={} | chain_anomalies={}",
-                            layout_names.len(),
+                            multi_body.layout_count,
                             eff_domain,
-                            total_dims,
-                            total_anomalies,
-                            total_anchor_anomalies,
-                            total_chain_anomalies
+                            multi_body.total_dims,
+                            multi_body.dim_anomalies_total,
+                            multi_body.dim_anchor_anomalies_total,
+                            multi_body.dim_chain_anomalies_total
                         );
-                        if let Some(ref sa) = native.standards_audit {
-                            if let Ok(v) = serde_json::to_value(sa) {
-                                println!("  [STANDARDS] {v}");
-                            }
-                        }
-                        if let Some(ref ls) = native.layer_state_audit {
-                            if let Ok(v) = serde_json::to_value(ls) {
-                                println!("  [LAYER-STATE] {v}");
-                            }
-                        }
-                        if let Some(ref lp) = native.lisp_probe {
-                            if let Ok(v) = serde_json::to_value(lp) {
-                                println!("  [LISP] {v}");
-                            }
-                        }
-                        if let Some(ref ap) = native.accore_plugin {
-                            println!("  [ACCORE] {ap}");
-                        }
+                        print_audit_native(&native);
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -5078,24 +4711,7 @@ fn run() -> Result<(), CadError> {
                                 res.overlay_shapes_count,
                                 res.total_net_area_cad
                             );
-                            if let Some(ref sa) = native.standards_audit {
-                                if let Ok(v) = serde_json::to_value(sa) {
-                                    println!("  [STANDARDS] {v}");
-                                }
-                            }
-                            if let Some(ref ls) = native.layer_state_audit {
-                                if let Ok(v) = serde_json::to_value(ls) {
-                                    println!("  [LAYER-STATE] {v}");
-                                }
-                            }
-                            if let Some(ref lp) = native.lisp_probe {
-                                if let Ok(v) = serde_json::to_value(lp) {
-                                    println!("  [LISP] {v}");
-                                }
-                            }
-                            if let Some(ref ap) = native.accore_plugin {
-                                println!("  [ACCORE] {ap}");
-                            }
+                            print_audit_native(&native);
                         }
                     } else {
                         if save_context {
@@ -5220,47 +4836,30 @@ fn run() -> Result<(), CadError> {
                 }
             }
         }
-        Commands::Tile(boxed) => {
-            let TileArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                ctb,
-                font,
-                shx_dir,
-                json,
-            } = *boxed;
-            let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp.len());
-            for raw in &gcp {
+        Commands::Tile(args) => {
+            let mut gcps: Vec<GcpPoint> = Vec::with_capacity(args.gcp.len());
+            for raw in &args.gcp {
                 gcps.push(parse_gcp_arg(raw)?);
             }
             execute_tile_cmd(
                 &TileRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    min_zoom,
-                    max_zoom,
-                    tile_size,
-                    format: &format,
-                    epsg,
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    min_zoom: args.min_zoom,
+                    max_zoom: args.max_zoom,
+                    tile_size: args.tile_size,
+                    format: &args.format,
+                    epsg: args.epsg,
                     gcps: &gcps,
-                    ctb: ctb.as_deref(),
-                    font: font.as_deref(),
-                    shx_dir: shx_dir.as_deref(),
+                    ctb: args.common.ctb.as_deref(),
+                    font: args.font.as_deref(),
+                    shx_dir: args.shx_dir.as_deref(),
                     layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
         }
@@ -5489,34 +5088,22 @@ fn run() -> Result<(), CadError> {
                 );
             }
         }
-        Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
-            let SvgArgs {
-                file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                ctb,
-                json,
-            } = *args;
+        Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             execute_svg_cmd(
                 &SvgRenderRequest {
-                    file: &file,
-                    out: &out,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    theme: &theme,
-                    bbox: bbox.as_deref().map(parse_bbox4).transpose()?,
-                    norm: norm.as_deref().map(parse_bbox4).transpose()?,
-                    max_px,
-                    ctb: ctb.as_deref(),
+                    file: &args.common.file,
+                    out: &args.out,
+                    layout: &args.common.layout,
+                    auto_rotate: !args.common.no_rotate,
+                    theme: &args.common.theme,
+                    bbox: args.bbox.as_deref().map(parse_bbox4).transpose()?,
+                    norm: args.norm.as_deref().map(parse_bbox4).transpose()?,
+                    max_px: args.max_px,
+                    ctb: args.common.ctb.as_deref(),
                     font: None,
                     layers: None,
                 },
-                json,
+                args.common.json,
                 None,
             )?;
             Ok(())
