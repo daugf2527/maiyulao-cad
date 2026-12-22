@@ -788,7 +788,7 @@ impl PaletteLut {
                         );
                     }
                     if let Some(mm) = st.lineweight_mm {
-                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 3.2);
+                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 2.11 / 0.25);
                         lw_explicit[i as usize] = true;
                     }
                 }
@@ -881,6 +881,10 @@ impl PaletteLut {
     }
 
     pub(crate) fn effective_lw_mul(&self, style: &StyleEntry) -> f32 {
+        // ISO/AutoCAD default lineweight is 0.25 mm (`acadrust-0.6.9` does not expose `$LWDEFAULT`);
+        // DXF ISO lineweights span [0.00 mm hairline, 2.11 mm max].
+        const DEFAULT_LW_MM: f64 = 0.25;
+        const MAX_LW_MM: f64 = 2.11;
         let aci = match style.color {
             ResolvedColor::Aci(idx) => idx as usize,
             ResolvedColor::Rgb(_) | ResolvedColor::FixedRgb(_) => 7,
@@ -889,8 +893,10 @@ impl PaletteLut {
         if !self.aci_lw_explicit[aci] {
             if let Some(mm_x100) = style.lineweight_mm_x100 {
                 let mm = (mm_x100 as f64) / 100.0;
-                if mm > 0.0 {
-                    lw_mul = (mm / 0.25).clamp(0.55, 2.8) as f32;
+                if mm == 0.0 {
+                    lw_mul = 0.55;
+                } else if mm > 0.0 {
+                    lw_mul = (mm / DEFAULT_LW_MM).clamp(0.55, MAX_LW_MM / DEFAULT_LW_MM) as f32;
                 }
             }
         }
@@ -1374,6 +1380,7 @@ pub(crate) struct StrokeStyle<'a> {
     pub(crate) alpha: u8,
     pub(crate) width: f32,
     pub(crate) dash: Option<&'a [f32]>,
+    pub(crate) force_butt_cap: bool,
 }
 
 /// Shared text placement primitive across raster (`render.rs`), SVG/labels (`svg_labels.rs`),
@@ -1762,6 +1769,7 @@ pub(crate) fn stroke_projected(
             alpha,
             width,
             dash: None,
+            force_butt_cap: false,
         },
         dash,
         clip_mask,
@@ -1809,7 +1817,7 @@ pub(crate) fn stroke_projected_styled(
             paint.anti_alias = true;
             let stroke = Stroke {
                 width: style.width,
-                line_cap: if dash.is_some() {
+                line_cap: if dash.is_some() || style.force_butt_cap {
                     LineCap::Butt
                 } else {
                     LineCap::Round
@@ -2540,6 +2548,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     alpha: 255,
                     width: self.shx_stroke_mul,
                     dash: None,
+                    force_butt_cap: false,
                 };
                 let mut any = false;
                 for poly in &polylines {
@@ -2602,9 +2611,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 ..
             } => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let eff_mul = if *constant_width_world > 1e-6 {
+                let is_wide = *constant_width_world > 1e-6;
+                let (pw, ph) = self.proj.dims();
+                let max_mul = (pw.max(ph) as f32 / self.stroke_w.max(0.2)).max(6.0);
+                let eff_mul = if is_wide {
                     let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
-                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
                 } else {
                     base_lw * *width_mul
                 };
@@ -2617,6 +2629,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha: stroke_alpha,
                         width: eff_mul,
                         dash: None,
+                        force_butt_cap: is_wide,
                     },
                     dash,
                     clip_mask,
@@ -2678,6 +2691,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha: stroke_alpha,
                         width: base_lw * *width_mul,
                         dash: None,
+                        force_butt_cap: false,
                     },
                     dash,
                     clip_mask,
@@ -2711,6 +2725,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         alpha,
                         width: eff_mul,
                         dash: None,
+                        force_butt_cap: false,
                     },
                     dash,
                     clip_mask,
@@ -2769,6 +2784,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     alpha: stroke_alpha,
                     width: 0.75,
                     dash: None,
+                    force_butt_cap: false,
                 };
                 self.stroke_world_pts(
                     &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
@@ -4364,5 +4380,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effective_lw_mul_preserves_hairline_and_thick_dxf_weights() {
+        let lut = PaletteLut::new(ThemeMode::Light);
+        let mk = |mm_x100: Option<u16>| crate::rich_ir::StyleEntry {
+            layer_name: "0".to_string(),
+            color: ResolvedColor::Aci(7),
+            alpha: 255,
+            lineweight_mm_x100: mm_x100,
+            linetype_name: "continuous".to_string(),
+            linetype_scale_bits: crate::rich_ir::StyleEntry::encode_lt_scale(1.0),
+        };
+        assert!((lut.effective_lw_mul(&mk(Some(0))) - 0.55).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(25))) - 1.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(100))) - 4.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(211))) - (2.11 / 0.25) as f32).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wide_bulged_lwpolyline_emits_filled_contours() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut lp = acadrust::entities::LwPolyline::default();
+        lp.constant_width = 4.0;
+        lp.vertices = vec![
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(0.0, 0.0),
+                bulge: 0.5,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 0,
+            },
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(100.0, 0.0),
+                bulge: 0.0,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 1,
+            },
+        ];
+        doc.add_entity(acadrust::EntityType::LwPolyline(lp)).unwrap();
+        let ir = crate::rich_ir::build_rich_scene_ir(
+            &doc,
+            std::path::Path::new("/tmp/wide_bulge.dwg"),
+            "Model",
+            false,
+            None,
+        )
+        .unwrap();
+        let filled = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::FilledContours { .. }))
+            .count();
+        let stroked = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::StrokePolyline { .. }))
+            .count();
+        assert!(filled >= 1, "expected FilledContours for wide bulged LwPolyline");
+        assert_eq!(stroked, 0, "expected no redundant round-capped centerline stroke");
     }
 }

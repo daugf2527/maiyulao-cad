@@ -1221,6 +1221,7 @@ impl<'a> SvgEmitter<'a> {
             alpha: alpha_u8,
             width: lw_mul,
             dash,
+            force_butt_cap,
         } = *style;
         if pts.len() < 2 {
             return;
@@ -1282,8 +1283,13 @@ impl<'a> SvgEmitter<'a> {
                 String::new()
             };
             let clip_attr = self.clip_attr(clip_id, None);
+            let cap_attr = if force_butt_cap {
+                " stroke-linecap=\"butt\" stroke-linejoin=\"miter\""
+            } else {
+                ""
+            };
             let style_attrs = format!(
-                " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
+                " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{cap_attr}{clip_attr}",
                 fmt_coord(sw as f64)
             );
             self.push_stroked_subpath(layer, style_attrs, &run_d);
@@ -1304,6 +1310,7 @@ impl<'a> SvgEmitter<'a> {
             alpha: alpha_u8,
             width: lw_mul,
             dash,
+            force_butt_cap: _,
         } = *style;
         if segments.is_empty() {
             return;
@@ -1592,9 +1599,14 @@ impl<'a> SvgEmitter<'a> {
                     ..
                 } => {
                     let rgb = self.lut.resolve_resolved(style.color);
-                    let eff_lw = if *constant_width_world > 1e-6 {
+                    let is_wide = *constant_width_world > 1e-6;
+                    let max_mul = (self.vp.width.max(self.vp.height) as f32
+                        / self.base_stroke_w.max(0.2))
+                    .max(6.0);
+                    let eff_lw = if is_wide {
                         let cw_px = (*constant_width_world * self.vp.scale) as f32;
-                        (cw_px / self.base_stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                        (cw_px / self.base_stroke_w.max(0.2))
+                            .clamp(base_lw * *width_mul, max_mul)
                     } else {
                         base_lw * *width_mul
                     };
@@ -1608,6 +1620,7 @@ impl<'a> SvgEmitter<'a> {
                             alpha: style.alpha,
                             width: eff_lw,
                             dash: dash.as_deref(),
+                            force_butt_cap: is_wide,
                         },
                         *clip_id,
                     );
@@ -1703,6 +1716,7 @@ impl<'a> SvgEmitter<'a> {
                                 alpha: style.alpha,
                                 width: base_lw * *width_mul,
                                 dash: dash.as_deref(),
+                                force_butt_cap: false,
                             },
                             *clip_id,
                         );
@@ -1728,6 +1742,7 @@ impl<'a> SvgEmitter<'a> {
                             alpha: style.alpha,
                             width: base_lw * *width_mul,
                             dash: dash.as_deref(),
+                            force_butt_cap: false,
                         },
                         *clip_id,
                     );
@@ -1779,6 +1794,7 @@ impl<'a> SvgEmitter<'a> {
                         alpha: style.alpha,
                         width: 0.75,
                         dash: None,
+                        force_butt_cap: false,
                     };
                     self.emit_polyline(
                         layer,
