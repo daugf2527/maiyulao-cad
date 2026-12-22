@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
 use std::path::Path;
 
 const MAX_SPEC_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -583,6 +583,25 @@ fn merge_named_array(base: &mut Vec<Value>, overlay: &[Value], case_insensitive:
     }
 }
 
+fn read_bounded_spec_value(
+    reader: impl std::io::Read,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Value, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("base_spec read failed ({label}): {e}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "base_spec exceeds {} bytes (read > {} bytes)",
+            max_bytes, max_bytes
+        ));
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("base_spec parse failed ({label}): {e}"))
+}
+
 /// Read a workspace-validated `base_spec` JSON file and merge any overlay fields from `overlay`
 /// on top (stripping `"base_spec"` before passing to `crate::drawing::create`).
 pub(super) fn load_and_merge_base_spec(base_path: &Path, overlay: &Value) -> Result<Value, String> {
@@ -591,6 +610,12 @@ pub(super) fn load_and_merge_base_spec(base_path: &Path, overlay: &Value) -> Res
     let meta = file
         .metadata()
         .map_err(|e| format!("base_spec stat failed ({}): {e}", base_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "base_spec must be a regular file ({})",
+            base_path.display()
+        ));
+    }
     if meta.len() > MAX_SPEC_FILE_BYTES {
         return Err(format!(
             "base_spec exceeds {} bytes ({} bytes)",
@@ -598,8 +623,11 @@ pub(super) fn load_and_merge_base_spec(base_path: &Path, overlay: &Value) -> Res
             meta.len()
         ));
     }
-    let mut base_val: Value = serde_json::from_reader(BufReader::new(file))
-        .map_err(|e| format!("base_spec parse failed ({}): {e}", base_path.display()))?;
+    let mut base_val = read_bounded_spec_value(
+        BufReader::new(file),
+        MAX_SPEC_FILE_BYTES,
+        &base_path.display().to_string(),
+    )?;
     let Some(base_obj) = base_val.as_object_mut() else {
         return Err("base_spec must be a JSON object".to_owned());
     };
@@ -762,5 +790,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("block_entities=50000"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_bounded_spec_value_rejects_streams_past_limit() {
+        let ok = super::read_bounded_spec_value(std::io::Cursor::new(b"{}"), 2, "mem").unwrap();
+        assert_eq!(ok, json!({}));
+        let err =
+            super::read_bounded_spec_value(std::io::Cursor::new(b"{\"a\":1}"), 4, "mem").unwrap_err();
+        assert!(err.contains("exceeds 4 bytes"), "unexpected error: {err}");
     }
 }
