@@ -149,9 +149,9 @@ jobs:
           name: bin-windows-x86_64-win7
           path: maiyulao-cad-*.zip
 
-  build-macos-cli:
+  build-macos:
     if: ${{ !inputs.python_only }}
-    name: Build CLI (${{ matrix.asset_target }}, macOS 11+)
+    name: Build CLI + Wheel (macos-15 / ${{ matrix.asset_target }}, macOS 11+)
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -160,10 +160,12 @@ jobs:
           - arch: arm64
             rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
+            maturin_target: aarch64
             native_exec: true
           - arch: x86_64
             rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
+            maturin_target: x86_64
             native_exec: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -177,7 +179,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: macos-cli-${{ matrix.arch }}
+          key: macos-release-${{ matrix.arch }}
       - name: Build, verify & package macOS ${{ matrix.arch }} CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
         shell: bash
         run: |
@@ -202,34 +204,6 @@ jobs:
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*-${{ matrix.asset_target }}.tar.gz
-
-  build-macos-wheels:
-    if: ${{ !inputs.python_only }}
-    name: Build Python Wheels (macos-15 / ${{ matrix.maturin_target }}, macOS 11+)
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            maturin_target: aarch64
-          - arch: x86_64
-            rust_target: x86_64-apple-darwin
-            maturin_target: x86_64
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          targets: ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-          key: macos-wheel-${{ matrix.arch }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -472,7 +446,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
+    needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -531,7 +505,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos-wheels, build-wheels, build-sdist, publish-github-release]
+    needs: [build-macos, build-wheels, build-sdist, publish-github-release]
     if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     environment: pypi
