@@ -140,7 +140,7 @@ reason_codes! {
     BlockCycleRefs => "block_cycle_refs", Parse,
         "Cyclic block references were found; the cycles were not expanded.";
     MissingShxFonts => "missing_shx_fonts", Font,
-        "Referenced SHX fonts are missing; see missing_shx_fonts and supply licensed copies in the drawing directory (or fonts/ / shx/ subfolder), via --shx-dir, or CADPEEK_SHX_DIR.";
+        "Missing SHX fonts; put copies in the drawing, fonts, or shx dir, or pass --shx-dir or CADPEEK_SHX_DIR.";
     TitleblockPslgBudgetCapped => "titleblock_pslg_budget_capped", Budget,
         "Title block analysis reached its geometry budget; some cells may be missing.";
     DwgSkippedUnknownObjects => "dwg_skipped_unknown_objects", Parse,

@@ -62,7 +62,7 @@ pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
 pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
-    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts/ / shx/ subfolder), via --shx-dir, or CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
 
 pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
     format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
