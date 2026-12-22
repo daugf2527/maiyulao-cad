@@ -5,43 +5,28 @@
 //! (`command_dispatch::pyo3_*_json`), plus strongly-typed `SceneSummarySignals`,
 //! `BlockDefinitionOut`, and pre-serialization `save_context` finalization.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use acadrust::entities::{
-    AttributeDefinition, AttributeEntity, Circle, Dimension, DimensionAligned, Insert, Line, Text,
-    Underlay, UnderlayType,
+    AttributeDefinition, AttributeEntity, Circle, Dimension, DimensionAligned, Insert, Line, LwPolyline,
+    Text, Underlay, UnderlayType,
 };
 use acadrust::objects::{ObjectType, UnderlayDefinition};
 use acadrust::tables::BlockRecord;
-use acadrust::types::{Color, LineWeight, Vector3};
+use acadrust::types::{Color, LineWeight, Vector2, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
 use serde_json::{json, Value};
 
 use _rust_core::command_dispatch::{
-    self, Pyo3BlockInstancesOpts, Pyo3QueryOpts, Pyo3StatsOpts, QueryFinalizeOpts,
+    self, ContextOpts, DiffRequest, Pyo3BlockInstancesOpts, Pyo3QueryOpts, Pyo3StatsOpts,
+    QueryFinalizeOpts,
 };
 use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
 use _rust_core::{clear_cad_doc_cache, elicitation_eval, scene_ir};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir};
 
 fn run_cli_json(args: &[&str]) -> (i32, Value) {
     let out = hermetic_cmd()
@@ -684,6 +669,236 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
     assert!(!err_len);
     assert_eq!(cli_len, mcp_len);
     assert!(cli_len.get("overlapping_block_duplicates_count").is_none());
+}
+
+/// Top-level `inspect` fields CLI and MCP return and PyO3 does not: they describe the CLI/MCP
+/// summary truncation (`--max-texts` / `--full` / `--include-entities`), while PyO3 returns the
+/// full arrays.
+const INSPECT_SUMMARY_FIELDS: &[&str] = &[
+    "callout_clusters_total",
+    "callout_clusters_truncated",
+    "dims_total",
+    "dims_truncated",
+    "entity_rows_omitted",
+    "entity_rows_total",
+    "hint",
+    "summary_mode",
+    "texts_total",
+    "texts_truncated",
+];
+
+fn top_level_fields(v: &Value) -> BTreeSet<&str> {
+    let obj = v.as_object().unwrap_or_else(|| panic!("response is not an object: {v}"));
+    obj.keys().map(String::as_str).collect()
+}
+
+/// PyO3 returns exactly the CLI / MCP top-level fields minus `not_in_pyo3`. A listed field that
+/// PyO3 starts to return fails too, so the list above cannot go stale.
+fn assert_field_sets(verb: &str, cli: &Value, mcp: &Value, py: &Value, not_in_pyo3: &[&str]) {
+    let declared: BTreeSet<&str> = not_in_pyo3.iter().copied().collect();
+    let py_fields = top_level_fields(py);
+    for (tag, other) in [("cli", cli), ("mcp", mcp)] {
+        let fields = top_level_fields(other);
+        let missing: BTreeSet<&str> = fields.difference(&py_fields).copied().collect();
+        let extra: BTreeSet<&str> = py_fields.difference(&fields).copied().collect();
+        assert_eq!(missing, declared, "{verb}: {tag} fields missing from pyo3");
+        assert!(extra.is_empty(), "{verb}: pyo3 fields missing from {tag}: {extra:?}");
+        assert!(py["doc_id"].is_string(), "{verb}: pyo3 doc_id is not a string: {py}");
+        assert_eq!(py["doc_id"], other["doc_id"], "{verb}: doc_id differs from {tag}");
+        assert_eq!(
+            py.get("degraded_hints"),
+            other.get("degraded_hints"),
+            "{verb}: degraded_hints differ from {tag}"
+        );
+    }
+    let keys: Vec<&String> = py.as_object().unwrap().keys().collect();
+    let ok = keys.iter().position(|k| *k == "ok").expect("ok");
+    assert_eq!(keys[ok + 1], "doc_id", "{verb}: pyo3 doc_id must follow ok");
+}
+
+fn parse_py(result: Result<String, _rust_core::error_classify::CadError>) -> Value {
+    serde_json::from_str(&result.expect("pyo3 builder")).expect("pyo3 JSON")
+}
+
+fn inspect_three_ends(file: &str, workspace: &Path) -> [Value; 3] {
+    let (rc, mut cli) = run_cli_json(&["inspect", file, "--json"]);
+    assert_eq!(rc, 0);
+    let (err, mcp) = run_mcp_tool("cad_inspect", json!({"file": file}), workspace);
+    assert!(!err, "mcp inspect failed: {mcp}");
+    let py = command_dispatch::pyo3_inspect_json(file, "auto", true, false).map(|(s, _)| s);
+    [cli["inspect"].take(), mcp, parse_py(py)]
+}
+
+fn assert_measure_audit_diff_field_sets(file: &str, workspace: &Path) {
+    let (rc, cli) = run_cli_json(&["measure", file, "--json"]);
+    assert_eq!(rc, 0);
+    let (err, mcp) = run_mcp_tool("cad_measure", json!({"file": file}), workspace);
+    assert!(!err, "mcp measure failed: {mcp}");
+    let py = command_dispatch::pyo3_stats_json(&Pyo3StatsOpts {
+        path: file,
+        layout: "auto",
+        auto_rotate: true,
+        layer_filter: None,
+        region_bbox: None,
+        unit: None,
+        scale: None,
+        include_nonplot_layers: false,
+        gap_tol: None,
+        include_occluded: false,
+        source: None,
+    });
+    assert_field_sets("measure", &cli, &mcp, &parse_py(py.map(|(s, _)| s)), &[]);
+
+    let (rc, cli) = run_cli_json(&["audit", file, "--json"]);
+    assert_eq!(rc, 0);
+    let (err, mcp) = run_mcp_tool("cad_audit", json!({"file": file}), workspace);
+    assert!(!err, "mcp audit failed: {mcp}");
+    let py = command_dispatch::pyo3_audit_json(file, "auto", true, None);
+    assert_field_sets("audit", &cli, &mcp, &parse_py(py), &[]);
+
+    // PyO3 `diff_files` returns the `execute_diff` value as is.
+    let (rc, cli) = run_cli_json(&["diff", file, file, "--json"]);
+    assert_eq!(rc, 0);
+    let (err, mcp) = run_mcp_tool("cad_diff", json!({"file_a": file, "file_b": file}), workspace);
+    assert!(!err, "mcp diff failed: {mcp}");
+    let (_, py) = command_dispatch::execute_diff(DiffRequest {
+        file_a: file,
+        file_b: file,
+        layout: "auto",
+        auto_rotate: true,
+        tol: None,
+        auto_align: false,
+        with_axes: false,
+        out: None,
+        pdf: None,
+        jpg: None,
+        theme: "color",
+        ctx: ContextOpts::default(),
+    })
+    .expect("pyo3 diff");
+    assert_field_sets("diff", &cli, &mcp, &py, &[]);
+}
+
+fn assert_query_field_sets(file: &str, workspace: &Path) {
+    let insert = ["INSERT".to_string()];
+    let base = Pyo3QueryOpts {
+        path: file,
+        layout: "auto",
+        bbox: None,
+        layers: &[],
+        types: &[],
+        block_name: None,
+        include_points: false,
+        limit: 5,
+        auto_rotate: true,
+        offset: 0,
+        include_occluded: false,
+        source: None,
+        count_only: false,
+        group_by: None,
+        suggest_links: None,
+        dependencies: None,
+        include_blocks: false,
+    };
+    let cases: [(&str, &[&str], Value, Pyo3QueryOpts<'_>); 4] = [
+        ("query", &["--limit", "5"], json!({"limit": 5}), base),
+        (
+            "query instances",
+            &["--limit", "5", "--type", "INSERT", "--include-blocks"],
+            json!({"limit": 5, "types": ["INSERT"], "include_blocks": true}),
+            Pyo3QueryOpts { types: &insert, include_blocks: true, ..base },
+        ),
+        (
+            "query count",
+            &["--count-only"],
+            json!({"count_only": true}),
+            Pyo3QueryOpts { count_only: true, ..base },
+        ),
+        (
+            "query group",
+            &["--group-by", "layer"],
+            json!({"group_by": "layer"}),
+            Pyo3QueryOpts { group_by: Some("layer"), ..base },
+        ),
+    ];
+    for (verb, flags, mut args, opts) in cases {
+        let (rc, cli) = run_cli_json(&[&["query", file, "--json"], flags].concat());
+        assert_eq!(rc, 0, "{verb}: {cli}");
+        args["file"] = json!(file);
+        let (err, mcp) = run_mcp_tool("cad_query", args, workspace);
+        assert!(!err, "mcp {verb} failed: {mcp}");
+        assert_field_sets(verb, &cli, &mcp, &parse_py(command_dispatch::pyo3_query_json(&opts)), &[]);
+    }
+}
+
+#[test]
+fn top_level_field_sets_match_across_three_ends() {
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("fields.dxf");
+    build_parity_dxf(&dxf);
+    let dwg = tmp.path().join("blocks_and_tables.dwg");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg"),
+        &dwg,
+    )
+    .expect("copy public DWG");
+
+    for path in [&dxf, &dwg] {
+        let file = path.to_str().unwrap();
+        let [cli, mcp, py] = inspect_three_ends(file, tmp.path());
+        assert_field_sets("inspect", &cli, &mcp, &py, INSPECT_SUMMARY_FIELDS);
+        assert!(py["frames"].is_object(), "pyo3 inspect frames: {py}");
+        assert_eq!(py["frames"], cli["frames"]);
+        assert_eq!(py["multi_frame"], cli["multi_frame"]);
+        assert_measure_audit_diff_field_sets(file, tmp.path());
+        assert_query_field_sets(file, tmp.path());
+    }
+}
+
+#[test]
+fn multi_frame_inspect_reports_frames_without_changing_pyo3_elicitation() {
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("two_sheets.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    for x in [0.0, 600.0] {
+        let mut border = LwPolyline::from_points(vec![
+            Vector2::new(x, 0.0),
+            Vector2::new(x + 420.0, 0.0),
+            Vector2::new(x + 420.0, 297.0),
+            Vector2::new(x, 297.0),
+        ]);
+        border.is_closed = true;
+        border.common.layer = "FRAME".into();
+        doc.add_entity(EntityType::LwPolyline(border)).unwrap();
+        for (value, y) in [("PLAN", 100.0), ("ROOM A", 150.0), ("ROOM B", 200.0)] {
+            let mut t = Text::default();
+            t.value = value.into();
+            t.height = 5.0;
+            t.insertion_point = Vector3::new(x + 200.0, y, 0.0);
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+    }
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+    let [cli, mcp, py] = inspect_three_ends(dxf.to_str().unwrap(), tmp.path());
+    assert_eq!(cli["multi_frame"], true, "{cli}");
+    assert_field_sets("inspect", &cli, &mcp, &py, INSPECT_SUMMARY_FIELDS);
+    assert_eq!(py["frames"], cli["frames"]);
+    assert_eq!(py["multi_frame"], true);
+
+    // Declared value difference: CLI and MCP also ask which frame to target. PyO3 reports the
+    // frames but does not feed them into `elicitation`, whose content predates both fields.
+    let question_ids = |v: &Value| -> BTreeSet<String> {
+        let questions = v["elicitation"]["questions"].as_array().expect("elicitation questions");
+        questions.iter().map(|q| q["id"].as_str().expect("id").to_string()).collect()
+    };
+    let (cli_ids, py_ids) = (question_ids(&cli), question_ids(&py));
+    assert_eq!(cli_ids, question_ids(&mcp));
+    let cli_only: Vec<&String> = cli_ids.difference(&py_ids).collect();
+    assert_eq!(cli_only, ["multi_frame_target"]);
+    assert!(py_ids.is_subset(&cli_ids));
 }
 
 #[test]

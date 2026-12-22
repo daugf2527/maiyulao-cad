@@ -7,14 +7,13 @@
 
 use acadrust::{CadDocument, EntityType, TextStyle};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f64::consts::{FRAC_PI_4, PI};
+use std::f64::consts::PI;
 use std::fs;
 pub mod builtin_shx;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const MAX_SUBSHAPE_DEPTH: usize = 8;
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
 
 /// Binary container variant of an AutoCAD `.shx` file.
@@ -46,9 +45,8 @@ pub struct ShxGlyphStrokes {
 
 /// Parsed AutoCAD `.shx` vector font or shape file.
 ///
-/// Shapes 1.0/1.1 and Unifont 1.0 are parsed and stroke-evaluated natively by
-/// `acadrust::shx::ShxFont` (upstream engine); BigFont 1.0 retains the verified
-/// Autodesk 4-byte escape-range container reader for CJK GBK/Big5/Shift-JIS fonts.
+/// Shapes 1.0/1.1, Unifont 1.0/1.1, and BigFont 1.0/1.1 are all parsed and
+/// stroke-evaluated natively by upstream `acadrust::shx::ShxFont`.
 #[derive(Debug, Clone)]
 pub struct ShxFont {
     pub name: String,
@@ -56,26 +54,11 @@ pub struct ShxFont {
     pub above: f64,
     pub below: f64,
     pub is_bigfont: bool,
-    pub is_extended: bool,
-    pub vertical_dual_mode: bool,
     pub info: String,
     has_header_shape0: bool,
-    /// Native upstream `acadrust::shx::ShxFont` backing Shapes 1.0/1.1 & Unifont 1.0.
-    native: Option<acadrust::shx::ShxFont>,
-    /// Raw BigFont glyph bytecode definitions (only populated when `is_bigfont == true`).
-    glyphs: HashMap<u16, Vec<u8>>,
+    /// Native upstream `acadrust::shx::ShxFont` engine.
+    native: acadrust::shx::ShxFont,
     names: HashMap<String, u16>,
-    /// File-level uniform BigFont record-prefix byte pair `[prefix, 0x00]`
-    /// (e.g. HZTXT.SHX: all 7023 glyph records start with `30 00`). Stripped
-    /// before bytecode interpretation; the horizontal advance still comes from
-    /// the interpreter's own cursor / subshape-2 cell-advance mechanism, NOT
-    /// from the prefix byte (verified against real HZTXT.SHX: glyph strokes span
-    /// ~107 font units while the prefix byte reads 48).
-    /// Detected only when the font's glyph records unanimously share the same
-    /// first byte followed by 0x00 — never guessed per-glyph, so a 1-stroke
-    /// glyph beginning `[vector, 0x00]` in a non-uniform font can never be
-    /// misclassified.
-    bigfont_width_header: Option<u8>,
 }
 
 fn convert_acadrust_shx_strokes(ns: acadrust::shx::ShxStrokes, above: f64) -> ShxGlyphStrokes {
@@ -139,47 +122,44 @@ impl ShxFont {
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         let name = name.into();
         let (kind, body_offset) = parse_shx_header(bytes)?;
-        match kind {
-            ShxFontKind::Shapes | ShxFontKind::Unifont => {
-                let native = acadrust::shx::ShxFont::parse(bytes)
-                    .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
-                let mut above = 8.0f64;
-                let mut below = 2.0f64;
-                let mut info_str = String::new();
-                let has_header_shape0 = native.info().is_some() || kind == ShxFontKind::Unifont;
-                if let Some(fi) = native.info() {
-                    info_str = fi.name.clone();
-                    if fi.above > 0 {
-                        above = fi.above as f64;
-                    }
-                    below = fi.below as f64;
-                }
-                let mut names = HashMap::new();
-                for g in native.glyphs() {
-                    if let Ok(code16) = u16::try_from(g.code) {
-                        if !g.name.is_empty() {
-                            names.insert(g.name_lossy().to_ascii_uppercase(), code16);
-                        }
-                    }
-                }
-                Ok(ShxFont {
-                    name,
-                    kind,
-                    above,
-                    below,
-                    is_bigfont: false,
-                    is_extended: false,
-                    vertical_dual_mode: false,
-                    info: info_str,
-                    has_header_shape0,
-                    native: Some(native),
-                    glyphs: HashMap::new(),
-                    names,
-                    bigfont_width_header: None,
-                })
-            }
-            ShxFontKind::Bigfont => parse_bigfont_body(name, bytes, body_offset),
+        if kind == ShxFontKind::Bigfont {
+            validate_bigfont_payload_budget(&name, bytes, body_offset)?;
         }
+        let native = acadrust::shx::ShxFont::parse(bytes)
+            .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
+        let mut above = 8.0f64;
+        let mut below = 2.0f64;
+        let mut info_str = String::new();
+        let is_bigfont = kind == ShxFontKind::Bigfont;
+        let has_header_shape0 = native.info().is_some() || kind != ShxFontKind::Shapes;
+        if let Some(fi) = native.info() {
+            info_str = fi.name.clone();
+            if fi.above > 0 {
+                above = fi.above as f64;
+            }
+            below = fi.below as f64;
+        }
+        let mut names = HashMap::new();
+        if !is_bigfont {
+            for g in native.glyphs() {
+                if let Ok(code16) = u16::try_from(g.code) {
+                    if !g.name.is_empty() {
+                        names.insert(g.name_lossy().to_ascii_uppercase(), code16);
+                    }
+                }
+            }
+        }
+        Ok(ShxFont {
+            name,
+            kind,
+            above,
+            below,
+            is_bigfont,
+            info: info_str,
+            has_header_shape0,
+            native,
+            names,
+        })
     }
 
     /// Hard per-file byte limit (32 MiB) when loading untrusted `.shx` files from disk.
@@ -208,20 +188,25 @@ impl ShxFont {
 
     /// Number of glyph/shape entries indexed in this font.
     pub fn glyph_count(&self) -> usize {
-        if let Some(ref native) = self.native {
-            native.glyphs().count()
-        } else {
-            self.glyphs.len()
-        }
+        self.native.glyphs().count()
+    }
+
+    /// Approximate heap bytes retained by this font's glyph programs and index.
+    fn estimated_bytes(&self) -> usize {
+        const NATIVE_RECORD_BYTES: usize = 20;
+        let native: usize = self
+            .native
+            .glyphs()
+            .map(|g| g.definition.len() + g.name.len() + NATIVE_RECORD_BYTES)
+            .sum();
+        let names = self.names.capacity() * std::mem::size_of::<(String, u16)>()
+            + self.names.keys().map(String::capacity).sum::<usize>();
+        std::mem::size_of::<Self>() + native + names
     }
 
     /// Check whether a raw shape/character code is present.
     pub fn has_code(&self, code: u16) -> bool {
-        if let Some(ref native) = self.native {
-            native.glyph(code as u32).is_some()
-        } else {
-            self.glyphs.contains_key(&code)
-        }
+        self.native.glyph(code as u32).is_some()
     }
 
     /// Analyze glyphs `130..=134` directly from this `.shx` font's vector geometry to determine
@@ -260,7 +245,7 @@ impl ShxFont {
         if self.is_bigfont {
             if ch.is_ascii() {
                 let code = ch as u16;
-                return self.glyphs.contains_key(&code).then_some(code);
+                return self.has_code(code).then_some(code);
             }
             let mut utf8 = [0u8; 4];
             let s = ch.encode_utf8(&mut utf8);
@@ -280,7 +265,7 @@ impl ShxFont {
                     [b0, b1] => ((*b0 as u16) << 8) | (*b1 as u16),
                     _ => continue,
                 };
-                if self.glyphs.contains_key(&code) {
+                if self.has_code(code) {
                     return Some(code);
                 }
             }
@@ -319,17 +304,11 @@ impl ShxFont {
         } else {
             1.0
         };
-        let raw_strokes = if let Some(ref native) = self.native {
-            let ns = native.strokes(code as u32, false).ok()?;
-            if ns.stopped.is_some() && ns.strokes.is_empty() {
-                return None;
-            }
-            convert_acadrust_shx_strokes(ns, self.above)
-        } else {
-            let raw = self.glyphs.get(&code)?;
-            let bytecode = self.prepare_glyph_bytecode(code, raw);
-            self.interpret_bigfont_bytecode(bytecode, false, 0)
-        };
+        let ns = self.native.strokes(code as u32, false).ok()?;
+        if ns.stopped.is_some() && ns.strokes.is_empty() {
+            return None;
+        }
+        let raw_strokes = convert_acadrust_shx_strokes(ns, self.above);
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
         let scale_y = if is_plain_shape {
@@ -356,662 +335,51 @@ impl ShxFont {
         })
     }
 
-    fn prepare_glyph_bytecode<'a>(&self, code: u16, data: &'a [u8]) -> &'a [u8] {
-        if self.is_bigfont && code > 0xFF && data.len() >= 2 {
-            let hi = (code >> 8) as u8;
-            let lo = (code & 0xFF) as u8;
-            if data[0] == hi && data[1] == lo {
-                let mut start = 2;
-                if data.get(start) == Some(&0) {
-                    start += 1;
-                }
-                return &data[start..];
-            }
-            if let Some(w) = self.bigfont_width_header {
-                if data.len() > 2 && data[0] == w && data[1] == 0 {
-                    return &data[2..];
-                }
-            }
-        }
-        if self.is_bigfont && code <= 0xFF && data.len() > 2 {
-            if let Some(w) = self.bigfont_width_header {
-                if data[0] == w && data[1] == 0 {
-                    return &data[2..];
-                }
-            }
-        }
-        data
+}
+
+/// Cap total referenced BigFont glyph payload bytes (32 MiB) before delegating to
+/// `acadrust::shx` so overlapping-offset bombs cannot amplify a tiny file into GiBs.
+fn validate_bigfont_payload_budget(
+    name: &str,
+    full_bytes: &[u8],
+    body_offset: usize,
+) -> Result<(), String> {
+    const MAX_BIGFONT_TOTAL_GLYPH_BYTES: usize = 32 * 1024 * 1024;
+    let body = full_bytes
+        .get(body_offset..)
+        .ok_or_else(|| "BigFont SHX body too short".to_string())?;
+    if body.len() < 6 {
+        return Err("BigFont SHX body too short".to_string());
     }
-
-    fn interpret_bigfont_bytecode(
-        &self,
-        data: &[u8],
-        initial_pen_down: bool,
-        depth: usize,
-    ) -> ShxGlyphStrokes {
-        let mut st = InterpState::new(initial_pen_down);
-        let mut i = 0usize;
-        while i < data.len() {
-            let cb = data[i];
-            if cb <= 0x0F {
-                i = self.exec_special(cb, data, i, &mut st, depth);
-            } else {
-                st.pending_terminal_advance = false;
-                let len = ((cb & 0xF0) >> 4) as f64;
-                let dir = cb & 0x0F;
-                let (vx, vy) = compass_direction_vec(dir);
-                st.cur_x += vx * len * st.scale;
-                st.cur_y += vy * len * st.scale;
-                st.push_cur_if_pen_down();
-            }
-            i += 1;
-        }
-        st.finalize_advance();
-        st.finish(self.above)
+    let count = u16::from_le_bytes([body[2], body[3]]) as usize;
+    let change_number = u16::from_le_bytes([body[4], body[5]]) as usize;
+    let mut off = 6usize.saturating_add(change_number.saturating_mul(4));
+    if off > body.len() {
+        return Err("BigFont change table truncated".to_string());
     }
-
-    fn exec_special(
-        &self,
-        cmd: u8,
-        data: &[u8],
-        index: usize,
-        st: &mut InterpState,
-        depth: usize,
-    ) -> usize {
-        let mut i = index;
-        match cmd {
-            0x00 => {
-                // End of shape definition
-                st.finalize_advance();
-                st.flush_polyline();
-                st.pen_down = false;
-                return data.len(); // terminate loop cleanly
-            }
-            0x01 => {
-                // Pen down
-                st.pending_terminal_advance = false;
-                if !st.pen_down {
-                    st.current_polyline.push((st.cur_x, st.cur_y));
-                    st.pen_down = true;
-                }
-            }
-            0x02 => {
-                // Pen up
-                st.pen_down = false;
-                st.flush_polyline();
-            }
-            0x03 => {
-                // Divide vector lengths by next byte
-                st.pending_terminal_advance = false;
-                if i + 1 < data.len() {
-                    i += 1;
-                    let denom = data[i] as f64;
-                    if denom > 0.0 {
-                        st.scale /= denom;
-                    }
-                }
-            }
-            0x04 => {
-                // Multiply vector lengths by next byte
-                st.pending_terminal_advance = false;
-                if i + 1 < data.len() {
-                    i += 1;
-                    let factor = data[i] as f64;
-                    if factor > 0.0 {
-                        st.scale *= factor;
-                    }
-                }
-            }
-            0x05 => {
-                // Push current location onto stack (max 4 entries in AutoCAD, allow up to 16 safely)
-                st.pending_terminal_advance = false;
-                if st.stack.len() < 16 {
-                    st.stack.push((st.cur_x, st.cur_y));
-                }
-            }
-            0x06 => {
-                // Pop current location from stack
-                st.pending_terminal_advance = false;
-                if let Some((px, py)) = st.stack.pop() {
-                    st.cur_x = px;
-                    st.cur_y = py;
-                    st.flush_polyline();
-                    if st.pen_down {
-                        st.current_polyline.push((st.cur_x, st.cur_y));
-                    }
-                }
-            }
-            0x07 => {
-                // Draw subshape
-                st.pending_terminal_advance = false;
-                i = self.exec_subshape(data, i, st, depth);
-            }
-            0x08 => {
-                // Single X-Y signed displacement
-                if i + 2 < data.len() {
-                    let dx = (data[i + 1] as i8) as f64 * st.scale;
-                    let dy = (data[i + 2] as i8) as f64 * st.scale;
-                    i += 2;
-                    st.cur_x += dx;
-                    st.cur_y += dy;
-                    if st.pen_down {
-                        st.current_polyline.push((st.cur_x, st.cur_y));
-                    } else {
-                        st.pending_terminal_advance = true;
-                    }
-                } else {
-                    i = data.len();
-                }
-            }
-            0x09 => {
-                // Multiple X-Y displacements terminated by (0, 0)
-                while i + 2 < data.len() {
-                    let dx_raw = data[i + 1] as i8;
-                    let dy_raw = data[i + 2] as i8;
-                    i += 2;
-                    if dx_raw == 0 && dy_raw == 0 {
-                        break;
-                    }
-                    st.cur_x += (dx_raw as f64) * st.scale;
-                    st.cur_y += (dy_raw as f64) * st.scale;
-                    if st.pen_down {
-                        st.current_polyline.push((st.cur_x, st.cur_y));
-                    } else {
-                        st.pending_terminal_advance = true;
-                    }
-                }
-            }
-            0x0A => {
-                // Octant arc: (radius: u8, octant_spec: i8)
-                st.pending_terminal_advance = false;
-                if i + 2 < data.len() {
-                    let radius = (data[i + 1] as f64) * st.scale;
-                    let flag = data[i + 2] as i8;
-                    i += 2;
-                    let start_oct = ((flag as u8 & 0x70) >> 4) as f64;
-                    let count_raw = (flag as u8 & 0x07) as usize;
-                    let oct_count = if count_raw == 0 { 8 } else { count_raw };
-                    let is_cw = flag < 0;
-
-                    let start_ang = start_oct * FRAC_PI_4;
-                    let span = (oct_count as f64) * FRAC_PI_4;
-                    let end_ang = if is_cw {
-                        start_ang - span
-                    } else {
-                        start_ang + span
-                    };
-                    let cx = st.cur_x - radius * start_ang.cos();
-                    let cy = st.cur_y - radius * start_ang.sin();
-                    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
-                    if st.pen_down && !pts.is_empty() {
-                        if !st.current_polyline.is_empty() {
-                            st.current_polyline.pop();
-                        }
-                        st.current_polyline.extend_from_slice(&pts);
-                    }
-                    if let Some(&(ex, ey)) = pts.last() {
-                        st.cur_x = ex;
-                        st.cur_y = ey;
-                    }
-                } else {
-                    i = data.len();
-                }
-            }
-            0x0B => {
-                // Fractional arc: (start_off, end_off, high_r, low_r, octant_spec)
-                st.pending_terminal_advance = false;
-                if i + 5 < data.len() {
-                    let start_off = data[i + 1] as f64;
-                    let end_off = data[i + 2] as f64;
-                    let hr = data[i + 3] as f64;
-                    let lr = data[i + 4] as f64;
-                    let flag = data[i + 5] as i8;
-                    i += 5;
-
-                    let radius = (hr * 256.0 + lr) * st.scale;
-                    let n1 = ((flag as u8 & 0x70) >> 4) as f64;
-                    let mut n2 = (flag as u8 & 0x07) as i32;
-                    if n2 == 0 {
-                        n2 = 8;
-                    }
-                    if end_off != 0.0 {
-                        n2 -= 1;
-                    }
-                    let is_cw = flag < 0;
-                    let sign = if is_cw { -1.0 } else { 1.0 };
-                    let start_ang = FRAC_PI_4 * n1 + (FRAC_PI_4 * start_off / 256.0) * sign;
-                    let end_ang =
-                        FRAC_PI_4 * n1 + (FRAC_PI_4 * (n2 as f64) + FRAC_PI_4 * end_off / 256.0) * sign;
-
-                    let cx = st.cur_x - radius * start_ang.cos();
-                    let cy = st.cur_y - radius * start_ang.sin();
-                    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
-                    if st.pen_down && !pts.is_empty() {
-                        if !st.current_polyline.is_empty() {
-                            st.current_polyline.pop();
-                        }
-                        st.current_polyline.extend_from_slice(&pts);
-                    }
-                    if let Some(&(ex, ey)) = pts.last() {
-                        st.cur_x = ex;
-                        st.cur_y = ey;
-                    }
-                } else {
-                    i = data.len();
-                }
-            }
-            0x0C => {
-                // Single bulge arc: (dx: i8, dy: i8, bulge: i8)
-                st.pending_terminal_advance = false;
-                if i + 3 < data.len() {
-                    let dx = (data[i + 1] as i8) as f64 * st.scale;
-                    let dy = (data[i + 2] as i8) as f64 * st.scale;
-                    let bulge_raw = (data[i + 3] as i8).max(-127);
-                    i += 3;
-                    apply_bulge_segment(st, dx, dy, (bulge_raw as f64) / 127.0);
-                } else {
-                    i = data.len();
-                }
-            }
-            0x0D => {
-                // Multiple bulge arcs terminated by (0, 0)
-                st.pending_terminal_advance = false;
-                while i + 2 < data.len() {
-                    let dx_raw = data[i + 1] as i8;
-                    let dy_raw = data[i + 2] as i8;
-                    if dx_raw == 0 && dy_raw == 0 {
-                        i += 2;
-                        break;
-                    }
-                    if i + 3 >= data.len() {
-                        i = data.len();
-                        break;
-                    }
-                    let bulge_raw = (data[i + 3] as i8).max(-127);
-                    i += 3;
-                    let dx = (dx_raw as f64) * st.scale;
-                    let dy = (dy_raw as f64) * st.scale;
-                    apply_bulge_segment(st, dx, dy, (bulge_raw as f64) / 127.0);
-                }
-            }
-            0x0E => {
-                // Vertical-only next command flag: skip next command in horizontal mode
-                st.pending_terminal_advance = false;
-                if !self.vertical_dual_mode && i + 1 < data.len() {
-                    i = self.skip_bigfont_command(data, i + 1);
-                }
-            }
-            _ => {}
-        }
-        i
-    }
-
-    fn exec_subshape(
-        &self,
-        data: &[u8],
-        index: usize,
-        st: &mut InterpState,
-        depth: usize,
-    ) -> usize {
-        let mut i = index;
-        st.flush_polyline();
-
-        if i + 1 >= data.len() {
-            return data.len();
-        }
-        i += 1;
-        if self.vertical_dual_mode && data[i] == 0x8E {
-            return i;
-        }
-        if self.vertical_dual_mode && data[i] == 0x8F {
-            return (i + 1).min(data.len().saturating_sub(1));
-        }
-        let mut ox = st.cur_x;
-        let mut oy = st.cur_y;
-        let mut sub_w = st.scale * self.above;
-        let mut sub_h = sub_w;
-        let first = data[i] as u16;
-        let sub_code = if first == 0 {
-            // Extended BigFont primitive: 7, 0, code_hi, code_lo, ox, oy, [w], h
-            let needed = if self.is_extended { 6 } else { 5 };
-            if i + needed >= data.len() {
-                return data.len();
-            }
-            let code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
-            ox = ((data[i + 3] as i8) as f64) * st.scale;
-            oy = ((data[i + 4] as i8) as f64) * st.scale;
-            if self.is_extended {
-                sub_w = (data[i + 5] as f64) * st.scale;
-                sub_h = (data[i + 6] as f64) * st.scale;
-                i += 6;
-            } else {
-                sub_h = (data[i + 5] as f64) * st.scale;
-                sub_w = sub_h;
-                i += 5;
-            }
-            code
-        } else {
-            first
+    let mut total_glyph_bytes = 0usize;
+    for _ in 0..count {
+        let Some(rec) = body.get(off..off + 8) else {
+            break;
         };
-
-        if sub_code == 0 || depth >= MAX_SUBSHAPE_DEPTH {
-            return i;
+        off += 8;
+        let code = u16::from_le_bytes([rec[0], rec[1]]);
+        let len = u16::from_le_bytes([rec[2], rec[3]]) as usize;
+        let abs_offset = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+        if code == 0 || len == 0 {
+            continue;
         }
-        let Some(sub_raw) = self.glyphs.get(&sub_code) else {
-            return i;
-        };
-        let sub_bytes = self.prepare_glyph_bytecode(sub_code, sub_raw);
-        let sub = self.interpret_bigfont_bytecode(sub_bytes, false, depth + 1);
-        let (min_x, min_y, max_x, max_y) = polylines_bbox(&sub.polylines);
-        let bw = (max_x - min_x).max(0.0);
-        let bh = (max_y - min_y).max(0.0);
-        let sx = if bw > 1e-9 { sub_w / bw } else { st.scale };
-        let sy = if bh > 1e-9 { sub_h / bh } else { st.scale };
-        let base_x = if bw > 1e-9 { min_x } else { 0.0 };
-        let base_y = if bh > 1e-9 { min_y } else { 0.0 };
-
-        for pl in sub.polylines {
-            if pl.len() >= 2 {
-                st.polylines.push(
-                    pl.into_iter()
-                        .map(|(px, py)| (ox + (px - base_x) * sx, oy + (py - base_y) * sy))
-                        .collect(),
-                );
-            }
+        if abs_offset.saturating_add(len) > full_bytes.len() {
+            continue;
         }
-        // BigFont code #2 is the horizontal cell advance marker in hztxt/gbcbig.
-        if sub_code == 2 {
-            let cell_adv = sub.advance * sx;
-            if cell_adv > st.cur_x {
-                st.cur_x = cell_adv;
-            }
-            st.has_explicit_advance = true;
-        }
-        st.current_polyline.clear();
-        i
-    }
-
-    fn skip_bigfont_command(&self, data: &[u8], index: usize) -> usize {
-        if index >= data.len() {
-            return index;
-        }
-        let cb = data[index];
-        match cb {
-            0x00 | 0x01 | 0x02 | 0x05 | 0x06 | 0x0E => index,
-            0x03 | 0x04 => (index + 1).min(data.len().saturating_sub(1)),
-            0x07 => {
-                let next = index + 1;
-                if next >= data.len() {
-                    return data.len().saturating_sub(1);
-                }
-                if self.vertical_dual_mode && data[next] == 0x8E {
-                    return next;
-                }
-                if self.vertical_dual_mode && data[next] == 0x8F {
-                    return (next + 1).min(data.len().saturating_sub(1));
-                }
-                if data[next] == 0 {
-                    let extra = if self.is_extended { 6 } else { 5 };
-                    (next + extra).min(data.len().saturating_sub(1))
-                } else {
-                    next
-                }
-            }
-            0x08 => (index + 2).min(data.len().saturating_sub(1)),
-            0x09 => {
-                let mut i = index;
-                while i + 2 < data.len() {
-                    let x = data[i + 1];
-                    let y = data[i + 2];
-                    i += 2;
-                    if x == 0 && y == 0 {
-                        break;
-                    }
-                }
-                i
-            }
-            0x0A => (index + 2).min(data.len().saturating_sub(1)),
-            0x0B => (index + 5).min(data.len().saturating_sub(1)),
-            0x0C => (index + 3).min(data.len().saturating_sub(1)),
-            0x0D => {
-                let mut i = index;
-                while i + 2 < data.len() {
-                    let x = data[i + 1];
-                    let y = data[i + 2];
-                    if x == 0 && y == 0 {
-                        i += 2;
-                        break;
-                    }
-                    if i + 3 >= data.len() {
-                        return data.len().saturating_sub(1);
-                    }
-                    i += 3;
-                }
-                i
-            }
-            _ => index,
+        total_glyph_bytes = total_glyph_bytes.saturating_add(len);
+        if total_glyph_bytes > MAX_BIGFONT_TOTAL_GLYPH_BYTES {
+            return Err(format!(
+                "BigFont '{name}' glyph payload exceeds 32 MiB safety budget (overlapping-offset bomb guard)"
+            ));
         }
     }
-}
-
-struct InterpState {
-    cur_x: f64,
-    cur_y: f64,
-    scale: f64,
-    pen_down: bool,
-    current_polyline: Vec<(f64, f64)>,
-    polylines: Vec<Vec<(f64, f64)>>,
-    stack: Vec<(f64, f64)>,
-    has_explicit_advance: bool,
-    pending_terminal_advance: bool,
-}
-
-impl InterpState {
-    fn new(initial_pen_down: bool) -> Self {
-        let mut current_polyline = Vec::new();
-        if initial_pen_down {
-            current_polyline.push((0.0, 0.0));
-        }
-        Self {
-            cur_x: 0.0,
-            cur_y: 0.0,
-            scale: 1.0,
-            pen_down: initial_pen_down,
-            current_polyline,
-            polylines: Vec::new(),
-            stack: Vec::new(),
-            has_explicit_advance: false,
-            pending_terminal_advance: false,
-        }
-    }
-
-    fn push_cur_if_pen_down(&mut self) {
-        if self.pen_down {
-            self.current_polyline.push((self.cur_x, self.cur_y));
-        }
-    }
-
-    fn flush_polyline(&mut self) {
-        if self.current_polyline.len() >= 2 {
-            self.polylines.push(std::mem::take(&mut self.current_polyline));
-        } else {
-            self.current_polyline.clear();
-        }
-    }
-
-    fn has_ink(&self) -> bool {
-        self.current_polyline.len() >= 2 || self.polylines.iter().any(|pl| pl.len() >= 2)
-    }
-
-    fn finalize_advance(&mut self) {
-        if !self.pending_terminal_advance {
-            return;
-        }
-        if self.cur_x.abs() > 1e-6 || !self.has_ink() {
-            self.has_explicit_advance = true;
-        }
-    }
-
-    fn finish(mut self, above: f64) -> ShxGlyphStrokes {
-        self.flush_polyline();
-        let (_, _, max_x, _) = polylines_bbox(&self.polylines);
-        let advance = if self.has_explicit_advance || self.cur_x > 1e-6 {
-            self.cur_x.max(0.0)
-        } else if !self.polylines.is_empty() && max_x > 0.0 {
-            max_x + 0.2 * above.max(1.0)
-        } else {
-            0.5 * above.max(1.0)
-        };
-        ShxGlyphStrokes {
-            polylines: self.polylines,
-            advance,
-        }
-    }
-}
-
-/// AutoCAD 16-direction octant-box unit vector table (`dir = 0..15`).
-fn compass_direction_vec(dir: u8) -> (f64, f64) {
-    match dir & 0x0F {
-        0 => (1.0, 0.0),
-        1 => (1.0, 0.5),
-        2 => (1.0, 1.0),
-        3 => (0.5, 1.0),
-        4 => (0.0, 1.0),
-        5 => (-0.5, 1.0),
-        6 => (-1.0, 1.0),
-        7 => (-1.0, 0.5),
-        8 => (-1.0, 0.0),
-        9 => (-1.0, -0.5),
-        10 => (-1.0, -1.0),
-        11 => (-0.5, -1.0),
-        12 => (0.0, -1.0),
-        13 => (0.5, -1.0),
-        14 => (1.0, -1.0),
-        _ => (1.0, -0.5),
-    }
-}
-
-fn tessellate_arc(
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    start_ang: f64,
-    end_ang: f64,
-    is_cw: bool,
-) -> Vec<(f64, f64)> {
-    let start_pt = (cx + radius * start_ang.cos(), cy + radius * start_ang.sin());
-    let end_pt = (cx + radius * end_ang.cos(), cy + radius * end_ang.sin());
-    if radius.abs() < 1e-9 {
-        return vec![start_pt, end_pt];
-    }
-    let included = (end_ang - start_ang).abs();
-    let num_segs = ((included / ARC_CIRCLE_SPAN).floor() as usize).max(1);
-    let mut pts = Vec::with_capacity(num_segs + 1);
-    pts.push(start_pt);
-    for s in 1..num_segs {
-        let t = (s as f64) / (num_segs as f64);
-        let ang = if is_cw {
-            start_ang - t * included
-        } else {
-            start_ang + t * included
-        };
-        pts.push((cx + radius * ang.cos(), cy + radius * ang.sin()));
-    }
-    pts.push(end_pt);
-    pts
-}
-
-fn apply_bulge_segment(st: &mut InterpState, dx: f64, dy: f64, bulge_raw: f64) {
-    let bulge = bulge_raw.clamp(-1.0, 1.0);
-    let sx = st.cur_x;
-    let sy = st.cur_y;
-    let ex = sx + dx;
-    let ey = sy + dy;
-    st.cur_x = ex;
-    st.cur_y = ey;
-
-    if !st.pen_down {
-        return;
-    }
-    if bulge.abs() < 1e-6 {
-        st.current_polyline.push((ex, ey));
-        return;
-    }
-
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 {
-        return;
-    }
-    let is_cw = bulge < 0.0;
-    let theta = 4.0 * bulge.abs().atan();
-    let half_sin = (theta / 2.0).sin();
-    if half_sin.abs() < 1e-9 {
-        st.current_polyline.push((ex, ey));
-        return;
-    }
-    let radius = chord / (2.0 * half_sin);
-    let mid_x = sx + 0.5 * dx;
-    let mid_y = sy + 0.5 * dy;
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let offset = (radius * (theta / 2.0).cos()).abs();
-    let (cx, cy) = if is_cw {
-        (mid_x - nx * offset, mid_y - ny * offset)
-    } else {
-        (mid_x + nx * offset, mid_y + ny * offset)
-    };
-
-    let start_ang = (sy - cy).atan2(sx - cx);
-    let mut end_ang = (ey - cy).atan2(ex - cx);
-    if is_cw {
-        if end_ang >= start_ang {
-            end_ang -= 2.0 * PI;
-        }
-    } else if end_ang <= start_ang {
-        end_ang += 2.0 * PI;
-    }
-    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
-    if pts.len() > 1 {
-        st.current_polyline.extend_from_slice(&pts[1..]);
-    }
-}
-
-fn polylines_bbox(polylines: &[Vec<(f64, f64)>]) -> (f64, f64, f64, f64) {
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for pl in polylines {
-        for &(x, y) in pl {
-            xmin = xmin.min(x);
-            ymin = ymin.min(y);
-            xmax = xmax.max(x);
-            ymax = ymax.max(y);
-        }
-    }
-    if !xmin.is_finite() {
-        (0.0, 0.0, 0.0, 0.0)
-    } else {
-        (xmin, ymin, xmax, ymax)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Binary SHX Container Parsers (Shapes 1.0/1.1, Unifont 1.0, BigFont 1.0)
-// ---------------------------------------------------------------------------
-
-fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
-    let s = bytes
-        .get(off..off + 2)
-        .ok_or_else(|| format!("Unexpected EOF reading u16 at {off}"))?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
-    let s = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| format!("Unexpected EOF reading u32 at {off}"))?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(())
 }
 
 fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
@@ -1038,149 +406,6 @@ fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
     Ok((kind, end + 1))
 }
 
-fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Result<ShxFont, String> {
-    let body = &full_bytes[body_offset..];
-    if body.len() < 6 {
-        return Err("BigFont SHX body too short".to_string());
-    }
-    let _item_len = read_u16_le(body, 0)?;
-    let count = read_u16_le(body, 2)? as usize;
-    let change_number = read_u16_le(body, 4)? as usize;
-
-    let mut off = 6usize + change_number.saturating_mul(4);
-    if off > body.len() {
-        return Err("BigFont change table truncated".to_string());
-    }
-
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        if off + 8 > body.len() {
-            break;
-        }
-        let code = read_u16_le(body, off)?;
-        let len = read_u16_le(body, off + 2)? as usize;
-        let abs_offset = read_u32_le(body, off + 4)? as usize;
-        off += 8;
-        if code != 0 || len != 0 || abs_offset != 0 {
-            items.push((code, len, abs_offset));
-        }
-    }
-
-    let mut glyphs = HashMap::new();
-    let mut info = String::new();
-    let mut above = 8.0f64;
-    let mut below = 2.0f64;
-    let mut is_extended = false;
-    let mut vertical_dual_mode = false;
-
-    // Cap total copied BigFont glyph bytes (32 MiB) to stop overlapping-offset OOM bombs
-    // (a 580 KB file declaring 65535 entries pointing to the same 65535-byte slice -> 4.29 GiB).
-    const MAX_BIGFONT_TOTAL_GLYPH_BYTES: usize = 32 * 1024 * 1024;
-    let mut total_glyph_bytes = 0usize;
-
-    for (code, len, abs_offset) in items {
-        let end = abs_offset.saturating_add(len);
-        if end > full_bytes.len() || len == 0 {
-            continue;
-        }
-        let raw = &full_bytes[abs_offset..end];
-        if code == 0 {
-            if let Some(nul) = raw.iter().position(|&b| b == 0) {
-                info = String::from_utf8_lossy(&raw[..nul]).to_string();
-                let mut m = nul + 1;
-                while m < raw.len() && raw[m] == 0 {
-                    m += 1;
-                }
-                let rem = raw.len().saturating_sub(m);
-                if rem >= 5
-                    || (rem == 4 && raw[m + 1] == 0 && raw[m + 3] > 0 && raw[m + 3] != raw[m])
-                {
-                    above = (raw[m] as f64).max(1.0);
-                    below = 0.0;
-                    is_extended = true;
-                } else if rem == 4 {
-                    above = (raw[m] as f64).max(1.0);
-                    below = raw[m + 1] as f64;
-                    is_extended = false;
-                } else if rem == 3 {
-                    above = (raw[m] as f64).max(1.0);
-                    below = 0.0;
-                    let modes = raw[m + 1];
-                    vertical_dual_mode = modes == 2;
-                    is_extended = vertical_dual_mode;
-                }
-            }
-            continue;
-        }
-        total_glyph_bytes = total_glyph_bytes.saturating_add(raw.len());
-        if total_glyph_bytes > MAX_BIGFONT_TOTAL_GLYPH_BYTES {
-            return Err(format!(
-                "BigFont '{name}' glyph payload exceeds 32 MiB safety budget (overlapping-offset bomb guard)"
-            ));
-        }
-        glyphs.insert(code, raw.to_vec());
-    }
-
-    // File-level width-header detection: real-world bigfont files either carry a
-    // uniform `[width, 0x00]` record header on every CJK glyph (HZTXT.SHX /
-    // AllInOneBig.shx: 7023/7023 records start `30 00`) or none at all. Require
-    // unanimity across a minimum sample so per-glyph coincidences can never
-    // trigger stripping.
-    let mut voters = 0usize;
-    let mut width_byte: Option<u8> = None;
-    let mut unanimous = true;
-    for (&code, raw) in glyphs.iter() {
-        if code <= 0xFF || raw.len() < 3 {
-            continue;
-        }
-        voters += 1;
-        match width_byte {
-            None => {
-                // Only vector bytes (0x10+) are single-byte complete instructions:
-                // a 0x00 after them is unambiguously shape end, and a glyph truly
-                // consisting of `[vector, 0x00]` is inkless either way. Opcode bytes
-                // (0x00-0x0F) carry operand bytes, so e.g. a glyph starting with a
-                // vertical pen-up displacement `08 00 yy` must never be mistaken
-                // for a record prefix.
-                if raw[1] == 0 && raw[0] >= 0x10 {
-                    width_byte = Some(raw[0]);
-                } else {
-                    unanimous = false;
-                    break;
-                }
-            }
-            Some(w) => {
-                if raw[0] != w || raw[1] != 0 {
-                    unanimous = false;
-                    break;
-                }
-            }
-        }
-    }
-    let bigfont_width_header = if unanimous && voters >= 8 {
-        width_byte
-    } else {
-        None
-    };
-
-    Ok(ShxFont {
-        name,
-        kind: ShxFontKind::Bigfont,
-        above,
-        below,
-        is_bigfont: true,
-        is_extended,
-        vertical_dual_mode,
-        info,
-        has_header_shape0: true,
-        native: None,
-        glyphs,
-        names: HashMap::new(),
-        bigfont_width_header,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // SHX Font Registry & Text Layout
 // ---------------------------------------------------------------------------
 
@@ -1249,6 +474,10 @@ impl ShxFontRegistry {
                 }
             }
         }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.fonts.values().map(ShxFont::estimated_bytes).sum()
     }
 
     /// Insert a pre-parsed `ShxFont` directly (keyed by lowercase basename without `.shx`).
@@ -1495,14 +724,56 @@ impl ShxFontRegistry {
     }
 }
 
-const MAX_SHX_CACHE_ENTRIES: usize = 8;
+/// Entry-count and estimated-byte limits of a process-level LRU cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
 
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<ShxFontRegistry>)>>> =
-    OnceLock::new();
+impl CacheLimits {
+    /// Remove the oldest (front) entries until `cache` fits both limits.
+    ///
+    /// The newest entry always stays, even when it exceeds the limits on its own. Evicted
+    /// entries are returned so the caller can drop them after releasing the cache lock.
+    #[must_use = "drop evicted entries after releasing the cache lock"]
+    pub fn evict_oldest<T>(&self, cache: &mut Vec<T>, bytes_of: impl Fn(&T) -> usize) -> Vec<T> {
+        let mut bytes = cache.iter().fold(0usize, |sum, entry| sum.saturating_add(bytes_of(entry)));
+        let mut excess = 0;
+        while cache.len() - excess > 1
+            && (cache.len() - excess > self.max_entries || bytes > self.max_bytes)
+        {
+            bytes = bytes.saturating_sub(bytes_of(&cache[excess]));
+            excess += 1;
+        }
+        cache.drain(..excess).collect()
+    }
+}
+
+/// Used until the host registers its own limits. The byte limit leaves room for two large
+/// registries (with and without `--shx-dir`), which one request can look up alternately.
+const DEFAULT_SHX_CACHE_LIMITS: CacheLimits =
+    CacheLimits { max_entries: 8, max_bytes: 128 * 1024 * 1024 };
+
+static SHX_CACHE_LIMITS: OnceLock<CacheLimits> = OnceLock::new();
+
+/// Set the process-wide SHX registry cache limits; only the first call takes effect.
+/// This crate sits below `cad-runtime`, so the host passes in its `RuntimeConfig` values.
+pub fn register_shx_cache_limits(limits: CacheLimits) {
+    let _ = SHX_CACHE_LIMITS.set(limits);
+}
+
+struct CachedRegistry {
+    key: String,
+    bytes: usize,
+    registry: Arc<ShxFontRegistry>,
+}
+
+static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedRegistry>>> = OnceLock::new();
 
 fn lock_shx_cache(
-    m: &Mutex<Vec<(String, Arc<ShxFontRegistry>)>>,
-) -> std::sync::MutexGuard<'_, Vec<(String, Arc<ShxFontRegistry>)>> {
+    m: &Mutex<Vec<CachedRegistry>>,
+) -> std::sync::MutexGuard<'_, Vec<CachedRegistry>> {
     m.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
         g.clear();
@@ -1524,9 +795,9 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
     let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
         let mut guard = lock_shx_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
             let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
+            let out = Arc::clone(&entry.registry);
             guard.push(entry);
             return out;
         }
@@ -1535,20 +806,28 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
         Some(dir) => ShxFontRegistry::with_dirs([dir]),
         None => ShxFontRegistry::new(),
     });
-    let evicted = {
-        let mut guard = lock_shx_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
+    let entry = CachedRegistry {
+        key: cache_key,
+        bytes: reg.estimated_bytes(),
+        registry: Arc::clone(&reg),
     };
+    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
+    let evicted = insert_registry(&mut lock_shx_cache(map), entry, limits);
     drop(evicted);
     reg
+}
+
+/// Insert `entry` as the newest one, returning the entries it replaced or pushed out.
+fn insert_registry(
+    cache: &mut Vec<CachedRegistry>,
+    entry: CachedRegistry,
+    limits: &CacheLimits,
+) -> Vec<CachedRegistry> {
+    let replaced = cache.iter().position(|e| e.key == entry.key).map(|pos| cache.remove(pos));
+    cache.push(entry);
+    let mut evicted = limits.evict_oldest(cache, |e| e.bytes);
+    evicted.extend(replaced);
+    evicted
 }
 
 /// Parent directory of a drawing path, mapping a bare filename (`"d.dxf"`) to `"."`.
@@ -1567,7 +846,7 @@ fn drawing_parent_dir(drawing_path: &Path) -> Option<&Path> {
 /// `CADPEEK_SHX_DIR`, then the standard directories. When the drawing has no bundled SHX
 /// fonts this is exactly [`cached_shx_registry`]. The cache key includes the bundled
 /// directories, so registries of different drawing directories are never mixed, and the
-/// shared cache keeps its `MAX_SHX_CACHE_ENTRIES` bound.
+/// shared cache keeps its [`CacheLimits`] entry-count and estimated-byte bounds.
 pub fn cached_shx_registry_for_drawing(
     extra_dir: Option<&Path>,
     drawing_path: Option<&Path>,
@@ -1594,9 +873,9 @@ pub fn cached_shx_registry_for_drawing(
     let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
         let mut guard = lock_shx_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
             let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
+            let out = Arc::clone(&entry.registry);
             guard.push(entry);
             return out;
         }
@@ -1607,18 +886,13 @@ pub fn cached_shx_registry_for_drawing(
     }
     dirs.extend(local_dirs.iter().map(PathBuf::as_path));
     let reg = Arc::new(ShxFontRegistry::with_dirs(dirs));
-    let evicted = {
-        let mut guard = lock_shx_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
+    let entry = CachedRegistry {
+        key: cache_key,
+        bytes: reg.estimated_bytes(),
+        registry: Arc::clone(&reg),
     };
+    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
+    let evicted = insert_registry(&mut lock_shx_cache(map), entry, limits);
     drop(evicted);
     reg
 }
@@ -2271,10 +1545,10 @@ mod tests {
         // GB2312 一 and 二 both draw an equivalent primitive. The first
         // primitive ends the shape with the pen down; the second explicitly
         // lifts the pen first. Both forms have completed the same stroke.
-        let one = [0x07, 0x03, 0x02, 0x08, 10, 0, 0x00];
-        let two = [0x07, 0x04, 0x02, 0x08, 10, 0, 0x00];
-        let pen_down_at_end = [0x01, 0x80, 0x84, 0x00];
-        let pen_up_at_end = [0x01, 0x80, 0x84, 0x02, 0x00];
+        let one = [0x00, 0x07, 0x03, 0x02, 0x08, 10, 0, 0x00];
+        let two = [0x00, 0x07, 0x04, 0x02, 0x08, 10, 0, 0x00];
+        let pen_down_at_end = [0x00, 0x01, 0x80, 0x84, 0x00];
+        let pen_up_at_end = [0x00, 0x01, 0x80, 0x84, 0x02, 0x00];
         let bytes = build_bigfont_shx(
             "Synthetic GB2312",
             10,
@@ -2297,7 +1571,7 @@ mod tests {
             .expect("decode 二");
         assert_eq!(
             two.polylines,
-            vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]]
+            vec![vec![(0.0, 0.0), (8.0, 0.0), (8.0, 8.0)]]
         );
         assert_eq!(one, two);
 
@@ -2309,114 +1583,20 @@ mod tests {
         assert_eq!(layout.polylines.len(), 2);
         assert_eq!(layout.missing_glyphs, 1);
         assert_eq!(layout.missing_chars, vec!['四']);
-        assert_eq!(layout.total_width, 30.0);
+        assert_eq!(layout.total_width, 46.0);
     }
 
     #[test]
-    fn test_bigfont_width_header_uniform_file_decodes_strokes() {
-        // Real-world HZTXT.SHX: every glyph record unanimously starts with the
-        // same `[0x30, 0x00]` record prefix. File-level unanimity gates the strip,
-        // so decode must yield the strokes following the prefix.
-        let stroke: &[u8] = &[0x01, 0x84, 0x02, 0x00]; // pen down, north 8, pen up, end
-        let mut glyphs: Vec<(u16, &[u8])> = Vec::new();
-        let mut owned: Vec<Vec<u8>> = Vec::new();
-        for i in 0..8u16 {
-            let mut rec = vec![0x30, 0x00];
-            rec.extend_from_slice(stroke);
-            owned.push(rec);
-            let _ = i;
-        }
-        for (i, rec) in owned.iter().enumerate() {
-            glyphs.push((0xD2BB + i as u16, rec.as_slice()));
-        }
-        let bin = build_bigfont_shx("Test WidthHdr", 10, 0, 0, &glyphs);
-        let font = ShxFont::parse("hztxt", &bin).expect("parse uniform width-header bigfont");
-        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
-        assert!(
-            !g.polylines.is_empty(),
-            "uniform width-header glyph must produce strokes, not empty geometry"
-        );
-        assert!(
-            g.advance > 0.0,
-            "advance must come from cursor travel / subshape mechanism, got {}",
-            g.advance
-        );
-    }
-
-    #[test]
-    fn test_bigfont_width_header_not_guessed_in_nonuniform_file() {
-        // A font whose glyph records do NOT unanimously share a width header must
-        // never have `[vector, 0x00]`-leading glyphs stripped: a 1-stroke glyph
-        // starting with vector byte 0x1A followed by more bytecode is legitimate
-        // drawing data, and even a `[0x10, 0x00]` start must survive intact.
-        let plain: &[u8] = &[0x01, 0x84, 0x02, 0x00];
-        let tricky: &[u8] = &[0x10, 0x00, 0x01, 0x84, 0x02, 0x00];
-        let mut owned: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..7 {
-            owned.push(plain.to_vec());
-        }
-        owned.push(tricky.to_vec());
-        let glyphs: Vec<(u16, &[u8])> = owned
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
-            .collect();
-        let bin = build_bigfont_shx("Test NonUniform", 10, 0, 0, &glyphs);
-        let font = ShxFont::parse("mixed", &bin).expect("parse non-uniform bigfont");
-        assert!(
-            font.bigfont_width_header.is_none(),
-            "non-uniform file must not acquire a width-header flag"
-        );
-    }
-
-    #[test]
-    fn test_bigfont_width_header_unanimity_broken_by_one_dissenter() {
-        // 7 records with `[0x30, 0x00]` + 1 without: unanimity is broken, so the
-        // file must not be treated as width-headed even though most records match.
-        let hdr_stroke: &[u8] = &[0x30, 0x00, 0x01, 0x84, 0x02, 0x00];
-        let bare_stroke: &[u8] = &[0x01, 0x84, 0x02, 0x00];
-        let mut owned: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..7 {
-            owned.push(hdr_stroke.to_vec());
-        }
-        owned.push(bare_stroke.to_vec());
-        let glyphs: Vec<(u16, &[u8])> = owned
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
-            .collect();
-        let bin = build_bigfont_shx("Test Dissenter", 10, 0, 0, &glyphs);
-        let font = ShxFont::parse("dissenter", &bin).expect("parse dissenter bigfont");
-        assert!(
-            font.bigfont_width_header.is_none(),
-            "one dissenting record must disable the file-level width header"
-        );
-    }
-
-    #[test]
-    fn test_bigfont_opcode_first_glyphs_never_acquire_prefix() {
-        // Review scenario: a font where every glyph legitimately starts with a
-        // vertical pen-up displacement `08 00 yy` (opcode 0x08 with x operand 0x00).
-        // The 0x00 is an operand byte, not a shape terminator — treating `08 00` as
-        // a record prefix would eat the displacement and misalign all bytecode.
-        let vert_move: &[u8] = &[0x08, 0x00, 40, 0x01, 0x84, 0x02, 0x00];
-        let owned: Vec<Vec<u8>> = (0..8).map(|_| vert_move.to_vec()).collect();
-        let glyphs: Vec<(u16, &[u8])> = owned
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (0xD2BB + i as u16, r.as_slice()))
-            .collect();
-        let bin = build_bigfont_shx("Test OpcodeFirst", 10, 0, 0, &glyphs);
-        let font = ShxFont::parse("opcode_first", &bin).expect("parse opcode-first bigfont");
-        assert!(
-            font.bigfont_width_header.is_none(),
-            "opcode-first glyph records must never be read as a record prefix"
-        );
-        let g = font.decode_glyph(0xD2BB, 10.0, 1.0).expect("decode glyph");
-        assert!(
-            !g.polylines.is_empty(),
-            "opcode-first glyph must keep its strokes"
-        );
+    fn test_bigfont_leading_nul_empty_name_decodes_strokes_and_advance() {
+        // Real BricsCAD gbcbig.shx records begin with a single 0x00 empty-name
+        // terminator before bytecode; delegating to acadrust::shx skips the name
+        // cleanly instead of stopping at byte 0 with empty geometry.
+        let glyph: &[u8] = &[0x00, 0x01, 0x80, 0x84, 0x02, 0x08, 10, 0, 0x00];
+        let bin = build_bigfont_shx("Test EmptyName", 10, 0, 0, &[(0xC8AB, glyph)]);
+        let font = ShxFont::parse("gbcbig", &bin).expect("parse empty-name bigfont");
+        let g = font.decode_glyph(0xC8AB, 10.0, 1.0).expect("decode glyph");
+        assert!(!g.polylines.is_empty(), "leading NUL name must not swallow glyph strokes");
+        assert!(g.advance > 0.0, "expected positive advance, got {}", g.advance);
     }
 
     #[test]
@@ -2557,6 +1737,53 @@ mod tests {
             ]
         );
         assert!(autocad_font_dirs(&root.path().join("missing")).is_empty());
+    }
+
+    fn registry_entry(key: &str, glyph_bytes: usize) -> CachedRegistry {
+        let mut glyph = vec![0x10u8; glyph_bytes];
+        glyph[0] = 0; // empty Unifont shape name
+        let mut registry = ShxFontRegistry::default();
+        for (name, bin) in [
+            ("uni", build_unifont_shx("u", 10, 2, 0, &[(0x41, &glyph)])),
+            ("big", build_bigfont_shx("b", 10, 2, 0, &[(0xB0A1, &glyph)])),
+        ] {
+            registry.register_font(ShxFont::parse(name, &bin).unwrap());
+        }
+        let bytes = registry.estimated_bytes();
+        CachedRegistry { key: key.into(), bytes, registry: Arc::new(registry) }
+    }
+
+    #[test]
+    fn shx_registry_cache_evicts_to_limits_and_keeps_borrowed_registries_usable() {
+        const GLYPH: usize = 10_000;
+        let size = registry_entry("size", GLYPH).bytes;
+        // Both the native and the BigFont glyph payloads are charged, with modest overhead.
+        assert!((2 * GLYPH..3 * GLYPH).contains(&size), "{size}");
+
+        let keys = |cache: &[CachedRegistry]| cache.iter().map(|e| e.key.clone()).collect::<Vec<_>>();
+        let limits = CacheLimits { max_entries: 3, max_bytes: 2 * size };
+        let mut cache = Vec::new();
+        let first = registry_entry("a", GLYPH);
+        let borrowed = Arc::clone(&first.registry);
+        drop(insert_registry(&mut cache, first, &limits));
+        for key in ["b", "b", "c"] {
+            drop(insert_registry(&mut cache, registry_entry(key, GLYPH), &limits));
+            assert!(cache.iter().map(|e| e.bytes).sum::<usize>() <= limits.max_bytes);
+        }
+        assert_eq!(keys(&cache), ["b", "c"]);
+        assert_eq!(Arc::strong_count(&borrowed), 1);
+        assert!(borrowed.get("big.shx").is_some_and(|font| font.has_code(0xB0A1)));
+
+        for key in ["d", "e", "f", "g"] {
+            drop(insert_registry(&mut cache, registry_entry(key, 1), &limits));
+            assert!(cache.len() <= limits.max_entries);
+        }
+        assert_eq!(keys(&cache), ["e", "f", "g"]);
+
+        // The newest registry stays even under limits nothing can satisfy.
+        let zero = CacheLimits { max_entries: 0, max_bytes: 0 };
+        assert_eq!(insert_registry(&mut cache, registry_entry("h", GLYPH), &zero).len(), 3);
+        assert_eq!(keys(&cache), ["h"]);
     }
 
     #[test]

@@ -1280,6 +1280,7 @@ const EVAL_CLI_ARGS: &[ArgSpec] = &[
     flg_cli_only("dts", "--dts", None, ArgType::Boolean, false, Some("false"), &[], "Print the built-in compiler.d.ts API declaration to stdout and exit 0"),
     flg_cli_only("workspace", "--workspace", None, ArgType::Path, false, None, &[], "Base directory for resolving relative drawing paths"),
     flg_cli_only("max_instructions", "--max-instructions", None, ArgType::Integer, false, Some("5000000"), &[], "Deterministic VM instruction budget"),
+    flg_cli_only("max_open_bytes", "--max-open-bytes", None, ArgType::Integer, false, Some("134217728"), &[], "Open DrawingDoc total byte budget (default: 128 MiB, max: 1 GiB)"),
     ARG_JSON_CLI_ONLY,
 ];
 
@@ -1308,8 +1309,8 @@ const CAD_EVAL_MCP_DESCRIPTION: &str = "\
 Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad` (zero external Node.js, zero Python/ODA). Return any JSON value or use `console.log()`. Call `cad.dts()` or `cad.help()` at runtime for the full TypeScript declaration. Returning a raster render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) automatically attaches the rendered image inline for visual inspection.
 
 API CONTRACT (`globalThis.cad`):
-- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden? })` -> `DrawingDoc`:
-  - `doc.summary()` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count }`
+- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
+  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
@@ -1321,7 +1322,6 @@ API CONTRACT (`globalThis.cad`):
   - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
   - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
   - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
-  - `doc.exportSpec(out, { include_hidden? })` -> streams active layout to a `DrawingSpec` JSON file inside workspace (bypasses JS 4 MiB / 64 MiB limits)
   - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
   - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
   - `doc.inspect(opts?)`, `doc.query(opts?)`, `doc.measure(opts?)`, `doc.audit(opts?)`, `doc.render(out, opts?)`, `doc.note(out, notes, opts?)`

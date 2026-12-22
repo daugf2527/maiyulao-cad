@@ -212,6 +212,7 @@ pub struct InspectBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extents_bbox: Option<&'a BBoxDict>,
     pub bbox_outliers_excluded: usize,
+    pub excluded_outlier_clusters: usize,
     pub layouts: &'a [LayoutSummary],
     pub rich_other_layouts: &'a [LayoutSummary],
     #[serde(skip_serializing_if = "is_empty_slice")]
@@ -349,6 +350,7 @@ impl<'a> InspectBody<'a> {
             sheet_bbox: res.sheet_bbox.as_ref(),
             extents_bbox: res.extents_bbox.as_ref(),
             bbox_outliers_excluded: res.bbox_outliers_excluded,
+            excluded_outlier_clusters: res.excluded_outlier_clusters,
             layouts: res.layouts.as_slice(),
             rich_other_layouts: res.rich_other_layouts.as_slice(),
             other_layouts: res.other_layouts.as_slice(),
@@ -1034,7 +1036,7 @@ impl<'a> AuditLayoutBody<'a> {
 }
 
 /// Strongly-typed per-layout `audit` entry (`ok` without `doc_id`, carrying inline
-/// `degraded_hints`) for `--layout all` `layouts_data` entries and PyO3 `audit_file`.
+/// `degraded_hints`) for `--layout all` `layouts_data` entries.
 #[derive(Serialize)]
 pub struct AuditLayoutItemEnvelope<'a> {
     pub ok: bool,
@@ -1243,7 +1245,7 @@ impl<'a, Base: Serialize, Extra: Serialize> TypedAgentEnvelope<'a, Base, Extra> 
     }
 
     /// Append `extra` fields directly onto `base` without modifying `doc_id` or `degraded_hints`
-    /// (for non-agent-identity commands such as `axes`, `cross_check`, `pmi`, and PyO3 shims).
+    /// (for non-agent-identity commands such as `axes`, `cross_check`, and `pmi`).
     pub fn append_only(base: Base, extra: Extra) -> Self {
         Self {
             base,

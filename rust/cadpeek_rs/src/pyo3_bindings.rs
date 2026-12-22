@@ -397,26 +397,32 @@ fn diff_files(
     auto_align: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = compute(py, || {
+    let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            topology::diff_impl_opts(
-                &path_a,
-                &path_b,
-                &layout_owned,
+            command_dispatch::execute_diff(command_dispatch::DiffRequest {
+                file_a: &path_a,
+                file_b: &path_b,
+                layout: &layout_owned,
                 auto_rotate,
                 tol,
-                redline_pdf.as_deref(),
-                redline_jpg.as_deref(),
                 auto_align,
-            )
+                with_axes: false,
+                out: None,
+                pdf: redline_pdf.as_deref(),
+                jpg: redline_jpg.as_deref(),
+                theme: "color",
+                ctx: command_dispatch::ContextOpts::default(),
+            })
         }));
         match res {
-            Err(_) => Err("Rust diff panicked safely inside catch_unwind".to_string()),
+            Err(_) => Err(CadError::runtime(
+                "Rust diff panicked safely inside catch_unwind",
+            )),
             Ok(Err(e)) => Err(e),
-            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+            Ok(Ok((_, val))) => Ok(val.to_string()),
         }
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]

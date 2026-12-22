@@ -13,6 +13,7 @@ pub(crate) use fidelity::{
 };
 pub(crate) use preflight::{
     check_encoding, prepare_document_for_write, purge_dangling_handles, PreflightOptions,
+    PreflightOutcome,
 };
 pub use preflight::sanitize_doc_for_dwg_write;
 pub(crate) use references::{check_references, check_references_typed};
@@ -197,9 +198,19 @@ impl<'a> WritebackTransaction<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn stage_with_writer(
         &mut self,
         write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
+        self.stage_with_writer_policy(write, None, verify)
+    }
+
+    fn stage_with_writer_policy(
+        &mut self,
+        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
         if let Some(src) = self.source {
@@ -209,7 +220,7 @@ impl<'a> WritebackTransaction<'a> {
                 ));
             }
         }
-        let path = stage_drawing(self.target, self.is_dwg, write, verify)?;
+        let path = stage_drawing_inner(self.target, self.is_dwg, write, allowed_invalid, verify)?;
         self.staged = Some(path);
         Ok(())
     }
@@ -219,8 +230,17 @@ impl<'a> WritebackTransaction<'a> {
         doc: &CadDocument,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
+        self.stage_document_with_allowed_invalid(doc, None, verify)
+    }
+
+    pub(crate) fn stage_document_with_allowed_invalid(
+        &mut self,
+        doc: &CadDocument,
+        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
+        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+    ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
-        self.stage_with_writer(
+        self.stage_with_writer_policy(
             |writer| {
                 if is_dwg {
                     DwgWriter::write_to_writer(writer, doc)
@@ -231,6 +251,7 @@ impl<'a> WritebackTransaction<'a> {
                         .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
                 }
             },
+            allowed_invalid,
             verify,
         )
     }
@@ -347,10 +368,43 @@ pub(crate) fn publish_annotation(
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
-pub(crate) fn stage_drawing(
+pub(crate) fn check_readback_invalid_policy(
+    reread: &CadDocument,
+    probe: &crate::doc_loader::ProbeInfo,
+    allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
+) -> Result<(), crate::CadError> {
+    if probe.recovered_errors > 0 || probe.skipped_records > 0 {
+        return Err(crate::CadError::runtime(format!(
+            "Annotation readback failed (recovered={}, skipped={}, invalid={})",
+            probe.recovered_errors, probe.skipped_records, probe.invalid_entities
+        )));
+    }
+    if probe.invalid_entities == 0 {
+        return Ok(());
+    }
+    let Some(allowed) = allowed_invalid else {
+        return Err(crate::CadError::runtime(format!(
+            "Annotation readback failed (recovered=0, skipped=0, invalid={})",
+            probe.invalid_entities
+        )));
+    };
+    for ent in reread.entities() {
+        let h = ent.common().handle;
+        if crate::text_decode::entity_has_invalid_coords(ent) && !allowed.contains(&h) {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "Annotation readback introduced invalid entity {:X}",
+                h.value()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn stage_drawing_inner(
     target: &Path,
     is_dwg: bool,
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+    allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
     verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
 ) -> Result<tempfile::TempPath, crate::CadError> {
     use crate::cache_version::check_cancelled;
@@ -382,12 +436,7 @@ pub(crate) fn stage_drawing(
     {
         let (reread, probe) = crate::load_cad_doc(&path)
             .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
-        if probe.recovered_errors > 0 || probe.skipped_records > 0 || probe.invalid_entities > 0 {
-            return Err(crate::CadError::runtime(format!(
-                "Annotation readback failed (recovered={}, skipped={}, invalid={})",
-                probe.recovered_errors, probe.skipped_records, probe.invalid_entities
-            )));
-        }
+        check_readback_invalid_policy(&reread, &probe, allowed_invalid)?;
         verify(&reread)?;
     }
     check_cancelled()?;

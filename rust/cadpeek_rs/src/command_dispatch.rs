@@ -58,8 +58,8 @@ use crate::topology::{diff_impl_opts_with_theme, AuditOutcome, DiffOutcome};
 use crate::json_projection;
 use crate::response_envelope::{
     format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts, AuditLayoutItemEnvelope,
-    Chain2, ExecutedFlag, InspectFormatOpts, MultiLayoutInspectBody, MultiLayoutMeasureBody,
-    ResponseEnvelope, TypedAgentEnvelope,
+    Chain2, Chain3, ExecutedFlag, InspectFormatOpts, InspectFramesSection, MultiLayoutInspectBody,
+    MultiLayoutMeasureBody, ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::{
     inspect_for_output_with_aliases, list_target_layouts_for_all,
@@ -1040,6 +1040,66 @@ pub struct AuditLayoutPrecomputed<'a> {
     pub scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
 }
 
+pub fn audit_all_layouts<'a>(
+    opts: AuditLayoutBuildOpts<'a>,
+    gap_tol: Option<f64>,
+    with_axes: bool,
+    json: bool,
+    bounds: impl Fn(&str) -> Result<Option<[f64; 4]>, CadError>,
+) -> Result<(crate::response_envelope::MultiLayoutAuditBody<'a, Value>, SceneSummarySignals, AuditComplianceMetrics), CadError> {
+    let names = crate::list_target_layouts_for_all_file(opts.file)?;
+    let mut body = crate::response_envelope::MultiLayoutAuditBody {
+        multi_layout: true,
+        active_layout: "all",
+        layout_count: names.len(),
+        domain: opts.domain,
+        total_dims: 0,
+        dim_anomalies_total: 0,
+        dim_anchor_anomalies_total: 0,
+        dim_chain_anomalies_total: 0,
+        layouts_data: Vec::with_capacity(names.len()),
+        native: None,
+    };
+    let mut metrics = AuditComplianceMetrics::default();
+    let mut signals = None;
+    for layout in &names {
+        let bbox_filter = bounds(layout)?;
+        let (res, health) = crate::health_annotate::audit_with_health(
+            opts.file, layout, opts.auto_rotate, bbox_filter, opts.layers, gap_tol,
+        )?;
+        body.total_dims += res.total_dims;
+        body.dim_anomalies_total += res.dim_anomalies.len();
+        body.dim_anchor_anomalies_total += res.dim_anchor_anomalies_total;
+        body.dim_chain_anomalies_total += res.dim_chain_anomalies_total;
+        let prepared = prepare_audit_layout(&res, &AuditLayoutBuildOpts { layout, bbox_filter, ..opts })?;
+        if json {
+            let (grid, summary) = resolve_audit_axis_grid(
+                with_axes, &prepared.domain_result, opts.file, layout, opts.auto_rotate, opts.pack,
+            )?;
+            let item = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                res: &res,
+                health: &health,
+                domain: opts.domain,
+                domain_payload: &prepared.domain_result.payload,
+                extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+                max_anomalies: opts.max_anomalies,
+                item_axis_grid: grid.as_deref(),
+                axis_grid_summary: summary,
+                native: None,
+                context: None,
+                line_faces: None,
+            });
+            body.layouts_data.push(
+                serde_json::to_value(AuditLayoutItemEnvelope { ok: true, body: item })
+                    .map_err(|e| CadError::runtime(format!("Failed serializing layout audit result: {e}")))?,
+            );
+        }
+        metrics.merge_from(&prepared.metrics);
+        signals.get_or_insert(prepared.signals);
+    }
+    Ok((body, signals.unwrap_or_else(|| SceneSummarySignals::from_file(opts.file)), metrics))
+}
+
 /// Compute vertical-domain audit enrichments, compliance metrics, and elicitation signals
 /// purely in typed Rust structs without intermediate `serde_json::Value` DOM construction.
 pub fn prepare_audit_layout(
@@ -1246,27 +1306,44 @@ pub fn attach_audit_enablers_and_envelope(
 // Unified PyO3 Core Builders (3-End Parity: CLI == MCP == PyO3)
 // ---------------------------------------------------------------------------
 
+/// `multi_frame` / `frames` fields appended to the PyO3 `inspect_file` result.
 #[derive(Serialize)]
-struct WithTypedEnvelope<'a, T: Serialize> {
-    #[serde(flatten)]
-    body: &'a T,
-    #[serde(flatten)]
-    envelope: &'a ContextEnvelope,
+struct Pyo3InspectFrames<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multi_frame: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames: Option<InspectFramesSection<'a>>,
 }
 
-#[derive(Serialize)]
-struct WithTypedNativeAndEnvelope<'a, T: Serialize, N: Serialize> {
-    #[serde(flatten)]
-    body: &'a T,
-    #[serde(flatten)]
-    native: &'a N,
-    #[serde(flatten)]
-    envelope: &'a ContextEnvelope,
+/// Serialize a PyO3 result with `doc_id` after `ok`, live `degraded_hints` after
+/// `degraded_reasons`, and the `extra` fields appended, like the CLI and MCP responses.
+fn pyo3_agent_json(
+    doc_id: Option<&str>,
+    body: &impl Serialize,
+    extra: impl Serialize,
+) -> Result<String, CadError> {
+    serde_json::to_string(&TypedAgentEnvelope::with_doc_id(body, doc_id, extra))
+        .map_err(|e| CadError::runtime(e.to_string()))
 }
 
 /// Core implementation of PyO3 `inspect_file`, wired into read-only `.maiyulao-context.toml`
 /// discovery, custom titleblock aliases, native enablers, and typed [`ContextEnvelope`].
+///
+/// `frames` and `multi_frame` are only appended: unlike CLI/MCP, frame degradation is not merged
+/// into the top-level `degraded` fields and frames do not feed `elicitation`, so fields Python
+/// callers already read keep their values.
 pub fn pyo3_inspect_json(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Result<(String, usize), CadError> {
+    crate::with_request_layout_snapshot(path, layout, || {
+        pyo3_inspect_in_request(path, layout, auto_rotate, include_occluded)
+    })
+}
+
+fn pyo3_inspect_in_request(
     path: &str,
     layout: &str,
     auto_rotate: bool,
@@ -1286,6 +1363,18 @@ pub fn pyo3_inspect_json(
         tb_aliases,
     )?;
     let vis = res.visible_entities;
+    let frames = if vis > 0 {
+        crate::cache_version::check_cancelled_typed()?;
+        Some(crate::batch_frames::detect_frames_from_loaded(
+            path,
+            &cached.doc,
+            &res,
+            layout,
+            auto_rotate,
+        )?)
+    } else {
+        None
+    };
     let signals = SceneSummarySignals::from_inspect(Some(file_path), &res, None);
     let native = native_enablers_bridge::build_inspect_native_enrichments(
         &cached.doc,
@@ -1308,12 +1397,19 @@ pub fn pyo3_inspect_json(
             fields_filter: None,
         },
     )?;
-    let out = serde_json::to_string(&WithTypedNativeAndEnvelope {
-        body: &res,
-        native: &native,
-        envelope: &envelope,
-    })
-    .map_err(|e| e.to_string())?;
+    let out = serde_json::to_string(&TypedAgentEnvelope::with_doc_id(
+        &res,
+        res.doc_id.as_deref(),
+        Chain3 {
+            a: Pyo3InspectFrames {
+                multi_frame: frames.as_ref().map(|fr| fr.frame_count > 1),
+                frames: frames.as_ref().map(InspectFramesSection::from_frames),
+            },
+            b: &native,
+            c: &envelope,
+        },
+    ))
+    .map_err(|e| CadError::runtime(e.to_string()))?;
     Ok((out, vis))
 }
 
@@ -1336,6 +1432,10 @@ pub struct Pyo3StatsOpts<'a> {
 /// Core implementation of PyO3 `stats_file`, wired into read-only `.maiyulao-context.toml`
 /// priors (`base_unit`/`scale`), native measure enrichments, and typed [`ContextEnvelope`].
 pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadError> {
+    crate::with_request_layout_snapshot(opts.path, opts.layout, || pyo3_stats_in_request(opts))
+}
+
+fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadError> {
     let file_path = Path::new(opts.path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
     if let Some(selector) = opts.source {
@@ -1365,9 +1465,8 @@ pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadE
             save_context: false,
             fields_filter: None,
         })?;
-        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
-            .map(|s| (s, 0))
-            .map_err(|e| CadError::runtime(e.to_string()));
+        let doc_id = crate::request_doc_id_or_derive(opts.path);
+        return pyo3_agent_json(doc_id.as_deref(), &value, &envelope).map(|s| (s, 0));
     }
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
@@ -1396,12 +1495,8 @@ pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadE
         pack: &pack,
         save_context: false,
     })?;
-    let out = serde_json::to_string(&WithTypedNativeAndEnvelope {
-        body: &res,
-        native: &native,
-        envelope: &envelope,
-    })
-    .map_err(|e| e.to_string())?;
+    let doc_id = crate::request_doc_id_or_derive(opts.path);
+    let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))
 }
 
@@ -1451,9 +1546,14 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         } else {
             crate::drawing::suggest_links
         };
+        // Edit-preparation results carry no doc_id on any of the three surfaces.
         return Ok(query(opts.path, key, opts.layout, filters)?.to_string());
     }
+    pyo3_query_rows_json(opts)
+}
 
+/// Query results already carry the drawing identity as `snapshot_version`; `doc_id` repeats it.
+fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     let file_path = Path::new(opts.path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
 
@@ -1487,8 +1587,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
-            .map_err(|e| CadError::runtime(e.to_string()));
+        return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
     let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
@@ -1520,8 +1619,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
             fields_filter: None,
         })?;
-        return serde_json::to_string(&TypedAgentEnvelope::append_only(&value, &envelope))
-            .map_err(|e| CadError::runtime(e.to_string()));
+        return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
     let query = crate::scene_ir::QueryPage::load(
@@ -1571,11 +1669,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             },
         )?;
         res.dynamic_blocks = dyn_blocks;
-        return serde_json::to_string(&WithTypedEnvelope {
-            body: &res,
-            envelope: &envelope,
-        })
-        .map_err(|e| CadError::runtime(e.to_string()));
+        return pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope);
     }
 
     let page = query.entities(opts.include_points, opts.include_occluded)?;
@@ -1591,11 +1685,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             save_context: false,
         },
     )?;
-    serde_json::to_string(&WithTypedEnvelope {
-        body: &page,
-        envelope: &envelope,
-    })
-    .map_err(|e| CadError::runtime(e.to_string()))
+    pyo3_agent_json(page.snapshot_version.as_deref(), &page, &envelope)
 }
 
 /// Options for [`pyo3_block_instances_json`].
@@ -1639,11 +1729,7 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
         },
     )?;
     res.dynamic_blocks = dyn_blocks;
-    serde_json::to_string(&WithTypedEnvelope {
-        body: &res,
-        envelope: &envelope,
-    })
-    .map_err(|e| CadError::runtime(e.to_string()))
+    pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope)
 }
 
 /// Core implementation of PyO3 `audit_file`, wired into read-only `.maiyulao-context.toml`
@@ -1716,8 +1802,11 @@ pub fn pyo3_audit_json(
             context: envelope.as_ref(),
             line_faces: None,
         });
-        serde_json::to_string(&AuditLayoutItemEnvelope { ok: true, body })
-            .map_err(|e| CadError::runtime(e.to_string()))
+        serde_json::to_string(&ResponseEnvelope::new(
+            crate::request_doc_id_or_derive(path),
+            body,
+        ))
+        .map_err(|e| CadError::runtime(e.to_string()))
     })
 }
 
@@ -3076,7 +3165,71 @@ pub struct MultiLayoutMeasureAggregator {
     pub linear_length_acc: f64,
 }
 
+impl MeasureFinalizeOpts<'_> {
+    pub fn finish(
+        &self,
+        active_layout: Option<&str>,
+        unit_name: Option<&str>,
+        region_bbox: Option<[f64; 4]>,
+        skip_block_enrichments: bool,
+    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+        finalize_measure_enrichments(&MeasureFinalizeOpts {
+            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
+        })
+    }
+}
+
+pub struct LayoutMeasureRequest<'a> {
+    pub file: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub layer_csv: Option<&'a str>,
+    pub min_area: f64,
+    pub include_vertices: bool,
+    pub limit: usize,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+    pub unit_from_context: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LayoutMeasurement {
+    Loops(ClosedLoopsResult),
+    Stats(StatsOutput),
+}
+
 impl MultiLayoutMeasureAggregator {
+    pub fn measure_layout(
+        &mut self,
+        req: &LayoutMeasureRequest<'_>,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<impl Serialize + use<>, CadError> {
+        let result = if self.is_loops_mode {
+            let mut res = extract_closed_loops_rs_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layers,
+                bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, None);
+            LayoutMeasurement::Loops(res)
+        } else {
+            let mut res = stats_impl_with_all_opts(
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.include_nonplot_layers, req.gap_tol, req.include_occluded,
+            )?;
+            apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
+            self.push_layout(layout, res.total_net_area, Some(res.total_linear_length));
+            LayoutMeasurement::Stats(res)
+        };
+        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
+    }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {
             is_loops_mode,

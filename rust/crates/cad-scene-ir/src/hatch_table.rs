@@ -534,43 +534,82 @@ fn builtin_pat_lines(name_upper: &str, scale: f64, extra_angle_rad: f64) -> Vec<
     out
 }
 
-/// Generate analytically boundary-clipped WCS pattern line segments for a non-solid `Hatch`
-/// by delegating to upstream `acadrust::EntityType::explode()` (exact analytic edge intersections,
-/// dash stepping, and `Normal`/`Outer`/`Ignore` island fill rules), with a screen-space density
-/// stride guard so dense hatches stay crisp and bounded without DoS risk.
-///
-/// Returns `None` if pattern spacing is sub-pixel dense (callers should fall back to soft wash).
-pub fn generate_hatch_pattern_segments(
-    h: &Hatch,
-    wcs_bbox: (f64, f64, f64, f64),
-    px_per_unit: f64,
-    max_segs: usize,
-    world: &crate::transform::Mat4,
-) -> Option<Vec<([f64; 2], [f64; 2])>> {
-    let (xmin, ymin, xmax, ymax) = wcs_bbox;
-    if !xmin.is_finite() || !ymin.is_finite() || !xmax.is_finite() || !ymax.is_finite() {
-        return None;
-    }
-    let bw = (xmax - xmin).abs();
-    let bh = (ymax - ymin).abs();
-    if bw < 1e-9 || bh < 1e-9 || px_per_unit <= 1e-12 {
-        return None;
-    }
-    // Skip tiny hatches (< 3 px across) — flat tint looks cleaner
-    if bw * px_per_unit < 3.0 && bh * px_per_unit < 3.0 {
-        return None;
-    }
+/// Parameters governing analytical hatch pattern generation vs Nyquist area-coverage folding.
+#[derive(Debug, Clone, Copy)]
+pub struct HatchRenderParams {
+    pub wcs_bbox: (f64, f64, f64, f64),
+    pub px_per_unit: f64,
+    pub max_segs: usize,
+    pub stroke_px: f64,
+}
 
+/// Result of resolving a non-solid `Hatch` pattern against output resolution.
+#[derive(Debug, Clone)]
+pub enum HatchPatternOutput {
+    /// Resolvable vector pattern segments (`stride = 1.0`, zero artificial decimation).
+    Segments(Vec<([f64; 2], [f64; 2])>),
+    /// Analytical Nyquist area coverage in `(0.0, 1.0]` when pattern lines fall below `2 * stroke_px`.
+    SolidCoverage(f64),
+}
+
+fn hatch_dash_duty_cycle(dash_lengths: &[f64]) -> f64 {
+    if dash_lengths.is_empty() {
+        return 1.0;
+    }
+    let mut pos = 0.0f64;
+    let mut tot = 0.0f64;
+    for &d in dash_lengths {
+        if !d.is_finite() {
+            continue;
+        }
+        tot += d.abs();
+        if d > 0.0 {
+            pos += d;
+        }
+    }
+    if tot <= 1e-12 {
+        1.0
+    } else {
+        (pos / tot).clamp(0.0, 1.0)
+    }
+}
+
+/// Compute analytical ink coverage in `[0.0, 1.0]` for a list of pattern families at `px_per_unit`
+/// and screen stroke width `stroke_px`, combining independent families via `1 - prod(1 - c_k)`.
+pub fn analytical_hatch_coverage(
+    lines: &[HatchPatternLine],
+    px_per_unit: f64,
+    stroke_px: f64,
+) -> f64 {
+    let w_px = stroke_px.max(0.5);
+    let mut unfilled = 1.0f64;
+    for pl in lines {
+        let dir_x = pl.angle.cos();
+        let dir_y = pl.angle.sin();
+        let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
+        if !step_perp.is_finite() || step_perp < 1e-9 {
+            continue;
+        }
+        let d_px = step_perp * px_per_unit;
+        if d_px <= 1e-12 {
+            continue;
+        }
+        let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
+        unfilled *= 1.0 - cov_k;
+    }
+    (1.0 - unfilled).clamp(0.0, 1.0)
+}
+
+fn resolve_hatch_lines(h: &Hatch) -> Vec<HatchPatternLine> {
     let native = crate::presentation::pattern_lines(h);
     let mut lines: Vec<HatchPatternLine> = if !native.is_empty() {
         native.to_vec()
     } else {
         let name = h.pattern.name.trim().to_ascii_uppercase();
         if name == "SOLID" {
-            return None;
+            return Vec::new();
         }
         let mut synth = builtin_pat_lines(&name, h.pattern_scale, h.pattern_angle);
-        // Honor Hatch::pattern_origin() (`ACAD` XDATA 1010) on synthesized built-in patterns.
         let pat_orig = h.pattern_origin();
         if pat_orig.x.is_finite()
             && pat_orig.y.is_finite()
@@ -583,22 +622,46 @@ pub fn generate_hatch_pattern_segments(
         }
         synth
     };
-    if lines.is_empty() {
-        return None;
-    }
-    // User-defined double hatch: add +90° cross-family if only 1 line exists
     if h.is_double && lines.len() == 1 {
         let mut l2 = lines[0].clone();
         l2.angle += PI * 0.5;
         l2.offset = Vector2::new(-l2.offset.y, l2.offset.x);
         lines.push(l2);
     }
+    lines
+}
 
-    // Screen-space spacing & density preflight: stride overly dense families before calling
-    // upstream `explode()`, and drop sub-pixel families (< 0.45 px) cleanly.
+/// Resolve a non-solid `Hatch` pattern into either full-density vector segments (when spacing
+/// meets the Nyquist threshold `d_px >= 2 * stroke_px` within segment budget) or exact analytical
+/// area coverage (`1 - prod(1 - min(1, w_px / d_px))`) — zero decimation or fixed-alpha hacks.
+pub fn generate_hatch_pattern_or_coverage(
+    h: &Hatch,
+    params: HatchRenderParams,
+    world: &crate::transform::Mat4,
+) -> Option<HatchPatternOutput> {
+    let (xmin, ymin, xmax, ymax) = params.wcs_bbox;
+    if !xmin.is_finite() || !ymin.is_finite() || !xmax.is_finite() || !ymax.is_finite() {
+        return None;
+    }
+    let bw = (xmax - xmin).abs();
+    let bh = (ymax - ymin).abs();
+    if bw < 1e-9 || bh < 1e-9 || params.px_per_unit <= 1e-12 {
+        return None;
+    }
+    let lines = resolve_hatch_lines(h);
+    if lines.is_empty() {
+        return None;
+    }
+    let w_px = params.stroke_px.max(0.5);
+    if bw * params.px_per_unit < 2.0 * w_px && bh * params.px_per_unit < 2.0 * w_px {
+        let cov = analytical_hatch_coverage(&lines, params.px_per_unit, w_px);
+        return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
+    }
+
     const MAX_HATCH_PATTERN_FAMILIES: usize = 64;
     let diag = bw.hypot(bh);
     let mut kept_lines = Vec::with_capacity(lines.len().min(MAX_HATCH_PATTERN_FAMILIES));
+    let mut unfilled = 1.0f64;
     let mut est_total_lines = 0.0f64;
     for mut pl in lines.into_iter().take(MAX_HATCH_PATTERN_FAMILIES) {
         let dir_x = pl.angle.cos();
@@ -607,37 +670,26 @@ pub fn generate_hatch_pattern_segments(
         if !step_perp.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        let spacing_px = step_perp * px_per_unit;
-        if spacing_px < 0.45 {
+        let d_px = step_perp * params.px_per_unit;
+        let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
+        let est_lines = (diag / step_perp).ceil();
+        if d_px < 2.0 * w_px || est_total_lines + est_lines > (params.max_segs as f64).max(1000.0) {
+            unfilled *= 1.0 - cov_k;
             continue;
         }
-        let mut stride = if spacing_px < 1.8 {
-            (2.2 / spacing_px).ceil().clamp(1.0, 12.0)
-        } else {
-            1.0
-        };
-        let est_lines = (diag / (step_perp * stride)).ceil();
-        if est_lines > 600.0 {
-            stride *= (est_lines / 220.0).ceil().max(1.0);
-        }
-        let final_est = (diag / (step_perp * stride)).ceil();
-        if est_total_lines + final_est > (max_segs as f64).max(1000.0) * 1.5 {
-            let rem_budget = ((max_segs as f64).max(1000.0) * 1.5 - est_total_lines).max(16.0);
-            stride *= (final_est / rem_budget).ceil().max(1.0);
-        }
-        est_total_lines += (diag / (step_perp * stride)).ceil();
-        if stride > 1.0 {
-            pl.offset = Vector2::new(pl.offset.x * stride, pl.offset.y * stride);
-        }
-        // Collapse sub-pixel dash cycles into continuous lines so upstream explode never emits DoS dots
+        est_total_lines += est_lines;
         let period: f64 = pl.dash_lengths.iter().map(|d| d.abs()).sum();
-        if !pl.dash_lengths.is_empty() && (period <= 1e-9 || diag / period > 400.0 || pl.dash_lengths.len() > 32) {
+        if !pl.dash_lengths.is_empty()
+            && (period <= 1e-9 || diag / period > 400.0 || pl.dash_lengths.len() > 32)
+        {
             pl.dash_lengths.clear();
         }
         kept_lines.push(pl);
     }
+
     if kept_lines.is_empty() {
-        return None;
+        let cov = (1.0 - unfilled).clamp(0.0, 1.0);
+        return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
     }
 
     let mut exploded_hatch = h.clone();
@@ -649,10 +701,10 @@ pub fn generate_hatch_pattern_segments(
     }))
     .ok()?;
 
-    let dot_half = (0.575 / px_per_unit).max(5e-7);
-    let mut segs = Vec::with_capacity(parts.len().min(max_segs));
+    let dot_half = (0.575 / params.px_per_unit).max(5e-7);
+    let mut segs = Vec::with_capacity(parts.len().min(params.max_segs));
     for part in parts {
-        if segs.len() >= max_segs {
+        if segs.len() >= params.max_segs {
             break;
         }
         let (a, b) = match part {
@@ -661,8 +713,7 @@ pub fn generate_hatch_pattern_segments(
                 world.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z),
             ),
             acadrust::EntityType::Point(pt) => {
-                let p = pt.location;
-                let (x, y) = world.apply_xyz_xy(p.x, p.y, p.z);
+                let (x, y) = world.apply_xyz_xy(pt.location.x, pt.location.y, pt.location.z);
                 ((x - dot_half, y), (x + dot_half, y))
             }
             _ => continue,
@@ -671,11 +722,34 @@ pub fn generate_hatch_pattern_segments(
             segs.push((a.into(), b.into()));
         }
     }
-
     if segs.is_empty() {
-        None
+        let cov = (1.0 - unfilled).clamp(0.0, 1.0);
+        (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov))
     } else {
-        Some(segs)
+        Some(HatchPatternOutput::Segments(segs))
+    }
+}
+
+/// Backward-compatible wrapper returning vector pattern segments when resolvable.
+pub fn generate_hatch_pattern_segments(
+    h: &Hatch,
+    wcs_bbox: (f64, f64, f64, f64),
+    px_per_unit: f64,
+    max_segs: usize,
+    world: &crate::transform::Mat4,
+) -> Option<Vec<([f64; 2], [f64; 2])>> {
+    match generate_hatch_pattern_or_coverage(
+        h,
+        HatchRenderParams {
+            wcs_bbox,
+            px_per_unit,
+            max_segs,
+            stroke_px: 0.95,
+        },
+        world,
+    )? {
+        HatchPatternOutput::Segments(segs) => Some(segs),
+        HatchPatternOutput::SolidCoverage(_) => None,
     }
 }
 
@@ -974,5 +1048,87 @@ mod tests {
         ];
         let a_out = build_var_width_quads(&arrow, false);
         assert_eq!(a_out.len(), 1, "tapered arrow + shaft must union via SimplifyShape into 1 contour");
+    }
+
+    #[test]
+    fn analytical_hatch_coverage_and_nyquist_branching() {
+        let single_line = vec![HatchPatternLine {
+            angle: 0.0,
+            base_point: Vector2::new(0.0, 0.0),
+            offset: Vector2::new(0.0, 1.0),
+            dash_lengths: Vec::new(),
+        }];
+        assert!((analytical_hatch_coverage(&single_line, 0.30, 0.95) - 1.0).abs() < 1e-9);
+        let mid_cov = analytical_hatch_coverage(&single_line, 1.5, 0.95);
+        assert!((mid_cov - (0.95 / 1.5)).abs() < 1e-9, "mid_cov={mid_cov}");
+
+        let cross = vec![
+            HatchPatternLine {
+                angle: 0.0,
+                base_point: Vector2::new(0.0, 0.0),
+                offset: Vector2::new(0.0, 2.0),
+                dash_lengths: Vec::new(),
+            },
+            HatchPatternLine {
+                angle: PI * 0.5,
+                base_point: Vector2::new(0.0, 0.0),
+                offset: Vector2::new(2.0, 0.0),
+                dash_lengths: Vec::new(),
+            },
+        ];
+        let expected = 1.0 - (1.0 - 0.5_f64) * (1.0 - 0.5_f64);
+        assert!((analytical_hatch_coverage(&cross, 1.0, 1.0) - expected).abs() < 1e-9);
+
+        // Build a closed square Hatch with dense ANSI31 vs resolvable ANSI31.
+        let mut h = Hatch::default();
+        h.is_solid = false;
+        h.pattern.name = "ANSI31".to_string();
+        h.pattern_scale = 1.0;
+        let mut lp = acadrust::entities::BoundaryPath::new();
+        for (a, b) in [
+            ((0.0, 0.0), (100.0, 0.0)),
+            ((100.0, 0.0), (100.0, 100.0)),
+            ((100.0, 100.0), (0.0, 100.0)),
+            ((0.0, 100.0), (0.0, 0.0)),
+        ] {
+            lp.edges.push(acadrust::entities::BoundaryEdge::Line(
+                acadrust::entities::LineEdge {
+                    start: Vector2::new(a.0, a.1),
+                    end: Vector2::new(b.0, b.1),
+                },
+            ));
+        }
+        h.paths.push(lp);
+
+        let sub = generate_hatch_pattern_or_coverage(
+            &h,
+            HatchRenderParams {
+                wcs_bbox: (0.0, 0.0, 100.0, 100.0),
+                px_per_unit: 0.1,
+                max_segs: 3500,
+                stroke_px: 0.95,
+            },
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("sub-Nyquist hatch must produce SolidCoverage");
+        match sub {
+            HatchPatternOutput::SolidCoverage(cov) => {
+                assert!((cov - 1.0).abs() < 1e-6, "expected full coverage, got {cov}");
+            }
+            HatchPatternOutput::Segments(_) => panic!("sub-Nyquist hatch must not emit sparse lines"),
+        }
+
+        let wide = generate_hatch_pattern_or_coverage(
+            &h,
+            HatchRenderParams {
+                wcs_bbox: (0.0, 0.0, 100.0, 100.0),
+                px_per_unit: 2.0,
+                max_segs: 3500,
+                stroke_px: 0.95,
+            },
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("resolvable hatch must produce Segments");
+        assert!(matches!(wide, HatchPatternOutput::Segments(ref s) if s.len() >= 40));
     }
 }

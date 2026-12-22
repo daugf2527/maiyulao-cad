@@ -590,7 +590,7 @@ fn inspect_with_rows_inner(
     ctx.set_rotation(Rotation2D::from_ucs_deg(ucs_deg));
 
     let mut accum = ExtractionAccum::with_capacity(ents.len(), opts.retain_rows);
-    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
+    let mut blk_visit_budget: usize = crate::doc_loader::walk_entity_cap();
 
     extract_active_layout_entities(
         &ctx,
@@ -652,6 +652,9 @@ fn inspect_with_rows_inner(
     let extents_bbox = bbox_details
         .map(|r| BBoxDict::from_bounds(r.extents.0, r.extents.1, r.extents.2, r.extents.3));
     let bbox_outliers_excluded = bbox_details.map(|r| r.outliers_excluded).unwrap_or(0);
+    let excluded_outlier_clusters = bbox_details
+        .map(|r| r.excluded_outlier_clusters)
+        .unwrap_or(0);
     let bbox = sheet_bbox.clone();
     accum.boxes = Vec::new();
     accum.box_is_text = Vec::new();
@@ -736,6 +739,7 @@ fn inspect_with_rows_inner(
         sheet_bbox,
         extents_bbox,
         bbox_outliers_excluded,
+        excluded_outlier_clusters,
         layouts,
         rich_other_layouts: diag.rich_other_layouts,
         other_layouts: diag.other_layouts,

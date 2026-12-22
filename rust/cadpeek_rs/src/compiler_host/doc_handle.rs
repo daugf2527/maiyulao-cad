@@ -22,6 +22,7 @@ pub(super) struct OpenDocHandle {
     pub auto_rotate: bool,
     pub default_include_hidden: bool,
     pub cached: Arc<CachedCadDoc>,
+    pub version: crate::cache_version::FileVersion,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -64,6 +65,262 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
     }
 }
 
+const SUMMARY_MAX_DEPTH: usize = 64;
+const SUMMARY_MAX_MEMO_ENTRIES: usize = 50_000;
+
+#[derive(Default, Clone)]
+struct BlockSummaryDelta {
+    visible_count: usize,
+    hidden_count: usize,
+    visible_by_layer: BTreeMap<String, usize>,
+    hidden_by_layer: BTreeMap<String, usize>,
+    block_counts: BTreeMap<String, usize>,
+}
+
+impl BlockSummaryDelta {
+    fn add_scaled(&mut self, other: &Self, mult: usize) {
+        self.visible_count = self.visible_count.saturating_add(other.visible_count.saturating_mul(mult));
+        self.hidden_count = self.hidden_count.saturating_add(other.hidden_count.saturating_mul(mult));
+        for (k, &v) in &other.visible_by_layer {
+            *self.visible_by_layer.entry(k.clone()).or_insert(0) += v.saturating_mul(mult);
+        }
+        for (k, &v) in &other.hidden_by_layer {
+            *self.hidden_by_layer.entry(k.clone()).or_insert(0) += v.saturating_mul(mult);
+        }
+        for (k, &v) in &other.block_counts {
+            *self.block_counts.entry(k.clone()).or_insert(0) += v.saturating_mul(mult);
+        }
+    }
+}
+
+struct FastSummaryWalk<'a> {
+    doc: &'a acadrust::CadDocument,
+    layer_states: &'a std::collections::HashMap<String, cad_kernel::expander::LayerState>,
+    canon_layers: &'a std::collections::HashMap<String, String>,
+    visible_entity_count: usize,
+    hidden_layer_entity_count: usize,
+    raw_top_level_entity_count: usize,
+    raw_top_level_hidden_count: usize,
+    visible_by_layer: BTreeMap<String, usize>,
+    hidden_by_layer: BTreeMap<String, usize>,
+    raw_by_layer: BTreeMap<String, usize>,
+    block_counts: BTreeMap<String, usize>,
+    memo: std::collections::HashMap<(String, String, bool), BlockSummaryDelta>,
+}
+
+fn canonical_layer_map(doc: &acadrust::CadDocument) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::with_capacity(doc.layers.len());
+    for l in doc.layers.iter() {
+        map.entry(l.name.to_ascii_lowercase())
+            .or_insert_with(|| l.name.clone());
+    }
+    map
+}
+
+fn is_skip_raw(e: &acadrust::EntityType) -> bool {
+    matches!(
+        e,
+        acadrust::EntityType::Block(_)
+            | acadrust::EntityType::BlockEnd(_)
+            | acadrust::EntityType::Seqend(_)
+            | acadrust::EntityType::AttributeEntity(_)
+    )
+}
+
+fn is_skip_child(e: &acadrust::EntityType) -> bool {
+    matches!(
+        e,
+        acadrust::EntityType::Block(_)
+            | acadrust::EntityType::BlockEnd(_)
+            | acadrust::EntityType::Seqend(_)
+            | acadrust::EntityType::AttributeDefinition(_)
+    )
+}
+
+impl<'a> FastSummaryWalk<'a> {
+    fn new(
+        doc: &'a acadrust::CadDocument,
+        layer_states: &'a std::collections::HashMap<String, cad_kernel::expander::LayerState>,
+        canon_layers: &'a std::collections::HashMap<String, String>,
+    ) -> Self {
+        Self {
+            doc,
+            layer_states,
+            canon_layers,
+            visible_entity_count: 0,
+            hidden_layer_entity_count: 0,
+            raw_top_level_entity_count: 0,
+            raw_top_level_hidden_count: 0,
+            visible_by_layer: BTreeMap::new(),
+            hidden_by_layer: BTreeMap::new(),
+            raw_by_layer: BTreeMap::new(),
+            block_counts: BTreeMap::new(),
+            memo: std::collections::HashMap::new(),
+        }
+    }
+
+    fn canon_name(&self, raw: &str) -> String {
+        let eff = if raw.is_empty() { "0" } else { raw };
+        let low = eff.to_ascii_lowercase();
+        self.canon_layers
+            .get(&low)
+            .cloned()
+            .unwrap_or_else(|| eff.to_owned())
+    }
+
+    fn layer_hidden(&self, raw: &str) -> bool {
+        let eff = if raw.is_empty() { "0" } else { raw };
+        let low = eff.to_ascii_lowercase();
+        self.layer_states.get(&low).is_some_and(|s| !s.visible)
+    }
+
+    fn visit_top_level(&mut self, e: &acadrust::EntityType) {
+        if is_skip_raw(e) {
+            return;
+        }
+        let c = e.common();
+        let raw_layer = if c.layer.is_empty() { "0" } else { c.layer.as_str() };
+        let canon = self.canon_name(raw_layer);
+        let l_hidden = self.layer_hidden(raw_layer);
+        if c.invisible || l_hidden {
+            self.raw_top_level_hidden_count += 1;
+        } else {
+            self.raw_top_level_entity_count += 1;
+        }
+        if !c.invisible {
+            *self.raw_by_layer.entry(canon.clone()).or_insert(0) += 1;
+        }
+        let mut visiting = HashSet::new();
+        let delta = self.eval_entity(e, raw_layer, false, &mut visiting, 0);
+        self.visible_entity_count += delta.visible_count;
+        self.hidden_layer_entity_count += delta.hidden_count;
+        for (k, v) in delta.visible_by_layer {
+            *self.visible_by_layer.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in delta.hidden_by_layer {
+            *self.hidden_by_layer.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in delta.block_counts {
+            *self.block_counts.entry(k).or_insert(0) += v;
+        }
+    }
+
+    fn eval_entity(
+        &mut self,
+        e: &acadrust::EntityType,
+        parent_layer: &str,
+        parent_hidden: bool,
+        visiting: &mut HashSet<String>,
+        depth: usize,
+    ) -> BlockSummaryDelta {
+        let mut out = BlockSummaryDelta::default();
+        if is_skip_child(e) {
+            return out;
+        }
+        let c = e.common();
+        if c.invisible {
+            return out;
+        }
+        let eff_layer = if c.layer.is_empty() || c.layer == "0" {
+            parent_layer
+        } else {
+            c.layer.as_str()
+        };
+        let hidden = parent_hidden || self.layer_hidden(eff_layer);
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if depth >= SUMMARY_MAX_DEPTH || ins.block_name.is_empty() {
+                return out;
+            }
+            let b_low = ins.block_name.to_ascii_lowercase();
+            if !visiting.insert(b_low.clone()) {
+                return out;
+            }
+            let eff_low = eff_layer.to_ascii_lowercase();
+            let cache_key = (b_low.clone(), eff_low, hidden);
+            let child_delta = if let Some(cached) = self.memo.get(&cache_key) {
+                cached.clone()
+            } else {
+                let mut acc = BlockSummaryDelta::default();
+                if let Some(br) = cad_kernel::resolve_insert_block(self.doc, ins) {
+                    if !hidden {
+                        *acc.block_counts.entry(ins.block_name.clone()).or_insert(0) += 1;
+                    }
+                    for &h in &br.entity_handles {
+                        if let Some(ch) = self.doc.get_entity(h) {
+                            let d = self.eval_entity(ch, eff_layer, hidden, visiting, depth + 1);
+                            acc.add_scaled(&d, 1);
+                        }
+                    }
+                }
+                if self.memo.len() < SUMMARY_MAX_MEMO_ENTRIES {
+                    self.memo.insert(cache_key, acc.clone());
+                }
+                acc
+            };
+            visiting.remove(&b_low);
+            let mult = cad_kernel::minsert_raw_cell_count(ins).min(usize::MAX as u64) as usize;
+            out.add_scaled(&child_delta, mult);
+            return out;
+        }
+        let canon = self.canon_name(eff_layer);
+        if hidden {
+            out.hidden_count = 1;
+            out.hidden_by_layer.insert(canon, 1);
+        } else {
+            out.visible_count = 1;
+            out.visible_by_layer.insert(canon, 1);
+        }
+        out
+    }
+}
+
+fn build_summary_layers(
+    doc: &acadrust::CadDocument,
+    layer_states: &std::collections::HashMap<String, cad_kernel::expander::LayerState>,
+    ctx: &FastSummaryWalk<'_>,
+) -> Vec<Value> {
+    let mut layers_out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for layer in doc.layers.iter() {
+        let low = layer.name.to_ascii_lowercase();
+        if !seen.insert(low.clone()) {
+            continue;
+        }
+        let st = layer_states.get(&low);
+        let frozen = st.is_some_and(|s| s.frozen);
+        let off = st.is_some_and(|s| s.off);
+        let hidden = st.is_some_and(|s| !s.visible);
+        let color = st.map_or(7, |s| s.aci);
+        let name = layer.name.clone();
+        layers_out.push(json!({
+            "name": name,
+            "frozen": frozen,
+            "off": off,
+            "hidden": hidden,
+            "color": color,
+            "visible_count": ctx.visible_by_layer.get(&name).copied().unwrap_or(0),
+            "hidden_count": ctx.hidden_by_layer.get(&name).copied().unwrap_or(0),
+            "raw_top_level_count": ctx.raw_by_layer.get(&name).copied().unwrap_or(0),
+        }));
+    }
+    for (name, &raw_cnt) in &ctx.raw_by_layer {
+        if seen.insert(name.to_ascii_lowercase()) {
+            layers_out.push(json!({
+                "name": name,
+                "frozen": false,
+                "off": false,
+                "hidden": false,
+                "color": 7,
+                "visible_count": ctx.visible_by_layer.get(name).copied().unwrap_or(0),
+                "hidden_count": ctx.hidden_by_layer.get(name).copied().unwrap_or(0),
+                "raw_top_level_count": raw_cnt,
+            }));
+        }
+    }
+    layers_out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    layers_out
+}
+
 impl OpenDocHandle {
     pub(super) fn open(
         path: PathBuf,
@@ -72,7 +329,7 @@ impl OpenDocHandle {
         include_hidden: bool,
     ) -> Result<Self, String> {
         let path_str = path.to_string_lossy().into_owned();
-        let cached = crate::doc_loader::load_cad_doc_cached_typed(&path_str)
+        let (cached, _, version) = crate::doc_loader::load_versioned_doc(&path_str, None)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             path,
@@ -81,6 +338,7 @@ impl OpenDocHandle {
             auto_rotate,
             default_include_hidden: include_hidden,
             cached,
+            version,
         })
     }
 
@@ -93,16 +351,13 @@ impl OpenDocHandle {
             .top_level_space_entities()
             .map(|v| v.len())
             .unwrap_or(0);
-        match self.scene(false) {
-            Ok(sc) => format!(
-                "{} vis={} hid={} raw={}",
-                sc.active_layout,
-                sc.entities.len(),
-                sc.hidden_layer_entity_count,
-                raw_cnt
-            ),
-            Err(_) => format!("{} raw={}", self.layout, raw_cnt),
-        }
+        format!(
+            "{} vis={} layers={} raw={}",
+            self.layout,
+            raw_cnt,
+            self.cached.doc.layers.len(),
+            raw_cnt
+        )
     }
 
     pub(super) fn call_method(
@@ -118,15 +373,15 @@ impl OpenDocHandle {
             .unwrap_or(self.default_include_hidden);
 
         match method {
-            "summary" => self.method_summary(),
+            "summary" => self.method_summary(opts),
             "hiddenLayers" => {
                 let sc = self.scene(false)?;
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
             "snapshotVersion" => {
-                let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
+                let fresh = crate::cache_version::FileVersion::read(&self.path, Some(self.version))
                     .map_err(|e| e.to_string())?;
-                Ok(Value::String(version.token()))
+                Ok(Value::String(fresh.token()))
             }
             "entities" => {
                 if opts
@@ -206,7 +461,6 @@ impl OpenDocHandle {
                 )))
             }
             "decompile" => self.method_decompile_opts(include_hidden, opts),
-            "exportSpec" => self.method_export_spec(args, resolve_path),
             "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => super::call_inspect_in_process(&self.path_str, opts),
             "query" => super::call_query_in_process(&self.path_str, opts),
@@ -243,37 +497,9 @@ impl OpenDocHandle {
                 )
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, exportSpec, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
             )),
         }
-    }
-
-    fn method_export_spec(
-        &self,
-        args: &[Value],
-        resolve_path: impl Fn(&str) -> Result<PathBuf, String>,
-    ) -> Result<Value, String> {
-        let out_raw = args
-            .first()
-            .and_then(Value::as_str)
-            .ok_or_else(|| "InvalidArgs: exportSpec(out, opts?) requires output path".to_owned())?;
-        let out_path = resolve_path(out_raw)?;
-        let exp_hidden = args
-            .get(1)
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("include_hidden"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let sc = self.scene(exp_hidden)?;
-        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
-            .map_err(|e| e.to_string())?;
-        super::decompiler_spec::export_drawing_spec_file(
-            &self.cached.doc,
-            &sc,
-            &version.token(),
-            &out_path,
-            exp_hidden,
-        )
     }
 
     fn method_decompile_opts(
@@ -338,101 +564,59 @@ impl OpenDocHandle {
             .collect())
     }
 
-    fn method_summary(&self) -> Result<Value, String> {
-        let sc = self.scene(false)?;
-        let mut visible_by_layer: BTreeMap<String, usize> = BTreeMap::new();
-        for e in &sc.entities {
-            *visible_by_layer
-                .entry(sc.layers.canonical_name(&e.layer).to_string())
-                .or_insert(0) += 1;
+    fn method_summary(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let include_frames = opts
+            .and_then(|o| o.get("include_frames"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let layer_states = self.cached.layer_states();
+        let (active_layout, _br_h, top_ents, _summaries) =
+            crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+        let canon_layers = canonical_layer_map(&self.cached.doc);
+        let mut ctx = FastSummaryWalk::new(&self.cached.doc, layer_states, &canon_layers);
+        for e in top_ents {
+            ctx.visit_top_level(e);
         }
-        let mut raw_by_layer: BTreeMap<String, usize> = BTreeMap::new();
-        let mut raw_top_level_entity_count = 0usize;
-        let mut raw_top_level_hidden_count = 0usize;
-        for e in self.top_level_space_entities()? {
-            let c = e.common();
-            let raw_layer = if c.layer.is_empty() { "0" } else { c.layer.as_str() };
-            let canon = sc.layers.canonical_name(raw_layer).to_string();
-            let layer_hidden = sc.is_layer_hidden(raw_layer);
-            if c.invisible || layer_hidden {
-                raw_top_level_hidden_count += 1;
-            } else {
-                raw_top_level_entity_count += 1;
-            }
-            if !c.invisible {
-                *raw_by_layer.entry(canon).or_insert(0) += 1;
-            }
-        }
-
-        let mut layers_out = Vec::new();
-        let mut seen_layer_lows: HashSet<String> = HashSet::new();
-        for (low, st) in &sc.layers.states {
-            seen_layer_lows.insert(low.clone());
-            let name = sc
-                .layers
-                .canonical_names
-                .get(low)
-                .cloned()
-                .unwrap_or_else(|| low.clone());
-            let vis_cnt = visible_by_layer.get(&name).copied().unwrap_or(0);
-            let hid_cnt = sc.hidden_by_layer.get(&name).copied().unwrap_or(0);
-            let raw_cnt = raw_by_layer.get(&name).copied().unwrap_or(0);
-            layers_out.push(json!({
-                "name": name,
-                "frozen": st.frozen,
-                "off": st.off,
-                "hidden": !st.visible,
-                "color": st.aci,
-                "visible_count": vis_cnt,
-                "hidden_count": hid_cnt,
-                "raw_top_level_count": raw_cnt,
-            }));
-        }
-        for (name, &raw_cnt) in &raw_by_layer {
-            let low = name.to_ascii_lowercase();
-            if seen_layer_lows.insert(low) {
-                let vis_cnt = visible_by_layer.get(name).copied().unwrap_or(0);
-                let hid_cnt = sc.hidden_by_layer.get(name).copied().unwrap_or(0);
-                layers_out.push(json!({
-                    "name": name,
-                    "frozen": false,
-                    "off": false,
-                    "hidden": false,
-                    "color": 7,
-                    "visible_count": vis_cnt,
-                    "hidden_count": hid_cnt,
-                    "raw_top_level_count": raw_cnt,
-                }));
-            }
-        }
-        layers_out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-
-        let mut blk_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for b in &sc.block_instances {
-            *blk_counts.entry(b.block_name.clone()).or_insert(0) += 1;
-        }
-        let blocks_out: Vec<Value> = blk_counts
+        let layers_out = build_summary_layers(&self.cached.doc, layer_states, &ctx);
+        let blocks_out: Vec<Value> = ctx
+            .block_counts
             .into_iter()
             .map(|(name, count)| json!({ "name": name, "count": count }))
             .collect();
-        let frames = crate::batch_frames::detect_frames_rs(&self.path_str, &self.layout, self.auto_rotate)
-            .map(|f| f.frame_count)
-            .unwrap_or(0);
+        let bbox = if active_layout.eq_ignore_ascii_case("Model") {
+            crate::drawing::session::fast_model_extents(&self.cached.doc).unwrap_or([0.0; 4])
+        } else {
+            [0.0; 4]
+        };
+        let units = crate::scene_ir::resolve_drawing_units(&self.cached.doc);
+        let frame_count = if include_frames {
+            Value::from(
+                crate::batch_frames::detect_frames_rs(&self.path_str, &self.layout, self.auto_rotate)
+                    .map(|f| f.frame_count)
+                    .unwrap_or(0),
+            )
+        } else {
+            Value::Null
+        };
 
         Ok(json!({
             "path": self.path_str,
-            "layout": sc.active_layout,
-            "units": sc.units.name,
+            "layout": active_layout,
+            "units": units.name,
             "insunits_code": self.cached.doc.header.insertion_units,
-            "bbox": scene_bbox(&sc),
-            "visible_entity_count": sc.entities.len(),
-            "hidden_layer_entity_count": sc.hidden_layer_entity_count,
-            "hidden_by_layer": sc.hidden_by_layer,
-            "raw_top_level_entity_count": raw_top_level_entity_count,
-            "raw_top_level_hidden_count": raw_top_level_hidden_count,
+            "bbox": bbox,
+            "visible_entity_count": ctx.visible_entity_count,
+            "hidden_layer_entity_count": ctx.hidden_layer_entity_count,
+            "hidden_by_layer": ctx.hidden_by_layer,
+            "raw_top_level_entity_count": ctx.raw_top_level_entity_count,
+            "raw_top_level_hidden_count": ctx.raw_top_level_hidden_count,
             "layers": layers_out,
             "blocks": blocks_out,
-            "frame_count": frames,
+            "frame_count": frame_count,
+            "frames_computed": include_frames,
         }))
     }
 

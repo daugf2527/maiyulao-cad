@@ -3547,9 +3547,9 @@ pub fn diff_impl_opts_with_theme(
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
     // The response identity is file_b's, derived only in file_b's request scope: its version
     // is read before and after parsing, and XREFs are resolved only to record the closure.
-    // Outside that scope (the Python binding) nothing reads the identity, so neither the
-    // version nor the closure is read. The resolved children are dropped at once and never
-    // merged into the compared document; file_a derives no identity.
+    // Outside that scope nothing reads the identity, so neither the version nor the closure
+    // is read. The resolved children are dropped at once and never merged into the compared
+    // document; file_a derives no identity.
     let key_b = pb_path.to_string_lossy();
     let version_b = if crate::doc_loader::request_identity_pending(&key_b) {
         // A missing file_b is reported exactly as load_cad_doc reports file_a, without the
