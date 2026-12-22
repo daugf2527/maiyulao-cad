@@ -455,6 +455,7 @@ pub(crate) struct NativeDrawingBuilder {
     dimension_height: Option<f64>,
     wipeout_frame: Option<i16>,
     obstacles: Vec<[f64; 4]>,
+    obstacle_segments: Vec<[f64; 4]>,
     decode_ctx: std::sync::Arc<DocDecodeCtx>,
     pub(crate) immediate_count: usize,
 }
@@ -525,6 +526,7 @@ impl NativeDrawingBuilder {
             dimension_height: opts.get("dimension_height").and_then(Value::as_f64),
             wipeout_frame,
             obstacles: Vec::new(),
+            obstacle_segments: Vec::new(),
             decode_ctx,
             immediate_count: 0,
         })
@@ -799,15 +801,7 @@ impl NativeDrawingBuilder {
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0)
                 .map_err(|e| format!("entities[{idx}]: {e}"))?;
-            if self.obstacles.len() < MAX_OBSTACLES {
-                if let Some(ent) = self.doc.get_entity(h) {
-                    if let Some((x0, y0, x1, y1)) =
-                        leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &self.decode_ctx)
-                    {
-                        self.obstacles.push([x0, y0, x1, y1]);
-                    }
-                }
-            }
+            self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
             self.immediate_count += 1;
         }
@@ -840,6 +834,72 @@ impl NativeDrawingBuilder {
 
     pub(crate) fn obstacles(&self) -> &[[f64; 4]] {
         &self.obstacles
+    }
+
+    pub(crate) fn obstacle_segments(&self) -> &[[f64; 4]] {
+        &self.obstacle_segments
+    }
+
+    fn record_entity_obstacles(&mut self, h: Handle) {
+        let Some(ent) = self.doc.get_entity(h) else {
+            return;
+        };
+        match ent {
+            EntityType::Line(ln) => {
+                if self.obstacle_segments.len() < MAX_OBSTACLES
+                    && ln.start.x.is_finite()
+                    && ln.start.y.is_finite()
+                    && ln.end.x.is_finite()
+                    && ln.end.y.is_finite()
+                {
+                    self.obstacle_segments
+                        .push([ln.start.x, ln.start.y, ln.end.x, ln.end.y]);
+                }
+            }
+            EntityType::LwPolyline(pl) => {
+                let n = pl.vertices.len();
+                let edge_count = if pl.is_closed && n >= 2 { n } else { n.saturating_sub(1) };
+                for i in 0..edge_count {
+                    if self.obstacle_segments.len() >= MAX_OBSTACLES {
+                        break;
+                    }
+                    let a = pl.vertices[i].location;
+                    let b = pl.vertices[(i + 1) % n].location;
+                    if a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite() {
+                        self.obstacle_segments.push([a.x, a.y, b.x, b.y]);
+                    }
+                }
+            }
+            other if cad_kernel::is_insert(other) => {
+                if self.obstacles.len() >= MAX_OBSTACLES {
+                    return;
+                }
+                let Some(ins) = cad_kernel::as_insert(other) else {
+                    return;
+                };
+                let mut ctx = ExtentsCtx {
+                    doc: &self.doc,
+                    decode: &self.decode_ctx,
+                    stack: Vec::new(),
+                    memo: HashMap::new(),
+                };
+                let mut acc = BlockExtent::default();
+                if expand_insert_extents(ins, &Mat4::IDENTITY, &mut ctx, &mut acc, 0).is_ok() {
+                    if let Some(b) = acc.bbox {
+                        self.obstacles.push(b);
+                    }
+                }
+            }
+            _ => {
+                if self.obstacles.len() < MAX_OBSTACLES {
+                    if let Some((x0, y0, x1, y1)) =
+                        leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &self.decode_ctx)
+                    {
+                        self.obstacles.push([x0, y0, x1, y1]);
+                    }
+                }
+            }
+        }
     }
 
     fn init_standard_dim_style(&mut self) -> Result<(), String> {
