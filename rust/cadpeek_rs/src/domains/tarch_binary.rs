@@ -338,6 +338,10 @@ fn scan_byte_string_hits(data: &[u8]) -> Vec<ByteStringHit> {
         if !ok {
             continue;
         }
+        // Pre-2007 DWG inline TV byte strings include a trailing 0x00 NUL terminator.
+        if bytes.last() != Some(&0) {
+            continue;
+        }
         let core: &[u8] = trim_zero_bytes(&bytes);
         if core.len() < 2 {
             continue;
@@ -2246,6 +2250,18 @@ mod tests {
             texts.iter().any(|t| *t == "污水"),
             "scan must recover the GBK value: {:?}",
             texts
+        );
+
+        // Non-NUL-terminated byte sequence must be rejected by the TV invariant.
+        let mut bad_w = BitWriter::new();
+        let raw_no_nul = b"PIPE_SYSTEM_NAME";
+        bad_w.bit_short8(raw_no_nul.len() as u64);
+        for &b in raw_no_nul {
+            bad_w.bits(b as u64, 8);
+        }
+        assert!(
+            scan_byte_strings(&bad_w.bytes).is_empty(),
+            "non-NUL-terminated inline TV bytes must not be decoded"
         );
 
         let decoded = decode_binary_payload(&payload);

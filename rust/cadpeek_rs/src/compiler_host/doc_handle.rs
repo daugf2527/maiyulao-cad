@@ -577,7 +577,7 @@ impl OpenDocHandle {
             crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
         let canon_layers = canonical_layer_map(&self.cached.doc);
         let mut ctx = FastSummaryWalk::new(&self.cached.doc, layer_states, &canon_layers);
-        for e in top_ents {
+        for &e in &top_ents {
             ctx.visit_top_level(e);
         }
         let layers_out = build_summary_layers(&self.cached.doc, layer_states, &ctx);
@@ -586,11 +586,12 @@ impl OpenDocHandle {
             .into_iter()
             .map(|(name, count)| json!({ "name": name, "count": count }))
             .collect();
-        let bbox = if active_layout.eq_ignore_ascii_case("Model") {
-            crate::drawing::session::fast_model_extents(&self.cached.doc).unwrap_or([0.0; 4])
-        } else {
-            [0.0; 4]
-        };
+        let bbox = crate::drawing::session::fast_visible_layout_extents(
+            &self.cached.doc,
+            &top_ents,
+            layer_states,
+        )
+        .unwrap_or([0.0; 4]);
         let units = crate::scene_ir::resolve_drawing_units(&self.cached.doc);
         let frame_count = if include_frames {
             Value::from(

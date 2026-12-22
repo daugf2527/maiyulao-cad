@@ -86,8 +86,32 @@ struct BlockExtent {
 struct ExtentsCtx<'a> {
     doc: &'a CadDocument,
     decode: &'a DocDecodeCtx,
+    layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
     stack: Vec<String>,
     memo: HashMap<String, BlockExtent>,
+}
+
+fn entity_hidden_for_extents(
+    ent: &EntityType,
+    layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
+    depth: usize,
+) -> bool {
+    if ent.common().invisible {
+        return true;
+    }
+    let raw_ly = ent.common().layer.as_str();
+    let is_ins = cad_kernel::is_insert(ent);
+    if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") {
+        return false;
+    }
+    let key = if raw_ly.is_empty() { "0" } else { raw_ly }.to_ascii_lowercase();
+    layer_states.get(&key).is_some_and(|ls| {
+        if is_ins {
+            cad_kernel::expander::layer_blocks_container(ls)
+        } else {
+            !ls.visible
+        }
+    })
 }
 
 fn is_planar_xy(m: &Mat4) -> bool {
@@ -198,6 +222,34 @@ fn expand_insert_extents(
     res
 }
 
+fn visit_extent_entity(
+    ent: &EntityType,
+    world: &Mat4,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<(), String> {
+    if ctx
+        .layer_states
+        .is_some_and(|ls| entity_hidden_for_extents(ent, ls, depth))
+    {
+        return Ok(());
+    }
+    if let Some(ins) = cad_kernel::as_insert(ent) {
+        return expand_insert_extents(ins, world, ctx, acc, depth);
+    }
+    let is_identity = depth == 0 || is_planar_identity(world);
+    acc.visited = acc.visited.saturating_add(1);
+    acc.any_entity = true;
+    if !matches!(ent, EntityType::Point(_)) {
+        acc.any_non_point = true;
+    }
+    if let Some(b) = leaf_entity_bbox_mat4(ent, world, is_identity, ctx.decode) {
+        union_bbox(&mut acc.bbox, b);
+    }
+    Ok(())
+}
+
 fn walk_extents_recursive(
     handles: &[Handle],
     world: &Mat4,
@@ -205,7 +257,6 @@ fn walk_extents_recursive(
     acc: &mut BlockExtent,
     depth: usize,
 ) -> Result<(), String> {
-    let is_identity = depth == 0 || is_planar_identity(world);
     for &h in handles {
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
@@ -213,20 +264,7 @@ fn walk_extents_recursive(
         let Some(ent) = ctx.doc.get_entity(h) else {
             continue;
         };
-        if let Some(ins) = cad_kernel::as_insert(ent) {
-            expand_insert_extents(ins, world, ctx, acc, depth)?;
-            continue;
-        }
-        acc.visited = acc.visited.saturating_add(1);
-        if let EntityType::Point(_) = ent {
-            acc.any_entity = true;
-        } else {
-            acc.any_entity = true;
-            acc.any_non_point = true;
-        }
-        if let Some(b) = leaf_entity_bbox_mat4(ent, world, is_identity, ctx.decode) {
-            union_bbox(&mut acc.bbox, b);
-        }
+        visit_extent_entity(ent, world, ctx, acc, depth)?;
     }
     Ok(())
 }
@@ -246,6 +284,7 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
     let mut ctx = ExtentsCtx {
         doc,
         decode: &decode,
+        layer_states: None,
         stack: Vec::new(),
         memo: HashMap::new(),
     };
@@ -270,6 +309,36 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
                 "elapsed_us": t0.elapsed().as_micros() as u64,
             }),
         );
+    }
+    Ok([x0, y0, x1, y1])
+}
+
+/// Compute visible extents for any active layout (Model or PaperSpace) honoring layer
+/// visibility/frozen rules without allocating a `NormalizedScene`.
+pub(crate) fn fast_visible_layout_extents(
+    doc: &CadDocument,
+    top_ents: &[&EntityType],
+    layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
+) -> Result<[f64; 4], String> {
+    let decode = DocDecodeCtx::from_doc(doc, None);
+    let mut ctx = ExtentsCtx {
+        doc,
+        decode: &decode,
+        layer_states: Some(layer_states),
+        stack: Vec::new(),
+        memo: HashMap::new(),
+    };
+    let mut acc = BlockExtent::default();
+    for &ent in top_ents {
+        if acc.visited % 2048 == 0 {
+            crate::cache_version::check_cancelled()?;
+        }
+        visit_extent_entity(ent, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
+    }
+    let [x0, y0, x1, y1] = acc.bbox.ok_or("missing visible layout extents")?;
+    let span = (x1 - x0).max(y1 - y0);
+    if !span.is_finite() || (span <= 0.0 && acc.any_non_point) {
+        return Err("layout has no representable extent".into());
     }
     Ok([x0, y0, x1, y1])
 }
@@ -880,6 +949,7 @@ impl NativeDrawingBuilder {
                 let mut ctx = ExtentsCtx {
                     doc: &self.doc,
                     decode: &self.decode_ctx,
+                    layer_states: None,
                     stack: Vec::new(),
                     memo: HashMap::new(),
                 };

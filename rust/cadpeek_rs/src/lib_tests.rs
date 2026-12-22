@@ -1984,8 +1984,8 @@ fn test_phase4_anti_overfitting_and_generalization() {
     fs::create_dir_all(&dir).unwrap();
 
     // 4.1a: MTEXT soft-wrap CR/LF vs explicit \P
-    assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长度在施工时");
-    assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello world");
+    assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长\n度在施工时");
+    assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello\nworld");
     assert_eq!(strip_mtext_formatting("Line1\\PLine2"), "Line1\nLine2");
 
     // 4.1b: Degenerate (0,0)->(0,0) HATCH placeholder path skipped when real paths exist

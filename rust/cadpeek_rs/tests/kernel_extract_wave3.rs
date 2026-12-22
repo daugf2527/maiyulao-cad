@@ -49,7 +49,7 @@ fn mtext_strip_codes_matches_cadpeek_decode_ctx_across_syntax_and_boundaries() {
         (r"\{braces\} and \\slash\\", "{braces} and \\slash\\"),
         (r"{{{nested {\H2x;deep} text}}}", "nested deep text"),
         (r"A\tB\~C", "A B C"),
-        ("hello\r\nworld", "hello world"),
+        ("hello\r\nworld", "hello\nworld"),
         (r"COL1\NCOL2 TAIL", "COL1\nCOL2 TAIL"),
     ];
 

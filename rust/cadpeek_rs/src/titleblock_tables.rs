@@ -2468,11 +2468,15 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         }
     };
     let is_any_key_label = |raw: &str| -> bool {
-        if exact_key_label(raw).is_some() {
+        if exact_key_label(raw).is_some()
+            || crate::cad_protocol::tb_hooks().is_some_and(|h| (h.is_label)(raw))
+        {
             return true;
         }
         if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
-            if exact_key_label(lhs).is_some() {
+            if exact_key_label(lhs).is_some()
+                || crate::cad_protocol::tb_hooks().is_some_and(|h| (h.is_label)(lhs))
+            {
                 return true;
             }
         }

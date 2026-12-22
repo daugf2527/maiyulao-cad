@@ -7,7 +7,7 @@
 
 const LABEL_ZH: &[&str] = &[
     "核定", "审定", "审查", "校核", "校对", "设计", "制图", "绘图", "描图", "批准", "复核",
-    "专业负责", "项目负责", "设总", "工代", "图号", "图名", "比例", "日期", "阶段", "设计阶段",
+    "专业负责", "项目负责", "设总", "工代", "图号", "图名", "图纸名称", "比例", "日期", "阶段", "设计阶段",
     "专业", "工程名称", "项目名称", "设计单位", "建设单位", "施工单位", "业主单位", "监理单位",
     "合同编号", "招标编号", "工程编号", "项目编号", "图幅", "版本", "版次", "页次", "张数",
     "图别", "状态", "编号", "签字", "签名", "姓名", "单位",
@@ -133,7 +133,7 @@ pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
     const CANON_ZH: &[&str] = &[
         "工程名称", "项目名称", "设计单位", "建设单位", "施工单位", "监理单位", "业主单位",
         "合同编号", "招标编号", "核定", "审定", "审定人", "审查", "校核", "设计", "制图",
-        "比例", "日期", "图号", "图名", "阶段", "专业",
+        "比例", "日期", "图号", "图名", "图纸名称", "阶段", "专业",
     ];
     const CANON_EN: &[&str] = &[
         "DRAWING TITLE",
@@ -206,7 +206,6 @@ pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
         ("図名", "DRAWING TITLE", false),
         ("図面名称", "DRAWING TITLE", false),
         ("図面名", "DRAWING TITLE", false),
-        ("名称", "DRAWING TITLE", false),
         ("件名", "DRAWING TITLE", false),
         ("設計", "DESIGNED", false),
         ("製図", "DRAWN", false),
@@ -926,7 +925,7 @@ pub fn lookup_canonical_tb_field(
             &["工程名称", "项目名称", "PROJECT NAME", "PROJECT", "工程"]
         }
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle => {
-            &["图名", "DRAWING TITLE", "TITLE"]
+            &["图名", "图纸名称", "DRAWING TITLE", "TITLE"]
         }
         crate::cad_protocol::CanonicalTbSlot::DrawingNo => {
             &["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]
@@ -981,7 +980,7 @@ pub fn lookup_canonical_tb_field(
 }
 
 pub fn is_canonical_title_key(k: &str) -> bool {
-    matches!(k, "图名" | "DRAWING TITLE" | "TITLE")
+    matches!(k, "图名" | "图纸名称" | "DRAWING TITLE" | "TITLE")
 }
 
 /// Extract frame/catalog metadata roles from `TitleBlockInfo` for CSV export (`batch_frames`).
@@ -1365,5 +1364,20 @@ mod tests {
         assert_eq!(strip_title_prefix_domain("Title Page"), None);
         assert_eq!(strip_title_prefix_domain("Title & General Notes"), None);
         assert_eq!(strip_title_prefix_domain("DRAWING TITLE SHEET"), None);
+    }
+
+    #[test]
+    fn test_canonical_tb_label_includes_drawing_title_and_avoids_bom_name_collision() {
+        assert_eq!(
+            match_canonical_tb_label("图   纸   名   称"),
+            Some(("图纸名称", false))
+        );
+        assert!(is_titleblock_label("图纸名称"));
+        assert!(is_canonical_title_key("图纸名称"));
+        assert_eq!(
+            match_canonical_tb_label("名称"),
+            None,
+            "generic BOM column header must not map to DRAWING TITLE"
+        );
     }
 }

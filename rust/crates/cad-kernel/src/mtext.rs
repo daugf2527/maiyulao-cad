@@ -195,22 +195,14 @@ pub fn preprocess_mtext_syntax(raw: &str) -> String {
     let mut i = 0usize;
     while i < n {
         let c = chars[i];
-        if c == '\r' || c == '\n' {
+        if c == '\r' {
             i += 1;
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            if pre
-                .chars()
-                .last()
-                .is_some_and(|p| p.is_ascii_alphanumeric())
-                && chars
-                    .get(i)
-                    .copied()
-                    .is_some_and(|nx| nx.is_ascii_alphanumeric())
-            {
-                pre.push(' ');
-            }
+            continue;
+        }
+        if c == '\n' {
+            // AutoCAD DXF `^J` decodes to raw LF (`\n`), which is a hard paragraph break (`\P`).
+            pre.push_str("\\P");
+            i += 1;
             continue;
         }
         if c == '\\' && i + 1 < n {
@@ -530,10 +522,12 @@ mod tests {
         );
         assert_eq!(strip_mtext_codes(r"unmatched {open and close}}"), "unmatched open and close");
         assert_eq!(strip_mtext_codes(r"A\tB\~C"), "A B C");
-        assert_eq!(strip_mtext_codes("hello\r\nworld"), "hello world");
+        assert_eq!(strip_mtext_codes("hello\r\nworld"), "hello\nworld");
+        assert_eq!(strip_mtext_codes("hello\rworld"), "helloworld");
+        assert_eq!(strip_mtext_codes("a\n\nb"), "a\n\nb");
         assert_eq!(
             strip_mtext_codes("\u{5206}\u{5757}\r\n\u{957F}\u{5EA6}"),
-            "\u{5206}\u{5757}\u{957F}\u{5EA6}"
+            "\u{5206}\u{5757}\n\u{957F}\u{5EA6}"
         );
         assert_eq!(strip_mtext_codes(r"\U+00B1 5\u+00b0"), "± 5°");
         assert_eq!(strip_mtext_codes(r"%%d %%p %%c"), "° ± Ø");
