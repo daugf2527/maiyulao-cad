@@ -212,7 +212,6 @@ pub struct InspectBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extents_bbox: Option<&'a BBoxDict>,
     pub bbox_outliers_excluded: usize,
-    #[serde(skip_serializing_if = "is_zero_usize")]
     pub excluded_outlier_clusters: usize,
     pub layouts: &'a [LayoutSummary],
     pub rich_other_layouts: &'a [LayoutSummary],
