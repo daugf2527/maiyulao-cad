@@ -151,6 +151,35 @@ extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static TRIM_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run process-wide glibc `malloc_trim(0)` with lock-free reentrancy suppression so
+/// concurrent cache clears or `pool.broadcast` never pile up redundant full-arena scans.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_nonblocking() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if TRIM_IN_PROGRESS
+        .compare_exchange(false, true, Acquire, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TRIM_IN_PROGRESS.store(false, Release);
+        }
+    }
+    let _reset = Reset;
+    // SAFETY: `malloc_trim(0)` is a process-wide glibc allocator maintenance routine
+    // taking a scalar `usize` pad with no pointer aliasing; guarded above so at most
+    // one thread triggers an arena trim at a time.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
 static CUSTOM_HEAP_COLLECTOR: OnceLock<fn()> = OnceLock::new();
 
 /// Register a process-level allocator purge callback (e.g. `mi_collect(true)` in the
@@ -164,15 +193,14 @@ pub fn maybe_trim_heap(entities: usize) {
         return;
     }
     // If the binary installed mimalloc, trigger `mi_collect(true)` to return unused OS pages.
+    // Keep this per-thread so `pool.broadcast` flushes each mimalloc thread-local heap.
     if let Some(collect) = CUSTOM_HEAP_COLLECTOR.get() {
         collect();
         return;
     }
     // Fallback for glibc-backed builds (e.g. PyO3 cdylib on Linux GNU).
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        malloc_trim(0);
-    }
+    trim_glibc_nonblocking();
 }
 
 // ---------------------------------------------------------------------------
