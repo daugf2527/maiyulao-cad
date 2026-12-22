@@ -24,7 +24,8 @@ use super::{
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
 use crate::hatch_table::{
     build_var_width_quads, fit_table_cell_lines,
-    generate_hatch_pattern_segments, vertex_width_stroke_pad, MergedTableLayout,
+    generate_hatch_pattern_or_coverage, vertex_width_stroke_pad, HatchPatternOutput,
+    HatchRenderParams, MergedTableLayout,
 };
 use crate::render::{
     build_linetype_tables, build_text_style_font_map, cached_shx_registry,
@@ -1173,6 +1174,15 @@ impl<'a> PreparedRichXref<'a> {
             Self::collect_flat(&prep.children, by_id);
         }
     }
+}
+
+struct HatchBodyMeta<'w> {
+    rem_hatch_segs: usize,
+    stroke_px: f64,
+    alpha_u8: u8,
+    style_id: crate::rich_ir::StyleId,
+    clip_id: Option<u32>,
+    world: &'w cad_kernel::transform::Mat4,
 }
 
 struct RichBuildCtx<'a> {
@@ -3401,64 +3411,92 @@ impl<'a> RichBuildCtx<'a> {
                         let rem_hatch_segs = MAX_TOTAL_HATCH_SEGMENTS
                             .saturating_sub(self.hatch_segments_total)
                             .min(3500);
-                        if rem_hatch_segs > 0 {
-                            if let Some(segments) = generate_hatch_pattern_segments(
-                                h,
-                                loops.iter().flatten().fold(
-                                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                                    |(a,b,c,d), &[x,y]| (a.min(x), b.min(y), c.max(x), d.max(y)),
-                                ),
-                                self.px_per_unit,
-                                rem_hatch_segs,
-                                &world,
-                            ) {
-                                if !segments.is_empty() {
-                                    self.hatch_segments_total =
-                                        self.hatch_segments_total.saturating_add(segments.len());
-                                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
-                                        segments,
-                                        style: style_id,
-                                        width_mul: 0.62,
-                                        force_solid: true,
-                                        hatch_clip_loops: Some((loops, fill_rule)),
-                                        hatch_tiling,
-                                        clip_id,
-                                    })));
-                                }
-                            } else {
-                                self.primitives.push(RichPrimitive::FilledContours {
-                                    contours: loops,
-                                    fill_rule: RichFillRule::EvenOdd,
-                                    use_fill_palette: false,
-                                    alpha_override: Some(36),
-                                    gradient: None,
-                                    style: style_id,
-                                    clip_id,
-                                });
-                            }
-                        } else {
-                            self.primitives.push(RichPrimitive::FilledContours {
-                                contours: loops,
-                                fill_rule: RichFillRule::EvenOdd,
-                                use_fill_palette: false,
-                                alpha_override: Some(36),
-                                gradient: None,
-                                style: style_id,
-                                clip_id,
-                            });
-                        }
+                        let stroke_px = lw_mm_x100
+                            .map(|m| ((m as f64) / 25.0).max(0.55) * 0.95)
+                            .unwrap_or(0.95);
+                        self.emit_pattern_hatch_body(h, loops, fill_rule, hatch_tiling, HatchBodyMeta {
+                            rem_hatch_segs,
+                            stroke_px,
+                            alpha_u8,
+                            style_id,
+                            clip_id,
+                            world: &world,
+                        });
                     } else {
                         self.primitives.push(RichPrimitive::FilledContours {
                             contours: loops,
                             fill_rule: RichFillRule::EvenOdd,
-                            use_fill_palette: false,
-                            alpha_override: Some(36),
+                            use_fill_palette: true,
+                            alpha_override: Some(alpha_u8),
                             gradient: None,
                             style: style_id,
                             clip_id,
                         });
                     }
                 }
+    }
+
+    fn emit_pattern_hatch_body(
+        &mut self,
+        h: &acadrust::entities::Hatch,
+        loops: Vec<Vec<[f64; 2]>>,
+        fill_rule: RichFillRule,
+        hatch_tiling: Option<Vec<HatchTilingLine>>,
+        meta: HatchBodyMeta<'_>,
+    ) {
+        let wcs_bbox = loops.iter().flatten().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(a, b, c, d), &[x, y]| (a.min(x), b.min(y), c.max(x), d.max(y)),
+        );
+        let res = (meta.rem_hatch_segs > 0).then(|| {
+            generate_hatch_pattern_or_coverage(
+                h,
+                HatchRenderParams {
+                    wcs_bbox,
+                    px_per_unit: self.px_per_unit,
+                    max_segs: meta.rem_hatch_segs,
+                    stroke_px: meta.stroke_px,
+                },
+                meta.world,
+            )
+        }).flatten();
+        let cov = match res {
+            Some(HatchPatternOutput::Segments(segments)) if !segments.is_empty() => {
+                self.hatch_segments_total = self.hatch_segments_total.saturating_add(segments.len());
+                self.primitives.push(RichPrimitive::StrokeSegments(Box::new(
+                    crate::rich_ir::StrokeSegmentsData {
+                        segments,
+                        style: meta.style_id,
+                        width_mul: 1.0,
+                        force_solid: true,
+                        hatch_clip_loops: Some((loops, fill_rule)),
+                        hatch_tiling,
+                        clip_id: meta.clip_id,
+                    },
+                )));
+                return;
+            }
+            Some(HatchPatternOutput::SolidCoverage(c)) => c,
+            _ => cad_scene_ir::hatch_table::analytical_hatch_coverage(
+                &crate::presentation::pattern_lines(h),
+                self.px_per_unit,
+                meta.stroke_px,
+            ),
+        };
+        let a = if cov > 0.0 {
+            ((meta.alpha_u8 as f64) * cov).round().clamp(1.0, 255.0) as u8
+        } else {
+            meta.alpha_u8
+        };
+        self.primitives.push(RichPrimitive::FilledContours {
+            contours: loops,
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: Some(a),
+            gradient: None,
+            style: meta.style_id,
+            clip_id: meta.clip_id,
+        });
     }
 
     fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>) {
