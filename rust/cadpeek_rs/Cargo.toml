@@ -20,6 +20,7 @@ default-members = ["."]
 [patch.crates-io]
 geo = { path = "../crates/geo-compat" }
 geo-033 = { package = "geo", path = "../crates/geo-compat-033" }
+rstar = { path = "../crates/rstar-compat" }
 
 [workspace.dependencies]
 acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "6657f2f05e7cbaaf595f47c7543cb01738d2cfb8" }
