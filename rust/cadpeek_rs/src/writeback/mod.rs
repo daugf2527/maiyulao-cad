@@ -204,16 +204,7 @@ impl<'a> WritebackTransaction<'a> {
         write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
-        self.stage_with_writer_policy(write, None, verify)
-    }
-
-    fn stage_with_writer_policy(
-        &mut self,
-        write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
-        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
-        verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
-    ) -> Result<(), crate::CadError> {
-        self.stage_with_writer_budget(write, allowed_invalid, None, verify)
+        self.stage_with_writer_budget(write, None, None, verify)
     }
 
     fn stage_with_writer_budget(
