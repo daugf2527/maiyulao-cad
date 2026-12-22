@@ -383,6 +383,7 @@ pub(super) fn construct(heap: &mut Heap, name: &str, args: &[VmValue]) -> Result
             "TypeError: {} keys must be objects",
             kind.name()
         );
+        heap.charge_collection_entry(&key, &value)?;
         let HeapNode::Collection(c) = heap.get_mut(id)? else {
             unreachable!()
         };
@@ -456,10 +457,7 @@ pub(super) fn call(
         };
         return iterator(heap, receiver, Some(iteration), false);
     }
-    let HeapNode::Collection(c) = heap.get_mut(id)? else {
-        unreachable!()
-    };
-    Ok(match name {
+    let (value_opt, needs_charge) = match name {
         "set" | "add" => {
             ensure!(
                 !kind.weak() || matches!(key, VmValue::Reference(_)),
@@ -471,6 +469,21 @@ pub(super) fn call(
             } else {
                 canonical(key.clone())
             };
+            (Some(value), true)
+        }
+        _ => (None, false),
+    };
+    if needs_charge {
+        if let Some(ref v) = value_opt {
+            heap.charge_collection_entry(&key, v)?;
+        }
+    }
+    let HeapNode::Collection(c) = heap.get_mut(id)? else {
+        unreachable!()
+    };
+    Ok(match name {
+        "set" | "add" => {
+            let value = value_opt.unwrap_or(VmValue::Undefined);
             c.insert(key, value);
             receiver
         }

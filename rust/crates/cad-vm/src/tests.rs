@@ -715,3 +715,40 @@ fn error_telemetry_populated_on_syntax_error_and_instruction_budget_exceeded() {
     assert!(boot_host.opened.is_empty());
     assert!(boot_err.telemetry.is_some());
 }
+
+#[test]
+fn heap_bomb_and_uncharged_array_growth_trip_heap_limit_fast() {
+    let vm = CadVm::new(CadVmConfig::default());
+    let mut host = NativeBootstrapHost::new();
+
+    // 1. Tight-loop Array.fill heap bomb payload must hit HEAP_LIMIT_EXCEEDED fast.
+    let err1 = vm
+        .eval("const a=[]; while(true){ a.push(new Array(100000).fill(1)); }", &mut host)
+        .expect_err("heap_bomb_64m must fail");
+    assert_eq!(err1.code, "HEAP_LIMIT_EXCEEDED", "got {}: {}", err1.code, err1.message);
+
+    // 2. Zero-fuel sparse array length expansion must hit HEAP_LIMIT_EXCEEDED.
+    let err2 = vm
+        .eval("const a=[]; for(let i=0;i<1000;i++){ const b=[]; b.length=1000000; a.push(b); }", &mut host)
+        .expect_err("sparse length bomb must fail");
+    assert_eq!(err2.code, "HEAP_LIMIT_EXCEEDED", "got {}: {}", err2.code, err2.message);
+
+    // 3. Sub-1KiB string accumulation must not bypass heap accounting.
+    let vm_small = CadVm::new(CadVmConfig {
+        max_heap_bytes: 2 * 1024 * 1024,
+        ..CadVmConfig::default()
+    });
+    let err3 = vm_small
+        .eval("const a=[]; const s='x'.repeat(500); for(let i=0;i<10000;i++){ a.push(s); }", &mut host)
+        .expect_err("sub-1KiB string bomb must fail");
+    assert_eq!(err3.code, "HEAP_LIMIT_EXCEEDED", "got {}: {}", err3.code, err3.message);
+
+    // 4. Array.prototype indexed setter still runs (fast fill falls back cleanly).
+    let res4 = vm
+        .eval(
+            "let hits=0; Object.defineProperty(Array.prototype, 0, { configurable: true, set(v){ hits+=v; } }); const x=new Array(2).fill(3); delete Array.prototype[0]; return hits;",
+            &mut host,
+        )
+        .expect("setter fallback must succeed");
+    assert_eq!(res4.value, serde_json::json!(3));
+}

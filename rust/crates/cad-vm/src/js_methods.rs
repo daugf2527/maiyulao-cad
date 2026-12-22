@@ -1187,7 +1187,7 @@ pub(super) fn builtin(heap: &mut Heap, name: &str, args: &[VmValue]) -> Result<V
                 ensure!(length.is_finite() && length >= 0.0 && length.fract() == 0.0 && length <= ARRAY_LIMIT as f64, "RangeError: Invalid array length (runtime limit 1000000)");
                 let value = new_array(heap, vec![VmValue::Undefined; length as usize])?;
                 let VmValue::Reference(id) = value else { unreachable!() };
-                for i in 0..length as usize { heap.set_hole(id, i); }
+                heap.init_array_holes(id, length as usize)?;
                 value
             } else { new_array(heap, args.to_vec())? }
         }

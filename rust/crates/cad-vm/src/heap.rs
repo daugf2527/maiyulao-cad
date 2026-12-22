@@ -53,6 +53,7 @@ const GC_MIN_NODE_GROWTH: usize = 4096;
 const GC_MIN_PRESSURE: usize = 32 * 1024 * 1024;
 const GC_PRESSURE_PER_LIVE_NODE: usize = 64;
 /// Shorter strings are covered by the node-growth trigger.
+#[allow(dead_code)]
 const GC_LARGE_VALUE_BYTES: usize = 1024;
 
 /// `VM_GC_STRESS=1 cargo test agent_program` collects on every heartbeat, so
@@ -64,21 +65,47 @@ pub(super) fn gc_stress() -> bool {
 }
 
 fn value_bytes(value: &VmValue) -> usize {
-    let bytes = match value {
+    match value {
         VmValue::String(text) => text.len(),
-        VmValue::Utf16(units) => units.len() * 2,
+        VmValue::Utf16(units) => units.len().saturating_mul(2),
         _ => 0,
-    };
-    if bytes >= GC_LARGE_VALUE_BYTES { bytes } else { 0 }
+    }
 }
 fn items_bytes(items: &[VmValue]) -> usize {
-    items.len() * std::mem::size_of::<VmValue>() + items.iter().map(value_bytes).sum::<usize>()
+    items
+        .len()
+        .saturating_mul(std::mem::size_of::<VmValue>())
+        .saturating_add(items.iter().map(value_bytes).sum::<usize>())
+}
+fn map_entry_bytes(key: &str, value: &VmValue) -> usize {
+    std::mem::size_of::<(String, VmValue)>()
+        .saturating_add(key.len())
+        .saturating_add(value_bytes(value))
+}
+fn collection_entry_bytes(key: &VmValue, value: &VmValue) -> usize {
+    std::mem::size_of::<Option<(VmValue, VmValue)>>()
+        .saturating_add(value_bytes(key))
+        .saturating_add(value_bytes(value))
 }
 fn node_bytes(node: &HeapNode) -> usize {
     match node {
         HeapNode::Array(values) => items_bytes(values),
-        HeapNode::Object(properties) => properties.iter().map(|(_, value)| value_bytes(value)).sum(),
-        HeapNode::Environment { bindings, .. } => bindings.values().map(value_bytes).sum(),
+        HeapNode::Object(properties) => properties
+            .iter()
+            .map(|(k, v)| map_entry_bytes(k, v))
+            .sum(),
+        HeapNode::Collection(c) => c
+            .entries
+            .iter()
+            .map(|e| match e {
+                Some((k, v)) => collection_entry_bytes(k, v),
+                None => std::mem::size_of::<Option<(VmValue, VmValue)>>(),
+            })
+            .sum(),
+        HeapNode::Environment { bindings, .. } => bindings
+            .iter()
+            .map(|(k, v)| map_entry_bytes(k, v))
+            .sum(),
         _ => 0,
     }
 }
@@ -575,6 +602,18 @@ impl Heap {
     pub(super) fn has_uncollected(&self) -> bool {
         self.nodes.len() > self.gc_live_nodes || self.gc_pressure > 0
     }
+    pub(super) fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.add_pressure(bytes)
+    }
+
+    pub(super) fn charge_collection_entry(&mut self, key: &VmValue, value: &VmValue) -> Result<()> {
+        self.add_pressure(collection_entry_bytes(key, value))
+    }
+
+    pub(super) fn charge_value_bytes(&mut self, value: &VmValue) -> Result<()> {
+        self.add_pressure(value_bytes(value))
+    }
+
     fn add_pressure(&mut self, bytes: usize) -> Result<()> {
         self.gc_pressure = self.gc_pressure.saturating_add(bytes);
         self.heap_bytes_estimate = self.heap_bytes_estimate.saturating_add(bytes);
@@ -693,11 +732,17 @@ impl Heap {
         self.gc_next_nodes = live_nodes + live_nodes.max(GC_MIN_NODE_GROWTH);
         self.gc_pressure = 0;
         self.gc_pressure_limit = GC_MIN_PRESSURE.max(live_nodes.saturating_mul(GC_PRESSURE_PER_LIVE_NODE));
+        let holes_bytes: usize = self
+            .array_holes
+            .values()
+            .map(|s| s.len().saturating_mul(std::mem::size_of::<usize>()))
+            .sum();
         self.heap_bytes_estimate = self
             .nodes
             .values()
             .map(|n| node_bytes(n).saturating_add(64))
-            .sum();
+            .sum::<usize>()
+            .saturating_add(holes_bytes);
         if self.heap_bytes_estimate > self.heap_bytes_peak {
             self.heap_bytes_peak = self.heap_bytes_estimate;
         }
@@ -751,10 +796,61 @@ impl Heap {
         self.raw_set_property(id,key,value)
     }
     pub(super) fn raw_set_property(&mut self,id:HeapId,key:String,value:VmValue)->Result<()> {
-        if matches!(self.get(id)?,HeapNode::Closure{..}|HeapNode::Native(_)|HeapNode::BoundFunction{..}|HeapNode::PromiseResolver{..}|HeapNode::Promise{..}) {
+        let is_func_like = matches!(self.get(id)?,HeapNode::Closure{..}|HeapNode::Native(_)|HeapNode::BoundFunction{..}|HeapNode::PromiseResolver{..}|HeapNode::Promise{..});
+        if is_func_like {
+            let exists = self.array_properties.get(&id).is_some_and(|p| p.iter().any(|(n, _)| n == &key));
+            if !exists {
+                self.add_pressure(std::mem::size_of::<(String, VmValue)>().saturating_add(key.len()))?;
+            }
             let properties=self.array_properties.entry(id).or_default();
             if let Some((_,old))=properties.iter_mut().find(|(name,_)|*name==key){*old=value;}else{properties.push((key,value));}
             return Ok(());
+        }
+        let growth_bytes = match self.get(id)? {
+            HeapNode::Object(properties) => {
+                if properties.iter().any(|(name, _)| name == &key) {
+                    0
+                } else {
+                    std::mem::size_of::<(String, VmValue)>().saturating_add(key.len())
+                }
+            }
+            HeapNode::Array(items) => {
+                if key == "length" {
+                    if let VmValue::Number(length) = &value {
+                        let l = length.get();
+                        if l.is_finite() && l >= 0.0 && l.fract() == 0.0 && l <= 1_000_000.0 {
+                            let target = l as usize;
+                            if target > items.len() {
+                                let delta = target - items.len();
+                                delta.saturating_mul(std::mem::size_of::<VmValue>().saturating_add(std::mem::size_of::<usize>()))
+                            } else { 0 }
+                        } else { 0 }
+                    } else { 0 }
+                } else if let Some(index) = key.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == key).map(|n| n as usize) {
+                    if index <= 1_000_000 && index >= items.len() {
+                        let slot_delta = index + 1 - items.len();
+                        let hole_delta = index - items.len();
+                        slot_delta
+                            .saturating_mul(std::mem::size_of::<VmValue>())
+                            .saturating_add(hole_delta.saturating_mul(std::mem::size_of::<usize>()))
+                    } else { 0 }
+                } else if self.array_properties.get(&id).is_some_and(|p| p.iter().any(|(n, _)| n == &key)) {
+                    0
+                } else {
+                    std::mem::size_of::<(String, VmValue)>().saturating_add(key.len())
+                }
+            }
+            HeapNode::Collection(_) | HeapNode::Iterator(_) => {
+                if self.array_properties.get(&id).is_some_and(|p| p.iter().any(|(n, _)| n == &key)) {
+                    0
+                } else {
+                    std::mem::size_of::<(String, VmValue)>().saturating_add(key.len())
+                }
+            }
+            _ => 0,
+        };
+        if growth_bytes > 0 {
+            self.add_pressure(growth_bytes)?;
         }
         match self.nodes.get_mut(&id).context("unknown heap reference")? {
             HeapNode::Object(properties) => {
@@ -887,6 +983,16 @@ impl Heap {
     /// Mark an index as a hole after removing or never assigning it.
     pub(super) fn set_hole(&mut self, id: HeapId, index: usize) {
         self.array_holes.entry(id).or_default().insert(index);
+    }
+
+    /// Charge and populate holes `[0..len)` for a freshly constructed sparse `new Array(len)`.
+    pub(super) fn init_array_holes(&mut self, id: HeapId, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.add_pressure(len.saturating_mul(std::mem::size_of::<usize>()))?;
+        self.array_holes.entry(id).or_default().extend(0..len);
+        Ok(())
     }
 
     /// Replace an array's elements and holes in one step.

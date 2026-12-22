@@ -399,6 +399,22 @@ impl Runtime {
         let value=super::vm_eval::member(&self.heap,&target,&original_key)?;
         self.store(destination,value)?;Ok(None)
     }
+    fn try_array_fill_fast(&mut self, receiver: &VmValue, args: &[VmValue], destination: &Option<String>) -> Result<bool> {
+        let cap = (!self.unbounded_instructions).then_some(self.fuel);
+        let Some((out, used, exhausted)) = self.heap.try_fast_fill(receiver, args, cap)? else {
+            return Ok(false);
+        };
+        if exhausted {
+            self.fuel = 0;
+            return Ok(true);
+        }
+        if !self.unbounded_instructions {
+            self.fuel = self.fuel.saturating_sub(used);
+        }
+        self.total_instructions = self.total_instructions.saturating_add(used as u64);
+        self.store(destination.clone(), out)?;
+        Ok(true)
+    }
     fn invoke_receiver(&mut self, callee:VmValue, receiver:VmValue, args:Vec<VmValue>, destination:Option<String>) -> Result<Option<PreparedAction>> {self.invoke_receiver_mode(callee,receiver,args,destination,false)}
     fn invoke_receiver_mode(&mut self, mut callee:VmValue, mut receiver:VmValue, mut args:Vec<VmValue>, destination:Option<String>, constructing:bool) -> Result<Option<PreparedAction>> {
         loop {
@@ -613,6 +629,9 @@ impl Runtime {
                                 self.store(destination, VmValue::Number(JsNumber::new(length as f64)))?;
                                 return Ok(None);
                             }
+                        }
+                        if method == "fill" && self.try_array_fill_fast(&receiver, &args, &destination)? {
+                            return Ok(None);
                         }
                         let helper=match method {"sort"=>Some("$$sort"),"toSorted"=>Some("$$toSorted"),"push"=>Some("$$arrayPush"),"pop"=>Some("$$arrayPop"),"fill"=>Some("$$arrayFill"),"reverse"=>Some("$$arrayReverse"),"shift"=>Some("$$arrayShift"),"unshift"=>Some("$$arrayUnshift"),"splice"=>Some("$$arraySplice"),"toSpliced"=>Some("$$arrayToSpliced"),"with"=>Some("$$arrayWith"),"copyWithin"=>Some("$$arrayCopyWithin"),_=>None};
                         if let Some(helper)=helper{let mut a=vec![receiver];a.extend(args);let frame=Self::vm_frame(&self.program,&mut self.heap,self.module_env,helper,a,destination)?;self.push_frame(frame);return Ok(None);}

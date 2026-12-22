@@ -68,6 +68,85 @@ impl Heap {
         self.append(*id, args.to_vec()).map(Some)
     }
 
+    /// Fast native `Array.prototype.fill` for ordinary arrays without indexed accessors
+    /// or non-writable index descriptors on the receiver or its prototype chain.
+    pub(crate) fn try_fast_fill(
+        &mut self,
+        receiver: &VmValue,
+        args: &[VmValue],
+        fuel_cap: Option<usize>,
+    ) -> Result<Option<(VmValue, usize, bool)>> {
+        let VmValue::Reference(id) = receiver else { return Ok(None) };
+        let HeapNode::Array(items) = self.get(*id)? else { return Ok(None) };
+        if self.frozen.contains(id) { return Ok(None); }
+        let len = items.len();
+        let rel_idx = |val: Option<&VmValue>, default: usize| -> Option<usize> {
+            match val {
+                None | Some(VmValue::Undefined) => Some(default),
+                Some(VmValue::Number(n)) => {
+                    let f = n.get();
+                    let t = if f.is_nan() { 0.0 } else { f.trunc() };
+                    let bounded = if t < 0.0 {
+                        (len as f64 + t).max(0.0)
+                    } else {
+                        t.min(len as f64)
+                    };
+                    Some(bounded as usize)
+                }
+                _ => None,
+            }
+        };
+        let (Some(start), Some(end)) = (rel_idx(args.get(1), 0), rel_idx(args.get(2), len)) else {
+            return Ok(None);
+        };
+        let mut cursor = Some(*id);
+        let mut depth = 0usize;
+        while let Some(cur) = cursor {
+            if depth > 64 { return Ok(None); }
+            if let Some(desc_map) = self.descriptors.get(&cur) {
+                for (k, d) in desc_map {
+                    let is_idx = k.parse::<u32>().ok().is_some_and(|n| n != u32::MAX && n.to_string() == *k);
+                    if is_idx && (d.accessor.is_some() || !d.writable) {
+                        return Ok(None);
+                    }
+                }
+            }
+            cursor = self.prototype_of(cur);
+            depth += 1;
+        }
+        let count = end.saturating_sub(start);
+        if let Some(cap) = fuel_cap {
+            if count > cap {
+                return Ok(Some((receiver.clone(), 0, true)));
+            }
+        }
+        let fill_val = args.first().cloned().unwrap_or(VmValue::Undefined);
+        if count > 0 {
+            let per_val = match &fill_val {
+                VmValue::String(s) => s.len(),
+                VmValue::Utf16(u) => u.len().saturating_mul(2),
+                _ => 0,
+            };
+            self.charge_bytes(count.saturating_mul(per_val))?;
+            if let HeapNode::Array(values) = self.nodes.get_mut(id).context("unknown heap reference")? {
+                for slot in &mut values[start..end] {
+                    *slot = fill_val.clone();
+                }
+            }
+            if let Some(holes) = self.array_holes.get_mut(id) {
+                if start == 0 && end == len {
+                    holes.clear();
+                } else {
+                    holes.retain(|idx| *idx < start || *idx >= end);
+                }
+                if holes.is_empty() {
+                    self.array_holes.remove(id);
+                }
+            }
+        }
+        Ok(Some((receiver.clone(), count, false)))
+    }
+
     pub(crate) fn own_descriptor(&self, id: HeapId, key: &str) -> Result<Option<PropertyMeta>> {
         if self
             .deleted_properties
