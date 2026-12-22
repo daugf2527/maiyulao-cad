@@ -542,11 +542,15 @@ pub(crate) fn same_entity_geometry(
         return false;
     }
     if let (EntityType::Dimension(x), EntityType::Dimension(y)) = (a, b) {
-        let same_block_handle = expected
-            .block_records
-            .get(&x.base().block_name)
-            .zip(actual.block_records.get(&y.base().block_name))
-            .is_some_and(|(br_a, br_b)| br_a.handle == br_b.handle);
+        let same_block_handle = if x.base().block_name.is_empty() && y.base().block_name.is_empty() {
+            true
+        } else {
+            expected
+                .block_records
+                .get(&x.base().block_name)
+                .zip(actual.block_records.get(&y.base().block_name))
+                .is_some_and(|(br_a, br_b)| br_a.handle == br_b.handle)
+        };
         if !same_block_handle {
             return false;
         }
