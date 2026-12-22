@@ -209,10 +209,14 @@ function __entityObstacleBox(ent) {
   return null;
 }
 
+const __DRAWING_CHUNK_SIZE = 2048;
+
 class Drawing {
   constructor(opts) {
     const o = opts || {};
     this.units = o.units || "mm";
+    this._opts = o;
+    this._collector = o._collector === true;
     this._layers = {};
     this._layerOrder = [];
     this._blocks = [];
@@ -221,8 +225,60 @@ class Drawing {
     this._dimensionStyles = [];
     this._textStyles = [];
     this._layouts = [];
+    this._session = null;
+    this._streamed = false;
     this._baseSpec =
       typeof o.base_spec === "string" && o.base_spec.trim() ? o.base_spec : null;
+  }
+
+  _ensureSession() {
+    if (!this._session) {
+      const cfg = { units: this.units };
+      if (__isFiniteNum(this._opts.max_entities)) cfg.max_entities = this._opts.max_entities;
+      if (__isFiniteNum(this._opts.max_geometry_budget)) {
+        cfg.max_geometry_budget = this._opts.max_geometry_budget;
+      }
+      if (typeof this._opts.font_file === "string") cfg.font_file = this._opts.font_file;
+      if (typeof this._opts.bigfont_file === "string") cfg.bigfont_file = this._opts.bigfont_file;
+      if (typeof this._opts.big_font_file === "string") {
+        cfg.big_font_file = this._opts.big_font_file;
+      }
+      if (__isFiniteNum(this._opts.dimension_height)) {
+        cfg.dimension_height = this._opts.dimension_height;
+      }
+      if (__isFiniteNum(this._opts.point_display_mode)) {
+        cfg.point_display_mode = this._opts.point_display_mode;
+      }
+      if (__isFiniteNum(this._opts.point_display_size)) {
+        cfg.point_display_size = this._opts.point_display_size;
+      }
+      if (__isFiniteNum(this._opts.wipeout_frame)) cfg.wipeout_frame = this._opts.wipeout_frame;
+      this._session = __native.drawingCreate(cfg);
+    }
+    return this._session;
+  }
+
+  _flushChunk() {
+    if (this._entities.length === 0) return;
+    const sess = this._ensureSession();
+    for (let i = 0; i < this._layerOrder.length; i++) {
+      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    }
+    this._layerOrder.length = 0;
+    for (let i = 0; i < this._blocks.length; i++) {
+      sess.defineBlock(this._blocks[i]);
+    }
+    this._blocks.length = 0;
+    sess.pushChunk(this._entities);
+    this._entities.length = 0;
+    this._streamed = true;
+  }
+
+  _pushEntity(ent) {
+    this._entities.push(ent);
+    if (!this._collector && !this._baseSpec && this._entities.length >= __DRAWING_CHUNK_SIZE) {
+      this._flushChunk();
+    }
   }
 
   _ensureLayer(name) {
@@ -258,7 +314,7 @@ class Drawing {
     if (o.linetype) spec.linetype = o.linetype;
     if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
     if (typeof o.plot === "boolean") spec.plot = o.plot;
-    if (!this._layers[name]) {
+    if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);
     }
     this._layers[name] = spec;
@@ -282,7 +338,7 @@ class Drawing {
       toPt = __checkPt([x2, y2], "line.to");
       o = opts;
     }
-    this._entities.push(this._applyCommon({ type: "line", from: fromPt, to: toPt }, o));
+    this._pushEntity(this._applyCommon({ type: "line", from: fromPt, to: toPt }, o));
     return this;
   }
 
@@ -303,7 +359,7 @@ class Drawing {
       radius = __checkPos(r, "circle.radius");
       o = opts;
     }
-    this._entities.push(this._applyCommon({ type: "circle", center: center, radius: radius }, o));
+    this._pushEntity(this._applyCommon({ type: "circle", center: center, radius: radius }, o));
     return this;
   }
 
@@ -329,7 +385,7 @@ class Drawing {
     if (!__isFiniteNum(sDeg) || !__isFiniteNum(eDeg)) {
       throw new CoachError("COACH_INVALID_ARC", "arc startDeg and endDeg must be finite numbers");
     }
-    this._entities.push(
+    this._pushEntity(
       this._applyCommon(
         { type: "arc", center: center, radius: radius, start_deg: sDeg, end_deg: eDeg },
         o
@@ -390,7 +446,7 @@ class Drawing {
     });
     const ent = { type: "polyline", points: clean, closed: !!o.closed };
     if (Array.isArray(o.bulges)) ent.bulges = o.bulges;
-    this._entities.push(this._applyCommon(ent, o));
+    this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
 
@@ -433,19 +489,26 @@ class Drawing {
 
   autoLayoutLabels(labels, opts) {
     const o = opts || {};
-    const obstacles = [];
-    if (o.include_entities !== false) {
-      for (let i = 0; i < this._entities.length; i++) {
-        const box = __entityObstacleBox(this._entities[i]);
-        if (box) obstacles.push(box);
+    let res;
+    if (this._streamed && o.include_entities !== false) {
+      this._flushChunk();
+      const extraObs = Array.isArray(o.obstacles) ? o.obstacles : [];
+      res = this._ensureSession().layoutLabels(labels, extraObs, o);
+    } else {
+      const obstacles = [];
+      if (o.include_entities !== false) {
+        for (let i = 0; i < this._entities.length; i++) {
+          const box = __entityObstacleBox(this._entities[i]);
+          if (box) obstacles.push(box);
+        }
       }
-    }
-    if (Array.isArray(o.obstacles)) {
-      for (let i = 0; i < o.obstacles.length; i++) {
-        obstacles.push(o.obstacles[i]);
+      if (Array.isArray(o.obstacles)) {
+        for (let i = 0; i < o.obstacles.length; i++) {
+          obstacles.push(o.obstacles[i]);
+        }
       }
+      res = layoutLabels(labels, obstacles, o);
     }
-    const res = layoutLabels(labels, obstacles, o);
     if (o.draw !== false) {
       const textLayer = o.layer || "LABELS";
       const leaderLayer = o.leader_layer || o.leaderLayer || textLayer;
@@ -501,7 +564,7 @@ class Drawing {
           : 0,
     };
     if (o.justify || o.align) ent.justify = o.justify || o.align;
-    this._entities.push(this._applyCommon(ent, o));
+    this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
 
@@ -532,7 +595,7 @@ class Drawing {
           ? o.rotation
           : 0,
     };
-    this._entities.push(this._applyCommon(ent, o));
+    this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
 
@@ -583,7 +646,7 @@ class Drawing {
     }
     if (o.style) ent.style = o.style;
     if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
-    this._entities.push(this._applyCommon(ent, o));
+    this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
 
@@ -594,7 +657,7 @@ class Drawing {
     const o = opts || {};
     let ents;
     if (typeof builderOrEntities === "function") {
-      const sub = new Drawing({ units: this.units });
+      const sub = new Drawing({ units: this.units, _collector: true });
       builderOrEntities(sub);
       ents = sub._entities;
       for (let i = 0; i < sub._layerOrder.length; i++) {
@@ -639,7 +702,7 @@ class Drawing {
     if (__isFiniteNum(o.scale_y)) ent.scale_y = o.scale_y;
     const attrs = o.attrs || o.attributes;
     if (attrs && typeof attrs === "object") ent.attributes = attrs;
-    this._entities.push(this._applyCommon(ent, o));
+    this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
 
@@ -662,11 +725,17 @@ class Drawing {
       throw new CoachError("COACH_INVALID_ENTITY", "raw() expects an entity spec object");
     }
     if (specEntity.layer) this._ensureLayer(specEntity.layer);
-    this._entities.push(specEntity);
+    this._pushEntity(specEntity);
     return this;
   }
 
   toSpec() {
+    if (this._streamed) {
+      throw new CoachError(
+        "COACH_SPEC_STREAMED",
+        "toSpec() is unavailable after entities were flushed to the native session (>2048 entities)"
+      );
+    }
     const layersMap = this._layers;
     const layers = this._layerOrder.map(function (name) {
       return layersMap[name];
@@ -686,7 +755,34 @@ class Drawing {
   }
 
   save(outPath, opts) {
-    return __native.compileDrawing(this.toSpec(), outPath, opts || {});
+    if (this._baseSpec || this._collector) {
+      return __native.compileDrawing(this.toSpec(), outPath, opts || {});
+    }
+    const sess = this._ensureSession();
+    const cfg = {};
+    if (this._dimensionStyles.length > 0) cfg.dimension_styles = this._dimensionStyles;
+    if (this._textStyles.length > 0) cfg.text_styles = this._textStyles;
+    if (this._layouts.length > 0) cfg.layouts = this._layouts;
+    if (Object.keys(cfg).length > 0) sess.configure(cfg);
+    for (let i = 0; i < this._layerOrder.length; i++) {
+      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    }
+    this._layerOrder.length = 0;
+    for (let i = 0; i < this._blocks.length; i++) {
+      sess.defineBlock(this._blocks[i]);
+    }
+    this._blocks.length = 0;
+    if (this._entities.length > 0) {
+      sess.pushChunk(this._entities);
+      this._entities.length = 0;
+    }
+    if (this._operations.length > 0) {
+      sess.pushOps(this._operations);
+      this._operations.length = 0;
+    }
+    this._session = null;
+    this._streamed = true;
+    return sess.save(outPath, opts || {});
   }
 }
 

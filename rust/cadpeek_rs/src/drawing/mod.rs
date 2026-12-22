@@ -16,6 +16,7 @@ mod parameters;
 mod path;
 mod properties;
 mod schema;
+pub(crate) mod session;
 mod snap;
 mod suggestions;
 mod transaction;
@@ -64,7 +65,7 @@ fn read_spec(input: &str) -> Result<Value, String> {
     Ok(spec)
 }
 
-fn new_target(out: &str) -> Result<(&Path, String), String> {
+pub(super) fn new_target(out: &str) -> Result<(&Path, String), String> {
     let target = Path::new(out);
     let format = target
         .extension()
