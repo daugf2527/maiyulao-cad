@@ -5171,7 +5171,7 @@ fn normalize_layout<'a>(
 
     let walk_opts = cad_kernel::expander::WalkOptions {
         max_depth: crate::MAX_BLOCK_DEPTH,
-        max_entities: usize::MAX,
+        max_entities: crate::doc_loader::walk_entity_cap(),
         max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
         max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
             * (cad_kernel::MAX_MINSERT_DIM as usize),

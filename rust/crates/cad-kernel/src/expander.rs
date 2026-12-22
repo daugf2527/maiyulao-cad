@@ -24,6 +24,12 @@ pub const MAX_BLOCK_DEPTH: usize = 64;
 /// Unified maximum `MINSERT` row or column dimension across every pipeline.
 pub const MAX_MINSERT_DIM: u16 = 200;
 
+/// Default ceiling on total entities visited across `INSERT`/`MINSERT` expansion for a single
+/// drawing (single source of truth shared by `cad-scene-ir`, `inspect_engine`, `rich_ir`, and
+/// `titleblock_tables`). Real corpus drawings stay under 1M expanded entities (max observed: 928k
+/// on a 72.4 MiB site plan); callers may override via `MAIYULAO_CAD_MAX_EXPANDED`.
+pub const DEFAULT_MAX_EXPANDED_ENTITIES: usize = 2_000_000;
+
 /// Unified layer visibility, plotability, and style state resolved from `doc.layers`.
 #[derive(Clone, Debug)]
 pub struct LayerState {
@@ -539,7 +545,7 @@ impl Default for WalkOptions {
     fn default() -> Self {
         Self {
             max_depth: MAX_BLOCK_DEPTH,
-            max_entities: usize::MAX,
+            max_entities: DEFAULT_MAX_EXPANDED_ENTITIES,
             max_minsert_dim: MAX_MINSERT_DIM,
             max_minsert_cells: (MAX_MINSERT_DIM as usize) * (MAX_MINSERT_DIM as usize),
             max_block_entities: usize::MAX,
@@ -2191,5 +2197,68 @@ mod tests {
         );
         assert!(cancel_out.cancelled);
         assert_eq!(cancel_sink.clip_depth, 0, "Cancelled walk must keep clip stack balanced");
+    }
+
+    #[test]
+    fn walk_options_default_caps_expanded_entities_and_stops_binary_tree_walk() {
+        assert_eq!(WalkOptions::default().max_entities, DEFAULT_MAX_EXPANDED_ENTITIES);
+
+        let mut doc = CadDocument::new();
+        let mut prev = "B0".to_string();
+        let mut b0 = acadrust::tables::BlockRecord::new("B0");
+        let line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        let lh = doc.add_entity(EntityType::Line(line)).expect("add leaf line");
+        b0.entity_handles.push(lh);
+        doc.block_records.add(b0).expect("add B0");
+        for i in 1..=20usize {
+            let name = format!("B{i}");
+            let mut br = acadrust::tables::BlockRecord::new(&name);
+            for dx in [0.0, 1.0] {
+                let mut ins = acadrust::entities::Insert::new(
+                    &prev,
+                    acadrust::types::Vector3::new(dx, 0.0, 0.0),
+                );
+                ins.common.handle = acadrust::Handle::NULL;
+                let ih = doc.add_entity(EntityType::Insert(ins)).expect("add insert");
+                br.entity_handles.push(ih);
+            }
+            doc.block_records.add(br).expect("add block");
+            prev = name;
+        }
+        let root_ins = acadrust::entities::Insert::new(
+            &prev,
+            acadrust::types::Vector3::new(0.0, 0.0, 0.0),
+        );
+        let rh = doc
+            .add_entity(EntityType::Insert(root_ins))
+            .expect("add root insert");
+        let root = doc.get_entity(rh).expect("root entity");
+        let ents = [root];
+        let layer_states = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions {
+            max_entities: 1_024,
+            ..WalkOptions::default()
+        });
+        struct NoopSink;
+        impl<'a> SceneSink<'a> for NoopSink {
+            fn on_entity(&mut self, _: &EntityVisit<'a, '_>) -> WalkControl {
+                WalkControl::Continue
+            }
+        }
+        let mut hooks = DefaultWalkHooks;
+        let mut sink = NoopSink;
+        let out = walker.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut hooks,
+            &mut sink,
+        );
+        assert!(out.truncated);
+        assert!(out.budget_exhausted);
+        assert!(out.entities_visited <= 1_024);
     }
 }

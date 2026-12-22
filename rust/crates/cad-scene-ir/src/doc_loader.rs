@@ -275,15 +275,39 @@ fn scan_file_header(path: &Path) -> (Option<String>, Vec<u8>, u64, bool) {
 
 /// Default ceiling on the number of entities that INSERT/MINSERT expansion may produce for a
 /// single drawing. Real drawings stay orders of magnitude below this (largest public sample:
-/// ~43k expanded entities); a few-KB nested-block "decompression bomb" (e.g. 4 inserts per block,
-/// 12 levels = 16.7M leaves) would otherwise drive every expansion pipeline to unbounded memory.
-/// Override with `MAIYULAO_CAD_MAX_EXPANDED=<n>` (0 disables the guard).
-pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 = 2_000_000;
+/// ~200k; largest observed private site plan: ~928k on 72.4 MiB); a few-KB nested-block
+/// "decompression bomb" would otherwise drive every expansion pipeline to unbounded CPU/memory.
+/// Override with `MAIYULAO_CAD_MAX_EXPANDED=<n>` (0 disables both cap and amplification guard).
+pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 =
+    cad_kernel::expander::DEFAULT_MAX_EXPANDED_ENTITIES as u64;
+
+/// Activation floor for the file-size amplification guard: two full legal
+/// `MAX_MINSERT_DIM x MAX_MINSERT_DIM` grids (80,000 entities), so small synthetic `MINSERT`
+/// fixtures are never rejected (mirrors `libexpat`'s activation-threshold + ratio model).
+const MIN_AMPLIFICATION_CHECK_ENTITIES: u64 =
+    2 * (cad_kernel::MAX_MINSERT_DIM as u64) * (cad_kernel::MAX_MINSERT_DIM as u64);
+
+/// Maximum expanded entities per input file byte above [`MIN_AMPLIFICATION_CHECK_ENTITIES`].
+/// At >=100 B/entity materialized working set, 1 entity/byte matches `libexpat 2.4+`'s 100x
+/// amplification cap; densest real corpus drawing observed is 0.063 entities/byte (16x below),
+/// whereas a 2.1 KiB 20-level binary-tree DXF bomb reaches 747 entities/byte.
+const MAX_EXPANDED_ENTITIES_PER_FILE_BYTE: u64 = 1;
 
 pub fn max_expanded_entities() -> u64 {
     cad_runtime::runtime_config::RuntimeConfig::from_env()
         .max_expanded_entities
         .unwrap_or(DEFAULT_MAX_EXPANDED_ENTITIES)
+}
+
+/// Convert [`max_expanded_entities`] into a [`cad_kernel::expander::WalkOptions::max_entities`]
+/// cap (`0` explicitly disables the cap).
+pub fn walk_entity_cap() -> usize {
+    let budget = max_expanded_entities();
+    if budget == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(budget).unwrap_or(usize::MAX)
+    }
 }
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
@@ -456,18 +480,40 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
     estimate_expanded_entities_with_clamped(doc).0
 }
 
-/// Typed variant of [`check_expansion_budget`].
-pub fn check_expansion_budget_typed(doc: &CadDocument) -> Result<u64, CadError> {
-    let est = estimate_expanded_entities(doc);
+/// Check both the absolute expanded-entity ceiling and (when `file_size_bytes` is known) the
+/// file-size amplification ceiling so tiny nested-block bombs below the absolute cap fail fast.
+pub fn check_expansion_budget_for_file(
+    est: u64,
+    file_size_bytes: Option<u64>,
+) -> Result<u64, CadError> {
     let budget = max_expanded_entities();
-    if budget > 0 && est > budget {
+    if budget == 0 {
+        return Ok(est);
+    }
+    if est > budget {
         return Err(CadError::expansion_budget_exceeded(format!(
             "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
              above the safety budget of {budget}; the file may be a nested-block bomb. \
              Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
         )));
     }
+    if let Some(size) = file_size_bytes {
+        let ratio_limit = size.saturating_mul(MAX_EXPANDED_ENTITIES_PER_FILE_BYTE);
+        if est > MIN_AMPLIFICATION_CHECK_ENTITIES && est > ratio_limit {
+            return Err(CadError::expansion_budget_exceeded(format!(
+                "block (INSERT/MINSERT) expansion amplification too high (~{est} entities from \
+                 {size} bytes, limit {ratio_limit} above {MIN_AMPLIFICATION_CHECK_ENTITIES} floor); \
+                 the file may be a nested-block bomb. \
+                 Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
+            )));
+        }
+    }
     Ok(est)
+}
+
+/// Typed variant of [`check_expansion_budget`].
+pub fn check_expansion_budget_typed(doc: &CadDocument) -> Result<u64, CadError> {
+    check_expansion_budget_for_file(estimate_expanded_entities(doc), None)
 }
 
 /// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
@@ -1538,14 +1584,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
             }
             let (est, _non_pageable_model_expanded, minsert_clamped_count) =
                 estimate_expanded_entities_with_clamped(&doc);
-            let budget = max_expanded_entities();
-            if budget > 0 && est > budget {
-                return Err(CadError::expansion_budget_exceeded(format!(
-                    "block (INSERT/MINSERT) expansion would produce ~{est} entities, \
-                     above the safety budget of {budget}; the file may be a nested-block bomb. \
-                     Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
-                )));
-            }
+            check_expansion_budget_for_file(est, Some(size))?;
             let mut probe = ProbeInfo {
                 version_code: ver,
                 tianzheng_suspected: tz,
@@ -2886,5 +2925,59 @@ mod tests {
                 .sum()
         });
         assert_eq!(cancel_hits, 16, "cancellation flag must propagate to every Rayon task");
+    }
+
+    fn binary_tree_block_bomb_dxf(levels: usize) -> String {
+        let mut blocks = String::from(
+            "0\nBLOCK\n2\nB0\n70\n0\n10\n0\n20\n0\n30\n0\n\
+             0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDBLK\n",
+        );
+        for i in 1..levels {
+            let prev = i - 1;
+            blocks.push_str(&format!(
+                "0\nBLOCK\n2\nB{i}\n70\n0\n10\n0\n20\n0\n30\n0\n\
+                 0\nINSERT\n8\n0\n2\nB{prev}\n10\n0\n20\n0\n\
+                 0\nINSERT\n8\n0\n2\nB{prev}\n10\n1\n20\n0\n0\nENDBLK\n"
+            ));
+        }
+        let top = levels - 1;
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB{top}\n10\n0\n20\n0\n\
+             0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn nested_block_bomb20_and_bomb16_rejected_under_500ms_by_amplification_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        for levels in [16usize, 20usize] {
+            let p = dir.path().join(format!("bomb{levels}.dxf"));
+            fs::write(&p, binary_tree_block_bomb_dxf(levels)).unwrap();
+            let t0 = std::time::Instant::now();
+            let err = load_cad_doc(&p)
+                .err()
+                .expect("nested-block bomb must be rejected");
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "bomb{levels} took {:?} (> 500ms)",
+                t0.elapsed()
+            );
+            assert!(
+                err.contains("ExpansionBudgetExceeded") && err.contains("amplification"),
+                "unexpected error for bomb{levels}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn amplification_guard_preserves_large_real_drawings_and_single_minsert_floor() {
+        assert_eq!(check_expansion_budget_for_file(928_334, Some(75_885_000)).unwrap(), 928_334);
+        assert_eq!(check_expansion_budget_for_file(199_228, Some(3_166_000)).unwrap(), 199_228);
+        assert_eq!(check_expansion_budget_for_file(93_877, Some(82_785_000)).unwrap(), 93_877);
+        assert_eq!(check_expansion_budget_for_file(40_000, Some(512)).unwrap(), 40_000);
+        assert_eq!(check_expansion_budget_for_file(80_000, Some(512)).unwrap(), 80_000);
+        assert!(check_expansion_budget_for_file(98_303, Some(1_701)).is_err());
     }
 }
