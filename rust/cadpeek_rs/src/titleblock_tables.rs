@@ -21,10 +21,78 @@ struct OrthoSeg {
     scope: usize,
 }
 
+struct ScopeTable {
+    ids: HashMap<Vec<String>, usize>,
+    paths: Vec<Vec<String>>,
+}
+
+impl ScopeTable {
+    fn new() -> Self {
+        Self {
+            ids: HashMap::new(),
+            paths: vec![Vec::new()],
+        }
+    }
+
+    fn intern(&mut self, insert_handle_path: &[String]) -> usize {
+        if insert_handle_path.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.ids.get(insert_handle_path) {
+            return id;
+        }
+        let key = insert_handle_path.to_vec();
+        let next_id = self.paths.len();
+        self.ids.insert(key.clone(), next_id);
+        self.paths.push(key);
+        next_id
+    }
+
+    fn compatible(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let pa = &self.paths[a];
+        let pb = &self.paths[b];
+        pa.starts_with(pb) || pb.starts_with(pa)
+    }
+
+    fn common_component(&mut self, ortho_segs: &[OrthoSeg], idxs: &[usize]) -> usize {
+        let first = &self.paths[ortho_segs[idxs[0]].scope];
+        let mut prefix_len = first.len();
+        for &idx in &idxs[1..] {
+            let p = &self.paths[ortho_segs[idx].scope];
+            let shared = first
+                .iter()
+                .zip(p.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            prefix_len = prefix_len.min(shared);
+        }
+        if prefix_len == 0 {
+            return 0;
+        }
+        if prefix_len == first.len() {
+            return ortho_segs[idxs[0]].scope;
+        }
+        let key = first[..prefix_len].to_vec();
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let next_id = self.paths.len();
+        self.ids.insert(key.clone(), next_id);
+        self.paths.push(key);
+        next_id
+    }
+}
+
 struct GridSegCollector<'t> {
     ortho_segs: Vec<OrthoSeg>,
     oblique_segs: Vec<((f64, f64), (f64, f64), usize)>,
-    scope_ids: HashMap<String, usize>,
+    scopes: ScopeTable,
     tf_ref: Option<(&'t rstar::RTree<[f64; 2]>, f64)>,
     min_len: f64,
     seg_limit: usize,
@@ -41,15 +109,7 @@ impl GridSegCollector<'_> {
     }
 
     fn intern_scope(&mut self, insert_handle_path: &[String]) -> usize {
-        let Some(root_insert) = insert_handle_path.first() else {
-            return 0;
-        };
-        if let Some(&id) = self.scope_ids.get(root_insert) {
-            return id;
-        }
-        let next_id = self.scope_ids.len() + 1;
-        self.scope_ids.insert(root_insert.clone(), next_id);
-        next_id
+        self.scopes.intern(insert_handle_path)
     }
 
     fn push_world_seg(&mut self, p0_raw: (f64, f64), p1_raw: (f64, f64), scope: usize) {
@@ -213,7 +273,7 @@ pub(crate) fn extract_grid_tables_rs(
     let mut collector = GridSegCollector {
         ortho_segs: Vec::new(),
         oblique_segs: Vec::new(),
-        scope_ids: HashMap::new(),
+        scopes: ScopeTable::new(),
         tf_ref,
         min_len: min_seg_len,
         seg_limit: SEGMENT_LIMIT,
@@ -238,7 +298,7 @@ pub(crate) fn extract_grid_tables_rs(
             max_depth: MAX_BLOCK_DEPTH,
             max_entities: usize::MAX,
             max_block_entities: 4000,
-            track_paths: false,
+            track_paths: true,
             emit_attribs_on_skip_children: false,
             ..Default::default()
         });
@@ -257,6 +317,7 @@ pub(crate) fn extract_grid_tables_rs(
 
     let ortho_segs = collector.ortho_segs;
     let oblique_segs = collector.oblique_segs;
+    let mut scopes = collector.scopes;
     if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
         return (Vec::new(), 0, true, Some("segment_budget_exhausted".into()));
     }
@@ -264,13 +325,21 @@ pub(crate) fn extract_grid_tables_rs(
         return (Vec::new(), 0, false, None);
     }
 
+    struct GridOrthoOpts<'a> {
+        native_tables: &'a [NativeTableItem],
+        smart_bbox: Option<&'a BBoxDict>,
+        med_th: f64,
+    }
+
     fn build_from_ortho(
         ortho_segs: &[OrthoSeg],
         texts: &[TextItem],
-        native_tables: &[NativeTableItem],
-        smart_bbox: Option<&BBoxDict>,
-        med_th: f64,
+        opts: &GridOrthoOpts<'_>,
+        scopes: &mut ScopeTable,
     ) -> Vec<GridTableItem> {
+        let native_tables = opts.native_tables;
+        let smart_bbox = opts.smart_bbox;
+        let med_th = opts.med_th;
         if ortho_segs.len() < 6 {
             return Vec::new();
         }
@@ -338,7 +407,7 @@ pub(crate) fn extract_grid_tables_rs(
         );
         for cand in seg_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
-            if j > i && ortho_segs[i].scope == ortho_segs[j].scope {
+            if j > i && scopes.compatible(ortho_segs[i].scope, ortho_segs[j].scope) {
                 parent.union(i, j);
             }
         }
@@ -351,7 +420,7 @@ pub(crate) fn extract_grid_tables_rs(
         if idxs.len() < 6 || idxs.len() > 8_000 {
             continue;
         }
-        let comp_scope = ortho_segs[idxs[0]].scope;
+        let comp_scope = scopes.common_component(ortho_segs, idxs);
         let n_h = idxs.iter().filter(|&&i| ortho_segs[i].is_h).count();
         let n_v = idxs.len() - n_h;
         if n_h < 3 || n_v < 3 {
@@ -493,7 +562,7 @@ pub(crate) fn extract_grid_tables_rs(
         let env = AABB::from_corners([x0 - cell_buf, y0 - cell_buf], [x1 + cell_buf, y1 + cell_buf]);
         for cand in cell_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
-            if j > i && cell_scopes[i] == cell_scopes[j] {
+            if j > i && scopes.compatible(cell_scopes[i], cell_scopes[j]) {
                 c_parent.union(i, j);
             }
         }
@@ -962,7 +1031,16 @@ pub(crate) fn extract_grid_tables_rs(
         tables_out
     }
 
-    let mut tables_out = build_from_ortho(&ortho_segs, texts, native_tables, smart_bbox, med_th);
+    let mut tables_out = build_from_ortho(
+        &ortho_segs,
+        texts,
+        &GridOrthoOpts {
+            native_tables,
+            smart_bbox,
+            med_th,
+        },
+        &mut scopes,
+    );
 
     // Orientation-invariant pass: recover line-grid tables drawn at arbitrary non-orthogonal angles (3 deg .. 87 deg)
     if oblique_segs.len() >= 6 {
@@ -1098,9 +1176,12 @@ pub(crate) fn extract_grid_tables_rs(
             let rot_tables = build_from_ortho(
                 &rot_ortho,
                 &rot_texts,
-                &[],
-                rot_smart_bbox.as_ref(),
-                med_th,
+                &GridOrthoOpts {
+                    native_tables: &[],
+                    smart_bbox: rot_smart_bbox.as_ref(),
+                    med_th,
+                },
+                &mut scopes,
             );
             let r2_deg = |v: f64| (v * 100.0).round() / 100.0;
             let r2 = cad_kernel::ScaleContext::round_sig12;
@@ -3524,6 +3605,36 @@ mod tests {
             "touching INSERT instances must never merge into one cross-frame table: {:?}",
             tables.iter().map(|t| t.bbox).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn nested_touching_insert_frames_stay_isolated_while_child_subblocks_merge() {
+        use super::{OrthoSeg, ScopeTable};
+
+        let mut scopes = ScopeTable::new();
+        let intern = |scopes: &mut ScopeTable, path: &[&str]| -> usize {
+            let key: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+            scopes.intern(&key)
+        };
+
+        let root = intern(&mut scopes, &[]);
+        let frame_a = intern(&mut scopes, &["OUTER", "FRAME_1"]);
+        let frame_a_tb = intern(&mut scopes, &["OUTER", "FRAME_1", "TB_SUB"]);
+        let frame_b = intern(&mut scopes, &["OUTER", "FRAME_2"]);
+
+        // Two sibling frames inside the same outer wrapper stay isolated.
+        assert!(!scopes.compatible(frame_a, frame_b));
+        assert!(!scopes.compatible(frame_a_tb, frame_b));
+        // Root model-space lines never bridge distinct INSERT scopes.
+        assert!(!scopes.compatible(root, frame_a));
+        // A frame and its own nested title-block sub-block merge to their LCA (`FRAME_1`).
+        assert!(scopes.compatible(frame_a, frame_a_tb));
+        let segs = [
+            OrthoSeg { a: (0.0, 0.0), b: (1.0, 0.0), is_h: true, scope: frame_a },
+            OrthoSeg { a: (0.0, 0.0), b: (0.0, 1.0), is_h: false, scope: frame_a_tb },
+        ];
+        let lca = scopes.common_component(&segs, &[0, 1]);
+        assert_eq!(lca, frame_a);
     }
 }
 
