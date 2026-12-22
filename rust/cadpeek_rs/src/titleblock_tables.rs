@@ -236,7 +236,7 @@ pub(crate) fn extract_grid_tables_rs(
     } else {
         let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
             max_depth: MAX_BLOCK_DEPTH,
-            max_entities: usize::MAX,
+            max_entities: crate::doc_loader::walk_entity_cap(),
             max_block_entities: 4000,
             track_paths: false,
             emit_attribs_on_skip_children: false,

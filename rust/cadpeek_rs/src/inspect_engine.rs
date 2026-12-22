@@ -590,7 +590,7 @@ fn inspect_with_rows_inner(
     ctx.set_rotation(Rotation2D::from_ucs_deg(ucs_deg));
 
     let mut accum = ExtractionAccum::with_capacity(ents.len(), opts.retain_rows);
-    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
+    let mut blk_visit_budget: usize = crate::doc_loader::walk_entity_cap();
 
     extract_active_layout_entities(
         &ctx,
