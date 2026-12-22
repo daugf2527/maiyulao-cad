@@ -46,6 +46,20 @@ pub struct LayerState {
     pub canonical_name: String,
 }
 
+/// AutoCAD DXF layer container predicate: only `FROZEN` blocks expansion of an `INSERT` subtree.
+/// An `OFF` (but unfrozen) layer MUST still expand so non-`"0"` layer children on `ON` layers draw.
+#[inline]
+pub fn layer_blocks_container(ls: &LayerState) -> bool {
+    ls.frozen
+}
+
+/// AutoCAD DXF layer leaf predicate: both `FROZEN` and `OFF` hide leaf entities and `ATTRIB`s
+/// after resolving Layer `"0"` inheritance onto the effective layer.
+#[inline]
+pub fn layer_hides_leaf(ls: &LayerState) -> bool {
+    ls.frozen || ls.off
+}
+
 /// Build a single authoritative case-insensitive layer-state lookup map from `doc.layers`.
 pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
     let mut map = HashMap::with_capacity(doc.layers.len() + 2);
@@ -625,6 +639,9 @@ pub struct InsertVisit<'a, 'b> {
     pub inherited_parent_layer: bool,
     pub color: ResolvedEntityColor,
     pub nonplot_in_source: bool,
+    /// `true` when the `INSERT` itself resides on an `OFF` (unfrozen) layer and is entered solely
+    /// so explicit non-`"0"` layer children on visible layers can still be visited per AutoCAD rules.
+    pub layer_hidden: bool,
     pub depth: usize,
     pub space: &'b str,
     pub block_path: &'b [String],
@@ -940,6 +957,7 @@ struct WalkRuntime {
     stack: Vec<String>,
     block_path: Vec<String>,
     insert_handle_path: Vec<String>,
+    explicit_layer_cache: HashMap<String, bool>,
     viewport_depth: usize,
     stopped: bool,
     outcome: WalkOutcome,
@@ -952,11 +970,63 @@ impl WalkRuntime {
             stack: Vec::with_capacity(cap),
             block_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
             insert_handle_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
+            explicit_layer_cache: HashMap::new(),
             viewport_depth: 0,
             stopped: false,
             outcome: WalkOutcome::default(),
         }
     }
+}
+
+/// Memoized check for whether a block (or any nested block it inserts) contains an entity on an
+/// explicit non-`"0"` layer. Enables O(1) skipping of `OFF`-layer `INSERT`s whose blocks contain
+/// strictly Layer `"0"` entities (e.g. hundreds of hidden terrain point blocks).
+pub fn block_may_have_explicit_layer(
+    doc: &CadDocument,
+    block_name: &str,
+    cache: &mut HashMap<String, bool>,
+    stack: &mut Vec<String>,
+) -> bool {
+    if block_name.is_empty() {
+        return false;
+    }
+    let key = block_name.to_ascii_lowercase();
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    if stack.iter().any(|s| s == &key) {
+        return false;
+    }
+    let Some(br) = resolve_block_record(doc, block_name) else {
+        cache.insert(key, false);
+        return false;
+    };
+    stack.push(key.clone());
+    let mut found = false;
+    for &h in &br.entity_handles {
+        let Some(be) = doc.get_entity(h) else {
+            continue;
+        };
+        let ly = be.common().layer.as_str();
+        if !ly.is_empty() && ly != "0" {
+            found = true;
+            break;
+        }
+        if let Some(ins) = as_insert(be) {
+            if ins
+                .attributes
+                .iter()
+                .any(|a| !a.common.layer.is_empty() && a.common.layer != "0")
+                || block_may_have_explicit_layer(doc, &ins.block_name, cache, stack)
+            {
+                found = true;
+                break;
+            }
+        }
+    }
+    stack.pop();
+    cache.insert(key, found);
+    found
 }
 
 /// Single authoritative push-based CAD scene expansion state machine.
@@ -1199,6 +1269,59 @@ impl<'a> SceneWalker<'a> {
         rt.stack.pop();
     }
 
+    fn evaluate_entity_layer_visibility(
+        &self,
+        env: &WalkDocEnv<'a, '_>,
+        eff_layer: &str,
+        ins_opt: Option<&'a Insert>,
+        rt: &mut WalkRuntime,
+    ) -> (Option<WalkSkipReason>, bool) {
+        if self.opts.include_hidden_layers {
+            return (None, false);
+        }
+        if env
+            .vp_frozen
+            .is_some_and(|vf| set_contains_ascii_ci(vf, eff_layer))
+        {
+            rt.outcome.viewport_frozen_skipped += 1;
+            return (Some(WalkSkipReason::ViewportFrozen), false);
+        }
+        let Some(ls) = crate::layer_table::get_ascii_ci(env.layer_states, eff_layer) else {
+            return (None, false);
+        };
+        let Some(ins) = ins_opt else {
+            if layer_hides_leaf(ls) {
+                rt.outcome.hidden_layer_skipped += 1;
+                return (Some(WalkSkipReason::LayerHidden), false);
+            }
+            return (None, false);
+        };
+        if layer_blocks_container(ls) {
+            rt.outcome.hidden_layer_skipped += 1;
+            return (Some(WalkSkipReason::LayerHidden), false);
+        }
+        if !layer_hides_leaf(ls) {
+            return (None, false);
+        }
+        let has_explicit_attrib = ins
+            .attributes
+            .iter()
+            .any(|a| !a.common.layer.is_empty() && a.common.layer != "0");
+        let mut chk_stack = Vec::new();
+        if !has_explicit_attrib
+            && !block_may_have_explicit_layer(
+                env.doc,
+                &ins.block_name,
+                &mut rt.explicit_layer_cache,
+                &mut chk_stack,
+            )
+        {
+            rt.outcome.hidden_layer_skipped += 1;
+            return (Some(WalkSkipReason::LayerHidden), false);
+        }
+        (None, true)
+    }
+
     fn visit_entity_rec(
         &mut self,
         env: &WalkDocEnv<'a, '_>,
@@ -1270,22 +1393,12 @@ impl<'a> SceneWalker<'a> {
         let inherited_parent = inherit.depth > 0
             && (c.layer.is_empty() || c.layer == "0")
             && !inherit.parent_layer.is_empty();
-        if !inherited_parent && !self.opts.include_hidden_layers {
-            if env
-                .vp_frozen
-                .is_some_and(|vf| set_contains_ascii_ci(vf, eff_layer))
-            {
-                rt.outcome.viewport_frozen_skipped += 1;
-                sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::ViewportFrozen);
-                return;
-            }
-            if crate::layer_table::get_ascii_ci(env.layer_states, eff_layer)
-                .is_some_and(|ls| !ls.visible)
-            {
-                rt.outcome.hidden_layer_skipped += 1;
-                sink.on_skip(e, inherit.depth, env.space, WalkSkipReason::LayerHidden);
-                return;
-            }
+        let ins_opt = as_insert(e);
+        let (skip_reason, ins_layer_hidden) =
+            self.evaluate_entity_layer_visibility(env, eff_layer, ins_opt, rt);
+        if let Some(reason) = skip_reason {
+            sink.on_skip(e, inherit.depth, env.space, reason);
+            return;
         }
 
         if !hooks.should_visit_entity(env.doc, e, &inherit.mat, inherit.depth, env.space) {
@@ -1320,7 +1433,7 @@ impl<'a> SceneWalker<'a> {
 
         rt.outcome.entities_visited += 1;
 
-        if let Some(ins) = as_insert(e) {
+        if let Some(ins) = ins_opt {
             self.visit_insert_rec(
                 env,
                 e,
@@ -1332,6 +1445,7 @@ impl<'a> SceneWalker<'a> {
                 color,
                 eff_layer_color,
                 nonplot_in_source,
+                ins_layer_hidden,
                 inherit.depth,
                 rt,
                 hooks,
@@ -1373,6 +1487,7 @@ impl<'a> SceneWalker<'a> {
         ins_color: ResolvedEntityColor,
         ins_layer_color: ResolvedEntityColor,
         ins_nonplot: bool,
+        ins_layer_hidden: bool,
         depth: usize,
         rt: &mut WalkRuntime,
         hooks: &mut dyn WalkHooks<'a>,
@@ -1389,6 +1504,7 @@ impl<'a> SceneWalker<'a> {
             inherited_parent_layer: inherited_parent,
             color: ins_color,
             nonplot_in_source: ins_nonplot,
+            layer_hidden: ins_layer_hidden,
             depth,
             space: env.space,
             block_path: &rt.block_path,
@@ -1710,7 +1826,7 @@ impl<'a> SceneWalker<'a> {
                 effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
             let att_inherited =
                 (att.common.layer.is_empty() || att.common.layer == "0") && !eff_ins_layer.is_empty();
-            if !att_inherited && !self.opts.include_hidden_layers {
+            if !self.opts.include_hidden_layers {
                 if env
                     .vp_frozen
                     .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
@@ -1720,7 +1836,7 @@ impl<'a> SceneWalker<'a> {
                     continue;
                 }
                 if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
-                    .is_some_and(|ls| !ls.visible)
+                    .is_some_and(layer_hides_leaf)
                 {
                     rt.outcome.hidden_layer_skipped += 1;
                     sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::LayerHidden);
@@ -2260,5 +2376,68 @@ mod tests {
         assert!(out.truncated);
         assert!(out.budget_exhausted);
         assert!(out.entities_visited <= 1_024);
+    }
+
+    #[test]
+    fn off_layer_insert_expands_explicit_layer_children_while_frozen_blocks_all() {
+        let mut doc = CadDocument::new();
+        let mut off_ly = acadrust::tables::Layer::new("OFF_CONT");
+        off_ly.flags.off = true;
+        doc.layers.add(off_ly).expect("add OFF_CONT");
+        let mut frz_ly = acadrust::tables::Layer::new("FRZ_CONT");
+        frz_ly.flags.frozen = true;
+        doc.layers.add(frz_ly).expect("add FRZ_CONT");
+        let on_ly = acadrust::tables::Layer::new("ON_CHILD");
+        doc.layers.add(on_ly).expect("add ON_CHILD");
+
+        let mut br = acadrust::tables::BlockRecord::new("MIXED");
+        let mut l_zero = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        l_zero.common.layer = "0".to_string();
+        br.entity_handles
+            .push(doc.add_entity(EntityType::Line(l_zero)).expect("add l_zero"));
+        let mut l_on = Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
+        l_on.common.layer = "ON_CHILD".to_string();
+        br.entity_handles
+            .push(doc.add_entity(EntityType::Line(l_on)).expect("add l_on"));
+        doc.block_records.add(br).expect("add MIXED");
+
+        let mut ins_off = acadrust::entities::Insert::new("MIXED", Vector3::new(0.0, 0.0, 0.0));
+        ins_off.common.layer = "OFF_CONT".to_string();
+        let h_off = doc.add_entity(EntityType::Insert(ins_off)).expect("add ins_off");
+        let mut ins_frz = acadrust::entities::Insert::new("MIXED", Vector3::new(5.0, 0.0, 0.0));
+        ins_frz.common.layer = "FRZ_CONT".to_string();
+        let h_frz = doc.add_entity(EntityType::Insert(ins_frz)).expect("add ins_frz");
+
+        struct CollectSink {
+            insert_hidden: Vec<(String, bool)>,
+            leaves: Vec<(String, f64)>,
+        }
+        impl<'a> SceneSink<'a> for CollectSink {
+            fn on_insert_enter(&mut self, v: &InsertVisit<'a, '_>) -> WalkControl {
+                self.insert_hidden
+                    .push((v.effective_layer.to_string(), v.layer_hidden));
+                WalkControl::Continue
+            }
+            fn on_entity(&mut self, v: &EntityVisit<'a, '_>) -> WalkControl {
+                if let EntityType::Line(l) = v.entity {
+                    self.leaves.push((v.effective_layer.to_string(), l.start.y));
+                }
+                WalkControl::Continue
+            }
+        }
+        let ents = [
+            doc.get_entity(h_off).expect("ins_off"),
+            doc.get_entity(h_frz).expect("ins_frz"),
+        ];
+        let ls = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let mut hooks = DefaultWalkHooks;
+        let mut sink = CollectSink {
+            insert_hidden: Vec::new(),
+            leaves: Vec::new(),
+        };
+        walker.walk_entities(&doc, acadrust::Handle::NULL, &ents, &ls, Mat4::IDENTITY, "Model", &mut hooks, &mut sink);
+        assert_eq!(sink.insert_hidden, vec![("OFF_CONT".to_string(), true)]);
+        assert_eq!(sink.leaves, vec![("ON_CHILD".to_string(), 1.0)]);
     }
 }

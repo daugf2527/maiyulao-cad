@@ -310,6 +310,34 @@ pub fn walk_entity_cap() -> usize {
     }
 }
 
+fn entity_blocked_for_estimate(
+    e: &EntityType,
+    layer_states: &HashMap<String, LayerState>,
+    depth: usize,
+) -> bool {
+    let raw_ly = e.common().layer.as_str();
+    let is_ins = cad_kernel::is_insert(e);
+    if depth == 0 {
+        return if is_ins {
+            entity_blocks_container(e, layer_states)
+        } else {
+            !entity_is_visible(e, layer_states)
+        };
+    }
+    if raw_ly.is_empty() || raw_ly == "0" {
+        return false;
+    }
+    get_ascii_ci(layer_states, raw_ly)
+        .map(|ls| {
+            if is_ins {
+                cad_kernel::expander::layer_blocks_container(ls)
+            } else {
+                cad_kernel::expander::layer_hides_leaf(ls)
+            }
+        })
+        .unwrap_or(false)
+}
+
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
@@ -333,18 +361,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
         if e.common().invisible {
             return (0, 0, None);
         }
-        let raw_ly = e.common().layer.as_str();
-        if depth == 0 {
-            if !entity_is_visible(e, layer_states) {
-                return (0, 0, None);
-            }
-        } else if !raw_ly.is_empty()
-            && raw_ly != "0"
-            && !layer_states
-                .get(&raw_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
+        if entity_blocked_for_estimate(e, layer_states, depth) {
             return (0, 0, None);
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
@@ -438,7 +455,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                if !entity_is_visible(e, &layer_states) {
+                if entity_blocked_for_estimate(e, &layer_states, 0) {
                     continue;
                 }
                 let (c, cl, _) =
@@ -2498,8 +2515,22 @@ pub fn entity_is_visible(e: &EntityType, layer_states: &HashMap<String, LayerSta
         return false;
     }
     get_ascii_ci(layer_states, &c.layer)
-        .map(|ls| ls.visible)
+        .map(|ls| !cad_kernel::expander::layer_hides_leaf(ls))
         .unwrap_or(true)
+}
+
+/// AutoCAD container predicate: returns `true` only when `e` is explicitly invisible or on a
+/// `FROZEN` layer. An `OFF` (unfrozen) `INSERT` MUST still be expanded for explicit non-`"0"` children.
+pub fn entity_blocks_container(
+    e: &EntityType,
+    layer_states: &HashMap<String, LayerState>,
+) -> bool {
+    let c = e.common();
+    if c.invisible {
+        return true;
+    }
+    get_ascii_ci(layer_states, &c.layer)
+        .is_some_and(cad_kernel::expander::layer_blocks_container)
 }
 
 pub fn entity_aci_rs(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> u16 {

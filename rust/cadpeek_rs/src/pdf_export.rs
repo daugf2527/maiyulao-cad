@@ -1501,6 +1501,7 @@ fn render_prepared_into_pdf_doc(
         decode_rasters: true,
         shx_dir: None,
         layer_filter: layer_filter.cloned(),
+        include_nonplot: false,
     };
     let ir = build_rich_scene_ir_prepared_with_font(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
