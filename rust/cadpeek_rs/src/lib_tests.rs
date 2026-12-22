@@ -406,6 +406,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         sheet_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
         extents_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
         bbox_outliers_excluded: 0,
+        excluded_outlier_clusters: 0,
         layouts: Vec::new(),
         rich_other_layouts: Vec::new(),
         other_layouts: Vec::new(),
