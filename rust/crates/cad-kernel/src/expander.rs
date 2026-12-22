@@ -26,9 +26,10 @@ pub const MAX_MINSERT_DIM: u16 = 200;
 
 /// Default ceiling on total entities visited across `INSERT`/`MINSERT` expansion for a single
 /// drawing (single source of truth shared by `cad-scene-ir`, `inspect_engine`, `rich_ir`, and
-/// `titleblock_tables`). Real corpus drawings stay under 1M expanded entities (max observed: 928k
-/// on a 72.4 MiB site plan); callers may override via `MAIYULAO_CAD_MAX_EXPANDED`.
-pub const DEFAULT_MAX_EXPANDED_ENTITIES: usize = 2_000_000;
+/// `titleblock_tables`). Multi-system MEP drawings can exceed 2M expanded entities at low
+/// entities-per-byte density (~0.18/B), while the 1.0 entity/byte amplification gate and 2 GiB
+/// working-set budget guard actual bombs; callers may override via `MAIYULAO_CAD_MAX_EXPANDED`.
+pub const DEFAULT_MAX_EXPANDED_ENTITIES: usize = 4_000_000;
 
 /// Unified layer visibility, plotability, and style state resolved from `doc.layers`.
 #[derive(Clone, Debug)]

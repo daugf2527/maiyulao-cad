@@ -140,6 +140,19 @@ fn doc_has_unencodable_legacy_text(doc: &CadDocument) -> bool {
     false
 }
 
+fn find_r12_dangling_dim_blocks(doc: &CadDocument) -> Vec<Handle> {
+    doc.entities()
+        .filter_map(|e| {
+            let EntityType::Dimension(d) = e else {
+                return None;
+            };
+            let name = d.base().block_name.as_str();
+            (!name.is_empty() && doc.block_records.get(name).is_none())
+                .then_some(d.base().common.handle)
+        })
+        .collect()
+}
+
 pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::CadError> {
     if doc.version == DxfVersion::Unknown {
         return Err(crate::CadError::lossy_write_refused(
@@ -160,7 +173,12 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::
     }
     let loss = if dwg {
         let (entities, objects) = inspect_dwg_write_losses(doc, doc.version);
-        !entities.is_empty() || !objects.is_empty() || !DwgWriter::write_diagnostics(doc).is_empty()
+        let r12_dangling = doc.version == DxfVersion::AC1009
+            && !find_r12_dangling_dim_blocks(doc).is_empty();
+        r12_dangling
+            || !entities.is_empty()
+            || !objects.is_empty()
+            || !DwgWriter::write_diagnostics(doc).is_empty()
     } else {
         let writer = DxfWriter::new(doc);
         !writer.omitted_architecture_records().is_empty()
@@ -608,6 +626,11 @@ fn preflight_dwg_write(
         doc.version
     };
     let (bad_ents, bad_objs) = inspect_dwg_write_losses(doc, target_ver);
+    let r12_dangling_dims = if target_ver == DxfVersion::AC1009 {
+        find_r12_dangling_dim_blocks(doc)
+    } else {
+        Vec::new()
+    };
     let bad_ent_cnt = bad_ents.len();
     let would_omit = bad_ent_cnt + bad_objs.len();
     let mut loss_reasons: Vec<String> = Vec::new();
@@ -618,6 +641,12 @@ fn preflight_dwg_write(
     }
     if would_omit > 0 {
         loss_reasons.push(format!("dwg_omitted_custom_records({would_omit})"));
+    }
+    if !r12_dangling_dims.is_empty() {
+        loss_reasons.push(format!(
+            "dwg_r12_dangling_dim_blocks({})",
+            r12_dangling_dims.len()
+        ));
     }
     if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
         let dxf_probe = DxfWriter::new(doc);
@@ -634,11 +663,22 @@ fn preflight_dwg_write(
     if needs_version_upgrade {
         doc.version = target_ver;
     }
-    let (omitted_cnt, warnings) = if would_omit > 0 {
+    let (omitted_cnt, mut warnings) = if would_omit > 0 {
         sanitize_doc_for_dwg_write(doc)
     } else {
         (0, Vec::new())
     };
+    for h in &r12_dangling_dims {
+        if let Some(EntityType::Dimension(d)) = doc.get_entity_mut(*h) {
+            let old = std::mem::take(&mut d.base_mut().block_name);
+            if warnings.len() < 20 {
+                warnings.push(format!(
+                    "Cleared dangling R12 Dimension block_name '{old}' (handle {:X})",
+                    h.value()
+                ));
+            }
+        }
+    }
     if !loss_reasons.is_empty() {
         degraded_reasons.extend(loss_reasons);
     }
@@ -910,5 +950,53 @@ mod tests {
             msg.contains("Write to a .dxf output path instead (recommended)"),
             "clean DXF path should remain recommended: {msg}"
         );
+    }
+
+    #[test]
+    fn preflight_r12_dangling_dimension_block_refused_strict_and_cleared_lossy() {
+        use acadrust::entities::{Dimension, DimensionLinear};
+        let mut doc = CadDocument::with_version(DxfVersion::AC1009);
+        let mut dim = DimensionLinear::default();
+        dim.base.common.handle = Handle::new(0x101);
+        dim.base.block_name = "*D0".to_owned();
+        let dim_h = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+            .unwrap();
+
+        let mut degraded = Vec::new();
+        let err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out_r12.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: false,
+                strict_lossless: true,
+            },
+            &mut degraded,
+        )
+        .expect_err("strict R12 write must refuse dangling Dimension block_name");
+        assert!(matches!(err, crate::CadError::LossyWriteRefused(_)), "{err}");
+        assert!(err.to_string().contains("dwg_r12_dangling_dim_blocks(1)"), "{err}");
+
+        let mut degraded_lossy = Vec::new();
+        let outcome = prepare_document_for_write(
+            &mut doc,
+            Path::new("out_r12.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: true,
+                strict_lossless: false,
+            },
+            &mut degraded_lossy,
+        )
+        .expect("lossy R12 write must clear dangling Dimension block_name");
+        assert!(degraded_lossy.iter().any(|r| r == "dwg_r12_dangling_dim_blocks(1)"));
+        assert!(outcome.write_warnings.iter().any(|w| w.contains("*D0")));
+        let EntityType::Dimension(cleared) = doc.get_entity(dim_h).unwrap() else {
+            panic!("expected dimension");
+        };
+        assert!(cleared.base().block_name.is_empty());
     }
 }

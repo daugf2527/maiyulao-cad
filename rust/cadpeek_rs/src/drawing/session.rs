@@ -478,6 +478,11 @@ impl NativeDrawingBuilder {
         let (ent_cap, geom_budget) = parse_drawing_limits(max_entities, max_budget)?;
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
         doc.header.insertion_units = insertion_units_code(&units)?;
+        doc.header.measurement = if matches!(units.as_str(), "in" | "ft") {
+            0
+        } else {
+            1
+        };
         if let Some(mode) = opts.get("point_display_mode").and_then(Value::as_i64) {
             let mode = mode as i16;
             if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {

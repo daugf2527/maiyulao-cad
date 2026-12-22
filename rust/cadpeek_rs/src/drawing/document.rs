@@ -16,6 +16,11 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         "ft" => 2,
         _ => return Err("units must be mm, cm, m, in or ft".into()),
     };
+    doc.header.measurement = if matches!(d.units.as_str(), "in" | "ft") {
+        0
+    } else {
+        1
+    };
     if let Some(mode) = d.point_display_mode {
         if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
             return Err("invalid point_display_mode ($PDMODE)".into());

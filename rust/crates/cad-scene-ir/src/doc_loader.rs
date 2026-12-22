@@ -373,7 +373,7 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
 struct ExpansionEstimator<'a> {
     doc: &'a CadDocument,
     layer_states: HashMap<String, LayerState>,
-    memo: HashMap<(String, usize), (u64, usize)>,
+    memo: HashMap<(String, usize, bool), (u64, usize)>,
     stack: Vec<String>,
     steps: usize,
 }
@@ -394,29 +394,62 @@ impl<'a> ExpansionEstimator<'a> {
         }
     }
 
-    fn entity_cost(&mut self, e: &EntityType, depth: usize) -> (u64, usize, Option<usize>) {
+    fn entity_cost(
+        &mut self,
+        e: &EntityType,
+        depth: usize,
+        parent_off: bool,
+    ) -> (u64, usize, Option<usize>) {
         if e.common().invisible {
             return (0, 0, None);
         }
-        if entity_blocked_for_estimate(e, &self.layer_states, depth) {
-            return (0, 0, None);
-        }
+        let raw_ly = e.common().layer.as_str();
+        let is_zero = raw_ly.is_empty() || raw_ly == "0";
         if let Some(ins) = cad_kernel::as_insert(e) {
+            if depth == 0 {
+                if entity_blocked_for_estimate(e, &self.layer_states, 0) {
+                    return (0, 0, None);
+                }
+            } else if !is_zero
+                && get_ascii_ci(&self.layer_states, raw_ly)
+                    .is_some_and(cad_kernel::expander::layer_blocks_container)
+            {
+                return (0, 0, None);
+            }
+            // AutoCAD: child entities on layer `"0"` inherit the enclosing INSERT's OFF state,
+            // while non-`"0"` children on ON layers continue to expand.
+            let child_off = if depth > 0 && is_zero {
+                parent_off
+            } else {
+                get_ascii_ci(&self.layer_states, raw_ly).is_some_and(|ls| ls.off)
+            };
             let (rows, cols, clamped) =
                 cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
             let reps = (rows as u64).saturating_mul(cols as u64);
-            let (per, inner_clamped, cycle_idx) = self.block_cost(&ins.block_name, depth);
+            let (per, inner_clamped, cycle_idx) =
+                self.block_cost(&ins.block_name, depth, child_off);
             let cost = 1u64
                 .saturating_add(reps.saturating_mul(per))
                 .saturating_add(ins.attributes.len() as u64);
             let clamped_total = usize::from(clamped).saturating_add(inner_clamped);
             (cost, clamped_total, cycle_idx)
         } else {
+            if depth > 0 && is_zero && parent_off {
+                return (0, 0, None);
+            }
+            if entity_blocked_for_estimate(e, &self.layer_states, depth) {
+                return (0, 0, None);
+            }
             (1, 0, None)
         }
     }
 
-    fn block_cost(&mut self, name: &str, depth: usize) -> (u64, usize, Option<usize>) {
+    fn block_cost(
+        &mut self,
+        name: &str,
+        depth: usize,
+        parent_off: bool,
+    ) -> (u64, usize, Option<usize>) {
         match cad_kernel::check_block_expand(depth, name, &self.stack) {
             cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
             cad_kernel::BlockExpandGuard::DepthExceeded => return (1, 0, None),
@@ -428,7 +461,7 @@ impl<'a> ExpansionEstimator<'a> {
         }
         let key = name.to_ascii_lowercase();
         let rem = MAX_BLOCK_DEPTH - depth;
-        if let Some(&(v, c)) = self.memo.get(&(key.clone(), rem)) {
+        if let Some(&(v, c)) = self.memo.get(&(key.clone(), rem, parent_off)) {
             return (v, c, None);
         }
         if self.steps >= Self::MAX_ESTIMATOR_STEPS {
@@ -448,7 +481,7 @@ impl<'a> ExpansionEstimator<'a> {
                 }
                 self.steps += 1;
                 if let Some(be) = self.doc.get_entity(h) {
-                    let (c, cl, cyc) = self.entity_cost(be, depth + 1);
+                    let (c, cl, cyc) = self.entity_cost(be, depth + 1, parent_off);
                     total = total.saturating_add(c);
                     clamped_total = clamped_total.saturating_add(cl);
                     if let Some(idx) = cyc {
@@ -459,7 +492,8 @@ impl<'a> ExpansionEstimator<'a> {
         }
         self.stack.pop();
         if self.steps < Self::MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
-            self.memo.insert((key, rem), (total, clamped_total));
+            self.memo
+                .insert((key, rem, parent_off), (total, clamped_total));
         }
         (total, clamped_total, min_cycle.filter(|&idx| idx < my_idx))
     }
@@ -488,7 +522,7 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
                 if entity_blocked_for_estimate(e, &est.layer_states, 0) {
                     continue;
                 }
-                let (c, cl, _) = est.entity_cost(e, 0);
+                let (c, cl, _) = est.entity_cost(e, 0, false);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
                 let single_child_grid = is_lightweight_single_leaf_insert(doc, e);
@@ -2778,6 +2812,46 @@ mod tests {
         let (total_m, non_pageable_m, _) = estimate_expanded_entities_with_clamped(&mixed_doc);
         assert_eq!(non_pageable_m, total_m);
         assert!(non_pageable_m >= 2001);
+    }
+
+    #[test]
+    fn expansion_estimator_inherits_parent_off_layer_for_zero_layer_children() {
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1027);
+        let mut off_layer = acadrust::Layer::new("HIDDEN_INS");
+        off_layer.flags.off = true;
+        doc.layers.add(off_layer).unwrap();
+        let on_layer = acadrust::Layer::new("VISIBLE_CHILD");
+        doc.layers.add(on_layer).unwrap();
+
+        let mut br = acadrust::tables::BlockRecord::new("MIXED_BLK");
+        let h_zero = doc
+            .add_entity(EntityType::Line(acadrust::entities::Line::from_coords(
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            )))
+            .unwrap();
+        let mut on_line = acadrust::entities::Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
+        on_line.common.layer = "VISIBLE_CHILD".to_owned();
+        let h_on = doc.add_entity(EntityType::Line(on_line)).unwrap();
+        // Move handles from *Model_Space into MIXED_BLK.
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|h| *h != h_zero && *h != h_on);
+        }
+        br.entity_handles.push(h_zero);
+        br.entity_handles.push(h_on);
+        doc.block_records.add(br).unwrap();
+
+        let mut ins_on = acadrust::entities::Insert::new("MIXED_BLK", acadrust::Vector3::ZERO);
+        ins_on.common.layer = "VISIBLE_CHILD".to_owned();
+        doc.add_entity(EntityType::Insert(ins_on)).unwrap();
+
+        let mut ins_off = acadrust::entities::Insert::new("MIXED_BLK", acadrust::Vector3::ZERO);
+        ins_off.common.layer = "HIDDEN_INS".to_owned();
+        doc.add_entity(EntityType::Insert(ins_off)).unwrap();
+
+        let (total, _, _) = estimate_expanded_entities_with_clamped(&doc);
+        // ON insert: 1 (insert) + 2 (h_zero + h_on) = 3
+        // OFF insert: 1 (insert) + 1 (h_on only; h_zero inherits OFF) = 2
+        assert_eq!(total, 5, "memo must distinguish parent_off=false vs true");
     }
 
     #[test]
