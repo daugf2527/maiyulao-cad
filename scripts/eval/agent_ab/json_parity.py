@@ -63,7 +63,8 @@ def first_diffs(a, b, path="$", out=None, limit=8):
             first_diffs(x, y, f"{path}[{i}]", out, limit)
             if len(out) >= limit:
                 break
-    elif a != b:
+    # bool is an int subclass in Python, but JSON booleans are not numbers.
+    elif isinstance(a, bool) != isinstance(b, bool) or a != b:
         out.append(f"{path}: {json.dumps(a, ensure_ascii=False)[:60]} -> {json.dumps(b, ensure_ascii=False)[:60]}")
     return out
 
@@ -75,6 +76,18 @@ def run(binary: str, argv: list[str], f: Path, timeout: int) -> dict:
     except (ValueError, TypeError):
         res["json"] = None
     return res
+
+
+def compare_runs(old: dict, new: dict) -> tuple[str, list[str]]:
+    if old["rc"] != new["rc"]:
+        status = "ONE_SIDED" if 0 in (old["rc"], new["rc"]) else "DIFF"
+        return status, [f"rc {old['rc']} -> {new['rc']}"]
+    if old["json"] is None and new["json"] is None:
+        return "SAME_FAIL", []
+    if old["json"] is None or new["json"] is None:
+        return "ONE_SIDED", ["JSON output missing in " + ("old" if old["json"] is None else "new")]
+    diffs = first_diffs(old["json"], new["json"])
+    return ("DIFF" if diffs else "SAME"), diffs
 
 
 def main() -> int:
@@ -92,13 +105,7 @@ def main() -> int:
     for f in files:
         for name in names:
             old, new = run(args.old, COMMANDS[name], f, args.timeout), run(args.new, COMMANDS[name], f, args.timeout)
-            if old["json"] is None and new["json"] is None and old["rc"] == new["rc"]:
-                status, diffs = "SAME_FAIL", []
-            elif old["json"] is None or new["json"] is None:
-                status, diffs = "ONE_SIDED", [f"rc {old['rc']} -> {new['rc']}"]
-            else:
-                diffs = first_diffs(old["json"], new["json"])
-                status = "SAME" if not diffs else "DIFF"
+            status, diffs = compare_runs(old, new)
             failed += status in ("DIFF", "ONE_SIDED")
             rows.append({"file": f.name, "command": name, "status": status, "diffs": diffs,
                          "old_sec": old.get("sec"), "new_sec": new.get("sec"),

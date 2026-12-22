@@ -34,3 +34,20 @@ def test_first_diffs_respects_limit():
     old = {f"k{i}": i for i in range(20)}
     new = {f"k{i}": i + 1 for i in range(20)}
     assert len(jp.first_diffs(old, new, limit=5)) == 5
+
+
+def test_boolean_is_not_a_json_number():
+    assert jp.first_diffs({"ok": True}, {"ok": 1}) == ["$.ok: true -> 1"]
+    assert jp.first_diffs([0], [False]) == ["$[0]: 0 -> false"]
+    assert jp.first_diffs([1, 0.0], [1.0, 0]) == []
+
+
+def test_parseable_json_does_not_hide_process_exit_change():
+    ok = {"rc": 0, "json": {"ok": True}}
+    failed = {"rc": 7, "json": {"ok": True}}
+    assert jp.compare_runs(ok, failed) == ("ONE_SIDED", ["rc 0 -> 7"])
+    assert jp.compare_runs(failed, ok) == ("ONE_SIDED", ["rc 7 -> 0"])
+    assert jp.compare_runs(failed, {**failed, "rc": 8}) == ("DIFF", ["rc 7 -> 8"])
+    assert jp.compare_runs(ok, ok) == ("SAME", [])
+    no_json = {"rc": 7, "json": None}
+    assert jp.compare_runs(no_json, no_json) == ("SAME_FAIL", [])
