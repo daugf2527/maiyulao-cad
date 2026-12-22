@@ -426,7 +426,8 @@ fn apply_text_styles(
     }
     if !standard_font_set {
         if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "msyh.ttc".into();
+            style.font_file = "simplex.shx".into();
+            style.big_font_file = "gbcbig.shx".into();
         }
     }
     Ok(())
