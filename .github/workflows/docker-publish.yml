@@ -1,21 +1,18 @@
 name: Docker image (GHCR / Docker Hub)
 
-# Builds the repo Dockerfile natively on linux/amd64 and linux/arm64 runners and
-# publishes a merged multi-arch manifest to GHCR on every v* tag push, published
-# GitHub Release, or manual workflow_dispatch.
-# - GHCR needs no extra secret: built-in GITHUB_TOKEN with `packages: write`.
-# - Docker Hub is optional and secret-gated by DOCKERHUB_USERNAME + DOCKERHUB_TOKEN.
+# Publishes a multi-arch GHCR (and optional Docker Hub) image.
+# - Release tags (release: [published] or workflow_dispatch with tag=vX.Y.Z):
+#   reuses the already-built, glibc<=2.35-verified GitHub Release Linux binaries
+#   via Dockerfile.prebuilt (~1 min, zero Rust recompilation, SHA-256 verified).
+# - Non-tag manual dispatch (e.g. main without tag): builds from source via Dockerfile.
 
 on:
-  push:
-    tags:
-      - "v*"
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build (e.g. v11.4.1); empty = current ref"
+        description: "Existing release tag to package (e.g. v12.0.0); empty = build current ref from source"
         required: false
         default: ""
 
@@ -36,9 +33,11 @@ jobs:
           - platform: linux/amd64
             os: ubuntu-latest
             arch_slug: amd64
+            asset_target: linux-x86_64
           - platform: linux/arm64
             os: ubuntu-24.04-arm
             arch_slug: arm64
+            asset_target: linux-aarch64
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -47,9 +46,49 @@ jobs:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
+      # Check out the workflow ref (not inputs.tag) so historical releases like v12.0.0
+      # can still be packaged with the current Dockerfile.prebuilt.
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Select Dockerfile (prebuilt release binary vs source fallback)
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            ASSET="maiyulao-cad-${TAG}-${ASSET_TARGET}.tar.gz"
+            mkdir -p /tmp/release-dl prebuilt
+            ok=0
+            for attempt in $(seq 1 12); do
+              if gh release download "$TAG" -p "$ASSET" -p SHA256SUMS.txt -D /tmp/release-dl --clobber; then
+                ok=1
+                break
+              fi
+              echo "Attempt $attempt: waiting for $ASSET and SHA256SUMS.txt on release $TAG..."
+              sleep 10
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Failed to download $ASSET / SHA256SUMS.txt from release $TAG" >&2
+              exit 1
+            fi
+            LINE="$(awk -v name="$ASSET" '{f=$2; sub(/^\*/, "", f); if (f == name) {print $1 "  " name; exit}}' /tmp/release-dl/SHA256SUMS.txt)"
+            test -n "$LINE"
+            (cd /tmp/release-dl && printf '%s\n' "$LINE" | sha256sum -c -)
+            tar -xzf "/tmp/release-dl/$ASSET" -C /tmp/release-dl maiyulao-cad ./maiyulao-cad 2>/dev/null || tar -xzf "/tmp/release-dl/$ASSET" -C /tmp/release-dl
+            test -f /tmp/release-dl/maiyulao-cad
+            cp /tmp/release-dl/maiyulao-cad prebuilt/maiyulao-cad
+            chmod 0755 prebuilt/maiyulao-cad
+            echo "dockerfile=./Dockerfile.prebuilt" >> "$GITHUB_OUTPUT"
+            echo "cache_scope=docker-prebuilt-${{ matrix.arch_slug }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerfile=./Dockerfile" >> "$GITHUB_OUTPUT"
+            echo "cache_scope=docker-src-${{ matrix.arch_slug }}" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: docker/setup-buildx-action@v4
 
@@ -65,11 +104,11 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Dockerfile
+          file: ${{ steps.mode.outputs.dockerfile }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=ghcr.io/daugf2527/maiyulao-cad,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=docker-${{ matrix.arch_slug }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch_slug }}
+          cache-from: type=gha,scope=${{ steps.mode.outputs.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.mode.outputs.cache_scope }}
 
       - name: Export GHCR digest
         run: |
@@ -98,10 +137,10 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Dockerfile
+          file: ${{ steps.mode.outputs.dockerfile }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=docker.io/${{ secrets.DOCKERHUB_USERNAME }}/maiyulao-cad,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=docker-${{ matrix.arch_slug }}
+          cache-from: type=gha,scope=${{ steps.mode.outputs.cache_scope }}
 
       - name: Export Docker Hub digest
         if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
@@ -129,10 +168,6 @@ jobs:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
       - name: Resolve effective version tags
         id: ver
         env:
