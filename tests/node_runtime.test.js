@@ -323,7 +323,7 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
 });
 
 test("offline npm rebuild can replace a running Linux vendor binary", {
-  skip: process.platform !== "linux" || !fs.existsSync("/bin/cat"),
+  skip: process.platform !== "linux" || (!fs.existsSync("/bin/dash") && !fs.existsSync("/usr/bin/dash") && !fs.existsSync("/bin/cat")),
 }, async () => {
   const vendor = path.join(dir, "offline vendor");
   const dest = path.join(vendor, "maiyulao-cad");
@@ -332,8 +332,12 @@ test("offline npm rebuild can replace a running Linux vendor binary", {
       MAIYULAO_CAD_TARGET_ARCH: "x64", MAIYULAO_CAD_BINARY_PATH: source, MAIYULAO_CAD_VENDOR_DIR: vendor },
     stdio: "pipe",
   });
-  install("/bin/cat");
-  const old = spawn(dest, [], { stdio: ["pipe", "pipe", "ignore"] });
+  // Prefer dash over /bin/cat: Ubuntu 26.04 ships uutils coreutils, whose multicall
+  // binary rejects being copied and executed under the name "maiyulao-cad".
+  const dash = ["/bin/dash", "/usr/bin/dash"].find(candidate => fs.existsSync(candidate));
+  install(dash || "/bin/cat");
+  const oldArgs = dash ? ["-c", 'IFS= read -r line && printf "%s\\n" "$line"'] : [];
+  const old = spawn(dest, oldArgs, { stdio: ["pipe", "pipe", "pipe"] });
   const { once } = require("node:events");
   const closed = once(old, "close");
   try {
