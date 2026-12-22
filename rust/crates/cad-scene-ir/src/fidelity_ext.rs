@@ -1033,22 +1033,8 @@ fn collect_mesh_wireframe_edges_with_projection(
     let mut collector = WireframeEdgeCollector::new(max_edges, world);
     match entity {
         EntityType::Face3D(face) => {
-            let corners = [
-                face.first_corner,
-                face.second_corner,
-                face.third_corner,
-                face.fourth_corner,
-            ];
-            let hidden = [
-                face.invisible_edges.is_first_invisible(),
-                face.invisible_edges.is_second_invisible(),
-                face.invisible_edges.is_third_invisible(),
-                face.invisible_edges.is_fourth_invisible(),
-            ];
-            for i in 0..4 {
-                if !hidden[i] {
-                    collector.push_edge(corners[i], corners[(i + 1) % 4]);
-                }
+            for (a, b) in cad_kernel::entity_geom::solid_mask::extract_face3d_visible_edges(face) {
+                collector.push_edge(a, b);
             }
         }
         EntityType::PolyfaceMesh(mesh) => {

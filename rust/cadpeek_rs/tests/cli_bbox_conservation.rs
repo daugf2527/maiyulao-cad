@@ -333,6 +333,13 @@ fn dxf_line(handle: &str, a: [i64; 3], b: [i64; 3]) -> String {
     )
 }
 
+fn dxf_face(handle: &str, invisible: u8) -> String {
+    format!(
+        "0\n3DFACE\n5\n{handle}\n8\n0\n10\n499950\n20\n200000\n30\n0\n11\n500200\n21\n200000\n31\n0\n\
+12\n500200\n22\n200300\n32\n0\n13\n499950\n23\n200300\n33\n0\n70\n{invisible}\n"
+    )
+}
+
 fn dxf_insert(handle: &str, block: &str, x: i64, y: i64, rot: i64) -> String {
     format!("0\nINSERT\n5\n{handle}\n8\n0\n2\n{block}\n10\n{x}\n20\n{y}\n30\n0\n50\n{rot}\n")
 }
@@ -425,5 +432,32 @@ fn top_level_degenerate_origin_line_is_filtered_under_rotated_ucs() {
         assert_eq!(got, want, "origin placeholder leaked into UCS framing at ({x0}, {y0})");
         let q = run_json(&["query", path_str(&src), "--limit", "0", "--json"]);
         handle_bbox(&q, "AF");
+    }
+}
+
+/// 3DFACE 的 bbox 恒按 4 个角点计算，与不可见边标志无关；顶层与块内 inspect / render 一致
+#[test]
+fn face3d_bbox_ignores_invisible_edge_flags() {
+    let tmp = hermetic_tempdir();
+    let mut boxes = Vec::new();
+    for flags in [0u8, 0b0110, 0b1111] {
+        let body = real_line() + &dxf_face("AF", flags);
+        let top = write_block_dxf(tmp.path(), &format!("face_top_{flags}.dxf"), &[], &body, false);
+        let top_bbox = conserved_bbox(&top);
+        let face = [499_950.0, 200_000.0, 500_200.0, 200_300.0];
+        assert_bbox_close("top-level 3DFACE", top_bbox, face, 1e-9 * span(face));
+
+        let mut per_flag = Vec::new();
+        for (name, ents, nested) in placements() {
+            let tag = format!("face_{name}_{flags}");
+            per_flag.push(placed_block_bbox(tmp.path(), &tag, body.clone(), &ents, nested).0);
+        }
+        assert_bbox_close("3DFACE in block", per_flag[0], face, 1e-9 * span(face));
+        boxes.push(per_flag);
+    }
+    for other in &boxes[1..] {
+        for (a, b) in boxes[0].iter().zip(other) {
+            assert_bbox_close("3DFACE flags", *a, *b, 1e-9 * span(*a));
+        }
     }
 }
