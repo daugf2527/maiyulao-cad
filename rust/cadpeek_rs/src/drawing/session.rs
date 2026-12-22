@@ -148,6 +148,7 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
         return Err("missing *Model_Space block".into());
     };
     let decode = DocDecodeCtx::from_doc(doc, None);
+    let t0 = std::time::Instant::now();
     let ctx = ExtentsWalkCtx { decode: &decode };
     let mut state = ExtentsWalkState::default();
     walk_extents_recursive(doc, &ms.entity_handles, &Mat4::IDENTITY, &ctx, &mut state, 0)?;
@@ -158,6 +159,17 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
     let span = (x1 - x0).max(y1 - y0);
     if !span.is_finite() || (span <= 0.0 && state.any_non_point) {
         return Err("Model has no representable extent".into());
+    }
+    if crate::cad_trace::is_enabled() {
+        crate::cad_trace::emit(
+            "draw.extents.fast",
+            json!({
+                "visited": state.visited,
+                "any_non_point": state.any_non_point,
+                "bbox": [x0, y0, x1, y1],
+                "elapsed_us": t0.elapsed().as_micros() as u64,
+            }),
+        );
     }
     Ok([x0, y0, x1, y1])
 }
@@ -613,6 +625,8 @@ impl NativeDrawingBuilder {
     }
 
     pub(crate) fn push_chunk(&mut self, items: Vec<Value>) -> Result<usize, String> {
+        let t0 = std::time::Instant::now();
+        let chunk_len = items.len();
         for raw in items {
             if let Some(ly) = raw
                 .as_object()
@@ -672,6 +686,18 @@ impl NativeDrawingBuilder {
             self.batch.record_immediate(idx, kind, h);
             self.immediate_count += 1;
         }
+        if crate::cad_trace::is_enabled() {
+            crate::cad_trace::emit(
+                "draw.session.chunk",
+                json!({
+                    "chunk_size": chunk_len,
+                    "immediate_count": self.immediate_count,
+                    "deferred_count": self.deferred.len(),
+                    "obstacles_count": self.obstacles.len(),
+                    "elapsed_us": t0.elapsed().as_micros() as u64,
+                }),
+            );
+        }
         Ok(self.entity_count())
     }
 
@@ -692,9 +718,20 @@ impl NativeDrawingBuilder {
     }
 
     fn init_standard_dim_style(&mut self) -> Result<(), String> {
+        let explicit = self.dimension_height.is_some();
         let h = self
             .dimension_height
             .unwrap_or_else(|| infer_dimension_height(&self.deferred));
+        if crate::cad_trace::is_enabled() {
+            crate::cad_trace::emit(
+                "draw.session.dim_style",
+                json!({
+                    "dimension_height": h,
+                    "explicit": explicit,
+                    "deferred_count": self.deferred.len(),
+                }),
+            );
+        }
         let style = self
             .doc
             .dim_styles
@@ -712,6 +749,7 @@ impl NativeDrawingBuilder {
     }
 
     pub(crate) fn save(mut self, out: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+        let t_save = std::time::Instant::now();
         let (target, format) = super::new_target(out)?;
         if self.entity_count() == 0 && self.operations.is_empty() {
             return Err("InvalidArgs: need at least one model entity".into());
@@ -745,7 +783,9 @@ impl NativeDrawingBuilder {
             self.bigfont_file.as_deref(),
             text_styles,
         )?;
+        let t_ext = std::time::Instant::now();
         let [x0, y0, x1, y1] = fast_model_extents(&self.doc)?;
+        let extents_us = t_ext.elapsed().as_micros() as u64;
         if let Some(view) = self.doc.vports.get_mut("*Active") {
             view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
             let span = (x1 - x0).max(y1 - y0);
@@ -772,6 +812,7 @@ impl NativeDrawingBuilder {
         } else {
             Vec::new()
         };
+        let t_pub = std::time::Instant::now();
         let version = crate::writeback::publish_document_checked(
             target,
             dwg,
@@ -780,6 +821,30 @@ impl NativeDrawingBuilder {
             &self.doc,
             |read| validation::verify(&self.doc, read),
         )?;
+        let publish_us = t_pub.elapsed().as_micros() as u64;
+        if crate::cad_trace::is_enabled() {
+            let out_short = crate::cad_trace::compact_path(out);
+            crate::cad_trace::emit(
+                "draw.session.finalize",
+                json!({
+                    "out": out_short,
+                    "format": format,
+                    "entities_created": self.batch.created_count(),
+                    "blocks_created": self.block_count,
+                    "layers_created": self.layer_count,
+                    "max_entities": self.max_entities,
+                    "max_geometry_budget": self.max_geometry_budget,
+                    "extents_us": extents_us,
+                    "publish_us": publish_us,
+                    "total_us": t_save.elapsed().as_micros() as u64,
+                }),
+            );
+            crate::cad_trace::record_step(
+                "draw.save",
+                &format!("ents={},blk={}", self.batch.created_count(), self.block_count),
+                &format!("{out_short} rb=ok"),
+            );
+        }
         let include_entities = opts
             .and_then(|o| o.get("include_entities"))
             .and_then(Value::as_bool)

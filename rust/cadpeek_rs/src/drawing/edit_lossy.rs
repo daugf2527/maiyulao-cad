@@ -376,6 +376,19 @@ fn check_source_lossiness(
 ) -> Result<(), CadError> {
     if allow_lossy {
         crate::append_doc_degraded_reasons(degraded_reasons, probe, xref_status);
+        if crate::cad_trace::is_enabled() {
+            crate::cad_trace::emit(
+                "edit.gate",
+                json!({
+                    "allow_lossy": true,
+                    "skipped_records": probe.skipped_records,
+                    "recovered_errors": probe.recovered_errors,
+                    "invalid_entities": probe.invalid_entities,
+                    "unknown_entities": probe.unknown_entities,
+                    "xref_count": xref_status.len(),
+                }),
+            );
+        }
         return Ok(());
     }
     if probe.skipped_records
@@ -433,6 +446,17 @@ fn verify_stage_readback(
     ctx: &StageVerifyCtx<'_>,
 ) -> Result<(Value, BTreeSet<Handle>), CadError> {
     verify_touched_handles_readback(working, read, ctx.batch)?;
+    if crate::cad_trace::is_enabled() {
+        crate::cad_trace::emit(
+            "edit.readback",
+            json!({
+                "allow_lossy": ctx.allow_lossy,
+                "modified_count": ctx.batch.modified.len(),
+                "created_count": ctx.batch.created_count(),
+                "touched_verified": true,
+            }),
+        );
+    }
     if ctx.allow_lossy {
         if !ctx.xref_status.is_empty() {
             let saved_refs = crate::fidelity_ext::collect_xref_status_rs(read, ctx.target);
@@ -557,12 +581,124 @@ fn build_edit_response(
     response
 }
 
+struct EditTraceMeta<'a> {
+    out: &'a str,
+    published: bool,
+    degraded: bool,
+    ops_count: usize,
+    allow_lossy: bool,
+    entities_created: usize,
+    changes_count: usize,
+    total_us: u64,
+}
+
+fn emit_edit_commit_trace(meta: EditTraceMeta<'_>) {
+    if !crate::cad_trace::is_enabled() {
+        return;
+    }
+    let out_short = crate::cad_trace::compact_path(meta.out);
+    crate::cad_trace::emit(
+        "edit.commit",
+        json!({
+            "out": out_short,
+            "published": meta.published,
+            "degraded": meta.degraded,
+            "entities_created": meta.entities_created,
+            "changes_count": meta.changes_count,
+            "total_us": meta.total_us,
+        }),
+    );
+    crate::cad_trace::record_step(
+        "edit.commit",
+        &format!("ops={},lossy={}", meta.ops_count, meta.allow_lossy),
+        &format!("{out_short} deg={}", meta.degraded),
+    );
+}
+
+struct StagePrepArgs<'a> {
+    target: &'a Path,
+    added_blocks: &'a HashSet<String>,
+    dwg: bool,
+    allow_lossy: bool,
+}
+
+fn prepare_working_for_stage(
+    original: &CadDocument,
+    working: &mut CadDocument,
+    batch: &Batch,
+    args: StagePrepArgs<'_>,
+    degraded_reasons: &mut Vec<String>,
+) -> Result<writeback::PreflightOutcome, CadError> {
+    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
+    writeback::check_references_typed(
+        original,
+        &batch.deleted,
+        &batch.modified,
+        &propagated_hatches,
+    )?;
+    // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
+    // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
+    verify_untouched_cow(original, working, batch, args.added_blocks)?;
+    if crate::cad_trace::is_enabled() {
+        crate::cad_trace::emit("edit.protect_cow", json!({ "cow_verified": true }));
+    }
+    update_working_extents(working, batch, args.allow_lossy)?;
+    let non_ascii = has_non_ascii_additions(working, batch);
+    let preflight = writeback::prepare_document_for_write(
+        working,
+        args.target,
+        writeback::PreflightOptions {
+            is_dwg_out: args.dwg,
+            has_non_ascii_additions: non_ascii,
+            allow_lossy_dwg: args.allow_lossy,
+            strict_lossless: !args.allow_lossy,
+        },
+        degraded_reasons,
+    )?;
+    if crate::cad_trace::is_enabled() {
+        crate::cad_trace::emit(
+            "edit.preflight",
+            json!({
+                "allow_lossy": args.allow_lossy,
+                "omitted_arch_records": preflight.omitted_arch_records,
+                "omitted_entities_count": preflight.omitted_entities_count,
+                "degraded_count": degraded_reasons.len(),
+            }),
+        );
+    }
+    Ok(preflight)
+}
+
+fn apply_batch_with_trace(
+    working: &mut CadDocument,
+    batch: &mut Batch,
+    ops: Vec<Value>,
+) -> Result<usize, CadError> {
+    let ops_count = ops.len();
+    let t_apply = std::time::Instant::now();
+    batch.run(working, ops, true).map_err(CadError::invalid_args)?;
+    if crate::cad_trace::is_enabled() {
+        crate::cad_trace::emit(
+            "edit.apply",
+            json!({
+                "ops_count": ops_count,
+                "created_count": batch.created_count(),
+                "modified_count": batch.modified.len(),
+                "deleted_count": batch.deleted.len(),
+                "elapsed_us": t_apply.elapsed().as_micros() as u64,
+            }),
+        );
+    }
+    Ok(ops_count)
+}
+
 pub(crate) fn edit_extended_typed(
     file: &str,
     spec: &Value,
     out: &str,
     protect: &ProtectSpec,
 ) -> Result<Value, CadError> {
+    let t_edit = std::time::Instant::now();
     let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
         .map_err(|e| CadError::invalid_args(format!("edit: {e}")))?;
     let (_, ent_cap, geom_budget) = validate_request(&req)?;
@@ -604,34 +740,22 @@ pub(crate) fn edit_extended_typed(
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
     let added_blocks =
         add_new_blocks(&mut working, &mut batch, std::mem::take(&mut req.blocks), geom_budget)?;
-    batch
-        .run(&mut working, std::mem::take(&mut req.operations), true)
-        .map_err(CadError::invalid_args)?;
+    let ops_count =
+        apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
         writeback::check_encoding(&working, dwg)?;
     }
-    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
-    writeback::check_references_typed(
+    let preflight = prepare_working_for_stage(
         original,
-        &batch.deleted,
-        &batch.modified,
-        &propagated_hatches,
-    )?;
-    // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
-    // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
-    verify_untouched_cow(original, &working, &batch, &added_blocks)?;
-    update_working_extents(&mut working, &batch, req.allow_lossy)?;
-    let non_ascii = has_non_ascii_additions(&working, &batch);
-    let preflight = writeback::prepare_document_for_write(
         &mut working,
-        target,
-        writeback::PreflightOptions {
-            is_dwg_out: dwg,
-            has_non_ascii_additions: non_ascii,
-            allow_lossy_dwg: req.allow_lossy,
-            strict_lossless: !req.allow_lossy,
+        &batch,
+        StagePrepArgs {
+            target,
+            added_blocks: &added_blocks,
+            dwg,
+            allow_lossy: req.allow_lossy,
         },
         &mut degraded_reasons,
     )?;
@@ -690,6 +814,16 @@ pub(crate) fn edit_extended_typed(
     } else {
         Some(tx.commit(|| Ok(()))?)
     };
+    emit_edit_commit_trace(EditTraceMeta {
+        out,
+        published: output_version.is_some(),
+        degraded: !degraded_reasons.is_empty(),
+        ops_count,
+        allow_lossy: req.allow_lossy,
+        entities_created: batch.created_count(),
+        changes_count: batch.changes.len(),
+        total_us: t_edit.elapsed().as_micros() as u64,
+    });
     Ok(build_edit_response(
         &req,
         &working,
