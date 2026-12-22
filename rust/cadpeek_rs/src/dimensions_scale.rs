@@ -1093,6 +1093,8 @@ pub struct InspectOutput {
     pub extents_bbox: Option<BBoxDict>,
     #[serde(default)]
     pub bbox_outliers_excluded: usize,
+    #[serde(default)]
+    pub excluded_outlier_clusters: usize,
     pub layouts: Vec<LayoutSummary>,
     pub rich_other_layouts: Vec<LayoutSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

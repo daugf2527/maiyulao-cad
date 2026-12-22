@@ -6076,6 +6076,7 @@ mod tests {
                 height: 10.0,
             }),
             bbox_outliers_excluded: 0,
+            excluded_outlier_clusters: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
             other_layouts: Vec::new(),

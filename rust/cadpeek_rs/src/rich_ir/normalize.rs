@@ -708,11 +708,13 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                     sheet: union_box_opt(Some(r.sheet), vb),
                     extents: union_box_opt(Some(r.extents), vb),
                     outliers_excluded: r.outliers_excluded,
+                    excluded_outlier_clusters: r.excluded_outlier_clusters,
                 },
                 None => SmartBBoxResult {
                     sheet: vb,
                     extents: vb,
                     outliers_excluded: 0,
+                    excluded_outlier_clusters: 0,
                 },
             });
         }
