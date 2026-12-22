@@ -227,14 +227,14 @@ test("npm CLI preserves POSIX native cancellation signals and ordinary exit code
   const child = path.join(dir, "cancel-fixture");
   fs.writeFileSync(child, `#!/bin/sh
 case "$1" in
-  INT|TERM) kill -"$1" "$$";;
+  INT|TERM|HUP) kill -"$1" "$$";;
   *) exit "$1";;
 esac
 `, { mode: 0o755 });
   const env = { ...process.env, MAIYULAO_CAD_BINARY_PATH: child };
   const cases = [
     ["0", 0, null], ["7", 7, null],
-    ["TERM", null, "SIGTERM"], ["INT", null, "SIGINT"],
+    ["TERM", null, "SIGTERM"], ["INT", null, "SIGINT"], ["HUP", null, "SIGHUP"],
   ];
   for (const [arg, status, signal] of cases) {
     const direct = spawnSync(child, [arg], { env, timeout: 5000 });
@@ -406,6 +406,93 @@ test("postinstall staging leaves vendorDir clean when archive lacks expected bin
     promoteStagedTree(staging, vendor, "maiyulao-cad", "linux");
   });
   assert.deepEqual(fs.readdirSync(vendor).sort(), ["README.txt", "maiyulao-cad"]);
+});
+
+test("postinstall promotion replaces stale files and non-empty directories", () => {
+  const { withStagingDir, promoteStagedTree } = require("../npm/scripts/postinstall.js");
+  const vendor = path.join(dir, "upgrade-vendor");
+  fs.mkdirSync(path.join(vendor, "examples", "nested"), { recursive: true });
+  fs.writeFileSync(path.join(vendor, "examples", "nested", "old.txt"), "old");
+  fs.writeFileSync(path.join(vendor, "README.txt"), "old docs");
+  fs.writeFileSync(path.join(vendor, "maiyulao-cad"), "old binary");
+
+  withStagingDir(vendor, (staging) => {
+    fs.mkdirSync(path.join(staging, "examples", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(staging, "examples", "nested", "new.txt"), "new");
+    fs.writeFileSync(path.join(staging, "README.txt"), "new docs");
+    fs.writeFileSync(path.join(staging, "maiyulao-cad"), "new binary");
+    promoteStagedTree(staging, vendor, "maiyulao-cad", process.platform);
+  });
+
+  assert.equal(fs.readFileSync(path.join(vendor, "README.txt"), "utf8"), "new docs");
+  assert.equal(fs.readFileSync(path.join(vendor, "examples", "nested", "new.txt"), "utf8"), "new");
+  assert.equal(fs.existsSync(path.join(vendor, "examples", "nested", "old.txt")), false);
+  assert.equal(fs.readFileSync(path.join(vendor, "maiyulao-cad"), "utf8"), "new binary");
+  assert.deepEqual(fs.readdirSync(vendor).filter(name => name.startsWith(".")), []);
+});
+
+test("postinstall checks the installed binary version and fixes cargo fallback hint", () => {
+  const current = process.version.replace(/^v/, "");
+  assert.equal(postinstall.outputMatchesVersion(`maiyulao-cad ${current}\n`, current), true);
+  assert.equal(postinstall.outputMatchesVersion(`v${current}\n`, current), true);
+  assert.equal(postinstall.outputMatchesVersion(`maiyulao-cad 1${current}\n`, current), false);
+  assert.equal(postinstall.outputMatchesVersion(`maiyulao-cad ${current}.1\n`, current), false);
+  assert.equal(postinstall.outputMatchesVersion(`maiyulao-cad ${current}-rc.1\n`, current), false);
+  assert.equal(postinstall.binaryMatchesVersion(process.execPath, current), true);
+  assert.equal(postinstall.binaryMatchesVersion(process.execPath, "0.0.0-missing"), false);
+  assert.match(postinstall.CARGO_INSTALL_HINT, /cargo install --git https:\/\/github\.com\/daugf2527\/maiyulao-cad/);
+  assert.doesNotMatch(postinstall.CARGO_INSTALL_HINT, /cargo install maiyulao-cad\b/);
+});
+
+test("postinstall Windows ZIP extraction does not rely on Expand-Archive", {
+  skip: process.platform !== "win32",
+}, () => {
+  const staging = path.join(dir, "win-zip-src");
+  const dest = path.join(dir, "win-zip-dest");
+  fs.mkdirSync(staging, { recursive: true });
+  fs.mkdirSync(dest, { recursive: true });
+  fs.writeFileSync(path.join(staging, "maiyulao-cad.exe"), "fake-pe");
+  fs.writeFileSync(path.join(staging, "README.txt"), "docs");
+  const archive = path.join(dir, "win.zip");
+  const pack = spawnSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-Command",
+    "Compress-Archive -Path (Join-Path $env:MYL_SRC '*') -DestinationPath $env:MYL_ZIP -Force",
+  ], { env: { ...process.env, MYL_SRC: staging, MYL_ZIP: archive }, encoding: "utf8" });
+  assert.equal(pack.status, 0, pack.stderr);
+  assert.doesNotMatch(postinstall.WINDOWS_ZIP_EXTRACT_SCRIPT, /Expand-Archive/);
+  const extract = spawnSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    "-Command", postinstall.WINDOWS_ZIP_EXTRACT_SCRIPT,
+  ], { env: { ...process.env, MYL_ARCHIVE: archive, MYL_DEST: dest }, encoding: "utf8" });
+  assert.equal(extract.status, 0, `${extract.stderr}\n${extract.stdout}`);
+  assert.equal(fs.readFileSync(path.join(dest, "maiyulao-cad.exe"), "utf8"), "fake-pe");
+  assert.equal(fs.readFileSync(path.join(dest, "README.txt"), "utf8"), "docs");
+});
+
+test("empty CADPEEK_NODE_CONCURRENCY falls back to the default and rejects invalid values", () => {
+  const sdk = require.resolve("../npm/index.js");
+  const script = `
+    const cad = require(${JSON.stringify(sdk)});
+    cad.runAsync(["--version"]).then(out => process.stdout.write(out.trim())).catch(err => {
+      console.error(err && err.stack || err);
+      process.exit(2);
+    });
+  `;
+  const env = { ...process.env, CADPEEK_NODE_CONCURRENCY: "", MAIYULAO_CAD_BINARY_PATH: process.execPath };
+  const ok = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^v\d+\./);
+  const invalidScript = `
+    const cad = require(${JSON.stringify(sdk)});
+    cad.runAsync(["--version"]).then(() => process.exit(3)).catch(err => {
+      process.stdout.write(err instanceof RangeError ? "RANGE" : String(err));
+    });
+  `;
+  const invalid = spawnSync(process.execPath, ["-e", invalidScript], {
+    env: { ...env, CADPEEK_NODE_CONCURRENCY: "0" }, encoding: "utf8",
+  });
+  assert.equal(invalid.status, 0, invalid.stderr);
+  assert.equal(invalid.stdout, "RANGE");
 });
 
 test("postinstall covers Win7 SHA-256 target and rejects tampered downloads fail-closed (#36, #40)", async () => {
