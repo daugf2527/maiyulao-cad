@@ -3,6 +3,7 @@
 
 mod construction_ir;
 mod decompiler;
+mod decompiler_spec;
 mod doc_handle;
 mod geometry_audit;
 mod geometry_ops;
@@ -459,7 +460,14 @@ impl CadCompilerHost {
                     .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
                 let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
                 let out_path = self.resolve_str(out_raw)?;
-                let res = crate::drawing::create(spec, &out_path)?;
+                let res = if let Some(base_raw) = spec.get("base_spec").and_then(Value::as_str) {
+                    let base_path = self.resolve_str(base_raw)?;
+                    let merged =
+                        decompiler_spec::load_and_merge_base_spec(Path::new(&base_path), spec)?;
+                    crate::drawing::create(&merged, &out_path)?
+                } else {
+                    crate::drawing::create(spec, &out_path)?
+                };
                 Ok(HostReturn::Json(res))
             }
             "commitEdit" => {

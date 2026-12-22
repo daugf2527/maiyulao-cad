@@ -11,10 +11,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
-const MAX_EMITTED_LAYERS: usize = 1024;
-const MAX_EMITTED_BLOCKS: usize = 1024;
-const MAX_EMITTED_ENTITIES: usize = 50_000;
-const MIN_WRITER_SCALE: f64 = 1e-12;
+pub(super) const MAX_EMITTED_LAYERS: usize = 1024;
+pub(super) const MAX_EMITTED_BLOCKS: usize = 1024;
+pub(super) const MAX_EMITTED_ENTITIES: usize = 50_000;
+pub(super) const MIN_WRITER_SCALE: f64 = 1e-12;
 
 /// Options controlling how much payload `decompile_document_with_opts` returns into JS heap.
 #[derive(Clone, Copy, Debug)]
@@ -67,7 +67,7 @@ impl EmitCtx {
     }
 }
 
-fn quantize_for_fmt(v: f64) -> Option<f64> {
+pub(super) fn quantize_for_fmt(v: f64) -> Option<f64> {
     if !v.is_finite() {
         return None;
     }
@@ -114,7 +114,7 @@ fn is_forbidden_cad_char(c: char) -> bool {
     c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
 }
 
-fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
+pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -144,7 +144,7 @@ fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefi
     candidate
 }
 
-fn sanitize_single_line_text(raw: &str) -> Option<String> {
+pub(super) fn sanitize_single_line_text(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .replace('\r', "")
         .replace('\n', " ")
@@ -158,7 +158,7 @@ fn sanitize_single_line_text(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
-fn sanitize_mtext_value(raw: &str) -> Option<String> {
+pub(super) fn sanitize_mtext_value(raw: &str) -> Option<String> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let cleaned: String = normalized
         .chars()
@@ -170,7 +170,7 @@ fn sanitize_mtext_value(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
-fn normalize_polyline(
+pub(super) fn normalize_polyline(
     pts: &[[f64; 2]],
     bulges: &[f64],
     closed: bool,
@@ -579,7 +579,7 @@ pub(super) fn decompile_dimension_entity(
     }
 }
 
-fn entity_type_label(e: &EntityType) -> String {
+pub(super) fn entity_type_label(e: &EntityType) -> String {
     format!("{e:?}")
         .split('(')
         .next()
@@ -587,7 +587,7 @@ fn entity_type_label(e: &EntityType) -> String {
         .to_owned()
 }
 
-fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &str) -> Vec<&'a EntityType> {
+pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &str) -> Vec<&'a EntityType> {
     let target_block = doc
         .objects
         .values()

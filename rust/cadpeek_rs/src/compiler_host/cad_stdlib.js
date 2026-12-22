@@ -221,6 +221,8 @@ class Drawing {
     this._dimensionStyles = [];
     this._textStyles = [];
     this._layouts = [];
+    this._baseSpec =
+      typeof o.base_spec === "string" && o.base_spec.trim() ? o.base_spec : null;
   }
 
   _ensureLayer(name) {
@@ -679,6 +681,7 @@ class Drawing {
     if (this._dimensionStyles.length > 0) spec.dimension_styles = this._dimensionStyles;
     if (this._textStyles.length > 0) spec.text_styles = this._textStyles;
     if (this._layouts.length > 0) spec.layouts = this._layouts;
+    if (this._baseSpec) spec.base_spec = this._baseSpec;
     return spec;
   }
 
@@ -841,6 +844,7 @@ class DrawingDoc {
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
   decompile(opts) { return this._h.decompile(opts || {}); }
+  exportSpec(outPath, opts) { return this._h.exportSpec(outPath, opts || {}); }
   decompileIR(opts) { return new ConstructionIR(__native.irLoad(this._h.decompileIR(opts || {}))); }
   beginEdit() { return new EditTransaction(this.path, this.snapshotVersion()); }
   inspect(opts) { return this._h.inspect(opts || {}); }
