@@ -582,11 +582,12 @@ impl Heap {
             self.heap_bytes_peak = self.heap_bytes_estimate;
         }
         if self.max_heap_bytes > 0 && self.heap_bytes_estimate > self.max_heap_bytes {
-            bail!(
-                "HEAP_LIMIT_EXCEEDED: heap memory limit exceeded ({} bytes > {} bytes)",
-                self.heap_bytes_estimate,
-                self.max_heap_bytes
-            );
+            return Err(anyhow::Error::new(super::runtime::VmLimitError::heap(
+                format!(
+                    "heap memory limit exceeded ({} bytes > {} bytes)",
+                    self.heap_bytes_estimate, self.max_heap_bytes
+                ),
+            )));
         }
         Ok(())
     }

@@ -45,12 +45,8 @@ impl Runtime {
             Ok(()) => self.next(),
             Err(err) => {
                 let message = format!("{err:#}");
-                let (code, name) = if message.contains("HEAP_LIMIT_EXCEEDED") {
-                    ("HEAP_LIMIT_EXCEEDED", "RangeError")
-                } else if message.contains("INSTRUCTION_LIMIT")
-                    || message.contains("INSTRUCTION_BUDGET")
-                {
-                    ("INSTRUCTION_LIMIT", "RangeError")
+                let (code, name) = if let Some(lim) = err.downcast_ref::<VmLimitError>() {
+                    (lim.code, "RangeError")
                 } else {
                     ("RESUME_ERROR", "Error")
                 };

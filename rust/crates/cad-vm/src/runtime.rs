@@ -18,6 +18,31 @@ pub fn is_user_blocker(error: &Value) -> bool {
 fn stops_program(error: &Value) -> bool {
     is_resource_error(error) || is_user_blocker(error)
 }
+/// Typed resource-limit error carried inside `anyhow::Error` so callers classify
+/// VM limits via `downcast_ref` instead of substring matching formatted messages.
+#[derive(Clone, Debug)]
+pub struct VmLimitError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl VmLimitError {
+    pub fn heap(message: String) -> Self {
+        Self {
+            code: "HEAP_LIMIT_EXCEEDED",
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for VmLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for VmLimitError {}
+
 pub fn is_resource_error(error: &Value) -> bool {
     matches!(
         error["code"].as_str(),

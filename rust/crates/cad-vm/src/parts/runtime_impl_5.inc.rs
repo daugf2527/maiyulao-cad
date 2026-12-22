@@ -1038,8 +1038,8 @@ impl Runtime {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let msg = format!("{e:#}");
-                    if msg.contains("HEAP_LIMIT_EXCEEDED:") {
+                    if let Some(lim) = e.downcast_ref::<VmLimitError>() {
+                        let msg = lim.to_string();
                         let loc = work_site
                             .as_ref()
                             .map(|(_, loc)| loc.clone())
@@ -1051,7 +1051,7 @@ impl Runtime {
                         );
                         let err = json!({
                             "name": "RangeError",
-                            "code": "HEAP_LIMIT_EXCEEDED",
+                            "code": lim.code,
                             "message": msg,
                             "location": loc,
                             "stack": self.stack(),
@@ -1060,6 +1060,7 @@ impl Runtime {
                         self.fail_capacity(err);
                         return State::Failed(self.current_error_or("heap limit exceeded"));
                     }
+                    let msg = format!("{e:#}");
                     if self.error.as_ref().is_some_and(is_resource_error) {
                         if let Some(error) = self.error.as_mut() {
                             error["location"] =
