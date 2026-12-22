@@ -34,10 +34,11 @@ pub(super) fn array(
     [dx, dy]: Point,
 ) -> Result<Vec<Handle>, String> {
     let n = rows.saturating_mul(cols);
-    if !(2..=50000).contains(&n) || (rows > 1 && dy == 0.) || (cols > 1 && dx == 0.) {
-        return Err(
-            "array requires 2..50000 cells and nonzero spacing on each repeated axis".into(),
-        );
+    let max_entities = super::super::MAX_DRAWING_ENTITIES;
+    if !(2..=max_entities).contains(&n) || (rows > 1 && dy == 0.) || (cols > 1 && dx == 0.) {
+        return Err(format!(
+            "array requires 2..{max_entities} cells and nonzero spacing on each repeated axis"
+        ));
     }
     let source = super::super::attributes::placement(doc, h)?.clone();
     batch.reserve(n - 1, weight(doc, batch, &source)?)?;

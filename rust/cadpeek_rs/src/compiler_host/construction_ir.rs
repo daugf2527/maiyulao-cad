@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const PARAM_PREFIX: &str = "param:";
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_PATTERN_INSTANCES: usize = 10_000;
-const MAX_FLATTEN_ENTITIES: usize = 50_000;
+const MAX_FLATTEN_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 const GEOM_EPS: f64 = 1e-9;
 
 fn default_units() -> String {

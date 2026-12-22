@@ -775,9 +775,10 @@ mod tests {
 
     #[test]
     fn merge_spec_counts_block_entities_against_total_entity_cap() {
+        let cap = super::MAX_EMITTED_ENTITIES;
         let mut base = json!({
             "units": "mm",
-            "blocks": [{ "name": "B", "entities": vec![serde_json::Value::Null; 50_000] }],
+            "blocks": [{ "name": "B", "entities": vec![serde_json::Value::Null; cap] }],
             "entities": [],
         });
         let overlay = json!({
@@ -789,7 +790,10 @@ mod tests {
             overlay.as_object().unwrap(),
         )
         .unwrap_err();
-        assert!(err.contains("block_entities=50000"), "unexpected error: {err}");
+        assert!(
+            err.contains(&format!("block_entities={cap}")),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

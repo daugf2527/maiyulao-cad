@@ -62,8 +62,11 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 
 impl Batch {
     pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
-        if self.created.len().saturating_add(count) > 50000 {
-            return Err("maximum 50000 generated Model entities".into());
+        if self.created.len().saturating_add(count) > super::MAX_DRAWING_ENTITIES {
+            return Err(format!(
+                "maximum {} generated Model entities",
+                super::MAX_DRAWING_ENTITIES
+            ));
         }
         self.budget = self
             .budget
