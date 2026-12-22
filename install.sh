@@ -29,7 +29,11 @@ done
 
 resolve_version() {
   if [ -n "${MAIYULAO_CAD_VERSION:-}" ] && [ "${MAIYULAO_CAD_VERSION}" != "latest" ]; then
-    printf '%s' "${MAIYULAO_CAD_VERSION}"
+    # Release tags start with "v"; accept a bare "12.0.0" as well.
+    case "$MAIYULAO_CAD_VERSION" in
+      [0-9]*) printf 'v%s' "$MAIYULAO_CAD_VERSION" ;;
+      *) printf '%s' "$MAIYULAO_CAD_VERSION" ;;
+    esac
     return
   fi
   tag="$(curl -fsSL --connect-timeout 8 --max-time 12 \

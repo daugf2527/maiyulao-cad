@@ -122,7 +122,8 @@ $BuiltinSha256 = @{
 
 function Resolve-LatestVersion {
     if ($env:MAIYULAO_CAD_VERSION -and $env:MAIYULAO_CAD_VERSION -ne "latest") {
-        return $env:MAIYULAO_CAD_VERSION
+        # Release tags start with "v"; accept a bare "12.0.0" as well.
+        return ($env:MAIYULAO_CAD_VERSION -replace '^(?=[0-9])', 'v')
     }
     try {
         $Resp = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "maiyulao-cad-installer" } -TimeoutSec 10
