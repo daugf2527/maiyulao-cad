@@ -233,6 +233,7 @@ fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>) {
     emitter.canvas.pixmap.fill(bg);
     emitter.canvas.drawn = 0;
     emitter.canvas.text_drawn = 0;
+    emitter.canvas.text_greeked = 0;
     if let Some((ref mut grid, _, _)) = emitter.canvas.label_occ {
         grid.fill(0);
     }
@@ -922,8 +923,32 @@ impl<'a> VelloDriver<'a> {
                 h_abs,
                 pt.width_factor,
             ) {
-                if (h_abs * emitter.canvas.proj.px_scale()) < f64::from(emitter.canvas.min_text_px_h)
-                {
+                let em_px = (h_abs
+                    * emitter.canvas.proj.px_scale()
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                if em_px < emitter.canvas.min_text_px_h {
+                    let placement = crate::render::TextPlacement::from_rich(pt);
+                    if let Some((p0, p1, bar_w_px, alpha)) =
+                        crate::render::compute_text_greeking_bar(
+                            &placement,
+                            total_w,
+                            emitter.canvas.proj.px_scale(),
+                        )
+                    {
+                        self.stroke_world_pts(
+                            emitter,
+                            &[p0, p1],
+                            false,
+                            &VelloStrokeOpts {
+                                rgb,
+                                alpha,
+                                width: f64::from(bar_w_px),
+                                dash: None,
+                                force_butt_cap: true,
+                            },
+                        );
+                        emitter.canvas.text_greeked += 1;
+                    }
                     return;
                 }
                 let [wx, wy] = pt.anchor_world;
@@ -973,6 +998,41 @@ impl<'a> VelloDriver<'a> {
                 return;
             }
         }
+        let em_px = (h_abs
+            * emitter.canvas.proj.px_scale()
+            * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        if em_px < emitter.canvas.min_text_px_h {
+            if let Some(font) = emitter.canvas.font {
+                let est_w = h_abs
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT
+                    * f64::from(crate::rich_ir::text_layout::horizontal_scale(pt.width_factor))
+                    * pt.text
+                        .chars()
+                        .map(|ch| font.advance_width(ch, 1.0) as f64)
+                        .sum::<f64>();
+                let placement = crate::render::TextPlacement::from_rich(pt);
+                if let Some((p0, p1, bar_w_px, alpha)) = crate::render::compute_text_greeking_bar(
+                    &placement,
+                    est_w,
+                    emitter.canvas.proj.px_scale(),
+                ) {
+                    self.stroke_world_pts(
+                        emitter,
+                        &[p0, p1],
+                        false,
+                        &VelloStrokeOpts {
+                            rgb,
+                            alpha,
+                            width: f64::from(bar_w_px),
+                            dash: None,
+                            force_butt_cap: true,
+                        },
+                    );
+                    emitter.canvas.text_greeked += 1;
+                }
+            }
+            return;
+        }
         self.pending_ttf.push(PendingTtfText {
             data: pt,
             rgb,
@@ -1001,9 +1061,12 @@ impl<'a> VelloDriver<'a> {
             return;
         };
         let rgb = emitter.canvas.lut.resolve_resolved(style.color);
-        let eff_mul = if *constant_width_world > 1e-6 {
+        let is_wide = *constant_width_world > 1e-6;
+        let (pw, ph) = emitter.canvas.proj.dims();
+        let max_mul = (pw.max(ph) as f32 / emitter.canvas.stroke_w.max(0.2)).max(6.0);
+        let eff_mul = if is_wide {
             let cw_px = (*constant_width_world * emitter.canvas.proj.px_scale()) as f32;
-            (cw_px / emitter.canvas.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+            (cw_px / emitter.canvas.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
         } else {
             base_lw * *width_mul
         };
@@ -1025,7 +1088,7 @@ impl<'a> VelloDriver<'a> {
                 alpha: stroke_alpha,
                 width,
                 dash: dash.as_deref(),
-                force_butt_cap: false,
+                force_butt_cap: is_wide,
             },
         );
     }
@@ -1339,7 +1402,8 @@ mod tests {
             "[vello-parity] synthetic: dims={da:?} cov_skia={cov_a:.4} cov_vello={cov_b:.4} mean_rgb_abs={mean_abs:.4}"
         );
 
-        // 2. Real public DWG fixture (`canteen.dwg`)
+        // 2. Real public DWG fixture (`canteen.dwg` contains a 3DSOLID, so Vello delegates cleanly
+        //    to tiny-skia with explicit `zbuf_3d_solids` fallback disclosure and identical pixels.)
         let canteen = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/public_dwgs/canteen.dwg");
         if canteen.is_file() {
@@ -1355,8 +1419,15 @@ mod tests {
                 render_scene(&make_opts(&canteen, &can_vello, "auto", RenderBackend::Vello))
                     .expect("canteen vello");
             let ms_ve = t1.elapsed().as_millis();
-            assert_eq!(c_ve.render_backend.as_deref(), Some("vello"));
-            assert_eq!(c_ve.render_backend_fallback, None);
+            assert!(
+                matches!(
+                    (c_ve.render_backend.as_deref(), c_ve.render_backend_fallback.as_deref()),
+                    (Some("vello"), None) | (Some("tiny-skia"), Some("zbuf_3d_solids"))
+                ),
+                "unexpected backend fallback: {:?} / {:?}",
+                c_ve.render_backend,
+                c_ve.render_backend_fallback
+            );
             assert_eq!((c_sk.width, c_sk.height), (c_ve.width, c_ve.height));
             let (cda, cdb, ccov_a, ccov_b, cmean_abs) = compare_png_pixels(&can_skia, &can_vello);
             assert_eq!(cda, cdb);
@@ -1369,9 +1440,31 @@ mod tests {
                 "canteen.dwg mean_rgb_abs too high: {cmean_abs:.3} (cov {ccov_a:.4} vs {ccov_b:.4})"
             );
             eprintln!(
-                "[vello-parity] canteen.dwg: dims={cda:?} prims={} cov_skia={ccov_a:.4} cov_vello={ccov_b:.4} mean_rgb_abs={cmean_abs:.4} skia_ms={ms_sk} vello_ms={ms_ve}",
-                c_sk.drawn_primitives
+                "[vello-parity] canteen.dwg: dims={cda:?} prims={} cov_skia={ccov_a:.4} cov_vello={ccov_b:.4} mean_rgb_abs={cmean_abs:.4} skia_ms={ms_sk} vello_ms={ms_ve} backend={:?}",
+                c_sk.drawn_primitives,
+                c_ve.render_backend
             );
+        }
+
+        // 3. Pure 2D public DWG fixture (`blocks_and_tables_-_metric.dwg`) asserts native Vello path.
+        let metric_2d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg");
+        if metric_2d.is_file() {
+            let m_skia = tmp.path().join("metric_skia.png");
+            let m_vello = tmp.path().join("metric_vello.png");
+            let (m_sk, _) =
+                render_scene(&make_opts(&metric_2d, &m_skia, "auto", RenderBackend::TinySkia))
+                    .expect("metric skia");
+            let (m_ve, _) =
+                render_scene(&make_opts(&metric_2d, &m_vello, "auto", RenderBackend::Vello))
+                    .expect("metric vello");
+            assert_eq!(m_ve.render_backend.as_deref(), Some("vello"));
+            assert_eq!(m_ve.render_backend_fallback, None);
+            assert_eq!((m_sk.width, m_sk.height), (m_ve.width, m_ve.height));
+            let (mda, mdb, mcov_a, mcov_b, mmean_abs) = compare_png_pixels(&m_skia, &m_vello);
+            assert_eq!(mda, mdb);
+            assert!(mcov_a > 0.01 && mcov_b > 0.01);
+            assert!(mmean_abs < 3.0, "metric 2D mean_rgb_abs={mmean_abs:.3}");
         }
     }
 

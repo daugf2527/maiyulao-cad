@@ -212,6 +212,8 @@ pub struct InspectBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extents_bbox: Option<&'a BBoxDict>,
     pub bbox_outliers_excluded: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub excluded_outlier_clusters: usize,
     pub layouts: &'a [LayoutSummary],
     pub rich_other_layouts: &'a [LayoutSummary],
     #[serde(skip_serializing_if = "is_empty_slice")]
@@ -349,6 +351,7 @@ impl<'a> InspectBody<'a> {
             sheet_bbox: res.sheet_bbox.as_ref(),
             extents_bbox: res.extents_bbox.as_ref(),
             bbox_outliers_excluded: res.bbox_outliers_excluded,
+            excluded_outlier_clusters: res.excluded_outlier_clusters,
             layouts: res.layouts.as_slice(),
             rich_other_layouts: res.rich_other_layouts.as_slice(),
             other_layouts: res.other_layouts.as_slice(),

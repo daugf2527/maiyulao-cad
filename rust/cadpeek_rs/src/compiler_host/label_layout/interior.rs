@@ -1,12 +1,12 @@
 //! Mode 2: Interior 2D Layout (Imhof concentric candidates + rstar + deterministic simulated annealing).
 
 use super::{
-    evaluate_final_overlaps, median_positive, LabelInput, LabelPlacement, LayoutMode,
-    LayoutOptions, LayoutResult, PreferredSide, SplitMix64, LABEL_OVERLAP_WEIGHT,
+    evaluate_final_overlaps_with_segments, median_positive, LabelInput, LabelPlacement,
+    LayoutMode, LayoutOptions, LayoutResult, PreferredSide, SplitMix64, LABEL_OVERLAP_WEIGHT,
     OBSTACLE_OVERLAP_WEIGHT, OUT_OF_BOUNDS_WEIGHT,
 };
 use crate::CadError;
-use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::primitives::{GeomWithData, Line, Rectangle};
 use rstar::{RTree, AABB};
 
 // ============================================================================
@@ -23,6 +23,7 @@ struct CandidateSlot {
 }
 
 pub(super) type ObsItem = GeomWithData<Rectangle<[f64; 2]>, usize>;
+pub(super) type SegItem = GeomWithData<Line<[f64; 2]>, usize>;
 
 pub(super) fn build_obstacle_rtree(obstacles: &[[f64; 4]]) -> RTree<ObsItem> {
     let items: Vec<ObsItem> = obstacles
@@ -31,6 +32,46 @@ pub(super) fn build_obstacle_rtree(obstacles: &[[f64; 4]]) -> RTree<ObsItem> {
         .map(|(i, b)| GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i))
         .collect();
     RTree::bulk_load(items)
+}
+
+pub(super) fn build_segment_rtree(segments: &[[f64; 4]]) -> RTree<SegItem> {
+    let items: Vec<SegItem> = segments
+        .iter()
+        .enumerate()
+        .map(|(i, s)| GeomWithData::new(Line::new([s[0], s[1]], [s[2], s[3]]), i))
+        .collect();
+    RTree::bulk_load(items)
+}
+
+/// Exact Liang-Barsky slab test for segment vs closed axis-aligned box.
+pub(super) fn segment_intersects_box(seg: [f64; 4], b: [f64; 4]) -> bool {
+    let [x0, y0, x1, y1] = seg;
+    let [bx0, by0, bx1, by1] = b;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [(-dx, x0 - bx0), (dx, bx1 - x0), (-dy, y0 - by0), (dy, by1 - y0)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    true
 }
 
 fn compute_local_anchor_densities(labels: &[LabelInput], radius: f64) -> Vec<usize> {
@@ -55,6 +96,7 @@ fn compute_local_anchor_densities(labels: &[LabelInput], radius: f64) -> Vec<usi
 struct InteriorEvalCtx<'a> {
     margin: f64,
     obs_tree: &'a RTree<ObsItem>,
+    seg_tree: &'a RTree<SegItem>,
     bounds: Option<[f64; 4]>,
 }
 
@@ -98,11 +140,16 @@ fn generate_candidates_for_label(
     }
 
     // Concentric leader rings (staggered azimuths to prevent radial stacking).
+    // Expand beyond `max_rings` whenever every candidate so far still hits an obstacle.
     let radial_multipliers = [1.15_f64, 2.25, 3.45, 4.75, 6.10];
     let ring_dirs = 8usize;
-    for ring_idx in 0..(max_rings - 1).min(radial_multipliers.len()) {
-        let rad_x = d0 + w * radial_multipliers[ring_idx];
-        let rad_y = d0 + h * (radial_multipliers[ring_idx] * 1.45);
+    let initial_rings = (max_rings - 1).min(radial_multipliers.len());
+    for (ring_idx, &mult) in radial_multipliers.iter().enumerate() {
+        if ring_idx >= initial_rings && out.iter().any(|c| !c.hits_obstacle) {
+            break;
+        }
+        let rad_x = d0 + w * mult;
+        let rad_y = d0 + h * (mult * 1.45);
         let phase = if ring_idx % 2 == 1 {
             std::f64::consts::PI / (ring_dirs as f64)
         } else {
@@ -165,6 +212,13 @@ fn eval_candidate_slot(
             hits_obstacle = true;
             let ov = box_overlap_area(bbox, ob_box);
             obs_penalty += OBSTACLE_OVERLAP_WEIGHT * (1.0 + ov / area);
+        }
+    }
+    for item in ctx.seg_tree.locate_in_envelope_intersecting(env) {
+        let g = item.geom();
+        if segment_intersects_box([g.from[0], g.from[1], g.to[0], g.to[1]], bbox) {
+            hits_obstacle = true;
+            obs_penalty += OBSTACLE_OVERLAP_WEIGHT;
         }
     }
 
@@ -444,12 +498,14 @@ pub(super) fn solve_interior_layout(
     margin: f64,
 ) -> Result<LayoutResult, CadError> {
     let obs_tree = build_obstacle_rtree(obstacles);
+    let seg_tree = build_segment_rtree(&opts.obstacle_segments);
     let med_span = median_positive(labels.iter().map(|l| l.width.max(l.height)));
     let densities = compute_local_anchor_densities(labels, med_span * 2.5);
 
     let eval_ctx = InteriorEvalCtx {
         margin,
         obs_tree: &obs_tree,
+        seg_tree: &seg_tree,
         bounds: opts.bounds,
     };
     let cands: Vec<Vec<CandidateSlot>> = labels
@@ -494,9 +550,10 @@ pub(super) fn solve_interior_layout(
         });
     }
 
-    Ok(evaluate_final_overlaps(
+    Ok(evaluate_final_overlaps_with_segments(
         placements,
         obstacles,
+        &seg_tree,
         LayoutMode::Interior,
         opts.seed,
         iterations,

@@ -8,6 +8,7 @@ mod dependencies;
 mod derive;
 mod dimensions;
 mod document;
+pub(crate) mod edit_lossy;
 mod entities;
 mod evidence;
 mod expected;
@@ -16,6 +17,7 @@ mod parameters;
 mod path;
 mod properties;
 mod schema;
+pub(crate) mod session;
 mod snap;
 mod suggestions;
 mod transaction;
@@ -32,6 +34,10 @@ pub use dependencies::dependencies;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::edit;
 
+/// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
+/// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
+pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
+
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create(&read_spec(input)?, out)
 }
@@ -47,19 +53,20 @@ fn read_spec(input: &str) -> Result<Value, String> {
         Box::new(std::fs::File::open(input).map_err(|e| format!("Read {input}: {e}"))?)
     };
     let mut data = Vec::new();
+    const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
     reader
-        .take(16 * 1024 * 1024 + 1)
+        .take(MAX_SPEC_JSON_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    if data.len() > 16 * 1024 * 1024 {
-        return Err("InvalidArgs: drawing JSON exceeds 16 MiB".into());
+    if data.len() as u64 > MAX_SPEC_JSON_BYTES {
+        return Err("InvalidArgs: drawing JSON exceeds 64 MiB".into());
     }
     let spec =
         serde_json::from_slice(&data).map_err(|e| format!("InvalidArgs: drawing JSON: {e}"))?;
     Ok(spec)
 }
 
-fn new_target(out: &str) -> Result<(&Path, String), String> {
+pub(super) fn new_target(out: &str) -> Result<(&Path, String), String> {
     let target = Path::new(out);
     let format = target
         .extension()

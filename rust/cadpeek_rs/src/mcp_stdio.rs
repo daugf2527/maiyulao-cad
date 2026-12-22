@@ -1579,6 +1579,7 @@ fn tool_cad_eval(
             workspace: ws,
             max_instructions,
             filename: "cad_eval.js".to_owned(),
+            ..Default::default()
         };
         let eval_out = crate::compiler_host::eval_cad_script(code, &opts).map_err(|err_val| {
             let msg = serde_json::to_string(&err_val).unwrap_or_else(|_| {

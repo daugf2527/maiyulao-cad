@@ -20,6 +20,7 @@ fn opts_in(dir: &Path) -> CompilerEvalOpts {
         workspace: Some(dir.to_path_buf()),
         max_instructions: 5_000_000,
         filename: "test.js".to_owned(),
+        ..Default::default()
     }
 }
 
@@ -778,6 +779,7 @@ fn e2e_p0_preflight_telemetry_and_hot_lines() {
         workspace: Some(ws.path().to_path_buf()),
         max_instructions: 10_000,
         filename: "tight.js".to_owned(),
+        ..Default::default()
     };
     let fuel_err = match eval_cad_script(
         "let acc = 0;\nfor (let i = 0; i < 100000; i++) {\n  acc += i;\n}\nreturn acc;\n",

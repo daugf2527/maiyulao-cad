@@ -268,7 +268,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     }
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
-        if visit.depth == 0 && !self.in_viewport() {
+        if visit.depth == 0 && !self.in_viewport() && !visit.layer_hidden {
             let h_hex_str = format!("{:X}", visit.entity.common().handle.value());
             self.record_top_level_stats(
                 visit.entity,

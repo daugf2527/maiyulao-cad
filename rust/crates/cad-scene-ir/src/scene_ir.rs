@@ -1442,7 +1442,7 @@ fn build_scene_with_diagnostics(
 
     let walk_opts = cad_kernel::expander::WalkOptions {
         max_depth: MAX_BLOCK_DEPTH,
-        max_entities: usize::MAX,
+        max_entities: crate::doc_loader::walk_entity_cap(),
         max_minsert_dim: MAX_MINSERT_DIM,
         max_minsert_cells: (MAX_MINSERT_DIM as usize) * (MAX_MINSERT_DIM as usize),
         max_block_entities: usize::MAX,

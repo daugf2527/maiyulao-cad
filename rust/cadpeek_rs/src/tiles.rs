@@ -2922,6 +2922,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         decode_rasters: fmt != "geojson",
         shx_dir: shx_dir.map(String::from),
         layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
     };
     let font = load_tile_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
@@ -3315,6 +3317,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             scratch_mask: None,
                             drawn: 0,
                             text_drawn: 0,
+                            text_greeked: 0,
                         },
                         MAX_TILE_CLIP_MASKS,
                     );
