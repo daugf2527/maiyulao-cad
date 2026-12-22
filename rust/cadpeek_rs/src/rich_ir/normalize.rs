@@ -27,7 +27,7 @@ use crate::hatch_table::{
     generate_hatch_pattern_segments, vertex_width_stroke_pad, MergedTableLayout,
 };
 use crate::render::{
-    build_linetype_tables, build_text_style_font_map, cached_shx_registry,
+    build_linetype_tables, build_text_style_font_map,
     effective_text_rot, is_renderable_ps_viewport,
 };
 use crate::scene_ir::SceneMat2D;
@@ -5030,11 +5030,12 @@ fn normalize_layout<'a>(
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
     let shx_reg = if opts.expand_complex_linetypes {
-        Some(cached_shx_registry(
+        Some(crate::render::cached_shx_registry_for_drawing(
             opts.shx_dir
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(Path::new),
+            Some(parent_path),
         ))
     } else {
         None

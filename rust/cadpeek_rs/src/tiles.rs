@@ -8,7 +8,7 @@
 
 use crate::ctb::CtbMap;
 use crate::render::{
-    cached_shx_registry, load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
+    load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
@@ -3211,7 +3211,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             .map_err(|e| format!("mkdir tile dir failed: {e}"))?;
     }
 
-    let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_registry = crate::render::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    );
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();

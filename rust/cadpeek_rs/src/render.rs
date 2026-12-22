@@ -206,7 +206,9 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
+#[cfg(test)]
 pub(crate) use cad_shx::cached_shx_registry;
+pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
@@ -3558,8 +3560,10 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
         let (font_pair, _) = load_font_with_source_checked(opts.font_path);
         let font = font_pair.map(|(f, _)| f);
-        let shx_reg =
-            cached_shx_registry(opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+        let shx_reg = cached_shx_registry_for_drawing(
+            opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+            Some(path),
+        );
         Ok(Self {
             doc,
             path,
@@ -3641,6 +3645,18 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
         Ok(())
     }
+}
+
+/// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
+/// the drawing (same discovery as `inspect`/`query`), then `CADPEEK_SHX_DIR` and standard dirs.
+fn shx_registry_for_render(
+    shx_dir: Option<&str>,
+    path: &Path,
+) -> Arc<crate::shx_font::ShxFontRegistry> {
+    cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    )
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
@@ -3766,7 +3782,7 @@ pub fn render_scene(
     );
     ir.check_text_layout()?;
     let font = font_pair.map(|(f, _)| f);
-    let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_reg = shx_registry_for_render(shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font.as_ref().map(|f| f.as_ref()),
@@ -3873,7 +3889,7 @@ pub fn render_scene(
         &doc,
         &probe,
         &xref_status,
-        shx_dir,
+        shx_dir, Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
