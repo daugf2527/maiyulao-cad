@@ -93,6 +93,25 @@ pub(crate) fn same_target_path(input: &Path, output: &Path) -> bool {
     false
 }
 
+/// Refuse a derived output (preview, GLB, SVG, raster, redline) whose path resolves to a
+/// drawing the request reads, through any spelling, symlink or hard link. Call it before
+/// loading. A missing drawing passes, so the loader still reports `FileNotFound`.
+pub(crate) fn refuse_source_overwrite(
+    sources: &[&Path],
+    output: &Path,
+) -> Result<(), crate::CadError> {
+    if sources
+        .iter()
+        .any(|source| source.exists() && same_target_path(source, output))
+    {
+        return Err(crate::CadError::invalid_args(format!(
+            "OutputExists: refusing to overwrite source drawing {}; choose another output path",
+            output.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Centralized publication gate executed BEFORE atomic target replacement (`persist`).
 /// Any fidelity degradation (XREF resolution change, metadata loss, omitted records, proxy
 /// format substitutions, version upgrade, or DWG diagnostics) uniformly refuses publication
