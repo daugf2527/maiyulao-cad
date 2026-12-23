@@ -1422,6 +1422,7 @@ pub(crate) struct TextPlacement<'a> {
     pub(crate) underlined: bool,
     pub(crate) primary_font: &'a str,
     pub(crate) big_font: &'a str,
+    pub(crate) alpha: u8,
 }
 
 impl<'a> TextPlacement<'a> {
@@ -1438,6 +1439,7 @@ impl<'a> TextPlacement<'a> {
             underlined: pt.underlined,
             primary_font: pt.primary_font.as_str(),
             big_font: pt.big_font.as_str(),
+            alpha: 255,
         }
     }
 }
@@ -2231,23 +2233,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
-        let TextPlacement {
-            text,
-            anchor_world: [wx, wy],
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            ..
-        } = *placement;
-        let Some(font) = self.font else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
+        let TextPlacement { text, anchor_world: [wx, wy], height_world, rot_rad, width_factor, align_x, align_y, underlined, alpha: text_alpha, .. } = *placement;
+        let Some(font) = self.font else { return; };
+        if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
             let est_w = height_world.abs()
@@ -2375,7 +2363,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             };
                             let ix = sx.round() as i32;
                             let iy = sy.round() as i32;
-                            let a = ((cov as u32) * 215) / 255;
+                            let a = ((cov as u32) * 215 * (text_alpha as u32)) / (255 * 255);
                             for &(dx, dy) in &[
                                 (-1, 0),
                                 (1, 0),
@@ -2464,7 +2452,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                                 continue;
                             }
                             let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let sa = eff_cov;
+                            let sa = (eff_cov * (text_alpha as u32) + 127) / 255;
+                            if sa == 0 { continue; }
                             let inv = 255 - sa;
                             if transparent_bg {
                                 // Porter-Duff SourceOver in premultiplied RGBA (transparent-tile safe)
@@ -2520,7 +2509,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             pb.line_to(sx1, sy1);
             if let Some(p) = pb.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, text_alpha));
                 paint.anti_alias = true;
                 let st = Stroke {
                     width: (px_h * 0.075).clamp(0.75, 2.2),
@@ -2585,8 +2574,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             underlined,
             primary_font,
             big_font,
+            alpha: text_alpha,
         } = *placement;
-        if text.is_empty() {
+        if text.is_empty() || text_alpha == 0 {
             return;
         }
         let h_abs = height_world.abs();
@@ -2614,7 +2604,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 let sr = rot_rad.sin();
                 let shx_style = StrokeStyle {
                     rgb,
-                    alpha: 255,
+                    alpha: text_alpha,
                     width: self.shx_stroke_mul,
                     dash: None,
                     force_butt_cap: false,
@@ -2872,7 +2862,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let placement = TextPlacement::from_rich(pt_data.as_ref());
+                let mut placement = TextPlacement::from_rich(pt_data.as_ref());
+                placement.alpha = style.alpha;
                 self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
@@ -3164,6 +3155,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3182,6 +3174,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3206,6 +3199,7 @@ impl RasterEmitter<'_, '_> {
                         underlined: false,
                         primary_font: "",
                         big_font: "",
+                        alpha: 255,
                     },
                     (25, 70, 140),
                     None,
@@ -4782,6 +4776,7 @@ mod tests {
             underlined: false,
             primary_font: "",
             big_font: "",
+            alpha: 255,
         };
         // Below 0.15 px cap height -> suppressed completely.
         assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
