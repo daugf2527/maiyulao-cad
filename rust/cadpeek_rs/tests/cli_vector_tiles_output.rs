@@ -268,6 +268,35 @@ fn tile_pngs(dest: &Path, v: &Value, tag: &str) -> Vec<String> {
     pngs
 }
 
+
+#[test]
+fn geo_viewer_grid_is_independent_of_encoded_tile_size() {
+    use acadrust::{entities::Line, CadDocument, DxfWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let src = tmp.path().join("site.dxf");
+    let mut doc = CadDocument::new();
+    let line = Line::from_coords(14.0, 35.0, 0.0, 16.0, 36.0, 0.0);
+    doc.add_entity(EntityType::Line(line)).expect("add LINE");
+    DxfWriter::new(&doc).write_to_file(&src).expect("write site");
+
+    for size in [128_u32, 512] {
+        let requested_size = size.to_string();
+        let dest = tmp.path().join(&requested_size);
+        let result = run_json(&[
+            "render", path_str(&src), "--layout", "Model", "--no-rotate", "--tiles",
+            "--epsg", "4326", "--min-zoom", "4", "--max-zoom", "4", "--tile-size",
+            &requested_size, "-o", path_str(&dest), "--json",
+        ]);
+        assert_eq!(result["mode"], "geo_xyz");
+        assert_eq!(png_dims(&dest.join("4/8/6.png")), (size, size));
+        let html = std::fs::read_to_string(dest.join("index.html")).expect("read viewer");
+        let (_, overlay) = html.split_once("const cadLayer = L.tileLayer(").expect("CAD overlay");
+        let (options, _) = overlay.split_once(".addTo(map)").expect("layer options");
+        assert!(options.contains("tileSize: 256"), "wrong Leaflet grid: {options}");
+    }
+}
+
 #[test]
 fn tile_names_numeric_and_zoom_size_clamped() {
     let tmp = hermetic_tempdir();
