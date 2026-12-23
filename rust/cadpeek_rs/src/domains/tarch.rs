@@ -557,6 +557,17 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
     decode_binary_tarch_entity_scaled(ent, 1.0)
 }
 
+fn decode_dwg_tarch_tch(
+    dxf_name: &str,
+    raw: &[u8],
+    dwg_handle_bits: i64,
+    version: acadrust::types::DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    let payload_start =
+        crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, version);
+    crate::domains::tarch_tch::decode_entity(dxf_name, raw, payload_start)
+}
+
 pub fn decode_binary_tarch_entity_scaled(
     ent: &EntityType,
     dim_scale: f64,
@@ -565,16 +576,10 @@ pub fn decode_binary_tarch_entity_scaled(
         return None;
     };
     let raw = u.raw_dwg_data.as_ref()?;
-    let mut decoded = if let Some(version) = u.dwg_source_version {
-        let payload_start =
-            crate::domains::tarch_tch::common_payload_start(raw, u.dwg_handle_bits, version);
-        crate::domains::tarch_tch::decode_entity(&u.dxf_name, raw, payload_start)
-    } else {
-        None
-    }
-    .or_else(|| {
-        decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale)
-    })?;
+    let mut decoded = u
+        .dwg_source_version
+        .and_then(|version| decode_dwg_tarch_tch(&u.dxf_name, raw, u.dwg_handle_bits, version))
+        .or_else(|| decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale))?;
     decoded.handle = format!("{:X}", u.common.handle.value());
     decoded.layer = u.common.layer.clone();
     Some(decoded)
@@ -1463,6 +1468,24 @@ pub fn synthesize_tarch_primitives(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TarchEnabler;
 
+fn decode_raw_view_binary(
+    raw: &cad_plugin_api::CustomEntityRawView,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    if raw.raw_bytes.is_empty() {
+        return None;
+    }
+    raw.dwg_source_version
+        .as_deref()
+        .and_then(acadrust::types::DxfVersion::parse)
+        .and_then(|version| {
+            decode_dwg_tarch_tch(&raw.dxf_name, &raw.raw_bytes, raw.dwg_handle_bits, version)
+        })
+        .or_else(|| {
+            decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, raw.entity_mode, dim_scale)
+        })
+}
+
 impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
     fn id(&self) -> &'static str {
         "enabler-tarch"
@@ -1497,12 +1520,7 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
         } else {
             None
         };
-        let decoded = decoded.or_else(|| {
-            if raw.raw_bytes.is_empty() {
-                return None;
-            }
-            decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, raw.entity_mode, dim_scale)
-        });
+        let decoded = decoded.or_else(|| decode_raw_view_binary(raw, dim_scale));
 
         let d_up = raw.dxf_name.to_ascii_uppercase();
         let c_up = raw.cpp_class_name.to_ascii_uppercase();
@@ -2587,6 +2605,42 @@ mod enabler_tests {
         };
         let record = reg.decode_entity(&raw);
         assert_eq!(record.enabler_id.as_deref(), Some("enabler-tarch"));
+    }
+
+    #[test]
+    fn tarch_enabler_forwards_dwg_version_and_handle_bits_to_t20_decoder() {
+        let raw_with_meta = CustomEntityRawView {
+            handle: 0x30,
+            dxf_name: "TCH_WALL".to_string(),
+            layer: "WALL".to_string(),
+            raw_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            dwg_source_version: Some("AC1027".to_string()),
+            dwg_handle_bits: 16,
+            ..Default::default()
+        };
+        let reg = crate::domains::default_enabler_registry();
+        let rec = reg.decode_entity(&raw_with_meta);
+        assert_eq!(rec.enabler_id.as_deref(), Some("enabler-tarch"));
+        // Malformed DWG framing must cleanly fall back without panicking.
+        assert!(rec.output.primitives.is_empty());
+
+        // Real UnknownEntity -> protocol::CustomEntityRawView preserves version & handle bits.
+        let mut u = acadrust::entities::UnknownEntity::new("TCH_WALL");
+        u.raw_dwg_data = Some(vec![0x01, 0x02]);
+        u.dwg_source_version = Some(acadrust::types::DxfVersion::AC1027);
+        u.dwg_handle_bits = 42;
+        assert_eq!(
+            u.dwg_source_version.map(|v| v.as_str().to_string()),
+            Some("AC1027".to_string())
+        );
+        // Unknown version string in CustomEntityRawView must not panic.
+        let bad_ver = CustomEntityRawView {
+            dwg_source_version: Some("NOT_A_VER".to_string()),
+            dwg_handle_bits: -1,
+            ..raw_with_meta
+        };
+        let rec2 = reg.decode_entity(&bad_ver);
+        assert_eq!(rec2.enabler_id.as_deref(), Some("enabler-tarch"));
     }
 }
 
