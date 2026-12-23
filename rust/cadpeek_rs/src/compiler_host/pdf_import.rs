@@ -256,14 +256,23 @@ pub(super) fn save_doc_as_in_process(
         doc.version = DxfVersion::AC1027;
     }
     let is_dwg = format == "dwg";
-    publish_document_checked(
+    crate::writeback::publish_document_checked_typed(
         target,
         is_dwg,
         PublishMode::CreateNew,
         Some(crate::writeback::SourceGuard { path: src_path, version: Some(opened.version) }),
         &doc,
-        |read| crate::drawing::validation::verify(&doc, read),
-    )?;
+        |read| {
+            crate::drawing::validation::verify(&doc, read).map_err(crate::CadError::from)?;
+            if native_dwg {
+                let issues = crate::writeback::writeback_differences(&doc, read);
+                if !issues.is_empty() {
+                    return Err(crate::CadError::lossy_write_refused(issues.join(", ")));
+                }
+            }
+            Ok(())
+        },
+    ).map_err(String::from)?;
     Ok(json!({
         "ok": true,
         "out_path": out_str,
