@@ -43,6 +43,7 @@ pub mod mcp_stdio;
 pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;
+pub(crate) mod pdf_images;
 pub(crate) mod pdf_ingest;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
