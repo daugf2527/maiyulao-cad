@@ -47,6 +47,9 @@ fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrus
                     }
                 }
                 EntityType::Polyline3D(p) => {
+                    if let Some(sh) = p.seqend_handle.filter(|h| !h.is_null()) {
+                        handles.insert(sh);
+                    }
                     for v in &p.vertices {
                         if !v.handle.is_null() {
                             handles.insert(v.handle);

@@ -41,7 +41,7 @@ fn check(path: &Path, doc: &CadDocument, source: bool) -> Result<(), CadError> {
         &[]
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        raw::verify(input, doc, removed)
+        raw::verify(input, doc, removed, source)
     }))
     .map_err(|_| loss("record decoding failed".into()))?
     .map_err(loss)?;

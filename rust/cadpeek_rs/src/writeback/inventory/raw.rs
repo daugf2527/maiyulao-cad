@@ -13,6 +13,7 @@ struct Records {
     order: Option<Vec<u64>>,
     layers: BTreeMap<u64, String>,
     ends: BTreeMap<u64, u64>,
+    polyline_ends: BTreeMap<u64, u64>,
     attributes: BTreeMap<u64, u64>,
 }
 
@@ -59,6 +60,9 @@ impl Records {
                 let parent = reader
                     .type_code_at(offset(reader, owner)?)
                     .map_err(describe)?;
+                if parent == OBJ_POLYLINE_3D && self.polyline_ends.insert(owner, h).is_some() {
+                    return Err(format!("multiple SEQENDs on 3D polyline {owner:X}"));
+                }
                 if matches!(parent, OBJ_INSERT | OBJ_MINSERT)
                     && self.ends.insert(owner, h).is_some()
                 {
@@ -74,7 +78,7 @@ impl Records {
         Ok(())
     }
 
-    fn verify(mut self, doc: &CadDocument, removed: &[Handle]) -> Result<(), String> {
+    fn verify(mut self, doc: &CadDocument, removed: &[Handle], source: bool) -> Result<(), String> {
         let order = self.order.ok_or("missing LAYER_CONTROL")?;
         let mut removed = removed.iter().peekable();
         let mut layers = doc.layers.iter();
@@ -95,6 +99,24 @@ impl Records {
         }
         if layers.next().is_some() || !self.layers.is_empty() || removed.next().is_some() {
             return Err("LAYER inventory mismatch".into());
+        }
+        for entity in doc.entities() {
+            if let acadrust::EntityType::Polyline3D(p) = entity {
+                let owner = p.common.handle.value();
+                let end = self.polyline_ends.remove(&owner);
+                if let Some(h) = p.seqend_handle.filter(|h| !h.is_null()) {
+                    if end != Some(h.value()) {
+                        return Err(format!("3D polyline {owner:X} lost SEQEND {h}"));
+                    }
+                } else if source && end.is_some() {
+                    return Err(format!(
+                        "unaccounted SEQEND on source 3D polyline {owner:X}"
+                    ));
+                }
+            }
+        }
+        if let Some((owner, h)) = self.polyline_ends.first_key_value() {
+            return Err(format!("unaccounted SEQEND {h:X} on 3D polyline {owner:X}"));
         }
         // The encoder may allocate new child handles only where the
         // caller supplied none. Preserve every explicit child identity.
@@ -137,6 +159,7 @@ pub(super) fn verify(
     mut input: DwgReader<File>,
     doc: &CadDocument,
     removed: &[Handle],
+    source: bool,
 ) -> Result<(), String> {
     let header = input.read_file_header().map_err(describe)?;
     if DxfVersion::parse(&header.version_string) != Some(doc.version) {
@@ -167,5 +190,5 @@ pub(super) fn verify(
     for h in reader.handles() {
         records.collect(&reader, h)?;
     }
-    records.verify(doc, removed)
+    records.verify(doc, removed, source)
 }

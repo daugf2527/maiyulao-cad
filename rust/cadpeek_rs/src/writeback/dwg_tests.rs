@@ -149,3 +149,24 @@ fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     fs::write(&src, b"AC1024").unwrap();
     assert!(inventory::source(&src, &original).is_err());
 }
+
+#[test]
+fn native_3d_polyline_marker_cannot_be_renumbered() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("polyline.dwg");
+    let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1032);
+    let line = acadrust::entities::Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
+    let h = doc.add_entity(EntityType::Polyline3D(line)).unwrap();
+    fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
+    let mut loaded = acadrust::DwgReader::from_file(&src).unwrap().read().unwrap();
+    inventory::source(&src, &loaded).unwrap();
+    let replacement = loaded.allocate_handle();
+    if let Some(EntityType::Polyline3D(p)) = loaded.get_entity_mut(h) {
+        p.seqend_handle = Some(replacement);
+    }
+    assert!(inventory::staged(&src, &loaded).is_err());
+    if let Some(EntityType::Polyline3D(p)) = loaded.get_entity_mut(h) {
+        p.seqend_handle = None;
+    }
+    assert!(inventory::source(&src, &loaded).is_err());
+}
