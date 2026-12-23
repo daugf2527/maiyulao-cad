@@ -565,8 +565,16 @@ pub fn decode_binary_tarch_entity_scaled(
         return None;
     };
     let raw = u.raw_dwg_data.as_ref()?;
-    let mut decoded =
-        decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale)?;
+    let mut decoded = if let Some(version) = u.dwg_source_version {
+        let payload_start =
+            crate::domains::tarch_tch::common_payload_start(raw, u.dwg_handle_bits, version);
+        crate::domains::tarch_tch::decode_entity(&u.dxf_name, raw, payload_start)
+    } else {
+        None
+    }
+    .or_else(|| {
+        decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale)
+    })?;
     decoded.handle = format!("{:X}", u.common.handle.value());
     decoded.layer = u.common.layer.clone();
     Some(decoded)
