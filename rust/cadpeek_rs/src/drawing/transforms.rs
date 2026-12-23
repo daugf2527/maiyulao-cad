@@ -242,6 +242,10 @@ fn placement(
         return Ok(());
     }
     let valid = match e {
+        EntityType::Point(v) => v.location.z == 0.,
+        EntityType::Wipeout(v) => {
+            v.insertion_point.z == 0. && v.u_vector.z == 0. && v.v_vector.z == 0.
+        }
         EntityType::Line(v) => v.normal == Vector3::UNIT_Z && v.start.z == 0. && v.end.z == 0.,
         EntityType::LwPolyline(v) => v.normal == Vector3::UNIT_Z && v.elevation == 0.,
         EntityType::Circle(v) => v.normal == Vector3::UNIT_Z && v.center.z == 0.,

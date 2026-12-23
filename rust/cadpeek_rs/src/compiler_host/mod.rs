@@ -34,9 +34,11 @@ const CAD_STDLIB_JS: &str = include_str!("cad_stdlib.js");
 const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
     "EditTransaction",
+    "EntityRef",
     "CoachError",
     "Sketch",
     "ConstructionIR",
+    "snap",
     "open",
     "inspect",
     "query",
@@ -1581,7 +1583,14 @@ mod tests {
         );
 
         // Enforce two-way class/interface method parity & required-arity compatibility.
-        for class_name in ["Drawing", "EditTransaction", "DrawingDoc", "Sketch", "ConstructionIR"] {
+        for class_name in [
+            "Drawing",
+            "EditTransaction",
+            "DrawingDoc",
+            "EntityRef",
+            "Sketch",
+            "ConstructionIR",
+        ] {
             let js_methods = report
                 .js_class_methods
                 .get(class_name)
@@ -1746,5 +1755,55 @@ mod tests {
             err.contains("COACH_IR_INVALID_PATTERN") && err.contains("20000"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn pr2_js_drafting_facade_entity_ref_tables_snaps_and_derive_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_pr2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm", point_display_mode: 34, point_display_size: 2 });
+d.linetype("DASHED_TEST", [12, -6], { description: "Dashed" })
+  .dimStyle("ISO_TEST", { text_height: 25, arrow_size: 12, arrow_type: "closed_filled" })
+  .textStyle("NOTE_TEST", { width_factor: 0.9 })
+  .layer("AXIS", { color: 1, linetype: "DASHED_TEST" })
+  .layer("ANNO", { color: 3 })
+  .layout("A3", [420, 297], [{ center: [210, 148.5], size: [380, 250], view_center: [50, 50], view_height: 200 }]);
+
+const l1 = d.addLine(0, 0, 100, 0, { layer: "AXIS" });
+const l2 = d.addLine(0, 0, 0, 80, { layer: "AXIS" });
+const c1 = d.addCircle(60, 40, 20);
+d.point(l1.end(), { layer: "ANNO" });
+d.text(cad.snap.intersection(l1, l2, { offset: [5, 5] }), "ORIGIN", { height: 10, style: "NOTE_TEST", layer: "ANNO" });
+d.mtext(120, 80, "LINE1\nLINE2", { height: 8, width: 60, style: "NOTE_TEST", layer: "ANNO" });
+d.wipeout([[10, 10], [30, 10], [30, 25], [10, 25]], { show_frame: false });
+d.leader([[60, 60], [85, 85], [110, 85]], { style: "ISO_TEST" });
+d.multileader([[60, 40]], [120, 50], "R20", { height: 8 });
+d.table([150, 80], [["Item", "Qty"], ["Bolt", "8"]], { row_height: 12, column_widths: [30, 20] });
+d.alignedDim([0, 0], [100, 0], { offset: -20, style: "ISO_TEST" });
+d.radialDim(c1, { offset: 8, style: "ISO_TEST" });
+d.diameterDim(c1, { parameter: 0.25, offset: 8, style: "ISO_TEST" });
+d.angularDim([0, 0], [50, 0], [0, 50], { offset: 30, style: "ISO_TEST" });
+d.fillet(l1, l2, 10, { picks: [[80, 0], [0, 60]] });
+const saved = d.save("pr2.dxf");
+
+const doc = cad.open("pr2.dxf", { layout: "Model", auto_rotate: false });
+const edited = doc.beginEdit()
+  .point(200, 10, { layer: "ANNO" })
+  .set(doc.entities({ type: "MTEXT" })[0].handle, { text: "UPDATED\nTEXT" })
+  .commit("pr2-edited.dxf");
+doc.close();
+return { saved, editedOk: edited.executed };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["result"]["saved"]["readback_verified"], json!(true));
+        assert_eq!(out["result"]["editedOk"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
