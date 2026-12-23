@@ -287,6 +287,9 @@ fn capped_index_keeps_coverage_warning_separate_from_search_pagination() {
     for (invalid, degraded) in [
         (json!(null), false),
         (json!("legacy"), false),
+        (json!({}), false),
+        (json!(true), false),
+        (json!(42), false),
         (json!([42, "max_files_truncated(limit=2,total=3)"]), true),
     ] {
         let mut header: Value = serde_json::from_str(&original).unwrap();
