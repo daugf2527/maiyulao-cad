@@ -983,6 +983,16 @@ fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// Factor from the number shown in a dimension to the reported unit, for the nominal value and
+/// its deviations alike: degrees stay degrees and chamfer sizes are already in millimetres.
+fn dim_text_to_mm(dim_kind: &str, insunits_to_mm: Option<f64>) -> Option<f64> {
+    match dim_kind {
+        "angular" => Some(1.0),
+        "chamfer" => insunits_to_mm.map(|_| 1.0),
+        _ => insunits_to_mm,
+    }
+}
+
 fn is_roughness_ignored_layer(layer: &str) -> bool {
     let up = layer.trim().to_ascii_uppercase();
     up.starts_with("WALL")
@@ -1627,17 +1637,15 @@ fn collect_mcad_space_from_scene(
                 txt = crate::format_dimension_number(nominal_val);
             }
             if nominal_val.is_finite() && nominal_val > 0.0 {
-                let nominal_mm = if dim_kind == "angular" {
-                    Some(nominal_val)
-                } else if dim_kind == "chamfer" {
-                    insunits_to_mm.map(|_| nominal_val)
-                } else {
-                    insunits_to_mm.map(|scale| nominal_val * scale)
-                };
+                let text_to_mm = dim_text_to_mm(dim_kind, insunits_to_mm);
+                let nominal_mm = text_to_mm.map(|scale| nominal_val * scale);
                 let trimmed = txt.trim();
                 let is_ref = trimmed.starts_with('(') && trimmed.ends_with(')');
                 let has_fit = !parse_all_iso286_fits(&txt).is_empty();
-                let explicit_tol = parse_explicit_dim_tolerance(&txt);
+                let explicit_tol = parse_explicit_dim_tolerance(&txt).map(|(upper, lower)| {
+                    let scale = text_to_mm.unwrap_or(1.0);
+                    (r4(upper * scale), r4(lower * scale))
+                });
                 space.extracted_dims.push(ExtractedDimInfo {
                     handle: ent.handle_hex.clone(),
                     raw_text: if txt.is_empty() {
@@ -2759,6 +2767,35 @@ mod tests {
         assert_eq!(parse_explicit_dim_tolerance("1.250 +/-.005"), Some((0.005, -0.005)));
         assert_eq!(parse_explicit_dim_tolerance("50+/-0.1"), Some((0.1, -0.1)));
         assert_eq!(parse_explicit_dim_tolerance("±.005"), Some((0.005, -0.005)));
+    }
+
+    #[test]
+    fn explicit_tolerances_are_converted_with_the_nominal_value() {
+        use acadrust::entities::DimensionLinear;
+
+        let balloon = |insunits: i16, length: f64, text: &str| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = insunits;
+            let mut dim =
+                DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(length, 0.0, 0.0));
+            dim.base.definition_point = Vector3::new(length, -length, 0.0);
+            dim.base.text_middle_point = Vector3::new(length / 2.0, -length, 0.0);
+            dim.base.text = text.to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+            let pmi = extract_pmi_from_doc(&doc, "part.dxf", "Model", false).unwrap();
+            let b = pmi.balloons.into_iter().find(|b| b.category == "dimension").unwrap();
+            assert_eq!(b.unit, "mm");
+            [b.nominal, b.upper_dev, b.lower_dev, b.min_limit, b.max_limit].map(Option::unwrap)
+        };
+        let close = |got: [f64; 5], want: [f64; 5]| {
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?} != {want:?}");
+        };
+
+        // 1.25 in +/-.005 in, then an asymmetric tolerance.
+        close(balloon(1, 1.25, "1.250 +/-.005"), [31.75, 0.127, -0.127, 31.623, 31.877]);
+        close(balloon(1, 2.0, "2.000 +.010/-.002"), [50.8, 0.254, -0.0508, 50.7492, 51.054]);
+        // Millimetre drawings are unchanged.
+        close(balloon(4, 50.0, "50 +0.02/-0.01"), [50.0, 0.02, -0.01, 49.99, 50.02]);
     }
 
     #[test]
