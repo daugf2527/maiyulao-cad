@@ -112,6 +112,7 @@ pub fn decode_from_dxf_codes(
         object_scale: None,
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -646,6 +647,7 @@ fn dimension2_stream_entity(
         object_scale: None,
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     };
     match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
@@ -755,6 +757,7 @@ fn decode_binary_dimension2(ctx: &BinaryDecodeCtx<'_>) -> Option<TarchDecodedEnt
         object_scale: None,
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -1150,6 +1153,7 @@ fn decode_binary_tarch_fields_with_stream(
         object_scale: anchor.object_scale,
         object_scale_source: anchor.object_scale_source.map(str::to_string),
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -1289,7 +1293,8 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         object_scale: None,
                         object_scale_source: None,
                         dimline_offset_unavailable_reason: None,
-                        dimension_run_unavailable_reason: None,
+                        detail_polylines: Vec::new(),
+        dimension_run_unavailable_reason: None,
                     });
                 }
                 let _ = &p.payload;
@@ -1499,6 +1504,22 @@ fn push_decoded_shape_primitive(
     layer: &Option<String>,
 ) {
     use cad_plugin_api::CanonicalPrimitiveDto;
+    if !decoded.detail_polylines.is_empty() {
+        for poly in &decoded.detail_polylines {
+            if poly.points.len() >= 2 {
+                out.push(CanonicalPrimitiveDto::Polyline2D {
+                    points: poly.points.clone(),
+                    bulges: Vec::new(),
+                    closed: poly.closed,
+                    layer: layer.clone(),
+                    aci_color: None,
+                    lineweight_mm: None,
+                    linetype: None,
+                });
+            }
+        }
+        return;
+    }
     if decoded.points.len() >= 2 {
         let closed = matches!(
             decoded.dxf_class.to_ascii_uppercase().as_str(),

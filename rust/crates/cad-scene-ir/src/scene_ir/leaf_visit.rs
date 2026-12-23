@@ -935,6 +935,45 @@ impl<'a> BuildCtx<'a> {
                 }
             }
         }
+        if !dec.detail_polylines.is_empty() {
+            let mut all_pts: Vec<[f64; 2]> = Vec::new();
+            let mut total_len = 0.0;
+            for poly in &dec.detail_polylines {
+                if poly.points.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = poly
+                        .points
+                        .iter()
+                        .map(|&[x, y]| leaf.mat.apply(x, y).into())
+                        .collect();
+                    total_len += polyline_perimeter(&wpts, poly.closed);
+                    all_pts.extend(wpts);
+                }
+            }
+            if let Some(bbox) = bbox_from_points(&all_pts) {
+                self.push_entity(
+                    SceneEntity {
+                        representation: Representation::DecodedProxy,
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex.clone(),
+                        etype: dec.dxf_class,
+                        layer: leaf.layer.clone(),
+                        space: leaf.space.to_string(),
+                        block_path: Arc::clone(leaf.block_path),
+                        bbox,
+                        text: dec.label.filter(|s| !s.trim().is_empty()),
+                        points: dec.points,
+                        length: total_len,
+                        area: 0.0,
+                        closed: false,
+                        height: 0.0,
+                        rotation_deg: dec.rotation_deg.unwrap_or(0.0),
+                        ..Default::default()
+                    },
+                    leaf.clips,
+                );
+                return Some(bbox);
+            }
+        }
         if let Some(shape) = dec.outline() {
             let pts: Vec<[f64; 2]> = shape
                 .points

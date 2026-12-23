@@ -841,6 +841,7 @@ fn empty_decoded(
         object_scale: None,
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
@@ -891,6 +892,76 @@ pub fn stair_outer_outline(st: &TchStairGeometry) -> Option<Vec<[f64; 2]>> {
     let [x, y, _] = st.position;
     let pts = vec![[x, y], [x + st.width, y], [x + st.width, y - run], [x, y - run]];
     pts.iter().flatten().all(|v| v.is_finite()).then_some(pts)
+}
+
+/// Outer U-frame, flight tread lines, and well rectangles for a decoded T20 stair
+/// following MIT `ACadSharp#1310` `TchStairOutline.Lines`, using only stored fields
+/// (omitting the unstored `100.0` mm handrail band). Bounded to `1..=512` treads.
+pub fn stair_detail_polylines(
+    st: &TchStairGeometry,
+) -> Vec<crate::protocol::CustomPolyline> {
+    use crate::protocol::CustomPolyline;
+    if st.tread_line_count < 1 || st.tread_line_count > 512 {
+        return Vec::new();
+    }
+    let flight = st.handrail_offset - st.handrail_band;
+    let run = st.first_step_offset + (st.tread_line_count - 1) as f64 * st.tread_depth;
+    if !(finite_pos(st.width)
+        && finite_pos(st.tread_depth)
+        && finite_nonneg(st.first_step_offset)
+        && finite_nonneg(st.handrail_band)
+        && finite_nonneg(st.handrail_offset)
+        && finite_pos(flight)
+        && flight < st.width
+        && finite_pos(run))
+    {
+        return Vec::new();
+    }
+    let [x, y, _] = st.position;
+    let well_top = st.first_step_offset - st.handrail_band;
+    let well_bottom = run + st.handrail_band;
+    let half = st.width * 0.5;
+    let mut flights = Vec::with_capacity(3);
+    let mut wells = Vec::with_capacity(2);
+    if (half - 2.0 * flight) > 1e-9 {
+        flights.push([0.0, flight]);
+        flights.push([half - flight, half + flight]);
+        flights.push([st.width - flight, st.width]);
+        wells.push([flight, half - flight]);
+        wells.push([half + flight, st.width - flight]);
+    } else if (st.width - flight) > flight + 1e-9 {
+        flights.push([0.0, flight]);
+        flights.push([st.width - flight, st.width]);
+        wells.push([flight, st.width - flight]);
+    } else {
+        flights.push([0.0, st.width]);
+    }
+    let mut out = Vec::with_capacity(1 + flights.len() * st.tread_line_count as usize + wells.len());
+    let u_frame = vec![[x, y - run], [x, y], [x + st.width, y], [x + st.width, y - run]];
+    if u_frame.iter().flatten().all(|v| v.is_finite()) {
+        out.push(CustomPolyline { points: u_frame, closed: false });
+    }
+    for [fx0, fx1] in flights {
+        for tread in 0..st.tread_line_count {
+            let ty = y - st.first_step_offset - (tread as f64) * st.tread_depth;
+            let seg = vec![[x + fx0, ty], [x + fx1, ty]];
+            if seg.iter().flatten().all(|v| v.is_finite()) {
+                out.push(CustomPolyline { points: seg, closed: false });
+            }
+        }
+    }
+    for [wx0, wx1] in wells {
+        let rect = vec![
+            [x + wx0, y - well_top],
+            [x + wx1, y - well_top],
+            [x + wx1, y - well_bottom],
+            [x + wx0, y - well_bottom],
+        ];
+        if rect.iter().flatten().all(|v| v.is_finite()) {
+            out.push(CustomPolyline { points: rect, closed: true });
+        }
+    }
+    out
 }
 
 /// Decode a supported T20 trailing-stream entity using a verified `payload_start`.
@@ -995,6 +1066,7 @@ pub fn decode_entity_with_stream(
             if let Some(pts) = stair_outer_outline(&st) {
                 dec.points = pts;
             }
+            dec.detail_polylines = stair_detail_polylines(&st);
             Some(dec)
         }
         "TCH_MOUNTROOF" => {
@@ -1167,6 +1239,33 @@ mod tests {
         assert!(stair_dec.points[1][0] > stair_dec.points[0][0]);
         assert!(stair_dec.points[2][1] < stair_dec.points[0][1]);
         assert!(crate::domains::tarch::outline(&stair_dec).is_some_and(|o| o.closed && o.points.len() == 4));
+        // 2-flight U-stair: 1 U-frame + 2*10 treads + 1 closed well rectangle = 22 polylines.
+        assert_eq!(stair_dec.detail_polylines.len(), 22);
+        assert_eq!(stair_dec.detail_polylines.iter().filter(|p| p.closed).count(), 1);
+        let min_y_rect = stair_dec
+            .detail_polylines
+            .iter()
+            .flat_map(|p| p.points.iter().map(|pt| pt[1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!((min_y_rect - 25908.259329031127).abs() < 1e-4, "min_y={min_y_rect}");
+
+        let (raw, s) = decode_b64(PARALLELSTAIR_B64);
+        let pstair_dec = decode_entity_with_stream(
+            "TCH_PARALLELSTAIR",
+            &raw,
+            Some(0),
+            Some((s, raw.len() as i64 * 8)),
+        )
+        .expect("parallelstair entity");
+        // 3-flight parallel stair: 1 U-frame + 3*10 treads + 2 closed well rectangles = 33 polylines.
+        assert_eq!(pstair_dec.detail_polylines.len(), 33);
+        assert_eq!(pstair_dec.detail_polylines.iter().filter(|p| p.closed).count(), 2);
+        let min_y_par = pstair_dec
+            .detail_polylines
+            .iter()
+            .flat_map(|p| p.points.iter().map(|pt| pt[1]))
+            .fold(f64::INFINITY, f64::min);
+        assert!((min_y_par - 32837.58532666).abs() < 1e-4, "min_y={min_y_par}");
 
         let (raw, s) = decode_b64(DRAWINGINDEX_B64);
         let idx_dec = decode_entity_with_stream(
