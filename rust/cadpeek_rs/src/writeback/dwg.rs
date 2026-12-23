@@ -76,6 +76,12 @@ fn verify_dictionary(
 }
 
 pub(super) fn verify(expected: &CadDocument, actual: &CadDocument) -> Result<(), CadError> {
+    if expected.header.code_page != actual.header.code_page {
+        return Err(loss(format!(
+            "DWG code page changed from {} to {}",
+            expected.header.code_page, actual.header.code_page
+        )));
+    }
     if actual.layers.iter().next().is_none_or(|l| l.name != "0") {
         return Err(loss("DWG layer 0 must be first"));
     }

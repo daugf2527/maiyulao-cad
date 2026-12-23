@@ -97,3 +97,15 @@ fn incomplete_dwg_source_blocks_reencoding_even_when_readback_would_match() {
         assert!(incomplete_source(&probe));
     }
 }
+
+#[test]
+fn dwg_rejects_changed_code_page_even_when_text_decodes_identically() {
+    let mut doc = CadDocument::new();
+    doc.header.code_page = "ANSI_936".into();
+    let mut saved = doc.clone();
+    assert!(dwg::verify(&doc, &saved).is_ok());
+    for page in ["GB2312", "ANSI_1252"] {
+        saved.header.code_page = page.into();
+        assert!(dwg::verify(&doc, &saved).is_err());
+    }
+}
