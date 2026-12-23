@@ -280,8 +280,7 @@ pub fn find_string_stream(data: &[u8], handle_offset: i64) -> Option<(i64, i64)>
     None
 }
 
-pub fn read_string_stream(data: &[u8]) -> Option<TchStringStream> {
-    let (start, end) = find_string_stream(data, data.len() as i64 * 8)?;
+pub fn read_string_stream_at(data: &[u8], start: i64, end: i64) -> Option<TchStringStream> {
     let mut entries = Vec::new();
     let mut reader = TchBitReader::new(data, start);
     while reader.position < end {
@@ -298,6 +297,11 @@ pub fn read_string_stream(data: &[u8]) -> Option<TchStringStream> {
         end_bit: end,
         entries,
     })
+}
+
+pub fn read_string_stream(data: &[u8]) -> Option<TchStringStream> {
+    let (start, end) = find_string_stream(data, data.len() as i64 * 8)?;
+    read_string_stream_at(data, start, end)
 }
 
 /// One scanned single-byte-generation (DWG 2004/AC1018-era) bitstream string,
@@ -966,7 +970,21 @@ pub fn points_from_triples(
 
 /// Decode the stable, geometry-independent part of a raw Tianzheng object payload.
 pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
-    let mut stream = read_string_stream(data);
+    decode_binary_payload_with_stream(data, None)
+}
+
+/// Same as [`decode_binary_payload`], reusing a caller's `find_string_stream` result:
+/// `None` locates the stream; `Some(Some((start, end)))` reads that exact span;
+/// `Some(None)` skips stream search because the caller already proved none exists.
+pub fn decode_binary_payload_with_stream(
+    data: &[u8],
+    precomputed_stream: Option<Option<(i64, i64)>>,
+) -> TchBinaryPayload {
+    let mut stream = match precomputed_stream {
+        None => read_string_stream(data),
+        Some(None) => None,
+        Some(Some((start, end))) => read_string_stream_at(data, start, end),
+    };
     // Pre-2007 containers (AC1018 and earlier) store the same object model with
     // single-byte strings inline in the object bitstream; there is no trailing
     // UTF-16 stream to find, so scan the payload for byte-oriented entries.

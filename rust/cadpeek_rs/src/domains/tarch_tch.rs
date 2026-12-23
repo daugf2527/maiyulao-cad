@@ -845,6 +845,54 @@ fn empty_decoded(
     }
 }
 
+/// Compute the closed 4-corner roof outline polygon following MIT ACadSharp PR #1310
+/// (`TchMountRoof.ToStandardEntities`). Returns `None` if derived dimensions are non-finite.
+pub fn mount_roof_outline(roof: &TchMountRoof) -> Option<Vec<[f64; 2]>> {
+    const TOL: f64 = 1e-6;
+    let slope_len = if roof.height - roof.wall_height >= TOL {
+        let step_tan = roof.step.tan();
+        if step_tan.is_finite() && step_tan.abs() > TOL {
+            let pitch = (2.0 * roof.height / roof.span).atan();
+            roof.edge_distance * pitch.tan() / step_tan
+        } else {
+            roof.stored_length
+        }
+    } else {
+        roof.stored_length
+    };
+    let along = roof.axial_length + 2.0 * slope_len;
+    let across = roof.span + 2.0 * roof.edge_distance;
+    if !(slope_len.is_finite() && finite_pos(along) && finite_pos(across)) {
+        return None;
+    }
+    let polar = |p: [f64; 2], ang: f64, dist: f64| [p[0] + dist * ang.cos(), p[1] + dist * ang.sin()];
+    let p0 = polar(
+        polar([roof.position[0], roof.position[1]], roof.angle + std::f64::consts::PI, slope_len),
+        roof.angle - std::f64::consts::FRAC_PI_2,
+        roof.edge_distance,
+    );
+    let p1 = polar(p0, roof.angle, along);
+    let p2 = polar(p1, roof.angle + std::f64::consts::FRAC_PI_2, across);
+    let p3 = polar(p2, roof.angle + std::f64::consts::PI, along);
+    let pts = vec![p0, p1, p2, p3];
+    pts.iter().flatten().all(|v| v.is_finite()).then_some(pts)
+}
+
+/// Outer closed bounding rectangle for a decoded T20 stair (`TchStairOutline`),
+/// bounded to prevent pathological tread counts from overflowing geometry.
+pub fn stair_outer_outline(st: &TchStairGeometry) -> Option<Vec<[f64; 2]>> {
+    if st.tread_line_count < 1 || st.tread_line_count > 512 {
+        return None;
+    }
+    let run = st.first_step_offset + (st.tread_line_count - 1) as f64 * st.tread_depth;
+    if !(finite_pos(st.width) && finite_pos(run)) {
+        return None;
+    }
+    let [x, y, _] = st.position;
+    let pts = vec![[x, y], [x + st.width, y], [x + st.width, y - run], [x, y - run]];
+    pts.iter().flatten().all(|v| v.is_finite()).then_some(pts)
+}
+
 /// Decode a supported T20 trailing-stream entity using a verified `payload_start`.
 /// `TCH_DIMENSION2` is intentionally left to `tarch::dimension2_stream_entity`,
 /// which preserves typed failure diagnostics and object-scale provenance.
@@ -853,9 +901,21 @@ pub fn decode_entity(
     raw: &[u8],
     payload_start: Option<i64>,
 ) -> Option<TarchDecodedEntity> {
-    let ps = payload_start?;
     let bits = raw.len() as i64 * 8;
-    let (stream_start, _) = find_string_stream(raw, bits)?;
+    let stream = find_string_stream(raw, bits);
+    decode_entity_with_stream(dxf_name, raw, payload_start, stream)
+}
+
+/// Same as [`decode_entity`], accepting a precomputed `find_string_stream` span so
+/// callers that fall back to `tarch_binary` never scan for the stream twice.
+pub fn decode_entity_with_stream(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: Option<i64>,
+    stream: Option<(i64, i64)>,
+) -> Option<TarchDecodedEntity> {
+    let ps = payload_start?;
+    let (stream_start, _) = stream?;
     let name = dxf_name.to_ascii_uppercase();
     match name.as_str() {
         "TCH_WALL" => {
@@ -932,6 +992,9 @@ pub fn decode_entity(
             dec.center = Some([st.position[0], st.position[1]]);
             dec.width = Some(st.width);
             dec.height = Some(st.riser);
+            if let Some(pts) = stair_outer_outline(&st) {
+                dec.points = pts;
+            }
             Some(dec)
         }
         "TCH_MOUNTROOF" => {
@@ -943,6 +1006,9 @@ pub fn decode_entity(
             dec.width = Some(roof.span);
             dec.height = Some(roof.height);
             dec.thickness = Some(roof.wall_height);
+            if let Some(pts) = mount_roof_outline(&roof) {
+                dec.points = pts;
+            }
             Some(dec)
         }
         "TCH_DRAWINGINDEX" => {
@@ -1073,5 +1139,53 @@ mod tests {
             height: 3000.0,
         };
         assert!(tch_wall_outline(&bad_wall).is_empty());
+    }
+
+    #[test]
+    fn t20_roof_stair_index_and_radius_dim_emit_outlines() {
+        let (raw, s) = decode_b64(MOUNTROOF_B64);
+        let roof_dec = decode_entity_with_stream(
+            "TCH_MOUNTROOF",
+            &raw,
+            Some(0),
+            Some((s, raw.len() as i64 * 8)),
+        )
+        .expect("mountroof entity");
+        assert_eq!(roof_dec.points.len(), 4);
+        assert!(roof_dec.points.iter().flatten().all(|v| v.is_finite()));
+        assert!(crate::domains::tarch::outline(&roof_dec).is_some_and(|o| o.closed && o.points.len() == 4));
+
+        let (raw, s) = decode_b64(RECTSTAIR_B64);
+        let stair_dec = decode_entity_with_stream(
+            "TCH_RECTSTAIR",
+            &raw,
+            Some(0),
+            Some((s, raw.len() as i64 * 8)),
+        )
+        .expect("rectstair entity");
+        assert_eq!(stair_dec.points.len(), 4);
+        assert!(stair_dec.points[1][0] > stair_dec.points[0][0]);
+        assert!(stair_dec.points[2][1] < stair_dec.points[0][1]);
+        assert!(crate::domains::tarch::outline(&stair_dec).is_some_and(|o| o.closed && o.points.len() == 4));
+
+        let (raw, s) = decode_b64(DRAWINGINDEX_B64);
+        let idx_dec = decode_entity_with_stream(
+            "TCH_DRAWINGINDEX",
+            &raw,
+            Some(0),
+            Some((s, raw.len() as i64 * 8)),
+        )
+        .expect("drawingindex entity");
+        assert!(crate::domains::tarch::outline(&idx_dec).is_some_and(|o| o.closed && o.points.len() == 32));
+
+        let (raw, s) = decode_b64(RADIUSDIM_B64);
+        let rad_dec = decode_entity_with_stream(
+            "TCH_RADIUSDIM",
+            &raw,
+            Some(0),
+            Some((s, raw.len() as i64 * 8)),
+        )
+        .expect("radiusdim entity");
+        assert!(crate::domains::tarch::outline(&rad_dec).is_some_and(|o| !o.closed && o.points.len() == 2));
     }
 }
