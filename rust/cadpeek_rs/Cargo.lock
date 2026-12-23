@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "git+https://github.com/daugf2527/acadrust.git?rev=0356dce094c1ec201e5fdaf5c2f9b0ca09e458b2#0356dce094c1ec201e5fdaf5c2f9b0ca09e458b2"
+source = "git+https://github.com/daugf2527/acadrust.git?rev=27d23d3b576ff9d17d06381ea58b720115135b79#27d23d3b576ff9d17d06381ea58b720115135b79"
 dependencies = [
  "anyhow",
  "bitflags",
