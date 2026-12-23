@@ -13,6 +13,10 @@ on:
         description: "Publish verified Python files from an existing release and build any missing Apple Silicon wheel"
         type: boolean
         default: false
+      skip_macos:
+        description: "Skip macOS builds (e.g. during hosted runner capacity outages) and publish other platforms without overwriting Tier-B installers"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -150,7 +154,7 @@ jobs:
           path: maiyulao-cad-*.zip
 
   build-macos:
-    if: ${{ !inputs.python_only }}
+    if: ${{ !inputs.python_only && !inputs.skip_macos }}
     name: Build CLI + Wheel (macos-15 / ${{ matrix.asset_target }}, macOS 11+)
     runs-on: macos-15
     strategy:
@@ -456,6 +460,7 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release
     needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
+    if: ${{ !cancelled() && !inputs.python_only && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-windows-win7.result == 'success' && needs.build-android.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && (needs.build-macos.result == 'success' || (inputs.skip_macos && needs.build-macos.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -486,12 +491,22 @@ jobs:
           cd bundle
           zip -qr "../release-artifacts/maiyulao-cad-${TAG#v}.mcpb" manifest.json icon.png server
       - name: Generate SHA256SUMS and append to release notes
+        env:
+          SKIP_MACOS: ${{ inputs.skip_macos }}
         working-directory: release-artifacts
         run: |
           LC_ALL=C sha256sum * > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          python3 ../scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "$(jq -r .version ../package.json)"
-          python3 ../scripts/ci/sync_versions.py --check --require-tag-match
+          if [ "$SKIP_MACOS" = "true" ]; then
+            echo "::notice::skip_macos=true: skipping full-target Tier-B SHA-256 sync so existing macOS installer entries remain intact."
+            {
+              printf '\n### Platform Availability Note\n\n'
+              printf 'macOS binaries (`darwin-arm64`, `darwin-x86_64`) and macOS Python wheels were temporarily skipped for this publish due to GitHub Actions hosted macOS runner capacity constraints. Existing Tier-B installer checksums (`Formula/maiyulao-cad.rb`, `install.sh`, `install.ps1`, `npm/scripts/postinstall.js`) were left untouched.\n'
+            } >> ../release-notes.md
+          else
+            python3 ../scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "$(jq -r .version ../package.json)"
+            python3 ../scripts/ci/sync_versions.py --check --require-tag-match
+          fi
           {
             printf '\n### SHA-256 Checksums\n\n```text\n'
             cat SHA256SUMS.txt
@@ -534,7 +549,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: [build-macos, build-wheels, build-sdist, publish-github-release]
-    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' }}
+    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && (needs.build-macos.result == 'success' || (inputs.skip_macos && needs.build-macos.result == 'skipped')) }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -554,7 +569,7 @@ jobs:
   publish-npm:
     name: Publish to npm
     needs: [publish-github-release]
-    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' && !inputs.skip_macos }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -648,7 +663,7 @@ jobs:
   sync-back:
     name: Sync Tier-B installers back to main
     needs: [publish-github-release]
-    if: ${{ !inputs.python_only }}
+    if: ${{ !inputs.python_only && !inputs.skip_macos }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -710,7 +725,7 @@ jobs:
   publish-mcp-registry:
     name: Publish to Official MCP Registry (after sync-back)
     needs: [publish-github-release, sync-back]
-    if: ${{ !inputs.python_only }}
+    if: ${{ !inputs.python_only && !inputs.skip_macos }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
