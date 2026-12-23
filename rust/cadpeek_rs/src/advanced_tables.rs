@@ -720,7 +720,7 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let Some(hdr_b) = b.grid.get(idx_b) else {
         return false;
     };
-    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 {
+    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 || header_label_changes_column(hdr_a, hdr_b) {
         return false;
     }
 
@@ -756,15 +756,31 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     v_aligned && y_disjoint && y_gap <= max_h * 1.5
 }
 
+fn normalize_header_cell(cell: &str) -> String {
+    cell.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Whether a label shared by both header rows sits in different columns, as in
+/// `ID | Qty | Length` next to `ID | Length | Qty`. Stitching keeps one header and appends
+/// rows by position, so such tables must stay separate.
+fn header_label_changes_column(r1: &[String], r2: &[String]) -> bool {
+    let normalize = |row: &[String]| row.iter().map(|c| normalize_header_cell(c)).collect::<Vec<_>>();
+    let (c1, c2) = (normalize(r1), normalize(r2));
+    c1.iter().enumerate().any(|(i, label)| {
+        !label.is_empty()
+            && c2.get(i) != Some(label)
+            && c2.iter().enumerate().any(|(j, other)| other == label && c1.get(j) != Some(label))
+    })
+}
+
 fn header_jaccard_similarity(r1: &[String], r2: &[String]) -> f64 {
     let tokenize = |row: &[String]| -> HashSet<String> {
         let mut set = HashSet::new();
         for cell in row {
-            let norm: String = cell
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
+            let norm = normalize_header_cell(cell);
             if norm.is_empty() {
                 continue;
             }
@@ -3341,6 +3357,34 @@ mod tests {
         assert_eq!(stitched[0].row_count, 4);
         assert_eq!(stitched[0].grid[2], vec!["1", "Steel", "10"]);
         assert_eq!(stitched[0].grid[3], vec!["2", "Bolt", "40"]);
+    }
+
+    #[test]
+    fn test_stitch_keeps_tables_with_reordered_columns_apart() {
+        let chunk = |x0: f64, rows: Vec<Vec<&str>>| {
+            make_grid_table([x0, 0.0, x0 + 100.0, 200.0], rows, Some("Bar Schedule"))
+        };
+        let left = || chunk(0.0, vec![vec!["ID", "Qty", "Length"], vec!["A", "1", "2500"]]);
+
+        // Same labels, other order: B would read as quantity 3000 and length 2.
+        let swapped = chunk(120.0, vec![vec!["ID", "Length", "Qty"], vec!["B", "3000", "2"]]);
+        assert!(stitch_split_tables_rs(&[left(), swapped], &[]).is_empty());
+
+        // An extra leading column shifts every shared label by one.
+        let shifted = chunk(
+            120.0,
+            vec![vec!["No", "ID", "Qty", "Length"], vec!["7", "B", "2", "3000"]],
+        );
+        assert!(stitch_split_tables_rs(&[left(), shifted], &[]).is_empty());
+
+        // Case, spacing and an extra trailing column keep the shared labels in place.
+        let trailing = chunk(
+            120.0,
+            vec![vec!["id", "QTY", " Length ", "Note"], vec!["B", "2", "3000", "cut"]],
+        );
+        let stitched = stitch_split_tables_rs(&[left(), trailing], &[]);
+        assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].grid[2], vec!["B", "2", "3000", "cut"]);
     }
 
     #[test]
