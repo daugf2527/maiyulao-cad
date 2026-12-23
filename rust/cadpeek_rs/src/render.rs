@@ -564,6 +564,9 @@ fn cjk_face_index_for_path(path: &str) -> u32 {
     }
 }
 
+/// Largest font file that is read into memory.
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone)]
 struct FontSource {
     path: String,
@@ -572,9 +575,12 @@ struct FontSource {
 }
 
 impl FontSource {
+    /// `None` for a file that [`Self::read`] would reject, so that selection moves on to the
+    /// next candidate instead of ending with no font at all.
     fn file(path: String) -> Option<Self> {
         let metadata = fs::metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() == 0 || fs::File::open(&path).is_err() {
+        let size_ok = (1..=MAX_FONT_FILE_BYTES).contains(&metadata.len());
+        if !metadata.is_file() || !size_ok || fs::File::open(&path).is_err() {
             return None;
         }
         let index = cjk_face_index_for_path(&path);
@@ -582,7 +588,6 @@ impl FontSource {
     }
 
     fn read(&self) -> Option<Vec<u8>> {
-        const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
         if let Some(data) = self.embedded {
             return Some(data.to_vec());
         }
@@ -4612,6 +4617,30 @@ mod tests {
 
         let hinted = write_font(&roots[0].join("arphic/ukai.ttc"), &minimal_font('中'));
         assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
+    }
+
+    #[test]
+    fn a_font_over_the_size_limit_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let resize = |path: &str, len| {
+            fs::File::options().write(true).open(path).unwrap().set_len(len).unwrap();
+        };
+        // The name puts it first, as for the 120 MB collection Source Han Sans ships.
+        let large = write_font(&dir.path().join("SourceHanSans.ttc"), &minimal_font('中'));
+        let usable = write_font(&dir.path().join("other.ttf"), &minimal_font('中'));
+        let roots = [dir.path().to_path_buf()];
+        resize(&large, MAX_FONT_FILE_BYTES + 1);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(usable.as_str()));
+
+        // Asked for by name: report it and draw with the default font.
+        if let Some((_, default)) = load_font_with_source(None) {
+            let (loaded, warning) = load_font_with_source_checked(Some(&large));
+            assert_eq!(loaded.map(|(_, source)| source), Some(default));
+            assert_eq!(warning, Some(format!("font_unavailable({large})")));
+        }
+
+        resize(&large, MAX_FONT_FILE_BYTES);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(large.as_str()));
     }
 
     #[test]
