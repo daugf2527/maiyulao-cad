@@ -46,6 +46,33 @@ fn resolve_text_style_name(doc: &CadDocument, requested: Option<&str>) -> Result
     }
 }
 
+fn resolve_default_mleader_style_handle(doc: &CadDocument) -> Option<Handle> {
+    let acadrust::objects::ObjectType::Dictionary(root) =
+        doc.objects.get(&doc.header.named_objects_dict_handle)?
+    else {
+        return None;
+    };
+    let styles_handle = root.get("ACAD_MLEADERSTYLE")?;
+    let acadrust::objects::ObjectType::Dictionary(styles) = doc.objects.get(&styles_handle)? else {
+        return None;
+    };
+    styles
+        .get(&doc.header.current_mleader_style_name)
+        .or_else(|| styles.get("Standard"))
+        .filter(|h| !h.is_null())
+}
+
+fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
+    doc.text_styles
+        .get("Standard")
+        .map(|s| s.handle)
+        .filter(|h| !h.is_null())
+        .or_else(|| {
+            (!doc.header.current_text_style_handle.is_null())
+                .then_some(doc.header.current_text_style_handle)
+        })
+}
+
 fn build_table_entity(
     at: Point,
     cells: Vec<Vec<String>>,
@@ -477,6 +504,10 @@ pub(super) fn add_item(
                 builder = builder.leader_line(vec![point(tip), point(at)])
             }
             let mut ml = builder.build();
+            let text_style_handle = resolve_default_text_style_handle(doc);
+            ml.style_handle = resolve_default_mleader_style_handle(doc);
+            ml.text_style_handle = text_style_handle;
+            ml.context.text_style_handle = text_style_handle;
             ml.context.content_base_point = point(at);
             ml.context.leader_roots[0].connection_point = point(at);
             ml.context.leader_roots[0].landing_distance = 0.;

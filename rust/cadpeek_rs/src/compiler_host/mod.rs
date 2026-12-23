@@ -1804,6 +1804,28 @@ return { saved, editedOk: edited.executed };
         assert_eq!(out["ok"], json!(true));
         assert_eq!(out["result"]["saved"]["readback_verified"], json!(true));
         assert_eq!(out["result"]["editedOk"], json!(true));
+        let loaded = crate::doc_loader::load_cad_doc(&dir.join("pr2.dxf"))
+            .unwrap_or_else(|e| panic!("load pr2.dxf: {e}"));
+        let ml = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::MultiLeader(ml) => Some(ml),
+                _ => None,
+            })
+            .expect("multileader missing from pr2.dxf");
+        assert!(
+            ml.style_handle.is_some_and(|h| !h.is_null()),
+            "multileader style_handle must reference ACAD_MLEADERSTYLE"
+        );
+        assert!(
+            ml.text_style_handle.is_some_and(|h| !h.is_null()),
+            "multileader text_style_handle must reference Standard text style"
+        );
+        assert!(
+            ml.context.text_style_handle.is_some_and(|h| !h.is_null()),
+            "multileader context.text_style_handle must reference Standard text style"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
