@@ -1,5 +1,26 @@
 # Create an editable 2D drawing
 
+## Default Mode: Embedded JS/TS (`cad_eval` / `maiyulao-cad eval`)
+
+Starting from `v12.0.0`, the default MCP profile (`compiler`) exposes a single in-process JS/TS compiler tool: **`cad_eval`**. The same runtime is available on the CLI via `maiyulao-cad eval`.
+
+```sh
+maiyulao-cad eval --code 'return cad.dts();'
+maiyulao-cad eval --file examples/apartment.js --json
+maiyulao-cad eval --file examples/flange-sketch-ir.js --json
+```
+
+Pass the same script body to MCP `cad_eval` as `{"code": "..."}`. Use:
+
+- `new cad.Drawing({ units: "mm" })` for fluent parametric creation (plus `.raw(entitySpec)` for writer entity types not yet wrapped as methods, such as `ellipse`, `spline`, `hatch`, `leader`, `multileader`, `table`, `wipeout`, and `attdef`).
+- `cad.create(fullSpec, out)` when you want to pass the full declarative JSON schema directly from JS (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations`).
+- `cad.open(path)` + `.beginEdit().move(...).protect(...).commit(out)` for safe transactional edits.
+- `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs with rollback assertions.
+
+## Compatibility Mode: Declarative JSON (`annotate --create` / legacy `cad_annotate`)
+
+The `.json` samples in this directory remain supported for CLI `annotate --create`, Python helpers, legacy MCP JSON profiles (`maiyulao-cad mcp --profile core`), and regression fixtures.
+
 Run these commands from the extracted CLI archive or the repository root with a build that lists `--create` in `maiyulao-cad schema annotate`.
 
 ```sh

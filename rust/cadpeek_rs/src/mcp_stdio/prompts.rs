@@ -1,10 +1,11 @@
-//! MCP prompts: six workflow guides that say which core tools to call with which arguments.
+//! MCP prompts: six workflow guides for the default `compiler` profile (`cad_eval`).
 //!
 //! `prompts/get` only renders text. It runs no tool, reads no file and is answered on the
 //! reader thread without entering the worker queue. A step may end with one example call;
-//! the prompt arguments go into its JSON template as string values before the template is
-//! serialized, so quotes and backslashes in paths stay escaped. doctor is a command-line
-//! check, not an MCP tool, so it only appears as a shell command.
+//! prompt arguments are embedded as JSON string literals inside the `cad_eval` code template
+//! (or replaced directly when the whole field equals `"<name>"`), so quotes, backslashes,
+//! and special characters in paths stay safely escaped. doctor is a command-line check, not
+//! an MCP tool, so it only appears as a shell command.
 use serde_json::{json, Map, Value};
 
 /// Longest prompt argument value accepted, in bytes. A value is rendered into several example
@@ -19,7 +20,8 @@ struct Arg {
 }
 
 /// A numbered step and its optional example call: a tool name and a JSON object template in
-/// which a `"<name>"` value stands for the prompt argument `name`.
+/// which `"<name>"` stands for the prompt argument `name` (either as a whole field value or
+/// as a quoted literal inside a `code` string).
 struct Step {
     text: &'static str,
     call: Option<(&'static str, &'static str)>,
@@ -46,24 +48,27 @@ const PROMPTS: [Prompt; 6] = [
         steps: &[
             Step {
                 text: "Get a compact overview first.",
-                call: Some(("cad_inspect", r#"{"file":"<file>","budget_tokens":4000}"#)),
-            },
-            Step {
-                text: "Use retrieval_hints from the overview to fetch exact items in a region instead of re-reading everything.",
                 call: Some((
-                    "cad_query",
-                    r#"{"file":"<file>","types":"ANY_TEXT","bbox":"<xmin,ymin,xmax,ymax>","limit":200}"#,
+                    "cad_eval",
+                    r#"{"code":"const doc = cad.open(\"<file>\"); return doc.summary();"}"#,
                 )),
             },
             Step {
-                text: "Only if you must see geometry, render that region to a new image file.",
+                text: "Filter exact entities or text in Rust instead of dumping the whole drawing.",
                 call: Some((
-                    "cad_render",
-                    r#"{"file":"<file>","out":"<new image path>.png","bbox":"<xmin,ymin,xmax,ymax>"}"#,
+                    "cad_eval",
+                    r#"{"code":"const doc = cad.open(\"<file>\"); return doc.entities({ type: \"ANY_TEXT\", limit: 200 });"}"#,
                 )),
             },
             Step {
-                text: "Before trusting counts or text, read degraded_hints in every result.",
+                text: "Only if you must see geometry, render a bounded region to a new image file.",
+                call: Some((
+                    "cad_eval",
+                    r#"{"code":"return cad.render(\"<file>\", \"preview.png\", { max_px: 1200, max_kb: 100 });"}"#,
+                )),
+            },
+            Step {
+                text: "Before trusting counts or text, read degraded_hints and hiddenLayers() in every result.",
                 call: None,
             },
         ],
@@ -79,21 +84,18 @@ const PROMPTS: [Prompt; 6] = [
         steps: &[
             Step {
                 text: "Audit the whole project. This call is read-only.",
-                call: Some(("cad_audit", r#"{"file":"<path>"}"#)),
-            },
-            Step {
-                text: "For each finding, open the drawing it names and fetch the cited items.",
                 call: Some((
-                    "cad_query",
-                    r#"{"file":"<drawing named in the finding>","text":"<label from the finding>","limit":50}"#,
+                    "cad_eval",
+                    r#"{"code":"return cad.audit(\"<path>\");"}"#,
                 )),
             },
             Step {
-                text: "If an item has a source_ref, render only that item.",
-                call: Some((
-                    "cad_render",
-                    r#"{"file":"<drawing>","source":"<source_ref>","out":"<new image path>.png"}"#,
-                )),
+                text: "For each finding, open the drawing it names via cad.open(drawing) and fetch the cited items, e.g. doc.texts({ include_hidden: true }).slice(0, 50).",
+                call: None,
+            },
+            Step {
+                text: "If an item has a source_ref, render only that item via cad.render(drawing, 'item.png', { source: sourceRef }).",
+                call: None,
             },
             Step {
                 text: "Report each finding with the evidence you checked, and list the findings you could not confirm.",
@@ -118,14 +120,17 @@ const PROMPTS: [Prompt; 6] = [
         ],
         steps: &[
             Step {
-                text: "Find the entities to change and note doc_id (query also reports it as snapshot_version).",
-                call: Some(("cad_query", r#"{"file":"<file>","instances":true,"layout":"Model"}"#)),
+                text: "Find the target entities and inspect their handles and snapshot version.",
+                call: Some((
+                    "cad_eval",
+                    r#"{"code":"const doc = cad.open(\"<file>\", { layout: \"Model\", auto_rotate: false }); return { snapshot: doc.snapshotVersion(), inserts: doc.inserts() };"}"#,
+                )),
             },
             Step {
-                text: "Write the edit to a new file. The source drawing is never modified.",
+                text: "Write the edit to a new file using beginEdit() and protect(). The source drawing is never modified.",
                 call: Some((
-                    "cad_annotate",
-                    r#"{"file":"<file>","edit":{"snapshot_version":"<snapshot_version from step 1>","operations":[]},"out":"<new path with the same extension>"}"#,
+                    "cad_eval",
+                    r#"{"code":"const doc = cad.open(\"<file>\", { layout: \"Model\", auto_rotate: false }); return doc.beginEdit().protect({ layers: [\"WALL\"] }).commit(\"edited.dwg\");"}"#,
                 )),
             },
             Step {
@@ -134,7 +139,10 @@ const PROMPTS: [Prompt; 6] = [
             },
             Step {
                 text: "Compare the source with the new file and confirm that only the intended entities changed.",
-                call: Some(("cad_diff", r#"{"file_a":"<file>","file_b":"<new path from step 2>"}"#)),
+                call: Some((
+                    "cad_eval",
+                    r#"{"code":"return cad.diff(\"<file>\", \"edited.dwg\");"}"#,
+                )),
             },
         ],
     },
@@ -151,12 +159,18 @@ const PROMPTS: [Prompt; 6] = [
         ],
         steps: &[
             Step {
-                text: r#"Measure areas (the default); to measure lengths or count blocks instead, add "only":"lengths" or "only":"blocks"."#,
-                call: Some(("cad_measure", r#"{"file":"<file>","layout":"<layout>"}"#)),
+                text: "Measure areas (the default); pass { only: 'lengths' } or { only: 'blocks' } for lengths or block counts.",
+                call: Some((
+                    "cad_eval",
+                    r#"{"code":"return cad.measure(\"<file>\", { layout: \"<layout>\" });"}"#,
+                )),
             },
             Step {
                 text: "Cross-check against the audit of the same layout.",
-                call: Some(("cad_audit", r#"{"file":"<file>","layout":"<layout>"}"#)),
+                call: Some((
+                    "cad_eval",
+                    r#"{"code":"return cad.audit(\"<file>\", { layout: \"<layout>\" });"}"#,
+                )),
             },
             Step {
                 text: "Report units and degraded_hints, and mark key quantities that need independent confirmation.",
@@ -172,12 +186,12 @@ const PROMPTS: [Prompt; 6] = [
             Step {
                 text: "Read degraded_reasons and degraded_hints.",
                 call: Some((
-                    "cad_inspect",
-                    r#"{"file":"<file>","fields":"degraded_reasons,degraded_hints"}"#,
+                    "cad_eval",
+                    r#"{"code":"return cad.inspect(\"<file>\", { fields: \"degraded_reasons,degraded_hints\" });"}"#,
                 )),
             },
             Step {
-                text: "For each hint with a non-null suggested_call, run exactly that call.",
+                text: "For each hint with a non-null suggested_call, run that equivalent call via cad_eval.",
                 call: None,
             },
             Step {
@@ -196,8 +210,8 @@ const PROMPTS: [Prompt; 6] = [
         args: &[],
         steps: &[
             Step {
-                text: "List tools; the seven core tools should be present.",
-                call: None,
+                text: "List tools; the default compiler profile exposes cad_eval. Confirm the runtime and inspect the TypeScript API.",
+                call: Some(("cad_eval", r#"{"code":"return { hasDts: cad.dts().length > 0 };"}"#)),
             },
             Step {
                 text: "In a terminal run maiyulao-cad doctor --json (doctor is a command-line check, not an MCP tool) and read version, runtime and cjk_font_detected.",
@@ -288,15 +302,56 @@ fn render(prompt: &Prompt, values: &[(&str, &str)]) -> String {
     lines.join("\n")
 }
 
+/// Escape an argument as a quoted JS/JSON string literal (including surrounding quotes).
+fn js_string_literal(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// Substitute `"<name>"` inside a `cad_eval` code snippet in a single left-to-right pass so
+/// one substituted argument value can never be re-scanned as another placeholder. When an
+/// optional argument is omitted, drop an enclosing `, { <name>: "<name>" }` object literal.
+fn fill_code_string(code: &str, args: &[Arg], values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while !rest.is_empty() {
+        let matched = args.iter().find_map(|arg| {
+            let quoted = format!("\"<{}>\"", arg.name);
+            let opt_obj = format!(", {{ {}: {quoted} }}", arg.name);
+            let given = values.iter().find(|(name, _)| *name == arg.name).map(|(_, v)| *v);
+            if given.is_none() && rest.starts_with(&opt_obj) {
+                return Some((opt_obj.len(), String::new()));
+            }
+            if rest.starts_with(&quoted) {
+                let replacement = given.map_or_else(|| "undefined".to_owned(), js_string_literal);
+                return Some((quoted.len(), replacement));
+            }
+            None
+        });
+        if let Some((len, replacement)) = matched {
+            out.push_str(&replacement);
+            rest = &rest[len..];
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// The example call as compact JSON: a value that is exactly `"<name>"` for a declared
-/// argument becomes that argument as a JSON string, or its key is dropped when the optional
-/// argument was not given. Other `<...>` values stay for the agent to fill in from earlier
-/// results.
+/// argument becomes that argument as a JSON string (or dropped if optional and missing), and
+/// quoted `"<name>"` literals inside `code` are escaped via `js_string_literal`.
 fn fill(template: &str, args: &[Arg], values: &[(&str, &str)]) -> String {
     let Ok(mut call) = serde_json::from_str::<Map<String, Value>>(template) else {
         // Not reached: the unit tests parse every template as a JSON object.
         return template.to_owned();
     };
+    if let Some(Value::String(code)) = call.get("code").cloned() {
+        call.insert(
+            "code".to_owned(),
+            Value::String(fill_code_string(&code, args, values)),
+        );
+    }
     for arg in args {
         let placeholder = Value::String(format!("<{}>", arg.name));
         let keys: Vec<String> = call
@@ -406,32 +461,46 @@ mod tests {
     fn get_substitutes_arguments_as_json_strings() {
         let file = r#"a"b.dwg"#;
         let text = rendered(json!({"name": "read-drawing", "arguments": {"file": file}}));
-        assert!(text.contains(r#""file":"a\"b.dwg""#), "{text}");
         let calls = example_calls(&text);
         assert_eq!(calls.len(), 3, "{text}");
+        let expected_js_lit = js_string_literal(file);
         for (tool, raw) in calls {
+            assert_eq!(tool, "cad_eval");
             let call: Value =
                 serde_json::from_str(raw).unwrap_or_else(|e| panic!("{tool}: {e}: {raw}"));
-            assert_eq!(call.get("file"), Some(&json!(file)), "{tool}");
+            let code = call.get("code").and_then(Value::as_str).expect("code string");
+            assert!(code.contains(&expected_js_lit), "{code}");
         }
 
-        // In every prompt, each call parses and no declared argument is left as a placeholder.
+        // In every prompt, each call parses, uses cad_eval, and leaves no declared placeholder.
         for prompt in &PROMPTS {
             let text = rendered(all_arguments(prompt, file));
             for (tool, raw) in example_calls(&text) {
+                assert_eq!(tool, "cad_eval");
                 let call: Map<String, Value> =
                     serde_json::from_str(raw).unwrap_or_else(|e| panic!("{tool}: {e}: {raw}"));
+                let code = call.get("code").and_then(Value::as_str).expect("code string");
                 for arg in prompt.args {
-                    let placeholder = json!(format!("<{}>", arg.name));
+                    let placeholder = format!("<{}>", arg.name);
                     assert!(
-                        call.values().all(|value| *value != placeholder),
-                        "{}: {tool} keeps <{}>",
-                        prompt.name,
-                        arg.name
+                        !code.contains(&placeholder),
+                        "{}: {tool} keeps {placeholder}",
+                        prompt.name
                     );
                 }
             }
         }
+
+        // Single-pass safety: a file path containing another argument's placeholder stays intact.
+        let tricky = r#"dir\"<layout>".dwg"#;
+        let text = rendered(json!({"name": "measure-quantities", "arguments": {"file": tricky}}));
+        let calls = example_calls(&text);
+        let first: Value = serde_json::from_str(calls[0].1).unwrap();
+        let code = first["code"].as_str().unwrap();
+        assert_eq!(
+            code,
+            format!(r#"return cad.measure({});"#, js_string_literal(tricky))
+        );
     }
 
     #[test]
@@ -448,14 +517,40 @@ mod tests {
                 .map(|(tool, _)| tool.to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(tools(&without), ["cad_measure", "cad_audit"]);
-        assert_eq!(tools(&with), ["cad_measure", "cad_audit"]);
-        for (tool, raw) in example_calls(&without) {
-            assert_eq!(raw, r#"{"file":"a.dwg"}"#, "{tool}");
-        }
-        for (tool, raw) in example_calls(&with) {
-            assert_eq!(raw, r#"{"file":"a.dwg","layout":"A1"}"#, "{tool}");
-        }
+        assert_eq!(tools(&without), ["cad_eval", "cad_eval"]);
+        assert_eq!(tools(&with), ["cad_eval", "cad_eval"]);
+        let without_calls: Vec<String> = example_calls(&without)
+            .into_iter()
+            .map(|(_, raw)| {
+                serde_json::from_str::<Value>(raw).unwrap()["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            without_calls,
+            [
+                r#"return cad.measure("a.dwg");"#,
+                r#"return cad.audit("a.dwg");"#,
+            ]
+        );
+        let with_calls: Vec<String> = example_calls(&with)
+            .into_iter()
+            .map(|(_, raw)| {
+                serde_json::from_str::<Value>(raw).unwrap()["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            with_calls,
+            [
+                r#"return cad.measure("a.dwg", { layout: "A1" });"#,
+                r#"return cad.audit("a.dwg", { layout: "A1" });"#,
+            ]
+        );
     }
 
     #[test]
@@ -502,9 +597,6 @@ mod tests {
 
     #[test]
     fn oversized_name_and_arguments_are_bounded() {
-        // An unknown prompt name was echoed in full and an argument was rendered in full
-        // (three example calls, escaped twice), so one huge request produced a reply larger
-        // than the reader's control queue accepts.
         let name = "n".repeat(1 << 20);
         let error = prompts_get(Some(&json!({"name": name}))).unwrap_err();
         assert!(error.starts_with("Unknown prompt: nnn"), "{error:.40}");
@@ -558,7 +650,7 @@ mod tests {
             [
                 "Make a small edit in a new copy of a drawing and verify it.",
                 "Goal: Move the red circle 10 units right",
-                r#"1. Find the entities to change and note doc_id (query also reports it as snapshot_version). Call cad_query with {"file":"a.dwg","instances":true,"layout":"Model"}"#,
+                r#"1. Find the target entities and inspect their handles and snapshot version. Call cad_eval with {"code":"const doc = cad.open(\"a.dwg\", { layout: \"Model\", auto_rotate: false }); return { snapshot: doc.snapshotVersion(), inserts: doc.inserts() };"}"#,
             ]
         );
         for (number, line) in (2..).zip(&lines[3..]) {
@@ -570,7 +662,7 @@ mod tests {
     fn call_templates_are_json_objects() {
         for prompt in &PROMPTS {
             for (tool, template) in prompt.steps.iter().filter_map(|step| step.call) {
-                assert!(tool.starts_with("cad_"), "{}: {tool}", prompt.name);
+                assert_eq!(tool, "cad_eval", "{}: {tool}", prompt.name);
                 assert!(
                     serde_json::from_str::<Map<String, Value>>(template).is_ok(),
                     "{}: the {tool} template is not a JSON object",
