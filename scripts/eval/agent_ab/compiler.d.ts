@@ -412,6 +412,7 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
+  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
