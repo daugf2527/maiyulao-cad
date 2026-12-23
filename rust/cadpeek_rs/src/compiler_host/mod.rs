@@ -14,6 +14,7 @@ mod pdf_import;
 mod sketch_dm;
 mod sketch_solver;
 
+use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
@@ -1223,7 +1224,7 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("count_only"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let group_by = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
+    let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
     let offset = opts
         .and_then(|o| o.get("offset"))
         .and_then(Value::as_u64)
@@ -1234,11 +1235,29 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(200);
+    let group_hint = raw_group.and_then(canonical_query_group);
+    let instances = crate::scene_ir::instance_mode(&etypes, instances, group_hint)?;
+    let group_by = QueryFlagSpec {
+        has_source: false,
+        has_text: text.is_some(),
+        has_like_bbox: false,
+        has_instances: instances,
+        include_blocks: false,
+        has_block: block.is_some(),
+        count_only,
+        group_by: raw_group,
+        offset,
+        is_dir: false,
+        has_spatial_filter: bbox.is_some(),
+        has_layer_filter: !layers.is_empty(),
+        has_type_filter: !etypes.is_empty(),
+    }
+    .validate()?;
 
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
         layers: &layers,
-        etypes: &etypes,
+        etypes: if instances { &[] } else { &etypes },
         block_name: block,
         text_filter: text.map(|p| (p, regex)),
         include_occluded,
