@@ -6,7 +6,8 @@ use super::{
 use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, Layer, Vector2};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
+pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
+    d.entities.iter_mut().for_each(super::field_aliases::normalize);
     let mut doc = CadDocument::with_version(DxfVersion::AC1027);
     doc.header.insertion_units = match d.units.as_str() {
         "mm" => 4,

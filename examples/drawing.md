@@ -41,6 +41,10 @@ and do not change this tool's render preview. You can also add a point in an
 edit operation with `{"op":"add","type":"point","at":[12.5,-3.25]}`, which
 keeps the existing drawing's point display settings.
 
+`start`/`end` are accepted for `from`/`to` in `line`, `rect` and `dimension`, and
+`text` for `value` in `text`, `mtext` and `multileader`. The same aliases work in
+`add` and `set` edit operations. Use one spelling per field; giving both is an error.
+
 ## MCP and Python
 
 Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.

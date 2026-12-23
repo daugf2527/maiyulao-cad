@@ -72,6 +72,7 @@ pub(super) struct Block {
     pub(super) name: String,
     #[serde(default)]
     pub(super) base_point: Option<Point>,
+    #[serde(deserialize_with = "super::field_aliases::items")]
     pub(super) entities: Vec<Item>,
 }
 
