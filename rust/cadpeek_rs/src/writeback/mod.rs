@@ -1,6 +1,7 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
 mod conservation;
+mod dwg;
 #[cfg(test)]
 mod dwg_tests;
 mod fidelity;
@@ -8,7 +9,7 @@ mod preflight;
 pub(crate) mod references;
 
 pub(crate) use conservation::{
-    same_attributes, same_common, same_entity_geometry, same_review, same_spline_shape,
+    same_attributes, same_block_identity, same_common, same_entity_geometry, same_review, same_spline_shape,
 };
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,
@@ -271,7 +272,12 @@ impl<'a> WritebackTransaction<'a> {
             },
             allowed_invalid,
             encode_budget,
-            verify,
+            |read| {
+                if is_dwg && doc.dwg_source_version == Some(doc.version) {
+                    dwg::verify(doc, read)?;
+                }
+                verify(read)
+            },
         )
     }
 
@@ -425,12 +431,41 @@ struct StagePolicy<'a> {
     encode_budget: Option<crate::memory_budget::Reservation<'a>>,
 }
 
-fn stage_drawing_inner(
+/// Only the immutable cad.open handle may publish an unchanged source snapshot.
+pub(crate) fn publish_dwg_snapshot(
+    source: &Path,
     target: &Path,
-    policy: StagePolicy<'_>,
+    version: crate::cache_version::FileVersion,
+    size: u64,
+) -> Result<String, crate::CadError> {
+    use std::io::{Read, Write};
+    let mut tx = WritebackTransaction::new(target, true, PublishMode::CreateNew)
+        .with_source(source, Some(version));
+    tx.verify_source_invariant()?;
+    let io_error = |e: std::io::Error| crate::CadError::runtime(format!("DWG snapshot: {e}"));
+    let tmp = stage_bytes(target, true, |writer| {
+        let mut input = fs::File::open(source).map_err(io_error)?.take(size.saturating_add(1));
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            crate::cache_version::check_cancelled_typed()?;
+            let n = input.read(&mut buf).map_err(io_error)?;
+            if n == 0 { break; }
+            writer.write_all(&buf[..n]).map_err(io_error)?;
+        }
+        Ok(())
+    })?;
+    if !version.same_content(crate::cache_version::FileVersion::read(tmp.path(), None)?) {
+        return Err(crate::CadError::input_changed("DWG snapshot differs from opened file"));
+    }
+    tx.staged = Some(tmp.into_temp_path());
+    tx.commit(|| Ok(()))
+}
+
+fn stage_bytes(
+    target: &Path,
+    is_dwg: bool,
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
-    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
-) -> Result<tempfile::TempPath, crate::CadError> {
+) -> Result<tempfile::NamedTempFile, crate::CadError> {
     use crate::cache_version::check_cancelled;
     use std::io::Write;
     let parent = target
@@ -442,7 +477,7 @@ fn stage_drawing_inner(
     check_cancelled()?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".cad-review-")
-        .suffix(if policy.is_dwg { ".dwg" } else { ".dxf" })
+        .suffix(if is_dwg { ".dwg" } else { ".dxf" })
         .tempfile_in(parent)
         .map_err(|e| crate::CadError::runtime(format!("Annotation temporary file: {e}")))?;
     {
@@ -456,6 +491,17 @@ fn stage_drawing_inner(
     tmp.as_file()
         .sync_all()
         .map_err(|e| crate::CadError::runtime(format!("Annotation sync: {e}")))?;
+    Ok(tmp)
+}
+
+fn stage_drawing_inner(
+    target: &Path,
+    policy: StagePolicy<'_>,
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+) -> Result<tempfile::TempPath, crate::CadError> {
+    use crate::cache_version::check_cancelled;
+    let tmp = stage_bytes(target, policy.is_dwg, write)?;
     // Release the transient encoder reservation before parsing the staged file back into memory.
     drop(policy.encode_budget);
     let path = tmp.into_temp_path();

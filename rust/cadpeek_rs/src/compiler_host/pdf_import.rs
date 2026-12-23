@@ -1,5 +1,5 @@
 //! Host bridge for explicit vector-PDF materialization (`cad.importPdf` & `doc.saveAs`).
-//! All writes flow through `writeback::publish_document_checked` + `drawing::validation::verify`.
+//! Re-encodes use drawing validation. Immutable DWG copies use full content verification.
 
 use std::path::Path;
 
@@ -203,11 +203,12 @@ pub(super) fn import_pdf_in_process(
 }
 
 pub(super) fn save_doc_as_in_process(
-    cached: &crate::doc_loader::CachedCadDoc,
-    src_path: &Path,
+    opened: &super::doc_handle::OpenDocHandle,
     out_path: &Path,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let cached = &opened.cached;
+    let src_path = &opened.path;
     let out_str = out_path.to_string_lossy();
     let (target, format) = crate::drawing::new_target(&out_str)?;
     let is_pdf = src_path
@@ -228,6 +229,23 @@ pub(super) fn save_doc_as_in_process(
         ));
     }
 
+    let doc = &cached.doc;
+    if format == "dwg"
+        && src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"))
+        && doc.dwg_source_version == Some(doc.version)
+        && opts.is_none_or(Map::is_empty)
+    {
+        crate::writeback::publish_dwg_snapshot(
+            src_path, target, opened.version, cached.probe.file_size_bytes,
+        ).map_err(String::from)?;
+        return Ok(json!({
+            "ok": true, "out_path": out_str, "format": format,
+            "version": format!("{:?}", doc.version),
+            "insertion_units": doc.header.insertion_units,
+            "entity_count": doc.entities().count(),
+            "write_mode": "byte_copy",
+        }));
+    }
     let mut doc: CadDocument = (*cached.doc).clone();
     if is_pdf {
         doc.version = DxfVersion::AC1027;
@@ -237,7 +255,7 @@ pub(super) fn save_doc_as_in_process(
         target,
         is_dwg,
         PublishMode::CreateNew,
-        None,
+        Some(crate::writeback::SourceGuard { path: src_path, version: Some(opened.version) }),
         &doc,
         |read| crate::drawing::validation::verify(&doc, read),
     )?;
@@ -245,6 +263,7 @@ pub(super) fn save_doc_as_in_process(
         "ok": true,
         "out_path": out_str,
         "format": format,
+        "write_mode": "reencode",
         "version": format!("{:?}", doc.version),
         "insertion_units": doc.header.insertion_units,
         "entity_count": doc.entities().count(),

@@ -493,7 +493,7 @@ impl OpenDocHandle {
                     .ok_or_else(|| "InvalidArgs: saveAs(outPath, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
                 let s_opts = args.get(1).and_then(Value::as_object);
-                super::pdf_import::save_doc_as_in_process(&self.cached, &self.path, &out_path, s_opts)
+                super::pdf_import::save_doc_as_in_process(self, &out_path, s_opts)
             }
             "note" => {
                 let out_raw = args

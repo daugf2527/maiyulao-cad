@@ -230,7 +230,7 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.tag == b.tag
         && a.value == b.value
         && a.flags == b.flags
-        && a.text_style == b.text_style
+        && a.text_style.eq_ignore_ascii_case(&b.text_style)
         && a.text_generation_flags == b.text_generation_flags
         && a.horizontal_alignment == b.horizontal_alignment
         && a.vertical_alignment == b.vertical_alignment
@@ -546,6 +546,56 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
     }
 }
 
+/// AutoCAD may reassign the numeric suffix of a flagged anonymous block.
+/// Matching only a prefix would also admit named records and layout blocks.
+pub(crate) fn same_block_identity(
+    before: &CadDocument,
+    after: &CadDocument,
+    a: &acadrust::tables::BlockRecord,
+    b: &acadrust::tables::BlockRecord,
+) -> bool {
+    fn family(name: &str) -> Option<u8> {
+        match name.as_bytes() {
+            [b'*', kind, digits @ ..] if kind.is_ascii_alphabetic()
+                && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => Some(*kind),
+            _ => None,
+        }
+    }
+    if a.handle != b.handle || a.flags.anonymous != b.flags.anonymous {
+        return false;
+    }
+    if a.name == b.name {
+        return true;
+    }
+    a.flags.anonymous && !a.handle.is_null()
+        && family(&a.name).is_some_and(|k| family(&b.name) == Some(k))
+        && a.entity_handles == b.entity_handles
+        && near(a.base_point, b.base_point)
+        && before.dynamic_block_definition(a.handle) == after.dynamic_block_definition(b.handle)
+}
+
+pub(super) fn same_insert(
+    expected: &CadDocument, actual: &CadDocument, a: &EntityType, b: &EntityType,
+) -> bool {
+    let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) else { return false };
+    if x.block_name == y.block_name {
+        return same_payload(a, b);
+    }
+    let Some((left, right)) = expected.block_records.get(&x.block_name)
+        .zip(actual.block_records.get(&y.block_name)) else { return false };
+    if !same_block_identity(expected, actual, left, right)
+        || expected.dynamic_definition_for_insert(x.common.handle)
+            != actual.dynamic_definition_for_insert(y.common.handle)
+        || x.view_rep_handle != y.view_rep_handle
+    {
+        return false;
+    }
+    let mut normalized = a.clone();
+    let Some(insert) = cad_kernel::expander::as_insert_mut(&mut normalized) else { return false };
+    insert.block_name.clone_from(&y.block_name);
+    same_payload(&normalized, b)
+}
+
 /// Compare entity geometry and attributes across documents, allowing DWG writers to
 /// renumber anonymous `*D` dimension display blocks as long as their persistent block
 /// record handle matches.
@@ -557,6 +607,9 @@ pub(crate) fn same_entity_geometry(
 ) -> bool {
     if !same_attributes(a, b) {
         return false;
+    }
+    if cad_kernel::as_insert(a).is_some() {
+        return same_insert(expected, actual, a, b);
     }
     if let (EntityType::Dimension(x), EntityType::Dimension(y)) = (a, b) {
         let same_block_handle = if x.base().block_name.is_empty() && y.base().block_name.is_empty() {

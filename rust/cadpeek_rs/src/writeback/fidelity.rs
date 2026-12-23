@@ -274,15 +274,15 @@ pub(crate) fn writeback_fidelity_report(
     // DXF may materialize implicit sort keys, so compare effective order.
     let before_order = crate::rich_ir::SortOrderIndex::build(expected);
     let after_order = crate::rich_ir::SortOrderIndex::build(actual);
-    // DWG can renumber the *D display blocks. Match only anonymous dimension
-    // graphics by persistent identity; ordinary named definitions stay strict.
-    let dimension_blocks: std::collections::HashMap<_,_> = actual.block_records.iter()
-        .filter(|b| b.is_anonymous() && b.name.starts_with("*D") && !b.handle.is_null())
+    // DWG can renumber flagged anonymous records on reopen.
+    let anonymous_blocks: std::collections::HashMap<_,_> = actual.block_records.iter()
+        .filter(|b| b.flags.anonymous && !b.handle.is_null())
         .map(|b| (b.handle, b)).collect();
     let mut renumbered = std::collections::HashMap::new();
     for br in expected.block_records.iter() {
-        let saved = if br.is_anonymous() && br.name.starts_with("*D") {
-            dimension_blocks.get(&br.handle).copied()
+        let saved = if br.flags.anonymous && !br.handle.is_null() {
+            anonymous_blocks.get(&br.handle).copied()
+                .filter(|b| conservation::same_block_identity(expected, actual, br, b))
         } else {
             actual.block_records.get(&br.name)
         };
@@ -342,7 +342,9 @@ pub(crate) fn writeback_fidelity_report(
             common.record(handle);
             entity_lossy = true;
         }
-        let same = if let EntityType::Dimension(dim) = e {
+        let same = if cad_kernel::as_insert(e).is_some() {
+            conservation::same_insert(expected, actual, e, saved)
+        } else if let EntityType::Dimension(dim) = e {
             if let Some(name) = renumbered.get(dim.base().block_name.as_str()) {
                 let mut normalized = dim.clone();
                 normalized.base_mut().block_name = (*name).into();

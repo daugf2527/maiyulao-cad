@@ -33,7 +33,9 @@ fn dwg_rejects_style_loss_and_layer_reordering() {
     changed.layers.add(zero).unwrap();
     assert!(dwg::verify(&doc, &changed).is_err());
     let mut changed = doc.clone();
-    changed.objects.retain(|_, o| !matches!(o, ObjectType::MultiLeaderStyle(_)));
+    changed
+        .objects
+        .retain(|_, o| !matches!(o, ObjectType::MultiLeaderStyle(_)));
     assert!(dwg::verify(&doc, &changed).is_err());
     assert!(dwg::verify(&doc, &doc).is_ok());
 }
@@ -49,11 +51,17 @@ fn dwg_anonymous_insert_requires_same_family_identity_and_transform() {
         (d, EntityType::Insert(Insert::new(name, Vector3::ZERO)))
     };
     let (doc, a) = make("*U12", 500);
-    for (name, h, ok) in [("*U16", 500, true), ("*X16", 500, false),
-                           ("*U16", 501, false), ("*U16x", 500, false)] {
+    for (name, h, ok) in [
+        ("*U16", 500, true),
+        ("*X16", 500, false),
+        ("*U16", 501, false),
+        ("*U16x", 500, false),
+    ] {
         let (other, mut b) = make(name, h);
         assert_eq!(same_entity_geometry(&doc, &other, &a, &b), ok);
-        if let EntityType::Insert(i) = &mut b { i.rotation = 1.0; }
+        if let EntityType::Insert(i) = &mut b {
+            i.rotation = 1.0;
+        }
         assert!(!same_entity_geometry(&doc, &other, &a, &b));
     }
 }

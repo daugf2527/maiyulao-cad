@@ -37,15 +37,11 @@ pub(crate) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
     {
         let other = by_handle
             .get(&block.handle)
-            .filter(|b| {
-                if block.flags.anonymous {
-                    b.name.starts_with("*D")
-                } else {
-                    b.name == block.name
-                }
-            })
+            .filter(|b| crate::writeback::same_block_identity(doc, read, block, b))
             .ok_or_else(|| format!("Missing block {}", block.name))?;
-        if block.entity_handles.len() != other.entity_handles.len() {
+        if block.entity_handles.len() != other.entity_handles.len()
+            || (block.flags.anonymous && block.entity_handles != other.entity_handles)
+        {
             return Err(format!("Changed entity count in {}", block.name));
         }
         if !block.flags.anonymous {

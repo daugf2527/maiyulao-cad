@@ -174,7 +174,7 @@ declare namespace cad {
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
     render(out: string, opts?: Opts): Result;
-    saveAs(out: string, opts?: { allowPartialHybrid?: boolean }): Result;
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
