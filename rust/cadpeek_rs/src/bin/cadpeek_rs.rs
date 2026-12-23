@@ -2222,18 +2222,7 @@ fn execute_catalog_search_cmd(
     Ok(())
 }
 
-fn execute_instances_cmd_paged(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    block: Option<&str>,
-    bb: Option<[f64; 4]>,
-    layers: &[String],
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, offset, limit)?;
+fn print_instances_page(page: &QueryPage<'_>, json: bool) -> Result<(), String> {
     let res = page.instances()?;
     if json {
         print_json_pretty(&res)?;
@@ -2272,7 +2261,8 @@ fn execute_instances_cmd(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
+    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, 0, limit)?;
+    print_instances_page(&page, json)
 }
 
 fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
@@ -3408,15 +3398,15 @@ fn run() -> Result<(), CadError> {
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
                 if instances {
+                    let page = QueryPage::load_with_opts(
+                        &file, &layout, !no_rotate,
+                        &_rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
+                            text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
+                        },
+                        _rust_core::scene_ir::PageCursor::new(offset, limit), true,
+                    )?;
                     if json {
-                        let page = QueryPage::load_with_opts(
-                            &file, &layout, !no_rotate,
-                            &_rust_core::scene_ir::SceneQueryFilter {
-                                bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
-                                text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
-                            },
-                            _rust_core::scene_ir::PageCursor::new(offset, limit), true,
-                        )?;
                         let res = page.instances()?;
                         let blocks = if include_blocks {
                             let ref_names: Vec<String> = res
@@ -3445,17 +3435,7 @@ fn run() -> Result<(), CadError> {
                             stream,
                         )?;
                     } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
+                        print_instances_page(&page, false)?;
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                         }
@@ -3942,9 +3922,9 @@ fn run() -> Result<(), CadError> {
                         }
                     }
                 } else if instances {
+                    let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
+                        block.as_deref(), None, true, offset, limit)?;
                     if json {
-                        let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
-                            block.as_deref(), None, true, offset, limit)?;
                         let res = page.instances()?;
                         let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
@@ -3962,17 +3942,7 @@ fn run() -> Result<(), CadError> {
                         );
                         print_json_pretty(&env)?;
                     } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &norm_layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb_arr,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
+                        print_instances_page(&page, false)?;
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                         }
