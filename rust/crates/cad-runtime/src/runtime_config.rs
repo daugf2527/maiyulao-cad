@@ -49,7 +49,7 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_WORKING_SET_MB", legacy_alias: Some("CADPEEK_WORKING_SET_MB"), description: "Process working-set admission budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_DOC_CACHE_MB", legacy_alias: Some("CADPEEK_DOC_CACHE_MB"), description: "In-memory parsed CAD document LRU cache budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_SCENE_CACHE_MB", legacy_alias: Some("CADPEEK_SCENE_CACHE_MB"), description: "NormalizedScene LRU cache budget in MiB" },
-    EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D surface explode cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D solid and surface explode cache budget in MiB, per request and per scene build; 0 turns it off" },
     EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_ENTRIES", legacy_alias: None, description: "Max TrueType/OpenType fonts kept in the process font cache (the newest is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_MB", legacy_alias: None, description: "Process font cache budget in MiB (the newest font is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_ENTRIES", legacy_alias: None, description: "Max SHX font registries kept in the process cache (the newest is always kept)" },

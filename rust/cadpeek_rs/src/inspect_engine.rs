@@ -289,6 +289,17 @@ pub fn inspect_for_output_with_aliases(
     cached: &CachedCadDoc,
     opts: InspectOutputOpts<'_>,
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
+    // Frame detection needs the same block boxes as the inspection before it.
+    cad_scene_ir::explode::with_shared_expansions(&cached.doc, || {
+        inspect_and_detect_frames(file, cached, opts)
+    })
+}
+
+fn inspect_and_detect_frames(
+    file: &str,
+    cached: &CachedCadDoc,
+    opts: InspectOutputOpts<'_>,
+) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
     let selected = parse_fields_set(opts.fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
     let frames = wants("frames");
