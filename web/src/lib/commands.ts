@@ -1,7 +1,7 @@
-import type { DrawTool } from './types.ts'
+import type { ChangeTool, DrawTool } from './types.ts'
 
 export type CommandId =
-  | DrawTool | 'move' | 'copy' | 'erase' | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
+  | DrawTool | ChangeTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
   | 'grid' | 'gridSnap' | 'ortho' | 'help'
 
 /** AutoCAD's names, the short one first. NOTE is the only one that AutoCAD does not have. */
@@ -14,6 +14,17 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'text', names: ['DT', 'TEXT', 'DTEXT'] },
   { id: 'move', names: ['M', 'MOVE'] },
   { id: 'copy', names: ['CO', 'CP', 'COPY'] },
+  { id: 'rotate', names: ['RO', 'ROTATE'] },
+  { id: 'scale', names: ['SC', 'SCALE'] },
+  { id: 'mirror', names: ['MI', 'MIRROR'] },
+  { id: 'offset', names: ['O', 'OFFSET'] },
+  { id: 'trim', names: ['TR', 'TRIM'] },
+  { id: 'extend', names: ['EX', 'EXTEND'] },
+  { id: 'break', names: ['BR', 'BREAK'] },
+  { id: 'join', names: ['J', 'JOIN'] },
+  { id: 'fillet', names: ['F', 'FILLET'] },
+  { id: 'chamfer', names: ['CHA', 'CHAMFER'] },
+  { id: 'array', names: ['AR', 'ARRAY'] },
   { id: 'erase', names: ['E', 'ERASE'] },
   { id: 'undo', names: ['U', 'UNDO'] },
   { id: 'redo', names: ['REDO'] },

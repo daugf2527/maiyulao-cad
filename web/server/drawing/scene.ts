@@ -1,4 +1,4 @@
-import { overlaps } from '../../shared/box.ts'
+import { boxOfAll, overlaps } from '../../shared/box.ts'
 import type { Box, Entity, Part, SnapGeometry } from '../../shared/types.ts'
 import { runCli, type Json } from '../cli/run.ts'
 import { keepFingerprint } from '../documents/fingerprint.ts'
@@ -20,8 +20,6 @@ export type CliInsert = {
 /** Everything on one sheet, kept in memory so a click is answered at once. */
 export type Scene = { units: unknown; objects: Map<string, Entity>; snap: SnapGeometry }
 
-const around = (a: Box, b: Box): Box => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]
-
 /** Joins the CLI's loose pieces into whole objects, so a click on part of a block selects the block. */
 export function groupObjects(entities: CliEntity[], inserts: CliInsert[]): Map<string, Entity> {
   const blocks = new Map(inserts.filter((i) => i.insert_handle_path.length === 1).map((i) => [i.handle_hex, i]))
@@ -33,7 +31,7 @@ export function groupObjects(entities: CliEntity[], inserts: CliInsert[]): Map<s
     const known = objects.get(key)
     if (known) {
       known.parts.push(part)
-      known.bbox = around(known.bbox, part.bbox)
+      known.bbox = boxOfAll([known.bbox, part.bbox])
       if (!top) {
         known.length += length
         known.area += area

@@ -1,4 +1,5 @@
-import type { Box, Drawing, Point, Vec } from '../../../../shared/types.ts'
+import type { Matrix } from '../../../../shared/matrix.ts'
+import type { Box, Drawing, Point } from '../../../../shared/types.ts'
 
 /** What part of the drawing is on screen: top-left corner in drawing pixels, and zoom. */
 export type View = { x: number; y: number; k: number }
@@ -66,8 +67,15 @@ export const worldPerPixel = (sheet: Sheet, view: View) => span(sheet.bbox[2] - 
 /** The same view as an SVG transform, for shapes that are kept in sheet coordinates. */
 export const transformOf = (view: View) => `matrix(${view.k} 0 0 ${view.k} ${-view.x * view.k} ${-view.y * view.k})`
 
-/** How far a distance in the drawing is on the sheet. Up is positive in a drawing and negative on a sheet. */
-export const shiftOnSheet = (sheet: Sheet, [dx, dy]: Vec): Vec => {
-  const [xmin, ymin, xmax, ymax] = sheet.bbox
-  return [(dx / span(xmax - xmin)) * sheet.width, (-dy / span(ymax - ymin)) * sheet.height]
+/** The same change for a picture that shows a place p of the drawing at `scale * p + start`. */
+function matrixIn([a, b, c, d, e, f]: Matrix, scale: Point, start: Point): Matrix {
+  const [up, across] = [(b * scale.y) / scale.x, (c * scale.x) / scale.y]
+  return [a, up, across, d, scale.x * e + start.x - a * start.x - across * start.y, scale.y * f + start.y - up * start.x - d * start.y]
 }
+/** A change of the drawing, on the sheet. Up is positive in a drawing and negative on a sheet. */
+export function matrixOnSheet({ bbox: [xmin, ymin, xmax, ymax], width, height }: Sheet, matrix: Matrix): Matrix {
+  const scale = { x: width / span(xmax - xmin), y: -height / span(ymax - ymin) }
+  return matrixIn(matrix, scale, { x: -xmin * scale.x, y: -ymax * scale.y })
+}
+export const matrixOnScreen = (sheet: Sheet, { x, y, k }: View, matrix: Matrix): Matrix =>
+  matrixIn(matrixOnSheet(sheet, matrix), { x: k, y: k }, { x: -x * k, y: -y * k })

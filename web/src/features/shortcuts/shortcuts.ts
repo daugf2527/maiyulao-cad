@@ -17,6 +17,25 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
       items: [command('line'), command('polyline'), command('rectangle'), command('circle'), command('arc'), command('text')],
     },
     {
+      title: words.modify,
+      items: [
+        command('move'),
+        command('copy'),
+        command('rotate'),
+        command('scale'),
+        command('mirror'),
+        command('offset'),
+        command('trim'),
+        command('extend'),
+        command('break'),
+        command('join'),
+        command('fillet'),
+        command('chamfer'),
+        command('array'),
+        command('erase', keys.erase),
+      ],
+    },
+    {
       title: words.aids,
       items: [
         { action: words.snap, keys: keys.snap },
@@ -31,9 +50,6 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
       title: words.commands,
       detail: words.commandsDetail,
       items: [
-        command('move'),
-        command('copy'),
-        command('erase', keys.erase),
         command('undo', keys.undo),
         command('redo', keys.redo),
         command('distance'),

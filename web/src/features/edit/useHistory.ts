@@ -1,8 +1,9 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { leaves } from '../../../shared/matrix'
 import type { EditRequest } from '../../../shared/types'
 import { api } from '../../lib/api'
 import type { Doc } from '../../lib/types'
-import { addedSince, canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step, type History } from './history'
+import { canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step, type History } from './history'
 
 const forget = (docs: Doc[]) => docs.forEach((doc) => api.forget(doc.id))
 
@@ -42,7 +43,6 @@ export function useHistory() {
     edited: history !== null && currentOf(history).id !== history.root,
     canUndo: history !== null && canUndo(history),
     canRedo: history !== null && canRedo(history),
-    addedSince: (id: string) => history && addedSince(history, id),
     undo: () => move(-1),
     redo: () => move(1),
     open: (doc: Doc) => {
@@ -57,7 +57,10 @@ export function useHistory() {
         forget([doc])
         return []
       }
-      const { history: next, dropped } = pushVersion(latest.current!, request.action.op === 'add' ? { ...doc, added: request.action } : doc)
+      const { action, targets } = request
+      const gone = targets.flatMap(({ handle_hex }) => (skipped.includes(handle_hex) ? [] : [handle_hex]))
+      const version = { ...doc, ...(action.op === 'add' ? { added: action } : leaves(action) ? { gone } : {}) }
+      const { history: next, dropped } = pushVersion(latest.current!, version)
       forget(dropped)
       change(next)
       return skipped

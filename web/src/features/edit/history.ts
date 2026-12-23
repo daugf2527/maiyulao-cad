@@ -1,7 +1,7 @@
 import type { AddAction, Doc } from '../../../shared/types.ts'
 
-/** `added` is the only difference with the version before it, when an edit just added something. */
-export type Version = Doc & { added?: AddAction }
+/** `added` and `gone` say what is different from the version before it. An object that moved or changed is also gone. */
+export type Version = Doc & { added?: AddAction; gone?: string[] }
 /** Every version of the open drawing. The CLI makes a new file for each edit, so undo only steps back. */
 export type History = {
   versions: Version[]
@@ -16,12 +16,12 @@ type Change = { history: History; dropped: Doc[] }
 const MAX_VERSIONS = 60
 const MAX_BYTES = 1024 ** 3
 
-/** What was drawn after an older version, or null when something else changed too. */
-export function addedSince({ versions, index }: History, id: string): AddAction[] | null {
+/** What is different from an older version, or null when the drawing on screen did not come from that one. */
+export function changedSince({ versions, index }: History, id: string): { added: AddAction[]; gone: string[] } | null {
   const since = versions.findIndex((version) => version.id === id)
   if (since < 0 || since > index) return null
-  const added = versions.slice(since + 1, index + 1).map((version) => version.added)
-  return added.every((action) => action !== undefined) ? added : null
+  const later = versions.slice(since + 1, index + 1)
+  return { added: later.flatMap(({ added }) => added ?? []), gone: later.flatMap(({ gone }) => gone ?? []) }
 }
 
 export const startHistory = (doc: Doc): History => ({ versions: [doc], index: 0, saved: doc.id, root: doc.id })

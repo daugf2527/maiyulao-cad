@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { carryView, fitRect, fromScreen, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
+import { applyTo, flip, grow, shift, turn } from '../../../../shared/matrix.ts'
+import { carryView, fitRect, fromScreen, matrixOnScreen, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
 
 const sheet = { bbox: [100, -50, 300, 50] as [number, number, number, number], width: 1200, height: 600 }
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`)
@@ -36,4 +37,16 @@ test('changing version keeps the same place on screen', () => {
   const after = toScreen(carryView(sheet, other, view, screen), worldToSheet(other, { x: 180, y: 10 }))
   close(after.x, before.x)
   close(after.y, before.y)
+})
+
+test('a change of the drawing moves its picture in the same way', () => {
+  const view = { x: 200, y: 100, k: 1.5 }
+  const onScreen = (p: { x: number; y: number }) => toScreen(view, worldToSheet(sheet, p))
+  const at = { x: 180, y: 10 }
+  for (const matrix of [shift([20, -7]), turn([150, 5], 30), grow([120, 0], 2.5), flip([[110, 0], [140, 20]])]) {
+    const wanted = onScreen(applyTo(matrix, at))
+    const actual = applyTo(matrixOnScreen(sheet, view, matrix), onScreen(at))
+    close(actual.x, wanted.x)
+    close(actual.y, wanted.y)
+  }
 })

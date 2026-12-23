@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Shape } from '../../../shared/types.ts'
 import type { DrawTool } from '../../lib/types.ts'
-import { acceptOffer, addNumber, addPoint, choose, findOption, isDone, optionsOf, promptFor, shapesOf, startDraft, type Draft } from './draft.ts'
+import { acceptOffer, addNumber, addPoint, choose, isDone, optionsOf, promptFor, shapesOf, startDraft, type Draft } from './draft.ts'
+import { optionFor } from './options.ts'
 
 /** Answers a command: a point, a number, or the letters of an option. */
 function draw(tool: DrawTool, ...answers: ([number, number] | number | string)[]): Draft {
   return answers.reduce<Draft>((draft, answer) => {
     const next =
-      typeof answer === 'string' ? choose(draft, findOption(draft, answer)!)
+      typeof answer === 'string' ? choose(draft, optionFor(optionsOf(draft), answer)!)
       : typeof answer === 'number' ? addNumber(draft, answer)
       : addPoint(draft, { x: answer[0], y: answer[1] })
     assert.ok(next, `${tool}: ${String(answer)}`)
@@ -99,5 +100,5 @@ test('options are only offered when they work', () => {
   assert.deepEqual(optionsOf(draw('line', [0, 0], [1, 0])), ['undo'])
   assert.deepEqual(optionsOf(draw('polyline', [0, 0], [1, 0], [1, 1])), ['arc', 'close', 'undo'])
   assert.deepEqual(optionsOf(startDraft('circle')), ['threePoint', 'twoPoint'])
-  assert.equal(findOption(startDraft('line'), 'C'), undefined)
+  assert.equal(optionFor(optionsOf(startDraft('line')), 'C'), undefined)
 })

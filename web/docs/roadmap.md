@@ -40,9 +40,11 @@ The grid has no fixed spacing. Its step grows and shrinks with the zoom, and sna
 
 ### 3. Changing shapes
 
-- [ ] Rotate, scale, mirror and offset
-- [ ] Trim, extend, break and join
-- [ ] Fillet, chamfer and array
+- [x] Rotate, scale, mirror and offset
+- [x] Trim, extend, break and join
+- [x] Fillet, chamfer and array, in rows or around a point
+
+Trim and extend work like AutoCAD's quick mode: every line can cut, a line that nothing crosses is erased, and Shift swaps the two commands.
 
 ### 4. Command line
 
@@ -84,6 +86,11 @@ These come from the CLI. They were measured with version 12.0.0 on the 15 drawin
 | Erasing is refused in many drawings, because their drawing order points to the object | All 497 objects in `blocks_and_tables_-_metric.dwg` were refused, and the lines tried in `canteen.dwg`. Asked for in [#440](https://github.com/daugf2527/maiyulao-cad/issues/440) |
 | One edit changes up to 1,024 objects | The CLI's own limit. Asked for in [#442](https://github.com/daugf2527/maiyulao-cad/issues/442) |
 | A refusal names only one protected object | The helper tries smaller groups to find the rest. Asked for in [#441](https://github.com/daugf2527/maiyulao-cad/issues/441) |
+| Other changes are refused for the same reasons, and for objects with extra data from other programs | Rotate worked for 31 of 64 objects, mirror 25 of 64, offset 23 of 64 and break 21 of 55, in 8 drawings |
+| Text cannot be mirrored, and cannot be copied around a point | The CLI mirrors only lines, arcs, circles, polylines and plain blocks |
+| Fillet and chamfer only take two straight lines on one layer | Polylines and arcs are refused. A fillet with radius 0 also joins lines on different layers |
+| Offsetting a polyline outwards makes round corners | AutoCAD makes sharp ones |
+| Lines inside a block cannot cut other lines, and cannot be cut | They belong to the block |
 | The CLI gives a layer's colour only as one of AutoCAD's 255 numbers | A layer with its own RGB colour is white in the layer lists and in the preview. The finished object has the right colour |
 | Large drawings take longer | An edit and redraw took about 0.1 seconds for a 57 KB file, and 2 to 3 seconds for a 2.5 MB file |
 

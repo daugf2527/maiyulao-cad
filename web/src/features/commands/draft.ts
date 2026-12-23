@@ -1,10 +1,11 @@
 import { circleThrough } from '../../../shared/circle.ts'
 import type { Point, Shape, Vec } from '../../../shared/types.ts'
-import { angle, distance } from '../../lib/points.ts'
+import { angle, distance, turnOf } from '../../lib/points.ts'
 import { RADIANS } from '../../lib/shapes.ts'
 import type { DrawTool } from '../../lib/types.ts'
+import type { Option } from './options.ts'
 
-export type DraftOption = 'close' | 'undo' | 'arc' | 'line' | 'diameter' | 'twoPoint' | 'threePoint' | 'center'
+export type DraftOption = Extract<Option, 'close' | 'undo' | 'arc' | 'line' | 'diameter' | 'twoPoint' | 'threePoint' | 'center'>
 /** `startCenter` is an arc whose centre came after its start, so its points are in another order. */
 type Way = Exclude<DraftOption, 'close' | 'undo' | 'line'> | 'startCenter'
 export type DraftPrompt =
@@ -26,17 +27,6 @@ export type Draft = {
   lines: string[]
 }
 
-/** What to type for each option. The first one is shown. */
-export const OPTION_KEYS: Record<DraftOption, string[]> = {
-  close: ['C', 'CL', 'CLOSE'],
-  undo: ['U', 'UNDO'],
-  arc: ['A', 'ARC'],
-  line: ['L', 'LINE'],
-  diameter: ['D', 'DIAMETER'],
-  twoPoint: ['2P'],
-  threePoint: ['3P'],
-  center: ['C', 'CENTER'],
-}
 /** AutoCAD puts the next line of TEXT this many heights lower. */
 const LINE_SPACING = 5 / 3
 
@@ -46,8 +36,6 @@ export const startDraft = (tool: DrawTool): Draft => ({
 
 const vec = ({ x, y }: Point): Vec => [x, y]
 const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
-/** The same direction as an angle between half a turn left and half a turn right. */
-const turnOf = (radians: number) => Math.atan2(Math.sin(radians), Math.cos(radians))
 const direction = (a: Point, b: Point) => Math.atan2(b.y - a.y, b.x - a.x)
 
 /** The bend that leaves the last point in the direction the polyline had there. */
@@ -194,10 +182,6 @@ export function choose(draft: Draft, option: DraftOption): Draft | null {
       return { ...draft, way: option }
   }
 }
-
-/** The option that was typed, if the command offers it now. */
-export const findOption = (draft: Draft, typed: string) =>
-  optionsOf(draft).find((option) => OPTION_KEYS[option].includes(typed.toUpperCase()))
 
 export function promptFor({ tool, points, way, height, rotation }: Draft): DraftPrompt {
   const count = points.length

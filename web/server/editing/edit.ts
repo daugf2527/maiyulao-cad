@@ -1,32 +1,22 @@
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
-import type { AddAction, ChangeAction, EditRequest, EditTarget } from '../../shared/types.ts'
+import { MAX_TARGETS, type EachAction, type EditRequest, type EditTarget } from '../../shared/types.ts'
 import { CliError, runCli, type Json } from '../cli/run.ts'
 import { createDoc, tempFile, type StoredDoc } from '../documents/store.ts'
 import { fingerprint, keepFingerprint } from '../documents/fingerprint.ts'
 import { leaveOut } from './leaveOut.ts'
+import { additions, curveOperation, eachOperation } from './operations.ts'
 import { blamed, explain } from './refusal.ts'
 
 /** Finding what is protected in a large selection takes many runs. After this long, a smaller selection is the better answer. */
 const MAX_WAIT_MS = 10_000
 
-export function toOperations(action: ChangeAction, targets: EditTarget[]) {
-  return targets.map(({ handle_hex, etype, block }, i) => ({
-    ...action,
-    handle_hex,
-    etype,
-    ...(block === undefined ? {} : { block }),
-    ...(action.op === 'copy' ? { id: `copy${i}` } : {}),
-  }))
-}
-
-export const additions = ({ layer, shapes }: AddAction) => shapes.map((shape) => ({ op: 'add', layer, ...shape }))
-
 /**
  * Makes a new version with the change in it. The CLI refuses a whole edit when it cannot safely change
  * one object, so those objects are left out and reported. The page then says how many, and offers Undo.
  */
-async function changeObjects(doc: StoredDoc, action: ChangeAction, targets: EditTarget[], asker: AbortSignal) {
+async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarget[], asker: AbortSignal) {
+  if (eachOperation(action, targets).length > MAX_TARGETS) throw new CliError('EDIT_TOO_MANY', 'That is too many changes at once.')
   const snapshot_version = await fingerprint(doc, asker)
   const late = AbortSignal.timeout(MAX_WAIT_MS)
   // The first group that fails for another reason also stops the groups beside it.
@@ -38,7 +28,8 @@ async function changeObjects(doc: StoredDoc, action: ChangeAction, targets: Edit
   const write = async (out: string) => {
     const attempt = async (left: EditTarget[], last: boolean) => {
       const file = last ? out : tempFile(doc, path.extname(doc.file))
-      const input = JSON.stringify({ snapshot_version, operations: toOperations(action, left) })
+      const steps = eachOperation(action, left)
+      const input = JSON.stringify({ snapshot_version, operations: steps.map((step) => step.operation) })
       // The person's selection alone gets all the time it needs. The limit is for looking for protected objects.
       const signal = AbortSignal.any(reason ? [asker, stop.signal, late] : [asker, stop.signal])
       try {
@@ -47,7 +38,7 @@ async function changeObjects(doc: StoredDoc, action: ChangeAction, targets: Edit
         return { handles: new Set<string>(), linked: false }
       } catch (error) {
         if (!(error instanceof CliError)) throw error
-        const handles = blamed(error.message, left.map((target) => target.handle_hex))
+        const handles = blamed(error.message, steps.map((step) => step.owner))
         if (handles.size === 0) throw explain(error)
         reason = explain(error)
         return { handles, linked: reason.code === 'EDIT_LINKED' }
@@ -70,21 +61,34 @@ async function changeObjects(doc: StoredDoc, action: ChangeAction, targets: Edit
   return { doc: next, skipped: targets.flatMap(({ handle_hex }) => (done.has(handle_hex) ? [] : [handle_hex])) }
 }
 
-async function addShapes(doc: StoredDoc, action: AddAction, signal: AbortSignal) {
-  const input = JSON.stringify({ snapshot_version: await fingerprint(doc, signal), operations: additions(action) })
+/** Makes a new version when everything in the edit belongs together, so the CLI does all of it or nothing. */
+async function changeTogether(doc: StoredDoc, operations: object[], signal: AbortSignal) {
+  const input = JSON.stringify({ snapshot_version: await fingerprint(doc, signal), operations })
   let written: Json = {}
   try {
     const next = await createDoc(doc.name, async (out) => {
       written = await runCli(['annotate', doc.file, '--edit', '-', `--out=${out}`], { signal, input })
     })
     keepFingerprint(next, written)
-    return next
+    return { doc: next, skipped: [] }
   } catch (error) {
     throw error instanceof CliError ? explain(error) : error
   }
 }
 
-export const editDoc = async (doc: StoredDoc, { action, targets }: EditRequest, asker: AbortSignal) =>
-  action.op === 'add'
-    ? { doc: await addShapes(doc, action, asker), skipped: [] }
-    : changeObjects(doc, action, targets, asker)
+export function editDoc(doc: StoredDoc, { action, targets }: EditRequest, asker: AbortSignal) {
+  switch (action.op) {
+    case 'add':
+      return changeTogether(doc, additions(action), asker)
+    case 'offset':
+    case 'trim':
+    case 'extend':
+    case 'break':
+    case 'join':
+    case 'fillet':
+    case 'chamfer':
+      return changeTogether(doc, [curveOperation(action, targets)], asker)
+    default:
+      return changeEach(doc, action, targets, asker)
+  }
+}

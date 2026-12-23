@@ -2,15 +2,16 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'reac
 import type { Entity, Point, Shape, SnapGeometry } from '../../../../shared/types'
 import { useI18n } from '../../../i18n/useI18n'
 import { angle, distance, isDistance, readPoint, straighten } from '../../../lib/points'
-import type { Aid, Units } from '../../../lib/types'
+import { edgeIndexOf } from '../../../lib/edgeIndex'
+import type { Aid, Edit, Units } from '../../../lib/types'
 import { worldPerPixel, type Sheet, type View } from '../canvas/view'
-import { Objects } from '../selection/Objects'
+import { ChangePreview } from '../selection/ChangePreview'
 import { gridStep, toGrid } from './gridStep'
 import { Guides } from './Guides'
 import { NewShapes } from './NewShapes'
 import { Ruler } from './Ruler'
 import { SnapMarker } from './SnapMarker'
-import { findSnap, snapIndexOf, type Snap } from './snap'
+import { findSnap, type Snap } from './snap'
 import { Tag } from './Tag'
 import { polarGuide, track, type Guide } from './track'
 
@@ -26,17 +27,19 @@ export type PointRequest = {
   polarStep: number
   /** Empty while object snap is off or not ready. */
   snap: SnapGeometry[]
-  /** These objects follow the pointer once there is a first point. */
-  carried?: Entity[]
+  /** Objects that are not where the snap points say. */
+  gone: ReadonlySet<string>
+  /** What the change to these objects would be with one more point. */
+  changed?: { preview: (at: Point | null) => Edit | null; entities: Entity[] }
   /** The object that is being drawn, as it would be with one more point. */
   drawn?: { preview: (at: Point | null) => Shape[]; color: string; ruler: boolean; boxed: boolean }
   onPoint: (at: Point) => void
 }
 export type PointHandle = {
   /** Returns the place the crosshair jumps to, or null when it stays under the pointer. */
-  move: (at: Point, reach: number) => Point | null
+  move: (at: Point, reach: number, shift: boolean) => Point | null
   leave: () => void
-  click: (at: Point, reach: number) => void
+  click: (at: Point, reach: number, shift: boolean) => void
   /** Reads a typed distance or point. Returns false when it is neither. */
   type: (text: string) => boolean
 }
@@ -64,7 +67,7 @@ const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
  * so only this small part is drawn again when the pointer moves.
  */
 export function PointInput(props: Props) {
-  const { ref, from, to, typed, aids, polarStep, snap, carried, drawn, onPoint, sheet, view, hidden, units, place, dragging } = props
+  const { ref, from, to, typed, aids, polarStep, snap, gone, changed, drawn, onPoint, sheet, view, hidden, units, place, dragging } = props
   const { fmt } = useI18n()
   const [hover, setHover] = useState<Hover | null>(null)
   const [remembered, setRemembered] = useState(NONE)
@@ -88,7 +91,7 @@ export function PointInput(props: Props) {
 
   /** Object snap comes first, then the guides, and the grid is last. */
   const resolve = (at: Point, reach: number): Hover => {
-    const found = snap.length > 0 ? findSnap({ indexes: snap.map(snapIndexOf), at, reach, hidden, from: start ?? undefined }) : null
+    const found = snap.length > 0 ? findSnap({ indexes: snap.map(edgeIndexOf), at, reach, leftOut: { hidden, gone }, from: start ?? undefined }) : null
     if (found) return { at: found.at, snap: found, guides: [], jumps: true }
     const onGrid = aids.has('gridSnap')
     const free = onGrid ? toGrid(at, gridStep(worldPerPixel(sheet, view))) : at
@@ -130,13 +133,14 @@ export function PointInput(props: Props) {
 
   const end = to ?? (start && hover ? hover.at : null)
   const pointer = hover && place(hover.at)
-  const measuring = !carried && !drawn
+  const measuring = !changed && !drawn
+  const edit = changed?.preview(hover?.at ?? null)
   const middle = measuring && from && end && { x: (place(from).x + place(end).x) / 2, y: (place(from).y + place(end).y) / 2 }
   const counted = start ?? hover?.guides[0]?.from
   return (
     <>
-      {carried && start && hover && (
-        <Objects entities={carried} sheet={sheet} view={view} hidden={hidden} by={[hover.at.x - start.x, hover.at.y - start.y]} />
+      {changed && edit && (
+        <ChangePreview edit={edit} entities={changed.entities} sheet={sheet} view={view} hidden={hidden} place={place} decided={false} />
       )}
       <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
         <Guides guides={hover?.guides ?? []} remembered={remembered} place={place} />

@@ -47,8 +47,28 @@ export type Shape =
   | { type: 'arc'; center: Vec; radius: number; start_deg: number; end_deg: number }
   | { type: 'text'; at: Vec; value: string; height: number; rotation_deg: number }
 
+/** Changes where every chosen object goes its own way, so one that the CLI refuses can be left out. */
+export type EachAction =
+  | { op: 'move' | 'copy'; delta: Vec }
+  | { op: 'delete' }
+  /** With `copy_at`, the originals stay. It is any point of the objects away from `center`. */
+  | { op: 'rotate'; center: Vec; angle_deg: number; copy_at?: Vec }
+  | { op: 'scale'; center: Vec; factor: number; copy_at?: Vec }
+  | { op: 'mirror'; axis: [Vec, Vec]; keep_source: boolean }
+  | { op: 'array'; rows: number; cols: number; spacing: Vec }
+  /** `items` counts the originals too. `step_deg` is the angle from one to the next. */
+  | { op: 'polar'; center: Vec; items: number; step_deg: number }
+/** Changes to one object, or to a few that need each other. */
+export type CurveAction =
+  | { op: 'offset'; distance: number; side: 'left' | 'right' | 'inside' | 'outside' }
+  | { op: 'trim'; against: string[]; pick: Vec }
+  | { op: 'extend'; to: string; end: 'start' | 'end' }
+  | { op: 'break'; at: Vec; to?: Vec }
+  | { op: 'join'; tolerance: number }
+  | { op: 'fillet'; radius: number; picks: [Vec, Vec] }
+  | { op: 'chamfer'; distance: number; distance2: number; picks: [Vec, Vec] }
 /** What happens to the chosen objects. */
-export type ChangeAction = { op: 'move' | 'copy'; delta: Vec } | { op: 'delete' }
+export type ChangeAction = EachAction | CurveAction
 export type AddAction = { op: 'add'; layer: string; shapes: Shape[] }
 export type EditAction = ChangeAction | AddAction
 /** `targets` is empty when something is added. */
@@ -58,6 +78,9 @@ export const MAX_TEXT = 255
 /** The CLI's own limit for one edit (`EditRequest` in transaction.rs). */
 export const MAX_TARGETS = 1024
 
+/** The most copies that one array may have. The CLI allows more, but then neither side stays quick. */
+export const MAX_CELLS = 10_000
+
 /** `color` is AutoCAD's colour number. A hidden layer is off or frozen in the file. */
 export type LayerInfo = { name: string; color: number; hidden: boolean }
 
@@ -66,12 +89,18 @@ export type Doc = { id: string; name: string; bytes: number }
 /** The new version, and the handles of objects the CLI would not change. */
 export type EditResult = { doc: Doc; skipped: string[] }
 
-/** What object snap can lock on to. `layer` is an index into `layers`, which keeps big drawings small. */
+/** The arc or circle `sweep` radians on from `start`. It is negative for a clockwise arc and a full turn for a circle. */
+export type Arc = { center: Vec; radius: number; start: number; sweep: number }
+/** One straight or round part of an object. */
+export type Edge = { a: Vec; b: Vec } | Arc
+
+/** The exact lines of a sheet. `layer` and `owner` are places in `layers` and `objects`, which keeps big drawings small. */
 export type SnapGeometry = {
   layers: string[]
-  lines: { a: Vec; b: Vec; layer: number }[]
-  /** Angles are in radians. `sweep` is negative for a clockwise arc and a full turn for a circle. */
-  arcs: { center: Vec; radius: number; start: number; sweep: number; layer: number }[]
+  /** The objects that can be selected. A block owns every line inside it. */
+  objects: { handle_hex: string; etype: string; closed: boolean }[]
+  /** The edges of one object are together, and in order. */
+  edges: (Edge & { layer: number; owner: number })[]
   /** The two ends of curves that are neither straight nor round. */
-  ends: { at: Vec; layer: number }[]
+  ends: { at: Vec; layer: number; owner: number }[]
 }

@@ -1,4 +1,6 @@
-import { MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest, type EditTarget, type Shape, type Vec } from '../../shared/types.ts'
+import {
+  MAX_CELLS, MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest, type EditTarget, type Shape, type Vec,
+} from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
 
 /** What a request claims to be, before it is checked. */
@@ -8,6 +10,10 @@ const isRaw = (value: unknown): value is Raw => typeof value === 'object' && val
 const isNumber = (value: unknown): value is number => Number.isFinite(value)
 const isSize = (value: unknown): value is number => isNumber(value) && value > 0
 const isVec = (value: unknown): value is Vec => Array.isArray(value) && value.length === 2 && value.every(isNumber)
+const isPair = (value: unknown): value is [Vec, Vec] => Array.isArray(value) && value.length === 2 && value.every(isVec)
+const isHandle = (value: unknown): value is string => typeof value === 'string' && /^[0-9A-F]{1,16}$/i.test(value)
+const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= MAX_CELLS
+const isOneOf = <T extends string>(value: unknown, choices: T[]): value is T => choices.some((choice) => choice === value)
 const isList = <T>(value: unknown, fits: (item: unknown) => item is T): value is T[] => Array.isArray(value) && value.every(fits)
 
 /** Copies only the known fields, so nothing else reaches the CLI. */
@@ -34,14 +40,49 @@ function parseAdd({ layer, shapes }: Raw): AddAction | null {
   return known.length === shapes.length ? { op: 'add', layer, shapes: known } : null
 }
 
-function parseChange({ op, delta }: Raw): ChangeAction | null {
-  if (op === 'delete') return { op }
-  return (op === 'move' || op === 'copy') && isVec(delta) ? { op, delta } : null
+/** Copies only the known fields here too. */
+function parseChange(raw: Raw): ChangeAction | null {
+  const { op, delta, center, angle_deg, factor, copy_at, axis, keep_source, rows, cols, spacing, items, step_deg } = raw
+  const { distance, distance2, side, against, pick, to, end, at, tolerance, radius, picks } = raw
+  const copy = isVec(copy_at) ? { copy_at } : {}
+  switch (op) {
+    case 'delete':
+      return { op }
+    case 'move':
+    case 'copy':
+      return isVec(delta) ? { op, delta } : null
+    case 'rotate':
+      return isVec(center) && isNumber(angle_deg) ? { op, center, angle_deg, ...copy } : null
+    case 'scale':
+      return isVec(center) && isSize(factor) ? { op, center, factor, ...copy } : null
+    case 'mirror':
+      return isPair(axis) ? { op, axis, keep_source: keep_source === true } : null
+    case 'array':
+      return isCount(rows) && isCount(cols) && rows * cols <= MAX_CELLS && isVec(spacing) ? { op, rows, cols, spacing } : null
+    case 'polar':
+      return isVec(center) && isCount(items) && isNumber(step_deg) ? { op, center, items, step_deg } : null
+    case 'offset':
+      return isSize(distance) && isOneOf(side, ['left', 'right', 'inside', 'outside']) ? { op, distance, side } : null
+    case 'trim':
+      return isList(against, isHandle) && isVec(pick) ? { op, against, pick } : null
+    case 'extend':
+      return isHandle(to) && isOneOf(end, ['start', 'end']) ? { op, to, end } : null
+    case 'break':
+      return isVec(at) ? { op, at, ...(isVec(to) ? { to } : {}) } : null
+    case 'join':
+      return isNumber(tolerance) ? { op, tolerance } : null
+    case 'fillet':
+      return isNumber(radius) && radius >= 0 && isPair(picks) ? { op, radius, picks } : null
+    case 'chamfer':
+      return isSize(distance) && isSize(distance2) && isPair(picks) ? { op, distance, distance2, picks } : null
+    default:
+      return null
+  }
 }
 
 const parseTargets = (value: unknown): EditTarget[] =>
   (Array.isArray(value) ? value : []).flatMap((item: unknown) =>
-    isRaw(item) && typeof item.handle_hex === 'string' && /^[0-9A-F]{1,16}$/i.test(item.handle_hex) && typeof item.etype === 'string'
+    isRaw(item) && isHandle(item.handle_hex) && typeof item.etype === 'string'
       ? [{ handle_hex: item.handle_hex, etype: item.etype, block: typeof item.block === 'string' ? item.block : undefined }]
       : [],
   )

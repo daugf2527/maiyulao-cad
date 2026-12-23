@@ -8,6 +8,9 @@ export function angle(a: Point, b: Point): number {
   return degrees < 0 ? degrees + 360 : degrees
 }
 
+/** The same direction as an angle between half a turn left and half a turn right, in radians. */
+export const turnOf = (radians: number) => Math.atan2(Math.sin(radians), Math.cos(radians))
+
 /** Ortho: keeps the point straight across or straight up from `from`, whichever is closer. */
 export const straighten = (from: Point, to: Point): Point =>
   Math.abs(to.x - from.x) >= Math.abs(to.y - from.y) ? { x: to.x, y: from.y } : { x: from.x, y: to.y }

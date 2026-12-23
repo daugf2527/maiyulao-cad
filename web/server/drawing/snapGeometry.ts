@@ -1,7 +1,5 @@
 import { circleThrough } from '../../shared/circle.ts'
-import type { Part, SnapGeometry, Vec } from '../../shared/types.ts'
-
-type Arc = Omit<SnapGeometry['arcs'][number], 'layer'>
+import type { Arc, Edge, Entity, Part, SnapGeometry, Vec } from '../../shared/types.ts'
 
 /**
  * The CLI sends curves as short straight steps. Snapping to those would invent
@@ -47,32 +45,51 @@ function arcEnd(points: Vec[], from: number): number {
   return end - from >= MIN_STEPS ? end : from
 }
 
-export function snapGeometry(entities: Omit<Part, 'bbox'>[]): SnapGeometry {
-  const layerIndex = new Map<string, number>()
-  const result: SnapGeometry = { layers: [], lines: [], arcs: [], ends: [] }
-
-  const addPolyline = (points: Vec[], layer: number) => {
-    let i = 0
-    while (i + 1 < points.length) {
-      const end = arcEnd(points, i)
-      const arc = end > i ? fitArc(points.slice(i, end + 1)) : null
-      if (arc) result.arcs.push({ ...arc, layer })
-      else result.lines.push({ a: points[i]!, b: points[i + 1]!, layer })
-      i = arc ? end : i + 1
-    }
+function edgesOf(points: Vec[]): Edge[] {
+  const edges: Edge[] = []
+  let i = 0
+  while (i + 1 < points.length) {
+    const end = arcEnd(points, i)
+    const arc = end > i ? fitArc(points.slice(i, end + 1)) : null
+    edges.push(arc ?? { a: points[i]!, b: points[i + 1]! })
+    i = arc ? end : i + 1
   }
+  return edges
+}
 
-  for (const { etype, layer: name, points, closed } of entities) {
+/** Gives every different name the next free number. */
+function numbering<T>(list: T[]) {
+  const known = new Map<string, number>()
+  return (name: string, item: T) => {
+    const number = known.get(name) ?? list.push(item) - 1
+    known.set(name, number)
+    return number
+  }
+}
+
+type Piece = Omit<Part, 'bbox'> & Pick<Entity, 'handle_hex'> & { insert_handle_path?: string[] }
+
+export function snapGeometry(pieces: Piece[]): SnapGeometry {
+  const result: SnapGeometry = { layers: [], objects: [], edges: [], ends: [] }
+  const layerOf = numbering(result.layers)
+  const ownerOf = numbering(result.objects)
+
+  for (const { etype, layer: name, points, closed, handle_hex, insert_handle_path: path } of pieces) {
     if (points.length < 2) continue
-    if (!layerIndex.has(name)) layerIndex.set(name, result.layers.push(name) - 1)
-    const layer = layerIndex.get(name)!
+    const top = path?.[0]
+    const place = () => ({
+      layer: layerOf(name, name),
+      owner: top ? ownerOf(top, { handle_hex: top, etype: 'INSERT', closed: false }) : ownerOf(handle_hex, { handle_hex, etype, closed }),
+    })
     if (etype === 'LINE' || etype === 'LWPOLYLINE' || etype === 'POLYLINE') {
-      addPolyline(closed ? [...points, points[0]!] : points, layer)
+      const at = place()
+      for (const edge of edgesOf(closed ? [...points, points[0]!] : points)) result.edges.push({ ...edge, ...at })
     } else if (etype === 'ARC' || etype === 'CIRCLE') {
       const arc = fitArc(points, etype === 'CIRCLE')
-      if (arc) result.arcs.push({ ...arc, layer })
+      if (arc) result.edges.push({ ...arc, ...place() })
     } else if ((etype === 'SPLINE' || etype === 'ELLIPSE') && !closed) {
-      result.ends.push({ at: points[0]!, layer }, { at: points.at(-1)!, layer })
+      const at = place()
+      result.ends.push({ at: points[0]!, ...at }, { at: points.at(-1)!, ...at })
     }
   }
   return result

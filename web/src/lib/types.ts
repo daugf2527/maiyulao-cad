@@ -1,4 +1,4 @@
-import type { Box, Entity, NoteText, Vec } from '../../shared/types.ts'
+import type { Box, ChangeAction, Edge, EditTarget, Entity, NoteText, Vec } from '../../shared/types.ts'
 
 export type { Doc, Entity } from '../../shared/types.ts'
 
@@ -92,12 +92,20 @@ export type Diff = {
   changes: Change[]
 }
 
-export type EditTool = 'move' | 'copy' | 'erase'
+export type ChangeTool =
+  | 'move' | 'copy' | 'rotate' | 'scale' | 'mirror' | 'offset' | 'trim' | 'extend' | 'break' | 'join' | 'fillet' | 'chamfer' | 'array' | 'erase'
+/** The lines that a change takes away and adds, until the CLI's own picture is there. */
+export type Sketch = { gone: Edge[]; shown: Edge[] }
+/** `targets` is left out when the change is about the selected objects. */
+export type Edit = { action: ChangeAction; targets?: EditTarget[]; sketch?: Sketch }
 export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text'
 /** The running command. `select` means that none is running. */
-export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | EditTool | DrawTool
-/** What the pointer does on the drawing. In `write` a click ends the text that is being typed. */
-export type Mode = 'select' | 'pan' | 'point' | 'note' | 'write'
+export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ChangeTool | DrawTool
+/**
+ * What the pointer does on the drawing. In `pick` a click takes one line for the running command, in `write` it ends
+ * the text that is being typed, and in `wait` it does nothing, because the command only takes something typed.
+ */
+export type Mode = 'select' | 'pan' | 'point' | 'pick' | 'wait' | 'note' | 'write'
 
 /** AutoCAD's drawing aids, from the status bar. */
 export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track'

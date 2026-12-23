@@ -49,12 +49,12 @@ To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages
 | `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
-| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`. Its button is one line in `src/features/viewer/tools.ts` |
+| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`, and those of a command that changes objects are in `changes/`, written as the questions it asks. Its button is one line in `src/features/viewer/tools.ts` |
 | `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
 | `src/i18n/` | All text on the page, one file for each language |
 | `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
-| `src/lib/` | Code without React parts that several features use: API, queries, formatting, types |
+| `src/lib/` | Code without React parts that several features use: API, queries, formatting, types. `edges.ts` and `curves.ts` have the maths for lines and arcs |
 | `src/assets/brand/` | The original logo, the name in each language, and the loading animation. Do not redraw them |
 
 Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.

@@ -1,24 +1,27 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Point, SnapGeometry } from '../../../../shared/types.ts'
-import { findSnap, indexSnap } from './snap.ts'
+import { indexEdges } from '../../../lib/edgeIndex.ts'
+import { findSnap } from './snap.ts'
 
 const geometry: SnapGeometry = {
   layers: ['Walls', 'Doors'],
-  lines: [
-    { a: [0, 0], b: [100, 0], layer: 0 },
-    { a: [30, -20], b: [30, 20], layer: 0 },
-    { a: [0, 50], b: [100, 50], layer: 1 },
+  objects: ['1', '2', '3', '4', '5', '6'].map((handle_hex) => ({ handle_hex, etype: 'LINE', closed: false })),
+  edges: [
+    { a: [0, 0], b: [100, 0], layer: 0, owner: 0 },
+    { a: [30, -20], b: [30, 20], layer: 0, owner: 1 },
+    { a: [0, 50], b: [100, 50], layer: 1, owner: 2 },
+    { center: [200, 0], radius: 10, start: 0, sweep: 2 * Math.PI, layer: 0, owner: 3 },
+    { center: [70, 0], radius: 5, start: 0, sweep: -Math.PI / 2, layer: 0, owner: 4 },
   ],
-  arcs: [
-    { center: [200, 0], radius: 10, start: 0, sweep: 2 * Math.PI, layer: 0 },
-    { center: [70, 0], radius: 5, start: 0, sweep: -Math.PI / 2, layer: 0 },
-  ],
-  ends: [{ at: [300, 300], layer: 0 }],
+  ends: [{ at: [300, 300], layer: 0, owner: 5 }],
 }
-const index = indexSnap(geometry)
-const look = (x: number, y: number, more: { from?: Point; hidden?: Set<string> } = {}) =>
-  findSnap({ indexes: [index], at: { x, y }, reach: 2, hidden: more.hidden ?? new Set(), from: more.from })
+const index = indexEdges(geometry)
+const nothing = new Set<string>()
+const look = (x: number, y: number, more: { from?: Point; hidden?: Set<string>; gone?: Set<string> } = {}) =>
+  findSnap({
+    indexes: [index], at: { x, y }, reach: 2, leftOut: { hidden: more.hidden ?? nothing, gone: more.gone ?? nothing }, from: more.from,
+  })
 const expect = (snap: ReturnType<typeof look>, kind: string, x: number, y: number) => {
   assert.equal(snap?.kind, kind)
   assert.ok(Math.hypot(snap!.at.x - x, snap!.at.y - y) < 1e-9, JSON.stringify(snap))
@@ -32,9 +35,10 @@ test('finds the exact ends and middle of a line', () => {
 
 test('finds where lines and arcs really cross', () => {
   expect(look(30.8, 0.6), 'intersection', 30, 0)
-  const arcs = indexSnap({ ...geometry, arcs: [{ center: [50, 40], radius: 20, start: 0, sweep: 2 * Math.PI, layer: 0 }] })
+  const circle = { center: [50, 40] as [number, number], radius: 20, start: 0, sweep: 2 * Math.PI, layer: 0, owner: 3 }
+  const arcs = indexEdges({ ...geometry, edges: [...geometry.edges, circle] })
   const x = 50 + Math.sqrt(20 ** 2 - 10 ** 2)
-  expect(findSnap({ indexes: [arcs], at: { x: x + 0.3, y: 50.2 }, reach: 1, hidden: new Set() }), 'intersection', x, 50)
+  expect(findSnap({ indexes: [arcs], at: { x: x + 0.3, y: 50.2 }, reach: 1, leftOut: { hidden: nothing, gone: nothing } }), 'intersection', x, 50)
 })
 
 test('circles give quadrants, and their centre from anywhere on the edge', () => {
@@ -53,7 +57,8 @@ test('perpendicular needs a first point', () => {
   expect(look(80.5, 50.5, { from: { x: 80, y: 7 } }), 'perpendicular', 80, 50)
 })
 
-test('hidden layers and empty space give nothing', () => {
+test('hidden layers, changed objects and empty space give nothing', () => {
+  assert.equal(look(1, 1, { gone: new Set(['1']) }), null)
   assert.equal(look(1, 50, { hidden: new Set(['Doors']) }), null)
   assert.equal(look(150, 150), null)
 })

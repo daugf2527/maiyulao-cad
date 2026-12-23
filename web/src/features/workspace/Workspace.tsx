@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { MAX_TARGETS, type Box, type ExportKind } from '../../../shared/types'
+import type { Box, Entity, ExportKind } from '../../../shared/types'
+import type { Messages } from '../../i18n/en'
 import { useI18n } from '../../i18n/useI18n'
 import { api, errorText } from '../../lib/api'
 import { boxAround, boxSize } from '../../../shared/box'
@@ -13,7 +14,7 @@ import { Segments } from '../../ui/Segments'
 import { Problem, Working } from '../../ui/Status'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
-import { OPTION_KEYS } from '../commands/draft'
+import { OPTION_KEYS } from '../commands/options'
 import { usualHeight } from '../commands/textHeight'
 import { useCommand } from '../commands/useCommand'
 import { useCommandLine } from '../commands/useCommandLine'
@@ -43,6 +44,7 @@ import { Viewer, type ViewerHandle } from '../viewer/Viewer'
 import { DetailsPanel } from './DetailsPanel'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
+import { useLines } from './useLines'
 import { useLayerVisibility } from './useLayerVisibility'
 import { useSheet } from './useSheet'
 
@@ -61,7 +63,17 @@ type Props = {
   onClearBefore: () => void
 }
 
+const NONE: Entity[] = []
 const isWide = () => window.matchMedia('(min-width: 1024px)').matches
+
+/** Without the last digits, which are only rounding. */
+const numberText = (value: number) => `${Number(value.toPrecision(10))}`
+/** Some prompts mention the sizes in use, such as the radius. */
+function promptText({ prompts }: Messages, id: Exclude<keyof Messages['prompts'], 'objects'>, values: number[]): string {
+  const prompt = prompts[id]
+  const [first = '', second = ''] = values.map(numberText)
+  return typeof prompt === 'string' ? prompt : prompt(first, second)
+}
 
 /** One open drawing. It joins the viewer and the panels; the work itself is in their own folders. */
 export function Workspace({ doc, edits, before, theme, opening, notify, toast, ...actions }: Props) {
@@ -92,35 +104,32 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const editing = useEditing({ edits, settling: sheet.settling, notify })
 
   const clearSelection = useCallback(() => setFocus((now) => (now?.kind === 'entities' ? null : now)), [])
+  const { lines, gone, finder, added } = useLines({
+    known: sheet.snap.data, before: shownSide === 'before' ? sheet.snapId : null, history: edits.history, pending: editing.pending, hidden: layers.hidden,
+  })
   const command = useCommand({
     selection,
-    canEdit: (tool) => {
-      const why =
-        shownSide === 'before' ? t.edit.olderVersion
-        : layout !== 'Model' ? t.edit.onlyModel
-        : (tool === 'move' || tool === 'copy' || tool === 'erase') && selection.length > MAX_TARGETS ? t.errors.EDIT_TOO_MANY
-        : null
+    finder,
+    canEdit: () => {
+      const why = shownSide === 'before' ? t.edit.olderVersion : layout === 'Model' ? null : t.edit.onlyModel
       if (why) notify(why, { bad: true })
       return why === null
     },
-    onEdit: (action) => {
-      editing.change(action, selection)
+    onEdit: (edit) => {
+      editing.change(edit, edit.targets ? NONE : selection)
       // The copies are finished with Enter, so the same objects can be copied again.
-      if (action.op !== 'copy') clearSelection()
+      if (edit.action.op !== 'copy') clearSelection()
     },
-    onDraw: (shapes) => editing.change({ op: 'add', layer: layer.name, shapes }, []),
+    onProblem: (problem) => notify(t.errors[problem], { bad: true }),
+    onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, shapes } }, NONE),
     textHeight: usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0),
     onClear: clearSelection,
     onZoom: (scale) => (scale === 'all' ? viewer.current?.fit() : viewer.current?.zoomTo(scale)),
   })
-  const snapping = aids.on.has('snap') && command.mode === 'point'
-  const known = sheet.snap.data
-  const added = known ? edits.addedSince(known.id) : null
-  // Snap points of an older version still work when things were only added since. Those are drawn here, so they are known too.
-  const usable = known && (added || known.id === sheet.snapId) ? known.geometry : undefined
+  const needsLines = command.mode === 'pick' || (command.mode === 'point' && aids.on.has('snap'))
   const fresh = useMemo(() => {
-    const drawing = editing.pending.flatMap(({ action }) => (action.op === 'add' && !added?.includes(action) ? [action] : []))
-    return snapOf([...(added ?? []), ...drawing, { layer: layer.name, shapes: command.shapes }])
+    const drawing = editing.pending.flatMap(({ edit: { action } }) => (action.op === 'add' && !added.includes(action) ? [action] : []))
+    return snapOf([...added, ...drawing, { layer: layer.name, shapes: command.shapes }])
   }, [added, editing.pending, command.shapes, layer.name])
 
   const save = useMutation({
@@ -175,12 +184,24 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     text: start('text'),
     move: start('move'),
     copy: start('copy'),
+    rotate: start('rotate'),
+    scale: start('scale'),
+    mirror: start('mirror'),
+    offset: start('offset'),
+    trim: start('trim'),
+    extend: start('extend'),
+    break: start('break'),
+    join: start('join'),
+    fillet: start('fillet'),
+    chamfer: start('chamfer'),
+    array: start('array'),
     erase: start('erase'),
     distance: start('distance'),
     note: start('note'),
     pan: start('pan'),
     zoom: start('zoom'),
-    undo: () => command.undoPoint() || travel(editing.undo),
+    // TRIM and the like go on, so one wrong click does not end them.
+    undo: () => command.undoPoint() || (command.repeats ? editing.undo() : travel(editing.undo)),
     redo: () => travel(editing.redo),
     save: () => (edits.edited ? exportFile('drawing') : notify(t.edit.nothingToSave)),
     open: actions.onOpen,
@@ -322,7 +343,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   room={roomOf(focus)}
                   notes={notes}
                   selection={selection}
-                  leaving={command.tool === 'move' && command.from !== null}
+                  leaving={command.lifting}
                   pending={editing.pending}
                   paint={paint}
                   writing={command.writing && { ...command.writing, color: paint(layer.name) }}
@@ -332,11 +353,12 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                     typed: line.typed,
                     aids: aids.on,
                     polarStep: aids.polarStep,
-                    snap: snapping && usable ? [usable, fresh] : [],
-                    carried: command.tool === 'move' || command.tool === 'copy' ? selection : undefined,
-                    drawn: command.preview
+                    snap: aids.on.has('snap') && lines ? [lines, fresh] : [],
+                    gone,
+                    changed: command.changed ? { preview: command.changed, entities: selection } : undefined,
+                    drawn: command.drawn
                       ? {
-                          preview: command.preview,
+                          preview: command.drawn,
                           color: paint(layer.name),
                           ruler: command.tool === 'circle' || command.tool === 'arc' || command.tool === 'text',
                           boxed: command.tool === 'rectangle',
@@ -344,6 +366,13 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                       : undefined,
                     onPoint: command.point,
                   }}
+                  picks={{
+                    finder,
+                    preview: command.changedBy,
+                    onPick: command.pick,
+                    onMiss: (why) => notify(why === 'changing' ? t.edit.stillChanging : t.edit.noLine),
+                  }}
+                  picked={command.picked}
                   onPickPoint={picking.pickPoint}
                   onPickArea={picking.pickArea}
                   onZoom={setZoom}
@@ -372,9 +401,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                     onDelete={() => notes.remove(notes.open!.id)}
                     onClose={notes.close}
                   />
-                ) : snapping && !usable ? (
+                ) : needsLines && !lines ? (
                   <p role="status" className="floating rounded-md px-2.5 py-1.5 text-xs text-muted">
-                    {sheet.snap.isError ? t.viewer.noSnap : t.viewer.gettingSnap}
+                    {sheet.snap.isError ? t.viewer.noLines : t.viewer.gettingLines}
                   </p>
                 ) : (
                   focus?.kind === 'entities' && (
@@ -398,16 +427,12 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   <div className="flex min-w-0 justify-center @max-[52rem]:order-first @max-[52rem]:w-full @max-[52rem]:empty:hidden">
                     <CommandLine
                       name={command.tool === 'select' || command.tool === 'pan' ? null : t.commands[command.tool]}
-                      prompt={
-                        command.prompt === 'objects' ? t.prompts.objects(selection.length)
-                        : command.prompt === 'textHeight' ? t.prompts.textHeight(`${command.offeredHeight}`)
-                        : command.prompt && t.prompts[command.prompt]
-                      }
-                      options={command.options.map((id) => ({ keys: OPTION_KEYS[id][0]!, name: t.options[id] }))}
+                      prompt={command.prompt === 'objects' ? t.prompts.objects(selection.length) : command.prompt && promptText(t, command.prompt, command.values)}
+                      options={command.options.map((id) => ({ keys: OPTION_KEYS[id][0]!, name: t.options[id], isOffer: id === command.offer }))}
                       typed={line.typed}
                       offers={line.offers}
                       cursor={line.cursor}
-                      canEnter={command.canEnter}
+                      enter={typeof command.offer === 'number' ? t.commandLine.use(numberText(command.offer)) : command.canFinish ? t.common.done : null}
                       onRun={line.run}
                       onOption={line.answer}
                       onEnter={command.enter}

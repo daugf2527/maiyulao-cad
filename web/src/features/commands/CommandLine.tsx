@@ -1,4 +1,4 @@
-import { CheckIcon, XIcon } from 'lucide-react'
+import { XIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import type { CommandId } from '../../lib/commands'
 import { IconButton } from '../../ui/Buttons'
@@ -8,19 +8,22 @@ type Props = {
   name: string | null
   prompt: string | null
   /** What else the command can do now. `keys` can also be typed. */
-  options: { keys: string; name: string }[]
+  options: { keys: string; name: string; isOffer: boolean }[]
   typed: string
   offers: { id: CommandId; name: string }[]
   cursor: number
-  canEnter: boolean
+  /** What Enter does, or null when it has nothing to do. */
+  enter: string | null
   onRun: (id: CommandId) => void
   onOption: (keys: string) => void
   onEnter: () => void
   onCancel: () => void
 }
 
+const ENTER = '↵'
+
 /** What the running command needs next, and what is being typed. It is only there when it has something to say. */
-export function CommandLine({ name, prompt, options, typed, offers, cursor, canEnter, onRun, onOption, onEnter, onCancel }: Props) {
+export function CommandLine({ name, prompt, options, typed, offers, cursor, enter, onRun, onOption, onEnter, onCancel }: Props) {
   const { t } = useI18n()
   if (!prompt && !typed) return null
   return (
@@ -50,16 +53,16 @@ export function CommandLine({ name, prompt, options, typed, offers, cursor, canE
           {options.map((option) => (
             <button key={option.keys} type="button" className="control outlined px-2" onClick={() => onOption(option.keys)}>
               {option.name}
-              <span className="font-mono text-accent-ink">{option.keys}</span>
+              <span className="font-mono text-accent-ink">{option.keys}{option.isOffer && ` ${ENTER}`}</span>
             </button>
           ))}
           {typed && (
             <span className="border-r-2 border-accent pr-0.5 font-mono font-medium text-ink" aria-label={t.commandLine.typed}>{typed}</span>
           )}
-          {canEnter && (
+          {enter && (
             <button type="button" className="primary ml-1" onClick={onEnter}>
-              <CheckIcon className="size-3.5" aria-hidden="true" />
-              {t.common.done}
+              {enter}
+              <span className="font-mono" aria-hidden="true">{ENTER}</span>
             </button>
           )}
         </div>

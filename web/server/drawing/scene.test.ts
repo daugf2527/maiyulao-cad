@@ -30,7 +30,7 @@ test('an object the CLI sends in several pieces stays one object', () => {
 
 test('finds objects by their pieces, not by the empty space between them', () => {
   const objects = groupObjects([piece('8', [0, 0, 1, 1], ['A']), piece('9', [9, 9, 10, 10], ['A'])], [insert('A', ['A'])])
-  const scene = { units: null, objects, snap: { layers: [], lines: [], arcs: [], ends: [] } }
+  const scene = { units: null, objects, snap: { layers: [], objects: [], edges: [], ends: [] } }
   assert.equal(objectsIn(scene, [4, 4, 5, 5], 9).entities.length, 0)
   assert.equal(objectsIn(scene, [9, 9, 9, 9], 9).entities.length, 1)
   assert.equal(objectsIn(scene, [0, 0, 10, 10], 0).truncated, true)

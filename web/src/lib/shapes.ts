@@ -1,7 +1,4 @@
-import type { Shape, SnapGeometry, Vec } from '../../shared/types.ts'
-
-type Arc = Omit<SnapGeometry['arcs'][number], 'layer'>
-export type Edge = { a: Vec; b: Vec } | Arc
+import type { Arc, Edge, Shape, SnapGeometry, Vec } from '../../shared/types.ts'
 
 export const RADIANS = Math.PI / 180
 
@@ -44,12 +41,8 @@ export function edgesOf(shape: Shape): Edge[] {
 
 /** What object snap can find on new shapes, before the CLI has them. */
 export function snapOf(groups: { layer: string; shapes: Shape[] }[]): SnapGeometry {
-  const result: SnapGeometry = { layers: groups.map(({ layer }) => layer), lines: [], arcs: [], ends: [] }
-  groups.forEach(({ shapes }, layer) => {
-    for (const edge of shapes.flatMap(edgesOf)) {
-      if ('a' in edge) result.lines.push({ ...edge, layer })
-      else result.arcs.push({ ...edge, layer })
-    }
-  })
-  return result
+  const objects = groups.flatMap(({ shapes }) => shapes.map(() => ({ handle_hex: '', etype: '', closed: false })))
+  const edges = groups.flatMap(({ shapes }, layer) => shapes.map((shape) => ({ layer, edges: edgesOf(shape) })))
+    .flatMap((shape, owner) => shape.edges.map((edge) => ({ ...edge, layer: shape.layer, owner })))
+  return { layers: groups.map(({ layer }) => layer), objects, edges, ends: [] }
 }

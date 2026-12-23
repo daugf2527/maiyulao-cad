@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { apply, flip } from '../../shared/matrix.ts'
+import type { Vec } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
-import { toOperations } from './edit.ts'
+import { curveOperation, eachOperation } from './operations.ts'
 import { blamed, explain } from './refusal.ts'
+import { parseEdit } from './request.ts'
 
 const codeFor = (message: string, code = 'INVALID_ARGS') => explain(new CliError(code, message)).code
 
@@ -20,8 +23,18 @@ test('turns each refusal into a code the page can explain', () => {
   assert.equal(codeFor('draw order reference from 0x6C3A to 0x357F would be invalidated', 'LOSSY_WRITE_REFUSED'), 'EDIT_ORDER')
   assert.equal(codeFor('objects(14), xdata(2)', 'LOSSY_WRITE_REFUSED'), 'EDIT_FILE')
   assert.equal(codeFor('operations[0]: locked layer Walls'), 'EDIT_LOCKED')
+  assert.equal(codeFor('operations[0]: locked or missing layer Walls'), 'EDIT_LOCKED')
+  assert.equal(codeFor('operations[0]: placement requires LINE, ARC, CIRCLE, LWPOLYLINE or static INSERT'), 'EDIT_KIND')
+  assert.equal(codeFor('operations[0]: cannot duplicate source XDATA'), 'EDIT_PROTECTED')
+  assert.equal(codeFor('operations[0]: array spacing below coordinate precision'), 'EDIT_TOO_FINE')
+  assert.equal(codeFor('operations[0]: cutting edge 3E misses target'), 'EDIT_NO_CUT')
+  assert.equal(codeFor('operations[0]: offset collapsed or produced multiple paths'), 'EDIT_OFFSET')
+  assert.equal(codeFor('operations[0]: join needs an ordered chain with unique matching endpoints'), 'EDIT_JOIN')
+  assert.equal(codeFor('operations[0]: corner exceeds available line or coordinate precision'), 'EDIT_CORNER_BIG')
   assert.equal(codeFor('something new'), 'INVALID_ARGS')
 })
+
+const toOperations = (...args: Parameters<typeof eachOperation>) => eachOperation(...args).map((step) => step.operation)
 
 test('writes one operation for each object, with the block name only for blocks', () => {
   const targets = [{ handle_hex: 'A', etype: 'LINE' }, { handle_hex: 'B', etype: 'INSERT', block: '*U4' }]
@@ -30,4 +43,53 @@ test('writes one operation for each object, with the block name only for blocks'
     { op: 'copy', delta: [1, 2], handle_hex: 'B', etype: 'INSERT', block: '*U4', id: 'copy1' },
   ])
   assert.deepEqual(toOperations({ op: 'delete' }, targets.slice(0, 1)), [{ op: 'delete', handle_hex: 'A', etype: 'LINE' }])
+})
+
+test('a turned copy is a copy that is then turned around its own new place', () => {
+  const line = { handle_hex: 'A', etype: 'LINE' }
+  const [copy, rotate] = toOperations({ op: 'rotate', center: [0, 0], angle_deg: 90, copy_at: [10, 0] }, [line]) as Record<string, unknown>[]
+  assert.deepEqual([copy!.op, copy!.handle_hex, copy!.id], ['copy', 'A', 'copy0'])
+  assert.deepEqual([rotate!.op, rotate!.ref, rotate!.angle_deg, 'handle_hex' in rotate!], ['rotate', 'copy0', 90, false])
+  const [dx, dy] = copy!.delta as [number, number]
+  assert.ok(Math.abs(dx + 10) < 1e-9 && Math.abs(dy - 10) < 1e-9)
+  assert.deepEqual(toOperations({ op: 'scale', center: [0, 0], factor: 3, copy_at: [10, 0] }, [line])[0]!.delta, [20, 0])
+})
+
+test('the CLI cannot array text, so text is copied to each place', () => {
+  const grid = { op: 'array', rows: 2, cols: 2, spacing: [10, 5] } as const
+  assert.equal(toOperations({ ...grid, spacing: [10, 5] }, [{ handle_hex: 'A', etype: 'LINE' }]).length, 1)
+  const copies = toOperations({ ...grid, spacing: [10, 5] }, [{ handle_hex: 'B', etype: 'TEXT' }])
+  // Each one starts from the one before it, because the CLI takes a source only once.
+  assert.deepEqual(copies.map((copy) => copy.delta), [[10, 0], [-10, 5], [10, 0]])
+  assert.deepEqual(copies.map((copy) => copy.handle_hex ?? copy.ref), ['B', 'copy0.0', 'copy0.1'])
+})
+
+test('a circle of copies is made with two mirrors for each', () => {
+  const turned = toOperations({ op: 'polar', center: [1, 1], items: 3, step_deg: 90 }, [{ handle_hex: 'A', etype: 'LINE' }])
+  assert.deepEqual(turned.map((mirror) => mirror.handles), [['A'], ['copy0.0'], ['A'], ['copy0.1']])
+  const [first, second] = turned.map((mirror) => flip(mirror.axis as [Vec, Vec]))
+  const [x, y] = apply(second!, apply(first!, [11, 1]))
+  assert.ok(Math.abs(x - 1) < 1e-9 && Math.abs(y - 11) < 1e-9)
+})
+
+test('a change to lines is one operation, about one object or about all of them', () => {
+  const [a, b] = [{ handle_hex: 'A', etype: 'LINE' }, { handle_hex: 'B', etype: 'LINE' }]
+  assert.deepEqual(curveOperation({ op: 'trim', against: ['B'], pick: [1, 2] }, [a]), { op: 'trim', against: ['B'], pick: [1, 2], handle_hex: 'A' })
+  assert.deepEqual(curveOperation({ op: 'join', tolerance: 0 }, [a, b]), { op: 'join', tolerance: 0, handles: ['A', 'B'] })
+})
+
+test('only well-formed changes get through, without anything extra', () => {
+  const targets = [{ handle_hex: 'A', etype: 'LINE' }]
+  const parse = (action: object) => parseEdit({ action, targets }).action
+  assert.deepEqual(parse({ op: 'rotate', center: [0, 0], angle_deg: 30, layer: 'x' }), { op: 'rotate', center: [0, 0], angle_deg: 30 })
+  assert.deepEqual(parse({ op: 'extend', to: '1F', end: 'start' }), { op: 'extend', to: '1F', end: 'start' })
+  for (const bad of [
+    { op: 'scale', center: [0, 0], factor: 0 },
+    { op: 'array', rows: 1.5, cols: 2, spacing: [1, 1] },
+    { op: 'array', rows: 9999, cols: 9999, spacing: [1, 1] },
+    { op: 'trim', against: ['../x'], pick: [0, 0] },
+    { op: 'offset', distance: 5, side: 'up' },
+    { op: 'fillet', radius: -1, picks: [[0, 0], [1, 1]] },
+    { op: 'explode' },
+  ]) assert.throws(() => parse(bad), CliError)
 })

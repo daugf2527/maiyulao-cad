@@ -16,7 +16,7 @@ test('a bulge of 1 is half a circle, and a negative one bends the other way', ()
 test('new shapes can be snapped to at once', () => {
   const box = { type: 'polyline', points: [[0, 0], [10, 0], [10, 5]], bulges: [0, 1, 0], closed: true } as const
   const snap = snapOf([{ layer: 'Walls', shapes: [{ ...box, points: [...box.points] as [number, number][], bulges: [...box.bulges] }] }])
-  assert.deepEqual([snap.layers, snap.lines.length, snap.arcs.length], [['Walls'], 2, 1])
+  assert.deepEqual([snap.layers, snap.edges.map((edge) => 'sweep' in edge)], [['Walls'], [false, true, false]])
   const [arc] = edgesOf({ type: 'arc', center: [0, 0], radius: 1, start_deg: 350, end_deg: 20 })
   assert.ok(arc && 'sweep' in arc)
   near([arc.sweep], [Math.PI / 6])

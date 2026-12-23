@@ -7,6 +7,7 @@ export type Shape = { lines: string; areas: string }
 
 /** A bigger selection shows boxes for the rest, so it stays quick to draw. */
 const MAX_POINTS = 200_000
+const MAX_COPIES = 1000
 /** Enough objects for one path. Adding to a big selection then only draws the last path again. */
 const CHUNK = 2000
 /** Fine enough for the closest zoom, which is 400 times. */
@@ -24,6 +25,12 @@ export function chunksOf(entities: Entity[]): Chunk[] {
     for (const { parts } of chunk) for (const part of parts) points += part.points.length
   }
   return chunks
+}
+
+/** How many copies are drawn with all their lines, and how many more as boxes, so an array stays quick to draw. */
+export function copiesFor(entities: Entity[]): { full: number; boxes: number } {
+  const points = entities.reduce((sum, { parts }) => parts.reduce((all, part) => all + part.points.length, sum), 0)
+  return { full: Math.min(MAX_COPIES, Math.max(1, Math.floor(MAX_POINTS / Math.max(1, points)))), boxes: MAX_COPIES }
 }
 
 export const sameChunk = (a: Chunk, b: Chunk) =>

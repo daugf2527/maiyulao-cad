@@ -14,11 +14,12 @@ type Options = {
   setView: Dispatch<SetStateAction<View | null>>
   toWorld: (at: Point) => Point | null
   onFit: () => void
-  onMove: (at: Point, world: Point | null, touch: boolean) => void
+  onMove: (at: Point, world: Point | null, press: Press) => void
   onClick: (world: Point, press: Press) => void
   onWindow: (box: Box, crossing: boolean, press: Press) => void
 }
 export type Press = { touch: boolean; shift: boolean }
+const pressOf = (event: PointerEvent): Press => ({ touch: event.pointerType === 'touch', shift: event.shiftKey })
 export type Area = { from: Point; to: Point }
 
 const pointOf = (event: PointerEvent): Point => {
@@ -69,7 +70,7 @@ export function useGestures(options: Options) {
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const at = pointOf(event)
     const world = toWorld(at)
-    onMove(at, world, event.pointerType === 'touch')
+    onMove(at, world, pressOf(event))
     const last = pointers.current.get(event.pointerId)
     if (!last || !press.current) {
       if (stretching.current && world) setArea((a) => a && { ...a, to: world })
@@ -99,7 +100,7 @@ export function useGestures(options: Options) {
     const clicked = released && press.current?.moved === false && event.button === 0
     const boxed = released && press.current?.selecting === true && (press.current.moved || stretching.current)
     const start = press.current?.start
-    const how: Press = { touch: event.pointerType === 'touch', shift: event.shiftKey }
+    const how = pressOf(event)
     pointers.current.delete(event.pointerId)
     if (pointers.current.size > 0) return
     press.current = null

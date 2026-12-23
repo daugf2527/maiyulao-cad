@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
-import type { Box, Drawing, EditAction, Entity, Point, Vec } from '../../../shared/types'
+import type { AddAction, Box, Drawing, Entity, Point, Vec } from '../../../shared/types'
 import { useI18n } from '../../i18n/useI18n'
-import type { Mode, Units } from '../../lib/types'
+import type { Curve } from '../../lib/curves'
+import type { Edit, Mode, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
 import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
@@ -13,6 +14,8 @@ import type { Notes } from './notes/useNotes'
 import { NewShapes } from './points/NewShapes'
 import { PointInput, type PointHandle, type PointRequest } from './points/PointInput'
 import { TextEntry, type Writing } from './points/TextEntry'
+import { ChangePreview } from './selection/ChangePreview'
+import { CurvePick, PickedCurves, type PickRequest } from './selection/CurvePick'
 import type { Mark } from './selection/focus'
 import { Highlights, SelectArea } from './selection/Highlights'
 import { Objects } from './selection/Objects'
@@ -42,10 +45,13 @@ type Props = {
   /** The selected objects are about to leave their place. */
   leaving: boolean
   /** Changes that the picture does not show yet. */
-  pending: { action: EditAction; entities: Entity[] }[]
+  pending: { edit: Edit | { action: AddAction }; entities: Entity[] }[]
   /** The colour of new objects on a layer. */
   paint: (layer: string) => string
   points: PointRequest
+  picks: PickRequest
+  /** Lines that were already clicked for the running command. */
+  picked: Curve[]
   /** The text that is being typed on the drawing. */
   writing: Writing | null
   /** Returns false when there is nothing at that place. */
@@ -63,23 +69,27 @@ const TOUCH_REACH = 22
 /** A selection box that starts long after the click would only surprise. */
 const LATE_MS = 400
 
+const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddAction } => edit.action.op === 'add'
+
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, points, writing, onZoom, onRightClick } = props
+  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, points, picks, picked, writing, onZoom, onRightClick } = props
   const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
   const pointRef = useRef<PointHandle>(null)
   /** Where the pointer is now, or null when it is not over the drawing. */
-  const pointer = useRef<{ world: Point; reach: number } | null>(null)
+  const pointer = useRef<{ world: Point; reach: number; shift: boolean } | null>(null)
 
   useEffect(() => onZoom(percent), [percent, onZoom])
 
   const place = useCallback((p: Point): Point => (view ? toScreen(view, worldToSheet(drawing, p)) : { x: 0, y: 0 }), [view, drawing])
   const toWorld = (at: Point) => (view ? sheetToWorld(drawing, fromScreen(view, at)) : null)
   const reach = (pixels: number, touch: boolean) => (view ? worldPerPixel(drawing, view) * (touch ? TOUCH_REACH : pixels) : 0)
+  const asks = mode === 'point' || mode === 'pick'
+  const askReach = (touch: boolean) => reach(mode === 'pick' ? PICK_REACH : SNAP_REACH, touch)
 
   const pick = async (world: Point, press: Press) => {
     const asked = performance.now()
@@ -93,9 +103,9 @@ export function Viewer(props: Props) {
     setView,
     toWorld,
     onFit: fit,
-    onMove: (at, world, touch) => {
-      if (world) pointer.current = { world, reach: reach(SNAP_REACH, touch) }
-      const jump = world && pointRef.current?.move(world, reach(SNAP_REACH, touch))
+    onMove: (at, world, { touch, shift }) => {
+      if (world) pointer.current = { world, reach: askReach(touch), shift }
+      const jump = world && pointRef.current?.move(world, askReach(touch), shift)
       const cross = jump ? place(jump) : at
       const shown = jump ?? world
       // The crosshair and the coordinates change on every move, so they skip React and are written straight to the page.
@@ -106,12 +116,15 @@ export function Viewer(props: Props) {
       if (readoutRef.current && shown) readoutRef.current.textContent = `${shown.x.toFixed(4)}, ${shown.y.toFixed(4)}`
     },
     onClick: (world, press) => {
-      if (mode === 'point') pointRef.current?.click(world, reach(SNAP_REACH, press.touch))
+      if (asks) pointRef.current?.click(world, askReach(press.touch), press.shift)
       if (mode === 'note') notes.add(world)
       if (mode === 'select') void pick(world, press)
     },
     onWindow: props.onPickArea,
   })
+  const onSheet = view && { sheet: drawing, view, hidden, place }
+  /** The change so far, while the command only wants something typed. */
+  const waiting = mode === 'wait' ? points.changed?.preview(null) : null
   const cursor = dragging ? 'grabbing' : mode === 'pan' ? 'grab' : mode === 'write' ? 'text' : 'none'
 
   useImperativeHandle(ref, () => ({
@@ -124,8 +137,8 @@ export function Viewer(props: Props) {
   }))
   // A command that starts from the keyboard already knows where the pointer is.
   useLayoutEffect(() => {
-    if (mode === 'point' && pointer.current) pointRef.current?.move(pointer.current.world, pointer.current.reach)
-  }, [mode])
+    if (asks && pointer.current) pointRef.current?.move(pointer.current.world, pointer.current.reach, pointer.current.shift)
+  }, [asks, mode])
 
   return (
     <div
@@ -149,24 +162,17 @@ export function Viewer(props: Props) {
     >
       {view && points.aids.has('grid') && <Grid sheet={drawing} view={view} screen={screen} />}
       <div ref={hostRef} className="drawing pointer-events-none absolute inset-0 origin-top-left" />
-      {view && (
+      {view && onSheet && (
         <>
-          {pending.map(({ action, entities }, i) =>
-            action.op === 'move' || action.op === 'delete' ? (
-              <Objects key={i} entities={entities} sheet={drawing} view={view} hidden={hidden} look="gone" />
-            ) : null,
-          )}
-          {pending.map(({ action, entities }, i) =>
-            action.op === 'move' || action.op === 'copy' ? (
-              <Objects key={i} entities={entities} sheet={drawing} view={view} hidden={hidden} by={action.delta} />
-            ) : null,
+          {pending.map(({ edit, entities }, i) =>
+            isAdded(edit) ? null : <ChangePreview key={i} edit={edit} entities={entities} {...onSheet} decided />,
           )}
           {selection.length > 0 && (
             <Objects entities={selection} sheet={drawing} view={view} hidden={hidden} look={leaving ? 'faint' : undefined} />
           )}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
-            {pending.map(({ action }, i) =>
-              action.op === 'add' ? <NewShapes key={i} shapes={action.shapes} color={paint(action.layer)} place={place} /> : null,
+            {pending.map(({ edit }, i) =>
+              isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action.layer)} place={place} /> : null,
             )}
             <Highlights marks={marks} room={room} place={place} />
             {area && <SelectArea area={area} place={place} />}
@@ -175,14 +181,14 @@ export function Viewer(props: Props) {
             <PointInput
               ref={pointRef}
               {...points}
-              sheet={drawing}
-              view={view}
-              hidden={hidden}
+              {...onSheet}
               units={units}
-              place={place}
               dragging={dragging}
             />
           )}
+          {picked.length > 0 && <PickedCurves curves={picked} place={place} />}
+          {mode === 'pick' && <CurvePick ref={pointRef} {...picks} {...onSheet} />}
+          {waiting && points.changed && <ChangePreview edit={waiting} entities={points.changed.entities} {...onSheet} decided={false} />}
           {writing && points.drawn && (
             <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
               <NewShapes shapes={points.drawn.preview(null)} color={writing.color} place={place} />
@@ -192,7 +198,7 @@ export function Viewer(props: Props) {
           <NotePins notes={notes.notes} place={place} onOpen={notes.show} />
         </>
       )}
-      <Crosshair ref={crossRef} arm={Math.max(44, Math.round(screen.width * 0.05))} canSelect={mode === 'select'} hidden={cursor !== 'none'} />
+      <Crosshair ref={crossRef} arm={mode === 'pick' ? 0 : Math.max(44, Math.round(screen.width * 0.05))} canSelect={mode === 'select' || mode === 'pick'} hidden={cursor !== 'none'} />
       <p
         ref={readoutRef}
         className="pointer-events-none absolute bottom-[calc(var(--control)+28px)] left-4 font-mono text-[11px] text-muted tabular-nums @max-2xl:hidden"
