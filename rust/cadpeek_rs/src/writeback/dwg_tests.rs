@@ -65,3 +65,21 @@ fn dwg_anonymous_insert_requires_same_family_identity_and_transform() {
         assert!(!same_entity_geometry(&doc, &other, &a, &b));
     }
 }
+
+#[test]
+fn dwg_table_style_only_allows_removal_of_stale_bit() {
+    use acadrust::objects::{TableStyle, TableStyleFlags};
+    let mut original = TableStyle::standard();
+    original.flags = TableStyleFlags::from_bits_retain(8);
+    original.modern_unknown_long1 = 8;
+    let object = |s: TableStyle| ObjectType::TableStyle(Box::new(s));
+    let mut clean = original.clone();
+    clean.flags = TableStyleFlags::empty();
+    clean.modern_unknown_long1 = 0;
+    let before = object(original);
+    let after = object(clean.clone());
+    assert!(dwg::same_style(Some(&before), Some(&after)));
+    assert!(!dwg::same_style(Some(&after), Some(&before)));
+    clean.horizontal_margin += 1.0;
+    assert!(!dwg::same_style(Some(&before), Some(&object(clean))));
+}

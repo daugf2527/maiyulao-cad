@@ -16,6 +16,31 @@ fn dictionary(
     }
 }
 
+pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>) -> bool {
+    if a == b {
+        return a.is_some();
+    }
+    let (Some(ObjectType::TableStyle(x)), Some(ObjectType::TableStyle(y))) = (a, b) else {
+        return false;
+    };
+    // acadrust ebb1a6c5: write_table_style clears this obsolete DWG bit.
+    // R2010+ also exposes the same field in the raw long on readback.
+    const STALE_TABLE_STYLE_FLAG: i16 = 8;
+    if x.flags.bits() & STALE_TABLE_STYLE_FLAG == 0 {
+        return false;
+    }
+    let mut encoded = x.clone();
+    encoded
+        .flags
+        .remove(acadrust::objects::TableStyleFlags::from_bits_retain(
+            STALE_TABLE_STYLE_FLAG,
+        ));
+    if encoded.modern_unknown_long1 == i32::from(x.flags.bits()) {
+        encoded.modern_unknown_long1 = i32::from(encoded.flags.bits());
+    }
+    &encoded == y
+}
+
 fn verify_dictionary(
     expected: &CadDocument,
     actual: &CadDocument,
@@ -42,7 +67,7 @@ fn verify_dictionary(
                 ("ACAD_MLEADERSTYLE", Some(ObjectType::MultiLeaderStyle(_)))
                     | ("ACAD_TABLESTYLE", Some(ObjectType::TableStyle(_)))
             )
-            || actual.objects.get(h) != style
+            || !same_style(style, actual.objects.get(h))
         {
             return Err(loss(format!("Changed {name} entry {key} at {h}")));
         }
@@ -92,7 +117,7 @@ pub(super) fn verify(expected: &CadDocument, actual: &CadDocument) -> Result<(),
             _ => continue,
         };
         if let Some(h) = style.filter(|h| !h.is_null()) {
-            if !ok || expected.objects.get(&h) != actual.objects.get(&h) {
+            if !ok || !same_style(expected.objects.get(&h), actual.objects.get(&h)) {
                 return Err(loss(format!(
                     "Changed DWG style {h} referenced by entity {id}"
                 )));
