@@ -4163,6 +4163,14 @@ fn run() -> Result<(), CadError> {
                         req.chord_tol,
                         None,
                     )?;
+                    if !res.ok {
+                        // Both text and --json modes must exit non-zero with a canonical
+                        // error_code rather than returning ok=false at rc=0.
+                        return Err(CadError::invalid_args(
+                            res.error
+                                .unwrap_or_else(|| "EmptyGlbExport: no 3D geometry".to_string()),
+                        ));
+                    }
                     if args.common.json {
                         print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {
