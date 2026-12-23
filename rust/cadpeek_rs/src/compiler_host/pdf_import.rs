@@ -194,6 +194,8 @@ pub(super) fn import_pdf_in_process(
         "raster_coverage_ratio": outcome.raster_coverage_ratio,
         "has_raster_underlay": outcome.has_raster_underlay,
         "stroked_text_suspected": outcome.stroked_text_suspected,
+        "unsupported_shadings": outcome.unsupported_shadings,
+        "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
         "recover_report": recover_report,
         "mode": if recover { "recover" } else { "visual" },

@@ -86,6 +86,8 @@ pub(crate) struct PdfExportOutcome {
     pub has_raster_underlay: bool,
     pub is_raster_only: bool,
     pub stroked_text_suspected: bool,
+    pub unsupported_shadings: usize,
+    pub unsupported_patterns: usize,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -174,6 +176,39 @@ struct RawTextEntity {
     rgb: Option<[u8; 3]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlyphRunSig {
+    transform_bits: [u64; 6],
+    glyph_count: usize,
+    first_char_code: u32,
+}
+
+impl GlyphRunSig {
+    fn from_run(transform: Affine, glyph_run: &GlyphRun<'_, '_>) -> Self {
+        let coeffs = transform.as_coeffs();
+        let mut count = 0usize;
+        let mut first = 0u32;
+        for g in glyph_run.glyphs() {
+            if count == 0 {
+                first = g.char_code();
+            }
+            count += 1;
+        }
+        Self {
+            transform_bits: [
+                coeffs[0].to_bits(),
+                coeffs[1].to_bits(),
+                coeffs[2].to_bits(),
+                coeffs[3].to_bits(),
+                coeffs[4].to_bits(),
+                coeffs[5].to_bits(),
+            ],
+            glyph_count: count,
+            first_char_code: first,
+        }
+    }
+}
+
 struct PdfVectorCollector<'b> {
     page_bbox_mm: Rect,
     page_area_mm2: f64,
@@ -187,6 +222,9 @@ struct PdfVectorCollector<'b> {
     short_strokes: usize,
     raster_images: usize,
     raster_area_mm2: f64,
+    unsupported_shadings: usize,
+    unsupported_patterns: usize,
+    last_fill_glyph_run: Option<GlyphRunSig>,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
     font_cap_ratios: HashMap<u128, f64>,
@@ -223,6 +261,9 @@ impl<'b> PdfVectorCollector<'b> {
             short_strokes: 0,
             raster_images: 0,
             raster_area_mm2: 0.0,
+            unsupported_shadings: 0,
+            unsupported_patterns: 0,
+            last_fill_glyph_run: None,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
             font_cap_ratios: HashMap::new(),
@@ -424,10 +465,32 @@ fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
+enum ResolvedPaint {
+    Solid { rgb: [u8; 3], alpha: u8 },
+    UnsupportedShading,
+    UnsupportedTiling,
+}
+
+fn resolve_paint(paint: &Paint<'_>) -> ResolvedPaint {
     match paint {
-        Paint::Color(c) => Some(c.to_rgba().to_rgba8()),
-        Paint::Pattern(_) => None,
+        Paint::Color(c) => {
+            let [r, g, b, a] = c.to_rgba().to_rgba8();
+            ResolvedPaint::Solid {
+                rgb: [r, g, b],
+                alpha: a,
+            }
+        }
+        Paint::Pattern(pat) => match &**pat {
+            hayro_interpret::pattern::Pattern::Shading(_) => ResolvedPaint::UnsupportedShading,
+            hayro_interpret::pattern::Pattern::Tiling(_) => ResolvedPaint::UnsupportedTiling,
+        },
+    }
+}
+
+fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
+    match resolve_paint(paint) {
+        ResolvedPaint::Solid { rgb, alpha } => Some([rgb[0], rgb[1], rgb[2], alpha]),
+        ResolvedPaint::UnsupportedShading | ResolvedPaint::UnsupportedTiling => None,
     }
 }
 
@@ -664,15 +727,23 @@ fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool)
 
 impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+        self.last_fill_glyph_run = None;
         if self.is_budget_exhausted() {
             self.truncated_entities = true;
             return;
         }
-        let rgba = paint_rgba(&props.paint);
-        if rgba.is_some_and(|c| c[3] == 0) {
-            return;
-        }
-        let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
+        let rgb = match resolve_paint(&props.paint) {
+            ResolvedPaint::Solid { alpha: 0, .. } => return,
+            ResolvedPaint::Solid { rgb, .. } => Some(rgb),
+            ResolvedPaint::UnsupportedShading => {
+                self.unsupported_shadings = self.unsupported_shadings.saturating_add(1);
+                return;
+            }
+            ResolvedPaint::UnsupportedTiling => {
+                self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
+                return;
+            }
+        };
         let is_white = rgb.is_some_and(crate::pdf_guard::is_near_white_rgb);
         let clip = self.current_clip();
 
@@ -766,13 +837,30 @@ impl Device<'_> for PdfVectorCollector<'_> {
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        _draw_mode: &DrawMode,
+        draw_mode: &DrawMode,
     ) {
         // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
         // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
         // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
+        // For PDF `Tr=2`/`Tr=6` (`FillStroke`), `hayro-interpret` emits `Fill` immediately
+        // followed by `Stroke` on the exact same run/transform; skip only that paired `Stroke`.
+        let sig = GlyphRunSig::from_run(props.transform, glyph_run);
+        match draw_mode {
+            DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
+                self.last_fill_glyph_run = Some(sig);
+            }
+            DrawMode::Stroke(_) => {
+                if self.last_fill_glyph_run.take() == Some(sig) {
+                    return;
+                }
+            }
+            DrawMode::Invisible => {
+                self.last_fill_glyph_run = None;
+            }
+        }
         let rgb = paint_rgba(&props.paint).map(|c| [c[0], c[1], c[2]]);
         let layer = self.current_layer();
+        let clip = self.current_clip();
 
         for g in glyph_run.glyphs() {
             let text_str = match g.as_unicode() {
@@ -824,6 +912,19 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
                 None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
             };
+            if let Some(rect) = clip {
+                let end_x = origin.x + ux * adv_mm;
+                let end_y = origin.y + uy * adv_mm;
+                let up_x = -uy * height_mm;
+                let up_y = ux * height_mm;
+                let gx0 = origin.x.min(end_x).min(origin.x + up_x).min(end_x + up_x);
+                let gx1 = origin.x.max(end_x).max(origin.x + up_x).max(end_x + up_x);
+                let gy0 = origin.y.min(end_y).min(origin.y + up_y).min(end_y + up_y);
+                let gy1 = origin.y.max(end_y).max(origin.y + up_y).max(end_y + up_y);
+                if gx1 < rect.x0 || gx0 > rect.x1 || gy1 < rect.y0 || gy0 > rect.y1 {
+                    continue;
+                }
+            }
             let cap_ratio = match &**g {
                 Glyph::Outline(og) => {
                     let fk = og.identifier().font_key();
@@ -867,6 +968,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
     }
 
     fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+        self.last_fill_glyph_run = None;
         self.raster_images = self.raster_images.saturating_add(1);
         let clip_rect = self
             .current_clip()
@@ -924,11 +1026,75 @@ fn estimate_glyph_advance_mm(text: &str, height_mm: f64) -> f64 {
     (height_mm * sum_ratio).max(0.05)
 }
 
+/// Suppress duplicate overprinted glyphs (e.g. faux-bold double draws shifted by a fraction
+/// of glyph width, or duplicated invisible overlays matching visible glyphs) while preserving
+/// real repeated characters (`"11"`, `"00"`, `"AA"`) whose baseline step is ~1× advance.
+fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
+    if glyphs.len() <= 1 {
+        return glyphs.to_vec();
+    }
+    let mut order: Vec<usize> = (0..glyphs.len()).collect();
+    order.sort_by(|&a, &b| {
+        glyphs[a]
+            .layer
+            .cmp(&glyphs[b].layer)
+            .then_with(|| glyphs[a].text.cmp(&glyphs[b].text))
+            .then_with(|| glyphs[a].x_mm.total_cmp(&glyphs[b].x_mm))
+            .then_with(|| glyphs[a].y_mm.total_cmp(&glyphs[b].y_mm))
+    });
+    let mut drop_flags = vec![false; glyphs.len()];
+    let mut i = 0usize;
+    while i < order.len() {
+        let idx_i = order[i];
+        if drop_flags[idx_i] {
+            i += 1;
+            continue;
+        }
+        let gi = &glyphs[idx_i];
+        let tol_base = gi.adv_mm.max(gi.height_mm * 0.25);
+        let mut j = i + 1;
+        while j < order.len() {
+            let idx_j = order[j];
+            let gj = &glyphs[idx_j];
+            if gj.layer != gi.layer || gj.text != gi.text {
+                break;
+            }
+            let x_limit = tol_base * 1.25 * 0.35 + gi.height_mm * 1.25 * 0.25;
+            if gj.x_mm - gi.x_mm > x_limit {
+                break;
+            }
+            if !drop_flags[idx_j] {
+                let mut da = (gj.angle_rad - gi.angle_rad).abs();
+                if da > PI {
+                    da = TAU - da;
+                }
+                let h_ratio =
+                    (gj.height_mm / gi.height_mm.max(1e-9)).max(gi.height_mm / gj.height_mm.max(1e-9));
+                let dx = gj.x_mm - gi.x_mm;
+                let dy = gj.y_mm - gi.y_mm;
+                let along = (dx * gi.ux + dy * gi.uy).abs();
+                let perp = (-dx * gi.uy + dy * gi.ux).abs();
+                if da <= 0.12 && h_ratio <= 1.25 && along <= tol_base * 0.35 && perp <= gi.height_mm * 0.25 {
+                    drop_flags[idx_j] = true;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    glyphs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (!drop_flags[idx]).then(|| g.clone()))
+        .collect()
+}
+
 /// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
 fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if glyphs.is_empty() {
         return Vec::new();
     }
+    let deduped = deduplicate_overlapping_glyphs(glyphs);
     let mut out: Vec<RawTextEntity> = Vec::new();
     let mut cur_str = String::new();
     let mut start_x = 0.0_f64;
@@ -988,7 +1154,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
         cur_str.clear();
     };
 
-    for g in glyphs {
+    for g in &deduped {
         if active {
             let dx = g.x_mm - prev_x;
             let dy = g.y_mm - prev_y;
@@ -998,16 +1164,18 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             if da > PI {
                 da = TAU - da;
             }
-            let h_ratio = (g.height_mm / height.max(1e-6)).max(height / g.height_mm.max(1e-6));
+            let h_ratio = (g.height_mm / height.max(1e-9)).max(height / g.height_mm.max(1e-9));
+            let gap = along - prev_adv;
+            let adv_ref = prev_adv.max(height * 0.25);
             let same_line = da <= 0.12
                 && h_ratio <= 1.35
                 && perp <= height * 0.40
-                && along >= -height * 0.20
-                && along <= height * 2.2
-                && g.layer == layer;
+                && gap >= -adv_ref * 0.25
+                && gap <= height * 1.1
+                && g.layer == layer
+                && g.rgb == rgb;
             if same_line {
                 // Insert a single space if there is a clear inter-word gap beyond glyph advance.
-                let gap = along - prev_adv;
                 let is_space = g.text.chars().all(|c| c.is_whitespace());
                 if !is_space
                     && gap > height * 0.36
@@ -1125,6 +1293,8 @@ struct DecodedPdfPage {
     raster_images: usize,
     raster_area_mm2: f64,
     page_area_mm2: f64,
+    unsupported_shadings: usize,
+    unsupported_patterns: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
 }
@@ -1209,6 +1379,8 @@ fn decode_single_pdf_page(
         raster_images: collector.raster_images,
         raster_area_mm2: collector.raster_area_mm2,
         page_area_mm2: collector.page_area_mm2,
+        unsupported_shadings: collector.unsupported_shadings,
+        unsupported_patterns: collector.unsupported_patterns,
         truncated_entities: collector.truncated_entities,
         scale,
     })
@@ -1647,6 +1819,8 @@ pub(crate) fn load_single_pdf_page_for_export(
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
     let short_strokes = decoded.short_strokes;
+    let unsupported_shadings = decoded.unsupported_shadings;
+    let unsupported_patterns = decoded.unsupported_patterns;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (scale_ratio, scale_source, coord_scale, insunits) = match scale_mode {
@@ -1699,6 +1873,8 @@ pub(crate) fn load_single_pdf_page_for_export(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        unsupported_shadings,
+        unsupported_patterns,
         scale_ratio,
         scale_source,
         is_nts,
@@ -2297,5 +2473,100 @@ mod tests {
             .expect("export biarc curves");
         assert!(bia.doc.entities().any(|e| matches!(e, EntityType::Ellipse(_))));
         assert!(bia.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(p) if p.vertices.iter().any(|v| v.bulge.abs() > 1e-4))));
+    }
+
+    #[test]
+    fn pr5_tr2_fillstroke_faux_bold_clip_gap_and_shading_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Tr=2 (FillStroke) must emit once, Tr=1 (Stroke-only) must still emit,
+        //    double-0 Tr faux-bold (0.08em shift) must dedup while "1100" keeps repeats,
+        //    clipped-out text must be dropped, and wide-gap columns must stay split.
+        let txt_stream = "\
+BT /F1 12 Tf 2 Tr 1 0 0 1 20 180 Tm (Title) Tj ET\n\
+BT /F1 12 Tf 1 Tr 1 0 0 1 20 160 Tm (OUTLINE) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 140 Tm (BOLD) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20.8 140 Tm (BOLD) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 120 Tm (1100) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 100 Tm (L) Tj 1 0 0 1 42 100 Tm (R) Tj ET\n\
+q 0 0 120 120 re W n BT /F1 12 Tf 0 Tr 1 0 0 1 150 60 Tm (CLIPPED) Tj ET Q\n\
+q 0 0 120 120 re W n BT /F1 12 Tf 0 Tr 1 0 0 1 20 60 Tm (KEPT) Tj ET Q\n";
+        let t_path = dir.path().join("pr5_text.pdf");
+        std::fs::write(
+            &t_path,
+            build_minimal_pdf(220.0, 220.0, 0, txt_stream, None, false),
+        )
+        .unwrap();
+        let t_out = load_single_pdf_page_for_export(
+            &t_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export pr5_text");
+        let texts: Vec<String> = t_out
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|s| s == "Title"), "Tr=2 duplicated/missing: {texts:?}");
+        assert!(texts.iter().any(|s| s == "OUTLINE"), "Tr=1 missing: {texts:?}");
+        assert_eq!(
+            texts.iter().filter(|s| s.as_str() == "BOLD").count(),
+            1,
+            "double-0 Tr faux-bold must dedup: {texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "1100"), "real repeated chars lost: {texts:?}");
+        assert!(texts.iter().any(|s| s == "L") && texts.iter().any(|s| s == "R"), "columns merged: {texts:?}");
+        assert!(texts.iter().any(|s| s == "KEPT"), "in-clip text dropped: {texts:?}");
+        assert!(!texts.iter().any(|s| s.contains("CLIPPED")), "clipped-out text leaked: {texts:?}");
+
+        // 2. Axial `/Shading` (`sh`) must NOT become a solid ACI 7 black HATCH.
+        let mut sh_pdf = Vec::<u8>::new();
+        let sh_stream = "q 10 10 40 40 re W n /Sh0 sh Q\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{sh_stream}\nendstream", sh_stream.len()),
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_string(),
+        ];
+        use std::io::Write as _;
+        sh_pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offs = vec![0usize];
+        for (i, body) in objs.iter().enumerate() {
+            offs.push(sh_pdf.len());
+            let _ = writeln!(sh_pdf, "{} 0 obj\n{body}\nendobj", i + 1);
+        }
+        let xp = sh_pdf.len();
+        let _ = writeln!(sh_pdf, "xref\n0 {}", objs.len() + 1);
+        let _ = writeln!(sh_pdf, "0000000000 65535 f ");
+        for off in offs.iter().skip(1) {
+            let _ = writeln!(sh_pdf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            sh_pdf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xp}\n%%EOF",
+            objs.len() + 1
+        );
+        let sh_path = dir.path().join("pr5_shading.pdf");
+        std::fs::write(&sh_path, sh_pdf).unwrap();
+        let sh_out = load_single_pdf_page_for_export(
+            &sh_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export pr5_shading");
+        let hatch_count = sh_out
+            .doc
+            .entities()
+            .filter(|e| matches!(e, EntityType::Hatch(_)))
+            .count();
+        assert_eq!(hatch_count, 0, "shading must not become fake ACI 7 black HATCH");
+        assert!(sh_out.unsupported_shadings >= 1, "expected unsupported_shadings >= 1");
     }
 }
