@@ -1023,7 +1023,14 @@ impl Heap {
         ensure!(self.own_descriptor(id,key)?.is_none_or(|d|d.configurable),"TypeError: Cannot delete nonconfigurable property {key}");
         self.raw_delete_property(id,key)?;
         self.descriptors.entry(id).or_default().remove(key);
-        self.deleted_properties.entry(id).or_default().insert(key.into());
+        // `array_holes` already tracks deleted array indices and every array write keeps
+        // it current. A second record here would outlive `push`, `fill` and `sort`, which
+        // write elements directly, and hide the new element.
+        let array_index = matches!(self.get(id)?, HeapNode::Array(_))
+            && key.parse::<usize>().is_ok_and(|index| index.to_string() == key);
+        if !array_index {
+            self.deleted_properties.entry(id).or_default().insert(key.into());
+        }
         if let Some(props)=self.builtin_getters.get_mut(&id){props.remove(key);}
         Ok(())
     }
