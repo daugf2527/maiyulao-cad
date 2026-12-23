@@ -7,7 +7,7 @@ import { Logo, Wordmark } from '../../ui/Brand'
 import { ThemeButton } from '../../ui/Buttons'
 import { LanguageMenu } from '../../ui/LanguageMenu'
 import { Problem, Working } from '../../ui/Status'
-import { GridStage } from './GridStage'
+import { GridStage, Light } from './GridStage'
 
 type Props = {
   theme: Theme
@@ -28,6 +28,8 @@ export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample
         <ThemeButton theme={theme} onClick={onTheme} />
       </div>
       <section className="floating lit-card rise relative w-full max-w-sm rounded-xl p-5">
+        <span className="card-glow" aria-hidden="true"><Light /></span>
+        <span className="card-edge" aria-hidden="true"><Light /></span>
         {opening ? (
           <Working title={t.start.reading} detail={t.start.readingDetail} />
         ) : (
