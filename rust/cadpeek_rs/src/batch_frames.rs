@@ -4434,6 +4434,126 @@ const MAX_CATALOG_DEGRADED_REASONS: usize = 32;
 const MAX_CATALOG_DEGRADED_REASON_BYTES: usize = 256;
 
 #[derive(Default)]
+struct CatalogDegradedReason(Option<String>);
+
+impl<'de> Deserialize<'de> for CatalogDegradedReason {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ReasonVisitor;
+        impl<'de> serde::de::Visitor<'de> for ReasonVisitor {
+            type Value = CatalogDegradedReason;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a catalog degradation reason string or any ignored JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(
+                    (value.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                        && value.starts_with("max_files_truncated("))
+                        .then(|| value.to_owned()),
+                ))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(value)
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                    && value.starts_with("max_files_truncated(")
+                {
+                    Ok(CatalogDegradedReason(Some(value)))
+                } else {
+                    Ok(CatalogDegradedReason(None))
+                }
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(CatalogDegradedReason(None))
+            }
+        }
+
+        deserializer.deserialize_any(ReasonVisitor)
+    }
+}
+
+#[derive(Default)]
 struct CatalogDegradedReasons(Vec<String>);
 
 impl<'de> Deserialize<'de> for CatalogDegradedReasons {
@@ -4456,7 +4576,42 @@ impl<'de> Deserialize<'de> for CatalogDegradedReasons {
                 Ok(CatalogDegradedReasons::default())
             }
 
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
             fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
@@ -4468,24 +4623,12 @@ impl<'de> Deserialize<'de> for CatalogDegradedReasons {
                 A: serde::de::SeqAccess<'de>,
             {
                 let mut reasons = Vec::new();
-                let mut malformed = false;
-                for _ in 0..MAX_CATALOG_DEGRADED_REASONS {
-                    let Some(value) = seq.next_element::<serde_json::Value>()? else {
-                        break;
-                    };
-                    if let Some(reason) = value.as_str() {
-                        if reason.len() > MAX_CATALOG_DEGRADED_REASON_BYTES {
-                            malformed = true;
-                        } else if reason.starts_with("max_files_truncated(") {
-                            reasons.push(reason.to_owned());
+                while let Some(reason) = seq.next_element::<CatalogDegradedReason>()? {
+                    if let Some(reason) = reason.0 {
+                        if reasons.len() < MAX_CATALOG_DEGRADED_REASONS {
+                            reasons.push(reason);
                         }
-                    } else {
-                        malformed = true;
                     }
-                }
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                if malformed {
-                    reasons.clear();
                 }
                 Ok(CatalogDegradedReasons(reasons))
             }
