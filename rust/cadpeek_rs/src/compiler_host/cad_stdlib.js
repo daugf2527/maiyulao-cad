@@ -1505,7 +1505,8 @@ class EditTransaction {
   _collect(fn) {
     const tmp = new Drawing({ units: this._units, _collector: true });
     fn(tmp);
-    this.add(tmp._entities[0]);
+    // stroke() and hatch({ polygons }) emit one entity per edge or polygon. add() rejects "none".
+    for (let i = 0; i < Math.max(tmp._entities.length, 1); i++) this.add(tmp._entities[i]);
     return this;
   }
 
