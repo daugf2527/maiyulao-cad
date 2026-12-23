@@ -126,6 +126,7 @@ tempfile = { workspace = true }
 tiny-skia = "0.12"
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 kurbo = "0.13.1"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 cavalier_contours = "0.9.0"
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
@@ -134,7 +135,6 @@ zip = { version = "9.1", default-features = false, features = ["deflate-flate2"]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
 curvo = { version = "=0.3.3", default-features = false }
 flate2 = "1"
-nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false, features = ["extended"] }
