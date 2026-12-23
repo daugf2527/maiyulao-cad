@@ -682,15 +682,83 @@ pub struct ModuleContractReport {
     pub returned_object_keys: BTreeSet<String>,
     pub native_member_calls: BTreeSet<String>,
     pub dts_declared_names: BTreeSet<String>,
+    /// Public non-underscore method names -> JS parameter count for each JS `class` declaration.
+    pub js_class_methods: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Public non-underscore method names -> minimum required parameter count for each `.d.ts`
+    /// `class` or `interface` inside the target namespace.
+    pub dts_class_methods: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 struct StdlibContractVisitor<'a> {
     native_ident: &'a str,
     returned_object_keys: BTreeSet<String>,
     native_member_calls: BTreeSet<String>,
+    js_class_methods: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+fn is_public_method_name(name: &str) -> bool {
+    !name.is_empty() && name != "constructor" && !name.starts_with('_')
+}
+
+fn prop_name_str(key: &ast::PropName) -> Option<String> {
+    match key {
+        ast::PropName::Ident(ident) => Some(ident.sym.to_string()),
+        ast::PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+fn expr_key_name(expr: &ast::Expr) -> Option<String> {
+    match unwrap_parens(expr) {
+        ast::Expr::Ident(ident) => Some(ident.sym.to_string()),
+        ast::Expr::Lit(ast::Lit::Str(s)) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+fn js_method_arity(params: &[ast::Param]) -> usize {
+    params
+        .iter()
+        .filter(|p| !matches!(p.pat, ast::Pat::Rest(_)))
+        .count()
+}
+
+fn ts_required_arity(params: &[ast::TsFnParam]) -> usize {
+    params
+        .iter()
+        .take_while(|p| match p {
+            ast::TsFnParam::Ident(i) => !i.id.optional,
+            ast::TsFnParam::Array(a) => !a.optional,
+            ast::TsFnParam::Object(o) => !o.optional,
+            ast::TsFnParam::Rest(_) => false,
+        })
+        .count()
+}
+
+fn record_min_arity(map: &mut BTreeMap<String, usize>, name: String, arity: usize) {
+    map.entry(name)
+        .and_modify(|prev| *prev = (*prev).min(arity))
+        .or_insert(arity);
 }
 
 impl Visit for StdlibContractVisitor<'_> {
+    fn visit_class_decl(&mut self, class_decl: &ast::ClassDecl) {
+        let class_name = class_decl.ident.sym.to_string();
+        let entry = self.js_class_methods.entry(class_name).or_default();
+        for member in &class_decl.class.body {
+            if let ast::ClassMember::Method(m) = member {
+                if !m.is_static {
+                    if let Some(name) = prop_name_str(&m.key) {
+                        if is_public_method_name(&name) {
+                            record_min_arity(entry, name, js_method_arity(&m.function.params));
+                        }
+                    }
+                }
+            }
+        }
+        class_decl.visit_children_with(self);
+    }
+
     fn visit_module(&mut self, module: &ast::Module) {
         // Capture keys from the top-level `return { ... };` object literal.
         for item in &module.body {
@@ -752,6 +820,7 @@ struct DtsContractVisitor {
     namespace: String,
     in_target_ns: bool,
     declared_names: BTreeSet<String>,
+    class_methods: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl DtsContractVisitor {
@@ -761,16 +830,62 @@ impl DtsContractVisitor {
         }
     }
 
+    fn record_class_body(&mut self, type_name: &str, members: &[ast::ClassMember]) {
+        let entry = self.class_methods.entry(type_name.to_owned()).or_default();
+        for member in members {
+            match member {
+                ast::ClassMember::Method(m) if !m.is_static => {
+                    if let Some(name) = prop_name_str(&m.key) {
+                        if is_public_method_name(&name) {
+                            let req = m
+                                .function
+                                .params
+                                .iter()
+                                .take_while(|p| match &p.pat {
+                                    ast::Pat::Ident(i) => !i.id.optional,
+                                    ast::Pat::Array(a) => !a.optional,
+                                    ast::Pat::Object(o) => !o.optional,
+                                    ast::Pat::Assign(_) | ast::Pat::Rest(_) => false,
+                                    _ => true,
+                                })
+                                .count();
+                            record_min_arity(entry, name, req);
+                        }
+                    }
+                }
+                ast::ClassMember::TsIndexSignature(_) => {}
+                _ => {}
+            }
+        }
+    }
+
+    fn record_interface_body(&mut self, type_name: &str, body: &[ast::TsTypeElement]) {
+        let entry = self.class_methods.entry(type_name.to_owned()).or_default();
+        for el in body {
+            if let ast::TsTypeElement::TsMethodSignature(sig) = el {
+                if let Some(name) = expr_key_name(&sig.key) {
+                    if is_public_method_name(&name) {
+                        record_min_arity(entry, name, ts_required_arity(&sig.params));
+                    }
+                }
+            }
+        }
+    }
+
     fn record_decl(&mut self, decl: &ast::Decl) {
         match decl {
             ast::Decl::Fn(f) if self.in_target_ns => {
                 self.declared_names.insert(f.ident.sym.to_string());
             }
             ast::Decl::Class(c) if self.in_target_ns => {
-                self.declared_names.insert(c.ident.sym.to_string());
+                let name = c.ident.sym.to_string();
+                self.record_class_body(&name, &c.class.body);
+                self.declared_names.insert(name);
             }
             ast::Decl::TsInterface(i) if self.in_target_ns => {
-                self.declared_names.insert(i.id.sym.to_string());
+                let name = i.id.sym.to_string();
+                self.record_interface_body(&name, &i.body.body);
+                self.declared_names.insert(name);
             }
             ast::Decl::TsTypeAlias(t) if self.in_target_ns => {
                 self.declared_names.insert(t.id.sym.to_string());
@@ -855,6 +970,7 @@ pub fn inspect_module_contract(
         native_ident,
         returned_object_keys: BTreeSet::new(),
         native_member_calls: BTreeSet::new(),
+        js_class_methods: BTreeMap::new(),
     };
     js_module.visit_with(&mut js_visitor);
 
@@ -883,6 +999,7 @@ pub fn inspect_module_contract(
         namespace: namespace.to_owned(),
         in_target_ns: false,
         declared_names: BTreeSet::new(),
+        class_methods: BTreeMap::new(),
     };
     for item in &dts_module.body {
         match item {
@@ -898,5 +1015,7 @@ pub fn inspect_module_contract(
         returned_object_keys: js_visitor.returned_object_keys,
         native_member_calls: js_visitor.native_member_calls,
         dts_declared_names: dts_visitor.declared_names,
+        js_class_methods: js_visitor.js_class_methods,
+        dts_class_methods: dts_visitor.class_methods,
     })
 }

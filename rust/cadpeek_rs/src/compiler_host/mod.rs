@@ -1579,6 +1579,31 @@ mod tests {
             report.native_member_calls, expected_native,
             "NATIVE_METHODS drifted from AST-observed `__native.*` calls in cad_stdlib.js"
         );
+
+        // Enforce two-way class/interface method parity & required-arity compatibility.
+        for class_name in ["Drawing", "EditTransaction", "DrawingDoc", "Sketch", "ConstructionIR"] {
+            let js_methods = report
+                .js_class_methods
+                .get(class_name)
+                .unwrap_or_else(|| panic!("JS class '{class_name}' missing from cad_stdlib.js"));
+            let dts_methods = report
+                .dts_class_methods
+                .get(class_name)
+                .unwrap_or_else(|| panic!("TS declaration '{class_name}' missing from compiler.d.ts"));
+            let js_names: BTreeSet<&String> = js_methods.keys().collect();
+            let dts_names: BTreeSet<&String> = dts_methods.keys().collect();
+            assert_eq!(
+                js_names, dts_names,
+                "class '{class_name}' public methods drifted between cad_stdlib.js and compiler.d.ts"
+            );
+            for (method, &dts_min_req) in dts_methods {
+                let js_arity = js_methods[method];
+                assert!(
+                    dts_min_req <= js_arity,
+                    "{class_name}.{method}: .d.ts requires {dts_min_req} args but cad_stdlib.js declares {js_arity}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1689,5 +1714,37 @@ mod tests {
         assert_eq!(host.total_ir_entities, 10);
         assert!(host.release_ir(&handle_id));
         assert_eq!(host.total_ir_entities, 0);
+    }
+
+    #[test]
+    fn linear_pattern_rejects_total_output_exceeding_max_instances() {
+        let mut ir = ConstructionIr::new("mm");
+        ir.add_node(IrNodeSpec {
+            id: "seed".to_owned(),
+            kind: construction_ir::IrNodeKind::Primitive,
+            spec: json!({ "type": "point", "at": [0.0, 0.0] }),
+            layer: Some("0".to_owned()),
+            depends_on: Vec::new(),
+            protected: false,
+        })
+        .expect("seed node should succeed");
+        ir.cached_entities.insert(
+            "seed".to_owned(),
+            vec![json!({ "type": "point", "at": [0.0, 0.0] }); 200],
+        );
+        let err = ir
+            .add_node(IrNodeSpec {
+                id: "grid".to_owned(),
+                kind: construction_ir::IrNodeKind::LinearPattern,
+                spec: json!({ "source_node": "seed", "countX": 10, "countY": 10, "dx": 10.0, "dy": 10.0 }),
+                layer: Some("0".to_owned()),
+                depends_on: vec!["seed".to_owned()],
+                protected: false,
+            })
+            .expect_err("200 * 10 * 10 exceeds MAX_PATTERN_INSTANCES");
+        assert!(
+            err.contains("COACH_IR_INVALID_PATTERN") && err.contains("20000"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -2017,7 +2017,16 @@ fn eval_linear_pattern_node(
         .as_deref()
         .or_else(|| obj.get("layer").and_then(Value::as_str));
 
-    let mut out = Vec::with_capacity((cx as usize) * (cy as usize) * src_entities.len());
+    let total_out = (cx as usize)
+        .saturating_mul(cy as usize)
+        .saturating_mul(src_entities.len());
+    if total_out > MAX_PATTERN_INSTANCES {
+        return Err(format!(
+            "COACH_IR_INVALID_PATTERN: linear pattern '{}' would generate {total_out} entities (max {MAX_PATTERN_INSTANCES})",
+            node.id
+        ));
+    }
+    let mut out = Vec::with_capacity(total_out);
     for iy in 0..(cy as usize) {
         for ix in 0..(cx as usize) {
             let tx = (ix as f64) * dx;

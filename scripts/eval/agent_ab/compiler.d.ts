@@ -138,11 +138,13 @@ declare namespace cad {
     audit(opts?: Opts): Result;
     render(out: string, opts?: Opts): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
+    close(): Result;
+    dispose(): Result;
   }
 
   class Drawing {
-    constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; wipeout_frame?: number });
-    layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
+    constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
+    layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
     arc(cx: number | Pt, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
@@ -172,7 +174,7 @@ declare namespace cad {
   }
 
   class EditTransaction {
-    layer(name: string, opts?: { color?: number; linetype?: string; plot?: boolean }): this;
+    layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     add(entitySpec: object): this;
     line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
@@ -198,8 +200,22 @@ declare namespace cad {
     arcs: Record<string, { center: Pt; start: Pt; end: Pt; radius: number; start_deg: number; end_deg: number }>;
     primitives: Array<Record<string, any>>;
     dof: {
-      fully_constrained: boolean; underconstrained_count: number; underconstrained_vars: string[];
+      status?: "fully_constrained" | "underconstrained" | "redundant" | "mixed_over_and_under" | "conflicting" | "failed" | "solved_no_dof_analysis";
+      fully_constrained: boolean;
+      analysis_skipped?: boolean;
+      redundant_possible?: boolean;
+      underconstrained_count: number; underconstrained_vars: string[];
       unsatisfied_constraints: Array<{ index: number; kind: string; label?: string }>;
+      minimal_conflict_set?: Array<{ index: number; kind: string; label?: string }>;
+      conflict_timed_out?: boolean;
+      dm?: {
+        rows: number; vars: number; matched: number;
+        overconstrained_rows: number; overconstrained_vars: number;
+        overconstrained_constraints: Array<{ index: number; kind: string; label?: string }>;
+        underconstrained_rows: number; underconstrained_vars: number;
+        underconstrained_var_names: string[];
+        well_constrained_size: number; well_constrained_blocks: number; max_blt_block: number;
+      };
       warnings: Array<{ index?: number; kind?: string; label?: string; message: string }>;
     };
   }
@@ -261,6 +277,8 @@ declare namespace cad {
     toJSON(): object;
     flatten(): { units: string; layers: any[]; entities: any[] };
     compileTo(outputPath: string): Result;
+    close(): Result;
+    dispose(): Result;
   }
 
   class CoachError extends Error { code: string; detail?: any; }
