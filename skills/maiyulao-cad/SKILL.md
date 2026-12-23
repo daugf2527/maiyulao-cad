@@ -38,7 +38,7 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
-> **MCP Server Registration (default JS/TS `compiler` profile)**: Add `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. Since `v12.0.0`, the default MCP profile exposes only **`cad_eval`**. See §4 for legacy JSON profiles (`--profile core|aec|mcad|full|extended`).
+> **MCP Server Registration (default JS/TS `compiler` profile)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** Since `v12.0.0`, the default MCP profile exposes only **`cad_eval`**. See §4 for legacy JSON profiles (`--profile core|aec|mcad|full|extended`).
 
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
