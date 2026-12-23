@@ -4889,8 +4889,8 @@ pub fn search_catalog_paged_rs(
     } else {
         // Use the header read for this generation; do not re-open it after scanning.
         let header = load_catalog_header(cat_path)?;
-        let src = open_verified_catalog_source(cat_path, header.manifest)?;
         let coverage = catalog_coverage_from_header(&header);
+        let src = open_verified_catalog_source(cat_path, header.manifest)?;
         (cat_path.join("catalog_search.jsonl"), src, coverage)
     };
 
