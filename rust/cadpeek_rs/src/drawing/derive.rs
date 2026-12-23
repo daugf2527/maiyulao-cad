@@ -499,11 +499,16 @@ pub(super) fn apply(
                     e.common_mut().layer_handle = Some(layer.handle);
                 }
                 if let Some(text) = value {
-                    properties::check_text(&text)?;
-                    let EntityType::Text(t) = &mut e else {
-                        return Err("value requires TEXT".into());
-                    };
-                    t.value = text;
+                    match &mut e {
+                        EntityType::Text(t) => {
+                            properties::check_text(&text)?;
+                            t.value = text;
+                        }
+                        EntityType::MText(m) => {
+                            m.value = super::entities::encode_mtext_content(&text)?;
+                        }
+                        _ => return Err("value requires TEXT or MTEXT".into()),
+                    }
                 }
                 properties::apply(doc, &mut e, lineweight, color, linetype)?;
                 if doc.get_entity(h) == Some(&e) {

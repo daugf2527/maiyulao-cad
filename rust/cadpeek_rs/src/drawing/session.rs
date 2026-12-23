@@ -354,6 +354,14 @@ fn insertion_units_code(units: &str) -> Result<i16, String> {
     }
 }
 
+fn has_snap_expr(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.contains_key("snap"),
+        Value::Array(items) => items.iter().any(|it| it.as_object().is_some_and(|m| m.contains_key("snap"))),
+        _ => false,
+    }
+}
+
 fn is_deferred_raw(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
         return true;
@@ -362,6 +370,8 @@ fn is_deferred_raw(raw: &Value) -> bool {
         || obj.contains_key("baseline_from")
         || obj.contains_key("chain")
         || obj.contains_key("snaps")
+        || obj.contains_key("of")
+        || obj.values().any(has_snap_expr)
     {
         return true;
     }
@@ -423,27 +433,11 @@ fn item_kind_label(item: &Item) -> &'static str {
     }
 }
 
-fn apply_text_styles(
+fn register_text_styles(
     doc: &mut CadDocument,
-    font_file: Option<&str>,
-    bigfont_file: Option<&str>,
-    text_styles: Vec<TextStyleSpec>,
-) -> Result<(), String> {
+    text_styles: &[TextStyleSpec],
+) -> Result<bool, String> {
     let mut standard_font_set = false;
-    if let Some(style) = doc.text_styles.get_mut("Standard") {
-        if let Some(f) = font_file {
-            let trimmed = f.trim();
-            if trimmed.is_empty() {
-                return Err("font_file must not be empty".into());
-            }
-            style.font_file = trimmed.into();
-            standard_font_set = true;
-        }
-        if let Some(bf) = bigfont_file {
-            style.big_font_file = bf.trim().into();
-            standard_font_set = true;
-        }
-    }
     for ts in text_styles {
         let name = ts.name.trim().to_string();
         if !valid_name(&name) {
@@ -493,6 +487,31 @@ fn apply_text_styles(
                 .map_err(|e| format!("text style '{name}': {e}"))?;
         }
     }
+    Ok(standard_font_set)
+}
+
+fn apply_text_styles(
+    doc: &mut CadDocument,
+    font_file: Option<&str>,
+    bigfont_file: Option<&str>,
+    text_styles: Vec<TextStyleSpec>,
+) -> Result<(), String> {
+    let mut standard_font_set = false;
+    if let Some(style) = doc.text_styles.get_mut("Standard") {
+        if let Some(f) = font_file {
+            let trimmed = f.trim();
+            if trimmed.is_empty() {
+                return Err("font_file must not be empty".into());
+            }
+            style.font_file = trimmed.into();
+            standard_font_set = true;
+        }
+        if let Some(bf) = bigfont_file {
+            style.big_font_file = bf.trim().into();
+            standard_font_set = true;
+        }
+    }
+    standard_font_set |= register_text_styles(doc, &text_styles)?;
     if !standard_font_set {
         if let Some(style) = doc.text_styles.get_mut("Standard") {
             style.font_file = "simplex.shx".into();
@@ -626,6 +645,7 @@ impl NativeDrawingBuilder {
             if self.text_styles.len().saturating_add(specs.len()) > 128 {
                 return Err("maximum 128 text styles".into());
             }
+            register_text_styles(&mut self.doc, &specs)?;
             self.text_styles.extend(specs);
         }
         if let Some(arr) = opts.get("layouts") {

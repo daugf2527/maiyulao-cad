@@ -128,6 +128,7 @@ pub(super) enum Shape {
         rotation_deg: f64,
         #[serde(alias = "align")]
         justify: Option<String>,
+        style: Option<String>,
     },
     Attdef {
         tag: String,
@@ -140,6 +141,7 @@ pub(super) enum Shape {
         rotation_deg: f64,
         #[serde(default)]
         invisible: bool,
+        style: Option<String>,
     },
     Insert {
         block: String,
@@ -179,6 +181,7 @@ pub(super) enum Shape {
         width: f64,
         #[serde(default)]
         rotation_deg: f64,
+        style: Option<String>,
     },
     Leader {
         points: Vec<Point>,
@@ -196,7 +199,8 @@ pub(super) enum Shape {
         at: Point,
         cells: Vec<Vec<String>>,
         row_height: f64,
-        column_width: f64,
+        column_width: Option<f64>,
+        column_widths: Option<Vec<f64>>,
     },
     Dimension {
         vertex: Option<Point>,

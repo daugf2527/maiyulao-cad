@@ -10,6 +10,43 @@ declare namespace cad {
   type Opts = Record<string, any>;
   type Result = { ok: true; [k: string]: any };
 
+  interface SnapExpr {
+    snap: "endpoint" | "midpoint" | "parameter" | "intersection" | "center" | "quadrant" | "tangent" | "perpendicular" | "nearest" | "vertex";
+    of: string | [string, string];
+    end?: "start" | "end";
+    index?: number;
+    parameter?: number;
+    near?: Pt;
+    base?: Pt;
+    offset?: Pt;
+  }
+  type PtLike = Pt | SnapExpr;
+  type TargetRef = string | EntityRef | EntityInfo | { handle_hex?: string; handle?: string; id?: string };
+
+  class EntityRef {
+    readonly id: string;
+    readonly type: string;
+    start(offset?: Pt): SnapExpr;
+    end(offset?: Pt): SnapExpr;
+    mid(index?: number, offset?: Pt): SnapExpr;
+    center(offset?: Pt): SnapExpr;
+    quadrant(index: number, offset?: Pt): SnapExpr;
+  }
+
+  interface SnapApi {
+    endpoint(target: TargetRef, opts?: { end?: "start" | "end"; near?: Pt; offset?: Pt }): SnapExpr;
+    midpoint(target: TargetRef, opts?: { index?: number; offset?: Pt }): SnapExpr;
+    parameter(target: TargetRef, parameter: number, opts?: { index?: number; offset?: Pt }): SnapExpr;
+    intersection(a: TargetRef, b: TargetRef, opts?: { near?: Pt; offset?: Pt }): SnapExpr;
+    center(target: TargetRef, opts?: { offset?: Pt }): SnapExpr;
+    quadrant(target: TargetRef, index: number, opts?: { offset?: Pt }): SnapExpr;
+    tangent(target: TargetRef, baseOrOpts?: Pt | { base?: Pt; near?: Pt; offset?: Pt }, opts?: { near?: Pt; offset?: Pt }): SnapExpr;
+    perpendicular(target: TargetRef, baseOrOpts?: Pt | { base?: Pt; near?: Pt; offset?: Pt }, opts?: { near?: Pt; offset?: Pt }): SnapExpr;
+    nearest(target: TargetRef, near: Pt, opts?: { offset?: Pt }): SnapExpr;
+    vertex(target: TargetRef, index: number, opts?: { offset?: Pt }): SnapExpr;
+  }
+  const snap: SnapApi;
+
   type OffsetJoin = "miter" | "round" | "bevel";
   type BooleanOp = "union" | "difference" | "intersection" | "xor";
   type PreferredSide = "auto" | "top" | "bottom" | "left" | "right";
@@ -145,13 +182,17 @@ declare namespace cad {
   class Drawing {
     constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
-    line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
-    circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
-    arc(cx: number | Pt, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
+    linetype(name: string, pattern: number[], opts?: { description?: string }): this;
+    dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
+    textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
+    layout(name: string, paperMm: Pt, viewports: Array<{ locked?: boolean; center: Pt; size: Pt; view_center: Pt; view_height?: number; scale?: number }>, opts?: { plot_lineweights?: boolean; plot_scale?: string; plot_style?: string; plot_offset_mm?: Pt }): this;
+    line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
+    circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
+    arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
-    polyline(points: Pt[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
+    polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number; linetype?: string; lineweight?: number | string }): this;
     offsetPolyline(points: Pt[], delta: number, opts?: OffsetPolygonOpts): this;
     /** Native i_overlay 9.4 polygon offset (or cavalier_contours when closed=false); draws contours unless opts.draw === false. */
     offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
@@ -159,11 +200,40 @@ declare namespace cad {
     booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput, opts?: { draw?: boolean; layer?: string; color?: number }): BooleanPolygonsResult;
     /** Two-stage pure-Rust 2D non-overlapping label layout (interior rstar+SA or boundary Bekos+PAVA) with optional auto-drawing. */
     autoLayoutLabels(labels: LabelLayoutInput[], opts?: LabelLayoutOpts): LabelLayoutResult;
-    text(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string }): this;
-    mtext(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string }): this;
-    linearDim(p1: Pt | number, p2: Pt | number, optsOrX2?: Opts | number, y2?: number, opts?: { offset?: number; layer?: string; text?: string; axis?: "x" | "y" }): this;
+    point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
+    wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
+    attdef(tag: string, x: number | PtLike, y?: number | Opts, opts?: { height?: number; default?: string; prompt?: string; rotation_deg?: number; invisible?: boolean; style?: string; layer?: string }): this;
+    text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; rotation_deg?: number; layer?: string; justify?: string; style?: string }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string }): this;
+    leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
+    multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
+    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: Opts | number, y2?: number, opts?: { offset?: number; layer?: string; text?: string; text_override?: string; axis?: "x" | "y"; style?: string; dim_line_point?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
+    diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
+    angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
-    insert(blockName: string, x: number | Pt, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
+    insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string> }): this;
+    add(specEntity: object): EntityRef;
+    addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
+    addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
+    addArc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): EntityRef;
+    addPolyline(points: PtLike[], opts?: Opts): EntityRef;
+    addRect(x: number, y: number, w: number, h: number, opts?: Opts): EntityRef;
+    addPoint(x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
+    addText(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
+    addMtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
+    addInsert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
+    trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
+    extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;
+    breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
+    mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
+    array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
     polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
@@ -177,16 +247,46 @@ declare namespace cad {
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     add(entitySpec: object): this;
-    line(x1: number | Pt, y1: number | Pt, x2?: number | Opts, y2?: number, opts?: Opts): this;
-    circle(cx: number | Pt, cy: number, r?: number | Opts, opts?: Opts): this;
-    polyline(points: Pt[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
-    text(x: number | Pt, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string }): this;
-    insert(blockName: string, x: number | Pt, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
-    move(targets: string | EntityInfo | Array<string | EntityInfo>, dx: number, dy: number): this;
-    rotate(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, angleDeg: number): this;
-    scale(targets: string | EntityInfo | Array<string | EntityInfo>, cx: number, cy: number, factor: number): this;
-    delete(targets: string | EntityInfo | Array<string | EntityInfo>): this;
-    set(target: string | EntityInfo, patch: Opts): this;
+    line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
+    circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
+    arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
+    rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
+    polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
+    point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
+    wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
+    text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string; style?: string }): this;
+    leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
+    multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
+    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
+    diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
+    angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
+    addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
+    addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
+    addArc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): EntityRef;
+    addPolyline(points: PtLike[], opts?: Opts): EntityRef;
+    addRect(x: number, y: number, w: number, h: number, opts?: Opts): EntityRef;
+    addPoint(x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
+    addText(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
+    addMtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
+    addInsert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
+    trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
+    extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;
+    breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
+    mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
+    array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
+    move(targets: TargetRef | TargetRef[], dx: number, dy: number): this;
+    rotate(targets: TargetRef | TargetRef[], cx: number, cy: number, angleDeg: number): this;
+    scale(targets: TargetRef | TargetRef[], cx: number, cy: number, factor: number): this;
+    delete(targets: TargetRef | TargetRef[]): this;
+    set(target: TargetRef, patch: Opts): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
     commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
   }

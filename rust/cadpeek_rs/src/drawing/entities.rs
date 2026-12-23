@@ -34,6 +34,78 @@ fn canonical_text_style_name(doc: &CadDocument, name: &str) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
+fn resolve_text_style_name(doc: &CadDocument, requested: Option<&str>) -> Result<String, String> {
+    if let Some(name) = requested {
+        let style = doc
+            .text_styles
+            .get(name)
+            .ok_or_else(|| format!("unknown text style {name}"))?;
+        Ok(style.name.clone())
+    } else {
+        Ok(canonical_text_style_name(doc, "Standard"))
+    }
+}
+
+fn build_table_entity(
+    at: Point,
+    cells: Vec<Vec<String>>,
+    row_height: f64,
+    column_width: Option<f64>,
+    column_widths: Option<Vec<f64>>,
+) -> Result<EntityType, String> {
+    let cols = cells.first().map_or(0, Vec::len);
+    if cols == 0
+        || cells.len().saturating_mul(cols) > 4096
+        || cells.iter().any(|r| r.len() != cols)
+    {
+        return Err("expected rectangular table up to 4096 cells".into());
+    }
+    let widths = match (column_width, column_widths) {
+        (Some(w), None) => vec![positive(w, "column_width")?; cols],
+        (None, Some(ws)) => {
+            if ws.len() != cols {
+                return Err("column_widths length must match table column count".into());
+            }
+            ws.into_iter()
+                .map(|w| positive(w, "column_widths"))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => return Err("table requires column_width or column_widths".into()),
+        (Some(_), Some(_)) => {
+            return Err("use either column_width or column_widths on table, not both".into());
+        }
+    };
+    let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
+        .at(point(at))
+        .column_width(widths[0])
+        .row_height(positive(row_height, "row_height")?);
+    for (i, row) in cells.iter().enumerate() {
+        for (j, s) in row.iter().enumerate() {
+            super::properties::check_text(s)?;
+            table = table.cell_text(i, j, s);
+        }
+    }
+    let mut built = table.build();
+    for (col, w) in built.columns.iter_mut().zip(widths) {
+        col.width = w;
+    }
+    Ok(EntityType::Table(Box::new(built)))
+}
+
+pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
+    if value.trim().is_empty()
+        || value.encode_utf16().count() > 16384
+        || value.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return Err("invalid multiline text".into());
+    }
+    Ok(value
+        .replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace('\n', "\\P"))
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
@@ -218,6 +290,7 @@ pub(super) fn add_item(
             height,
             rotation_deg,
             justify,
+            style,
         } => {
             if value.trim().is_empty()
                 || value.contains(char::is_control)
@@ -228,7 +301,7 @@ pub(super) fn add_item(
             let mut t = acadrust::Text::with_value(value, point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
-            t.style = canonical_text_style_name(doc, &t.style);
+            t.style = resolve_text_style_name(doc, style.as_deref())?;
             if let Some(j) = justify {
                 super::properties::justify(&mut t, &j)?;
             }
@@ -242,6 +315,7 @@ pub(super) fn add_item(
             prompt,
             rotation_deg,
             invisible,
+            style,
         } => {
             if owner.is_none() || !valid_name(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
@@ -255,7 +329,7 @@ pub(super) fn add_item(
                 .with_position(point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation_degrees(rotation_deg.rem_euclid(360.));
-            def.text_style = canonical_text_style_name(doc, &def.text_style);
+            def.text_style = resolve_text_style_name(doc, style.as_deref())?;
             def.set_invisible(invisible);
             // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
             def.alignment_point = Vector3::ZERO;
@@ -342,23 +416,14 @@ pub(super) fn add_item(
             height,
             width,
             rotation_deg,
+            style,
         } => {
-            if value.trim().is_empty()
-                || value.encode_utf16().count() > 16384
-                || value.chars().any(|c| c.is_control() && c != '\n')
-            {
-                return Err("invalid multiline text".into());
-            }
-            let content = value
-                .replace('\\', "\\\\")
-                .replace('{', "\\{")
-                .replace('}', "\\}")
-                .replace('\n', "\\P");
+            let content = encode_mtext_content(&value)?;
             // AutoCAD allows rectangle_width == 0.0 to denote unbounded (no-wrap) MText.
             let mut m = acadrust::entities::MText::with_value(content, point(at))
                 .with_height(positive(height, "height")?)
                 .with_width(non_negative(width, "width")?);
-            m.style = canonical_text_style_name(doc, &m.style);
+            m.style = resolve_text_style_name(doc, style.as_deref())?;
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
             EntityType::MText(Box::new(m))
         }
@@ -417,26 +482,8 @@ pub(super) fn add_item(
             cells,
             row_height,
             column_width,
-        } => {
-            let cols = cells.first().map_or(0, Vec::len);
-            if cols == 0
-                || cells.len().saturating_mul(cols) > 4096
-                || cells.iter().any(|r| r.len() != cols)
-            {
-                return Err("expected rectangular table up to 4096 cells".into());
-            }
-            let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
-                .at(point(at))
-                .column_width(positive(column_width, "column_width")?)
-                .row_height(positive(row_height, "row_height")?);
-            for (i, row) in cells.iter().enumerate() {
-                for (j, s) in row.iter().enumerate() {
-                    super::properties::check_text(s)?;
-                    table = table.cell_text(i, j, s);
-                }
-            }
-            EntityType::Table(Box::new(table.build()))
-        }
+            column_widths,
+        } => build_table_entity(at, cells, row_height, column_width, column_widths)?,
         Dimension {
             vertex,
             text_override,
