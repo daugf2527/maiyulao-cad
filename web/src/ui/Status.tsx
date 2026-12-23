@@ -16,14 +16,15 @@ export function Working({ title, detail }: { title: string; detail?: string }) {
   )
 }
 
-export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+/** `action` is the name of the button, when something other than trying again helps. */
+export function Problem({ error, action, onRetry }: { error: unknown; action?: string; onRetry?: () => void }) {
   const { t } = useI18n()
   return (
     <div role="alert" className="m-4 flex flex-col items-start gap-3 rounded-xl bg-bad-soft p-4 text-xs">
       <p className="text-ink">{errorText(error, t)}</p>
       {onRetry && (
         <button type="button" className="control outlined px-2.5" onClick={onRetry}>
-          {t.common.tryAgain}
+          {action ?? t.common.tryAgain}
         </button>
       )}
     </div>

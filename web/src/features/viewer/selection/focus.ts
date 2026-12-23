@@ -1,9 +1,11 @@
-import type { Vec } from '../../../../shared/types'
-import { boxAround } from '../../../lib/box'
-import { changeKey } from '../../../lib/format'
-import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types'
-import type { Mark } from './Highlights'
-import { outline } from './hitTest'
+import type { Box, Vec } from '../../../../shared/types.ts'
+import { boxAround } from '../../../../shared/box.ts'
+import { changeKey } from '../../../lib/format.ts'
+import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types.ts'
+
+export type Tone = 'accent' | 'warn' | 'added' | 'removed'
+/** Something to point out with a box around it. */
+export type Mark = { key: string; box: Box; tone: Tone; dashed?: boolean }
 
 /** The one thing the person is looking at now. */
 export type Focus =
@@ -45,11 +47,21 @@ export function marksFor({ focus, tab, side, diff, issues, instances, issueSize 
         : [],
     )
   }
-  if (focus?.kind === 'entities') {
-    return focus.entities.map((entity, i) => ({ key: `${i}`, box: entity.bbox, tone: 'accent', line: outline(entity) ?? undefined }))
-  }
   const shown = [...(tab === 'check' ? issues : []), ...(focus?.kind === 'issue' ? [focus.issue] : [])]
   return shown.map((issue, i) => ({ key: `${issue.handle}-${i}`, box: boxAround(issue, issueSize), tone: 'warn', dashed: true }))
+}
+
+const NONE: Entity[] = []
+export const selectionOf = (focus: Focus | null): Entity[] => (focus?.kind === 'entities' ? focus.entities : NONE)
+
+/** `toggle` is for fingers, which have no Shift key: a second tap takes the object out again. */
+export type Take = 'add' | 'remove' | 'replace' | 'toggle'
+export function select(focus: Focus | null, found: Entity[], units: Units, take: Take): Focus | null {
+  const handles = new Set(found.map((entity) => entity.handle_hex))
+  const kept = take === 'replace' ? NONE : selectionOf(focus).filter((entity) => !handles.has(entity.handle_hex))
+  const known = selectionOf(focus).length - kept.length
+  const entities = take === 'remove' || (take === 'toggle' && known === found.length) ? kept : [...kept, ...found]
+  return entities.length > 0 ? { kind: 'entities', entities, units } : null
 }
 
 export const roomOf = (focus: Focus | null): Vec[] | null => (focus?.kind === 'room' ? focus.room.vertices : null)

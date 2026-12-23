@@ -3,8 +3,10 @@ import type { ExportKind } from '../../../shared/types'
 import { useI18n } from '../../i18n/useI18n'
 import { Menu } from '../../ui/Menu'
 
-type Item = { kind: ExportKind; name: string; detail: string }
-export function ExportMenu({ notes, saving, onExport }: {
+type Item = { kind: ExportKind; name: string; detail: string; disabled?: boolean }
+
+export function ExportMenu({ edited, notes, saving, onExport }: {
+  edited: boolean
   notes: number
   saving: boolean
   onExport: (kind: ExportKind) => void
@@ -23,10 +25,11 @@ export function ExportMenu({ notes, saving, onExport }: {
   ]
   const why = notes > 0 ? words.withNotes(notes) : words.needsNote
   const copies: Item[] = [
-    { kind: 'notes-dwg', name: words.dwg, detail: why },
-    { kind: 'notes-dxf', name: words.dxf, detail: why },
+    { kind: 'drawing', name: words.edited, detail: edited ? words.editedDetail : words.notEdited, disabled: !edited },
+    { kind: 'notes-dwg', name: words.dwg, detail: why, disabled: notes === 0 },
+    { kind: 'notes-dxf', name: words.dxf, detail: why, disabled: notes === 0 },
   ]
-  const group = (title: string, items: Item[], disabled = false) => (
+  const group = (title: string, items: Item[]) => (
     <div role="group" aria-label={title} className="border-line py-1 not-last:border-b">
       <p className="px-2.5 pt-1.5 pb-1 text-xs text-muted">{title}</p>
       {items.map((item) => (
@@ -34,7 +37,7 @@ export function ExportMenu({ notes, saving, onExport }: {
           key={item.kind}
           type="button"
           role="menuitem"
-          disabled={disabled}
+          disabled={item.disabled}
           className="row px-2 py-1 disabled:pointer-events-none disabled:opacity-50"
           onClick={() => onExport(item.kind)}
         >
@@ -58,9 +61,9 @@ export function ExportMenu({ notes, saving, onExport }: {
         </>
       }
     >
+      {group(words.copies, copies)}
       {group(words.drawing, files)}
       {group(words.lists, lists)}
-      {group(words.copies, copies, notes === 0)}
     </Menu>
   )
 }

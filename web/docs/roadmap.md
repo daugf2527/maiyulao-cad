@@ -17,21 +17,21 @@ Each step is finished, checked and committed before the next one starts.
 
 ### 1. Editing base
 
-- [ ] Keep a working copy for each open drawing, and remove old copies
-- [ ] Undo and redo
-- [ ] Delete, move and copy the selected objects
-- [ ] Preview while moving
-- [ ] Ortho (F8), and typing a length beside the cursor
-- [ ] A bar at the bottom for the drawing aids
-- [ ] Save as a new file, and warn before closing with unsaved changes
-- [ ] Explain clearly when the CLI refuses an edit
-- [ ] Stop CLI jobs that are no longer needed
+- [x] Keep a working copy for each open drawing, and remove old copies
+- [x] Undo and redo
+- [x] Delete, move and copy the selected objects
+- [x] Preview while moving
+- [x] Ortho (F8), and typing a length beside the cursor
+- [x] A bar at the bottom for the drawing aids
+- [x] Save as a new file, and warn before closing with unsaved changes
+- [x] Explain clearly when the CLI refuses an edit
+- [x] Stop CLI jobs that are no longer needed
 
 ### 2. Drawing
 
 - [ ] Line, polyline, rectangle, circle, arc and text
 - [ ] Object snap while drawing
-- [ ] Type a point, such as `100,50`
+- [x] Type a point, such as `100,50` (came with step 1)
 - [ ] Grid (F7), snap to grid (F9) and polar tracking (F10)
 - [ ] Object snap tracking (F11), last because it is the hardest
 - [ ] Choose the current layer
@@ -44,9 +44,12 @@ Each step is finished, checked and committed before the next one starts.
 
 ### 4. Command line
 
-- [ ] Type AutoCAD commands and short names, such as `L`, `M`, `CO` and `TR`
-- [ ] Show what the command needs next
-- [ ] Space or Enter repeats the last command
+Most of this came with step 1. Each new command adds its own names and prompts.
+
+- [x] Type AutoCAD commands and short names, such as `M`, `CO` and `DI`
+- [x] Show what the command needs next
+- [x] Space or Enter repeats the last command
+- [ ] Go through all commands once more when steps 2 and 3 are done
 
 ### 5. Properties
 
@@ -67,7 +70,10 @@ These come from the CLI. They were measured with version 12.0.0 on the 15 drawin
 | Limit | Measured |
 |---|---|
 | Some files cannot be edited: those with external references, and some older versions | A new line was accepted in 12 of 15 drawings |
-| Some objects are protected, such as those linked to a dimension or a hatch | 129 of 209 objects could be moved, trying up to 25 in each drawing |
+| Some objects are protected, such as those linked to a dimension or a hatch | 129 of 209 objects could be moved, trying up to 25 in each drawing. Asked for in [#443](https://github.com/daugf2527/maiyulao-cad/issues/443) |
+| Erasing is refused in many drawings, because their drawing order points to the object | All 497 objects in `blocks_and_tables_-_metric.dwg` were refused, and the lines tried in `canteen.dwg`. Asked for in [#440](https://github.com/daugf2527/maiyulao-cad/issues/440) |
+| One edit changes up to 1,024 objects | The CLI's own limit. Asked for in [#442](https://github.com/daugf2527/maiyulao-cad/issues/442) |
+| A refusal names only one protected object | The helper tries smaller groups to find the rest. Asked for in [#441](https://github.com/daugf2527/maiyulao-cad/issues/441) |
 | Large drawings take longer | An edit and redraw took about 0.1 seconds for a 57 KB file, and 2 to 3 seconds for a 2.5 MB file |
 
 Only objects in Model can be edited. Layout sheets are for viewing.

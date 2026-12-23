@@ -41,7 +41,7 @@ export const fileRoutes = new Hono()
   })
   .get('/diff', async (c) => {
     const { before, after } = versions(c)
-    return c.json(await askOnce(after, ['diff', before.file, after.file, ...sheetArgs(c)]))
+    return c.json(await askOnce(after, ['diff', before.file, after.file, ...sheetArgs(c)], c.req.raw.signal))
   })
   .post('/diff/pdf', async (c) => {
     const { before, after } = versions(c)

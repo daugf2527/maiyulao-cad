@@ -9,6 +9,7 @@ import { LanguageMenu } from '../../ui/LanguageMenu'
 
 type Props = {
   fileName: string
+  unsaved: boolean
   sheet: string | undefined
   sheets: string[]
   theme: Theme
@@ -27,7 +28,7 @@ type Props = {
 
 export function Header(props: Props) {
   const { t } = useI18n()
-  const { fileName, sheet, sheets, theme, layersOpen, panelOpen, tabs, search, exportMenu } = props
+  const { fileName, unsaved, sheet, sheets, theme, layersOpen, panelOpen, tabs, search, exportMenu } = props
   const sheetName = (name: string) => (name === 'Model' ? t.header.model : name)
   return (
     <header className="relative z-20 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-bar px-2.5">
@@ -59,6 +60,7 @@ export function Header(props: Props) {
       <button type="button" className="control min-w-0 shrink px-2" title={t.header.openAnother(fileName)} onClick={props.onOpen}>
         <FolderOpenIcon className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="max-w-44 truncate text-ink">{fileName}</span>
+        {unsaved && <span role="img" aria-label={t.header.unsaved} title={t.header.unsaved} className="size-1.5 shrink-0 rounded-full bg-accent" />}
       </button>
       {sheets.length > 1 && (
         <ChoiceMenu

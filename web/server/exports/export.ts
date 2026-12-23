@@ -2,7 +2,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ExportKind, NoteText } from '../../shared/types.ts'
 import { runCli } from '../cli/run.ts'
-import { tempFile, type Doc } from '../documents/store.ts'
+import { tempFile, type StoredDoc } from '../documents/store.ts'
 
 type Options = { layout: string; notes: NoteText[]; includeAudit: boolean }
 type Output = { data: Uint8Array<ArrayBuffer>; fileName: string; type: string }
@@ -14,7 +14,7 @@ const TYPES: Record<string, string> = {
   '.csv': 'text/csv; charset=utf-8',
 }
 
-const KINDS: Record<ExportKind, { ext: string; suffix: string }> = {
+const KINDS: Record<Exclude<ExportKind, 'drawing'>, { ext: string; suffix: string }> = {
   pdf: { ext: '.pdf', suffix: '' },
   'pdf-all': { ext: '.pdf', suffix: '-all-sheets' },
   svg: { ext: '.svg', suffix: '' },
@@ -31,9 +31,11 @@ async function take(file: string, fileName: string): Promise<Output> {
   return { data, fileName, type }
 }
 
-export async function exportDoc(doc: Doc, kind: ExportKind, options: Options): Promise<Output> {
+export async function exportDoc(doc: StoredDoc, kind: ExportKind, options: Options): Promise<Output> {
+  const { name } = path.parse(doc.name)
+  if (kind === 'drawing') return take(doc.file, `${name}-edited${path.extname(doc.file)}`)
   const { ext, suffix } = KINDS[kind]
-  const fileName = `${path.parse(doc.name).name}${suffix}${ext}`
+  const fileName = `${name}${suffix}${ext}`
   const layout = `--layout=${options.layout}`
 
   if (kind === 'csv-blocks' || kind === 'csv-layers') {
@@ -67,7 +69,7 @@ export async function exportDoc(doc: Doc, kind: ExportKind, options: Options): P
   }
 }
 
-export async function exportRedline(before: Doc, after: Doc, layout: string): Promise<Output> {
+export async function exportRedline(before: StoredDoc, after: StoredDoc, layout: string): Promise<Output> {
   const out = tempFile(after, '.pdf')
   try {
     await runCli(['diff', before.file, after.file, `--layout=${layout}`, `--pdf=${out}`])

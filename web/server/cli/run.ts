@@ -5,6 +5,7 @@ const TIMEOUT_MS = 180_000
 const MAX_OUTPUT = 512 * 1024 * 1024
 
 export type Json = Record<string, unknown>
+type RunOptions = { signal?: AbortSignal; input?: string }
 
 /** An error the page can show as it is. `status` is the HTTP status to answer with. */
 export class CliError extends Error {
@@ -29,16 +30,20 @@ function parseJson(text: string): Json | null {
   }
 }
 
-/** Runs one CLI command without a shell and returns the JSON it prints. */
-export function runCli(args: string[]): Promise<Json> {
+/** Runs one CLI command without a shell and returns the JSON it prints. `signal` stops the program itself. */
+export function runCli(args: string[], { signal, input }: RunOptions = {}): Promise<Json> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       BIN,
       [...args, '--json'],
-      { timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true },
+      { timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true, signal },
       (error, stdout) => {
         if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
           reject(new CliError('CLI_MISSING', 'The maiyulao-cad program is not installed.', 503))
+          return
+        }
+        if (error?.name === 'AbortError') {
+          reject(new CliError('CANCELLED', 'This was stopped because it is no longer needed.'))
           return
         }
         if (error?.killed) {
@@ -61,5 +66,6 @@ export function runCli(args: string[]): Promise<Json> {
         )
       },
     )
+    if (input !== undefined) child.stdin?.end(input)
   })
 }

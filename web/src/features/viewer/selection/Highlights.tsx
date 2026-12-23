@@ -1,10 +1,9 @@
-import type { Box, Point, Vec } from '../../../../shared/types'
+import { memo } from 'react'
+import type { Point, Vec } from '../../../../shared/types'
 import type { Area } from '../canvas/useGestures'
+import type { Mark, Tone } from './focus'
 
-type Tone = 'accent' | 'warn' | 'added' | 'removed'
 type Place = (p: Point) => Point
-/** Something to point out: its real `line` when that is known, otherwise the box around it. */
-export type Mark = { key: string; box: Box; tone: Tone; dashed?: boolean; line?: Vec[] }
 
 const MAX_MARKS = 1500
 const GAP = 3
@@ -15,20 +14,16 @@ const TONES: Record<Tone, string> = {
 const path = (points: Vec[], place: Place) =>
   points.map(([x, y]) => place({ x, y })).map((p) => `${p.x},${p.y}`).join(' ')
 
-export function Highlights({ marks, room, place }: { marks: Mark[]; room: Vec[] | null; place: Place }) {
+type Props = { marks: Mark[]; room: Vec[] | null; place: Place }
+
+export const Highlights = memo(function Highlights({ marks, room, place }: Props) {
   return (
     <>
       {room && <polygon points={path(room, place)} fill="var(--accent)" fillOpacity={0.28} stroke="var(--accent)" strokeWidth={2} />}
-      {marks.slice(0, MAX_MARKS).map((mark) =>
-        mark.line ? (
-          <polyline key={mark.key} points={path(mark.line, place)} fill="none" stroke={TONES[mark.tone]} strokeWidth={2} strokeLinecap="round" />
-        ) : (
-          <MarkBox key={mark.key} mark={mark} place={place} />
-        ),
-      )}
+      {marks.slice(0, MAX_MARKS).map((mark) => <MarkBox key={mark.key} mark={mark} place={place} />)}
     </>
   )
-}
+})
 
 function MarkBox({ mark, place }: { mark: Mark; place: Place }) {
   const a = place({ x: mark.box[0], y: mark.box[3] })

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Vec } from '../../shared/types.ts'
-import { snapGeometry, type CliEntity } from './snapGeometry.ts'
+import { snapGeometry } from './snapGeometry.ts'
 
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`)
 const steps = (center: Vec, radius: number, from: number, sweep: number, count: number): Vec[] =>
@@ -9,7 +9,7 @@ const steps = (center: Vec, radius: number, from: number, sweep: number, count: 
     const angle = from + (sweep * i) / count
     return [center[0] + radius * Math.cos(angle), center[1] + radius * Math.sin(angle)]
   })
-const entity = (etype: string, points: Vec[], closed = false): CliEntity => ({ etype, layer: 'Walls', points, closed })
+const entity = (etype: string, points: Vec[], closed = false) => ({ etype, layer: 'Walls', points, closed })
 
 test('a rounded corner in a polyline becomes one arc between two lines', () => {
   const corner = steps([70010, 48010], 10, -Math.PI / 2, Math.PI / 2, 16)

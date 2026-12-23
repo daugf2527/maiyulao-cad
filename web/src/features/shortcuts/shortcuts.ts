@@ -1,44 +1,71 @@
 import type { Messages } from '../../i18n/en'
 import { keysFor, type Os } from '../../lib/platform'
+import { shortName, type CommandId } from '../../lib/commands'
 
-/** `keys` are pressed together. `then` is what to do with the mouse, or after the keys. */
-export type Shortcut = { action: string; keys?: string[]; then?: string }
-type Group = { title: string; items: Shortcut[] }
+/** `typed` is a command name, `keys` are pressed together, and `then` is what to do with the mouse or after the keys. */
+export type Shortcut = { action: string; typed?: string; keys?: string[]; then?: string }
+type Group = { title: string; detail?: string; items: Shortcut[] }
 
 export const OS_NAMES: Record<Os, string> = { mac: 'Mac', windows: 'Windows', linux: 'Linux' }
 
-export function shortcutsFor(os: Os, words: Messages['shortcuts']): Group[] {
+export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): Group[] {
   const keys = keysFor(os)
+  const command = (id: CommandId, pressed?: string[]): Shortcut => ({ action: commands[id], typed: shortName(id), keys: pressed })
   return [
+    {
+      title: words.commands,
+      detail: words.commandsDetail,
+      items: [
+        command('move'),
+        command('copy'),
+        command('erase', keys.erase),
+        command('undo', keys.undo),
+        command('redo', keys.redo),
+        command('distance'),
+        command('note'),
+        command('save', keys.save),
+        command('open', keys.open),
+        { action: words.repeat, keys: keys.finish },
+        { action: words.cancel, keys: keys.cancel },
+      ],
+    },
+    {
+      title: words.select,
+      items: [
+        { action: words.add, then: words.click },
+        { action: words.remove, keys: ['⇧'], then: words.click },
+        { action: words.inside, then: words.dragRight },
+        { action: words.touching, then: words.dragLeft },
+        { action: words.all, keys: keys.all },
+      ],
+    },
+    {
+      title: words.points,
+      items: [
+        { action: words.snap, keys: keys.snap },
+        { action: words.ortho, keys: keys.ortho },
+        { action: words.byDistance, typed: '500' },
+        { action: words.byOffset, typed: '100,50' },
+        { action: words.byAngle, typed: '100<45' },
+        { action: words.byPlace, typed: '#100,50' },
+      ],
+    },
     {
       title: words.lookAround,
       items: [
         { action: words.zoom, then: os === 'mac' ? words.scrollMac : words.scroll },
         { action: words.move, then: words.holdWheel },
-        { action: words.moveNoWheel, keys: ['H'], then: words.thenDrag },
-        { action: words.fit, keys: ['F'], then: words.orWheel },
-      ],
-    },
-    {
-      title: words.tools,
-      items: [
-        { action: words.select, keys: ['V'] },
-        { action: words.inside, keys: ['V'], then: words.dragRight },
-        { action: words.touching, keys: ['V'], then: words.dragLeft },
-        { action: words.measure, keys: ['M'] },
-        { action: words.snap, keys: keys.snap },
-        { action: words.note, keys: ['N'], then: words.thenClick },
-        { action: words.finishNote, keys: keys.finish },
+        { ...command('pan'), action: words.moveNoWheel, then: words.thenDrag },
+        { action: words.fit, typed: `${shortName('zoom')} E`, then: words.orWheel },
       ],
     },
     {
       title: words.page,
       items: [
         { action: words.search, keys: keys.search },
-        { action: words.cancel, keys: keys.cancel },
         { action: words.resize, then: words.dragEdge },
         { action: words.reset, then: words.doubleClickEdge },
-        { action: words.help, keys: ['?'] },
+        { action: words.help, keys: keys.help },
       ],
     },
   ]

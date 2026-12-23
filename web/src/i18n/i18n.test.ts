@@ -22,7 +22,7 @@ test('every language has text for every message', () => {
 })
 
 test('no English was left behind in the Chinese text', () => {
-  const sameInBoth = new Set(['export.pdf', 'export.svg'])
+  const sameInBoth = new Set(['export.pdf', 'export.svg', 'tools.withKeys'])
   const left = texts(zhCN).filter(([path, text]) => !sameInBoth.has(path) && !/\p{Script=Han}/u.test(text))
   assert.deepEqual(left, [])
 })

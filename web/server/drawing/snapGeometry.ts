@@ -1,6 +1,5 @@
-import type { SnapGeometry, Vec } from '../../shared/types.ts'
+import type { Part, SnapGeometry, Vec } from '../../shared/types.ts'
 
-export type CliEntity = { etype: string; layer: string; points: Vec[]; closed: boolean }
 type Arc = Omit<SnapGeometry['arcs'][number], 'layer'>
 
 /**
@@ -60,7 +59,7 @@ function arcEnd(points: Vec[], from: number): number {
   return end - from >= MIN_STEPS ? end : from
 }
 
-export function snapGeometry(entities: CliEntity[]): SnapGeometry {
+export function snapGeometry(entities: Omit<Part, 'bbox'>[]): SnapGeometry {
   const layerIndex = new Map<string, number>()
   const result: SnapGeometry = { layers: [], lines: [], arcs: [], ends: [] }
 

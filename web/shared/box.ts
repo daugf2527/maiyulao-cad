@@ -1,4 +1,4 @@
-import type { Box, Point } from '../../shared/types.ts'
+import type { Box, Point } from './types.ts'
 
 export const boxAround = (p: Point, r: number): Box => [p.x - r, p.y - r, p.x + r, p.y + r]
 export const boxSize = (b: Box) => Math.hypot(b[2] - b[0], b[3] - b[1])

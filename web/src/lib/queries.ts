@@ -1,28 +1,51 @@
-import { queryOptions } from '@tanstack/react-query'
+import { queryOptions, type Query } from '@tanstack/react-query'
 import { api } from './api'
 import type { Theme } from './types'
 
-/** Every question the page asks, in one place, so two parts of the page never ask the same thing twice. */
+/**
+ * An edit makes a new version with a new id. Until its answer arrives, keep showing the answer for the
+ * same sheet of the version before it, so nothing on the page flashes.
+ */
+const keepSheet = (layout: string) => <T>(last: T | undefined, query?: Query<T, Error, T, string[]>) =>
+  query?.queryKey[2] === layout ? last : undefined
+
+/** Pictures and snap points can be many megabytes, and every edit makes new ones. Forget unused ones quickly. */
+const HEAVY_MS = 30_000
+
+/** One question about one sheet of one version. */
+const aboutSheet = <T>(name: string, ask: (id: string, layout: string, signal: AbortSignal) => Promise<T>) =>
+  (id: string, layout: string) =>
+    queryOptions({
+      queryKey: [name, id, layout],
+      queryFn: ({ signal }) => ask(id, layout, signal),
+      placeholderData: keepSheet(layout),
+    })
+
+/**
+ * Every question the page asks, in one place, so two parts of the page never ask the same thing twice.
+ * The signal stops the CLI when nobody waits for the answer any more.
+ */
 export const queries = {
   samples: () => queryOptions({ queryKey: ['samples'], queryFn: api.samples }),
-  inspect: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['inspect', id, layout], queryFn: () => api.inspect(id, layout) }),
+  inspect: aboutSheet('inspect', api.inspect),
+  layers: aboutSheet('layers', api.layers),
+  measure: aboutSheet('measure', api.measure),
+  rooms: aboutSheet('rooms', api.rooms),
+  audit: aboutSheet('audit', api.audit),
   drawing: (id: string, layout: string, theme: Theme) =>
-    queryOptions({ queryKey: ['drawing', id, layout, theme], queryFn: () => api.drawing(id, layout, theme) }),
-  layers: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['layers', id, layout], queryFn: () => api.layers(id, layout) }),
-  measure: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['measure', id, layout], queryFn: () => api.measure(id, layout) }),
-  rooms: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['rooms', id, layout], queryFn: () => api.rooms(id, layout) }),
-  audit: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['audit', id, layout], queryFn: () => api.audit(id, layout) }),
+    queryOptions({
+      queryKey: ['drawing', id, layout, theme],
+      queryFn: ({ signal }) => api.drawing(id, layout, theme, signal),
+      placeholderData: keepSheet(layout),
+      gcTime: HEAVY_MS,
+    }),
+  // Old marks and snap points would be in the wrong place after an edit, so these two start empty.
   instances: (id: string, layout: string, block: string) =>
-    queryOptions({ queryKey: ['instances', id, layout, block], queryFn: () => api.instances(id, layout, block) }),
+    queryOptions({ queryKey: ['instances', id, layout, block], queryFn: ({ signal }) => api.instances(id, layout, block, signal) }),
   snap: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['snap', id, layout], queryFn: () => api.snap(id, layout) }),
+    queryOptions({ queryKey: ['snap', id, layout], queryFn: ({ signal }) => api.snap(id, layout, signal), gcTime: HEAVY_MS }),
   search: (id: string, layout: string, text: string) =>
     queryOptions({ queryKey: ['search', id, layout, text], queryFn: ({ signal }) => api.search(id, layout, text, signal) }),
   diff: (before: string, after: string, layout: string) =>
-    queryOptions({ queryKey: ['diff', before, after, layout], queryFn: () => api.diff(before, after, layout) }),
+    queryOptions({ queryKey: ['diff', before, after, layout], queryFn: ({ signal }) => api.diff(before, after, layout, signal) }),
 }

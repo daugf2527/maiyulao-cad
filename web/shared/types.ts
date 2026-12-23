@@ -7,7 +7,7 @@ export type Vec = [x: number, y: number]
 /** A note pinned to a place on the drawing, as the CLI's `--notes-json` expects it. */
 export type NoteText = Point & { message: string }
 
-export const EXPORT_KINDS = ['pdf', 'pdf-all', 'svg', 'png', 'csv-blocks', 'csv-layers', 'notes-dwg', 'notes-dxf'] as const
+export const EXPORT_KINDS = ['drawing', 'pdf', 'pdf-all', 'svg', 'png', 'csv-blocks', 'csv-layers', 'notes-dwg', 'notes-dxf'] as const
 export type ExportKind = (typeof EXPORT_KINDS)[number]
 
 export type Drawing = {
@@ -19,6 +19,34 @@ export type Drawing = {
   elements: number
   svg: string
 }
+
+/** One visible piece of an object, in world units. A line has one piece, a block has many. */
+export type Part = { etype: string; layer: string; bbox: Box; points: Vec[]; closed: boolean }
+
+/** Something that is selected and edited as a whole, as in AutoCAD: a line, a text, or a complete block. */
+export type Entity = {
+  handle_hex: string
+  etype: string
+  layer: string
+  bbox: Box
+  text: string | null
+  length: number
+  area: number
+  /** The block's name inside the file. Only blocks have one. */
+  block?: string
+  parts: Part[]
+}
+
+export type EditTarget = Pick<Entity, 'handle_hex' | 'etype' | 'block'>
+export type EditAction = { op: 'move' | 'copy'; delta: Vec } | { op: 'delete' }
+export type EditRequest = { action: EditAction; targets: EditTarget[] }
+/** The CLI's own limit for one edit (`EditRequest` in transaction.rs). */
+export const MAX_TARGETS = 1024
+
+/** `bytes` is the size of this version, so the page knows how much undo history costs. */
+export type Doc = { id: string; name: string; bytes: number }
+/** The new version, and the handles of objects the CLI would not change. */
+export type EditResult = { doc: Doc; skipped: string[] }
 
 /** What object snap can lock on to. `layer` is an index into `layers`, which keeps big drawings small. */
 export type SnapGeometry = {

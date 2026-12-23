@@ -1,6 +1,5 @@
-import type { Box, Vec } from '../../../../shared/types.ts'
-import { overlaps } from '../../../lib/box.ts'
-import type { Entity } from '../../../lib/types.ts'
+import { contains, overlaps } from '../../../../shared/box.ts'
+import type { Box, Entity, Part, Vec } from '../../../../shared/types.ts'
 
 /** Clips the line to the box (Liang-Barsky). Anything left means they touch. */
 function segmentTouches([xmin, ymin, xmax, ymax]: Box, [x1, y1]: Vec, [x2, y2]: Vec) {
@@ -19,15 +18,26 @@ function segmentTouches([xmin, ymin, xmax, ymax]: Box, [x1, y1]: Vec, [x2, y2]: 
 
 const LINEWORK = new Set(['LINE', 'LWPOLYLINE', 'POLYLINE', 'ARC', 'CIRCLE', 'ELLIPSE', 'SPLINE'])
 
-/** The line to highlight, or null for things such as text and fills that are picked by their whole area. */
-export function outline(entity: Pick<Entity, 'etype' | 'points' | 'closed'>): Vec[] | null {
-  const { points, closed, etype } = entity
-  if (!points || points.length < 2 || !LINEWORK.has(etype)) return null
+/** The line of one piece, or null for things such as text and fills that are picked by their whole area. */
+export function outline({ points, closed, etype }: Omit<Part, 'layer' | 'bbox'>): Vec[] | null {
+  if (points.length < 2 || !LINEWORK.has(etype)) return null
   return closed || etype === 'CIRCLE' ? [...points, points[0]!] : points
 }
 
-export function touches(box: Box, entity: Entity): boolean {
-  const line = outline(entity)
-  if (!line) return overlaps(box, entity.bbox)
-  return line.some((point, i) => i > 0 && segmentTouches(box, line[i - 1]!, point))
+function partTouches(box: Box, part: Part): boolean {
+  if (!overlaps(box, part.bbox)) return false
+  const line = outline(part)
+  return !line || line.some((point, i) => i > 0 && segmentTouches(box, line[i - 1]!, point))
+}
+
+type Hidden = ReadonlySet<string>
+
+/** True when a visible piece of the object is in the box, even a little. */
+export const touches = (box: Box, entity: Entity, hidden: Hidden) =>
+  entity.parts.some((part) => !hidden.has(part.layer) && partTouches(box, part))
+
+/** True when everything you can see of the object is in the box. */
+export function isInside(box: Box, entity: Entity, hidden: Hidden) {
+  const shown = entity.parts.filter((part) => !hidden.has(part.layer))
+  return shown.length > 0 && shown.every((part) => contains(box, part.bbox))
 }

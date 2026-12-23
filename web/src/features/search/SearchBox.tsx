@@ -4,14 +4,15 @@ import { BoxIcon, LayersIcon, SearchIcon, TypeIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import { oneLine } from '../../lib/format'
 import { queries } from '../../lib/queries'
-import type { Entity, LayerGroup } from '../../lib/types'
+import type { LayerGroup, SearchHit } from '../../lib/types'
+import { ScrollArea } from '../../ui/ScrollArea'
 
 type Props = {
   docId: string
   layout: string
   layers: LayerGroup[]
   blocks: { block: string; count: number }[]
-  onText: (hit: Entity) => void
+  onText: (hit: SearchHit) => void
   onBlock: (name: string) => void
   onLayer: (name: string) => void
 }
@@ -103,32 +104,34 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
           id="search-results"
           role="listbox"
           aria-label={t.search.results}
-          className="floating pop absolute top-8 right-0 origin-top-right z-30 max-h-96 w-80 max-w-[90vw] overflow-y-auto rounded-xl p-1"
+          className="floating pop absolute top-8 right-0 origin-top-right z-30 w-80 max-w-[90vw] rounded-xl p-1"
         >
-          {results.map((result, i) => (
-            <button
-              key={result.key}
-              id={`result-${i}`}
-              type="button"
-              role="option"
-              aria-selected={i === cursor}
-              tabIndex={-1}
-              className={`row px-2.5 py-1 ${i === cursor ? 'bg-accent-soft' : ''}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => choose(result)}
-            >
-              <result.Icon className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-              <span className="min-w-0">
-                <span className="block truncate font-medium text-ink">{result.name}</span>
-                <span className="block truncate text-xs text-muted">{result.detail}</span>
-              </span>
-            </button>
-          ))}
-          {results.length === 0 && (
-            <p className="px-2.5 py-3 text-xs text-muted">
-              {found.isError ? t.search.failed : found.isPending ? t.search.searching : t.search.nothing(text)}
-            </p>
-          )}
+          <ScrollArea className="max-h-96">
+            {results.map((result, i) => (
+              <button
+                key={result.key}
+                id={`result-${i}`}
+                type="button"
+                role="option"
+                aria-selected={i === cursor}
+                tabIndex={-1}
+                className={`row px-2.5 py-1 ${i === cursor ? 'bg-accent-soft' : ''}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => choose(result)}
+              >
+                <result.Icon className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+                <span className="min-w-0">
+                  <span className="block truncate font-medium text-ink">{result.name}</span>
+                  <span className="block truncate text-xs text-muted">{result.detail}</span>
+                </span>
+              </button>
+            ))}
+            {results.length === 0 && (
+              <p className="px-2.5 py-3 text-xs text-muted">
+                {found.isError ? t.search.failed : found.isPending ? t.search.searching : t.search.nothing(text)}
+              </p>
+            )}
+          </ScrollArea>
         </div>
       )}
     </div>

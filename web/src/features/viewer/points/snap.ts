@@ -1,5 +1,6 @@
 import type { Box, Point, SnapGeometry, Vec } from '../../../../shared/types.ts'
-import { boxAround, overlaps } from '../../../lib/box.ts'
+import { indexBoxes } from '../../../lib/boxIndex.ts'
+import { boxAround } from '../../../../shared/box.ts'
 
 export type SnapKind = 'endpoint' | 'intersection' | 'midpoint' | 'center' | 'quadrant' | 'perpendicular'
 export type Snap = { kind: SnapKind; at: Point }
@@ -7,7 +8,8 @@ export type Snap = { kind: SnapKind; at: Point }
 type Line = { kind: 'line'; box: Box } & SnapGeometry['lines'][number]
 type Arc = { kind: 'arc'; box: Box } & SnapGeometry['arcs'][number]
 type Edge = Line | Arc
-export type SnapIndex = { layers: string[]; edges: Edge[]; ends: SnapGeometry['ends'] }
+type End = { box: Box } & SnapGeometry['ends'][number]
+export type SnapIndex = { layers: string[]; edgesIn: (area: Box) => Edge[]; endsIn: (area: Box) => End[] }
 
 type Search = {
   index: SnapIndex
@@ -15,7 +17,7 @@ type Search = {
   at: Point
   /** How far from the pointer a snap may be, in world units. */
   reach: number
-  /** The first point of the measurement. Perpendicular needs it. */
+  /** The point before this one. Perpendicular needs it. */
   from?: Point
   hidden: ReadonlySet<string>
 }
@@ -40,7 +42,19 @@ export function indexSnap({ layers, lines, arcs, ends }: SnapGeometry): SnapInde
     }),
     ...arcs.map((arc): Arc => ({ kind: 'arc', ...arc, box: boxAround(toPoint(arc.center), arc.radius) })),
   ]
-  return { layers, edges, ends }
+  return {
+    layers,
+    edgesIn: indexBoxes(edges),
+    endsIn: indexBoxes(ends.map((end): End => ({ ...end, box: boxAround(toPoint(end.at), 0) }))),
+  }
+}
+
+const indexes = new WeakMap<SnapGeometry, SnapIndex>()
+/** Prepares a sheet the first time it is needed, and remembers it for the next command. */
+export function snapIndexOf(geometry: SnapGeometry): SnapIndex {
+  const index = indexes.get(geometry) ?? indexSnap(geometry)
+  indexes.set(geometry, index)
+  return index
 }
 
 const onArc = (arc: Arc, angle: number): Point => ({
@@ -130,11 +144,11 @@ function pointsOf(edge: Edge, from?: Point): Snap[] {
 export function findSnap({ index, at, reach, from, hidden }: Search): Snap | null {
   const area = boxAround(at, reach)
   const shown = (item: { layer: number }) => !hidden.has(index.layers[item.layer]!)
-  const nearby = index.edges.filter((edge) => overlaps(area, edge.box) && shown(edge))
+  const nearby = index.edgesIn(area).filter(shown)
   const touched = nearby.filter((edge) => distance(edge, at) <= reach)
 
   const found = nearby.flatMap((edge) => pointsOf(edge, from))
-  for (const end of index.ends) if (shown(end)) found.push({ kind: 'endpoint', at: toPoint(end.at) })
+  for (const end of index.endsIn(area)) if (shown(end)) found.push({ kind: 'endpoint', at: toPoint(end.at) })
   if (touched.length <= MAX_CROSSING) {
     touched.forEach((edge, i) => {
       for (const other of touched.slice(i + 1)) {

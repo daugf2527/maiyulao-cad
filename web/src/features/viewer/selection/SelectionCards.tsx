@@ -3,6 +3,7 @@ import { count } from '../../../lib/format'
 import type { Entity, Units } from '../../../lib/types'
 import { Fact } from '../../../ui/Fact'
 import { FloatingCard } from '../../../ui/FloatingCard'
+import { ScrollArea } from '../../../ui/ScrollArea'
 
 type Common = { units?: Units; onClose: () => void }
 
@@ -31,10 +32,10 @@ export function GroupCard({ entities, units, onClose }: Common & { entities: Ent
   const length = entities.reduce((sum, entity) => sum + entity.length, 0)
   return (
     <FloatingCard title={t.selection.count(entities.length)} onClose={onClose}>
-      <div className="flex max-h-56 flex-col gap-1 overflow-y-auto">
+      <ScrollArea className="flex max-h-56 flex-col gap-1">
         {[...kinds].sort((a, b) => b[1] - a[1]).map(([name, total]) => <Fact key={name} mono name={name} value={count(total)} />)}
         <Fact mono name={t.selection.totalLength} value={fmt.length(length, units)} />
-      </div>
+      </ScrollArea>
     </FloatingCard>
   )
 }

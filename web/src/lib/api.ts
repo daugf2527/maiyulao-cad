@@ -1,7 +1,7 @@
-import type { Box, Drawing, ExportKind, NoteText, SnapGeometry } from '../../shared/types'
+import type { Box, Drawing, EditRequest, EditResult, ExportKind, NoteText, SnapGeometry } from '../../shared/types'
 import type { Messages } from '../i18n/en'
 import { lookUp } from './format'
-import type { AtPoint, Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Rooms, Search, Theme } from './types'
+import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types'
 
 export class ApiError extends Error {
   readonly code: string
@@ -44,6 +44,11 @@ async function download(path: string, init: RequestInit): Promise<string> {
 }
 
 const post = async <T>(path: string, body?: BodyInit) => (await call(path, { method: 'POST', body })).json() as Promise<T>
+const asJson = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
 
 export type ExportRequest = { kind: ExportKind; layout: string; notes: NoteText[]; includeAudit: boolean }
 
@@ -51,29 +56,33 @@ export const api = {
   samples: () => get<string[]>('/samples'),
   openSample: (name: string) => post<Doc>(`/samples?${new URLSearchParams({ name })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
-  inspect: (id: string, layout: string) => get<Inspect>(`/docs/${id}/inspect`, { layout }),
-  drawing: (id: string, layout: string, theme: Theme) => get<Drawing>(`/docs/${id}/drawing`, { layout, theme }),
-  layers: (id: string, layout: string) => get<Layers>(`/docs/${id}/layers`, { layout }),
-  measure: (id: string, layout: string) => get<Measure>(`/docs/${id}/measure`, { layout }),
-  rooms: (id: string, layout: string) => get<Rooms>(`/docs/${id}/rooms`, { layout }),
-  audit: (id: string, layout: string) => get<Audit>(`/docs/${id}/audit`, { layout }),
-  instances: (id: string, layout: string, block: string) =>
-    get<Instances>(`/docs/${id}/instances`, { layout, block }),
-  snap: (id: string, layout: string) => get<SnapGeometry>(`/docs/${id}/snap`, { layout }),
-  search: (id: string, layout: string, text: string, signal?: AbortSignal) =>
+  inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
+  drawing: (id: string, layout: string, theme: Theme, signal: AbortSignal) =>
+    get<Drawing>(`/docs/${id}/drawing`, { layout, theme }, signal),
+  layers: (id: string, layout: string, signal: AbortSignal) => get<Layers>(`/docs/${id}/layers`, { layout }, signal),
+  measure: (id: string, layout: string, signal: AbortSignal) => get<Measure>(`/docs/${id}/measure`, { layout }, signal),
+  rooms: (id: string, layout: string, signal: AbortSignal) => get<Rooms>(`/docs/${id}/rooms`, { layout }, signal),
+  audit: (id: string, layout: string, signal: AbortSignal) => get<Audit>(`/docs/${id}/audit`, { layout }, signal),
+  instances: (id: string, layout: string, block: string, signal: AbortSignal) =>
+    get<Instances>(`/docs/${id}/instances`, { layout, block }, signal),
+  snap: (id: string, layout: string, signal: AbortSignal) => get<SnapGeometry>(`/docs/${id}/snap`, { layout }, signal),
+  search: (id: string, layout: string, text: string, signal: AbortSignal) =>
     get<Search>(`/docs/${id}/search`, { layout, text }, signal),
-  at: (id: string, layout: string, box: Box) => get<AtPoint>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),
+  at: (id: string, layout: string, box: Box) => get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),
+  objects: (id: string, layout: string, handles: string[]) =>
+    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }),
   inside: (id: string, layout: string, box: Box) =>
-    get<AtPoint>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1' }),
-  diff: (before: string, after: string, layout: string) => get<Diff>('/diff', { before, after, layout }),
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1' }),
+  diff: (before: string, after: string, layout: string, signal: AbortSignal) =>
+    get<Diff>('/diff', { before, after, layout }, signal),
   saveRedline: (before: string, after: string, layout: string) =>
     download(`/diff/pdf?${new URLSearchParams({ before, after, layout })}`, { method: 'POST' }),
   export: (id: string, body: ExportRequest) =>
-    download(`/docs/${id}/export`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    download(`/docs/${id}/export`, asJson(body)),
+  edit: async (id: string, body: EditRequest) =>
+    (await call(`/docs/${id}/edit`, asJson(body))).json() as Promise<EditResult>,
+  /** Throws a version away. It does not matter when this fails, because closing the helper removes everything. */
+  forget: (id: string) => void call(`/docs/${id}`, { method: 'DELETE' }).catch(() => {}),
 }
 
 /** What to tell the person about any error, in their language. */

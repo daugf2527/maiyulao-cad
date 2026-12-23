@@ -1,10 +1,8 @@
 import { Hono } from 'hono'
 import { CliError } from '../cli/run.ts'
-import { addSample, addUpload, listSamples, type Doc } from '../documents/store.ts'
+import { addSample, addUpload, listSamples, summary } from '../documents/store.ts'
 
 const MAX_UPLOAD = 300 * 1024 * 1024
-
-const summary = ({ id, name }: Doc) => ({ id, name })
 
 export const documentRoutes = new Hono()
   .get('/samples', async (c) => c.json(await listSamples()))

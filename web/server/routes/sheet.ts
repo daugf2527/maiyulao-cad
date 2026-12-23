@@ -1,23 +1,24 @@
 import { Hono, type Context } from 'hono'
-import { CliError, runCli } from '../cli/run.ts'
-import { askOnce, remember } from '../documents/store.ts'
+import type { Box } from '../../shared/types.ts'
+import { CliError } from '../cli/run.ts'
+import { askOnce } from '../documents/store.ts'
 import { renderDrawing } from '../drawing/render.ts'
-import { snapGeometry, type CliEntity } from '../drawing/snapGeometry.ts'
-import { docOf, layoutOf, sheetArgs } from './request.ts'
+import { objectsIn, sceneOf } from '../drawing/scene.ts'
+import { docOf, sheetArgs } from './request.ts'
 
 const ONE_POINT = 200
-const WHOLE_AREA = 5000
+const WHOLE_AREA = 20_000
 
 /** Passes one CLI question straight through and remembers the answer. */
 const ask = (command: string, extra: (c: Context) => string[] = () => []) => async (c: Context) => {
   const doc = docOf(c)
-  return c.json(await askOnce(doc, [command, doc.file, ...sheetArgs(c), ...extra(c)]))
+  return c.json(await askOnce(doc, [command, doc.file, ...sheetArgs(c), ...extra(c)], c.req.raw.signal))
 }
 
-function boxOf(c: Context): string {
+function boxOf(c: Context): Box {
   const box = (c.req.query('bbox') ?? '').split(',').map(Number)
   if (box.length !== 4 || !box.every(Number.isFinite)) throw new CliError('BAD_POINT', 'That point is not valid.')
-  return `--bbox=${box.join(',')}`
+  return box as Box
 }
 
 /** Everything the page can ask about one sheet of one drawing. */
@@ -33,19 +34,15 @@ export const sheetRoutes = new Hono()
     return text ? ask('query', () => [`--text=${text}`, '--limit=40'])(c) : c.json({ total: 0, hits: [] })
   })
   .get('/at', async (c) => {
-    const limit = c.req.query('many') ? WHOLE_AREA : ONE_POINT
-    return c.json(
-      await runCli(['query', docOf(c).file, ...sheetArgs(c), boxOf(c), `--limit=${limit}`, '--include-points']),
-    )
+    const scene = await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)
+    return c.json(objectsIn(scene, boxOf(c), c.req.query('many') ? WHOLE_AREA : ONE_POINT))
   })
-  .get('/snap', async (c) => {
-    const doc = docOf(c)
-    const geometry = await remember(doc, `snap ${layoutOf(c)}`, async () => {
-      const answer = await runCli(['query', doc.file, ...sheetArgs(c), '--limit=0', '--include-points'])
-      return snapGeometry(answer.entities as CliEntity[])
-    })
-    return c.json(geometry)
+  .get('/objects', async (c) => {
+    const { units, objects } = await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)
+    const handles = (c.req.query('handles') ?? '').split(',')
+    return c.json({ units, entities: handles.flatMap((handle) => objects.get(handle) ?? []), truncated: false })
   })
+  .get('/snap', async (c) => c.json((await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)).snap))
   .get('/drawing', async (c) =>
-    c.json(await renderDrawing(docOf(c), sheetArgs(c), c.req.query('theme') === 'light' ? 'color' : 'dark')),
+    c.json(await renderDrawing(docOf(c), sheetArgs(c), c.req.query('theme') === 'light' ? 'color' : 'dark', c.req.raw.signal)),
   )

@@ -1,50 +1,55 @@
-import { useMutation } from '@tanstack/react-query'
-import type { Box, Point } from '../../../../shared/types'
+import type { Dispatch, SetStateAction } from 'react'
+import type { Box, Entity, Point } from '../../../../shared/types'
+import { boxAround, boxSize } from '../../../../shared/box'
 import { useI18n } from '../../../i18n/useI18n'
 import { api, errorText } from '../../../lib/api'
-import { boxAround, boxSize, contains } from '../../../lib/box'
-import type { Focus } from './focus'
-import { touches } from './hitTest'
+import type { Notify, Picked } from '../../../lib/types'
+import type { Press } from '../canvas/useGestures'
+import { select, type Focus, type Take } from './focus'
+import { isInside, touches } from './hitTest'
 
 type Options = {
   docId: string
-  sheet: string | undefined
+  sheet: string
   hidden: ReadonlySet<string>
-  onFocus: (focus: Focus | null) => void
-  notify: (message: string, bad?: boolean) => void
+  onFocus: Dispatch<SetStateAction<Focus | null>>
+  notify: Notify
 }
 
-/** Asks the CLI what is under the pointer or inside a box, and selects it. */
+/** Selects as AutoCAD does: every click and box adds to the selection, and with Shift it takes away. */
 export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
   const { t } = useI18n()
-  const onError = (error: Error) => notify(errorText(error, t), true)
 
-  const point = useMutation({
-    mutationFn: ({ at, reach }: { at: Point; reach: number }) => api.at(docId, sheet!, boxAround(at, reach)),
-    onSuccess: ({ entities, units }, { at, reach }) => {
-      const area = boxAround(at, reach)
-      // Many objects can overlap at one point. The smallest one is what the person aimed at.
-      const [entity] = entities
-        .filter((e) => !hidden.has(e.layer) && touches(area, e))
-        .sort((a, b) => boxSize(a.bbox) - boxSize(b.bbox))
-      onFocus(entity ? { kind: 'entities', entities: [entity], units } : null)
-    },
-    onError,
-  })
-
-  // Like AutoCAD: dragging right takes objects fully inside, dragging left also takes the ones it touches.
-  const area = useMutation({
-    mutationFn: ({ box }: { box: Box; crossing: boolean }) => api.inside(docId, sheet!, box),
-    onSuccess: ({ entities, units, truncated, returned }, { box, crossing }) => {
-      const taken = entities.filter((e) => !hidden.has(e.layer) && (crossing ? touches(box, e) : contains(box, e.bbox)))
-      onFocus(taken.length > 0 ? { kind: 'entities', entities: taken, units } : null)
-      if (truncated) notify(t.selection.truncated(returned))
-    },
-    onError,
-  })
+  const ask = async (question: Promise<Picked>, choose: (entities: Entity[]) => Entity[], take: Take) => {
+    try {
+      const { entities, units, truncated } = await question
+      const chosen = choose(entities)
+      // A click on an empty place keeps the selection, as in AutoCAD. A tap has no Esc key, so it clears it.
+      if (chosen.length > 0 || take === 'toggle') onFocus((focus) => (chosen.length > 0 ? select(focus, chosen, units, take) : null))
+      if (truncated) notify(t.selection.truncated(entities.length))
+      return chosen.length > 0
+    } catch (error) {
+      notify(errorText(error, t), { bad: true })
+      return true
+    }
+  }
 
   return {
-    pickPoint: (at: Point, reach: number) => point.mutate({ at, reach }),
-    pickArea: (box: Box, crossing: boolean) => area.mutate({ box, crossing }),
+    /** Returns false when there is nothing at that place. */
+    pickPoint: async (at: Point, reach: number, { touch, shift }: Press) => {
+      const area = boxAround(at, reach)
+      // Many objects can overlap at one point. The smallest one is what the person aimed at.
+      const smallest = (entities: Entity[]) =>
+        entities.filter((entity) => touches(area, entity, hidden)).sort((a, b) => boxSize(a.bbox) - boxSize(b.bbox)).slice(0, 1)
+      return ask(api.at(docId, sheet, area), smallest, touch ? 'toggle' : shift ? 'remove' : 'add')
+    },
+    /** Dragging right takes what is fully inside. Dragging left also takes what the box touches. */
+    pickArea: (box: Box, crossing: boolean, { shift }: Press) => {
+      const fits = crossing ? touches : isInside
+      void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => fits(box, entity, hidden)), shift ? 'remove' : 'add')
+    },
+    pickAll: (box: Box) =>
+      void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => touches(box, entity, hidden)), 'replace'),
+    pickHandle: (handle: string) => void ask(api.objects(docId, sheet, [handle]), (all) => all, 'replace'),
   }
 }

@@ -6,6 +6,25 @@ These rules cover `web/` only. The rules in the repository's main `AGENTS.md` st
 
 A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The CLI does all the CAD work. The page never parses a DWG or DXF itself, and files never leave the computer.
 
+## Performance first
+
+**Very important. This is part of every feature, not a later step.** The page must stay fast on a big drawing. Try every change on `canteen.dwg`, which has about 48,000 pieces.
+
+- **60 frames a second** while the pointer moves, and while zooming, panning or dragging.
+- Work that runs on every pointer move skips React and writes to the page directly, as `Crosshair` does.
+- Move things with `transform`. Do not paint them again, because Safari then falls behind the pointer.
+- Never loop over every object in the drawing on a pointer move. Prepare the data once and look it up.
+- Show a result at once, such as a preview, and let the CLI finish behind it. Never freeze the page while the CLI works.
+- Ask the CLI each question once, with `share` in `server/documents/jobs.ts`. Pass the request's `signal` on, so a job stops when nobody needs it.
+- Run CLI questions that do not need each other at the same time.
+- Add a package only when it saves more than it costs to load.
+- Measure, do not guess. Test in a visible window, because browsers slow down hidden tabs. Check Safari too.
+
+## AutoCAD is the guide
+
+- Commands, short names, function keys, selection and prompts work as they do in AutoCAD. Do not invent shortcuts.
+- Only show buttons that work.
+
 ## Every word in every language
 
 **Very important. This is part of every feature, not a later step.** The page works in English and Simplified Chinese. A feature is not done until all of its text is in both.
@@ -26,10 +45,12 @@ To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages
 
 | Folder | What belongs there |
 |---|---|
-| `shared/` | Types that both the page and the helper use |
-| `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders |
+| `shared/` | Types and small maths that both the page and the helper use |
+| `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
-| `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `measure/`, `selection/`, `notes/` |
+| `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
+| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts` |
+| `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
 | `src/i18n/` | All text on the page, one file for each language |
 | `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
@@ -43,6 +64,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Look in `src/ui/`, `src/lib/` and `shared/` first. If two features need the same thing, move it there instead of copying it.
 - Ask the server only through `src/lib/queries.ts`, so the same question is asked once.
 - Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths and areas with `fmt` from `useI18n()`.
+- Put anything that scrolls in `ScrollArea`, and its title outside it.
 - Use `ChoiceMenu` to pick one of a few things, never the browser's `<select>`. Other menus use `Menu`.
 - Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
 

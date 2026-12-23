@@ -1,7 +1,8 @@
-import type { Box, NoteText, Vec } from '../../shared/types.ts'
+import type { Box, Entity, NoteText, Vec } from '../../shared/types.ts'
+
+export type { Doc, Entity } from '../../shared/types.ts'
 
 export type Theme = 'light' | 'dark'
-export type Doc = { id: string; name: string }
 export type Note = NoteText & { id: string }
 
 export type Units = { name: string; to_meters: number | null }
@@ -68,20 +69,10 @@ export type Audit = {
   health?: { findings: { code: string; severity: string; count: number; message: string }[] }
 }
 
-export type Entity = {
-  handle_hex: string
-  etype: string
-  layer: string
-  bbox: Box
-  text: string | null
-  length: number
-  area: number
-  closed: boolean
-  /** The outline in world units. Only sent when picking objects on the drawing. */
-  points?: Vec[]
-}
-export type Search = { total: number; hits: Entity[] }
-export type AtPoint = { units: Units; entities: Entity[]; returned: number; truncated: boolean }
+/** Text found by the search. Inside a block, the path starts with the block's own handle. */
+export type SearchHit = Pick<Entity, 'handle_hex' | 'layer' | 'bbox' | 'text'> & { insert_handle_path?: string[] }
+export type Search = { total: number; hits: SearchHit[] }
+export type Picked = { units: Units; entities: Entity[]; truncated: boolean }
 
 export type ChangeStatus = 'added' | 'removed' | 'modified'
 export type Change = {
@@ -100,6 +91,13 @@ export type Diff = {
   changes: Change[]
 }
 
-export type Tool = 'select' | 'pan' | 'measure' | 'note'
+export type EditTool = 'move' | 'copy' | 'erase'
+/** The running command. `select` means that none is running. */
+export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | EditTool
+/** What the pointer does on the drawing. */
+export type Mode = 'select' | 'pan' | 'point' | 'note'
+
+/** Shows a short message at the bottom of the page. */
+export type Notify = (message: string, options?: { bad?: boolean; action?: { label: string; run: () => void } }) => void
 export type Tab = 'takeoff' | 'check' | 'compare' | 'info'
 export type Side = 'before' | 'after'

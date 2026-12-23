@@ -1,4 +1,4 @@
-import type { Box, Drawing, Point } from '../../../../shared/types.ts'
+import type { Box, Drawing, Point, Vec } from '../../../../shared/types.ts'
 
 /** What part of the drawing is on screen: top-left corner in drawing pixels, and zoom. */
 export type View = { x: number; y: number; k: number }
@@ -60,6 +60,14 @@ export function carryView(from: Sheet, to: Sheet, view: View, screen: Size): Vie
   return { k, x: next.x - screen.width / 2 / k, y: next.y - screen.height / 2 / k }
 }
 
-
 /** How much of the drawing one screen pixel covers. */
 export const worldPerPixel = (sheet: Sheet, view: View) => span(sheet.bbox[2] - sheet.bbox[0]) / sheet.width / view.k
+
+/** The same view as an SVG transform, for shapes that are kept in sheet coordinates. */
+export const transformOf = (view: View) => `matrix(${view.k} 0 0 ${view.k} ${-view.x * view.k} ${-view.y * view.k})`
+
+/** How far a distance in the drawing is on the sheet. Up is positive in a drawing and negative on a sheet. */
+export const shiftOnSheet = (sheet: Sheet, [dx, dy]: Vec): Vec => {
+  const [xmin, ymin, xmax, ymax] = sheet.bbox
+  return [(dx / span(xmax - xmin)) * sheet.width, (-dy / span(ymax - ymin)) * sheet.height]
+}
