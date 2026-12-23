@@ -4468,19 +4468,25 @@ impl<'de> Deserialize<'de> for CatalogDegradedReasons {
                 A: serde::de::SeqAccess<'de>,
             {
                 let mut reasons = Vec::new();
+                let mut malformed = false;
                 for _ in 0..MAX_CATALOG_DEGRADED_REASONS {
                     let Some(value) = seq.next_element::<serde_json::Value>()? else {
                         break;
                     };
                     if let Some(reason) = value.as_str() {
-                        if reason.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
-                            && reason.starts_with("max_files_truncated(")
-                        {
+                        if reason.len() > MAX_CATALOG_DEGRADED_REASON_BYTES {
+                            malformed = true;
+                        } else if reason.starts_with("max_files_truncated(") {
                             reasons.push(reason.to_owned());
                         }
+                    } else {
+                        malformed = true;
                     }
                 }
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                if malformed {
+                    reasons.clear();
+                }
                 Ok(CatalogDegradedReasons(reasons))
             }
         }
