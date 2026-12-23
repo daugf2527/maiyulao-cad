@@ -1746,6 +1746,12 @@ class DrawingDoc {
   decompile(opts) { return this._h.decompile(opts || {}); }
   decompileIR(opts) { return new ConstructionIR(__native.irLoad(this._h.decompileIR(opts || {}))); }
   beginEdit() {
+    if (typeof this.path === "string" && /\.pdf$/i.test(this.path)) {
+      throw new CoachError(
+        "UNSUPPORTED_FORMAT",
+        "PDF cannot be edited in-place; materialize via cad.importPdf(pdfPath, outPath, opts) first"
+      );
+    }
     let units = "mm";
     try {
       const s = this._h.summary({});
@@ -1760,6 +1766,7 @@ class DrawingDoc {
   measure(opts) { return this._h.measure(opts || {}); }
   audit(opts) { return this._h.audit(opts || {}); }
   render(out, opts) { return this._h.render(out, opts || {}); }
+  saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
@@ -2330,6 +2337,7 @@ return {
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
   schema: function (verb) { return __native.schema(verb === undefined ? null : verb); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
+  importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
   note: function (path, out, notes, opts) { return __native.note(path, out, notes, opts || {}); },
   assert: coachAssert,

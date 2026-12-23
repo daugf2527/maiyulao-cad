@@ -10,6 +10,7 @@ mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
 mod log_guard;
+mod pdf_import;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -50,6 +51,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "render",
     "schema",
     "create",
+    "importPdf",
     "edit",
     "note",
     "assert",
@@ -79,6 +81,7 @@ const NATIVE_METHODS: &[&str] = &[
     "render",
     "schema",
     "compileDrawing",
+    "importPdf",
     "drawingCreate",
     "commitEdit",
     "note",
@@ -435,6 +438,15 @@ impl CadCompilerHost {
         })
     }
 
+    fn handle_import_pdf(&mut self, args: &[Value]) -> Result<HostReturn, String> {
+        let pdf_raw = req_arg_str(args, 0, "importPdf(pdfPath, outPath, opts?)")?;
+        let out_raw = req_arg_str(args, 1, "importPdf(pdfPath, outPath, opts?)")?;
+        let pdf_path = self.resolve_path(pdf_raw)?;
+        let out_path = self.resolve_path(out_raw)?;
+        let i_opts = args.get(2).and_then(Value::as_object);
+        pdf_import::import_pdf_in_process(&pdf_path, &out_path, i_opts).map(HostReturn::Json)
+    }
+
     fn dispatch_module_call(
         &mut self,
         method: &str,
@@ -501,6 +513,7 @@ impl CadCompilerHost {
                 let res = crate::drawing::create(spec, &out_path)?;
                 Ok(HostReturn::Json(res))
             }
+            "importPdf" => self.handle_import_pdf(args),
             "commitEdit" => {
                 let src_raw = req_arg_str(args, 0, "edit(path, tx, out)")?;
                 let tx_val = args
@@ -1154,7 +1167,7 @@ pub(super) fn call_inspect_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let fields = opts.and_then(|o| o.get("fields")).and_then(Value::as_str);
-    let cached = crate::doc_loader::load_cad_doc_cached_typed(path).map_err(|e| e.to_string())?;
+    let cached = crate::doc_loader::load_cad_doc_for_layout_cached(path, layout)?;
     let (out, _frames) = crate::inspect_for_output(
         path,
         &cached,
@@ -2147,6 +2160,102 @@ return dec;
         let replayed =
             eval_cad_script(&replay_code, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
         assert_eq!(replayed["result"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr1_pdf_import_multipage_begin_edit_guard_and_hybrid_handoff() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("cadpeek-pr1-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_pdf = |name: &str, pages: &[&str], with_image: bool| -> PathBuf {
+            let mut objs: Vec<String> = Vec::new();
+            objs.push("<< /Type /Catalog /Pages 2 0 R >>".to_string()); // 1
+            let extra_img_obj = if with_image { 4 } else { 0 };
+            let first_page_obj = if with_image { 5 } else { 4 };
+            let kids: String = (0..pages.len())
+                .map(|i| format!("{} 0 R", first_page_obj + i * 2))
+                .collect::<Vec<_>>()
+                .join(" ");
+            objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len())); // 2
+            objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()); // 3
+            if with_image {
+                objs.push("<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream".to_string());
+            }
+            for (i, stream) in pages.iter().enumerate() {
+                let content_obj = first_page_obj + i * 2 + 1;
+                let xobj = if with_image { format!(" /XObject << /Im0 {extra_img_obj} 0 R >>") } else { String::new() };
+                objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 3 0 R >>{xobj} >> /Contents {content_obj} 0 R >>"));
+                objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+            let mut offsets = vec![0usize];
+            for (idx, body) in objs.iter().enumerate() {
+                offsets.push(buf.len());
+                let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+            }
+            let xref_pos = buf.len();
+            let _ = writeln!(buf, "xref\n0 {}", objs.len() + 1);
+            let _ = writeln!(buf, "0000000000 65535 f ");
+            for off in offsets.iter().skip(1) {
+                let _ = writeln!(buf, "{off:010} 00000 n ");
+            }
+            let _ = writeln!(buf, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF", objs.len() + 1);
+            let p = dir.join(name);
+            std::fs::write(&p, buf).unwrap();
+            p
+        };
+
+        let _book = write_pdf(
+            "book.pdf",
+            &[
+                "BT /F1 10 Tf 20 20 Td (COVER PAGE) Tj ET\n",
+                "0 0 0 RG 1 w 30 30 80 50 re S\nBT /F1 9 Tf 35 45 Td (PAGE2_OK) Tj ET\nBT /F1 9 Tf 20 20 Td (SCALE 1:100) Tj ET\n",
+            ],
+            false,
+        );
+        let _hyb = write_pdf(
+            "hybrid.pdf",
+            &["q 300 0 0 200 0 0 cm /Im0 Do Q\n0 0 0 RG 1 w 10 10 20 10 re S\nBT /F1 9 Tf 15 15 Td (SCALE 1:100) Tj ET\n"],
+            true,
+        );
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let script = r#"
+const p2 = cad.open("book.pdf", { layout: "Page 2", auto_rotate: false });
+const p2Ents = p2.entities().length;
+const p2Texts = p2.texts().map(t => t.text);
+let editErr = "";
+try { p2.beginEdit(); } catch (e) { editErr = e.code + ":" + e.message; }
+const savedAs = p2.saveAs("page2-saveas.dxf");
+p2.close();
+
+const imp = cad.importPdf("book.pdf", "page2.dxf", { page: 2, scale: "auto" });
+const base = cad.open("page2.dxf", { layout: "Model", auto_rotate: false });
+const edited = base.beginEdit().line(0, 0, 1000, 0, { layer: "0" }).commit("page2-edited.dxf");
+base.close();
+
+let hybErr = "";
+try { cad.importPdf("hybrid.pdf", "hyb-fail.dxf"); } catch (e) { hybErr = e.code || String(e); }
+const hybOk = cad.importPdf("hybrid.pdf", "hyb-ok.dxf", { allowPartialHybrid: true });
+
+return { p2Ents, p2Texts, editErr, savedAsOk: savedAs.ok, imp, editedOk: edited.ok, hybErr, hybOk: hybOk.ok };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let r = &out["result"];
+        assert!(r["p2Ents"].as_u64().unwrap_or(0) >= 2, "Page 2 should not be empty: {r}");
+        assert!(r["p2Texts"].as_array().unwrap().iter().any(|t| t.as_str() == Some("PAGE2_OK")), "{r}");
+        assert!(r["editErr"].as_str().unwrap_or("").starts_with("UNSUPPORTED_FORMAT"), "{r}");
+        assert_eq!(r["savedAsOk"], json!(true), "{r}");
+        assert_eq!(r["imp"]["insertion_units"], json!(4), "{r}");
+        assert_eq!(r["imp"]["scale_ratio"].as_f64(), Some(100.0), "{r}");
+        assert_eq!(r["editedOk"], json!(true), "{r}");
+        assert!(r["hybErr"].as_str().unwrap_or("").contains("HYBRID_RASTER_HANDOFF_TO_VLM"), "{r}");
+        assert_eq!(r["hybOk"], json!(true), "{r}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

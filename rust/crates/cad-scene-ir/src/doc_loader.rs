@@ -61,6 +61,8 @@ pub struct ProbeInfo {
     /// Vector PDF ingestion metadata (zero/false/None for DWG/DXF inputs).
     pub pdf_page_count: usize,
     pub pdf_raster_images: usize,
+    pub pdf_raster_coverage_ratio: f64,
+    pub pdf_has_raster_underlay: bool,
     pub pdf_is_raster_only: bool,
     pub pdf_stroked_text_suspected: bool,
     pub pdf_scale_ratio: Option<f64>,
@@ -1354,6 +1356,8 @@ pub struct PdfIngestOutcome {
     pub vector_entities: usize,
     pub text_entities: usize,
     pub raster_images: usize,
+    pub raster_coverage_ratio: f64,
+    pub has_raster_underlay: bool,
     pub is_raster_only: bool,
     pub stroked_text_suspected: bool,
     pub scale_ratio: Option<f64>,
@@ -1395,6 +1399,12 @@ fn load_pdf_cad_doc_typed(
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+    if size > 256 * 1024 * 1024 {
+        return Err(CadError::resource_memory_limit(format!(
+            "PDF {} is {size} bytes, exceeding MAX_PDF_INGEST_BYTES (268435456)",
+            path.display()
+        )));
     }
     let _reading = crate::memory_budget::reading_pdf(size)?;
     ensure_domain_hooks_bootstrapped();
@@ -1447,6 +1457,8 @@ fn load_pdf_cad_doc_typed(
         invalid_entity_samples,
         pdf_page_count: outcome.page_count,
         pdf_raster_images: outcome.raster_images,
+        pdf_raster_coverage_ratio: outcome.raster_coverage_ratio,
+        pdf_has_raster_underlay: outcome.has_raster_underlay,
         pdf_is_raster_only: outcome.is_raster_only,
         pdf_stroked_text_suspected: outcome.stroked_text_suspected,
         pdf_scale_ratio: outcome.scale_ratio,

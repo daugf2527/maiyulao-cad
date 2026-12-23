@@ -174,6 +174,7 @@ declare namespace cad {
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
     render(out: string, opts?: Opts): Result;
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
@@ -424,6 +425,8 @@ declare namespace cad {
   function render(path: string, out: string, opts?: Opts): Result;
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
+  /** Materialize a single page of a CAD-exported vector PDF into `*Model_Space` of an `AC1027` DXF/DWG (fails closed on raster-only or high-coverage hybrid scans unless `allowPartialHybrid: true`). */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;

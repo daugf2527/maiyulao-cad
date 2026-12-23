@@ -1,0 +1,204 @@
+//! Host bridge for explicit vector-PDF materialization (`cad.importPdf` & `doc.saveAs`).
+//! All writes flow through `writeback::publish_document_checked` + `drawing::validation::verify`.
+
+use std::path::Path;
+
+use acadrust::{CadDocument, DxfVersion};
+use serde_json::{json, Map, Value};
+
+use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
+use crate::writeback::{publish_document_checked, PublishMode};
+
+/// Hybrid scanned-underlay heuristic: refuse silent DXF creation when more than half the sheet
+/// is covered by raster imagery and fewer than this many vector entities sit on top (e.g. only
+/// a border or e-stamp). Callers may opt in with `{ allowPartialHybrid: true }`.
+pub(super) const HYBRID_STAMP_MAX_VECTORS: usize = 500;
+
+fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, String> {
+    let Some(raw) = opts.and_then(|o| o.get("scale")) else {
+        return Ok(PdfScaleMode::Auto);
+    };
+    if raw.is_null() {
+        return Ok(PdfScaleMode::Auto);
+    }
+    if let Some(s) = raw.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(PdfScaleMode::Auto),
+            "paper" => Ok(PdfScaleMode::Paper),
+            other => Err(format!(
+                "InvalidArgs: importPdf scale must be 'auto', 'paper', or a positive number (got '{other}')"
+            )),
+        };
+    }
+    if let Some(n) = raw.as_f64() {
+        if n.is_finite() && n > 0.0 && n <= 1_000_000.0 {
+            return Ok(PdfScaleMode::Fixed(n));
+        }
+    }
+    Err("InvalidArgs: importPdf scale must be 'auto', 'paper', or a positive finite number".to_owned())
+}
+
+fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
+    opts.and_then(|o| {
+        o.get("allowPartialHybrid")
+            .or_else(|| o.get("allow_partial_hybrid"))
+    })
+    .and_then(Value::as_bool)
+    .unwrap_or(false)
+}
+
+fn parse_page_1based(opts: Option<&Map<String, Value>>) -> Result<usize, String> {
+    let Some(raw) = opts.and_then(|o| o.get("page")) else {
+        return Ok(1);
+    };
+    if raw.is_null() {
+        return Ok(1);
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err("InvalidArgs: importPdf page must be a positive 1-based integer".to_owned());
+    };
+    let page = usize::try_from(n).unwrap_or(0);
+    if page == 0 {
+        return Err("InvalidArgs: importPdf page must be >= 1".to_owned());
+    }
+    Ok(page)
+}
+
+fn vlm_handoff_error(code: &str, message: &str, detail: Value) -> String {
+    json!({
+        "code": code,
+        "name": "CoachError",
+        "message": message,
+        "detail": detail,
+    })
+    .to_string()
+}
+
+pub(super) fn import_pdf_in_process(
+    pdf_path: &Path,
+    out_path: &Path,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let out_str = out_path.to_string_lossy();
+    let (target, format) = crate::drawing::new_target(&out_str)?;
+    let page = parse_page_1based(opts)?;
+    let scale_mode = parse_scale_mode(opts)?;
+    let allow_partial = parse_allow_partial_hybrid(opts);
+
+    let outcome = load_single_pdf_page_for_export(pdf_path, page, scale_mode)
+        .map_err(|e| e.to_string())?;
+    let is_hybrid_stamp_only =
+        outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
+    let handoff = outcome.is_raster_only || is_hybrid_stamp_only;
+    let detail = json!({
+        "handoff_to_vlm": handoff,
+        "page": outcome.page_1based,
+        "page_count": outcome.page_count,
+        "vector_entities": outcome.vector_entities,
+        "text_entities": outcome.text_entities,
+        "raster_images": outcome.raster_images,
+        "raster_coverage_ratio": outcome.raster_coverage_ratio,
+        "has_raster_underlay": outcome.has_raster_underlay,
+        "is_raster_only": outcome.is_raster_only,
+        "stroked_text_suspected": outcome.stroked_text_suspected,
+        "scale_ratio": outcome.scale_ratio,
+        "scale_source": outcome.scale_source,
+        "is_nts": outcome.is_nts,
+        "truncated_entities": outcome.truncated_entities,
+    });
+    if outcome.is_raster_only && !allow_partial {
+        return Err(vlm_handoff_error(
+            "RASTER_ONLY_HANDOFF_TO_VLM",
+            "PDF page contains only raster imagery with no vector paths or text; inspect it directly with a multimodal VLM instead of converting to CAD.",
+            detail,
+        ));
+    }
+    if is_hybrid_stamp_only && !allow_partial {
+        return Err(vlm_handoff_error(
+            "HYBRID_RASTER_HANDOFF_TO_VLM",
+            "PDF page has a high-coverage scanned raster underlay with sparse vector overlays (e.g. stamps/border); hand it to a VLM or pass { allowPartialHybrid: true } to export vectors only.",
+            detail,
+        ));
+    }
+
+    let doc = outcome.doc;
+    let is_dwg = format == "dwg";
+    publish_document_checked(
+        target,
+        is_dwg,
+        PublishMode::CreateNew,
+        None,
+        &doc,
+        |read| crate::drawing::validation::verify(&doc, read),
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "out_path": out_str,
+        "format": format,
+        "version": "AC1027",
+        "page": outcome.page_1based,
+        "page_count": outcome.page_count,
+        "insertion_units": doc.header.insertion_units,
+        "scale_ratio": outcome.scale_ratio,
+        "scale_source": outcome.scale_source,
+        "is_nts": outcome.is_nts,
+        "vector_entities": outcome.vector_entities,
+        "text_entities": outcome.text_entities,
+        "raster_images": outcome.raster_images,
+        "raster_coverage_ratio": outcome.raster_coverage_ratio,
+        "has_raster_underlay": outcome.has_raster_underlay,
+        "stroked_text_suspected": outcome.stroked_text_suspected,
+        "handoff_to_vlm": handoff,
+        "truncated_entities": outcome.truncated_entities,
+    }))
+}
+
+pub(super) fn save_doc_as_in_process(
+    cached: &crate::doc_loader::CachedCadDoc,
+    src_path: &Path,
+    out_path: &Path,
+    opts: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let out_str = out_path.to_string_lossy();
+    let (target, format) = crate::drawing::new_target(&out_str)?;
+    let is_pdf = src_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let allow_partial = parse_allow_partial_hybrid(opts);
+    if is_pdf && cached.probe.pdf_is_raster_only && !allow_partial {
+        return Err(vlm_handoff_error(
+            "RASTER_ONLY_HANDOFF_TO_VLM",
+            "Opened PDF is raster-only with no vector paths or text; hand it to a multimodal VLM instead of exporting to CAD.",
+            json!({
+                "handoff_to_vlm": true,
+                "is_raster_only": true,
+                "raster_images": cached.probe.pdf_raster_images,
+                "raster_coverage_ratio": cached.probe.pdf_raster_coverage_ratio,
+            }),
+        ));
+    }
+
+    let mut doc: CadDocument = (*cached.doc).clone();
+    if is_pdf {
+        doc.version = DxfVersion::AC1027;
+    }
+    let is_dwg = format == "dwg";
+    publish_document_checked(
+        target,
+        is_dwg,
+        PublishMode::CreateNew,
+        None,
+        &doc,
+        |read| crate::drawing::validation::verify(&doc, read),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "out_path": out_str,
+        "format": format,
+        "version": format!("{:?}", doc.version),
+        "insertion_units": doc.header.insertion_units,
+        "entity_count": doc.entities().count(),
+    }))
+}

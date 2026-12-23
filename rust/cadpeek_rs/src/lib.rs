@@ -40,6 +40,7 @@ pub mod json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
+pub(crate) mod pdf_guard;
 pub(crate) mod pdf_ingest;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;

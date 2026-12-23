@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 use acadrust::entities::{
     Arc as CadArc, Circle as CadCircle, Line as CadLine, LwPolyline, Text as CadText,
@@ -50,8 +49,41 @@ const GLYPH_STROKE_MAX_MM: f64 = 8.0;
 /// Dimensionless readable-text-runs per glyph-sized stroke threshold below which a vector
 /// drawing is suspected of having its annotations outlined as raw vector strokes.
 const STROKED_TEXT_MAX_RATIO: f64 = 0.002;
+/// Fraction of page area covered by raster imagery above which a sheet is flagged as having a
+/// scanned raster underlay (to catch hybrid "scan + vector stamp/border" PDFs).
+const HYBRID_RASTER_COVERAGE_THRESHOLD: f64 = 0.50;
 
 pub(crate) use cad_scene_ir::doc_loader::{PdfIngestOutcome, PdfLoadScope};
+
+/// Scale policy for explicit single-page PDF materialization (`cad.importPdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PdfScaleMode {
+    /// Apply detected sheet scale if unambiguous and non-NTS (`$INSUNITS = 4`), else paper mm (`0`).
+    Auto,
+    /// Preserve exact 1:1 paper-space millimetres (`$INSUNITS = 0`).
+    Paper,
+    /// Apply an explicit caller-supplied scale multiplier (`$INSUNITS = 4`).
+    Fixed(f64),
+}
+
+/// Result of decoding a single PDF page into a fresh `*Model_Space` `AC1027` `CadDocument`.
+#[derive(Debug)]
+pub(crate) struct PdfExportOutcome {
+    pub doc: CadDocument,
+    pub page_1based: usize,
+    pub page_count: usize,
+    pub vector_entities: usize,
+    pub text_entities: usize,
+    pub raster_images: usize,
+    pub raster_coverage_ratio: f64,
+    pub has_raster_underlay: bool,
+    pub is_raster_only: bool,
+    pub stroked_text_suspected: bool,
+    pub scale_ratio: Option<f64>,
+    pub scale_source: &'static str,
+    pub is_nts: bool,
+    pub truncated_entities: bool,
+}
 
 #[derive(Debug, Clone)]
 enum RawGeom {
@@ -82,6 +114,7 @@ struct RawPathEntity {
     rgb: Option<[u8; 3]>,
     lineweight_mm: Option<f64>,
     dashed: bool,
+    is_fill_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +128,6 @@ struct RawGlyph {
     height_mm: f64,
     width_factor: f64,
     adv_mm: f64,
-    has_pdf_advance: bool,
     layer: String,
     rgb: Option<[u8; 3]>,
 }
@@ -126,6 +158,7 @@ struct PdfVectorCollector<'b> {
     glyphs: Vec<RawGlyph>,
     short_strokes: usize,
     raster_images: usize,
+    raster_area_mm2: f64,
     truncated_entities: bool,
 }
 
@@ -159,6 +192,7 @@ impl<'b> PdfVectorCollector<'b> {
             glyphs: Vec::new(),
             short_strokes: 0,
             raster_images: 0,
+            raster_area_mm2: 0.0,
             truncated_entities: false,
         }
     }
@@ -236,6 +270,7 @@ impl<'b> PdfVectorCollector<'b> {
         rgb: Option<[u8; 3]>,
         lineweight_mm: Option<f64>,
         dashed: bool,
+        is_fill_only: bool,
     ) {
         if !self.try_claim_entity() {
             return;
@@ -247,6 +282,7 @@ impl<'b> PdfVectorCollector<'b> {
             rgb,
             lineweight_mm,
             dashed,
+            is_fill_only,
         });
     }
 }
@@ -406,6 +442,9 @@ fn convert_subpaths(
                 continue;
             }
         }
+        let clipped_inside = clip.is_none_or(|c| {
+            bb.x0 >= c.x0 && bb.x1 <= c.x1 && bb.y0 >= c.y0 && bb.y1 <= c.y1
+        });
 
         let has_curves = sp
             .iter()
@@ -413,9 +452,11 @@ fn convert_subpaths(
         let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
 
         if has_curves {
-            if let Some(geom) = try_fit_circle_or_arc(&sp, &bez, explicit_closed) {
-                out.push(geom);
-                continue;
+            if clipped_inside {
+                if let Some(geom) = try_fit_circle_or_arc(&sp, &bez, explicit_closed) {
+                    out.push(geom);
+                    continue;
+                }
             }
             let mut pts: Vec<[f64; 2]> = Vec::new();
             kurbo::flatten(bez.elements().iter().copied(), FLATTEN_TOL_PAPER_MM, |el| {
@@ -432,7 +473,7 @@ fn convert_subpaths(
                     _ => {}
                 }
             });
-            emit_points(&mut out, pts, explicit_closed || is_fill_only);
+            emit_points_clipped(&mut out, pts, explicit_closed || is_fill_only, clip);
         } else {
             let mut pts: Vec<[f64; 2]> = Vec::with_capacity(sp.len());
             for el in &sp {
@@ -449,10 +490,47 @@ fn convert_subpaths(
                     _ => {}
                 }
             }
-            emit_points(&mut out, pts, explicit_closed || is_fill_only);
+            emit_points_clipped(&mut out, pts, explicit_closed || is_fill_only, clip);
         }
     }
     out
+}
+
+fn emit_points_clipped(
+    out: &mut Vec<RawGeom>,
+    mut pts: Vec<[f64; 2]>,
+    mut closed: bool,
+    clip: Option<Rect>,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    if pts.len() >= 3 {
+        let first = pts[0];
+        if let Some(&last) = pts.last() {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+                pts.pop();
+                closed = true;
+            }
+        }
+    }
+    let Some(rect) = clip else {
+        emit_points(out, pts, closed);
+        return;
+    };
+    if closed && pts.len() >= 3 {
+        let clipped = crate::pdf_guard::clip_polygon_rect(&pts, rect);
+        if clipped.len() >= 3 {
+            out.push(RawGeom::Polyline {
+                pts: clipped,
+                closed: true,
+            });
+        }
+        return;
+    }
+    for run in crate::pdf_guard::clip_polyline_rect(&pts, rect) {
+        emit_points(out, run, false);
+    }
 }
 
 fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool) {
@@ -612,7 +690,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             return;
         }
         let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
-        let is_white = rgb.is_some_and(|c| c[0] >= 245 && c[1] >= 245 && c[2] >= 245);
+        let is_white = rgb.is_some_and(crate::pdf_guard::is_near_white_rgb);
 
         let (is_fill_only, lineweight_mm, dashed) = match draw_mode {
             DrawMode::Invisible => return,
@@ -651,7 +729,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             self.page_area_mm2,
         );
         for g in geoms {
-            self.push_geom(g, rgb, lineweight_mm, dashed);
+            self.push_geom(g, rgb, lineweight_mm, dashed, is_fill_only);
         }
     }
 
@@ -717,8 +795,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
             let height_mm = if sy > 1e-4 { sy } else { sx }.clamp(0.1, 1000.0);
-            let width_factor = if sy > 1e-4 && sx > 1e-4 {
-                (sx / sy).clamp(0.1, 10.0)
+            let raw_ratio = if sy > 1e-4 && sx > 1e-4 {
+                sx / sy
+            } else {
+                1.0
+            };
+            let width_factor = if (raw_ratio - 1.0).abs() > 0.02 {
+                raw_ratio.clamp(0.1, 10.0)
             } else {
                 1.0
             };
@@ -733,9 +816,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 Glyph::Outline(og) => og.advance_width(),
                 Glyph::Type3(tg) => tg.advance_width(),
             };
-            let (adv_mm, has_pdf_advance) = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
-                Some(w) => ((w as f64) * (sx / UNITS_PER_EM_F64), true),
-                None => (estimate_glyph_advance_mm(&text_str, height_mm) * width_factor, false),
+            let adv_mm = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
+                Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
+                None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
             };
             self.glyphs.push(RawGlyph {
                 text: text_str,
@@ -747,15 +830,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 height_mm,
                 width_factor,
                 adv_mm,
-                has_pdf_advance,
                 layer: layer.clone(),
                 rgb,
             });
         }
     }
 
-    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, _: Image<'_, '_>, props: ImageDrawProps<'_>) {
         self.raster_images = self.raster_images.saturating_add(1);
+        let area = crate::pdf_guard::unit_square_intersection_area(props.transform, self.page_bbox_mm);
+        self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
     }
 
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
@@ -819,9 +903,6 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     let mut angle = 0.0_f64;
     let mut height = 1.0_f64;
     let mut width_factor = 1.0_f64;
-    let mut adv_sum = 0.0_f64;
-    let mut est_sum = 0.0_f64;
-    let mut all_pdf_adv = true;
     let mut layer = String::new();
     let mut rgb: Option<[u8; 3]> = None;
     let mut active = false;
@@ -837,9 +918,6 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                  uy: f64,
                  height: f64,
                  width_factor: f64,
-                 adv_sum: f64,
-                 est_sum: f64,
-                 all_pdf_adv: bool,
                  angle: f64,
                  layer: &str,
                  rgb: Option<[u8; 3]>| {
@@ -849,11 +927,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             let end_y = prev_y + uy * prev_adv;
             let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
             let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
-            let eff_wf = if all_pdf_adv && adv_sum > 0.0 && est_sum > 1e-6 {
-                (adv_sum / est_sum).clamp(0.25, 2.0)
-            } else {
-                width_factor
-            };
+            let eff_wf = width_factor;
             out.push(RawTextEntity {
                 text: trimmed.to_string(),
                 x_mm: start_x,
@@ -902,14 +976,11 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 prev_x = g.x_mm;
                 prev_y = g.y_mm;
                 prev_adv = g.adv_mm;
-                adv_sum += g.adv_mm;
-                est_sum += estimate_glyph_advance_mm(&g.text, g.height_mm);
-                all_pdf_adv &= g.has_pdf_advance;
                 continue;
             }
             flush(
                 &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
+                width_factor, angle, &layer, rgb,
             );
         }
 
@@ -924,9 +995,6 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
         prev_x = g.x_mm;
         prev_y = g.y_mm;
         prev_adv = g.adv_mm;
-        adv_sum = g.adv_mm;
-        est_sum = estimate_glyph_advance_mm(&g.text, g.height_mm);
-        all_pdf_adv = g.has_pdf_advance;
         ux = g.ux;
         uy = g.uy;
         angle = g.angle_rad;
@@ -939,7 +1007,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if active {
         flush(
             &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            width_factor, adv_sum, est_sum, all_pdf_adv, angle, &layer, rgb,
+            width_factor, angle, &layer, rgb,
         );
     }
     out
@@ -959,40 +1027,33 @@ fn mm_to_lineweight(mm: f64) -> LineWeight {
     LineWeight::Value(best)
 }
 
-fn apply_common_style(
-    entity: &mut EntityType,
-    layer: &str,
-    rgb: Option<[u8; 3]>,
-    lineweight_mm: Option<f64>,
-    dashed: bool,
-) {
+fn apply_path_style(entity: &mut EntityType, rp: &RawPathEntity) {
     let c = entity.common_mut();
-    c.layer = layer.to_string();
-    if let Some([r, g, b]) = rgb {
-        c.color = Color::from_rgb(r, g, b);
+    c.layer = rp.layer.clone();
+    if let Some(rgb) = rp.rgb {
+        if !rp.is_fill_only && crate::pdf_guard::is_near_black_rgb(rgb) {
+            c.color = Color::from_index(7);
+        } else {
+            c.color = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
+        }
     }
-    if let Some(lw_mm) = lineweight_mm {
+    if let Some(lw_mm) = rp.lineweight_mm {
         c.line_weight = mm_to_lineweight(lw_mm);
     }
-    if dashed {
+    if rp.dashed {
         c.linetype = "DASHED".to_string();
     }
 }
 
-fn parse_pdf_header_version(bytes: &[u8]) -> Option<String> {
-    let head = bytes.get(..bytes.len().min(1024))?;
-    let idx = head.windows(5).position(|w| w == b"%PDF-")?;
-    let rest = &head[idx + 5..];
-    let ver: String = rest
-        .iter()
-        .copied()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .map(char::from)
-        .collect();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(format!("PDF-{ver}"))
+fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>) {
+    let c = entity.common_mut();
+    c.layer = layer.to_string();
+    if let Some(rgb) = rgb {
+        if crate::pdf_guard::is_near_black_rgb(rgb) {
+            c.color = Color::from_index(7);
+        } else {
+            c.color = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
+        }
     }
 }
 
@@ -1014,6 +1075,8 @@ struct DecodedPdfPage {
     texts: Vec<RawTextEntity>,
     short_strokes: usize,
     raster_images: usize,
+    raster_area_mm2: f64,
+    page_area_mm2: f64,
     truncated_entities: bool,
     scale: PdfScaleResolution,
 }
@@ -1033,50 +1096,10 @@ fn pdf_entity_budget_from_repo() -> usize {
     }
 }
 
-/// Open a PDF with zero-copy `memmap2` file mapping so multi-hundred-megabyte books demand-page
-/// only their xref table and target page streams from the OS page cache. Falls back to `fs::read`
-/// only when `mmap` is unavailable (e.g., special filesystems or empty/non-mappable descriptors).
+/// Open a PDF via bounded length-pinned `mmap` or bounded `Read::take` fallback.
 fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| CadError::runtime(format!("Failed to open PDF {}: {e}", path.display())))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| CadError::runtime(format!("Failed to stat PDF {}: {e}", path.display())))?;
-    if meta.len() == 0 {
-        return Err(CadError::empty_drawing(path.display().to_string()));
-    }
-
-    // SAFETY: `doc_loader` verifies `FileVersion::unchanged(path)` before and after parsing, and
-    // the `Pdf` + `Mmap` handle is dropped immediately when `load_pdf_as_cad_document_scoped`
-    // returns its owned `CadDocument`.
-    let mmap_res = unsafe { memmap2::MmapOptions::new().map(&file) };
-    match mmap_res {
-        Ok(mmap) => {
-            let pdf_version = parse_pdf_header_version(&mmap);
-            if pdf_version.is_none() {
-                return Err(CadError::parse_error(
-                    "Invalid PDF header (expected %PDF-x.y signature)",
-                ));
-            }
-            let pdf = Pdf::new(Arc::new(mmap))
-                .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
-            Ok((pdf, pdf_version))
-        }
-        Err(_) => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                CadError::runtime(format!("Failed to read PDF {}: {e}", path.display()))
-            })?;
-            let pdf_version = parse_pdf_header_version(&bytes);
-            if pdf_version.is_none() {
-                return Err(CadError::parse_error(
-                    "Invalid PDF header (expected %PDF-x.y signature)",
-                ));
-            }
-            let pdf = Pdf::new(Arc::new(bytes))
-                .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
-            Ok((pdf, pdf_version))
-        }
-    }
+    let (pdf, ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
+    Ok((pdf, ver))
 }
 
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
@@ -1087,7 +1110,8 @@ fn decode_single_pdf_page(
     page_entity_budget: usize,
     shared_budget: Option<&AtomicUsize>,
     settings: &InterpreterSettings,
-) -> DecodedPdfPage {
+) -> Result<DecodedPdfPage, CadError> {
+    crate::pdf_guard::preflight_page_q_depth(page)?;
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
@@ -1119,28 +1143,29 @@ fn decode_single_pdf_page(
         .collect();
     let scale = resolve_pdf_paper_scale(&scale_inputs);
 
-    DecodedPdfPage {
+    Ok(DecodedPdfPage {
         page_idx,
         paths: collector.paths,
         texts,
         short_strokes: collector.short_strokes,
         raster_images: collector.raster_images,
+        raster_area_mm2: collector.raster_area_mm2,
+        page_area_mm2: collector.page_area_mm2,
         truncated_entities: collector.truncated_entities,
         scale,
-    }
+    })
 }
 
 /// Dimensionless stroked-text detector: flags vector blueprints whose readable text density per
 /// glyph-sized paper stroke (`0.05..=8.0 mm`) falls far below normal CAD-exported PDFs, catching
-/// both pure zero-text sheets and hybrid sheets whose title block has a few real strings while
-/// drawing annotations were outlined as strokes.
+/// both pure zero-text sheets and hybrid sheets whose title block has a few real strings (including
+/// scale notes) while drawing annotations were outlined as strokes.
 fn is_stroked_text_suspected(
     is_raster_only: bool,
-    scale_ratio: Option<f64>,
     text_entities: usize,
     short_strokes: usize,
 ) -> bool {
-    if is_raster_only || scale_ratio.is_some() {
+    if is_raster_only {
         return false;
     }
     if text_entities == 0 && short_strokes >= 200 {
@@ -1158,9 +1183,17 @@ fn append_decoded_page_to_doc(
     known_layers: &mut HashSet<String>,
     has_dashed: &mut bool,
     decoded: DecodedPdfPage,
+    coord_scale_override: Option<f64>,
 ) {
-    let coord_scale = decoded.scale.ratio.unwrap_or(1.0);
-    let layout_name = if decoded.page_idx == 0 {
+    let force_model = coord_scale_override.is_some();
+    let coord_scale = coord_scale_override.unwrap_or_else(|| {
+        if decoded.page_idx == 0 {
+            decoded.scale.ratio.unwrap_or(1.0)
+        } else {
+            1.0
+        }
+    });
+    let layout_name = if force_model || decoded.page_idx == 0 {
         None
     } else {
         Some(format!("Page {}", decoded.page_idx + 1))
@@ -1186,7 +1219,7 @@ fn append_decoded_page_to_doc(
         if rp.dashed {
             *has_dashed = true;
         }
-        let mut ent = match rp.geom {
+        let mut ent = match rp.geom.clone() {
             RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
                 Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
                 Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
@@ -1218,7 +1251,7 @@ fn append_decoded_page_to_doc(
                 end_rad,
             )),
         };
-        apply_common_style(&mut ent, &rp.layer, rp.rgb, rp.lineweight_mm, rp.dashed);
+        apply_path_style(&mut ent, &rp);
         add_ent(doc, ent);
     }
 
@@ -1237,7 +1270,7 @@ fn append_decoded_page_to_doc(
         .with_rotation(rt.angle_rad.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
-        apply_common_style(&mut ent, &rt.layer, rt.rgb, None, false);
+        apply_text_style(&mut ent, &rt.layer, rt.rgb);
         add_ent(doc, ent);
     }
 }
@@ -1247,6 +1280,7 @@ struct PdfParallelFoldResult {
     total_texts: usize,
     total_short_strokes: usize,
     total_rasters: usize,
+    max_raster_coverage_ratio: f64,
     truncated_pages: bool,
     truncated_entities: bool,
     primary_scale: PdfScaleResolution,
@@ -1271,6 +1305,7 @@ fn decode_all_pdf_pages_parallel(
         total_texts: 0,
         total_short_strokes: 0,
         total_rasters: 0,
+        max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
         primary_scale: PdfScaleResolution {
@@ -1288,7 +1323,7 @@ fn decode_all_pdf_pages_parallel(
             break;
         }
         let page_end = (page_start + batch_size).min(total_pages);
-        let batch_decoded: Vec<DecodedPdfPage> =
+        let batch_decoded: Vec<Result<DecodedPdfPage, CadError>> =
             cad_runtime::compute_pool::run_in_compute_pool(|| {
                 (page_start..page_end)
                     .into_par_iter()
@@ -1305,17 +1340,20 @@ fn decode_all_pdf_pages_parallel(
                     .collect()
             });
 
-        for decoded in batch_decoded {
+        for decoded_res in batch_decoded {
+            let decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
             }
+            let ratio = (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+            out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
             out.total_vectors = out.total_vectors.saturating_add(decoded.paths.len());
             out.total_texts = out.total_texts.saturating_add(decoded.texts.len());
             out.total_short_strokes =
                 out.total_short_strokes.saturating_add(decoded.short_strokes);
             out.total_rasters = out.total_rasters.saturating_add(decoded.raster_images);
             out.truncated_entities |= decoded.truncated_entities;
-            append_decoded_page_to_doc(doc, known_layers, has_dashed, decoded);
+            append_decoded_page_to_doc(doc, known_layers, has_dashed, decoded, None);
         }
         page_start = page_end;
     }
@@ -1370,6 +1408,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                 total_texts: 0,
                 total_short_strokes: 0,
                 total_rasters: 0,
+                max_raster_coverage_ratio: 0.0,
                 truncated_pages: false,
                 truncated_entities: false,
                 primary_scale: PdfScaleResolution {
@@ -1387,14 +1426,16 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                     entity_budget,
                     None,
                     &settings,
-                );
+                )?;
+                single.max_raster_coverage_ratio =
+                    (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
                 single.total_vectors = decoded.paths.len();
                 single.total_texts = decoded.texts.len();
                 single.total_short_strokes = decoded.short_strokes;
                 single.total_rasters = decoded.raster_images;
                 single.truncated_entities = decoded.truncated_entities;
                 single.primary_scale = decoded.scale.clone();
-                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded);
+                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded, None);
             }
             single
         }
@@ -1417,9 +1458,9 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
 
     let is_raster_only =
         fold.total_vectors == 0 && fold.total_texts == 0 && fold.total_rasters > 0;
+    let has_raster_underlay = fold.max_raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
-        fold.primary_scale.ratio,
         fold.total_texts,
         fold.total_short_strokes,
     );
@@ -1438,6 +1479,8 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         vector_entities: fold.total_vectors,
         text_entities: fold.total_texts,
         raster_images: fold.total_rasters,
+        raster_coverage_ratio: fold.max_raster_coverage_ratio,
+        has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
         scale_ratio: fold.primary_scale.ratio,
@@ -1445,6 +1488,104 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         is_nts: fold.primary_scale.is_nts,
         truncated_pages: fold.truncated_pages,
         truncated_entities: fold.truncated_entities,
+    })
+}
+
+/// Decode one target PDF page (`1`-based) directly into `*Model_Space` of a fresh `AC1027`
+/// `CadDocument` with explicit scale handling for `cad.importPdf`.
+pub(crate) fn load_single_pdf_page_for_export(
+    path: &Path,
+    page_1based: usize,
+    scale_mode: PdfScaleMode,
+) -> Result<PdfExportOutcome, CadError> {
+    let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
+    let pages = pdf.pages();
+    let total_pages = pages.len();
+    if total_pages == 0 {
+        return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+    let page_idx = page_1based
+        .checked_sub(1)
+        .filter(|&idx| idx < total_pages)
+        .ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "PDF page {page_1based} out of range (1..={total_pages})"
+            ))
+        })?;
+    let entity_budget = pdf_entity_budget_from_repo();
+    let settings = InterpreterSettings::default();
+    crate::cache_version::check_cancelled_typed()?;
+    let decoded = decode_single_pdf_page(
+        &pdf,
+        &pages[page_idx],
+        page_idx,
+        entity_budget,
+        None,
+        &settings,
+    )?;
+
+    let raster_coverage_ratio =
+        (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+    let vector_entities = decoded.paths.len();
+    let text_entities = decoded.texts.len();
+    let raster_images = decoded.raster_images;
+    let short_strokes = decoded.short_strokes;
+    let truncated_entities = decoded.truncated_entities;
+    let is_nts = decoded.scale.is_nts;
+    let (scale_ratio, scale_source, coord_scale, insunits) = match scale_mode {
+        PdfScaleMode::Paper => (None, "paper_mm", 1.0, 0_i16),
+        PdfScaleMode::Fixed(s) => (Some(s), "explicit", s, 4_i16),
+        PdfScaleMode::Auto => {
+            if let Some(r) = decoded.scale.ratio {
+                (Some(r), decoded.scale.source, r, 4_i16)
+            } else {
+                (None, decoded.scale.source, 1.0, 0_i16)
+            }
+        }
+    };
+    let is_raster_only = vector_entities == 0 && text_entities == 0 && raster_images > 0;
+    let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
+    let stroked_text_suspected =
+        is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
+
+    let mut doc = CadDocument::new();
+    doc.version = acadrust::DxfVersion::AC1027;
+    if let Some(std_style) = doc.text_styles.get_mut("Standard") {
+        std_style.font_file.clear();
+        std_style.big_font_file.clear();
+    }
+    let mut known_layers = HashSet::new();
+    known_layers.insert("0".to_string());
+    let mut has_dashed = false;
+    append_decoded_page_to_doc(
+        &mut doc,
+        &mut known_layers,
+        &mut has_dashed,
+        decoded,
+        Some(coord_scale),
+    );
+    if has_dashed && !doc.line_types.contains("DASHED") {
+        if let Err(err) = doc.line_types.add(LineType::dashed()) {
+            crate::cad_trace!("pdf_ingest.add_linetype_failed", "error" => format!("{err}"));
+        }
+    }
+    doc.header.insertion_units = if is_raster_only { 0 } else { insunits };
+
+    Ok(PdfExportOutcome {
+        doc,
+        page_1based,
+        page_count: total_pages,
+        vector_entities,
+        text_entities,
+        raster_images,
+        raster_coverage_ratio,
+        has_raster_underlay,
+        is_raster_only,
+        stroked_text_suspected,
+        scale_ratio,
+        scale_source,
+        is_nts,
+        truncated_entities,
     })
 }
 
@@ -1888,5 +2029,91 @@ mod tests {
             e,
             EntityType::Text(t) if t.value.contains("PAGE120_MARKER")
         )));
+    }
+
+    #[test]
+    fn pr1_q_flood_white_mask_clip_stroked_scale_and_hybrid_guards() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 10,000 nested `q` tokens must fail cleanly via CadError instead of aborting.
+        let q_stream = format!("{} Q", "q ".repeat(10_000));
+        let q_path = dir.path().join("q_flood.pdf");
+        std::fs::write(&q_path, build_minimal_pdf(200.0, 200.0, 0, &q_stream, None, false)).unwrap();
+        let err = load_pdf_as_cad_document(&q_path).unwrap_err();
+        assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
+
+        // 2. Hybrid PDF (full-page raster + small vector stamp + scale note).
+        let hyb_stream = format!(
+            "q {:.2} 0 0 {:.2} 0 0 cm /Im0 Do Q\n\
+             0 0 0 RG 1 w {:.2} {:.2} {:.2} {:.2} re S\n\
+             BT /F1 9 Tf {:.2} {:.2} Td (SCALE 1:100) Tj ET\n",
+            mm_to_pt(200.0),
+            mm_to_pt(150.0),
+            mm_to_pt(10.0),
+            mm_to_pt(10.0),
+            mm_to_pt(20.0),
+            mm_to_pt(10.0),
+            mm_to_pt(15.0),
+            mm_to_pt(15.0),
+        );
+        let hyb_path = dir.path().join("hybrid.pdf");
+        std::fs::write(
+            &hyb_path,
+            build_minimal_pdf(mm_to_pt(200.0), mm_to_pt(150.0), 0, &hyb_stream, None, true),
+        )
+        .unwrap();
+        let hyb = load_pdf_as_cad_document(&hyb_path).expect("load hybrid PDF");
+        assert!(!hyb.is_raster_only);
+        assert!(hyb.has_raster_underlay);
+        assert!(hyb.raster_coverage_ratio > 0.9);
+
+        // 3. Stroked-text detector must NOT short-circuit when scale_ratio is present.
+        assert!(is_stroked_text_suspected(false, 1, 1_050));
+
+        // 4. White mask Fill stays TrueColor white (NOT ACI 7); black Stroke & Text remap to ACI 7.
+        //    Long line crossing clip rect [20..60, 20..60] mm must be clipped inside the rect.
+        let style_stream = format!(
+            "1 1 1 rg {:.2} {:.2} {:.2} {:.2} re f\n\
+             0 0 0 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S\n\
+             q {:.2} {:.2} {:.2} {:.2} re W n {:.2} {:.2} m {:.2} {:.2} l S Q\n\
+             0 0 0 rg BT /F1 8 Tf {:.2} {:.2} Td (TAG) Tj ET\n",
+            mm_to_pt(10.0), mm_to_pt(10.0), mm_to_pt(10.0), mm_to_pt(10.0),
+            mm_to_pt(5.0), mm_to_pt(5.0), mm_to_pt(15.0), mm_to_pt(5.0),
+            mm_to_pt(20.0), mm_to_pt(20.0), mm_to_pt(40.0), mm_to_pt(40.0),
+            mm_to_pt(0.0), mm_to_pt(40.0), mm_to_pt(120.0), mm_to_pt(40.0),
+            mm_to_pt(70.0), mm_to_pt(70.0),
+        );
+        let style_path = dir.path().join("style_clip.pdf");
+        std::fs::write(
+            &style_path,
+            build_minimal_pdf(mm_to_pt(150.0), mm_to_pt(150.0), 0, &style_stream, None, false),
+        )
+        .unwrap();
+        let st = load_single_pdf_page_for_export(&style_path, 1, PdfScaleMode::Paper)
+            .expect("export style/clip PDF");
+        assert_eq!(st.doc.header.insertion_units, 0);
+        let mut saw_white_fill = false;
+        let mut saw_aci7_text = false;
+        let mut saw_clipped_line = false;
+        for e in st.doc.entities() {
+            match e {
+                EntityType::LwPolyline(p) if p.is_closed => {
+                    assert_ne!(p.common.color.index(), Some(7), "white mask must not be ACI 7");
+                    saw_white_fill = true;
+                }
+                EntityType::Text(t) if t.value == "TAG" => {
+                    assert_eq!(t.common.color.index(), Some(7), "black text must remap to ACI 7");
+                    saw_aci7_text = true;
+                }
+                EntityType::Line(l) if (l.start.y - 40.0).abs() < 0.1 => {
+                    assert!((l.start.x - 20.0).abs() < 0.2, "start.x={}", l.start.x);
+                    assert!((l.end.x - 60.0).abs() < 0.2, "end.x={}", l.end.x);
+                    assert_eq!(l.common.color.index(), Some(7), "black stroke must remap to ACI 7");
+                    saw_clipped_line = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_white_fill && saw_aci7_text && saw_clipped_line);
     }
 }

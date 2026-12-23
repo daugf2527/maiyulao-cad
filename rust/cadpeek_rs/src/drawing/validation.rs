@@ -1,6 +1,6 @@
 use acadrust::CadDocument;
 
-pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
+pub(crate) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
     super::parameters::verify(doc, read)?;
     if read.version != doc.version
         || read.header.insertion_units != doc.header.insertion_units

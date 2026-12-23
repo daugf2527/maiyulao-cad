@@ -329,8 +329,9 @@ impl OpenDocHandle {
         include_hidden: bool,
     ) -> Result<Self, String> {
         let path_str = path.to_string_lossy().into_owned();
-        let (cached, _, version) = crate::doc_loader::load_versioned_doc(&path_str, None)
-            .map_err(|e| e.to_string())?;
+        let (cached, _, version) =
+            crate::doc_loader::load_versioned_doc_for_layout(&path_str, &layout, None)
+                .map_err(|e| e.to_string())?;
         Ok(Self {
             path,
             path_str,
@@ -485,6 +486,15 @@ impl OpenDocHandle {
                     r_opts,
                 )
             }
+            "saveAs" => {
+                let out_raw = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "InvalidArgs: saveAs(outPath, opts?) requires output path".to_owned())?;
+                let out_path = resolve_path(out_raw)?;
+                let s_opts = args.get(1).and_then(Value::as_object);
+                super::pdf_import::save_doc_as_in_process(&self.cached, &self.path, &out_path, s_opts)
+            }
             "note" => {
                 let out_raw = args
                     .first()
@@ -503,7 +513,7 @@ impl OpenDocHandle {
                 )
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
             )),
         }
     }
