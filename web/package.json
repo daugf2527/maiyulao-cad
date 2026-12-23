@@ -7,9 +7,12 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "tsx --test \"{server,src}/**/*.test.ts\""
   },
   "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@hono/node-server": "^2.1.13",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-query": "^5.108.9",
@@ -24,7 +27,6 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
-    "concurrently": "^10.1.0",
     "oxlint": "^1.98.0",
     "tsx": "^4.23.16",
     "typescript": "~7.1.2",
