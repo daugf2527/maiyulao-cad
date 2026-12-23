@@ -4472,11 +4472,12 @@ impl<'de> Deserialize<'de> for CatalogDegradedReasons {
                     let Some(value) = seq.next_element::<serde_json::Value>()? else {
                         break;
                     };
-                    if let Some(reason) = value.as_str()
-                        && reason.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
-                        && reason.starts_with("max_files_truncated(")
-                    {
-                        reasons.push(reason.to_owned());
+                    if let Some(reason) = value.as_str() {
+                        if reason.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                            && reason.starts_with("max_files_truncated(")
+                        {
+                            reasons.push(reason.to_owned());
+                        }
                     }
                 }
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
@@ -4493,7 +4494,7 @@ struct CatalogHeader {
     #[serde(default)]
     manifest: Option<CatalogIntegrityManifest>,
     #[serde(default)]
-    degraded_reasons: Option<Box<serde_json::value::RawValue>>,
+    degraded_reasons: CatalogDegradedReasons,
 }
 
 fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
@@ -4513,11 +4514,7 @@ fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
 }
 
 fn catalog_coverage_from_header(header: &CatalogHeader) -> cad_kernel::DegradationMeta {
-    let reasons = header
-        .degraded_reasons
-        .as_ref()
-        .map(|reasons| reasons.0.clone())
-        .unwrap_or_default();
+    let reasons = header.degraded_reasons.0.clone();
     cad_kernel::DegradationMeta::from_reasons(
         reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
     )
