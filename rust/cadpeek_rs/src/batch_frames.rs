@@ -4430,6 +4430,64 @@ fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -
     format!("{:032x}", hasher.digest128())
 }
 
+const MAX_CATALOG_DEGRADED_REASONS: usize = 32;
+const MAX_CATALOG_DEGRADED_REASON_BYTES: usize = 256;
+
+#[derive(Default)]
+struct CatalogDegradedReasons(Vec<String>);
+
+impl<'de> Deserialize<'de> for CatalogDegradedReasons {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ReasonsVisitor;
+        impl<'de> serde::de::Visitor<'de> for ReasonsVisitor {
+            type Value = CatalogDegradedReasons;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("optional catalog degradation reason array")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut reasons = Vec::new();
+                for _ in 0..MAX_CATALOG_DEGRADED_REASONS {
+                    let Some(value) = seq.next_element::<serde_json::Value>()? else {
+                        break;
+                    };
+                    if let Some(reason) = value.as_str()
+                        && reason.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                        && reason.starts_with("max_files_truncated(")
+                    {
+                        reasons.push(reason.to_owned());
+                    }
+                }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(CatalogDegradedReasons(reasons))
+            }
+        }
+
+        deserializer.deserialize_any(ReasonsVisitor)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct CatalogHeader {
     #[serde(default)]
@@ -4455,8 +4513,10 @@ fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
 }
 
 fn catalog_coverage_from_header(header: &CatalogHeader) -> cad_kernel::DegradationMeta {
-    let reasons = header.degraded_reasons.as_deref()
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw.get()).ok())
+    let reasons = header
+        .degraded_reasons
+        .as_ref()
+        .map(|reasons| reasons.0.clone())
         .unwrap_or_default();
     cad_kernel::DegradationMeta::from_reasons(
         reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
