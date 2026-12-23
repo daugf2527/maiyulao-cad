@@ -4430,26 +4430,258 @@ fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -
     format!("{:032x}", hasher.digest128())
 }
 
-fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
-    let manifest_path = catalog_dir.join("catalog.json");
-    if !manifest_path.is_file() {
-        return Ok(None);
+const MAX_CATALOG_DEGRADED_REASONS: usize = 32;
+const MAX_CATALOG_DEGRADED_REASON_BYTES: usize = 256;
+
+#[derive(Default)]
+struct CatalogDegradedReason(Option<String>);
+
+impl<'de> Deserialize<'de> for CatalogDegradedReason {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ReasonVisitor;
+        impl<'de> serde::de::Visitor<'de> for ReasonVisitor {
+            type Value = CatalogDegradedReason;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a catalog degradation reason string or any ignored JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(
+                    (value.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                        && value.starts_with("max_files_truncated("))
+                        .then(|| value.to_owned()),
+                ))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(value)
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value.len() <= MAX_CATALOG_DEGRADED_REASON_BYTES
+                    && value.starts_with("max_files_truncated(")
+                {
+                    Ok(CatalogDegradedReason(Some(value)))
+                } else {
+                    Ok(CatalogDegradedReason(None))
+                }
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(CatalogDegradedReason(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(CatalogDegradedReason(None))
+            }
+        }
+
+        deserializer.deserialize_any(ReasonVisitor)
     }
-    #[derive(Deserialize)]
-    struct ManifestEnvelope {
-        #[serde(default)]
-        manifest: Option<CatalogIntegrityManifest>,
+}
+
+#[derive(Default)]
+struct CatalogDegradedReasons(Vec<String>);
+
+impl<'de> Deserialize<'de> for CatalogDegradedReasons {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ReasonsVisitor;
+        impl<'de> serde::de::Visitor<'de> for ReasonsVisitor {
+            type Value = CatalogDegradedReasons;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("optional catalog degradation reason array")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(CatalogDegradedReasons::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut reasons = Vec::new();
+                while let Some(reason) = seq.next_element::<CatalogDegradedReason>()? {
+                    if let Some(reason) = reason.0 {
+                        if reasons.len() < MAX_CATALOG_DEGRADED_REASONS {
+                            reasons.push(reason);
+                        }
+                    }
+                }
+                Ok(CatalogDegradedReasons(reasons))
+            }
+        }
+
+        deserializer.deserialize_any(ReasonsVisitor)
     }
-    let f = File::open(&manifest_path)
+}
+
+#[derive(Default, Deserialize)]
+struct CatalogHeader {
+    #[serde(default)]
+    manifest: Option<CatalogIntegrityManifest>,
+    #[serde(default)]
+    degraded_reasons: CatalogDegradedReasons,
+}
+
+fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
+    let path = catalog_dir.join("catalog.json");
+    if !path.is_file() {
+        return Ok(CatalogHeader::default());
+    }
+    let file = File::open(path)
         .map_err(|e| format!("CatalogIntegrityError: failed opening catalog.json: {e}"))?;
-    let env: ManifestEnvelope = serde_json::from_reader(BufReader::new(f))
+    let header: CatalogHeader = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| format!("CatalogIntegrityError: invalid catalog.json: {e}"))?;
-    let Some(manifest) = env.manifest else {
-        return Ok(None);
-    };
-    validate_hex_digest("catalog_search.jsonl", &manifest.catalog_search_jsonl.xxh3_128)?;
-    validate_hex_digest("catalog_summary.csv", &manifest.catalog_summary_csv.xxh3_128)?;
-    Ok(Some(manifest))
+    if let Some(manifest) = &header.manifest {
+        validate_hex_digest("catalog_search.jsonl", &manifest.catalog_search_jsonl.xxh3_128)?;
+        validate_hex_digest("catalog_summary.csv", &manifest.catalog_summary_csv.xxh3_128)?;
+    }
+    Ok(header)
+}
+
+fn catalog_coverage_from_header(header: &CatalogHeader) -> cad_kernel::DegradationMeta {
+    let reasons = header.degraded_reasons.0.clone();
+    cad_kernel::DegradationMeta::from_reasons(
+        reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
+    )
+}
+
+fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
+    Ok(load_catalog_header(catalog_dir)?.manifest)
 }
 
 fn check_digest_match(
@@ -4530,9 +4762,11 @@ const MAX_CATALOG_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 /// an unbounded allocation before JSON parsing can reject it.
 const MAX_CATALOG_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
-fn open_verified_catalog_source(catalog_dir: &Path) -> Result<VerifiedCatalogSource, String> {
+fn open_verified_catalog_source(
+    catalog_dir: &Path,
+    manifest: Option<CatalogIntegrityManifest>,
+) -> Result<VerifiedCatalogSource, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let manifest = load_catalog_manifest(catalog_dir)?;
     let jsonl_path = catalog_dir.join("catalog_search.jsonl");
     let mut jsonl_file = File::open(&jsonl_path).map_err(|e| {
         if let Some(ref m) = manifest {
@@ -4861,13 +5095,20 @@ pub fn search_catalog_paged_rs(
     };
 
     let cat_path = Path::new(catalog_dir);
-    let (jsonl_path, source) = if cat_path.is_file() {
+    let (jsonl_path, source, mut degradation) = if cat_path.is_file() {
         let f = File::open(cat_path)
             .map_err(|e| format!("Failed opening {}: {e}", cat_path.display()))?;
-        (cat_path.to_path_buf(), VerifiedCatalogSource::UnverifiedFile(f))
+        (
+            cat_path.to_path_buf(),
+            VerifiedCatalogSource::UnverifiedFile(f),
+            cad_kernel::DegradationMeta::default(),
+        )
     } else {
-        let src = open_verified_catalog_source(cat_path)?;
-        (cat_path.join("catalog_search.jsonl"), src)
+        // Use the header read for this generation; do not re-open it after scanning.
+        let header = load_catalog_header(cat_path)?;
+        let coverage = catalog_coverage_from_header(&header);
+        let src = open_verified_catalog_source(cat_path, header.manifest)?;
+        (cat_path.join("catalog_search.jsonl"), src, coverage)
     };
 
     let mut total_drawings_searched = 0usize;
@@ -5056,7 +5297,6 @@ pub fn search_catalog_paged_rs(
 
     failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let failed_drawings = failed_files.len();
-    let mut degradation = cad_kernel::DegradationMeta::default();
     if failed_drawings > 0 {
         degradation.push(format!("search_failed_files({failed_drawings})"));
     }
@@ -6444,7 +6684,8 @@ mod tests {
         .unwrap();
 
         // Acquire verified immutable snapshot source.
-        let src = open_verified_catalog_source(&out_dir).unwrap();
+        let manifest = load_catalog_manifest(&out_dir).unwrap();
+        let src = open_verified_catalog_source(&out_dir, manifest).unwrap();
         let VerifiedCatalogSource::Snapshot { bytes, .. } = src else {
             panic!("expected Snapshot variant for small catalog");
         };
