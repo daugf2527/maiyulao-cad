@@ -23,4 +23,4 @@ npm test
 npm run build
 ```
 
-The folders and code rules are in [AGENTS.md](AGENTS.md).
+The folders and code rules are in [AGENTS.md](AGENTS.md). The plan is in [docs/roadmap.md](docs/roadmap.md).
