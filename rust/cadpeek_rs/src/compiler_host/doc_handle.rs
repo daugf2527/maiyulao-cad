@@ -602,12 +602,16 @@ impl OpenDocHandle {
             .into_iter()
             .map(|(name, count)| json!({ "name": name, "count": count }))
             .collect();
-        let bbox = crate::drawing::session::fast_visible_layout_extents(
-            &self.cached.doc,
-            &top_ents,
-            layer_states,
-        )
-        .unwrap_or([0.0; 4]);
+        // `[0, 0, 0, 0]` would read as a real extent at the origin, so report why there is none.
+        let (bbox, bbox_unavailable_reason) =
+            match crate::drawing::session::fast_visible_layout_extents(
+                &self.cached.doc,
+                &top_ents,
+                layer_states,
+            ) {
+                Ok(extents) => (json!(extents), Value::Null),
+                Err(reason) => (Value::Null, Value::String(reason)),
+            };
         let units = crate::scene_ir::resolve_drawing_units(&self.cached.doc);
         let frame_count = if include_frames {
             Value::from(
@@ -625,6 +629,7 @@ impl OpenDocHandle {
             "units": units.name,
             "insunits_code": self.cached.doc.header.insertion_units,
             "bbox": bbox,
+            "bbox_unavailable_reason": bbox_unavailable_reason,
             "visible_entity_count": ctx.visible_entity_count,
             "hidden_layer_entity_count": ctx.hidden_layer_entity_count,
             "hidden_by_layer": ctx.hidden_by_layer,

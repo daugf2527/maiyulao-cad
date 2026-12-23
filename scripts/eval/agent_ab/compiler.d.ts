@@ -119,7 +119,9 @@ declare namespace cad {
 
   interface HiddenLayerSummary { hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>; }
   interface DocSummary {
-    path: string; layout: string; units: string; insunits_code: number; bbox: [number, number, number, number] | null;
+    path: string; layout: string; units: string; insunits_code: number;
+    /** `null` when no extent could be computed; `bbox_unavailable_reason` then says why. */
+    bbox: [number, number, number, number] | null; bbox_unavailable_reason: string | null;
     visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
     raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
     layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
