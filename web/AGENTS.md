@@ -43,6 +43,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Look in `src/ui/`, `src/lib/` and `shared/` first. If two features need the same thing, move it there instead of copying it.
 - Ask the server only through `src/lib/queries.ts`, so the same question is asked once.
 - Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths and areas with `fmt` from `useI18n()`.
+- Use `ChoiceMenu` to pick one of a few things, never the browser's `<select>`. Other menus use `Menu`.
 - Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
 
 ## Code

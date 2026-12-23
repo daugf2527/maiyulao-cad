@@ -316,7 +316,6 @@
     animation: rise 320ms var(--ease-fluid);
   }
   .pop {
-    transform-origin: top right;
     animation: pop 200ms var(--ease-fluid);
   }
   @keyframes pop {

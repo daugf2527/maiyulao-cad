@@ -103,7 +103,7 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
           id="search-results"
           role="listbox"
           aria-label={t.search.results}
-          className="floating pop absolute top-8 right-0 z-30 max-h-96 w-80 max-w-[90vw] overflow-y-auto rounded-xl p-1"
+          className="floating pop absolute top-8 right-0 origin-top-right z-30 max-h-96 w-80 max-w-[90vw] overflow-y-auto rounded-xl p-1"
         >
           {results.map((result, i) => (
             <button

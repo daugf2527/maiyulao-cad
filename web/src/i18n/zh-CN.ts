@@ -34,6 +34,7 @@ export const zhCN: Messages = {
   header: {
     openAnother: (file) => `${file}，点击打开其他图纸`,
     sheet: '布局',
+    model: '模型',
     help: '鼠标和快捷键 (?)',
     expandSidebar: '展开侧边栏',
     collapseSidebar: '收起侧边栏',

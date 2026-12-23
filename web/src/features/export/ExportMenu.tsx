@@ -26,7 +26,7 @@ export function ExportMenu({ notes, saving, onExport }: {
     { kind: 'notes-dwg', name: words.dwg, detail: why },
     { kind: 'notes-dxf', name: words.dxf, detail: why },
   ]
-  const group = (close: () => void, title: string, items: Item[], disabled = false) => (
+  const group = (title: string, items: Item[], disabled = false) => (
     <div role="group" aria-label={title} className="border-line py-1 not-last:border-b">
       <p className="px-2.5 pt-1.5 pb-1 text-xs text-muted">{title}</p>
       {items.map((item) => (
@@ -35,11 +35,8 @@ export function ExportMenu({ notes, saving, onExport }: {
           type="button"
           role="menuitem"
           disabled={disabled}
-          className="row px-2 py-1 disabled:opacity-50"
-          onClick={() => {
-            close()
-            onExport(item.kind)
-          }}
+          className="row px-2 py-1 disabled:pointer-events-none disabled:opacity-50"
+          onClick={() => onExport(item.kind)}
         >
           <span>
             <span className="block font-medium text-ink">{item.name}</span>
@@ -61,13 +58,9 @@ export function ExportMenu({ notes, saving, onExport }: {
         </>
       }
     >
-      {(close) => (
-        <>
-          {group(close, words.drawing, files)}
-          {group(close, words.lists, lists)}
-          {group(close, words.copies, copies, notes === 0)}
-        </>
-      )}
+      {group(words.drawing, files)}
+      {group(words.lists, lists)}
+      {group(words.copies, copies, notes === 0)}
     </Menu>
   )
 }

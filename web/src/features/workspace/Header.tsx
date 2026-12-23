@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react'
-import { FolderOpenIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
+import { ChevronDownIcon, FolderOpenIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import type { Theme } from '../../lib/types'
 import { Logo, Wordmark } from '../../ui/Brand'
 import { IconButton, ThemeButton } from '../../ui/Buttons'
+import { ChoiceMenu } from '../../ui/ChoiceMenu'
 import { LanguageMenu } from '../../ui/LanguageMenu'
 
 type Props = {
@@ -27,6 +28,7 @@ type Props = {
 export function Header(props: Props) {
   const { t } = useI18n()
   const { fileName, sheet, sheets, theme, layersOpen, panelOpen, tabs, search, exportMenu } = props
+  const sheetName = (name: string) => (name === 'Model' ? t.header.model : name)
   return (
     <header className="relative z-20 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-bar px-2.5">
       {/* On a wide screen the open sidebar already shows the brand. */}
@@ -59,14 +61,20 @@ export function Header(props: Props) {
         <span className="max-w-44 truncate text-ink">{fileName}</span>
       </button>
       {sheets.length > 1 && (
-        <select
-          aria-label={t.header.sheet}
-          className="control field-sizing-content max-w-36 px-2 text-ink max-sm:w-20 max-sm:shrink-0"
-          value={sheet ?? ''}
-          onChange={(e) => props.onSheet(e.target.value)}
-        >
-          {sheets.map((name) => <option key={name}>{name}</option>)}
-        </select>
+        <ChoiceMenu
+          label={t.header.sheet}
+          align="left"
+          buttonClass="control max-w-36 px-2 max-sm:max-w-20"
+          button={
+            <>
+              <span className="truncate text-ink">{sheetName(sheet ?? '')}</span>
+              <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            </>
+          }
+          choices={sheets.map((id) => ({ id, name: sheetName(id) }))}
+          value={sheet}
+          onChange={props.onSheet}
+        />
       )}
       <div className="mx-auto max-lg:hidden">{tabs}</div>
       <div className="ml-auto flex items-center gap-1.5 max-md:shrink-0 md:min-w-0 lg:ml-0">

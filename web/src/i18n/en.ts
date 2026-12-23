@@ -38,6 +38,7 @@ export const en = {
     openAnother: (file: string) => `${file}. Open another drawing`,
     sheet: 'Sheet',
     /** The drawing space that every file has. Other sheets keep the name from the file. */
+    model: 'Model',
     help: 'Mouse and keys (?)',
     expandSidebar: 'Expand sidebar',
     collapseSidebar: 'Collapse sidebar',
