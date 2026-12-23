@@ -8,8 +8,8 @@ Covers:
        any pre-existing target file byte-for-byte intact with zero leftover temp files.
   2. All 15 public DWGs across DXF, strict DXF, DWG, strict DWG, and second-pass roundtrip:
      - Original file SHA-256 unchanged across every invocation.
-     - Honest loss reporting for upstream format limitations (`sample_AC1014`/`AC1015` DWG object
-       omission, `new-office-layout-with-xref` DXF unknown-object omission, `title_block-iso`
+     - Honest loss reporting for upstream format limitations (`sample_AC1014` DWG geometry
+       changes, `new-office-layout-with-xref` DXF unknown-object omission, `title_block-iso`
        DXF dangling 1005 handle zeroing).
   3. Concurrent same-target CLI writes never corrupt output or leave `.cad-review-*` temp files.
 """
@@ -170,8 +170,7 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
         "new-office-layout-with-xref.dwg": "objects(1)",
     }
     expected_dwg_loss = {
-        "sample_AC1014.dwg": "objects(",
-        "sample_AC1015.dwg": "objects(",
+        "sample_AC1014.dwg": "entity_geometry(",
     }
 
     dwgs = sorted(PUB_DIR.glob("*.dwg")) + sorted((PUB_DIR / "xref_office").glob("*.dwg"))
@@ -216,14 +215,13 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
             assert (js_w or {}).get("error_code") == "LOSSY_DWG_WRITE_REFUSED", js_w
             assert token in ((js_w or {}).get("error") or (js_w or {}).get("message") or "")
             assert not out_dwg.exists()
-            if dwg.name == "sample_AC1015.dwg":
-                rc_opt, opt, _ = _run_cli(
-                    "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX",
-                    "--allow-lossy-dwg", "--json",
-                )
-                assert rc_opt == 0 and out_dwg.is_file()
-                assert opt["degraded"] is True
-                assert any(token in warning for warning in opt["write_warnings"])
+            rc_opt, opt, _ = _run_cli(
+                "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX",
+                "--allow-lossy-dwg", "--json",
+            )
+            assert rc_opt == 0 and out_dwg.is_file()
+            assert opt["degraded"] is True
+            assert any(token in warning for warning in opt["write_warnings"])
         else:
             assert rc_w == 0, f"{dwg.name} DWG failed: {err_w} {js_w}"
             assert js_w is not None and js_w["degraded"] is False, f"{dwg.name}: {js_w}"
