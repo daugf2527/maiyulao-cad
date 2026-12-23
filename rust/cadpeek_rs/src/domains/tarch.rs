@@ -563,6 +563,11 @@ fn decode_dwg_tarch_tch(
     dwg_handle_bits: i64,
     version: acadrust::types::DxfVersion,
 ) -> Option<TarchDecodedEntity> {
+    if let Some(space) =
+        crate::domains::tarch_space::decode_space_entity(dxf_name, raw, dwg_handle_bits, version)
+    {
+        return Some(space);
+    }
     let payload_start =
         crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, version);
     crate::domains::tarch_tch::decode_entity(dxf_name, raw, payload_start)
@@ -1386,12 +1391,18 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                 (vec![e.start?, e.end?], false, 1.0)
             }
         }
+        TarchEntityKind::Other => {
+            if e.dxf_class.eq_ignore_ascii_case("TCH_SPACE") && e.points.len() >= 3 {
+                (e.points.clone(), true, 0.8)
+            } else {
+                return None;
+            }
+        }
         TarchEntityKind::Text
         | TarchEntityKind::PipeFitting
         | TarchEntityKind::Equipment
         | TarchEntityKind::Dimension
-        | TarchEntityKind::Symbol
-        | TarchEntityKind::Other => return None,
+        | TarchEntityKind::Symbol => return None,
     };
     points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
 }
@@ -1675,10 +1686,11 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                 }
             }
             if decoded.points.len() >= 2 {
+                let closed = decoded.dxf_class.eq_ignore_ascii_case("TCH_SPACE");
                 out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
                     points: decoded.points.clone(),
                     bulges: Vec::new(),
-                    closed: false,
+                    closed,
                     layer: layer.clone(),
                     aci_color: None,
                     lineweight_mm: None,
