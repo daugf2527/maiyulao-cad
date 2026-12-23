@@ -251,6 +251,9 @@ pub(super) fn save_doc_as_in_process(
             probe.skipped_records, probe.recovered_errors, probe.invalid_entities, probe.unknown_entities
         )).into());
     }
+    if native_dwg {
+        crate::writeback::inventory::source(src_path, doc).map_err(String::from)?;
+    }
     let mut doc: CadDocument = (*cached.doc).clone();
     if is_pdf {
         doc.version = DxfVersion::AC1027;

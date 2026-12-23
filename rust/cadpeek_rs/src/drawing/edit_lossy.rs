@@ -1019,7 +1019,7 @@ pub(crate) fn edit_extended_with_cached(
     }
     let dwg = format == "dwg";
     if !req.allow_lossy {
-        writeback::check_encoding(original, dwg)?;
+        writeback::inventory::before_edit(source, original, dwg)?;
     }
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _working_budget = crate::memory_budget::reserve(

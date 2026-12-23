@@ -5,6 +5,7 @@ mod dwg;
 #[cfg(test)]
 mod dwg_tests;
 mod fidelity;
+pub(crate) mod inventory;
 mod preflight;
 pub(crate) mod references;
 
@@ -278,7 +279,15 @@ impl<'a> WritebackTransaction<'a> {
                 }
                 verify(read)
             },
-        )
+        )?;
+        if is_dwg {
+            let staged = self.staged.take().ok_or_else(|| {
+                crate::CadError::runtime("No staged DWG for inventory check")
+            })?;
+            inventory::staged(&staged, doc)?;
+            self.staged = Some(staged);
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_source_and_abort(mut self) -> Result<(), crate::CadError> {

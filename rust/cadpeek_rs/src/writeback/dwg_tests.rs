@@ -109,3 +109,43 @@ fn dwg_rejects_changed_code_page_even_when_text_decodes_identically() {
         assert!(dwg::verify(&doc, &saved).is_err());
     }
 }
+
+#[test]
+fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.dwg");
+    let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1024);
+    let mut layer = acadrust::tables::Layer::new("Unused @ 1");
+    layer.handle = doc.allocate_handle();
+    doc.layers.add(layer).unwrap();
+    let mut block = BlockRecord::new("TAG");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+    let mut insert = Insert::new("TAG", Vector3::ZERO);
+    insert.seqend_handle = Some(doc.allocate_handle());
+    let owner = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
+    let original = acadrust::DwgReader::from_file(&src).unwrap().read().unwrap();
+    inventory::source(&src, &original).unwrap();
+    let mut changed = original.clone();
+    changed.layers.remove("Unused @ 1").unwrap();
+    assert!(dwg::verify(&changed, &changed).is_ok());
+    assert!(inventory::source(&src, &changed).is_err());
+    let mut changed = original.clone();
+    let Some(EntityType::Insert(i)) = changed.get_entity_mut(owner) else {
+        panic!("test INSERT missing");
+    };
+    i.seqend_handle = None;
+    assert!(inventory::source(&src, &changed).is_err());
+    let out = dir.path().join("changed.dwg");
+    let mut tx = WritebackTransaction::new(&out, true, PublishMode::CreateNew);
+    tx.stage_document(&changed, |_| Ok(())).unwrap();
+    assert!(inventory::staged(tx.staged_path().unwrap(), &original).is_err());
+    drop(tx);
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    fs::write(&src, b"AC1024").unwrap();
+    assert!(inventory::source(&src, &original).is_err());
+}

@@ -1,0 +1,171 @@
+//! Observe records before the document builder attaches children or recomposes annotations.
+use acadrust::{
+    io::dwg::dwg_stream_readers::{
+        handle_reader::read_handles,
+        object_reader::{common::*, tables, DwgObjectReader},
+    },
+    CadDocument, DwgReader, DxfVersion, Handle,
+};
+use std::{collections::BTreeMap, fs::File};
+
+#[derive(Default)]
+struct Records {
+    order: Option<Vec<u64>>,
+    layers: BTreeMap<u64, String>,
+    ends: BTreeMap<u64, u64>,
+    attributes: BTreeMap<u64, u64>,
+}
+
+fn offset(reader: &DwgObjectReader, h: u64) -> Result<usize, String> {
+    reader
+        .offset_for(h)
+        .and_then(|p| usize::try_from(p).ok())
+        .ok_or_else(|| format!("missing record at {h:X}"))
+}
+
+fn describe(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl Records {
+    fn collect(&mut self, reader: &DwgObjectReader, h: u64) -> Result<(), String> {
+        let pos = offset(reader, h)?;
+        let kind = reader.type_code_at(pos).map_err(describe)?;
+        if !matches!(
+            kind,
+            OBJ_LAYER_CONTROL | OBJ_LAYER | OBJ_ATTRIB | OBJ_SEQEND
+        ) {
+            return Ok(());
+        }
+        let (_, mut bits) = reader.read_record_at(pos).map_err(describe)?;
+        let id = if matches!(kind, OBJ_LAYER_CONTROL | OBJ_LAYER) {
+            let data = reader.read_common_non_entity_data(&mut bits, kind);
+            if kind == OBJ_LAYER_CONTROL {
+                let order = tables::read_table_control(&mut bits).entry_handles;
+                if self.order.replace(order).is_some() {
+                    return Err("multiple LAYER_CONTROL records".into());
+                }
+            } else {
+                let layer = tables::read_layer(&mut bits, reader.version(), reader.dxf_version());
+                self.layers.insert(h, layer.name);
+            }
+            data.common.handle
+        } else {
+            let data = reader.read_common_entity_data(&mut bits, kind);
+            let owner = data.owner_handle;
+            if kind == OBJ_ATTRIB {
+                self.attributes.insert(h, owner);
+            } else {
+                let parent = reader
+                    .type_code_at(offset(reader, owner)?)
+                    .map_err(describe)?;
+                if matches!(parent, OBJ_INSERT | OBJ_MINSERT)
+                    && self.ends.insert(owner, h).is_some()
+                {
+                    return Err(format!("multiple SEQENDs on INSERT {owner:X}"));
+                }
+            }
+            data.common.handle
+        };
+        bits.check_error().map_err(describe)?;
+        if id != h {
+            return Err(format!("handle {h:X} resolves to {id:X}"));
+        }
+        Ok(())
+    }
+
+    fn verify(mut self, doc: &CadDocument, removed: &[Handle]) -> Result<(), String> {
+        let order = self.order.ok_or("missing LAYER_CONTROL")?;
+        let mut removed = removed.iter().peekable();
+        let mut layers = doc.layers.iter();
+        for h in order.into_iter().filter(|h| *h != 0) {
+            let name = self
+                .layers
+                .remove(&h)
+                .ok_or_else(|| format!("missing LAYER {h:X}"))?;
+            if removed.next_if(|id| id.value() == h).is_some() {
+                continue;
+            }
+            if !layers
+                .next()
+                .is_some_and(|l| l.handle.value() == h && l.name == name)
+            {
+                return Err(format!("LAYER_CONTROL mismatch at {h:X}"));
+            }
+        }
+        if layers.next().is_some() || !self.layers.is_empty() || removed.next().is_some() {
+            return Err("LAYER inventory mismatch".into());
+        }
+        // The encoder may allocate new child handles only where the
+        // caller supplied none. Preserve every explicit child identity.
+        let mut generated = BTreeMap::<u64, usize>::new();
+        for i in doc.entities().filter_map(cad_kernel::as_insert) {
+            let owner = i.common.handle.value();
+            let end = self.ends.remove(&owner);
+            let expected = i.seqend_handle.filter(|h| !h.is_null()).map(|h| h.value());
+            if expected.map_or_else(|| end.is_some() != i.has_attributes(), |h| end != Some(h)) {
+                return Err(format!(
+                    "SEQEND mismatch on INSERT {owner:X}: raw {end:?}, model {expected:?}"
+                ));
+            }
+            for att in &i.attributes {
+                let h = att.common.handle.value();
+                if att.common.handle.is_null() {
+                    *generated.entry(owner).or_default() += 1;
+                } else if self.attributes.remove(&h) != Some(owner) {
+                    return Err(format!("ATTRIB owner mismatch at {h:X}"));
+                }
+            }
+        }
+        if let Some((owner, h)) = self.ends.first_key_value() {
+            return Err(format!("unaccounted SEQEND {h:X} on INSERT {owner:X}"));
+        }
+        for (h, owner) in self.attributes {
+            let Some(n) = generated.get_mut(&owner).filter(|n| **n > 0) else {
+                return Err(format!("unaccounted ATTRIB {h:X} owned by {owner:X}"));
+            };
+            *n -= 1;
+        }
+        if generated.values().any(|n| *n != 0) {
+            return Err("missing generated ATTRIB".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn verify(
+    mut input: DwgReader<File>,
+    doc: &CadDocument,
+    removed: &[Handle],
+) -> Result<(), String> {
+    let header = input.read_file_header().map_err(describe)?;
+    if DxfVersion::parse(&header.version_string) != Some(doc.version) {
+        return Err("native version changed".into());
+    }
+    let mut map = read_handles(
+        &input
+            .get_section_buffer("AcDb:Handles", &header)
+            .map_err(describe)?,
+    )
+    .map_err(describe)?;
+    for pos in map.values_mut() {
+        *pos = pos
+            .checked_sub(header.objects_base_offset)
+            .ok_or("invalid object offset")?;
+    }
+    let bytes = input
+        .get_section_buffer("AcDb:AcDbObjects", &header)
+        .map_err(describe)?;
+    let reader = DwgObjectReader::with_encoding(
+        bytes,
+        doc.version,
+        map,
+        acadrust::io::dxf::code_page::encoding_from_dwg_code_page(header.code_page),
+    )
+    .map_err(describe)?;
+    let mut records = Records::default();
+    for h in reader.handles() {
+        records.collect(&reader, h)?;
+    }
+    records.verify(doc, removed)
+}

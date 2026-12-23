@@ -74,7 +74,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         ));
     }
     let dwg = format == "dwg";
-    writeback::check_encoding(original, dwg)?;
+    writeback::inventory::before_edit(source, original, dwg)?;
     let mut members = HashSet::new();
     for e in original.entities() {
         let h = e.common().handle;

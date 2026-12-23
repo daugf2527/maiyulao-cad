@@ -1798,6 +1798,9 @@ pub fn annotate_review_dxf_typed(
 
     let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
     let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    if is_dwg_out && !allow_lossy_dwg {
+        crate::writeback::inventory::source(in_p, &doc_arc)?;
+    }
     let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
         .saturating_mul(2);
     let _annotate_budget =
