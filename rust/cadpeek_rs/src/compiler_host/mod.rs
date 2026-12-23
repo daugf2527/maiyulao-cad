@@ -1984,4 +1984,65 @@ return { rDxf, rDwg, diffLoopCount: meas.loop_count };
         assert_eq!(out["result"]["rDwg"]["readback_verified"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn associative_hatch_from_refs_round_trip_and_comove() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_assoc_hatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+const outer = d.addPolyline([[0, 0], [200, 0], [200, 100], [0, 100]], { closed: true });
+const hole = d.addCircle(100, 50, 20);
+d.hatch({ refs: [outer], holeRefs: [hole] }, { associative: true, pattern: "ANSI31", scale: 2 });
+const savedDxf = d.save("assoc.dxf");
+
+const d2 = new cad.Drawing({ units: "mm" });
+const outer2 = d2.addPolyline([[0, 0], [200, 0], [200, 100], [0, 100]], { closed: true });
+const hole2 = d2.addCircle(100, 50, 20);
+d2.hatch({ refs: [outer2], holeRefs: [hole2] }, { associative: true, pattern: "ANSI31", scale: 2 });
+const savedDwg = d2.save("assoc.dwg");
+
+const doc = cad.open("assoc.dxf", { layout: "Model", auto_rotate: false });
+const poly = doc.entities({ type: "LWPOLYLINE" })[0].handle;
+const circ = doc.entities({ type: "CIRCLE" })[0].handle;
+const moved = doc.beginEdit()
+  .move(poly, 25, 10)
+  .move(circ, 25, 10)
+  .commit("assoc-moved.dxf");
+doc.close();
+return { savedDxf, savedDwg, moved };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["result"]["savedDxf"]["readback_verified"], json!(true));
+        assert_eq!(out["result"]["savedDwg"]["readback_verified"], json!(true));
+        assert_eq!(out["result"]["moved"]["executed"], json!(true));
+        for file in ["assoc.dxf", "assoc.dwg", "assoc-moved.dxf"] {
+            let loaded = crate::doc_loader::load_cad_doc(&dir.join(file))
+                .unwrap_or_else(|e| panic!("load {file}: {e}"));
+            let h = loaded
+                .0
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::Hatch(h) => Some(h),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing hatch in {file}"));
+            assert!(h.is_associative, "{file}: lost is_associative");
+            assert_eq!(h.paths.len(), 2, "{file}: expected outer + hole");
+            for p in &h.paths {
+                assert_eq!(p.boundary_handles.len(), 1, "{file}: expected boundary handle");
+                let be = loaded.0.get_entity(p.boundary_handles[0]).expect("boundary entity");
+                assert!(
+                    be.common().reactors.contains(&h.common.handle),
+                    "{file}: missing reciprocal reactor"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

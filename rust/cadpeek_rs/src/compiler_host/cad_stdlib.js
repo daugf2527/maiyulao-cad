@@ -836,6 +836,12 @@ class Drawing {
   hatch(boundary, opts) {
     const o = opts || {};
     const self = this;
+    function toRefKey(r) {
+      if (typeof r === "string" && r.length > 0) return r;
+      if (r && typeof r === "object" && typeof r.id === "string" && r.id.length > 0) return r.id;
+      if (r && typeof r === "object" && typeof r.handle === "string" && r.handle.length > 0) return r.handle;
+      throw new CoachError("COACH_INVALID_HATCH", "associative hatch ref must be an EntityRef, entity id, or handle_hex");
+    }
     function applyStyle(ent) {
       if (o.pattern) ent.pattern = String(o.pattern);
       if (__isFiniteNum(o.scale)) ent.pattern_scale = o.scale;
@@ -851,6 +857,27 @@ class Drawing {
       return self._applyCommon(ent, o);
     }
     if (boundary && typeof boundary === "object" && !Array.isArray(boundary)) {
+      if (Array.isArray(boundary.refs)) {
+        const refs = boundary.refs.map(toRefKey);
+        if (refs.length === 0) {
+          throw new CoachError("COACH_INVALID_HATCH", "hatch.refs must contain at least one closed entity ref");
+        }
+        const ent = { type: "hatch", refs: refs, associative: o.associative !== false };
+        const hrefs = boundary.holeRefs || boundary.hole_refs || o.holeRefs || o.hole_refs;
+        if (Array.isArray(hrefs)) ent.hole_refs = hrefs.map(toRefKey);
+        this._pushEntity(applyStyle(ent));
+        return this;
+      }
+      if (typeof boundary.id === "string" && boundary.id.length > 0 && !Array.isArray(boundary.points) && !Array.isArray(boundary.edges) && !Array.isArray(boundary.exterior)) {
+        if (o.associative === false) {
+          throw new CoachError("COACH_INVALID_HATCH", "EntityRef hatch boundary requires associative !== false");
+        }
+        const ent = { type: "hatch", refs: [boundary.id], associative: true };
+        const hrefs = o.holeRefs || o.hole_refs;
+        if (Array.isArray(hrefs)) ent.hole_refs = hrefs.map(toRefKey);
+        this._pushEntity(applyStyle(ent));
+        return this;
+      }
       if (Array.isArray(boundary.polygons)) {
         for (let i = 0; i < boundary.polygons.length; i++) {
           const poly = boundary.polygons[i];

@@ -371,6 +371,8 @@ fn is_deferred_raw(raw: &Value) -> bool {
         || obj.contains_key("chain")
         || obj.contains_key("snaps")
         || obj.contains_key("of")
+        || obj.contains_key("refs")
+        || obj.get("associative").and_then(Value::as_bool) == Some(true)
         || obj.values().any(has_snap_expr)
     {
         return true;

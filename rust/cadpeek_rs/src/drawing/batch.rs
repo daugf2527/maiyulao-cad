@@ -299,6 +299,17 @@ impl Batch {
     ) -> Result<Handle, String> {
         let id = take_id(&mut raw)?;
         let kind = raw["type"].as_str().ok_or("missing type")?.to_owned();
+        if kind == "hatch"
+            && (raw.get("refs").is_some()
+                || raw.get("associative").and_then(Value::as_bool) == Some(true))
+        {
+            let h = super::associative::create_from_refs(doc, self, raw)?;
+            if let Some(name) = &id {
+                self.bind(name, h)?;
+            }
+            self.created.push((i, kind, id, h));
+            return Ok(h);
+        }
         let axis = if kind == "dimension" {
             self.dimension_index(doc)?;
             if raw.get("mode").is_none() || raw["mode"] == "linear" {

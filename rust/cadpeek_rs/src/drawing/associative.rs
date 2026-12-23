@@ -504,3 +504,219 @@ pub(super) fn verify_readback(
     }
     Ok(())
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssocHatchPayload {
+    #[allow(dead_code)]
+    #[serde(rename = "type")]
+    kind: String,
+    refs: Vec<String>,
+    #[serde(default)]
+    hole_refs: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    associative: bool,
+    layer: Option<String>,
+    color: Option<u8>,
+    linetype: Option<String>,
+    lineweight: Option<super::properties::Weight>,
+    pattern: Option<String>,
+    pattern_scale: Option<f64>,
+    pattern_angle: Option<f64>,
+    origin: Option<Point>,
+    style: Option<String>,
+    double: Option<bool>,
+    pattern_lines: Option<Vec<super::schema::HatchLineSpec>>,
+    gradient: Option<super::schema::HatchGradientSpec>,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+fn boundary_path_from_entity(
+    ent: &EntityType,
+    is_external: bool,
+) -> Result<acadrust::entities::hatch::BoundaryPath, String> {
+    use acadrust::entities::hatch::{
+        BoundaryEdge, BoundaryPath, BoundaryPathFlags, CircularArcEdge, EllipticArcEdge,
+        PolylineEdge, SplineEdge,
+    };
+    use acadrust::Vector2;
+    let tau = std::f64::consts::TAU;
+    match ent {
+        EntityType::LwPolyline(lp) if lp.is_closed && lp.vertices.len() >= 2 => {
+            let mut flags = BoundaryPathFlags::POLYLINE;
+            flags.set_external(is_external);
+            let mut path = BoundaryPath::with_flags(flags);
+            let vertices = lp
+                .vertices
+                .iter()
+                .map(|v| Vector3::new(v.location.x, v.location.y, v.bulge))
+                .collect();
+            path.add_edge(BoundaryEdge::Polyline(PolylineEdge {
+                vertices,
+                is_closed: true,
+            }));
+            Ok(path)
+        }
+        EntityType::Circle(c) if c.radius > 0.0 && c.radius.is_finite() => {
+            let mut flags = BoundaryPathFlags::DEFAULT;
+            flags.set_external(is_external);
+            let mut path = BoundaryPath::with_flags(flags);
+            path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+                center: Vector2::new(c.center.x, c.center.y),
+                radius: c.radius,
+                start_angle: 0.0,
+                end_angle: tau,
+                counter_clockwise: true,
+            }));
+            Ok(path)
+        }
+        EntityType::Ellipse(el)
+            if (el.end_parameter - el.start_parameter).abs() >= tau - 1e-9 =>
+        {
+            let mut flags = BoundaryPathFlags::DEFAULT;
+            flags.set_external(is_external);
+            let mut path = BoundaryPath::with_flags(flags);
+            path.add_edge(BoundaryEdge::EllipticArc(EllipticArcEdge {
+                center: Vector2::new(el.center.x, el.center.y),
+                major_axis_endpoint: Vector2::new(el.major_axis.x, el.major_axis.y),
+                minor_axis_ratio: el.minor_axis_ratio,
+                start_angle: el.start_parameter,
+                end_angle: el.end_parameter,
+                counter_clockwise: true,
+            }));
+            Ok(path)
+        }
+        EntityType::Spline(sp)
+            if sp.flags.closed && !sp.control_points.is_empty() && !sp.knots.is_empty() =>
+        {
+            let mut flags = BoundaryPathFlags::DEFAULT;
+            flags.set_external(is_external);
+            let mut path = BoundaryPath::with_flags(flags);
+            let cps = sp
+                .control_points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Vector3::new(p.x, p.y, sp.weights.get(i).copied().unwrap_or(1.0)))
+                .collect();
+            path.add_edge(BoundaryEdge::Spline(SplineEdge {
+                degree: sp.degree,
+                rational: sp.flags.rational,
+                periodic: sp.flags.periodic,
+                knots: sp.knots.clone(),
+                control_points: cps,
+                fit_points: Vec::new(),
+                start_tangent: Vector2::ZERO,
+                end_tangent: Vector2::ZERO,
+            }));
+            Ok(path)
+        }
+        _ => Err("associative hatch ref must be a closed planar entity (circle, closed polyline, full ellipse, or closed spline)".into()),
+    }
+}
+
+fn resolve_ref_boundary(
+    doc: &CadDocument,
+    batch: &Batch,
+    key: &str,
+    is_external: bool,
+    seen: &mut BTreeSet<Handle>,
+) -> Result<(Handle, acadrust::entities::hatch::BoundaryPath), String> {
+    let h = batch.reference(key)?;
+    if !seen.insert(h) {
+        return Err(format!("duplicate associative hatch boundary ref {key}"));
+    }
+    let ent = batch.source(doc, key)?;
+    let bc = ent.common();
+    if doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked()) {
+        return Err(format!("associative hatch boundary {key} is on a locked layer"));
+    }
+    if bc.xdictionary_handle.is_some() {
+        return Err(format!("associative hatch boundary {key} has an external extension dictionary"));
+    }
+    if !is_planar_xy_boundary_entity(ent) {
+        return Err(format!("associative hatch boundary {key} must be planar XY"));
+    }
+    let mut path = boundary_path_from_entity(ent, is_external)?;
+    path.boundary_handles.push(h);
+    Ok((h, path))
+}
+
+/// Create a Model-space associative `HATCH` bound to existing closed boundary
+/// entities via `boundary_handles` (DXF 330) and reciprocal `{ACAD_REACTORS}`.
+pub(super) fn create_from_refs(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    raw: serde_json::Value,
+) -> Result<Handle, String> {
+    let payload: AssocHatchPayload = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    if !payload.associative {
+        return Err("associative hatch creation requires associative != false".into());
+    }
+    if payload.refs.len() != 1 || payload.hole_refs.len() > 256 {
+        return Err(
+            "pass exactly one closed outer entity in refs (and up to 256 holes in hole_refs)"
+                .into(),
+        );
+    }
+    let layer_name = payload.layer.unwrap_or_else(|| "0".into());
+    let layer_ref = doc
+        .layers
+        .get(&layer_name)
+        .ok_or_else(|| format!("unknown layer {layer_name}"))?;
+    if layer_ref.is_locked() {
+        return Err(format!("locked layer {}", layer_ref.name));
+    }
+    let layer = layer_ref.name.clone();
+
+    let mut seen = BTreeSet::new();
+    let mut bound_handles = Vec::with_capacity(1 + payload.hole_refs.len());
+    let mut hatch = acadrust::entities::Hatch::solid();
+    let (outer_h, outer_path) =
+        resolve_ref_boundary(doc, batch, &payload.refs[0], true, &mut seen)?;
+    bound_handles.push(outer_h);
+    hatch.add_path(outer_path);
+    for hole_key in &payload.hole_refs {
+        let (hole_h, hole_path) = resolve_ref_boundary(doc, batch, hole_key, false, &mut seen)?;
+        bound_handles.push(hole_h);
+        hatch.add_path(hole_path);
+    }
+    hatch.is_associative = true;
+    super::properties::pattern(
+        &mut hatch,
+        doc.header.insertion_units,
+        super::properties::HatchStyleOpts {
+            name: payload.pattern.as_deref(),
+            scale: payload.pattern_scale,
+            angle: payload.pattern_angle,
+            origin: payload.origin,
+            style: payload.style.as_deref(),
+            double: payload.double,
+            custom_lines: payload.pattern_lines.as_deref(),
+            gradient: payload.gradient.as_ref(),
+        },
+    )?;
+    let mut entity = EntityType::Hatch(Box::new(hatch));
+    super::properties::apply(doc, &mut entity, payload.lineweight, payload.color, payload.linetype)?;
+    entity.common_mut().layer = layer;
+    if crate::text_decode::entity_has_invalid_coords(&entity) {
+        return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
+    }
+    batch.reserve(1, 1)?;
+    let hatch_handle = doc.add_entity(entity).map_err(|e| e.to_string())?;
+    for bh in &bound_handles {
+        let be = doc
+            .get_entity_mut(*bh)
+            .ok_or("missing associative boundary entity")?;
+        let reactors = &mut be.common_mut().reactors;
+        if !reactors.contains(&hatch_handle) {
+            reactors.push(hatch_handle);
+        }
+    }
+    if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
+        return Err("associative hatch failed reciprocal boundary verification".into());
+    }
+    Ok(hatch_handle)
+}
