@@ -2172,8 +2172,9 @@ const TILE_META = {meta_json};
       }});
       osm.addTo(map);
 
+      // EPSG:3857 XYZ addresses use 256 CSS pixels per tile, regardless of PNG/JPEG resolution.
       const cadLayer = L.tileLayer('./{{z}}/{{x}}/{{y}}.' + ext, {{
-        tileSize: ts, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
+        tileSize: 256, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
         bounds: bounds, noWrap: true, opacity: 0.92, zIndex: 500
       }}).addTo(map);
 
