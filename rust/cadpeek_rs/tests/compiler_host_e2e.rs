@@ -144,6 +144,42 @@ fn e2e_frozen_layer_summary_and_include_hidden_288() {
 }
 
 #[test]
+fn e2e_summary_bbox_is_null_with_reason_when_nothing_is_visible_373() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_NOTES");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).expect("add frozen layer");
+    let mut hidden = Text::new();
+    hidden.value = "HIDDEN_LABEL".to_owned();
+    hidden.height = 10.0;
+    hidden.common.layer = "FROZEN_NOTES".to_owned();
+    doc.add_entity(EntityType::Text(hidden)).expect("add frozen text");
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(ws.path().join("all_hidden.dxf"))
+        .expect("write fixture dxf");
+
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 100, 50);
+        d.save("visible.dxf");
+        const pick = s => ({ bbox: s.bbox, reason: s.bbox_unavailable_reason });
+        return {
+            hidden: pick(cad.open("all_hidden.dxf").summary()),
+            visible: pick(cad.open("visible.dxf").summary()),
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("summary bbox script");
+    assert_eq!(
+        out["result"],
+        serde_json::json!({
+            "hidden": { "bbox": null, "reason": "missing visible layout extents" },
+            "visible": { "bbox": [0, 0, 100, 50], "reason": null },
+        })
+    );
+}
+
+#[test]
 fn e2e_audit_fake_dim_duplicate_segments_and_open_room_point_in_loop() {
     let ws = temp_ws();
     let script = r#"
