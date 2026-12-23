@@ -120,6 +120,7 @@ regex = { workspace = true }
 rstar = "0.14"
 geo = { version = "0.34.0", default-features = false }
 rustc-hash = "2"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tempfile = { workspace = true }
