@@ -720,7 +720,7 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let Some(hdr_b) = b.grid.get(idx_b) else {
         return false;
     };
-    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 {
+    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 || header_label_changes_column(hdr_a, hdr_b) {
         return false;
     }
 
@@ -756,24 +756,57 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     v_aligned && y_disjoint && y_gap <= max_h * 1.5
 }
 
+fn normalize_header_cell(cell: &str) -> String {
+    cell.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Words of a normalized header label, without punctuation.
+fn header_words(label: &str) -> impl Iterator<Item = &str> {
+    label
+        .split(|c: char| !c.is_alphanumeric() && !is_cjk(c))
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether a label shared by both header rows sits in different columns, as in
+/// `ID | Qty | Length` next to `ID | Length | Qty`. Stitching keeps one header and appends
+/// rows by position, so such tables must stay separate.
+fn header_label_changes_column(r1: &[String], r2: &[String]) -> bool {
+    // Opposite a blank or missing cell, a label has moved only if `to` has it in a column where
+    // `from` does not; a merged header may leave its second cell empty.
+    let moved = |from: &[String], to: &[String]| {
+        from.iter().enumerate().any(|(i, label)| {
+            let other = to.get(i).map_or("", String::as_str);
+            !label.is_empty()
+                && label != other
+                && to.iter().enumerate().any(|(j, candidate)| {
+                    candidate == label && (!other.is_empty() || from.get(j) != Some(label))
+                })
+        })
+    };
+    let differ = |label: fn(&str) -> String| {
+        let [c1, c2] = [r1, r2].map(|row| row.iter().map(|c| label(c)).collect::<Vec<_>>());
+        moved(&c1, &c2) || moved(&c2, &c1)
+    };
+    // Whole labels tell `L+` from `L-`; words match `Qty.` with `Qty`.
+    differ(normalize_header_cell)
+        || differ(|cell: &str| {
+            header_words(&normalize_header_cell(cell)).collect::<Vec<_>>().join(" ")
+        })
+}
+
 fn header_jaccard_similarity(r1: &[String], r2: &[String]) -> f64 {
     let tokenize = |row: &[String]| -> HashSet<String> {
         let mut set = HashSet::new();
         for cell in row {
-            let norm: String = cell
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
+            let norm = normalize_header_cell(cell);
             if norm.is_empty() {
                 continue;
             }
             set.insert(norm.clone());
-            for tok in norm.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
-                if !tok.is_empty() {
-                    set.insert(tok.to_string());
-                }
-            }
+            set.extend(header_words(&norm).map(str::to_string));
         }
         set
     };
@@ -3341,6 +3374,61 @@ mod tests {
         assert_eq!(stitched[0].row_count, 4);
         assert_eq!(stitched[0].grid[2], vec!["1", "Steel", "10"]);
         assert_eq!(stitched[0].grid[3], vec!["2", "Bolt", "40"]);
+    }
+
+    #[test]
+    fn test_stitch_keeps_tables_with_reordered_columns_apart() {
+        let chunk = |x0: f64, rows: Vec<Vec<&str>>| {
+            make_grid_table([x0, 0.0, x0 + 100.0, 200.0], rows, Some("Bar Schedule"))
+        };
+        let left = || chunk(0.0, vec![vec!["ID", "Qty", "Length"], vec!["A", "1", "2500"]]);
+
+        // Same labels, other order: B would read as quantity 3000 and length 2.
+        let swapped = chunk(120.0, vec![vec!["ID", "Length", "Qty"], vec!["B", "3000", "2"]]);
+        assert!(stitch_split_tables_rs(&[left(), swapped], &[]).is_empty());
+
+        // An extra leading column shifts every shared label by one.
+        let shifted = chunk(
+            120.0,
+            vec![vec!["No", "ID", "Qty", "Length"], vec!["7", "B", "2", "3000"]],
+        );
+        assert!(stitch_split_tables_rs(&[left(), shifted], &[]).is_empty());
+
+        // Case, spacing and an extra trailing column keep the shared labels in place.
+        let trailing = chunk(
+            120.0,
+            vec![vec!["id", "QTY", " Length ", "Note"], vec!["B", "2", "3000", "cut"]],
+        );
+        let stitched = stitch_split_tables_rs(&[left(), trailing], &[]);
+        assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].grid[2], vec!["B", "2", "3000", "cut"]);
+    }
+
+    #[test]
+    fn test_stitch_compares_header_columns_without_punctuation() {
+        let stitched = |left: &[&str], right: &[&str]| {
+            let chunk = |x0: f64, header: &[&str]| {
+                let row = vec!["1"; header.len()];
+                make_grid_table([x0, 0.0, x0 + 100.0, 200.0], vec![header.to_vec(), row], None)
+            };
+            stitch_split_tables_rs(&[chunk(0.0, left), chunk(120.0, right)], &[]).len() == 1
+        };
+        let plain = ["ID", "Length", "Qty", "Unit", "Mass", "Note"];
+
+        // `Qty.` is the label `Qty`, whether it stays in its column or not.
+        assert!(stitched(&["ID", "Length", "Qty.", "Unit", "Mass", "Note"], &plain));
+        assert!(!stitched(&["ID", "Qty.", "Length.", "Unit", "Mass", "Note"], &plain));
+
+        // Labels that only differ in punctuation are still different labels.
+        assert!(stitched(&["ID", "L+", "L-"], &["ID", "L+", "L-"]));
+        assert!(!stitched(&["ID", "L+", "L-"], &["ID", "L-", "L+"]));
+
+        // A repeated label is compared column by column.
+        assert!(stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Size", "Qty"]));
+        assert!(!stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Qty", "Size"]));
+        assert!(!stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Qty", "Qty"]));
+        // Only the left cell of a merged header may carry the label.
+        assert!(stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "", "Qty"]));
     }
 
     #[test]
