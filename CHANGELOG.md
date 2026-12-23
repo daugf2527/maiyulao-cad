@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- `install.sh` / `install.ps1` accept `MAIYULAO_CAD_VERSION` without the leading `v` (`12.0.0` as well as `v12.0.0`); a bare version previously failed with a 404 download.
+
 ## [12.1.0] - 2026-12-23
 
 **商业 CAD 渲染与几何对齐根治、原生 `DrawingSession` / 大字体委托 / `exportSpec` 流式导出、`cad-vm` 堆核算与快速 `fill` 加固、内存与写回零重叠、解码/图签/R12 预检修复与 `doctor` 字体诊断 · Commercial CAD Rendering & Geometry Parity, Native `DrawingSession` / BigFont Delegation / Streaming `exportSpec`, `cad-vm` Heap Accounting & Fast `fill`, Memory/Writeback Overlap Removal, Decode/Title-Block/R12 Preflight Fixes & `doctor` Font Diagnostics**
