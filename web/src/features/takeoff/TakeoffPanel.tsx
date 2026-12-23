@@ -8,6 +8,7 @@ import { Fact } from '../../ui/Fact'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Segments } from '../../ui/Segments'
 import { Caution, Loaded, PanelHint } from '../../ui/Status'
+import { tip } from '../../ui/tip'
 
 type Mode = 'blocks' | 'rooms' | 'lengths'
 const MODES: Mode[] = ['blocks', 'rooms', 'lengths']
@@ -136,7 +137,7 @@ function Row({ name, value, active = false, onClick }: {
 }) {
   const body = (
     <>
-      <span className="min-w-0 flex-1 truncate font-medium text-body" title={name}>{name}</span>
+      <span className="min-w-0 flex-1 truncate font-medium text-body" {...tip(name)}>{name}</span>
       <span className="font-mono text-xs text-ink tabular-nums">{value}</span>
     </>
   )

@@ -417,6 +417,14 @@
   .pop {
     animation: pop 200ms var(--ease-fluid);
   }
+  .tooltip {
+    animation: appear 120ms ease-out;
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+    }
+  }
   @keyframes pop {
     from {
       opacity: 0;
@@ -439,7 +447,8 @@
   }
   .rise,
   .swap,
-  .pop {
+  .pop,
+  .tooltip {
     animation: none;
   }
 }

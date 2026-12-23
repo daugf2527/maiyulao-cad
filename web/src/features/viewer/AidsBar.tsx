@@ -1,17 +1,37 @@
-import { createLucideIcon, MagnetIcon } from 'lucide-react'
+import { ChevronDownIcon, createLucideIcon, Grid3x3Icon, GripIcon, MagnetIcon, type LucideIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
-import { keysFor, osFrom } from '../../lib/platform'
+import { KEYS } from '../../lib/keys'
+import type { Aid } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
+import { ChoiceMenu } from '../../ui/ChoiceMenu'
+import { POLAR_STEPS, type Aids } from './useAids'
 
-/** Two lines at a right angle. The icon set has none for this. */
+/** The icon set has none for these three. */
 const OrthoIcon = createLucideIcon('ortho', [
   ['path', { d: 'M4 3v17h17', key: 'lines' }],
   ['path', { d: 'M4 13h7v7', key: 'corner' }],
 ])
-const KEYS = keysFor(osFrom(navigator.userAgent))
+const PolarIcon = createLucideIcon('polar', [
+  ['path', { d: 'M21 20H4L16 5', key: 'lines' }],
+  ['path', { d: 'M13 20a9 9 0 0 0-3.4-7', key: 'arc' }],
+])
+const TrackIcon = createLucideIcon('track', [
+  ['path', { d: 'M4 8h8M8 4v8', key: 'plus' }],
+  ['path', { d: 'M8 16v1M8 20v1M16 8h1M20 8h1', key: 'dots' }],
+  ['path', { d: 'M17 14v6M14 17h6', key: 'end' }],
+])
+/** In the order of AutoCAD's status bar. */
+const BUTTONS: { id: Aid; Icon: LucideIcon }[] = [
+  { id: 'grid', Icon: Grid3x3Icon },
+  { id: 'gridSnap', Icon: GripIcon },
+  { id: 'ortho', Icon: OrthoIcon },
+  { id: 'polar', Icon: PolarIcon },
+  { id: 'track', Icon: TrackIcon },
+  { id: 'snap', Icon: MagnetIcon },
+]
 
 /** The drawing aids, as in AutoCAD's status bar. It only has the ones that work. */
-export function AidsBar({ snap, ortho, onSnap, onOrtho }: { snap: boolean; ortho: boolean; onSnap: () => void; onOrtho: () => void }) {
+export function AidsBar({ aids }: { aids: Aids }) {
   const { t } = useI18n()
   return (
     <div
@@ -20,12 +40,32 @@ export function AidsBar({ snap, ortho, onSnap, onOrtho }: { snap: boolean; ortho
       className="floating flex items-center gap-0.5 rounded-[10px] p-1"
       onMouseDown={(event) => event.preventDefault()}
     >
-      <IconButton label={t.tools.withKeys(t.aids.snap(snap), KEYS.snap.join(' '))} aria-pressed={snap} onClick={onSnap}>
-        <MagnetIcon className="size-3.5" />
-      </IconButton>
-      <IconButton label={t.tools.withKeys(t.aids.ortho(ortho), KEYS.ortho.join(' '))} aria-pressed={ortho} onClick={onOrtho}>
-        <OrthoIcon className="size-3.5" />
-      </IconButton>
+      {BUTTONS.map(({ id, Icon }) => {
+        const on = aids.on.has(id)
+        return (
+          <div key={id} className="flex">
+            <IconButton
+              label={t.aids.state(t.aids[id], on)}
+              keys={KEYS[id]}
+              aria-pressed={on}
+              onClick={() => aids.toggle(id)}
+            >
+              <Icon className="size-3.5" />
+            </IconButton>
+            {id === 'polar' && (
+              <ChoiceMenu
+                up
+                label={t.aids.polarStep}
+                button={<ChevronDownIcon className="size-3" />}
+                buttonClass="control min-w-0! -ml-1 px-0.5"
+                choices={POLAR_STEPS.map((step) => ({ id: `${step}`, name: `${step}°` }))}
+                value={`${aids.polarStep}`}
+                onChange={(step) => aids.setPolarStep(Number(step))}
+              />
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

@@ -14,6 +14,8 @@ export const straighten = (from: Point, to: Point): Point =>
 
 const NUMBER = String.raw`[+-]?(?:\d+\.?\d*|\.\d+)`
 const DISTANCE = new RegExp(`^${NUMBER}$`)
+/** True for `500`: how far, but not where to. */
+export const isDistance = (text: string) => DISTANCE.test(text)
 const PAIR = new RegExp(`^([@#]?)(${NUMBER})([,<])(${NUMBER})$`)
 
 /**

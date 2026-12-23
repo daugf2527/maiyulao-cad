@@ -2,12 +2,14 @@ import { Hono, type Context } from 'hono'
 import type { Box } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
 import { askOnce } from '../documents/store.ts'
+import { layerTable } from '../drawing/layerTable.ts'
 import { renderDrawing } from '../drawing/render.ts'
 import { objectsIn, sceneOf } from '../drawing/scene.ts'
 import { docOf, sheetArgs } from './request.ts'
 
 const ONE_POINT = 200
-const WHOLE_AREA = 20_000
+/** Far more than a normal drawing has. It only keeps an extreme one from filling the browser's memory. */
+const WHOLE_AREA = 100_000
 
 /** Passes one CLI question straight through and remembers the answer. */
 const ask = (command: string, extra: (c: Context) => string[] = () => []) => async (c: Context) => {
@@ -25,6 +27,7 @@ function boxOf(c: Context): Box {
 export const sheetRoutes = new Hono()
   .get('/inspect', ask('inspect'))
   .get('/layers', ask('query', () => ['--group-by=layer']))
+  .get('/layer-table', async (c) => c.json(await layerTable(docOf(c), c.req.raw.signal)))
   .get('/measure', ask('measure'))
   .get('/rooms', ask('measure', () => ['--rooms', '--limit=0']))
   .get('/audit', ask('audit'))

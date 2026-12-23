@@ -38,10 +38,28 @@ export type Entity = {
 }
 
 export type EditTarget = Pick<Entity, 'handle_hex' | 'etype' | 'block'>
-export type EditAction = { op: 'move' | 'copy'; delta: Vec } | { op: 'delete' }
+/** A new object, as the CLI's `--edit` takes it. Angles are in degrees and run against the clock. */
+export type Shape =
+  | { type: 'line'; from: Vec; to: Vec }
+  /** One bulge for each point: how far the part after it bends. 0 is straight, and the last one is 0 unless closed. */
+  | { type: 'polyline'; points: Vec[]; bulges: number[]; closed: boolean }
+  | { type: 'circle'; center: Vec; radius: number }
+  | { type: 'arc'; center: Vec; radius: number; start_deg: number; end_deg: number }
+  | { type: 'text'; at: Vec; value: string; height: number; rotation_deg: number }
+
+/** What happens to the chosen objects. */
+export type ChangeAction = { op: 'move' | 'copy'; delta: Vec } | { op: 'delete' }
+export type AddAction = { op: 'add'; layer: string; shapes: Shape[] }
+export type EditAction = ChangeAction | AddAction
+/** `targets` is empty when something is added. */
 export type EditRequest = { action: EditAction; targets: EditTarget[] }
+/** The CLI's own limit for one text (`check_text` in properties.rs). */
+export const MAX_TEXT = 255
 /** The CLI's own limit for one edit (`EditRequest` in transaction.rs). */
 export const MAX_TARGETS = 1024
+
+/** `color` is AutoCAD's colour number. A hidden layer is off or frozen in the file. */
+export type LayerInfo = { name: string; color: number; hidden: boolean }
 
 /** `bytes` is the size of this version, so the page knows how much undo history costs. */
 export type Doc = { id: string; name: string; bytes: number }

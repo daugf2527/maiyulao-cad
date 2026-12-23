@@ -18,7 +18,11 @@ export const keysFor = (os: Os) => ({
   all: command(os, 'A'),
   // A Mac keeps the F keys for itself unless fn is held.
   snap: functionKey(os, 'F3'),
+  grid: functionKey(os, 'F7'),
   ortho: functionKey(os, 'F8'),
+  gridSnap: functionKey(os, 'F9'),
+  polar: functionKey(os, 'F10'),
+  track: functionKey(os, 'F11'),
   help: functionKey(os, 'F1'),
   erase: [os === 'mac' ? 'delete' : 'Delete'],
   cancel: [os === 'mac' ? 'esc' : 'Esc'],

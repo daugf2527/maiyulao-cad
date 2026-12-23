@@ -39,11 +39,19 @@ export const queries = {
       placeholderData: keepSheet(layout),
       gcTime: HEAVY_MS,
     }),
-  // Old marks and snap points would be in the wrong place after an edit, so these two start empty.
+  /** An edit never adds or removes a layer, so the first version answers for all of them. */
+  layerTable: (id: string) => queryOptions({ queryKey: ['layer-table', id], queryFn: ({ signal }) => api.layerTable(id, signal) }),
+  // Old marks would be in the wrong place after an edit, so this one starts empty.
   instances: (id: string, layout: string, block: string) =>
     queryOptions({ queryKey: ['instances', id, layout, block], queryFn: ({ signal }) => api.instances(id, layout, block, signal) }),
+  /** The answer says which version it is about. The page can go on with an older one when things were only added. */
   snap: (id: string, layout: string) =>
-    queryOptions({ queryKey: ['snap', id, layout], queryFn: ({ signal }) => api.snap(id, layout, signal), gcTime: HEAVY_MS }),
+    queryOptions({
+      queryKey: ['snap', id, layout],
+      queryFn: async ({ signal }) => ({ id, geometry: await api.snap(id, layout, signal) }),
+      placeholderData: keepSheet(layout),
+      gcTime: HEAVY_MS,
+    }),
   search: (id: string, layout: string, text: string) =>
     queryOptions({ queryKey: ['search', id, layout, text], queryFn: ({ signal }) => api.search(id, layout, text, signal) }),
   diff: (before: string, after: string, layout: string) =>

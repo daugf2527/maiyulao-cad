@@ -1,22 +1,26 @@
 import { CheckIcon, XIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import type { CommandId } from '../../lib/commands'
+import { IconButton } from '../../ui/Buttons'
 
 type Props = {
   /** The running command, or null. */
   name: string | null
   prompt: string | null
+  /** What else the command can do now. `keys` can also be typed. */
+  options: { keys: string; name: string }[]
   typed: string
   offers: { id: CommandId; name: string }[]
   cursor: number
   canEnter: boolean
   onRun: (id: CommandId) => void
+  onOption: (keys: string) => void
   onEnter: () => void
   onCancel: () => void
 }
 
 /** What the running command needs next, and what is being typed. It is only there when it has something to say. */
-export function CommandLine({ name, prompt, typed, offers, cursor, canEnter, onRun, onEnter, onCancel }: Props) {
+export function CommandLine({ name, prompt, options, typed, offers, cursor, canEnter, onRun, onOption, onEnter, onCancel }: Props) {
   const { t } = useI18n()
   if (!prompt && !typed) return null
   return (
@@ -37,23 +41,31 @@ export function CommandLine({ name, prompt, typed, offers, cursor, canEnter, onR
           ))}
         </ul>
       )}
-      <div className="flex min-h-8 items-center gap-2 py-1 pr-1 pl-3">
-        <p role="status" className="min-w-0 text-body">
-          {name && <span className="mr-2 font-semibold text-accent-ink">{name}</span>}
-          {prompt}
-        </p>
-        {typed && (
-          <span className="border-r-2 border-accent pr-0.5 font-mono font-medium text-ink" aria-label={t.commandLine.typed}>{typed}</span>
-        )}
-        {canEnter && (
-          <button type="button" className="primary ml-1" onClick={onEnter}>
-            <CheckIcon className="size-3.5" aria-hidden="true" />
-            {t.common.done}
-          </button>
-        )}
-        <button type="button" className="control" aria-label={t.common.cancel} title={t.common.cancel} onClick={onCancel}>
+      <div className="flex items-center gap-1 py-1 pr-1 pl-3">
+        <div className="flex min-h-(--control) min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <p role="status" className="min-w-0 text-body">
+            {name && <span className="mr-2 font-semibold text-accent-ink">{name}</span>}
+            {prompt}
+          </p>
+          {options.map((option) => (
+            <button key={option.keys} type="button" className="control outlined px-2" onClick={() => onOption(option.keys)}>
+              {option.name}
+              <span className="font-mono text-accent-ink">{option.keys}</span>
+            </button>
+          ))}
+          {typed && (
+            <span className="border-r-2 border-accent pr-0.5 font-mono font-medium text-ink" aria-label={t.commandLine.typed}>{typed}</span>
+          )}
+          {canEnter && (
+            <button type="button" className="primary ml-1" onClick={onEnter}>
+              <CheckIcon className="size-3.5" aria-hidden="true" />
+              {t.common.done}
+            </button>
+          )}
+        </div>
+        <IconButton label={t.common.cancel} onClick={onCancel}>
           <XIcon className="size-3.5" />
-        </button>
+        </IconButton>
       </div>
     </div>
   )

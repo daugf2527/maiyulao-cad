@@ -3,17 +3,18 @@ import { useI18n } from '../../i18n/useI18n'
 import { count } from '../../lib/format'
 import type { LayerGroup } from '../../lib/types'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { tip } from '../../ui/tip'
 
 type Props = {
   layers: LayerGroup[]
-  colors: Map<string, string>
+  paint: (layer: string) => string
   hidden: ReadonlySet<string>
   onToggle: (layer: string) => void
   onShowAll: () => void
   onHideAll: () => void
 }
 
-export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHideAll }: Props) {
+export function LayersPanel({ layers, paint, hidden, onToggle, onShowAll, onHideAll }: Props) {
   const { t } = useI18n()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -40,8 +41,8 @@ export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHid
               className={`group row px-2 py-1 ${off ? 'opacity-50' : ''}`}
               onClick={() => onToggle(layer)}
             >
-              <span className="size-2 shrink-0 rounded-[3px]" style={{ background: colors.get(layer) ?? 'var(--muted)' }} />
-              <span className="min-w-0 flex-1 truncate font-medium" title={layer}>{layer}</span>
+              <span className="size-2 shrink-0 rounded-[3px]" style={{ background: paint(layer) }} />
+              <span className="min-w-0 flex-1 truncate font-medium" {...tip(layer)}>{layer}</span>
               {off ? (
                 <EyeOffIcon className="size-3.5 text-muted" />
               ) : (

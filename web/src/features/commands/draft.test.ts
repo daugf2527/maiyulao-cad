@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { Shape } from '../../../shared/types.ts'
+import type { DrawTool } from '../../lib/types.ts'
+import { acceptOffer, addNumber, addPoint, choose, findOption, isDone, optionsOf, promptFor, shapesOf, startDraft, type Draft } from './draft.ts'
+
+/** Answers a command: a point, a number, or the letters of an option. */
+function draw(tool: DrawTool, ...answers: ([number, number] | number | string)[]): Draft {
+  return answers.reduce<Draft>((draft, answer) => {
+    const next =
+      typeof answer === 'string' ? choose(draft, findOption(draft, answer)!)
+      : typeof answer === 'number' ? addNumber(draft, answer)
+      : addPoint(draft, { x: answer[0], y: answer[1] })
+    assert.ok(next, `${tool}: ${String(answer)}`)
+    return next
+  }, startDraft(tool))
+}
+const only = (draft: Draft): Shape => {
+  assert.equal(shapesOf(draft).length, 1)
+  return shapesOf(draft)[0]!
+}
+const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`)
+
+test('LINE makes one line for each part, and Close goes back to the start', () => {
+  const open = draw('line', [0, 0], [10, 0], [10, 5])
+  assert.equal(shapesOf(open).length, 2)
+  assert.equal(isDone(open), false)
+  const closed = choose(open, 'close')!
+  assert.equal(isDone(closed), true)
+  assert.deepEqual(shapesOf(closed)[2], { type: 'line', from: [10, 5], to: [0, 0] })
+  assert.equal(shapesOf(choose(open, 'undo')!).length, 1)
+  assert.equal(addPoint(open, { x: 10, y: 5 }), null)
+})
+
+test('PLINE is one object, and an arc leaves in the direction the line had', () => {
+  const line = only(draw('polyline', [0, 0], [10, 0], 'A', [10, 10]))
+  assert.ok(line.type === 'polyline' && !line.closed)
+  assert.equal(line.bulges.length, 3)
+  // A half circle to the left.
+  close(line.bulges[1]!, 1)
+  assert.equal(line.bulges[2], 0)
+  const back = only(draw('polyline', [0, 0], [10, 0], 'A', [10, 10], 'L', [0, 10], 'C'))
+  assert.ok(back.type === 'polyline' && back.closed && back.bulges.length === 4)
+  close(back.bulges[1]!, 1)
+  assert.equal(only(draw('polyline', [0, 0], [10, 0], 'A', [10, 10], 'U')).type, 'polyline')
+  // An arc cannot leave straight back.
+  assert.equal(addPoint(draw('polyline', [0, 0], [10, 0], 'A'), { x: 5, y: 0 }), null)
+})
+
+test('RECTANG needs two sides', () => {
+  const start = draw('rectangle', [5, 5])
+  assert.equal(addPoint(start, { x: 5, y: 9 }), null)
+  const box = addPoint(start, { x: 0, y: 0 })!
+  assert.ok(isDone(box))
+  assert.deepEqual(only(box), { type: 'polyline', points: [[5, 5], [0, 5], [0, 0], [5, 0]], bulges: [0, 0, 0, 0], closed: true })
+})
+
+test('CIRCLE by radius, diameter, two points and three points', () => {
+  assert.deepEqual(only(draw('circle', [1, 2], 5)), { type: 'circle', center: [1, 2], radius: 5 })
+  assert.deepEqual(only(draw('circle', [1, 2], 'D', 5)), { type: 'circle', center: [1, 2], radius: 2.5 })
+  assert.deepEqual(only(draw('circle', '2P', [0, 0], [10, 0])), { type: 'circle', center: [5, 0], radius: 5 })
+  assert.deepEqual(only(draw('circle', '3P', [0, 0], [10, 0], [5, 5])), { type: 'circle', center: [5, 0], radius: 5 })
+  assert.equal(addPoint(draw('circle', '3P', [0, 0], [10, 0]), { x: 20, y: 0 }), null)
+  assert.equal(addNumber(draw('circle', [1, 2]), 0), null)
+})
+
+test('ARC goes through its three points, whichever way round', () => {
+  for (const [start, end] of [[[10, 0], [-10, 0]], [[-10, 0], [10, 0]]] as [number, number][][]) {
+    const arc = only(draw('arc', start!, [0, 10], end!))
+    assert.ok(arc.type === 'arc')
+    close(arc.start_deg, 0)
+    close(arc.end_deg, 180)
+    close(arc.radius, 10)
+  }
+  const expected = { type: 'arc', center: [0, 0], radius: 10, start_deg: 0, end_deg: 90 }
+  assert.deepEqual(only(draw('arc', 'C', [0, 0], [10, 0], [0, 3])), expected)
+  assert.deepEqual(only(draw('arc', [10, 0], 'C', [0, 0], [0, 3])), expected)
+})
+
+test('TEXT asks for a place, a height and an angle, and puts lines below each other', () => {
+  let text = draw('text', [0, 0])
+  assert.equal(promptFor(text), 'textHeight')
+  text = acceptOffer(text, 3)!
+  assert.equal(promptFor(text), 'textAngle')
+  text = acceptOffer(text, 3)!
+  assert.equal(promptFor(text), 'textLine')
+  assert.equal(acceptOffer(text, 3), null)
+  const [first, second] = shapesOf({ ...text, lines: ['one', '', 'three'] })
+  assert.deepEqual(first, { type: 'text', at: [0, 0], value: 'one', height: 3, rotation_deg: 0 })
+  assert.ok(second?.type === 'text' && second.value === 'three')
+  close(second.at[1], -10)
+  const upright = draw('text', [0, 0], 3, 90)
+  const [, right] = shapesOf({ ...upright, lines: ['a', 'b'] })
+  assert.ok(right?.type === 'text')
+  close(right.at[0], 5)
+})
+
+test('options are only offered when they work', () => {
+  assert.deepEqual(optionsOf(draw('line', [0, 0], [1, 0])), ['undo'])
+  assert.deepEqual(optionsOf(draw('polyline', [0, 0], [1, 0], [1, 1])), ['arc', 'close', 'undo'])
+  assert.deepEqual(optionsOf(startDraft('circle')), ['threePoint', 'twoPoint'])
+  assert.equal(findOption(startDraft('line'), 'C'), undefined)
+})

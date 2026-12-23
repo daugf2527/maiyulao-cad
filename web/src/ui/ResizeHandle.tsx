@@ -1,5 +1,6 @@
 import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { useI18n } from '../i18n/useI18n'
+import { tip } from './tip'
 import type { PanelSize } from './usePanelSize'
 
 /** The panel edge that holds the handle. Pulling the handle outwards makes the panel larger. */
@@ -53,7 +54,7 @@ export function ResizeHandle({ label, edge, panel, className = '' }: {
       aria-valuenow={panel.size}
       aria-valuemin={panel.min}
       aria-valuemax={panel.max}
-      title={t.common.resizeHint}
+      {...tip(t.common.resizeHint)}
       data-dragging={dragging || undefined}
       className={`resize-handle absolute z-10 touch-none outline-none select-none ${PLACE[edge]} ${className}`}
       onPointerEnter={moveGlow}

@@ -1,3 +1,4 @@
+import { circleThrough } from '../../shared/circle.ts'
 import type { Part, SnapGeometry, Vec } from '../../shared/types.ts'
 
 type Arc = Omit<SnapGeometry['arcs'][number], 'layer'>
@@ -17,19 +18,6 @@ const ON_CIRCLE = 1e-6
 const minus = (p: Vec, q: Vec): Vec => [p[0] - q[0], p[1] - q[1]]
 const turn = (u: Vec, v: Vec) => Math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1])
 const near = (a: number, b: number) => Math.abs(a - b) <= SAME_STEP * Math.abs(a)
-
-/** The circle through three points. It is worked out next to `p`, because CAD coordinates can be very large. */
-function circleThrough(p: Vec, q: Vec, r: Vec): { center: Vec; radius: number } | null {
-  const [ax, ay] = minus(q, p)
-  const [bx, by] = minus(r, p)
-  const d = 2 * (ax * by - ay * bx)
-  if (d === 0) return null
-  const aa = ax * ax + ay * ay
-  const bb = bx * bx + by * by
-  const x = (by * aa - ay * bb) / d
-  const y = (ax * bb - bx * aa) / d
-  return { center: [p[0] + x, p[1] + y], radius: Math.hypot(x, y) }
-}
 
 /** Turns steps back into the arc they came from, or null when they do not lie on one circle. */
 export function fitArc(points: Vec[], full = false): Arc | null {

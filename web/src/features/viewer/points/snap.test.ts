@@ -18,7 +18,7 @@ const geometry: SnapGeometry = {
 }
 const index = indexSnap(geometry)
 const look = (x: number, y: number, more: { from?: Point; hidden?: Set<string> } = {}) =>
-  findSnap({ index, at: { x, y }, reach: 2, hidden: more.hidden ?? new Set(), from: more.from })
+  findSnap({ indexes: [index], at: { x, y }, reach: 2, hidden: more.hidden ?? new Set(), from: more.from })
 const expect = (snap: ReturnType<typeof look>, kind: string, x: number, y: number) => {
   assert.equal(snap?.kind, kind)
   assert.ok(Math.hypot(snap!.at.x - x, snap!.at.y - y) < 1e-9, JSON.stringify(snap))
@@ -34,7 +34,7 @@ test('finds where lines and arcs really cross', () => {
   expect(look(30.8, 0.6), 'intersection', 30, 0)
   const arcs = indexSnap({ ...geometry, arcs: [{ center: [50, 40], radius: 20, start: 0, sweep: 2 * Math.PI, layer: 0 }] })
   const x = 50 + Math.sqrt(20 ** 2 - 10 ** 2)
-  expect(findSnap({ index: arcs, at: { x: x + 0.3, y: 50.2 }, reach: 1, hidden: new Set() }), 'intersection', x, 50)
+  expect(findSnap({ indexes: [arcs], at: { x: x + 0.3, y: 50.2 }, reach: 1, hidden: new Set() }), 'intersection', x, 50)
 })
 
 test('circles give quadrants, and their centre from anywhere on the edge', () => {

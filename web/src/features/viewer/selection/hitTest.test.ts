@@ -33,7 +33,15 @@ test('picking adds, and Shift takes away', () => {
   const [a, b] = ['A', 'B'].map((handle_hex) => ({ ...object(), handle_hex })) as [Entity, Entity]
   const units = { name: 'mm', to_meters: 0.001 }
   const both = select(select(null, [a], units, 'add'), [b, a], units, 'add')
-  assert.deepEqual(selectionOf(both).map((e) => e.handle_hex), ['B', 'A'])
+  assert.deepEqual(selectionOf(both).map((e) => e.handle_hex), ['A', 'B'], 'the first one keeps its place')
   assert.deepEqual(selectionOf(select(both, [a], units, 'remove')).map((e) => e.handle_hex), ['B'])
   assert.equal(select(both, [a, b], units, 'remove'), null)
+})
+
+test('a finger adds with one tap and takes away with the next', () => {
+  const [a, b] = ['A', 'B'].map((handle_hex) => ({ ...object(), handle_hex })) as [Entity, Entity]
+  const units = { name: 'mm', to_meters: 0.001 }
+  const both = select(select(null, [a], units, 'toggle'), [b], units, 'toggle')
+  assert.deepEqual(selectionOf(both).map((e) => e.handle_hex), ['A', 'B'])
+  assert.deepEqual(selectionOf(select(both, [a], units, 'toggle')).map((e) => e.handle_hex), ['B'])
 })

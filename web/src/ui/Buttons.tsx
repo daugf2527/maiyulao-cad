@@ -2,9 +2,22 @@ import type { ComponentProps } from 'react'
 import { MoonIcon, SunIcon } from 'lucide-react'
 import { useI18n } from '../i18n/useI18n'
 import type { Theme } from '../lib/types'
+import type { KeysProps } from './Keys'
+import { tip } from './tip'
 
-export function IconButton({ label, className = '', ...props }: ComponentProps<'button'> & { label: string }) {
-  return <button type="button" aria-label={label} title={label} className={`control ${className}`} {...props} />
+/** `typed` and `keys` show how to do the same from the keyboard. */
+export function IconButton({ label, typed, keys, className = '', ...props }: ComponentProps<'button'> & KeysProps & { label: string }) {
+  const { t } = useI18n()
+  const shortcut = typed ?? keys?.join(' ')
+  return (
+    <button
+      type="button"
+      aria-label={shortcut ? t.tools.withKeys(label, shortcut) : label}
+      {...tip(label, { typed, keys })}
+      className={`control ${className}`}
+      {...props}
+    />
+  )
 }
 
 export function ThemeButton({ theme, onClick }: { theme: Theme; onClick: () => void }) {

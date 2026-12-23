@@ -7,11 +7,11 @@ import { Workspace } from './features/workspace/Workspace'
 import { useI18n } from './i18n/useI18n'
 import { api, errorText } from './lib/api'
 import { queries } from './lib/queries'
-import type { Doc, Notify, Theme } from './lib/types'
-import { Logo } from './ui/Brand'
+import type { Doc, Notify, Theme, ToastMessage } from './lib/types'
+import { Toast } from './ui/Toast'
+import { Tooltip } from './ui/Tooltip'
 
 type Role = 'main' | 'before'
-type Toast = { id: number; message: string } & Parameters<Notify>[1]
 
 const firstTheme = (): Theme => {
   const saved = localStorage.getItem('maiyulao-theme')
@@ -28,7 +28,7 @@ export default function App() {
   const [before, setBefore] = useState<Doc | null>(null)
   /** A drawing that waits until the person has decided about unsaved changes. */
   const [waiting, setWaiting] = useState<File | null>(null)
-  const [toast, setToast] = useState<Toast | null>(null)
+  const [toast, setToast] = useState<(ToastMessage & { id: number }) | null>(null)
   const [dropping, setDropping] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const role = useRef<Role>('main')
@@ -125,6 +125,7 @@ export default function App() {
           theme={theme}
           opening={open.isPending}
           notify={notify}
+          toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}
           onTheme={toggleTheme}
           onOpen={() => choose('main')}
           onOpenBefore={() => choose('before')}
@@ -154,28 +155,7 @@ export default function App() {
           onCancel={() => setWaiting(null)}
         />
       )}
-      {toast && (
-        <div
-          key={toast.id}
-          role={toast.bad ? 'alert' : 'status'}
-          className="floating rise absolute bottom-28 left-1/2 z-40 flex max-w-[90vw] -translate-x-1/2 items-center gap-3 rounded-lg px-3 py-2"
-        >
-          <Logo size={22} />
-          <p className="font-medium text-ink">{toast.message}</p>
-          {toast.action && (
-            <button
-              type="button"
-              className="control outlined px-2.5"
-              onClick={() => {
-                toast.action?.run()
-                setToast(null)
-              }}
-            >
-              {toast.action.label}
-            </button>
-          )}
-        </div>
-      )}
+      <Tooltip />
     </div>
   )
 }

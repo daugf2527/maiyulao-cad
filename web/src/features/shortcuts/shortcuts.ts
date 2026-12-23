@@ -13,6 +13,21 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
   const command = (id: CommandId, pressed?: string[]): Shortcut => ({ action: commands[id], typed: shortName(id), keys: pressed })
   return [
     {
+      title: words.draw,
+      items: [command('line'), command('polyline'), command('rectangle'), command('circle'), command('arc'), command('text')],
+    },
+    {
+      title: words.aids,
+      items: [
+        { action: words.snap, keys: keys.snap },
+        { action: words.grid, keys: keys.grid },
+        { action: words.ortho, keys: keys.ortho },
+        { action: words.gridSnap, keys: keys.gridSnap },
+        { action: words.polar, keys: keys.polar },
+        { action: words.track, keys: keys.track, then: words.restFirst },
+      ],
+    },
+    {
       title: words.commands,
       detail: words.commandsDetail,
       items: [
@@ -42,8 +57,6 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
     {
       title: words.points,
       items: [
-        { action: words.snap, keys: keys.snap },
-        { action: words.ortho, keys: keys.ortho },
         { action: words.byDistance, typed: '500' },
         { action: words.byOffset, typed: '100,50' },
         { action: words.byAngle, typed: '100<45' },

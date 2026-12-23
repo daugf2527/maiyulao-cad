@@ -18,6 +18,11 @@ function remove(jobs: Jobs, key: string, job: Job) {
   if (jobs.get(key) === job) jobs.delete(key)
 }
 
+/** Keeps an answer that came along with another one, so nobody has to ask for it. */
+export function remember(jobs: Jobs, key: string, answer: unknown) {
+  if (!jobs.has(key)) jobs.set(key, { answer: Promise.resolve(answer), stop: new AbortController(), waiting: 0, done: true })
+}
+
 /** Drops every answer and stops the work that is still running. */
 export function clearJobs(jobs: Jobs) {
   for (const job of jobs.values()) if (!job.done) job.stop.abort()

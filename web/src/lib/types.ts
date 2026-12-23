@@ -14,6 +14,7 @@ export type Inspect = {
     other_layouts?: { name: string }[]
     visible_entities: number
     probe: { version_code: string; file_size_bytes: number }
+    texts: { height: number }[]
     title_block: Record<string, unknown> | null
     design_notes: { header?: string; text: string }[]
     native_tables: { table_title?: string; grid: (string | null)[][] }[]
@@ -92,12 +93,17 @@ export type Diff = {
 }
 
 export type EditTool = 'move' | 'copy' | 'erase'
+export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text'
 /** The running command. `select` means that none is running. */
-export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | EditTool
-/** What the pointer does on the drawing. */
-export type Mode = 'select' | 'pan' | 'point' | 'note'
+export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | EditTool | DrawTool
+/** What the pointer does on the drawing. In `write` a click ends the text that is being typed. */
+export type Mode = 'select' | 'pan' | 'point' | 'note' | 'write'
 
-/** Shows a short message at the bottom of the page. */
-export type Notify = (message: string, options?: { bad?: boolean; action?: { label: string; run: () => void } }) => void
+/** AutoCAD's drawing aids, from the status bar. */
+export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track'
+
+export type ToastMessage = { message: string; bad?: boolean; action?: { label: string; run: () => void } }
+/** Shows a short message above the command line. */
+export type Notify = (message: string, options?: Omit<ToastMessage, 'message'>) => void
 export type Tab = 'takeoff' | 'check' | 'compare' | 'info'
 export type Side = 'before' | 'after'

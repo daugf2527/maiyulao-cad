@@ -3,13 +3,16 @@ import type { Box, Drawing, EditAction, Entity, Point, Vec } from '../../../shar
 import { useI18n } from '../../i18n/useI18n'
 import type { Mode, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
+import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
 import { usePaint } from './canvas/usePaint'
 import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
 import { NotePins } from './notes/NotePins'
 import type { Notes } from './notes/useNotes'
+import { NewShapes } from './points/NewShapes'
 import { PointInput, type PointHandle, type PointRequest } from './points/PointInput'
+import { TextEntry, type Writing } from './points/TextEntry'
 import type { Mark } from './selection/focus'
 import { Highlights, SelectArea } from './selection/Highlights'
 import { Objects } from './selection/Objects'
@@ -40,7 +43,11 @@ type Props = {
   leaving: boolean
   /** Changes that the picture does not show yet. */
   pending: { action: EditAction; entities: Entity[] }[]
+  /** The colour of new objects on a layer. */
+  paint: (layer: string) => string
   points: PointRequest
+  /** The text that is being typed on the drawing. */
+  writing: Writing | null
   /** Returns false when there is nothing at that place. */
   onPickPoint: (at: Point, reach: number, press: Press) => Promise<boolean>
   onPickArea: (box: Box, crossing: boolean, press: Press) => void
@@ -59,7 +66,7 @@ const LATE_MS = 400
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, points, onZoom, onRightClick } = props
+  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, points, writing, onZoom, onRightClick } = props
   const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
@@ -87,15 +94,16 @@ export function Viewer(props: Props) {
     toWorld,
     onFit: fit,
     onMove: (at, world, touch) => {
+      if (world) pointer.current = { world, reach: reach(SNAP_REACH, touch) }
+      const jump = world && pointRef.current?.move(world, reach(SNAP_REACH, touch))
+      const cross = jump ? place(jump) : at
+      const shown = jump ?? world
       // The crosshair and the coordinates change on every move, so they skip React and are written straight to the page.
       if (crossRef.current) {
         crossRef.current.style.visibility = touch ? 'hidden' : 'visible'
-        crossRef.current.style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px)`
+        crossRef.current.style.transform = `translate(${Math.round(cross.x)}px, ${Math.round(cross.y)}px)`
       }
-      if (!world) return
-      if (readoutRef.current) readoutRef.current.textContent = `${world.x.toFixed(4)}, ${world.y.toFixed(4)}`
-      pointer.current = { world, reach: reach(SNAP_REACH, touch) }
-      pointRef.current?.move(world, pointer.current.reach)
+      if (readoutRef.current && shown) readoutRef.current.textContent = `${shown.x.toFixed(4)}, ${shown.y.toFixed(4)}`
     },
     onClick: (world, press) => {
       if (mode === 'point') pointRef.current?.click(world, reach(SNAP_REACH, press.touch))
@@ -104,7 +112,7 @@ export function Viewer(props: Props) {
     },
     onWindow: props.onPickArea,
   })
-  const cursor = dragging ? 'grabbing' : mode === 'pan' ? 'grab' : 'none'
+  const cursor = dragging ? 'grabbing' : mode === 'pan' ? 'grab' : mode === 'write' ? 'text' : 'none'
 
   useImperativeHandle(ref, () => ({
     fit,
@@ -139,24 +147,27 @@ export function Viewer(props: Props) {
       role="img"
       aria-label={t.viewer.label}
     >
+      {view && points.aids.has('grid') && <Grid sheet={drawing} view={view} screen={screen} />}
       <div ref={hostRef} className="drawing pointer-events-none absolute inset-0 origin-top-left" />
       {view && (
         <>
-          {selection.length > 0 && (
-            <Objects entities={selection} sheet={drawing} view={view} hidden={hidden} faint={leaving} />
+          {pending.map(({ action, entities }, i) =>
+            action.op === 'move' || action.op === 'delete' ? (
+              <Objects key={i} entities={entities} sheet={drawing} view={view} hidden={hidden} look="gone" />
+            ) : null,
           )}
-          {pending.map(({ action, entities }, i) => (
-            <Objects
-              key={i}
-              entities={entities}
-              sheet={drawing}
-              view={view}
-              hidden={hidden}
-              by={action.op === 'delete' ? undefined : action.delta}
-              faint={action.op === 'delete'}
-            />
-          ))}
+          {pending.map(({ action, entities }, i) =>
+            action.op === 'move' || action.op === 'copy' ? (
+              <Objects key={i} entities={entities} sheet={drawing} view={view} hidden={hidden} by={action.delta} />
+            ) : null,
+          )}
+          {selection.length > 0 && (
+            <Objects entities={selection} sheet={drawing} view={view} hidden={hidden} look={leaving ? 'faint' : undefined} />
+          )}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
+            {pending.map(({ action }, i) =>
+              action.op === 'add' ? <NewShapes key={i} shapes={action.shapes} color={paint(action.layer)} place={place} /> : null,
+            )}
             <Highlights marks={marks} room={room} place={place} />
             {area && <SelectArea area={area} place={place} />}
           </svg>
@@ -172,13 +183,19 @@ export function Viewer(props: Props) {
               dragging={dragging}
             />
           )}
+          {writing && points.drawn && (
+            <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
+              <NewShapes shapes={points.drawn.preview(null)} color={writing.color} place={place} />
+            </svg>
+          )}
+          {writing && <TextEntry {...writing} place={place} />}
           <NotePins notes={notes.notes} place={place} onOpen={notes.show} />
         </>
       )}
       <Crosshair ref={crossRef} arm={Math.max(44, Math.round(screen.width * 0.05))} canSelect={mode === 'select'} hidden={cursor !== 'none'} />
       <p
         ref={readoutRef}
-        className="pointer-events-none absolute bottom-3 left-3 font-mono text-[11px] text-muted tabular-nums @max-4xl:hidden"
+        className="pointer-events-none absolute bottom-[calc(var(--control)+28px)] left-4 font-mono text-[11px] text-muted tabular-nums @max-2xl:hidden"
       />
     </div>
   )

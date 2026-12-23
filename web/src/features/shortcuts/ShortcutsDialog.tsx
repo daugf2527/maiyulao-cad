@@ -3,6 +3,7 @@ import { useI18n } from '../../i18n/useI18n'
 import { osFrom } from '../../lib/platform'
 import { IconButton } from '../../ui/Buttons'
 import { Dialog } from '../../ui/Dialog'
+import { Keys } from '../../ui/Keys'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { OS_NAMES, shortcutsFor, type Shortcut } from './shortcuts'
 
@@ -35,16 +36,11 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
-const Row = ({ action, typed, keys = [], then }: Shortcut) => (
+const Row = ({ action, typed, keys, then }: Shortcut) => (
   <div className="flex min-h-7 items-center justify-between gap-4">
     <dt className="text-ink">{action}</dt>
-    <dd className="flex shrink-0 items-center gap-1 text-xs text-muted">
-      {typed && <code className="mr-1 font-mono text-[11px] font-medium text-accent-ink">{typed}</code>}
-      {keys.map((key) => (
-        <kbd key={key} className="grid h-5 min-w-5 place-items-center rounded-[5px] border border-line bg-track px-1.5 font-sans text-[11px] font-medium text-ink">
-          {key}
-        </kbd>
-      ))}
+    <dd className="flex shrink-0 items-center gap-1.5 text-xs text-muted">
+      <Keys typed={typed} keys={keys} />
       {then && <span>{then}</span>}
     </dd>
   </div>

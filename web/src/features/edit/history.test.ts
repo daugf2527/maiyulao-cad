@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step } from './history.ts'
+import { addedSince, canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step } from './history.ts'
 
 const doc = (id: string, bytes = 1) => ({ id, name: 'plan.dwg', bytes })
 const open = (...ids: string[]) => ids.slice(1).reduce((h, id) => pushVersion(h, doc(id)).history, startHistory(doc(ids[0]!)))
@@ -33,4 +33,13 @@ test('knows whether the version on screen was saved', () => {
   assert.equal(isUnsaved(step(history, -1)), false)
   const saved = markSaved(history, 'b')
   assert.deepEqual([isUnsaved(saved), isUnsaved(step(saved, -1))], [false, true])
+})
+
+test('knows what was drawn since a version, unless something else changed', () => {
+  const add = (id: string) => ({ ...doc(id), added: { op: 'add' as const, layer: id, shapes: [] } })
+  const drawn = ['b', 'c'].reduce((h, id) => pushVersion(h, add(id)).history, startHistory(doc('a')))
+  assert.deepEqual(addedSince(drawn, 'a')?.map(({ layer }) => layer), ['b', 'c'])
+  assert.deepEqual(addedSince(drawn, 'c'), [])
+  assert.equal(addedSince(step(drawn, -1), 'c'), null)
+  assert.equal(addedSince(pushVersion(drawn, doc('moved')).history, 'a'), null)
 })

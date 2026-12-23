@@ -9,6 +9,7 @@ import { SaveButton } from '../../ui/Buttons'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Segments } from '../../ui/Segments'
 import { Loaded, PanelHint } from '../../ui/Status'
+import { tip } from '../../ui/tip'
 
 type Props = {
   doc: Doc
@@ -60,9 +61,9 @@ function Comparison({ doc, before, layout, side, onClear, onSide, ...list }: Pro
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-col gap-3 p-3 pb-1.5">
         <p className="flex min-w-0 items-center gap-2 text-xs">
-          <span className="truncate text-muted" title={before.name}>{before.name}</span>
+          <span className="truncate text-muted" {...tip(before.name)}>{before.name}</span>
           <ArrowRightIcon className="size-3.5 shrink-0 text-muted" aria-label={t.compare.comparedWith} />
-          <span className="truncate font-medium text-ink" title={doc.name}>{doc.name}</span>
+          <span className="truncate font-medium text-ink" {...tip(doc.name)}>{doc.name}</span>
           <button type="button" className="ml-auto shrink-0 text-accent-ink hover:underline" onClick={onClear}>
             {t.compare.change}
           </button>

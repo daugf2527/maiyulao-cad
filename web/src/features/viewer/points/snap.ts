@@ -12,7 +12,8 @@ type End = { box: Box } & SnapGeometry['ends'][number]
 export type SnapIndex = { layers: string[]; edgesIn: (area: Box) => Edge[]; endsIn: (area: Box) => End[] }
 
 type Search = {
-  index: SnapIndex
+  /** The drawing, and what was drawn since. */
+  indexes: SnapIndex[]
   /** The pointer, in world units. */
   at: Point
   /** How far from the pointer a snap may be, in world units. */
@@ -141,14 +142,15 @@ function pointsOf(edge: Edge, from?: Point): Snap[] {
 }
 
 /** The closest exact point to the pointer. Pointing at a round line with nothing closer finds its centre, as in AutoCAD. */
-export function findSnap({ index, at, reach, from, hidden }: Search): Snap | null {
+export function findSnap({ indexes, at, reach, from, hidden }: Search): Snap | null {
   const area = boxAround(at, reach)
-  const shown = (item: { layer: number }) => !hidden.has(index.layers[item.layer]!)
-  const nearby = index.edgesIn(area).filter(shown)
+  const shownIn = <T extends { layer: number }>({ layers }: SnapIndex, items: T[]) => items.filter((item) => !hidden.has(layers[item.layer]!))
+  const nearby = indexes.flatMap((index) => shownIn(index, index.edgesIn(area)))
   const touched = nearby.filter((edge) => distance(edge, at) <= reach)
 
   const found = nearby.flatMap((edge) => pointsOf(edge, from))
-  for (const end of index.endsIn(area)) if (shown(end)) found.push({ kind: 'endpoint', at: toPoint(end.at) })
+  const ends = indexes.flatMap((index) => shownIn(index, index.endsIn(area)))
+  for (const end of ends) found.push({ kind: 'endpoint', at: toPoint(end.at) })
   if (touched.length <= MAX_CROSSING) {
     touched.forEach((edge, i) => {
       for (const other of touched.slice(i + 1)) {

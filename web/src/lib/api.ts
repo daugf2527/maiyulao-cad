@@ -1,4 +1,4 @@
-import type { Box, Drawing, EditRequest, EditResult, ExportKind, NoteText, SnapGeometry } from '../../shared/types'
+import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, SnapGeometry } from '../../shared/types'
 import type { Messages } from '../i18n/en'
 import { lookUp } from './format'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types'
@@ -60,6 +60,7 @@ export const api = {
   drawing: (id: string, layout: string, theme: Theme, signal: AbortSignal) =>
     get<Drawing>(`/docs/${id}/drawing`, { layout, theme }, signal),
   layers: (id: string, layout: string, signal: AbortSignal) => get<Layers>(`/docs/${id}/layers`, { layout }, signal),
+  layerTable: (id: string, signal: AbortSignal) => get<LayerInfo[]>(`/docs/${id}/layer-table`, {}, signal),
   measure: (id: string, layout: string, signal: AbortSignal) => get<Measure>(`/docs/${id}/measure`, { layout }, signal),
   rooms: (id: string, layout: string, signal: AbortSignal) => get<Rooms>(`/docs/${id}/rooms`, { layout }, signal),
   audit: (id: string, layout: string, signal: AbortSignal) => get<Audit>(`/docs/${id}/audit`, { layout }, signal),

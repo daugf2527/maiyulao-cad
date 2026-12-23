@@ -57,10 +57,15 @@ export const selectionOf = (focus: Focus | null): Entity[] => (focus?.kind === '
 /** `toggle` is for fingers, which have no Shift key: a second tap takes the object out again. */
 export type Take = 'add' | 'remove' | 'replace' | 'toggle'
 export function select(focus: Focus | null, found: Entity[], units: Units, take: Take): Focus | null {
-  const handles = new Set(found.map((entity) => entity.handle_hex))
-  const kept = take === 'replace' ? NONE : selectionOf(focus).filter((entity) => !handles.has(entity.handle_hex))
-  const known = selectionOf(focus).length - kept.length
-  const entities = take === 'remove' || (take === 'toggle' && known === found.length) ? kept : [...kept, ...found]
+  const chosen = take === 'replace' ? NONE : selectionOf(focus)
+  const without = (list: Entity[], other: Entity[]) => {
+    const handles = new Set(other.map((entity) => entity.handle_hex))
+    return list.filter((entity) => !handles.has(entity.handle_hex))
+  }
+  const added = without(found, chosen)
+  const takesAway = take === 'remove' || (take === 'toggle' && added.length === 0)
+  // What was already chosen keeps its place, so only the new objects have to be drawn.
+  const entities = takesAway ? without(chosen, found) : [...chosen, ...added]
   return entities.length > 0 ? { kind: 'entities', entities, units } : null
 }
 

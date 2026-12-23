@@ -1,6 +1,7 @@
 import { overlaps } from '../../shared/box.ts'
 import type { Box, Entity, Part, SnapGeometry } from '../../shared/types.ts'
 import { runCli, type Json } from '../cli/run.ts'
+import { keepFingerprint } from '../documents/fingerprint.ts'
 import { share } from '../documents/jobs.ts'
 import type { StoredDoc } from '../documents/store.ts'
 import { snapGeometry } from './snapGeometry.ts'
@@ -53,6 +54,7 @@ export function groupObjects(entities: CliEntity[], inserts: CliInsert[]): Map<s
 async function readScene(doc: StoredDoc, sheetArgs: string[], signal: AbortSignal): Promise<Scene> {
   const query = (...args: string[]): Promise<Json> => runCli(['query', doc.file, ...sheetArgs, '--limit=0', ...args], { signal })
   const [all, blocks] = await Promise.all([query('--include-points'), query('--type=INSERT')])
+  keepFingerprint(doc, all)
   const entities = all.entities as CliEntity[]
   return {
     units: all.units,

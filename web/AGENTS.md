@@ -49,7 +49,7 @@ To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages
 | `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
-| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts` |
+| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`. Its button is one line in `src/features/viewer/tools.ts` |
 | `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
 | `src/i18n/` | All text on the page, one file for each language |
@@ -66,6 +66,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths and areas with `fmt` from `useI18n()`.
 - Put anything that scrolls in `ScrollArea`, and its title outside it.
 - Use `ChoiceMenu` to pick one of a few things, never the browser's `<select>`. Other menus use `Menu`.
+- Hover labels come from `tip()` in `src/ui/tip.ts`, never the browser's `title`. `IconButton` and `Menu` already have one, and also show the shortcut.
 - Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
 
 ## Code

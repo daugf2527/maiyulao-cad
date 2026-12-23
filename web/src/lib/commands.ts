@@ -1,8 +1,17 @@
+import type { DrawTool } from './types.ts'
+
 export type CommandId =
-  | 'move' | 'copy' | 'erase' | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open' | 'ortho' | 'help'
+  | DrawTool | 'move' | 'copy' | 'erase' | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
+  | 'grid' | 'gridSnap' | 'ortho' | 'help'
 
 /** AutoCAD's names, the short one first. NOTE is the only one that AutoCAD does not have. */
 export const COMMANDS: { id: CommandId; names: string[] }[] = [
+  { id: 'line', names: ['L', 'LINE'] },
+  { id: 'polyline', names: ['PL', 'PLINE'] },
+  { id: 'rectangle', names: ['REC', 'RECTANG', 'RECTANGLE'] },
+  { id: 'circle', names: ['C', 'CIRCLE'] },
+  { id: 'arc', names: ['A', 'ARC'] },
+  { id: 'text', names: ['DT', 'TEXT', 'DTEXT'] },
   { id: 'move', names: ['M', 'MOVE'] },
   { id: 'copy', names: ['CO', 'CP', 'COPY'] },
   { id: 'erase', names: ['E', 'ERASE'] },
@@ -14,6 +23,8 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'note', names: ['NOTE'] },
   { id: 'save', names: ['SAVE', 'QSAVE', 'SAVEAS'] },
   { id: 'open', names: ['OPEN'] },
+  { id: 'grid', names: ['GRID'] },
+  { id: 'gridSnap', names: ['SNAP'] },
   { id: 'ortho', names: ['ORTHO'] },
   { id: 'help', names: ['HELP'] },
 ]

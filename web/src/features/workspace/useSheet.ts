@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { boxSize } from '../../../shared/box'
 import { queries } from '../../lib/queries'
 import type { Doc, Theme } from '../../lib/types'
-import { layerColors, prepareSvg } from '../viewer/canvas/prepareSvg'
+import { prepareSvg } from '../viewer/canvas/prepareSvg'
 
 type Options = { doc: Doc; before: Doc | null; theme: Theme; showBefore: boolean }
 
@@ -33,7 +33,6 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
   const snap = useQuery({ ...queries.snap(snapId, name), enabled: enabled && drawing.data !== undefined })
 
   const svg = useMemo(() => (drawing.data ? prepareSvg(drawing.data.svg, theme) : null), [drawing.data, theme])
-  const colors = useMemo(() => (svg ? layerColors(svg) : new Map<string, string>()), [svg])
   const layerList = useMemo(() => [...(layers.data?.groups ?? [])].sort((a, b) => b.count - a.count), [layers.data])
   const names = useMemo(() => {
     const all = [...(info?.layouts ?? []), ...(info?.other_layouts ?? [])].map((l) => l.name)
@@ -51,13 +50,13 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
     settling: detailsId !== doc.id,
     drawing: drawing.data,
     svg,
-    colors,
     layers: layerList,
     units: measure.data?.units,
     blocks: measure.data?.by_block ?? [],
     issues: audit.data?.dim_anomalies ?? [],
     diff: diff.data,
     snap,
+    snapId,
     /** A small distance that suits the size of this drawing, in world units. */
     small: drawing.data ? boxSize(drawing.data.bbox) * 0.03 : 1,
     error: inspect.error ?? drawing.error,

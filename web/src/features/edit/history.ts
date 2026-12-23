@@ -1,8 +1,10 @@
-import type { Doc } from '../../../shared/types.ts'
+import type { AddAction, Doc } from '../../../shared/types.ts'
 
+/** `added` is the only difference with the version before it, when an edit just added something. */
+export type Version = Doc & { added?: AddAction }
 /** Every version of the open drawing. The CLI makes a new file for each edit, so undo only steps back. */
 export type History = {
-  versions: Doc[]
+  versions: Version[]
   index: number
   /** The version that was opened or saved last. */
   saved: string
@@ -13,6 +15,14 @@ type Change = { history: History; dropped: Doc[] }
 
 const MAX_VERSIONS = 60
 const MAX_BYTES = 1024 ** 3
+
+/** What was drawn after an older version, or null when something else changed too. */
+export function addedSince({ versions, index }: History, id: string): AddAction[] | null {
+  const since = versions.findIndex((version) => version.id === id)
+  if (since < 0 || since > index) return null
+  const added = versions.slice(since + 1, index + 1).map((version) => version.added)
+  return added.every((action) => action !== undefined) ? added : null
+}
 
 export const startHistory = (doc: Doc): History => ({ versions: [doc], index: 0, saved: doc.id, root: doc.id })
 export const currentOf = ({ versions, index }: History): Doc => versions[index]!
@@ -26,7 +36,7 @@ export const step = (history: History, by: 1 | -1): History => ({
 export const markSaved = (history: History, id: string): History => ({ ...history, saved: id })
 
 /** Adds a version. What was undone is lost, as in every editor, and the oldest go when they use too much disk. */
-export function pushVersion(history: History, doc: Doc): Change {
+export function pushVersion(history: History, doc: Version): Change {
   const kept = [...history.versions.slice(0, history.index + 1), doc]
   const undone = history.versions.slice(history.index + 1)
   let bytes = kept.reduce((sum, version) => sum + version.bytes, 0)

@@ -29,12 +29,14 @@ Each step is finished, checked and committed before the next one starts.
 
 ### 2. Drawing
 
-- [ ] Line, polyline, rectangle, circle, arc and text
-- [ ] Object snap while drawing
+- [x] Line, polyline, rectangle, circle, arc and text
+- [x] Object snap while drawing
 - [x] Type a point, such as `100,50` (came with step 1)
-- [ ] Grid (F7), snap to grid (F9) and polar tracking (F10)
-- [ ] Object snap tracking (F11), last because it is the hardest
-- [ ] Choose the current layer
+- [x] Grid (F7), snap to grid (F9) and polar tracking (F10)
+- [x] Object snap tracking (F11)
+- [x] Choose the current layer
+
+The grid has no fixed spacing. Its step grows and shrinks with the zoom, and snap uses the lines you can see.
 
 ### 3. Changing shapes
 
@@ -57,9 +59,17 @@ Most of this came with step 1. Each new command adds its own names and prompts.
 - [ ] Change text
 - [ ] Show or hide line weights
 
-## The bar at the bottom
+## Where the tools are
 
-It works like AutoCAD's status bar, but it only shows buttons that work. Each button arrives with the step that needs it.
+- **Under the header:** every tool in one row, in the groups View, Draw, Modify and Measure, with the current layer at the right end. Tools without room move into a menu at the end of the row.
+- **Beside the file name:** undo and redo.
+- **At the bottom:** zoom on the left, the command line and messages in the middle, the drawing aids on the right.
+
+If the row gets too full, a whole group can move to a bar at the side. The groups are in `src/features/viewer/tools.ts`.
+
+## The drawing aids
+
+They work like AutoCAD's status bar, but only buttons that work are shown. Each button arrives with the step that needs it.
 
 These are left out because they have little use here: annotation scale, isometric drawing and the annotation monitor.
 
@@ -74,6 +84,7 @@ These come from the CLI. They were measured with version 12.0.0 on the 15 drawin
 | Erasing is refused in many drawings, because their drawing order points to the object | All 497 objects in `blocks_and_tables_-_metric.dwg` were refused, and the lines tried in `canteen.dwg`. Asked for in [#440](https://github.com/daugf2527/maiyulao-cad/issues/440) |
 | One edit changes up to 1,024 objects | The CLI's own limit. Asked for in [#442](https://github.com/daugf2527/maiyulao-cad/issues/442) |
 | A refusal names only one protected object | The helper tries smaller groups to find the rest. Asked for in [#441](https://github.com/daugf2527/maiyulao-cad/issues/441) |
+| The CLI gives a layer's colour only as one of AutoCAD's 255 numbers | A layer with its own RGB colour is white in the layer lists and in the preview. The finished object has the right colour |
 | Large drawings take longer | An edit and redraw took about 0.1 seconds for a 57 KB file, and 2 to 3 seconds for a 2.5 MB file |
 
 Only objects in Model can be edited. Layout sheets are for viewing.

@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useState } from 'react'
 import { osFrom } from '../../lib/platform'
 import { findCommand, suggest, type CommandId } from '../../lib/commands'
+import type { Aid } from '../../lib/types'
 
 type Options = {
   /** True while a command waits for something. What is typed is then an answer, not a new command. */
@@ -14,10 +15,11 @@ type Options = {
   /** Does nothing when nothing is selected. */
   onDelete: () => void
   onSelectAll: () => void
-  onSnap: () => void
+  onAid: (aid: Aid) => void
 }
 
 const TYPED = /^[a-z0-9.,@#<+-]$/i
+const AIDS: Record<string, Aid> = { F3: 'snap', F7: 'grid', F8: 'ortho', F9: 'gridSnap', F10: 'polar', F11: 'track' }
 const isMac = osFrom(navigator.userAgent) === 'mac'
 /** AutoCAD's keyboard. Anything typed over the drawing goes to the command line, without clicking on it first. */
 export function useCommandLine(options: Options) {
@@ -68,8 +70,8 @@ export function useCommandLine(options: Options) {
       return () => setCursor((cursor + (key === 'ArrowDown' ? 1 : -1) + offers.length) % offers.length)
     }
     if (key === '?' || key === 'F1') return () => run('help')
-    if (key === 'F3') return options.onSnap
-    if (key === 'F8') return () => onRun('ortho')
+    const aid = AIDS[key]
+    if (aid) return () => options.onAid(aid)
     return TYPED.test(key) ? () => write(typed + key.toUpperCase()) : undefined
   }
   const onCommandKey = (event: KeyboardEvent): (() => void) | undefined => {
@@ -97,5 +99,5 @@ export function useCommandLine(options: Options) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  return { typed, offers, cursor, run, clear: () => write('') }
+  return { typed, offers, cursor, run, answer: (text: string) => void onAnswer(text), clear: () => write('') }
 }
