@@ -284,14 +284,18 @@ fn capped_index_keeps_coverage_warning_separate_from_search_pagination() {
     // Optional legacy metadata is best-effort; a valid manifest and index still work.
     let header_path = catalog.join("catalog.json");
     let original = std::fs::read_to_string(&header_path).unwrap();
-    for invalid in [json!(null), json!("legacy"), json!([42, "max_files_truncated(limit=2,total=3)"])] {
+    for (invalid, degraded) in [
+        (json!(null), false),
+        (json!("legacy"), false),
+        (json!([42, "max_files_truncated(limit=2,total=3)"]), true),
+    ] {
         let mut header: Value = serde_json::from_str(&original).unwrap();
         header["degraded_reasons"] = invalid;
         std::fs::write(&header_path, serde_json::to_vec(&header).unwrap()).unwrap();
         let result = search(dir, "ALPHA");
         assert_eq!(result["matched_drawings"], 2);
         assert_eq!(result["truncated"], true);
-        assert_eq!(result["degraded"], false);
+        assert_eq!(result["degraded"], degraded);
     }
     std::fs::write(&header_path, original).unwrap();
 
