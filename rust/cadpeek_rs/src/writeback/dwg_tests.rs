@@ -1,0 +1,59 @@
+use super::*;
+use acadrust::{entities::Insert, objects::ObjectType, tables::BlockRecord, EntityType, Vector3};
+
+#[test]
+fn dwg_snapshot_is_exact_and_never_clobbers_or_copies_a_changed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.dwg");
+    let out = dir.path().join("copy.dwg");
+    let bytes = DwgWriter::write_to_vec(&CadDocument::new()).unwrap();
+    fs::write(&src, &bytes).unwrap();
+    let version = crate::cache_version::FileVersion::read(&src, None).unwrap();
+    let copy = || publish_dwg_snapshot(&src, &out, version, bytes.len() as u64);
+    copy().unwrap();
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    fs::write(&out, b"existing").unwrap();
+    assert!(copy().is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"existing");
+    fs::remove_file(&out).unwrap();
+    fs::write(&src, vec![0; bytes.len()]).unwrap();
+    assert!(copy().is_err());
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn dwg_rejects_style_loss_and_layer_reordering() {
+    let mut doc = CadDocument::new();
+    let mut layer = acadrust::tables::Layer::new("Z");
+    layer.handle = doc.allocate_handle();
+    doc.layers.add(layer).unwrap();
+    let mut changed = doc.clone();
+    let zero = changed.layers.remove("0").unwrap();
+    changed.layers.add(zero).unwrap();
+    assert!(dwg::verify(&doc, &changed).is_err());
+    let mut changed = doc.clone();
+    changed.objects.retain(|_, o| !matches!(o, ObjectType::MultiLeaderStyle(_)));
+    assert!(dwg::verify(&doc, &changed).is_err());
+    assert!(dwg::verify(&doc, &doc).is_ok());
+}
+
+#[test]
+fn dwg_anonymous_insert_requires_same_family_identity_and_transform() {
+    let make = |name: &str, id: u64| {
+        let mut d = CadDocument::new();
+        let mut br = BlockRecord::new(name);
+        br.handle = acadrust::Handle::from(id);
+        br.flags.anonymous = true;
+        d.block_records.add(br).unwrap();
+        (d, EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+    };
+    let (doc, a) = make("*U12", 500);
+    for (name, h, ok) in [("*U16", 500, true), ("*X16", 500, false),
+                           ("*U16", 501, false), ("*U16x", 500, false)] {
+        let (other, mut b) = make(name, h);
+        assert_eq!(same_entity_geometry(&doc, &other, &a, &b), ok);
+        if let EntityType::Insert(i) = &mut b { i.rotation = 1.0; }
+        assert!(!same_entity_geometry(&doc, &other, &a, &b));
+    }
+}
