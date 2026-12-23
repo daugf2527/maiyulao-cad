@@ -552,14 +552,33 @@ fn fitted_to_raw(c: FittedCurve) -> RawGeom {
     }
 }
 
+fn adaptive_flatten_tol(bb: Rect) -> f64 {
+    let diag = bb.width().hypot(bb.height());
+    if diag.is_finite() && diag > 0.0 {
+        (diag * 0.002).clamp(1e-6, FLATTEN_TOL_PAPER_MM)
+    } else {
+        FLATTEN_TOL_PAPER_MM
+    }
+}
+
+fn adaptive_close_tol(bb: Rect) -> f64 {
+    let span = bb.width().max(bb.height());
+    if span.is_finite() && span > 0.0 {
+        (span * 1e-4).clamp(1e-7, 1e-3)
+    } else {
+        1e-7
+    }
+}
+
 fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    let dedup_eps = (tol * 0.002).max(1e-7);
     let mut pts = Vec::new();
     kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => {
             let pt = [p.x, p.y];
             if pts
                 .last()
-                .is_none_or(|prev: &[f64; 2]| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+                .is_none_or(|prev: &[f64; 2]| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > dedup_eps)
             {
                 pts.push(pt);
             }
@@ -580,18 +599,19 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
             if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-                || bb.width().max(bb.height()) < 1e-4
+                || bb.width().max(bb.height()) < 1e-7
             {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
                 continue;
             }
-            let mut pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let close_tol = adaptive_close_tol(bb);
+            let mut pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             if pts.len() >= 3 {
                 let first = pts[0];
                 if let Some(&last) = pts.last() {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_tol {
                         pts.pop();
                     }
                 }
@@ -618,13 +638,12 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         let bez = BezPath::from_vec(sp.clone());
         let bb = bez.bounding_box();
         if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-            || bb.width().max(bb.height()) < 1e-4
+            || bb.width().max(bb.height()) < 1e-7
         {
             continue;
         }
         if let Some(c) = ctx.clip {
-            if bb.x1 < c.x0 - 0.5 || bb.x0 > c.x1 + 0.5 || bb.y1 < c.y0 - 0.5 || bb.y0 > c.y1 + 0.5
-            {
+            if bb.x1 < c.x0 || bb.x0 > c.x1 || bb.y1 < c.y0 || bb.y0 > c.y1 {
                 continue;
             }
         }
@@ -655,10 +674,10 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                     continue;
                 }
             }
-            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         } else {
-            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         }
     }
@@ -750,7 +769,6 @@ impl Device<'_> for PdfVectorCollector<'_> {
         match draw_mode {
             DrawMode::Invisible => {}
             DrawMode::Fill(_) => {
-                let lw = if is_white { None } else { Some(0.50) };
                 let ctx = SubpathCtx {
                     transform: props.transform,
                     clip,
@@ -760,7 +778,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     curve_mode: self.curve_mode,
                 };
                 for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(g, rgb, lw, false, true);
+                    self.push_geom(g, rgb, None, false, true);
                 }
             }
             DrawMode::Stroke(StrokeProps { line_width, dash_array, .. }) => {
@@ -779,7 +797,6 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 }
             }
             DrawMode::FillAndStroke(_, StrokeProps { line_width, dash_array, .. }) => {
-                let fill_lw = if is_white { None } else { Some(0.50) };
                 let fill_ctx = SubpathCtx {
                     transform: props.transform,
                     clip,
@@ -789,7 +806,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     curve_mode: self.curve_mode,
                 };
                 for g in convert_subpaths(path, &fill_ctx) {
-                    self.push_geom(g, rgb, fill_lw, false, true);
+                    self.push_geom(g, rgb, None, false, true);
                 }
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
@@ -886,8 +903,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let [a, b, c, d, _, _] = full.as_coeffs();
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
-            let height_mm = if sy > 1e-4 { sy } else { sx }.clamp(0.1, 1000.0);
-            let raw_ratio = if sy > 1e-4 && sx > 1e-4 {
+            let raw_h = if sy > 1e-9 { sy } else { sx };
+            if !raw_h.is_finite() || raw_h <= 1e-9 {
+                continue;
+            }
+            let height_mm = raw_h.min(10_000.0);
+            let raw_ratio = if sy > 1e-9 && sx > 1e-9 {
                 sx / sy
             } else {
                 1.0
@@ -897,7 +918,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             } else {
                 1.0
             };
-            let (ux, uy, angle_rad) = if sx > 1e-6 {
+            let (ux, uy, angle_rad) = if sx > 1e-9 {
                 let ux = (a * UNITS_PER_EM_F64) / sx;
                 let uy = (b * UNITS_PER_EM_F64) / sx;
                 (ux, uy, uy.atan2(ux))
@@ -1089,11 +1110,31 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
         .collect()
 }
 
+/// Compute `TEXT.width_factor` from the actual PDF run span divided by the renderer's natural
+/// advance at `width_factor = 1.0` (single source of truth via `text_layout::line_advance_em`).
+fn compute_run_width_factor(
+    trimmed: &str,
+    cad_height_mm: f64,
+    pdf_run_width: f64,
+    fallback_wf: f64,
+    font: Option<&crate::lazy_font::LazyFont>,
+) -> f64 {
+    let em_units = crate::rich_ir::text_layout::line_advance_em(font, trimmed);
+    let natural_w = cad_height_mm * crate::rich_ir::text_layout::EM_PER_HEIGHT * em_units;
+    if pdf_run_width.is_finite() && pdf_run_width > 0.0 && natural_w.is_finite() && natural_w > 0.0 {
+        (pdf_run_width / natural_w).clamp(0.25, 2.0)
+    } else {
+        fallback_wf.clamp(0.25, 2.0)
+    }
+}
+
 /// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
 fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if glyphs.is_empty() {
         return Vec::new();
     }
+    let fallback_font = crate::render::load_font(None);
+    let font_ref = fallback_font.as_deref();
     let deduped = deduplicate_overlapping_glyphs(glyphs);
     let mut out: Vec<RawTextEntity> = Vec::new();
     let mut cur_str = String::new();
@@ -1137,7 +1178,15 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             // glyph outline ratio when available; otherwise invert the renderer's single
             // source-of-truth `EM_PER_HEIGHT` contract so CJK/Type3 runs round-trip at 1:1 em.
             let cap_scale = cap_ratio.unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
-            let cad_height_mm = (height * cap_scale).max(0.05);
+            let cad_height_mm = (height * cap_scale).max(1e-7);
+            let pdf_run_width = (end_x - start_x) * ux + (end_y - start_y) * uy;
+            let fitted_wf = compute_run_width_factor(
+                trimmed,
+                cad_height_mm,
+                pdf_run_width,
+                width_factor,
+                font_ref,
+            );
             out.push(RawTextEntity {
                 text: trimmed.to_string(),
                 x_mm: start_x,
@@ -1145,7 +1194,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 cx_mm: cx,
                 cy_mm: cy,
                 height_mm: cad_height_mm,
-                width_factor,
+                width_factor: fitted_wf,
                 angle_rad: angle,
                 layer: layer.to_string(),
                 rgb,
@@ -1540,7 +1589,7 @@ fn append_decoded_page_to_doc(
                 crate::cad_trace!("pdf_ingest.add_layer_failed", "layer" => &rt.layer, "error" => format!("{err}"));
             }
         }
-        let h = (rt.height_mm * coord_scale).max(1e-3);
+        let h = (rt.height_mm * coord_scale).max(1e-7);
         let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
@@ -2568,5 +2617,67 @@ q 0 0 120 120 re W n BT /F1 12 Tf 0 Tr 1 0 0 1 20 60 Tm (KEPT) Tj ET Q\n";
             .count();
         assert_eq!(hatch_count, 0, "shading must not become fake ACI 7 black HATCH");
         assert!(sh_out.unsupported_shadings >= 1, "expected unsupported_shadings >= 1");
+    }
+
+    #[test]
+    fn pr6_micro_scale_text_preserves_true_height_and_width_factor_fits_pdf_span() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. AutoCAD-style `0.03 0 0 0.03 0 0 cm` scaling: 0.25 pt * 0.03 = 0.0075 pt (~0.0026 mm).
+        //    Must NOT be inflated to 0.1 / 0.05 mm, and separate labels 0.05 pt*0.03? No: 2 pt*0.03 = 0.021 mm
+        //    apart (~8x true height) must stay separate instead of fusing into one giant string.
+        let micro_stream = "\
+0.03 0 0 0.03 0 0 cm\n\
+BT /F1 0.25 Tf 0 Tr 1 0 0 1 100 100 Tm (A) Tj 1 0 0 1 102 100 Tm (B) Tj ET\n";
+        let m_path = dir.path().join("pr6_micro.pdf");
+        std::fs::write(&m_path, build_minimal_pdf(595.0, 842.0, 0, micro_stream, None, false)).unwrap();
+        let m_out = load_single_pdf_page_for_export(
+            &m_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export micro pdf");
+        let texts: Vec<_> = m_out
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2, "micro labels must stay split: {:?}", texts.iter().map(|t| &t.value).collect::<Vec<_>>());
+        for t in &texts {
+            assert!(
+                t.height < 0.01,
+                "micro text height inflated to {} (expected < 0.01 mm)",
+                t.height
+            );
+        }
+
+        // 2. Horizontally condensed text (`0.65` X scale via Tm) must write fitted width_factor < 0.9.
+        let cond_stream = "BT /F1 12 Tf 0 Tr 0.65 0 0 1 20 100 Tm (CONDENSED) Tj ET\n";
+        let c_path = dir.path().join("pr6_cond.pdf");
+        std::fs::write(&c_path, build_minimal_pdf(200.0, 200.0, 0, cond_stream, None, false)).unwrap();
+        let c_out = load_single_pdf_page_for_export(
+            &c_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export condensed pdf");
+        let cond = c_out
+            .doc
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Text(t) if t.value == "CONDENSED" => Some(t),
+                _ => None,
+            })
+            .expect("condensed text present");
+        assert!(
+            cond.width_factor < 0.90 && cond.width_factor >= 0.25,
+            "expected condensed width_factor in [0.25, 0.90), got {}",
+            cond.width_factor
+        );
     }
 }
