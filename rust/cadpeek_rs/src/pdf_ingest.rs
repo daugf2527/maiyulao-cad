@@ -92,6 +92,10 @@ pub(crate) struct PdfExportOutcome {
     pub scale_source: &'static str,
     pub is_nts: bool,
     pub truncated_entities: bool,
+    pub coord_scale: f64,
+    pub images: Vec<crate::pdf_images::RawRasterImage>,
+    pub skipped_raster_images: usize,
+    pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +148,7 @@ struct RawPathEntity {
     lineweight_mm: Option<f64>,
     dashed: bool,
     is_fill_only: bool,
+    stream_seq: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +165,7 @@ struct RawGlyph {
     adv_mm: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    stream_seq: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +180,7 @@ struct RawTextEntity {
     angle_rad: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    stream_seq: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +226,10 @@ struct PdfVectorCollector<'b> {
     clip_stack: Vec<Rect>,
     paths: Vec<RawPathEntity>,
     glyphs: Vec<RawGlyph>,
+    images: Vec<crate::pdf_images::RawRasterImage>,
+    capture_images: bool,
+    skipped_raster_images: usize,
+    next_stream_seq: usize,
     short_strokes: usize,
     raster_images: usize,
     raster_area_mm2: f64,
@@ -258,6 +269,10 @@ impl<'b> PdfVectorCollector<'b> {
             clip_stack: Vec::new(),
             paths: Vec::new(),
             glyphs: Vec::new(),
+            images: Vec::new(),
+            capture_images: false,
+            skipped_raster_images: 0,
+            next_stream_seq: 0,
             short_strokes: 0,
             raster_images: 0,
             raster_area_mm2: 0.0,
@@ -348,6 +363,8 @@ impl<'b> PdfVectorCollector<'b> {
         if !self.try_claim_entity() {
             return;
         }
+        let seq = self.next_stream_seq;
+        self.next_stream_seq = self.next_stream_seq.saturating_add(1);
         self.short_strokes = self.short_strokes.saturating_add(count_glyph_sized_strokes(&geom));
         self.paths.push(RawPathEntity {
             geom,
@@ -356,6 +373,7 @@ impl<'b> PdfVectorCollector<'b> {
             lineweight_mm,
             dashed,
             is_fill_only,
+            stream_seq: seq,
         });
     }
 }
@@ -971,6 +989,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 }
                 Glyph::Type3(_) => None,
             };
+            let seq = self.next_stream_seq;
+            self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             self.glyphs.push(RawGlyph {
                 text: text_str,
                 x_mm: origin.x,
@@ -984,6 +1004,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 adv_mm,
                 layer: layer.clone(),
                 rgb,
+                stream_seq: seq,
             });
         }
     }
@@ -1001,6 +1022,23 @@ impl Device<'_> for PdfVectorCollector<'_> {
             clip_rect,
         );
         self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
+        if self.capture_images {
+            let seq = self.next_stream_seq;
+            self.next_stream_seq = self.next_stream_seq.saturating_add(1);
+            let layer = self.current_layer();
+            match crate::pdf_images::extract_raw_raster_image(
+                image,
+                props.transform,
+                self.current_clip(),
+                layer,
+            ) {
+                Some(mut ri) => {
+                    ri.stream_seq = seq;
+                    self.images.push(ri);
+                }
+                None => self.skipped_raster_images = self.skipped_raster_images.saturating_add(1),
+            }
+        }
     }
 
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
@@ -1128,6 +1166,82 @@ fn compute_run_width_factor(
     }
 }
 
+struct TextRunAcc {
+    text: String,
+    start_x: f64,
+    start_y: f64,
+    prev_x: f64,
+    prev_y: f64,
+    prev_adv: f64,
+    ux: f64,
+    uy: f64,
+    angle: f64,
+    height: f64,
+    cap_ratio: Option<f64>,
+    width_factor: f64,
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    stream_seq: usize,
+}
+
+impl TextRunAcc {
+    fn start(g: &RawGlyph) -> Self {
+        Self {
+            text: g.text.clone(),
+            start_x: g.x_mm,
+            start_y: g.y_mm,
+            prev_x: g.x_mm,
+            prev_y: g.y_mm,
+            prev_adv: g.adv_mm,
+            ux: g.ux,
+            uy: g.uy,
+            angle: g.angle_rad,
+            height: g.height_mm,
+            cap_ratio: g.cap_ratio,
+            width_factor: g.width_factor,
+            layer: g.layer.clone(),
+            rgb: g.rgb,
+            stream_seq: g.stream_seq,
+        }
+    }
+
+    fn flush_into(self, out: &mut Vec<RawTextEntity>, font_ref: Option<&crate::lazy_font::LazyFont>) {
+        let trimmed = self.text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let end_x = self.prev_x + self.ux * self.prev_adv;
+        let end_y = self.prev_y + self.uy * self.prev_adv;
+        let cx = 0.5 * (self.start_x + end_x) - self.uy * (0.4 * self.height);
+        let cy = 0.5 * (self.start_y + end_y) + self.ux * (0.4 * self.height);
+        let cap_scale = self
+            .cap_ratio
+            .unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
+        let cad_height_mm = (self.height * cap_scale).max(1e-7);
+        let pdf_run_width = (end_x - self.start_x) * self.ux + (end_y - self.start_y) * self.uy;
+        let fitted_wf = compute_run_width_factor(
+            trimmed,
+            cad_height_mm,
+            pdf_run_width,
+            self.width_factor,
+            font_ref,
+        );
+        out.push(RawTextEntity {
+            text: trimmed.to_string(),
+            x_mm: self.start_x,
+            y_mm: self.start_y,
+            cx_mm: cx,
+            cy_mm: cy,
+            height_mm: cad_height_mm,
+            width_factor: fitted_wf,
+            angle_rad: self.angle,
+            layer: self.layer,
+            rgb: self.rgb,
+            stream_seq: self.stream_seq,
+        });
+    }
+}
+
 /// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
 fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if glyphs.is_empty() {
@@ -1137,143 +1251,57 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     let font_ref = fallback_font.as_deref();
     let deduped = deduplicate_overlapping_glyphs(glyphs);
     let mut out: Vec<RawTextEntity> = Vec::new();
-    let mut cur_str = String::new();
-    let mut start_x = 0.0_f64;
-    let mut start_y = 0.0_f64;
-    let mut prev_x = 0.0_f64;
-    let mut prev_y = 0.0_f64;
-    let mut prev_adv = 0.0_f64;
-    let mut ux = 1.0_f64;
-    let mut uy = 0.0_f64;
-    let mut angle = 0.0_f64;
-    let mut height = 1.0_f64;
-    let mut cap_ratio: Option<f64> = None;
-    let mut width_factor = 1.0_f64;
-    let mut layer = String::new();
-    let mut rgb: Option<[u8; 3]> = None;
-    let mut active = false;
-
-    let flush = |out: &mut Vec<RawTextEntity>,
-                 cur_str: &mut String,
-                 start_x: f64,
-                 start_y: f64,
-                 prev_x: f64,
-                 prev_y: f64,
-                 prev_adv: f64,
-                 ux: f64,
-                 uy: f64,
-                 height: f64,
-                 cap_ratio: Option<f64>,
-                 width_factor: f64,
-                 angle: f64,
-                 layer: &str,
-                 rgb: Option<[u8; 3]>| {
-        let trimmed = cur_str.trim();
-        if !trimmed.is_empty() {
-            let end_x = prev_x + ux * prev_adv;
-            let end_y = prev_y + uy * prev_adv;
-            let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
-            let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
-            // Convert PDF em-box size to CAD cap-height using the font's measured uppercase
-            // glyph outline ratio when available; otherwise invert the renderer's single
-            // source-of-truth `EM_PER_HEIGHT` contract so CJK/Type3 runs round-trip at 1:1 em.
-            let cap_scale = cap_ratio.unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
-            let cad_height_mm = (height * cap_scale).max(1e-7);
-            let pdf_run_width = (end_x - start_x) * ux + (end_y - start_y) * uy;
-            let fitted_wf = compute_run_width_factor(
-                trimmed,
-                cad_height_mm,
-                pdf_run_width,
-                width_factor,
-                font_ref,
-            );
-            out.push(RawTextEntity {
-                text: trimmed.to_string(),
-                x_mm: start_x,
-                y_mm: start_y,
-                cx_mm: cx,
-                cy_mm: cy,
-                height_mm: cad_height_mm,
-                width_factor: fitted_wf,
-                angle_rad: angle,
-                layer: layer.to_string(),
-                rgb,
-            });
-        }
-        cur_str.clear();
-    };
+    let mut cur: Option<TextRunAcc> = None;
 
     for g in &deduped {
-        if active {
-            let dx = g.x_mm - prev_x;
-            let dy = g.y_mm - prev_y;
-            let along = dx * ux + dy * uy;
-            let perp = (-dx * uy + dy * ux).abs();
-            let mut da = (g.angle_rad - angle).abs();
+        if let Some(ref mut acc) = cur {
+            let dx = g.x_mm - acc.prev_x;
+            let dy = g.y_mm - acc.prev_y;
+            let along = dx * acc.ux + dy * acc.uy;
+            let perp = (-dx * acc.uy + dy * acc.ux).abs();
+            let mut da = (g.angle_rad - acc.angle).abs();
             if da > PI {
                 da = TAU - da;
             }
-            let h_ratio = (g.height_mm / height.max(1e-9)).max(height / g.height_mm.max(1e-9));
-            let gap = along - prev_adv;
-            let adv_ref = prev_adv.max(height * 0.25);
+            let h_ratio = (g.height_mm / acc.height.max(1e-9)).max(acc.height / g.height_mm.max(1e-9));
+            let gap = along - acc.prev_adv;
+            let adv_ref = acc.prev_adv.max(acc.height * 0.25);
             let same_line = da <= 0.12
                 && h_ratio <= 1.35
-                && perp <= height * 0.40
+                && perp <= acc.height * 0.40
                 && gap >= -adv_ref * 0.25
-                && gap <= height * 1.1
-                && g.layer == layer
-                && g.rgb == rgb;
+                && gap <= acc.height * 1.1
+                && g.layer == acc.layer
+                && g.rgb == acc.rgb;
             if same_line {
-                // Insert a single space if there is a clear inter-word gap beyond glyph advance.
                 let is_space = g.text.chars().all(|c| c.is_whitespace());
                 if !is_space
-                    && gap > height * 0.36
-                    && !cur_str.ends_with(' ')
-                    && !cur_str.is_empty()
+                    && gap > acc.height * 0.36
+                    && !acc.text.ends_with(' ')
+                    && !acc.text.is_empty()
                 {
-                    cur_str.push(' ');
+                    acc.text.push(' ');
                 }
-                cur_str.push_str(&g.text);
-                prev_x = g.x_mm;
-                prev_y = g.y_mm;
-                prev_adv = g.adv_mm;
-                if cap_ratio.is_none() {
-                    cap_ratio = g.cap_ratio;
+                acc.text.push_str(&g.text);
+                acc.prev_x = g.x_mm;
+                acc.prev_y = g.y_mm;
+                acc.prev_adv = g.adv_mm;
+                if acc.cap_ratio.is_none() {
+                    acc.cap_ratio = g.cap_ratio;
                 }
                 continue;
             }
-            flush(
-                &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                cap_ratio, width_factor, angle, &layer, rgb,
-            );
+            if let Some(finished) = cur.take() {
+                finished.flush_into(&mut out, font_ref);
+            }
         }
-
-        if g.text.chars().all(|c| c.is_whitespace()) {
-            active = false;
-            continue;
+        if !g.text.chars().all(|c| c.is_whitespace()) {
+            cur = Some(TextRunAcc::start(g));
         }
-        active = true;
-        cur_str.push_str(&g.text);
-        start_x = g.x_mm;
-        start_y = g.y_mm;
-        prev_x = g.x_mm;
-        prev_y = g.y_mm;
-        prev_adv = g.adv_mm;
-        ux = g.ux;
-        uy = g.uy;
-        angle = g.angle_rad;
-        height = g.height_mm;
-        cap_ratio = g.cap_ratio;
-        width_factor = g.width_factor;
-        layer = g.layer.clone();
-        rgb = g.rgb;
     }
 
-    if active {
-        flush(
-            &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            cap_ratio, width_factor, angle, &layer, rgb,
-        );
+    if let Some(finished) = cur {
+        finished.flush_into(&mut out, font_ref);
     }
     out
 }
@@ -1338,6 +1366,8 @@ struct DecodedPdfPage {
     page_idx: usize,
     paths: Vec<RawPathEntity>,
     texts: Vec<RawTextEntity>,
+    images: Vec<crate::pdf_images::RawRasterImage>,
+    skipped_raster_images: usize,
     short_strokes: usize,
     raster_images: usize,
     raster_area_mm2: f64,
@@ -1375,6 +1405,7 @@ struct PdfDecodeOpts<'a> {
     shared_budget: Option<&'a AtomicUsize>,
     settings: &'a InterpreterSettings,
     curve_mode: PdfCurveMode,
+    capture_images: bool,
 }
 
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
@@ -1406,6 +1437,7 @@ fn decode_single_pdf_page(
         opts.shared_budget,
     );
     collector.curve_mode = opts.curve_mode;
+    collector.capture_images = opts.capture_images;
     interpret_page(page, &mut context, &mut collector);
 
     let texts = merge_glyphs_into_texts(&collector.glyphs);
@@ -1424,6 +1456,8 @@ fn decode_single_pdf_page(
         page_idx: opts.page_idx,
         paths: collector.paths,
         texts,
+        images: collector.images,
+        skipped_raster_images: collector.skipped_raster_images,
         short_strokes: collector.short_strokes,
         raster_images: collector.raster_images,
         raster_area_mm2: collector.raster_area_mm2,
@@ -1543,7 +1577,7 @@ fn append_decoded_page_to_doc(
     has_dashed: &mut bool,
     decoded: DecodedPdfPage,
     coord_scale_override: Option<f64>,
-) {
+) -> Vec<(acadrust::Handle, usize)> {
     let force_model = coord_scale_override.is_some();
     let coord_scale = coord_scale_override.unwrap_or_else(|| {
         if decoded.page_idx == 0 {
@@ -1558,14 +1592,18 @@ fn append_decoded_page_to_doc(
         Some(format!("Page {}", decoded.page_idx + 1))
     };
 
-    let add_ent = |doc: &mut CadDocument, ent: EntityType| {
+    let mut order = Vec::with_capacity(decoded.paths.len() + decoded.texts.len());
+    let mut add_ent = |doc: &mut CadDocument, ent: EntityType, seq: usize| {
         let res = if let Some(ref lname) = layout_name {
             doc.add_entity_to_layout(ent, lname)
         } else {
             doc.add_entity(ent)
         };
-        if let Err(err) = res {
-            crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
+        match res {
+            Ok(h) => order.push((h, seq)),
+            Err(err) => {
+                crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
+            }
         }
     };
 
@@ -1578,9 +1616,10 @@ fn append_decoded_page_to_doc(
         if rp.dashed {
             *has_dashed = true;
         }
+        let seq = rp.stream_seq;
         let mut ent = build_cad_entity_from_raw(rp.geom.clone(), coord_scale);
         apply_path_style(&mut ent, &rp);
-        add_ent(doc, ent);
+        add_ent(doc, ent, seq);
     }
 
     for rt in decoded.texts {
@@ -1590,6 +1629,7 @@ fn append_decoded_page_to_doc(
             }
         }
         let h = (rt.height_mm * coord_scale).max(1e-7);
+        let seq = rt.stream_seq;
         let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
@@ -1599,8 +1639,9 @@ fn append_decoded_page_to_doc(
         t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
         apply_text_style(&mut ent, &rt.layer, rt.rgb);
-        add_ent(doc, ent);
+        add_ent(doc, ent, seq);
     }
+    order
 }
 
 struct PdfParallelFoldResult {
@@ -1665,6 +1706,7 @@ fn decode_all_pdf_pages_parallel(
                                 shared_budget: Some(&shared_budget),
                                 settings,
                                 curve_mode: PdfCurveMode::Native,
+                                capture_images: false,
                             },
                         )
                     })
@@ -1759,6 +1801,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                         shared_budget: None,
                         settings: &settings,
                         curve_mode: PdfCurveMode::Native,
+                        capture_images: false,
                     },
                 )?;
                 single.max_raster_coverage_ratio =
@@ -1827,11 +1870,24 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
 
 /// Decode one target PDF page (`1`-based) directly into `*Model_Space` of a fresh `AC1027`
 /// `CadDocument` with explicit scale handling for `cad.importPdf`.
+#[cfg(test)]
 pub(crate) fn load_single_pdf_page_for_export(
     path: &Path,
     page_1based: usize,
     scale_mode: PdfScaleMode,
     curve_mode: PdfCurveMode,
+) -> Result<PdfExportOutcome, CadError> {
+    load_single_pdf_page_for_export_with_mode(path, page_1based, scale_mode, curve_mode, false)
+}
+
+/// Variant of [`load_single_pdf_page_for_export`] that also optionally captures decoded raster
+/// images so the caller can run VLM handoff checks before writing any sidecar PNG files to disk.
+pub(crate) fn load_single_pdf_page_for_export_with_mode(
+    path: &Path,
+    page_1based: usize,
+    scale_mode: PdfScaleMode,
+    curve_mode: PdfCurveMode,
+    capture_images: bool,
 ) -> Result<PdfExportOutcome, CadError> {
     let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
     let pages = pdf.pages();
@@ -1850,7 +1906,7 @@ pub(crate) fn load_single_pdf_page_for_export(
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
-    let decoded = decode_single_pdf_page(
+    let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
         &PdfDecodeOpts {
@@ -1859,6 +1915,7 @@ pub(crate) fn load_single_pdf_page_for_export(
             shared_budget: None,
             settings: &settings,
             curve_mode,
+            capture_images,
         },
     )?;
 
@@ -1867,6 +1924,8 @@ pub(crate) fn load_single_pdf_page_for_export(
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
+    let images = std::mem::take(&mut decoded.images);
+    let skipped_raster_images = decoded.skipped_raster_images;
     let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
@@ -1897,7 +1956,7 @@ pub(crate) fn load_single_pdf_page_for_export(
     let mut known_layers = HashSet::new();
     known_layers.insert("0".to_string());
     let mut has_dashed = false;
-    append_decoded_page_to_doc(
+    let entity_stream_order = append_decoded_page_to_doc(
         &mut doc,
         &mut known_layers,
         &mut has_dashed,
@@ -1928,6 +1987,10 @@ pub(crate) fn load_single_pdf_page_for_export(
         scale_source,
         is_nts,
         truncated_entities,
+        coord_scale,
+        images,
+        skipped_raster_images,
+        entity_stream_order,
     })
 }
 
@@ -2679,5 +2742,64 @@ BT /F1 0.25 Tf 0 Tr 1 0 0 1 100 100 Tm (A) Tj 1 0 0 1 102 100 Tm (B) Tj ET\n";
             "expected condensed width_factor in [0.25, 0.90), got {}",
             cond.width_factor
         );
+    }
+
+    #[test]
+    fn pr7_sidecar_raster_images_attach_with_imagedef_and_reactor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("with_img.pdf");
+        let stream = "q 40 0 0 20 10 10 cm /Im0 Do Q\n0 0 0 RG 0.5 w 10 10 40 20 re S\n";
+        std::fs::write(&pdf_path, build_minimal_pdf(100.0, 100.0, 0, stream, None, true)).unwrap();
+
+        let mut out = load_single_pdf_page_for_export_with_mode(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+            true,
+        )
+        .expect("export pdf with image capture");
+        assert_eq!(out.images.len(), 1, "expected 1 captured raster image");
+
+        let dxf_out = dir.path().join("exported.dxf");
+        let report = crate::pdf_images::write_sidecar_images_and_attach(
+            &mut out.doc,
+            &out.images,
+            &out.entity_stream_order,
+            &dxf_out,
+            out.coord_scale,
+        )
+        .expect("attach sidecar image");
+        assert_eq!(report.exported_images, 1);
+        assert_eq!(report.unique_files, 1);
+        assert_eq!(report.skipped_images, 0);
+        let sidecar = dir.path().join("exported_images");
+        assert!(sidecar.is_dir(), "sidecar dir missing");
+        let pngs: Vec<_> = std::fs::read_dir(&sidecar).unwrap().flatten().collect();
+        assert_eq!(pngs.len(), 1, "expected 1 sidecar PNG");
+
+        let img_ent = out
+            .doc
+            .entities()
+            .find_map(|e| match e {
+                EntityType::RasterImage(ri) => Some(ri),
+                _ => None,
+            })
+            .expect("RasterImage entity missing");
+        let def_h = img_ent.definition_handle.expect("definition_handle missing");
+        let reactor_h = img_ent
+            .definition_reactor_handle
+            .expect("reactor_handle missing");
+        match out.doc.objects.get(&def_h) {
+            Some(acadrust::objects::ObjectType::ImageDefinition(def)) => {
+                assert!(def.file_name.starts_with("exported_images/img_"));
+                assert!(def.reactors.contains(&reactor_h));
+            }
+            other => panic!("expected ImageDefinition, got {other:?}"),
+        }
+        assert!(matches!(
+            out.doc.objects.get(&reactor_h),
+            Some(acadrust::objects::ObjectType::ImageDefinitionReactor(_))
+        ));
     }
 }
