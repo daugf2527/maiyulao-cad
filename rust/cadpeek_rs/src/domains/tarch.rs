@@ -563,6 +563,11 @@ fn decode_dwg_tarch_tch(
     dwg_handle_bits: i64,
     version: acadrust::types::DxfVersion,
 ) -> Option<TarchDecodedEntity> {
+    if let Some(legacy) =
+        crate::domains::tarch_legacy::decode_legacy_entity(dxf_name, raw, dwg_handle_bits, version)
+    {
+        return Some(legacy);
+    }
     let payload_start =
         crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, version);
     crate::domains::tarch_tch::decode_entity(dxf_name, raw, payload_start)
