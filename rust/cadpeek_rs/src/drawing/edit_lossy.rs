@@ -1552,4 +1552,61 @@ mod tests {
         let diff = describe_entity_diff(&doc, &doc, &EntityType::Text(a), &EntityType::Text(b));
         assert_eq!(diff.as_deref(), Some("text[style(Standard->STANDARD)]"));
     }
+
+    /// AC1009 DWG with one Model line and one block `DOOR` that is inserted once.
+    fn write_r12_source(path: &Path) -> Handle {
+        use acadrust::entities::Insert;
+        use acadrust::Line;
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1009);
+        let line = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0)))
+            .unwrap();
+        let mut door = acadrust::tables::BlockRecord::new("DOOR");
+        door.handle = doc.allocate_handle();
+        let door_handle = door.handle;
+        doc.block_records.add(door).unwrap();
+        let mut leaf = Line::from_coords(0.0, 0.0, 0.0, 9.0, 0.0, 0.0);
+        leaf.common.owner_handle = door_handle;
+        doc.add_entity(EntityType::Line(leaf)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new("DOOR", acadrust::Vector3::ZERO)))
+            .unwrap();
+        acadrust::DwgWriter::write_to_file(path, &doc).unwrap();
+        line
+    }
+
+    #[test]
+    fn r12_dwg_edits_accept_regenerated_block_record_handles() {
+        let mut failures = Vec::new();
+        for op in ["add", "move"] {
+            for mode in ["transaction", "strict", "lossy"] {
+                let td = tempfile::tempdir().unwrap();
+                let (src, out) = (td.path().join("r12.dwg"), td.path().join("out.dwg"));
+                let line = write_r12_source(&src);
+                let (src, out_str) = (src.to_string_lossy(), out.to_string_lossy());
+                let (_, _, ver) = crate::doc_loader::load_versioned_doc(&src, None).unwrap();
+                let operation = if op == "add" {
+                    json!({ "op": "add", "type": "line", "from": [0.0, 50.0], "to": [100.0, 50.0] })
+                } else {
+                    json!({ "op": "move", "etype": "LINE", "handle_hex": format!("{:X}", line.value()), "delta": [0.0, 50.0] })
+                };
+                let mut req = json!({ "snapshot_version": ver.token(), "operations": [operation] });
+                let res = if mode == "transaction" {
+                    crate::drawing::edit(&src, &req, &out_str)
+                } else {
+                    req["allow_lossy"] = json!(mode == "lossy");
+                    edit_extended(&src, &req, &out_str, &ProtectSpec::default())
+                };
+                if let Err(e) = res {
+                    failures.push(format!("{op}/{mode}: {e}"));
+                    continue;
+                }
+                let saved = acadrust::DwgReader::from_file(&out).unwrap().read().unwrap();
+                assert_eq!(saved.version, acadrust::DxfVersion::AC1009);
+                let model = saved.block_records.get("*Model_Space").unwrap().handle;
+                assert!(saved.entities().any(|e| matches!(e, EntityType::Line(l)
+                    if l.common.owner_handle == model && l.start.y == 50.0 && l.end.x == 100.0)));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
