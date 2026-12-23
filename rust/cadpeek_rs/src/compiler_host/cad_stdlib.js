@@ -485,7 +485,7 @@ class Drawing {
     let fromPt;
     let toPt;
     let o;
-    if (Array.isArray(x1)) {
+    if (Array.isArray(x1) || __isSnapExpr(x1)) {
       fromPt = __checkPt(x1, "line.from");
       toPt = __checkPt(y1, "line.to");
       o = x2;
@@ -506,7 +506,7 @@ class Drawing {
     let center;
     let radius;
     let o;
-    if (Array.isArray(cx)) {
+    if (Array.isArray(cx) || __isSnapExpr(cx)) {
       center = __checkPt(cx, "circle.center");
       radius = __checkPos(cy, "circle.radius");
       o = r;
@@ -529,7 +529,7 @@ class Drawing {
     let sDeg;
     let eDeg;
     let o;
-    if (Array.isArray(cx)) {
+    if (Array.isArray(cx) || __isSnapExpr(cx)) {
       center = __checkPt(cx, "arc.center");
       radius = __checkPos(cy, "arc.radius");
       sDeg = r;
@@ -1353,7 +1353,7 @@ class Drawing {
   insert(blockName, x, y, opts) {
     let at;
     let o;
-    if (Array.isArray(x)) {
+    if (Array.isArray(x) || __isSnapExpr(x)) {
       at = __checkPt(x, "insert.at");
       o = y || {};
     } else {
