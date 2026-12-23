@@ -1,0 +1,1077 @@
+//! Deterministic T20 Tianzheng (`TCH_*`) class-specific payload decoders.
+//!
+//! Ported from the MIT-licensed Tangent reader in
+//! `https://github.com/DomCR/ACadSharp/pull/1310` (`feat: read the remaining
+//! Tianzheng classes`), reusing this crate's existing [`tarch_binary`]
+//! bitstream, string-stream, and cipher helpers.
+//!
+//! Scope (PR-A): anchored T20 trailing-stream readers only (`TDBXDATAMAP`
+//! payloads with verified `stream_offset` / `payload_start`). Legacy T8
+//! brute-force bit-scan decoders are intentionally excluded here so every
+//! reader in this module runs in linear bounded time with strict finiteness
+//! validation on every decoded float.
+
+use crate::domains::tarch_binary::{
+    decode_cipher, find_string_stream, is_ciphertext, is_text_content, parse_properties,
+    TchBitReader, TchStringEntry,
+};
+use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
+use std::collections::BTreeMap;
+
+/// XOR applied to ciphertext characters in an object's own context
+/// (`TgDataEncrypt.ObjectXor`).
+pub const OBJECT_XOR: u8 = 0x0A;
+/// Closing marker of the sparse property block.
+pub const BLOCK_END_MARKER: &str = "TDBXDATAMAP_BLOCK_END_";
+/// Maximum number of stream entries scanned while walking a property block.
+const MAX_PROPERTY_ENTRIES: usize = 4096;
+/// Maximum bit span searched for an inline `(y, z, x)` path ending at `stream_offset`.
+const MAX_INLINE_PATH_SPAN_BITS: i64 = 16_384;
+/// Upper bound on decoded segment / step counts in a single entity.
+const MAX_ELEMENT_COUNT: f64 = 64.0;
+const OPENING_SKIPPED_STRINGS: usize = 11;
+const ELEVATION_SKIPPED_STRINGS: usize = 8;
+const ELEVATION_RIGHT_PROP: &str = "标高注释在右侧";
+const RADIUS_CENTER_OFFSET: i64 = 34;
+const RADIUS_CIRCLE_OFFSET: i64 = 168;
+const RADIUS_STRINGS_AFTER_BLOCK: usize = 2;
+const DIM2_ANCHOR_OFFSET: i64 = 110;
+const DIM2_SKIPPED_STRINGS: usize = 9;
+const MOUNTROOF_SKIPPED_STRINGS: usize = 15;
+const MOUNTROOF_POSITION_OFFSET: i64 = 66;
+const DRAWINGINDEX_CENTER_BITS: i64 = 128;
+const DRAWINGINDEX_ENTRIES: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TchWall {
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub left: f64,
+    pub right: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchOpening {
+    pub position: [f64; 3],
+    pub width: f64,
+    pub half_thickness: f64,
+    pub height: f64,
+    pub usage: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchElevation {
+    pub position: [f64; 3],
+    pub level: Option<String>,
+    pub is_right_handed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchText {
+    pub insertion_point: Option<[f64; 2]>,
+    pub value: Option<String>,
+    pub height: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchRadiusDim {
+    pub center: [f64; 3],
+    pub circle_point: [f64; 3],
+    pub leader_length: f64,
+    pub radius: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchDimension2 {
+    pub anchor: [f64; 3],
+    pub direction: f64,
+    pub dimline_offset: f64,
+    pub segments: Vec<f64>,
+    pub is_angular: bool,
+    pub dimension_arc_radius: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TchStairGeometry {
+    pub position: [f64; 3],
+    pub riser: f64,
+    pub tread_depth: f64,
+    pub handrail_offset: f64,
+    pub first_step_offset: f64,
+    pub tread_line_count: i64,
+    pub width: f64,
+    pub handrail_band: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TchMountRoof {
+    pub position: [f64; 3],
+    pub angle: f64,
+    pub axial_length: f64,
+    pub span: f64,
+    pub step: f64,
+    pub edge_distance: f64,
+    pub stored_length: f64,
+    pub height: f64,
+    pub wall_height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TchDrawingIndex {
+    pub center: [f64; 3],
+    pub scale: f64,
+    pub rotation: f64,
+    pub radius: f64,
+    pub index_label: Option<String>,
+    pub drawing_label: Option<String>,
+    pub scale_text: Option<String>,
+    pub scale_text_point: [f64; 2],
+    pub text_height: f64,
+}
+
+#[derive(Clone, Copy)]
+struct StairLayout {
+    strings_after_block: usize,
+    value_count: usize,
+    riser: usize,
+    tread_depth: usize,
+    handrail_offset: usize,
+    first_step_offset: usize,
+    lines: usize,
+    width: usize,
+    handrail_band: usize,
+}
+
+const RECT_STAIR_LAYOUT: StairLayout = StairLayout {
+    strings_after_block: 3,
+    value_count: 12,
+    riser: 0,
+    tread_depth: 1,
+    handrail_offset: 2,
+    first_step_offset: 3,
+    lines: 4,
+    width: 6,
+    handrail_band: 11,
+};
+
+const PARALLEL_STAIR_LAYOUT: StairLayout = StairLayout {
+    strings_after_block: 2,
+    value_count: 16,
+    riser: 1,
+    tread_depth: 2,
+    handrail_offset: 3,
+    first_step_offset: 7,
+    lines: 8,
+    width: 10,
+    handrail_band: 15,
+};
+
+enum IndexEntry {
+    Number(f64),
+    Text(String),
+}
+
+#[inline]
+fn finite_pos(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+#[inline]
+fn finite_nonneg(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+#[inline]
+fn finite_pt(pt: [f64; 3]) -> bool {
+    pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite()
+}
+
+fn is_content_string(value: &str) -> bool {
+    value.len() > 1
+        && !is_ciphertext(value)
+        && !value.starts_with("TDBXDATAMAP")
+        && !value.starts_with("T20")
+        && !value.starts_with('{')
+}
+
+fn read_streamed_double(reader: &mut TchBitReader<'_>, xor: u8) -> Option<f64> {
+    let cipher = reader.read_utf16_string_strict()?;
+    let text = decode_cipher(&cipher, xor)?;
+    let value = text.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn skip_string(reader: &mut TchBitReader<'_>) -> bool {
+    let Some(len) = reader.read_bit_short() else {
+        return false;
+    };
+    if len < 0 || len > 4096 {
+        return false;
+    }
+    let next = reader.position + len * 16;
+    if next > reader.length_bits() {
+        return false;
+    }
+    reader.position = next;
+    true
+}
+
+fn skip_property_block<'a>(
+    payload: &'a [u8],
+    stream_offset: i64,
+    fallback_skip: usize,
+) -> Option<TchBitReader<'a>> {
+    let mut reader = TchBitReader::new(payload, stream_offset);
+    for _ in 0..512 {
+        if reader.position >= reader.length_bits() - 16 {
+            break;
+        }
+        let Some(value) = reader.read_utf16_string_strict() else {
+            break;
+        };
+        if value == BLOCK_END_MARKER {
+            return Some(reader);
+        }
+    }
+    let mut reader = TchBitReader::new(payload, stream_offset);
+    for _ in 0..fallback_skip {
+        if !skip_string(&mut reader) {
+            return None;
+        }
+    }
+    Some(reader)
+}
+
+fn read_property_entries(payload: &[u8], stream_offset: i64) -> Vec<TchStringEntry> {
+    let mut reader = TchBitReader::new(payload, stream_offset);
+    let mut entries = Vec::new();
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        if reader.position >= reader.length_bits() - 16 {
+            break;
+        }
+        let start_bit = reader.position;
+        let Some(text) = reader.read_utf16_string_strict() else {
+            break;
+        };
+        if text == BLOCK_END_MARKER {
+            break;
+        }
+        if text.len() > 200 {
+            break;
+        }
+        entries.push(TchStringEntry {
+            start_bit,
+            end_bit: reader.position,
+            text,
+        });
+    }
+    entries
+}
+
+fn read_stream_properties(payload: &[u8], stream_offset: i64) -> BTreeMap<String, Option<String>> {
+    let entries = read_property_entries(payload, stream_offset);
+    parse_properties(&entries)
+}
+
+/// Find a unique run of `count` inline `(y, z, x)` BitDoubles ending at
+/// `end_bit`, bounded by `min_start` and `MAX_INLINE_PATH_SPAN_BITS`.
+pub fn try_read_inline_path_from(
+    payload: &[u8],
+    count: usize,
+    end_bit: i64,
+    min_start: i64,
+) -> Option<Vec<[f64; 3]>> {
+    let bits = payload.len() as i64 * 8;
+    if count == 0 || end_bit <= 0 || end_bit > bits {
+        return None;
+    }
+    let lower = min_start.max(0).max(end_bit - MAX_INLINE_PATH_SPAN_BITS);
+    let mut found: Option<Vec<[f64; 3]>> = None;
+    for start in lower..end_bit {
+        let mut reader = TchBitReader::new(payload, start);
+        let mut points = Vec::with_capacity(count);
+        let mut readable = true;
+        for _ in 0..count {
+            let (Some(y), Some(z), Some(x)) = (
+                reader.read_bit_double_strict().map(|(v, _)| v),
+                reader.read_bit_double_strict().map(|(v, _)| v),
+                reader.read_bit_double_strict().map(|(v, _)| v),
+            ) else {
+                readable = false;
+                break;
+            };
+            if !finite_pt([x, y, z]) {
+                readable = false;
+                break;
+            }
+            points.push([x, y, z]);
+        }
+        if !readable || reader.position != end_bit {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(points);
+    }
+    found
+}
+
+fn read_inline_position(payload: &[u8], offset: i64) -> Option<[f64; 3]> {
+    let mut r = TchBitReader::new(payload, offset);
+    let (y, _) = r.read_bit_double_strict()?;
+    let (z, _) = r.read_bit_double_strict()?;
+    let (x, _) = r.read_bit_double_strict()?;
+    let pt = [x, y, z];
+    finite_pt(pt).then_some(pt)
+}
+
+fn read_inline_raw_position(payload: &[u8], offset: i64) -> Option<[f64; 3]> {
+    let mut r = TchBitReader::new(payload, offset);
+    let y = r.read_raw_double()?;
+    let x = r.read_raw_double()?;
+    let pt = [x, y, 0.0];
+    finite_pt(pt).then_some(pt)
+}
+
+fn find_usage_text(reader: &mut TchBitReader<'_>, limit: usize) -> Option<String> {
+    for _ in 0..limit {
+        let value = reader.read_utf16_string_strict()?;
+        if !is_content_string(&value) {
+            continue;
+        }
+        let following = reader.read_utf16_string_strict()?;
+        return Some(if is_content_string(&following) {
+            following
+        } else {
+            value
+        });
+    }
+    None
+}
+
+fn find_level_text(payload: &[u8], stream_offset: i64) -> Option<String> {
+    let mut reader = TchBitReader::new(payload, stream_offset);
+    let bits = payload.len() as i64 * 8;
+    for _ in 0..24 {
+        if reader.position >= bits {
+            break;
+        }
+        let value = reader.read_utf16_string_strict()?;
+        if value.len() > 1 && !is_ciphertext(&value) && value.trim().parse::<f64>().is_ok() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+pub fn read_tch_wall(payload: &[u8], stream_offset: i64, payload_start: i64) -> Option<TchWall> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let baseline = try_read_inline_path_from(payload, 2, stream_offset, payload_start + 16)?;
+    let mut reader = skip_property_block(payload, stream_offset, 28)?;
+    for _ in 0..4 {
+        if !skip_string(&mut reader) {
+            return None;
+        }
+    }
+    let left = read_streamed_double(&mut reader, OBJECT_XOR)?;
+    let right = read_streamed_double(&mut reader, OBJECT_XOR)?;
+    let height = read_streamed_double(&mut reader, OBJECT_XOR)?;
+    if !finite_pos(left) || !finite_pos(right) || !finite_pos(height) {
+        return None;
+    }
+    Some(TchWall {
+        start: baseline[0],
+        end: baseline[1],
+        left,
+        right,
+        height,
+    })
+}
+
+pub fn tch_wall_outline(wall: &TchWall) -> Vec<[f64; 2]> {
+    let (dx, dy) = (wall.end[0] - wall.start[0], wall.end[1] - wall.start[1]);
+    let len = (dx * dx + dy * dy).sqrt();
+    if !finite_pos(len) {
+        return Vec::new();
+    }
+    let (nx, ny) = (-dy / len, dx / len);
+    vec![
+        [wall.start[0] + wall.left * nx, wall.start[1] + wall.left * ny],
+        [wall.end[0] + wall.left * nx, wall.end[1] + wall.left * ny],
+        [wall.end[0] - wall.right * nx, wall.end[1] - wall.right * ny],
+        [wall.start[0] - wall.right * nx, wall.start[1] - wall.right * ny],
+    ]
+}
+
+pub fn read_tch_opening(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchOpening> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let mut r_usage = TchBitReader::new(payload, stream_offset);
+    let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS);
+    let mut r = TchBitReader::new(payload, stream_offset);
+    for _ in 0..OPENING_SKIPPED_STRINGS {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let position = read_inline_position(payload, payload_start + 52)?;
+    if !skip_string(&mut r) {
+        return None;
+    }
+    let width = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let half_thickness = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let height = read_streamed_double(&mut r, OBJECT_XOR)?;
+    if !finite_pos(width) || !finite_nonneg(half_thickness) || !finite_pos(height) {
+        return None;
+    }
+    Some(TchOpening {
+        position,
+        width,
+        half_thickness,
+        height,
+        usage,
+    })
+}
+
+pub fn read_tch_elevation(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchElevation> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let position = read_inline_raw_position(payload, payload_start + 78)?;
+    let level = find_level_text(payload, stream_offset);
+    let mut r = TchBitReader::new(payload, stream_offset);
+    for _ in 0..ELEVATION_SKIPPED_STRINGS {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let _ = read_streamed_double(&mut r, OBJECT_XOR);
+    let entries = read_property_entries(payload, stream_offset);
+    let is_right_handed = entries.iter().any(|e| e.text == ELEVATION_RIGHT_PROP);
+    Some(TchElevation {
+        position,
+        level,
+        is_right_handed,
+    })
+}
+
+/// Read a T20 text-class payload strictly from its verified string stream
+/// (linear walk after the property block; never scans arbitrary bit offsets).
+pub fn read_tch_text(payload: &[u8], stream_offset: i64, payload_start: i64) -> Option<TchText> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let mut insertion_point = None;
+    if payload.len() as i64 * 8 >= payload_start + 152 + 64 {
+        let y = TchBitReader::new(payload, payload_start + 84).read_raw_double();
+        let x = TchBitReader::new(payload, payload_start + 152).read_raw_double();
+        if let (Some(x), Some(y)) = (x, y) {
+            if x.is_finite() && y.is_finite() {
+                insertion_point = Some([x, y]);
+            }
+        }
+    }
+    let (_, stream_end) = find_string_stream(payload, payload.len() as i64 * 8)?;
+    let mut head = TchBitReader::new(payload, stream_offset);
+    let scale = if skip_string(&mut head) {
+        read_streamed_double(&mut head, OBJECT_XOR).filter(|s| finite_pos(*s))
+    } else {
+        None
+    };
+    let mut r = skip_property_block(payload, stream_offset, 0)?;
+    let mut best: Option<(String, i64)> = None;
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        if r.position >= stream_end {
+            break;
+        }
+        let Some(text) = r.read_utf16_string_strict() else {
+            break;
+        };
+        let end_bit = r.position;
+        if is_text_content(&text)
+            && best
+                .as_ref()
+                .is_none_or(|(b, _)| text.chars().count() > b.chars().count())
+        {
+            best = Some((text, end_bit));
+        }
+    }
+    let (value, value_end) = match best {
+        Some((v, e)) => (Some(v), Some(e)),
+        None => (None, None),
+    };
+    let height = value_end.zip(scale).and_then(|(e, s)| {
+        let mut hr = TchBitReader::new(payload, e);
+        let scaled = read_streamed_double(&mut hr, OBJECT_XOR)?;
+        let h = scaled * s;
+        finite_pos(h).then_some(h)
+    });
+    Some(TchText {
+        insertion_point,
+        value,
+        height,
+    })
+}
+
+pub fn read_tch_radius_dim(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchRadiusDim> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let center = read_inline_position(payload, payload_start + RADIUS_CENTER_OFFSET)?;
+    let circle_point = read_inline_raw_position(payload, payload_start + RADIUS_CIRCLE_OFFSET)?;
+    let mut head = TchBitReader::new(payload, stream_offset);
+    if !skip_string(&mut head) {
+        return None;
+    }
+    let scale = read_streamed_double(&mut head, OBJECT_XOR)?;
+    let mut r = skip_property_block(payload, stream_offset, 0)?;
+    for _ in 0..RADIUS_STRINGS_AFTER_BLOCK {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let flags = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let leader = read_streamed_double(&mut r, OBJECT_XOR)?;
+    if !finite_pos(scale) || ((flags as i64) & 0x10) != 0 || leader == 0.0 {
+        return None;
+    }
+    let radius = ((center[0] - circle_point[0]).powi(2) + (center[1] - circle_point[1]).powi(2))
+        .sqrt();
+    if !finite_pos(radius) {
+        return None;
+    }
+    Some(TchRadiusDim {
+        center,
+        circle_point,
+        leader_length: leader.abs() * scale,
+        radius,
+    })
+}
+
+pub fn read_tch_dimension2(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchDimension2> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let anchor = read_inline_position(payload, payload_start + DIM2_ANCHOR_OFFSET)?;
+    let mut head = TchBitReader::new(payload, stream_offset);
+    if !skip_string(&mut head) {
+        return None;
+    }
+    let scale = read_streamed_double(&mut head, OBJECT_XOR)?;
+    if !finite_pos(scale) {
+        return None;
+    }
+    let mut r = TchBitReader::new(payload, stream_offset);
+    for _ in 0..DIM2_SKIPPED_STRINGS {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let direction = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let dimline_offset = read_streamed_double(&mut r, OBJECT_XOR)? * scale;
+    let count = read_streamed_double(&mut r, OBJECT_XOR)?;
+    if !dimline_offset.is_finite()
+        || count < 1.0
+        || count > MAX_ELEMENT_COUNT
+        || count != count.floor()
+    {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(count as usize);
+    for _ in 0..(count as usize) {
+        segments.push(read_streamed_double(&mut r, OBJECT_XOR)?);
+    }
+    let flags = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let is_angular = ((flags as i64) & 0x10) != 0;
+    let dimension_arc_radius = if is_angular {
+        let radius = read_streamed_double(&mut r, OBJECT_XOR)?;
+        if !finite_pos(radius) || segments.len() != 1 {
+            return None;
+        }
+        Some(radius)
+    } else {
+        None
+    };
+    Some(TchDimension2 {
+        anchor,
+        direction,
+        dimline_offset,
+        segments,
+        is_angular,
+        dimension_arc_radius,
+    })
+}
+
+fn read_stair_geometry(
+    payload: &[u8],
+    stream_offset: i64,
+    layout: StairLayout,
+) -> Option<TchStairGeometry> {
+    let pos = try_read_inline_path_from(payload, 1, stream_offset, 16)?;
+    let mut r = skip_property_block(payload, stream_offset, 0)?;
+    for _ in 0..layout.strings_after_block {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let mut v = Vec::with_capacity(layout.value_count);
+    for _ in 0..layout.value_count {
+        v.push(read_streamed_double(&mut r, OBJECT_XOR)?);
+    }
+    let riser = v[layout.riser];
+    let tread_depth = v[layout.tread_depth];
+    let handrail_offset = v[layout.handrail_offset];
+    let first_step_offset = v[layout.first_step_offset];
+    let lines = v[layout.lines];
+    let width = v[layout.width];
+    let handrail_band = v[layout.handrail_band];
+    if lines < 2.0 || lines > MAX_ELEMENT_COUNT || lines != lines.floor() {
+        return None;
+    }
+    let dims_ok = finite_pos(width)
+        && finite_pos(tread_depth)
+        && finite_pos(handrail_offset)
+        && finite_pos(riser)
+        && finite_nonneg(first_step_offset)
+        && finite_nonneg(handrail_band)
+        && handrail_offset < width * 0.5
+        && handrail_band < handrail_offset;
+    dims_ok.then_some(TchStairGeometry {
+        position: pos[0],
+        riser,
+        tread_depth,
+        handrail_offset,
+        first_step_offset,
+        tread_line_count: lines as i64,
+        width,
+        handrail_band,
+    })
+}
+
+pub fn read_tch_rect_stair(payload: &[u8], stream_offset: i64) -> Option<TchStairGeometry> {
+    read_stair_geometry(payload, stream_offset, RECT_STAIR_LAYOUT)
+}
+
+pub fn read_tch_parallel_stair(payload: &[u8], stream_offset: i64) -> Option<TchStairGeometry> {
+    read_stair_geometry(payload, stream_offset, PARALLEL_STAIR_LAYOUT)
+}
+
+pub fn read_tch_mount_roof(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchMountRoof> {
+    if stream_offset < 0 || payload_start < 0 {
+        return None;
+    }
+    let mut r = TchBitReader::new(payload, stream_offset);
+    for _ in 0..MOUNTROOF_SKIPPED_STRINGS {
+        if !skip_string(&mut r) {
+            return None;
+        }
+    }
+    let position = read_inline_position(payload, payload_start + MOUNTROOF_POSITION_OFFSET)?;
+    let angle = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let axial_length = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let span = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let step = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let edge_distance = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let stored_length = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let height = read_streamed_double(&mut r, OBJECT_XOR)?;
+    let wall_height = read_streamed_double(&mut r, OBJECT_XOR)?;
+    if !finite_nonneg(axial_length)
+        || !finite_pos(span)
+        || !finite_nonneg(step)
+        || !finite_nonneg(edge_distance)
+        || !finite_nonneg(stored_length)
+        || !finite_pos(height)
+        || !finite_nonneg(wall_height)
+    {
+        return None;
+    }
+    Some(TchMountRoof {
+        position,
+        angle,
+        axial_length,
+        span,
+        step,
+        edge_distance,
+        stored_length,
+        height,
+        wall_height,
+    })
+}
+
+fn index_number(entries: &[IndexEntry], i: usize) -> Option<f64> {
+    match entries.get(i) {
+        Some(IndexEntry::Number(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn index_text(entries: &[IndexEntry], i: usize) -> Option<String> {
+    match entries.get(i) {
+        Some(IndexEntry::Text(t)) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+pub fn read_tch_drawing_index(payload: &[u8], stream_offset: i64) -> Option<TchDrawingIndex> {
+    let bits = payload.len() as i64 * 8;
+    let offset = stream_offset - DRAWINGINDEX_CENTER_BITS;
+    if stream_offset < 0 || offset <= 0 || stream_offset >= bits {
+        return None;
+    }
+    let center = read_inline_raw_position(payload, offset)?;
+    let mut head = TchBitReader::new(payload, stream_offset);
+    if !skip_string(&mut head) {
+        return None;
+    }
+    let scale = read_streamed_double(&mut head, OBJECT_XOR)?;
+    let rotation = read_streamed_double(&mut head, OBJECT_XOR)?;
+    if !finite_pos(scale) || !rotation.is_finite() {
+        return None;
+    }
+    let mut r = skip_property_block(payload, stream_offset, 0)?;
+    let mut entries = Vec::with_capacity(DRAWINGINDEX_ENTRIES);
+    for _ in 0..DRAWINGINDEX_ENTRIES {
+        let entry = r.read_utf16_string_strict()?;
+        if is_ciphertext(&entry) {
+            let value = decode_cipher(&entry, OBJECT_XOR)
+                .and_then(|t| t.trim().parse::<f64>().ok())?;
+            entries.push(IndexEntry::Number(value));
+        } else {
+            entries.push(IndexEntry::Text(entry));
+        }
+    }
+    let radius = index_number(&entries, 5)? * scale;
+    let x_distance = index_number(&entries, 11)? * scale;
+    let text_height = index_number(&entries, 10)? * scale;
+    if !finite_pos(radius) || !x_distance.is_finite() || !finite_nonneg(text_height) {
+        return None;
+    }
+    let across = [
+        center[0] + x_distance * rotation.cos(),
+        center[1] + x_distance * rotation.sin(),
+    ];
+    let dir2 = rotation + std::f64::consts::FRAC_PI_2;
+    let scale_text_point = [
+        across[0] - radius * dir2.cos(),
+        across[1] - radius * dir2.sin(),
+    ];
+    Some(TchDrawingIndex {
+        center,
+        scale,
+        rotation,
+        radius,
+        index_label: index_text(&entries, 7),
+        drawing_label: index_text(&entries, 8),
+        scale_text: index_text(&entries, 9),
+        scale_text_point,
+        text_height,
+    })
+}
+
+/// Recover the bit offset immediately following DWG common entity data using
+/// `acadrust`'s own record reader. Returns `None` if record framing fails or
+/// the resulting offset falls outside the record bounds.
+pub fn common_payload_start(
+    raw: &[u8],
+    handle_bits: i64,
+    version: acadrust::types::DxfVersion,
+) -> Option<i64> {
+    use acadrust::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+    let objects = DwgObjectReader::new(Vec::new(), version, Default::default()).ok()?;
+    let (type_code, mut reader) = objects.read_raw_record(raw, handle_bits).ok()?;
+    let _common = objects.read_common_entity_data(&mut reader, type_code);
+    let pos = reader.main().position_in_bits();
+    let total_bits = raw.len() as i64 * 8;
+    (pos > 0 && pos < total_bits).then_some(pos)
+}
+
+fn empty_decoded(
+    dxf_name: &str,
+    kind: TarchEntityKind,
+    decoded_from: &'static str,
+) -> TarchDecodedEntity {
+    TarchDecodedEntity {
+        handle: String::new(),
+        dxf_class: dxf_name.to_string(),
+        kind,
+        layer: String::new(),
+        has_proxy_graphics: false,
+        decoded_from,
+        experimental_heuristic: false,
+        start: None,
+        end: None,
+        center: None,
+        width: None,
+        height: None,
+        thickness: None,
+        rotation_deg: None,
+        label: None,
+        properties: BTreeMap::new(),
+        text_items: Vec::new(),
+        points: Vec::new(),
+        direction_rad: None,
+        dimline_offset: None,
+        measurements: Vec::new(),
+        measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        dimension_run_unavailable_reason: None,
+    }
+}
+
+/// Decode a supported T20 trailing-stream entity using a verified `payload_start`.
+/// `TCH_DIMENSION2` is intentionally left to `tarch::dimension2_stream_entity`,
+/// which preserves typed failure diagnostics and object-scale provenance.
+pub fn decode_entity(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: Option<i64>,
+) -> Option<TarchDecodedEntity> {
+    let ps = payload_start?;
+    let bits = raw.len() as i64 * 8;
+    let (stream_start, _) = find_string_stream(raw, bits)?;
+    let name = dxf_name.to_ascii_uppercase();
+    match name.as_str() {
+        "TCH_WALL" => {
+            let wall = read_tch_wall(raw, stream_start, ps)?;
+            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Wall, "tch_acadsharp_wall");
+            dec.start = Some([wall.start[0], wall.start[1]]);
+            dec.end = Some([wall.end[0], wall.end[1]]);
+            dec.center = Some([
+                (wall.start[0] + wall.end[0]) * 0.5,
+                (wall.start[1] + wall.end[1]) * 0.5,
+            ]);
+            dec.thickness = Some(wall.left + wall.right);
+            dec.height = Some(wall.height);
+            dec.points = tch_wall_outline(&wall);
+            dec.properties = read_stream_properties(raw, stream_start);
+            Some(dec)
+        }
+        "TCH_OPENING" => {
+            let op = read_tch_opening(raw, stream_start, ps)?;
+            let mut dec =
+                empty_decoded(dxf_name, TarchEntityKind::Opening, "tch_acadsharp_opening");
+            dec.center = Some([op.position[0], op.position[1]]);
+            dec.width = Some(op.width);
+            dec.height = Some(op.height);
+            dec.thickness = Some(2.0 * op.half_thickness);
+            dec.label = op.usage;
+            dec.properties = read_stream_properties(raw, stream_start);
+            Some(dec)
+        }
+        "TCH_ELEVATION" => {
+            let el = read_tch_elevation(raw, stream_start, ps)?;
+            let mut dec =
+                empty_decoded(dxf_name, TarchEntityKind::Elevation, "tch_acadsharp_elevation");
+            dec.center = Some([el.position[0], el.position[1]]);
+            dec.label = el.level;
+            dec.properties = read_stream_properties(raw, stream_start);
+            Some(dec)
+        }
+        "TCH_TEXT" | "TCH_MTEXT" | "TCH_DRAWINGNAME" => {
+            let t = read_tch_text(raw, stream_start, ps)?;
+            if t.value.is_none() && t.insertion_point.is_none() {
+                return None;
+            }
+            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
+            dec.center = t.insertion_point;
+            dec.label = t.value;
+            dec.height = t.height;
+            Some(dec)
+        }
+        "TCH_RADIUSDIM" => {
+            let rd = read_tch_radius_dim(raw, stream_start, ps)?;
+            let mut dec =
+                empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_acadsharp_radiusdim");
+            dec.center = Some([rd.center[0], rd.center[1]]);
+            dec.start = Some([rd.center[0], rd.center[1]]);
+            dec.end = Some([rd.circle_point[0], rd.circle_point[1]]);
+            dec.width = Some(rd.radius);
+            dec.height = Some(rd.leader_length);
+            Some(dec)
+        }
+        "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR" => {
+            let st = if name == "TCH_RECTSTAIR" {
+                read_tch_rect_stair(raw, stream_start)?
+            } else {
+                read_tch_parallel_stair(raw, stream_start)?
+            };
+            let source = if name == "TCH_RECTSTAIR" {
+                "tch_acadsharp_rectstair"
+            } else {
+                "tch_acadsharp_parallelstair"
+            };
+            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, source);
+            dec.start = Some([st.position[0], st.position[1]]);
+            dec.center = Some([st.position[0], st.position[1]]);
+            dec.width = Some(st.width);
+            dec.height = Some(st.riser);
+            Some(dec)
+        }
+        "TCH_MOUNTROOF" => {
+            let roof = read_tch_mount_roof(raw, stream_start, ps)?;
+            let mut dec =
+                empty_decoded(dxf_name, TarchEntityKind::Other, "tch_acadsharp_mountroof");
+            dec.start = Some([roof.position[0], roof.position[1]]);
+            dec.center = Some([roof.position[0], roof.position[1]]);
+            dec.width = Some(roof.span);
+            dec.height = Some(roof.height);
+            dec.thickness = Some(roof.wall_height);
+            Some(dec)
+        }
+        "TCH_DRAWINGINDEX" => {
+            let di = read_tch_drawing_index(raw, stream_start)?;
+            let mut dec =
+                empty_decoded(dxf_name, TarchEntityKind::Other, "tch_acadsharp_drawingindex");
+            dec.start = Some([di.center[0], di.center[1]]);
+            dec.center = Some([di.center[0], di.center[1]]);
+            dec.width = Some(di.radius);
+            dec.height = Some(di.text_height);
+            dec.label = di.scale_text;
+            dec.properties.insert("index_label".to_string(), di.index_label);
+            dec.properties
+                .insert("drawing_label".to_string(), di.drawing_label);
+            Some(dec)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    // Fixtures below are derived from MIT-licensed DomCR/ACadSharp PR #1310
+    // (`src/ACadSharp.Tests/IO/Tangent/TchObjectTests.cs`).
+    const WALL_B64: &str = r#"ChGQOQOQUAAAAAAAAWUBBQAAAAAAABZQEIQhCEDkIQMAAEAAEVQMAAEAAAwRCSC4AP/XtxAjkZsiqwNPhQAkguAD/17cQISLnXOR7X50BJnsARgA4AEYAMABGADEAMgBGAC0AOQAzADgAOQAtADQAOQBGAEMALQA4ADMANQBEAC0AOABDADgANgBDADYARQBFAEUARQBEAEIAfQBLOEA5gDhAOYA4QDoAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA6gDhAOUA4QDnAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQbgAPcA4QDkAOEA4wBBuEA6ADhAOoA4QDqAEG4QDjAOEA5ADgAPgARhUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBCAEUARwBJAE4AXwBBVQAMgAwAGIAMgBBVQAMgAwAGIAMwBBlQAMgAwAGQAMQAyAEFVAAyADAAZAA3AEFVAAyADAAcwAxAECQQCnfkGVAAyADAAcwAxADQAQEWeEFVAAyADAAcwA0AEDbmYakBZ4QVUADIAMABzADgAQVUADIAMABzADkAQPdTyluQlxBlQAMgAwAHUAMQAxAEGVAAyADAAdQAxADYAQVUADIAMAB1ADYARZUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBFAE4ARABfAEmewBCADAANwAxADMARQA2AEIALQBBAEYARgA2AC0ANAA4ADcAMQAtAEEAMgA3ADMALQA3ADgAOQA2ADgAMwA0AEQANgA2ADcANgB9AEG4QDqAOEA5QDhAOQASjhAOUA4QDlAOEA6ADgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4AD4AOEA5QDhAOQASzhAOYA4QDmAOAA+ADhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASzhAOkA4QDmAOEA5ADhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAS7hAOgA4QDkAOEA6gDhAOUA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDqAOEA5QDhAOcAQbhAOgA4QDjAOEA6QBCOEA6ADhAOkA4AD4AOEA5QBBuEA4wDhAOUA4QDpAEq4QDmAOAA9wDhAOYA4QDlAOAA6QDhAOUA4AD3AOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5gDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5gDgAPgASjhAOYA4QDlAOAA9wDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDmAOEA5QDgAPgA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA5QDhAOUA4QDoAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOoA4QDlAOEA6QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDmAOEA5QDhAOgAQbhAOgA4QDlAOEA5ACSjgAPcA4QDlAOEA5gDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDlAOEA5QDhAOcAyjGpATOpAVkhAZ2gIQHWIQHWICAhAa6hAcuoKCkBRykBNqAgICB0A=="#;
+    const OPENING_B64: &str = r#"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"#;
+    const ELEVATION_B64: &str = r#"ChFAUGQEEEQURmHQlgt1YwECEUOXj+z/kQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASZ7ADgAMAA2ADAARAAyADgAMgAtADMARABGADIALQA0ADkARQBEAC0AOABCADAAMQAtAEQAQwA0ADEAOAA0AEUAMQBEADMAMQA3AH0ASzgAPgA4QDmAOEA5wDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOkA4QDlAOAA9wDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDoAOEA5QDhAOkAQcHaNia6GzKkShX81OnT0YVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8AQgBFAEcASQBOAF8ARZUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBFAE4ARABfAEmewBCADAANwAxADMARQA2AEIALQBBAEYARgA2AC0ANAA4ADcAMQAtAEEAMgA3ADMALQA3ADgAOQA2ADgAMwA0AEQANgA2ADcANgB9AEG4QDjAOEA5QDhAOkASjhAOMA4QDkAOEA5QDgAOkA4QDqAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDkAOEA5QDhAOgA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5gDhAOgA4AD3AEG4AD4AOEA5QDhAOUAQgyADIALgA2ADYANgA2ADkASrhAOQA4QDmAOEA5ADhAOMA4ADpAOEA6QDgAPcA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA6QBMOEA6gDgAOwA4QDmAOEA5gDhAOUA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEK4AD3AOEA5gDgAPcA4QDnAOEA6ACQbhAOQA4QDlAOEA4wCmG6kBQikBWCkBQnyQ=="#;
+    const TEXT_B64: &str = r#"ChGQVQWQOQOBBEwC9uR0z13ECPgOLDkLIeNASZ7AEYAOABGADAARgAxADIARgAtADkAMwA4ADkALQA0ADkARgBDAC0AOAAzADUARAAtADgAQwA4ADYAQwA2AEUARQBFAEUARABCAH0ASzhAOgA4QDmAOEA5wDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOkA4QDlAOAA+ADgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDmAOEA5QDhAOQARhUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBCAEUARwBJAE4AXwBBVQAMgAwAGQAMQBBVQAMgAwAGQAMgBBVQAMgAwAGQAMwBBVQAMgAwAGQANABFlQARABCAFgARABBAFQAQQBNAEEAUABfAEIATABPAEMASwBfAEUATgBEAF8ASZ7AEIAMAA3ADEAMwBFADYAQgAtAEEARgBGADYALQA0ADgANwAxAC0AQQAyADcAMwAtADcAOAA5ADYAOAAzADQARAA2ADYANwA2AH0AQbhAOUA4QDlAOEA5gBFFcAYQBsAGwAIAAmACAAVwBpAG4AZABvAHcAIAAmACAARABvAG8AcgBKOEA6ADhAOQA4QDmAOAA6QDhAOoA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOYA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDpAOEA6ADhAOYAQbhAOMA4QDlAOEA4wCKFqkBRSiIoCB/f"#;
+    const RADIUSDIM_B64: &str = r#"ChGAhEFqaDAvDb00CMxKlgfVSulA3tTE14Ht00AtJRLy6lbqQEmewBGADgARgAwAEYAMQAyAEYALQA5ADMAOAA5AC0ANAA5AEYAQwAtADgAMwA1AEQALQA4AEMAOAA2AEMANgBFAEUARQBFAEQAQgB9AEs4AD4AOEA5gDhAOQA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDpAOEA5QDhAOcA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5wDhAOUA4QDoAEYVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8AQgBFAEcASQBOAF8ARZUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBFAE4ARABfAEmewBCADAANwAxADMARQA2AEIALQBBAEYARgA2AC0ANAA4ADcAMQAtAEEAMgA3ADMALQA3ADgAOQA2ADgAMwA0AEQANgA2ADcANgB9AEG4QDpAOEA5QDgAPcAQbhAOkA4QDlAOEA6gBLOAA9wDgAOwA4QDqAOEA4wDhAOcA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QAkEakBQakB2/6g=="#;
+    const DIMENSION_B64: &str = r#"ChGQUQDIiGcFBiMACEQkguAD/0XcQIqI/r/2H34kBJnsAMgBFADAAMABDADIARgA4AC0ARgA2ADUANAAtADQAOQAyADgALQBBAEYAMwBEAC0AMABFAEUANgA0ADUANQA1ADgANAAyADMAfQBLOEA6QDhAOYA4QDmAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA5wDhAOUA4QDmAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQbhAOYA4QDlAOAA9wBGFQARABCAFgARABBAFQAQQBNAEEAUABfAEIATABPAEMASwBfAEIARQBHAEkATgBfAEXVAAyADAAVgA5AF8AZABSAGUAYQBsAEQAaQBzAHQAMgBEAGkAbQBMAGkAbgBlAEWVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8ARQBOAEQAXwBJnsAQgAwADcAMQAzAEUANgBCAC0AQQBGAEYANgAtADQAOAA3ADEALQBBADIANwAzAC0ANwA4ADkANgA4ADMANABEADYANgA3ADYAfQBBuEA6gDhAOUA4QDjAEo4AD3AOEA5wDhAOoA4ADpAOEA4wDgAPcA4QDkAOEA5gDgAPcA4QDqAOEA5ADhAOUA4QDoAOEA5gDhAOgA4AD4AOEA6gDgAPcA4QDnAOEA4wBKuEA4wDgAOwA4QDpAOEA6ADgAOkA4QDoAOEA5wDhAOMA4QDmAOAA+ADhAOMA4AD3AOEA5wDhAOMA4QDmAOAA+ADhAOgA4QDpAOAA9wDhAOUA4QDkAEG4QDjAOEA6gDhAOkAS7hAOMA4QDmAOEA5ADhAOYA4QDnAOEA5ADgAOkA4QDjAOEA6gDhAOYA4QDoAOEA5QDhAOgA4QDmAOEA5ADgAPcA4QDkAOEA5gDgAPgA4QDlAOEA5ADhAOkA4QDmAEu4QDlAOEA5gDhAOMA4QDjAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuEA6QDhAOQA4QDlAOEA5gDhAOQA4QDnAOAA6QDhAOMA4QDqAOEA5wDhAOQA4QDoAOEA6QDhAOUA4QDpAOEA6QDhAOoA4QDoAOEA5wDhAOcA4QDqAOAA+ADgAPcASzhAOcA4AD3AOEA6QDhAOYA4QDnAOAA6QDhAOYA4QDmAOEA6QDhAOgA4QDpAOEA5wDhAOUA4QDoAOEA6QDgAPcA4AD4AOEA6ADgAPgA4AD4AOEA5ADgAPcAS7gAPgA4QDkAOEA6gDhAOcA4QDnAOEA5wDgAOkA4QDjAOEA6gDgAPgA4QDjAOEA6QDhAOQA4QDkAOEA5wDhAOYA4QDmAOEA5gDhAOQA4QDpAOEA6ADhAOcA4QDnAEG4QDmAOEA5QDhAOYA5COpAUGpAcxy"#;
+    const RECTSTAIR_B64: &str = r#"ChFAUHAkAAMMDEQcRObK2JiQ59xAjAYfPrhXnwQEmewA4ADAANgAwAEQAMgA4ADIALQAzAEQARgAyAC0ANAA5AEUARAAtADgAQgAwADEALQBEAEMANAAxADgANABFADEARAAzADEANwB9AEs4QDpAOEA5gDhAOoA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDoAOEA5QDhAOYA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA6QDhAOYA4AD3AEG4QDmAOEA6gDgAPgAQZrWEVRH3dpX5yYcoJGFQARABCAFgARABBAFQAQQBNAEEAUABfAEIATABPAEMASwBfAEIARQBHAEkATgBfAEWVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8ARQBOAEQAXwBJnsAQgAwADcAMQAzAEUANgBCAC0AQQBGAEYANgAtADQAOAA3ADEALQBBADIANwAzAC0ANwA4ADkANgA4ADMANABEADYANgA3ADYAfQBBuEA6ADhAOUA4QDpAEo4QDpAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLOEA6ADhAOYA4QDpAOEA6gDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLOEA5wDhAOMA4QDmAOEA6ADhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuAA9wDhAOYA4QDnAOEA4wDhAOQA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAS7hAOYA4QDmAOEA5wDhAOMA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEI4QDpAOEA5gDhAOUA4QDlAEI4QDqAOEA5gDhAOQA4QDlAEu4QDjAOEA4wDhAOcA4QDqAOEA5wDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLOEA6ADgAPgA4QDmAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA6QDhAOYA4QDoAEG4QDmAOEA5QDhAOUAQbhAOkA4QDjAOEA5ABKuEA5wDhAOcA4QDqAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDjAOEA5QDhAOcA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBEOEA6gDhAOQA4QDpAOAA+ADhAOkA4QDoAOEA6gDhAOgASzhAOMA4QDjAOEA5gDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASzhAOUA4QDmAOEA5QDhAOMA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASzhAOcA4QDmAOEA6gDhAOMA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASzhAOYA4QDpAOEA6gDhAOgA4QDoAOAA6QDhAOgA4QDkAOAA9wDhAOcA4QDqAOAA9wDhAOUA4QDjAOEA5wDgAPcA4QDoAOEA6ADgAPcA4QDjAOAA9wDgAPgASzhAOcA4AD3AOEA6gDhAOgA4QDjAOAA6QDhAOMA4QDnAOEA5gDhAOQA4QDpAOEA5gDgAPgA4QDoAOEA5ADhAOYA4QDjAOEA4wDhAOYA4QDoAOEA5gDhAOYAQbhAOUA4QDlAOEA5wBKuEA4wDhAOcA4QDpAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEq4QDoAOEA5wDhAOkA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASzhAOkA4QDnAOAA9wDhAOgA4QDqAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOYA4QDlAOAA+ADgAOkA4QDqAOEA4wDhAOQA4QDqAOAA+ADgAPcA4QDoAOEA6ADhAOoA4QDqAOAA+ADgAPcA4QDjAOAA+ADgAPcA4AD3AEo4AD4AOEA5ADhAOMA4ADpAOEA6gDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuEA6ADhAOYA4QDnAOEA4wDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAS7gAPgA4QDmAOAA9wDhAOMA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEu4QDmAOEA5gDgAPcA4QDjAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuEA6QDhAOYA4QDjAOEA4wDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQbhAOkA4AD4AOEA5ACaUqkBOCApATqoKCkBOikBRSkBWCkBRH6"#;
+    const PARALLELSTAIR_B64: &str = r#"ChGQOAxEBETG+f668tXhQIyEFd24xF8kBJnsAOAAwADYAMABEADIAOAAyAC0AMwBEAEYAMgAtADQAOQBFAEQALQA4AEIAMAAxAC0ARABDADQAMQA4ADQARQAxAEQAMwAxADcAfQBLOEA6gDhAOYA4AD4AOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA4wDhAOUA4AD4AOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQbgAPgA4QDmAOEA6gBBuEA5ADhAOoA4QDpAEYVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8AQgBFAEcASQBOAF8AQVUADIAMABkADEARZUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBFAE4ARABfAEmewBCADAANwAxADMARQA2AEIALQBBAEYARgA2AC0ANAA4ADcAMQAtAEEAMgA3ADMALQA3ADgAOQA2ADgAMwA0AEQANgA2ADcANgB9AEG4QDpAOEA5QDhAOMASjhAOQA4QDlAOAA9wDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEs4QDqAOEA5gDhAOQA4QDqAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEs4QDkAOEA4wDgAPcA4QDoAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEu4QDpAOEA5gDhAOgA4QDjAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuAA9wDhAOMA4AD3AOEA6QDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAS7hAOMA4QDmAOEA5gDhAOMA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEu4QDjAOEA5gDgAPgA4QDjAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuEA5ADhAOYA4AD4AOEA4wDhAOUA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQjhAOcA4QDmAOEA5QDhAOUAQjgAPcA4QDmAOEA6gDhAOUAS7hAOUA4QDqAOAA9wDhAOUA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEs4QDqAOAA+ADhAOUA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDmAOEA5gDhAOoAQbgAPcA4QDlAOEA5QBBuEA6QDhAOUA4QDkAEq4QDmAOEA5wDhAOgA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASjhAOYA4QDlAOEA5ADgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEq4AD4AOEA5wDgAPcA4QDlAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUASrhAOkA4QDnAOEA6gDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5gDhAOoA4QDoAEo4QDkAOEA5QDgAPgA4ADpAOEA6gDhAOMA4QDkAOEA6gDgAPgA4AD3AOEA6ADhAOgA4QDqAOEA6gDgAPgA4AD3AOEA4wDgAPgA4AD3AOAA9wBKOEA6ADhAOQA4QDlAOAA6QDhAOoA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUARDhAOoA4QDjAOEA4wDhAOcA4QDkAOEA6ADhAOUA4QDmAEs4QDoAOEA4wDhAOoA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEs4AD4AOEA5gDhAOkA4QDjAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEs4QDkAOEA5gDhAOQA4QDjAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEG4QDjAOEA5QDhAOgAQkepATggKQE6qCgpATopAUUpAVgpAUR2A=="#;
+    const MOUNTROOF_B64: &str = r#"ChGAxECAxERLLGn5rBGuJAjs7mtJ8hn4QEmewAyAEUAMAAwAEMAMgBGADgALQBGADYANQA0AC0ANAA5ADIAOAAtAEEARgAzAEQALQAwAEUARQA2ADQANQA1ADUAOAA0ADIAMwB9AEs4QDmAOEA5gDhAOQA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDoAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5QDhAOYA4QDlAEG4QDlAOEA6gDhAOoARhUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBCAEUARwBJAE4AXwBFlQARABCAFgARABBAFQAQQBNAEEAUABfAEIATABPAEMASwBfAEUATgBEAF8ASZ7AEIAMAA3ADEAMwBFADYAQgAtAEEARgBGADYALQA0ADgANwAxAC0AQQAyADcAMwAtADcAOAA5ADYAOAAzADQARAA2ADYANwA2AH0AQbhAOMA4QDlAOEA5wBLOEA6QDhAOYA4QDnAOEA5ADhAOQA4ADsAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ABKOEA4wDhAOQA4QDlAOAA7ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQASjhAOgA4QDkAOAA9QDgAOwA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAOEA5ADhAOQA4QDkAEG4AD1AOEA5ADhAOMAQbhAOUA4QDkAOAA9gBBuEA5wDhAOQA4QDnAEo4QDoAOEA5QDhAOkA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBLuAA9wDhAOgA4AD3AOEA4wDhAOgA4QDlAOAA6QDhAOoA4QDjAOEA6QDhAOoA4QDnAOAA+ADhAOMA4QDqAOEA4wDgAPgA4QDoAOEA5gDhAOoA4QDqAOAA+ADgAPcAS7hAOYA4QDkAOEA6gDhAOMA4QDlAOAA+ADgAOkA4QDoAOEA6ADhAOQA4QDmAOAA+ADhAOoA4AD4AOEA5gDhAOQA4QDlAOAA+ADhAOUA4QDnAOEA5QDhAOQA4QDpAEo4AD4AOEA5gDhAOUA4ADpAOEA5QDgAPcA4QDlAOAA+ADhAOgA4AD4AOEA5gDhAOUA4QDqAOEA5wDhAOoA4QDjAOEA5ADhAOQA4QDmAOAA+ABLOEA6gDhAOcA4QDjAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA5gDhAOUA4QDpAOAA6QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAS7hAOQA4QDkAOEA6QDhAOUA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEu4QDmAOEA5gDhAOcA4QDmAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA4wDhAOUA4QDkAPAtqQE3ICgoKChI"#;
+    const DRAWINGINDEX_B64: &str = r#"ChFAXIAAAAAAAABzAQORVA5CEFAAAAAAAACRAQUAAAAAAAAIkBBQAAAAAAAAcwEDQFA5A4EEQMRFPT7DLFl2kAAudgrRQ70QEmewBGADgARgAwAEYAMQAyAEYALQA5ADMAOAA5AC0ANAA5AEYAQwAtADgAMwA1AEQALQA4AEMAOAA2AEMANgBFAEUARQBFAEQAQgB9AEs4QDlAOEA5gDhAOQA4QDlAOEA5QDgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDoAOEA5QDgAPgA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5wDhAOUA4AD4AEFWQC5ZRFU3Y27eUYVABEAEIAWABEAEEAVABBAE0AQQBQAF8AQgBMAE8AQwBLAF8AQgBFAEcASQBOAF8AQVUADIAMABkADEAQVUADIAMABkADIAQZUADIAMABkADIANwBBVQAMgAwAGQAMwBBP5WDVSTj2VRQVUADIAMABkADQAQVUADIAMABkADUAQVUADIAMABkADYAQVUADIAMABkADcAQVUADIAMABkADgAQVUADIAMABkADkARZUAEQAQgBYAEQAQQBUAEEATQBBAFAAXwBCAEwATwBDAEsAXwBFAE4ARABfAEmewBCADAANwAxADMARQA2AEIALQBBAEYARgA2AC0ANAA4ADcAMQAtAEEAMgA3ADMALQA3ADgAOQA2ADgAMwA0AEQANgA2ADcANgB9AEG4QDnAOEA5QDhAOcASjhAOgA4QDkAOAA+ADgAOkA4QDqAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDkAOEA5QDhAOUA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA6gDhAOgA4QDpAEo4AD4AOEA6ADhAOgA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBKOEA5ADhAOUA4AD4AOAA6QDhAOoA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUAQExAJBDEAOgAyADAASjhAOUA4QDkAOAA9wDgAOkA4QDqAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4AD3AOAA+ADhAOQA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QBBuEA5gDhAOYA4QDoAEG4QDoAOEA4wDhAOkASjgAPcA4QDlAOAA+ADgAOkA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAEo4QDnAOEA5wDgAPgA4ADpAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QDhAOUA4QDlAOEA5QAcKKkBQykBWCkB0ikBQykBWHJ"#;
+
+    fn decode_b64(s: &str) -> (Vec<u8>, i64) {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .expect("base64");
+        let (stream_start, _) =
+            find_string_stream(&bytes, bytes.len() as i64 * 8).expect("stream");
+        (bytes, stream_start)
+    }
+
+    #[test]
+    fn acadsharp_t20_wall_opening_elevation_and_text_decode() {
+        let (raw, s) = decode_b64(WALL_B64);
+        let w = read_tch_wall(&raw, s, 0).expect("wall");
+        assert!((w.start[0] - 36510.020847512205).abs() < 1e-6);
+        assert!((w.end[0] - 48824.944560872915).abs() < 1e-6);
+        assert!((w.left - 100.0).abs() < 1e-9);
+        assert!((w.height - 3000.0).abs() < 1e-9);
+
+        let (raw, s) = decode_b64(OPENING_B64);
+        let op = read_tch_opening(&raw, s, 0).expect("opening");
+        assert!((op.position[0] - 44758.68532267988).abs() < 1e-6);
+        assert!((op.width - 800.0).abs() < 1e-6);
+        assert!((op.height - 2100.0).abs() < 1e-6);
+        assert_eq!(op.usage.as_deref(), Some("普通门"));
+
+        let (raw, s) = decode_b64(ELEVATION_B64);
+        let el = read_tch_elevation(&raw, s, 0).expect("elevation");
+        assert!((el.position[0] - 41471.871569).abs() < 1e-3);
+        assert_eq!(el.level.as_deref(), Some("22.66669"));
+
+        let (raw, s) = decode_b64(TEXT_B64);
+        let t = read_tch_text(&raw, s, 0).expect("text");
+        assert!((t.insertion_point.expect("pt")[0] - 39176.3507).abs() < 1e-3);
+        assert_eq!(t.value.as_deref(), Some("Wall & Window & Door"));
+        assert!((t.height.expect("height") - 350.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn acadsharp_t20_dims_stairs_roof_and_index_decode() {
+        let (raw, s) = decode_b64(RADIUSDIM_B64);
+        let rd = read_tch_radius_dim(&raw, s, 0).expect("radius dim");
+        assert!((rd.radius - 2145.83603615261).abs() < 1e-3);
+        assert!((rd.leader_length - 2600.0).abs() < 1e-3);
+
+        let (raw, s) = decode_b64(DIMENSION_B64);
+        let d = read_tch_dimension2(&raw, s, 0).expect("dim2");
+        assert_eq!(d.segments.len(), 5);
+        assert!((d.segments[1] - 1200.0).abs() < 1e-6);
+
+        let (raw, s) = decode_b64(RECTSTAIR_B64);
+        let rs = read_tch_rect_stair(&raw, s).expect("rect stair");
+        assert_eq!(rs.tread_line_count, 10);
+        assert!((rs.width - 2560.0).abs() < 1e-6);
+
+        let (raw, s) = decode_b64(PARALLELSTAIR_B64);
+        let ps = read_tch_parallel_stair(&raw, s).expect("parallel stair");
+        assert_eq!(ps.tread_line_count, 10);
+        assert!((ps.width - 5000.0).abs() < 1e-6);
+
+        let (raw, s) = decode_b64(MOUNTROOF_B64);
+        let roof = read_tch_mount_roof(&raw, s, 0).expect("mount roof");
+        assert!((roof.span - 3209.7731959130906).abs() < 1e-3);
+        assert!((roof.height - 3000.0).abs() < 1e-6);
+
+        let (raw, s) = decode_b64(DRAWINGINDEX_B64);
+        let di = read_tch_drawing_index(&raw, s).expect("drawing index");
+        assert!((di.radius - 700.0).abs() < 1e-6);
+        assert_eq!(di.scale_text.as_deref(), Some("1:20"));
+    }
+
+    #[test]
+    fn negative_cases_reject_empty_truncated_and_invalid_inputs() {
+        assert!(read_tch_wall(&[], 0, 0).is_none());
+        assert!(read_tch_opening(&[0u8; 8], 4, 0).is_none());
+        assert!(read_tch_elevation(&[0xffu8; 16], 8, 0).is_none());
+        assert!(read_tch_text(&[0u8; 8], 0, 0).is_none());
+        assert!(read_tch_mount_roof(&[0u8; 8], 0, 0).is_none());
+        assert!(read_tch_drawing_index(&[0u8; 16], 8).is_none());
+        assert!(read_tch_rect_stair(&[0xffu8; 32], 128).is_none());
+        assert!(read_tch_parallel_stair(&[0xffu8; 32], 128).is_none());
+        assert!(decode_entity("TCH_WALL", &[0u8; 32], None).is_none());
+        assert!(decode_entity("TCH_DIMENSION2", &[0u8; 32], Some(0)).is_none());
+        assert!(common_payload_start(&[], 0, acadrust::types::DxfVersion::AC1027).is_none());
+        assert!(common_payload_start(&[0xffu8; 4], 8, acadrust::types::DxfVersion::AC1027).is_none());
+        let bad_wall = TchWall {
+            start: [0.0, 0.0, 0.0],
+            end: [0.0, 0.0, 0.0],
+            left: 100.0,
+            right: 100.0,
+            height: 3000.0,
+        };
+        assert!(tch_wall_outline(&bad_wall).is_empty());
+    }
+}

@@ -196,6 +196,26 @@ impl<'a> TchBitReader<'a> {
         }
         Some(String::from_utf16_lossy(&units))
     }
+
+    /// Strict variant of [`Self::read_utf16_string`] that returns `None` when
+    /// the declared length exceeds 4096 UTF-16 code units or is negative,
+    /// rather than substituting an empty string.
+    pub fn read_utf16_string_strict(&mut self) -> Option<String> {
+        let len = self.read_bit_short()?;
+        if len < 0 || len > 4096 {
+            return None;
+        }
+        if len == 0 {
+            return Some(String::new());
+        }
+        let mut units = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let lo = self.read_bits(8)? as u16;
+            let hi = self.read_bits(8)? as u16;
+            units.push(lo | (hi << 8));
+        }
+        Some(String::from_utf16_lossy(&units))
+    }
 }
 
 fn fills_stream(data: &[u8], start: i64, end: i64) -> bool {
