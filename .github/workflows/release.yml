@@ -327,6 +327,7 @@ jobs:
           mkdir unpacked
           tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
           test -s unpacked/examples/apartment.json
+          cmp scripts/eval/agent_ab/compiler.d.ts unpacked/scripts/eval/agent_ab/compiler.d.ts
           cargo metadata --locked --format-version 1 --manifest-path unpacked/rust/cadpeek_rs/Cargo.toml > /dev/null
       - uses: actions/upload-artifact@v7
         with:
