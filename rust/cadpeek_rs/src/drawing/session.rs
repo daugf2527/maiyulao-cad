@@ -838,7 +838,8 @@ impl NativeDrawingBuilder {
     pub(crate) fn push_chunk(&mut self, items: Vec<Value>) -> Result<usize, String> {
         let t0 = std::time::Instant::now();
         let chunk_len = items.len();
-        for raw in items {
+        for mut raw in items {
+            super::field_aliases::normalize(&mut raw);
             if let Some(ly) = raw
                 .as_object()
                 .and_then(|o| o.get("layer"))
@@ -1194,6 +1195,21 @@ mod tests {
         assert!((ext[1] - 0.0).abs() < 1e-6);
         assert!((ext[2] - 225.0).abs() < 1e-6);
         assert!((ext[3] - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn push_chunk_accepts_field_aliases() {
+        let mut opts = Map::new();
+        opts.insert("units".into(), json!("mm"));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        b.push_chunk(vec![
+            json!({"type": "line", "start": [0.0, 0.0], "end": [100.0, 50.0]}),
+            json!({"type": "dimension", "axis": "x", "start": [0.0, 0.0], "end": [240.0, 0.0], "offset": 20.0}),
+        ])
+        .unwrap();
+        // The line is written at once; the dimension is deferred and sets the default height.
+        assert_eq!((b.immediate_count, b.deferred.len()), (1, 1));
+        assert_eq!(infer_dimension_height(&b.deferred), 10.0);
     }
 
     #[test]

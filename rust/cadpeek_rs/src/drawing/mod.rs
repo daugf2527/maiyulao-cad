@@ -12,6 +12,7 @@ pub(crate) mod edit_lossy;
 mod entities;
 mod evidence;
 mod expected;
+mod field_aliases;
 mod layouts;
 mod parameters;
 mod path;

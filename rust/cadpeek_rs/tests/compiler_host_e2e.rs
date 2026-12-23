@@ -30,6 +30,34 @@ fn temp_ws() -> tempfile::TempDir {
     tmp
 }
 
+/// Entities read from a drawing can be added to another one without renaming their fields (#243).
+#[test]
+fn e2e_read_fields_can_be_drawn_again() {
+    let ws = temp_ws();
+    let script = r#"
+        const read = (path) => {
+            const doc = cad.open(path);
+            const line = doc.entities({ type: "LINE" })[0];
+            const text = doc.entities({ type: "TEXT" })[0];
+            return { start: line.start, end: line.end, text: text.text };
+        };
+        const a = new cad.Drawing({ units: "mm" });
+        a.line(10, 20, 120, 50);
+        a.text(10, 60, "NOTE", { height: 5 });
+        a.save("source.dxf");
+        const source = read("source.dxf");
+
+        const b = new cad.Drawing({ units: "mm" });
+        b.add({ type: "line", start: source.start, end: source.end });
+        b.add({ type: "text", at: [10, 60], text: source.text, height: 5 });
+        b.save("redrawn.dxf");
+        return { source: source, redrawn: read("redrawn.dxf") };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("redraw script");
+    assert_eq!(out["result"]["source"]["text"], "NOTE");
+    assert_eq!(out["result"]["redrawn"], out["result"]["source"]);
+}
+
 #[test]
 fn e2e_flange_polar_array_compile_and_verify() {
     let ws = temp_ws();
