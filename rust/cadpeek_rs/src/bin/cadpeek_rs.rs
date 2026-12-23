@@ -277,7 +277,7 @@ CRITICAL RULES FOR AI AGENTS:
   * Always check `needs_oda_fallback` in `inspect --json`: if true (3D ACIS solid or proprietary
     custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
   * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
-  * Set CADPEEK_SHX_DIR or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
+  * Set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR) or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
   * Run `maiyulao-cad schema` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
 
 #[derive(Parser)]
@@ -594,7 +594,7 @@ struct RenderArgs {
     /// Optional explicit TTF/TTC/OTF CJK font file path
     #[arg(long)]
     font: Option<String>,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
@@ -671,7 +671,7 @@ struct CropArgs {
     /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
     #[arg(long)]
     split_frames: bool,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
@@ -2014,16 +2014,18 @@ fn build_doctor_fonts_json() -> Value {
         }),
         None => Value::Null,
     };
+    // Unset keeps reporting the original variable name (doctor JSON compatibility).
+    let (env_var, env_value) = shx_env.map_or(("CADPEEK_SHX_DIR", None), |(name, v)| (name, Some(v)));
     serde_json::json!({
         "shx": {
-            "env_var": "CADPEEK_SHX_DIR",
-            "env_value": shx_env,
+            "env_var": env_var,
+            "env_value": env_value,
             "search_dirs": search_dirs,
             "shx_files_found": shx_found,
             "drawing_dir_note": "Some commands also look for .shx files in the drawing directory and its fonts/ and shx/ subdirectories; doctor does not list those per-drawing directories",
         },
         "ttf": ttf,
-        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set CADPEEK_SHX_DIR. For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
+        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR). For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
     })
 }
 
@@ -2049,7 +2051,8 @@ fn print_doctor_font_lines(obj: &Value) {
         })
         .collect();
     println!(
-        "SHX dirs    : CADPEEK_SHX_DIR={}; {}",
+        "SHX dirs    : {}={}; {}",
+        text(&shx["env_var"]),
         shx["env_value"].as_str().unwrap_or("(not set)"),
         dirs.join("; ")
     );

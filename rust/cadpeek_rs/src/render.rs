@@ -62,7 +62,7 @@ pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
 pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
-    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
 
 pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
     format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
@@ -1443,7 +1443,7 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     {
         return None;
     }
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
@@ -3896,7 +3896,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
 }
 
 /// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
-/// the drawing (same discovery as `inspect`/`query`), then `CADPEEK_SHX_DIR` and standard dirs.
+/// the drawing (same discovery as `inspect`/`query`), then the configured SHX directories and standard dirs.
 fn shx_registry_for_render(
     shx_dir: Option<&str>,
     path: &Path,

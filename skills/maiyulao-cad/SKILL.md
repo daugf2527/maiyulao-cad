@@ -158,7 +158,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 ## 6. Failure Handling & Exit Codes
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
 - **Structured errors**: inspect `error_code` (`FILE_NOT_FOUND`, `INVALID_BBOX`, `INVALID_ARGS`, `EMPTY_DRAWING`, `UNSUPPORTED_FORMAT`, `PARSE_ERROR`, `PREFLIGHT_ERROR`, `RUNTIME_ERROR`) and `hint`.
-- **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json`, inspect `fonts.shx.search_dirs` and `fonts.ttf`, then pass `--font <path>` or `--shx-dir <dir>` (or `CADPEEK_SHX_DIR`). No SHX/CJK fonts are bundled or downloaded.
+- **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json`, inspect `fonts.shx.search_dirs` and `fonts.ttf`, then pass `--font <path>` or `--shx-dir <dir>` (or `MAIYULAO_SHX_DIR`, alias `CADPEEK_SHX_DIR`). No SHX/CJK fonts are bundled or downloaded.
 
 ## 7. Quick Start Prompts & Recipes
 - **BOM 算量 & 净面积**: *"Inspect `floor_plan.dwg` via `cad_eval`, export block counts, and calculate closed-room net areas with `1.0mm` gap healing."*
