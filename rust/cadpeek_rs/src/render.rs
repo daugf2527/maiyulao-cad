@@ -231,6 +231,7 @@ pub(crate) fn clear_typeface_cache() {
         std::mem::take(&mut *g)
     };
     drop(dropped_fonts);
+    lock_font_misses(&FONTS_WITHOUT_CJK).clear();
 }
 
 pub fn clear_font_caches() {
@@ -596,23 +597,92 @@ impl FontSource {
         Some(buf)
     }
 
-    /// Whether the font parses and maps `ch` to a real glyph. The file is memory-mapped
-    /// so probing a whole font directory only pages in the table headers and `cmap`.
-    fn maps_char(&self, ch: char) -> bool {
+    /// Whether the font parses and maps `ch` to a real glyph; `Err` if it cannot be read.
+    ///
+    /// Reads the few tables this needs instead of mapping the file: a mapped font that is
+    /// truncated during the scan raises `SIGBUS`, which `catch_unwind` cannot stop.
+    fn probe_char(&self, ch: char) -> std::io::Result<bool> {
         if let Some(data) = self.embedded {
-            return Font::bytes_map_char_at(data, self.index, ch);
+            return Ok(Font::bytes_map_char_at(data, self.index, ch));
         }
-        let Ok(file) = fs::File::open(&self.path) else {
-            return false;
-        };
-        // SAFETY: read-only private mapping of an installed font, dropped before returning.
-        let mapped = unsafe { memmap2::Mmap::map(&file) };
-        mapped.is_ok_and(|data| Font::bytes_map_char_at(&data, self.index, ch))
+        Font::reader_maps_char_at(&mut fs::File::open(&self.path)?, self.index, ch)
+    }
+
+    fn maps_char(&self, ch: char) -> bool {
+        self.probe_char(ch).unwrap_or(false)
+    }
+
+    fn probe_cjk(&self) -> std::io::Result<bool> {
+        self.probe_char('中')
     }
 
     fn covers_cjk(&self) -> bool {
-        self.maps_char('中')
+        self.probe_cjk().unwrap_or(false)
     }
+}
+
+/// Metadata that changes when a font file is replaced, rewritten or made readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FontStamp {
+    fn read(path: &str) -> Option<Self> {
+        let m = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            size: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+type FontMisses = std::collections::BTreeMap<String, FontStamp>;
+
+/// Scanned font files known not to cover CJK, so that a machine without a Chinese font does
+/// not open and parse every installed font again each time a font is selected.
+static FONTS_WITHOUT_CJK: Mutex<FontMisses> = Mutex::new(FontMisses::new());
+
+fn lock_font_misses(misses: &Mutex<FontMisses>) -> std::sync::MutexGuard<'_, FontMisses> {
+    misses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// First of `scanned` for which `probe` finds CJK coverage, skipping the files in `misses`
+/// that have not changed since. A file that could not be read is probed again next time.
+fn first_cjk_font(
+    scanned: &[String],
+    misses: &Mutex<FontMisses>,
+    probe: impl Fn(&FontSource) -> std::io::Result<bool>,
+) -> Option<FontSource> {
+    // One full scan: five roots of at most 4096 entries each.
+    const MAX_MISSES: usize = 5 * 4096;
+    scanned.iter().find_map(|path| {
+        // Taken before probing: a file still being written then differs on the next call.
+        let stamp = FontStamp::read(path)?;
+        if lock_font_misses(misses).get(path) == Some(&stamp) {
+            return None;
+        }
+        let source = FontSource::file(path.clone())?;
+        match probe(&source) {
+            Ok(true) => return Some(source),
+            Ok(false) => {
+                let mut known = lock_font_misses(misses);
+                if known.len() >= MAX_MISSES {
+                    known.clear();
+                }
+                known.insert(path.clone(), stamp);
+            }
+            Err(_) => {}
+        }
+        None
+    })
 }
 
 pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, u32, String)> {
@@ -697,9 +767,7 @@ fn select_fallback_font_source(
     latin_paths: &[&str],
 ) -> Option<(FontSource, &'static str)> {
     let scanned = discover_fonts_in_dirs(roots);
-    if let Some(source) =
-        scanned.iter().cloned().filter_map(FontSource::file).find(FontSource::covers_cjk)
-    {
+    if let Some(source) = first_cjk_font(&scanned, &FONTS_WITHOUT_CJK, FontSource::probe_cjk) {
         return Some((source, "scanned"));
     }
     #[cfg(feature = "embedded-cjk-font")]
@@ -4612,6 +4680,129 @@ mod tests {
 
         let hinted = write_font(&roots[0].join("arphic/ukai.ttc"), &minimal_font('中'));
         assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
+    }
+
+    /// A TrueType collection holding `fonts` one after another.
+    fn font_collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"ttcf\0\x01\0\0".to_vec();
+        out.extend((fonts.len() as u32).to_be_bytes());
+        let mut base = (12 + 4 * fonts.len()) as u32;
+        for font in fonts {
+            out.extend(base.to_be_bytes());
+            base += font.len() as u32;
+        }
+        for font in fonts {
+            let base = out.len() as u32;
+            let mut font = font.clone();
+            let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+            for record in font[12..12 + 16 * tables].chunks_exact_mut(16) {
+                let offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(base + offset).to_be_bytes());
+            }
+            out.extend(font);
+        }
+        out
+    }
+
+    #[test]
+    fn reading_a_font_in_parts_answers_like_reading_it_whole() {
+        let single = minimal_font('中');
+        let collection = font_collection(&[minimal_font('A'), minimal_font('中')]);
+        let in_parts = |data: &[u8], index, ch| {
+            Font::reader_maps_char_at(&mut std::io::Cursor::new(data), index, ch).unwrap()
+        };
+        assert!(in_parts(&single, 0, '中') && !in_parts(&single, 0, 'A'));
+        assert!(in_parts(&collection, 1, '中') && !in_parts(&collection, 0, '中'));
+        // An index past the last face falls back to the first one.
+        assert!(in_parts(&single, 2, '中') && in_parts(&collection, 2, 'A'));
+
+        // Cut off at any byte, both ways agree and neither fails.
+        for font in [&single, &collection] {
+            for len in 0..=font.len() {
+                for (index, ch) in [(0, 'A'), (0, '中'), (1, '中'), (2, 'A')] {
+                    let data = &font[..len];
+                    let whole = Font::bytes_map_char_at(data, index, ch);
+                    assert_eq!(in_parts(data, index, ch), whole, "{len} bytes, {index}, {ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_font_that_shrinks_or_fails_while_it_is_read_is_not_fatal() {
+        use std::io::{Cursor, Error, Read, Result, Seek, SeekFrom};
+        /// Serves `reads` reads, then acts as a truncated file or as a failing disk.
+        struct Unstable {
+            data: Cursor<Vec<u8>>,
+            reads: usize,
+            failure: Option<std::io::ErrorKind>,
+        }
+        impl Read for Unstable {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if self.reads == 0 {
+                    return self.failure.map_or(Ok(0), |kind| Err(Error::from(kind)));
+                }
+                self.reads -= 1;
+                self.data.read(buf)
+            }
+        }
+        impl Seek for Unstable {
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                self.data.seek(pos)
+            }
+        }
+        let probe = |reads, failure| {
+            let mut font = Unstable { data: Cursor::new(minimal_font('中')), reads, failure };
+            Font::reader_maps_char_at(&mut font, 0, '中')
+        };
+        assert!(probe(usize::MAX, None).unwrap());
+        for reads in 0..4 {
+            assert!(!probe(reads, None).unwrap());
+            assert!(probe(reads, Some(std::io::ErrorKind::Other)).is_err());
+        }
+    }
+
+    #[test]
+    fn fonts_without_cjk_are_probed_once_until_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let latin = write_font(&dir.path().join("latin.ttf"), &minimal_font('A'));
+        let corrupt = write_font(&dir.path().join("corrupt.ttf"), b"not a font");
+        let misses = Mutex::new(FontMisses::new());
+        let probed = Mutex::new(Vec::new());
+        let find = |scanned: &[String]| {
+            let found = first_cjk_font(scanned, &misses, |source| {
+                probed.lock().unwrap().push(source.path.clone());
+                source.probe_cjk()
+            });
+            (found.map(|s| s.path), std::mem::take(&mut *probed.lock().unwrap()))
+        };
+
+        let mut scanned = vec![latin.clone(), corrupt.clone()];
+        assert_eq!(find(&scanned), (None, vec![latin.clone(), corrupt.clone()]));
+        assert_eq!(find(&scanned), (None, vec![]));
+
+        // Overwriting a known file in place does not touch its directory, and must count.
+        write_font(Path::new(&corrupt), &minimal_font('中'));
+        assert_eq!(find(&scanned), (Some(corrupt.clone()), vec![corrupt.clone()]));
+        write_font(Path::new(&corrupt), b"broken again");
+        assert_eq!(find(&scanned), (None, vec![corrupt]));
+
+        // A newly installed font is the only one that needs probing.
+        let added = write_font(&dir.path().join("added.ttf"), &minimal_font('中'));
+        scanned.push(added.clone());
+        assert_eq!(find(&scanned), (Some(added.clone()), vec![added]));
+    }
+
+    #[test]
+    fn a_font_that_could_not_be_read_is_probed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let font = write_font(&dir.path().join("font.ttf"), &minimal_font('中'));
+        let misses = Mutex::new(FontMisses::new());
+        let scanned = [font.clone()];
+        let failed = first_cjk_font(&scanned, &misses, |_| Err(std::io::ErrorKind::Other.into()));
+        assert!(failed.is_none());
+        let found = first_cjk_font(&scanned, &misses, FontSource::probe_cjk);
+        assert_eq!(found.map(|s| s.path), Some(font));
     }
 
     #[test]
