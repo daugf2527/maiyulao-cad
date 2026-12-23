@@ -153,6 +153,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 - Unified spatial filter: `--layout`, `--bbox xmin,ymin,xmax,ymax` (native negative coords), `--norm u0,v0,u1,v1` (`[0..1]` fractions), `--layer`, `--no-rotate`.
 - Trace a measurement via `source_ref` in `measure --source` or `render --source` (PNG path for highlighting).
 - Raster format override: `render -o view.jpg --format png` writes `view.png`; always read the reported `out_path`.
+- Split-frame PDF: run `render sheets.dwg -o ./out_pdfs --split-frames --format pdf --json`; check `items[].pdf_path` and `combined_pdf_path`. Without `--format pdf`, split frames default to JPEG.
 
 ## 6. Failure Handling & Exit Codes
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
