@@ -353,6 +353,41 @@ impl OpenDocHandle {
         )
     }
 
+    /// Fill the view chosen in `cad.open(path, opts)` into a method's own options. An option given
+    /// on the method call wins; `null` counts as not given. Of the path-based dispatchers only
+    /// `query` reads `include_hidden`.
+    fn with_open_defaults(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> serde_json::Map<String, Value> {
+        let mut merged = opts.cloned().unwrap_or_default();
+        merged.retain(|_, v| !v.is_null());
+        merged
+            .entry("layout")
+            .or_insert_with(|| Value::String(self.layout.clone()));
+        merged
+            .entry("no_rotate")
+            .or_insert(Value::Bool(!self.auto_rotate));
+        if !merged.contains_key("include_hidden_layers") {
+            merged
+                .entry("include_hidden")
+                .or_insert(Value::Bool(self.default_include_hidden));
+        }
+        merged
+    }
+
+    /// Run a path-based dispatcher on the view of this handle. The request scope makes a
+    /// multi-page PDF decode the page named by `layout` instead of the first one.
+    fn dispatch_in_view<T>(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+        dispatch: impl FnOnce(&serde_json::Map<String, Value>) -> T,
+    ) -> T {
+        let view = self.with_open_defaults(opts);
+        let layout = view.get("layout").and_then(Value::as_str).unwrap_or("auto");
+        crate::with_request_layout_snapshot(&self.path_str, layout, || dispatch(&view))
+    }
+
     pub(super) fn open_trace_summary(&self) -> String {
         let raw_cnt = self
             .top_level_space_entities()
@@ -469,22 +504,19 @@ impl OpenDocHandle {
             }
             "decompile" => self.method_decompile_opts(include_hidden, opts),
             "decompileIR" => self.method_decompile_ir(include_hidden),
-            "inspect" => super::call_inspect_in_process(&self.path_str, opts),
-            "query" => super::call_query_in_process(&self.path_str, opts),
-            "measure" => super::call_measure_in_process(&self.path_str, opts),
-            "audit" => super::call_audit_in_process(&self.path_str, opts),
+            "inspect" => self.dispatch_in_view(opts, |o| super::call_inspect_in_process(&self.path_str, Some(o))),
+            "query" => self.dispatch_in_view(opts, |o| super::call_query_in_process(&self.path_str, Some(o))),
+            "measure" => self.dispatch_in_view(opts, |o| super::call_measure_in_process(&self.path_str, Some(o))),
+            "audit" => self.dispatch_in_view(opts, |o| super::call_audit_in_process(&self.path_str, Some(o))),
             "render" => {
                 let out_raw = args
                     .first()
                     .and_then(Value::as_str)
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                let r_opts = args.get(1).and_then(Value::as_object);
-                super::call_render_in_process(
-                    &self.path_str,
-                    &out_path.to_string_lossy(),
-                    r_opts,
-                )
+                self.dispatch_in_view(args.get(1).and_then(Value::as_object), |o| {
+                    super::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
+                })
             }
             "saveAs" => {
                 let out_raw = args
@@ -504,13 +536,9 @@ impl OpenDocHandle {
                     .get(1)
                     .ok_or_else(|| "InvalidArgs: note(out, notes, opts?) requires notes array".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                let n_opts = args.get(2).and_then(Value::as_object);
-                super::call_note_in_process(
-                    &self.path_str,
-                    &out_path.to_string_lossy(),
-                    notes_val,
-                    n_opts,
-                )
+                self.dispatch_in_view(args.get(2).and_then(Value::as_object), |o| {
+                    super::call_note_in_process(&self.path_str, &out_path.to_string_lossy(), notes_val, Some(o))
+                })
             }
             _ => Err(format!(
                 "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
