@@ -1061,6 +1061,7 @@ pub fn audit_all_layouts<'a>(
         native: None,
     };
     let mut metrics = AuditComplianceMetrics::default();
+    let mut areas = MultiLayoutMeasureAggregator::new(true);
     let mut signals = None;
     for layout in &names {
         let bbox_filter = bounds(layout)?;
@@ -1095,8 +1096,12 @@ pub fn audit_all_layouts<'a>(
             );
         }
         metrics.merge_from(&prepared.metrics);
+        areas.push_layout(layout, prepared.metrics.total_net_area_cad, None);
         signals.get_or_insert(prepared.signals);
     }
+    // Same rule as `measure --layout all`: model and paper areas use different coordinate
+    // systems and an unavailable area leaves the total unknown, so rules on it stay pending.
+    metrics.total_net_area_cad = areas.resolved_net_area().0;
     Ok((body, signals.unwrap_or_else(|| SceneSummarySignals::from_file(opts.file)), metrics))
 }
 
