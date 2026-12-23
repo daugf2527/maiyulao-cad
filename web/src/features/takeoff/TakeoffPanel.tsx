@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useI18n } from '../../i18n/useI18n'
 import { count, oneLine } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Room } from '../../lib/types'
 import { Fact } from '../../ui/Fact'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Segments } from '../../ui/Segments'
 import { Caution, Loaded, PanelHint } from '../../ui/Status'
 
@@ -45,10 +46,9 @@ export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Pr
             onChange={change}
             className="mx-2 mt-2"
           />
-          <div key={mode} className="swap flex min-h-0 flex-1 flex-col overflow-y-auto px-1.5 py-2 *:shrink-0">
+          <div key={mode} className="swap flex min-h-0 flex-1 flex-col">
             {mode === 'blocks' && (
-              <>
-                <Heading left={t.takeoff.block} right={t.takeoff.count} />
+              <List left={t.takeoff.block} right={t.takeoff.count}>
                 {data.by_block.length === 0 && <PanelHint>{t.takeoff.noBlocks}</PanelHint>}
                 {data.by_block.map((item) => (
                   <Row
@@ -59,16 +59,15 @@ export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Pr
                     onClick={() => onBlock(item.block === block ? null : item.block)}
                   />
                 ))}
-              </>
+              </List>
             )}
             {mode === 'rooms' && <RoomList docId={docId} layout={layout} active={room} onRoom={onRoom} />}
             {mode === 'lengths' && (
-              <>
-                <Heading left={t.takeoff.layer} right={t.takeoff.lineLength} />
+              <List left={t.takeoff.layer} right={t.takeoff.lineLength}>
                 {data.by_layer.map((item) => (
                   <Row key={item.layer} name={item.layer} value={fmt.length(item.total_length, data.units)} />
                 ))}
-              </>
+              </List>
             )}
           </div>
           <footer className="flex flex-col gap-1 border-t border-line px-3.5 py-2.5 text-xs">
@@ -100,8 +99,7 @@ function RoomList({ docId, layout, active, onRoom }: {
         data.rooms.length === 0 ? (
           <PanelHint>{t.takeoff.noRooms}</PanelHint>
         ) : (
-          <>
-            <Heading left={t.takeoff.room} right={t.takeoff.area} />
+          <List left={t.takeoff.room} right={t.takeoff.area}>
             {data.rooms.map((item) => (
               <Row
                 key={item.id}
@@ -112,18 +110,22 @@ function RoomList({ docId, layout, active, onRoom }: {
               />
             ))}
             <PanelHint>{t.takeoff.roomsHint}</PanelHint>
-          </>
+          </List>
         )
       }
     </Loaded>
   )
 }
 
-const Heading = ({ left, right }: { left: string; right: string }) => (
-  <div className="flex justify-between px-2.5 pb-1.5 text-xs text-muted">
-    <span>{left}</span>
-    <span>{right}</span>
-  </div>
+/** Rows that scroll under their column titles. */
+const List = ({ left, right, children }: { left: string; right: string; children: ReactNode }) => (
+  <>
+    <div className="flex shrink-0 justify-between px-4 pt-2 pb-1.5 text-xs text-muted">
+      <span>{left}</span>
+      <span>{right}</span>
+    </div>
+    <ScrollArea className="flex min-h-0 flex-1 flex-col px-1.5 pb-2 *:shrink-0">{children}</ScrollArea>
+  </>
 )
 
 function Row({ name, value, active = false, onClick }: {

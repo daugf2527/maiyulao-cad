@@ -68,6 +68,7 @@
   --bad-soft: rgb(217 58 47 / 0.1);
   --hover: rgb(15 16 20 / 0.045);
   --press: rgb(15 16 20 / 0.075);
+  --thumb: rgb(15 16 20 / 0.25);
   --shadow-float: 0 0 0 1px var(--line), 0 4px 16px rgb(15 16 20 / 0.08);
 }
 
@@ -95,6 +96,7 @@
   --bad-soft: rgb(255 139 128 / 0.13);
   --hover: rgb(255 255 255 / 0.05);
   --press: rgb(255 255 255 / 0.085);
+  --thumb: rgb(255 255 255 / 0.25);
   --shadow-float: 0 0 0 1px #2a2c30, 0 8px 28px rgb(0 0 0 / 0.55);
 }
 
@@ -122,9 +124,32 @@
     letter-spacing: -0.011em;
     -webkit-font-smoothing: antialiased;
   }
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: var(--line) transparent;
+  /* Thin scrollbars that only show while the pointer or the keyboard is in their area. The colour changes on the
+     area itself, because Chrome does not draw the bar again when only the bar's own rule depends on the pointer. */
+  :is(.scroll-area, .overflow-x-auto, .overflow-y-auto, textarea) {
+    --bar-now: transparent;
+  }
+  :is(.scroll-area, .overflow-x-auto, .overflow-y-auto, textarea):is(:hover, :focus-visible) {
+    --bar-now: var(--thumb);
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 8px;
+    background: var(--bar-now, transparent) content-box;
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background-color: var(--thumb);
+  }
+  /* Firefox */
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--bar-now, transparent) transparent;
+    }
   }
   /* Chinese letters are full squares, so pulling them together makes them hard to read. */
   :lang(zh) {
@@ -191,6 +216,12 @@
   }
   .primary:hover:not(:disabled) {
     background: var(--accent-hover);
+  }
+
+  /* ScrollArea.tsx sets --fade while it scrolls. */
+  .scroll-area {
+    overflow-y: auto;
+    mask-image: linear-gradient(transparent, #000 var(--fade, 0px));
   }
 
   .floating {

@@ -6,6 +6,7 @@ import type { Theme } from '../../lib/types'
 import { Logo, Wordmark } from '../../ui/Brand'
 import { ThemeButton } from '../../ui/Buttons'
 import { LanguageMenu } from '../../ui/LanguageMenu'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Problem, Working } from '../../ui/Status'
 import { GridStage, Light } from './GridStage'
 
@@ -55,14 +56,14 @@ export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample
             {(samples.data?.length ?? 0) > 0 && (
               <div className="mt-4">
                 <h2 className="px-2.5 pb-1 text-xs text-muted">{t.start.samples}</h2>
-                <div className="max-h-44 overflow-y-auto">
+                <ScrollArea className="max-h-44">
                   {samples.data?.map((name) => (
                     <button key={name} type="button" className="row px-2.5" onClick={() => onSample(name)}>
                       <FileIcon className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
                       <span className="truncate font-medium">{name}</span>
                     </button>
                   ))}
-                </div>
+                </ScrollArea>
               </div>
             )}
             <p className="mt-4 flex items-center gap-2 text-xs text-muted">

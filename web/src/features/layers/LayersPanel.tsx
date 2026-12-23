@@ -2,6 +2,7 @@ import { EyeIcon, EyeOffIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import { count } from '../../lib/format'
 import type { LayerGroup } from '../../lib/types'
+import { ScrollArea } from '../../ui/ScrollArea'
 
 type Props = {
   layers: LayerGroup[]
@@ -27,7 +28,7 @@ export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHid
           {hidden.size > 0 ? t.layers.showAll : t.layers.hideAll}
         </button>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+      <ScrollArea className="min-h-0 flex-1 px-3 pb-3">
         {layers.map(({ layer, count: total }) => {
           const off = hidden.has(layer)
           return (
@@ -52,7 +53,7 @@ export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHid
             </button>
           )
         })}
-      </div>
+      </ScrollArea>
     </div>
   )
 }

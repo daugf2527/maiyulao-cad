@@ -6,6 +6,7 @@ import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Change, ChangeStatus, Diff, Doc, Side } from '../../lib/types'
 import { SaveButton } from '../../ui/Buttons'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Segments } from '../../ui/Segments'
 import { Loaded, PanelHint } from '../../ui/Status'
 
@@ -90,7 +91,7 @@ function ChangeList({ diff, active, saving, onChange, onSave }: Pick<Props, 'act
         <span className="text-warn">{t.compare.modified(diff.modified)}</span>
         <span className="text-bad">{t.compare.removed(diff.removed)}</span>
       </p>
-      <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-3 py-1">
+      <ScrollArea className="flex min-h-0 flex-1 flex-col gap-1.5 px-3 py-1">
         {diff.changes.length === 0 && <PanelHint>{t.compare.same}</PanelHint>}
         {diff.changes.slice(0, limit).map((change, i) => {
           const Icon = ICONS[change.status]
@@ -123,7 +124,7 @@ function ChangeList({ diff, active, saving, onChange, onSave }: Pick<Props, 'act
             {t.common.showMore}
           </button>
         )}
-      </div>
+      </ScrollArea>
       <SaveButton saving={saving} onClick={onSave}>{t.compare.save}</SaveButton>
     </>
   )

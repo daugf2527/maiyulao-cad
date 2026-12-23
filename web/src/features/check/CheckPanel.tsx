@@ -6,6 +6,7 @@ import { size } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Audit, DimIssue } from '../../lib/types'
 import { SaveButton } from '../../ui/Buttons'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Loaded } from '../../ui/Status'
 
 type Props = {
@@ -36,7 +37,7 @@ function Findings({ data, active, saving, onIssue, onSave }: Omit<Props, 'docId'
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3">
+      <ScrollArea className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
         <Headline audit={data} />
         {wrong.map((issue) => (
           <button
@@ -87,7 +88,7 @@ function Findings({ data, active, saving, onIssue, onSave }: Omit<Props, 'docId'
             ))}
           </section>
         )}
-      </div>
+      </ScrollArea>
       {wrong.length > 0 && <SaveButton saving={saving} onClick={onSave}>{t.check.save}</SaveButton>}
     </div>
   )

@@ -3,6 +3,7 @@ import { useI18n } from '../../i18n/useI18n'
 import { count, fileSize, oneLine } from '../../lib/format'
 import type { Inspect } from '../../lib/types'
 import { Fact } from '../../ui/Fact'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Caution } from '../../ui/Status'
 
 const RELEASES: Record<string, string> = {
@@ -18,7 +19,7 @@ export function InfoPanel({ data }: { data: Inspect['inspect'] }) {
   const release = RELEASES[data.probe.version_code]
   const fonts = data.missing_shx_fonts ?? []
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3">
+    <ScrollArea className="flex min-h-0 flex-1 flex-col gap-4 p-3">
       <Section title={info.titleBlock}>
         {title.length > 0 ? (
           title.map(([name, value]) => <Fact key={name} name={name} value={oneLine(value)} />)
@@ -56,7 +57,7 @@ export function InfoPanel({ data }: { data: Inspect['inspect'] }) {
           <p className="card p-3 text-xs whitespace-pre-line">{withoutHeader(note)}</p>
         </Section>
       ))}
-    </div>
+    </ScrollArea>
   )
 }
 
