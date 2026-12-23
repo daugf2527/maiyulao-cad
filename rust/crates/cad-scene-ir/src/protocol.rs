@@ -313,6 +313,8 @@ pub fn decode_single_tarch_dxf_entity_scaled(
                 dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
                 dim_scale: Some(dim_scale),
                 entity_mode: u.common.entity_mode,
+                dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
+                dwg_handle_bits: u.dwg_handle_bits,
                 ..Default::default()
             };
             (u.dxf_name.clone(), view)
