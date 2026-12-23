@@ -4430,26 +4430,32 @@ fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -
     format!("{:032x}", hasher.digest128())
 }
 
-fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
-    let manifest_path = catalog_dir.join("catalog.json");
-    if !manifest_path.is_file() {
-        return Ok(None);
+#[derive(Default, Deserialize)]
+struct CatalogHeader {
+    #[serde(default)]
+    manifest: Option<CatalogIntegrityManifest>,
+    #[serde(default)]
+    degraded_reasons: Option<Box<serde_json::value::RawValue>>,
+}
+
+fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
+    let path = catalog_dir.join("catalog.json");
+    if !path.is_file() {
+        return Ok(CatalogHeader::default());
     }
-    #[derive(Deserialize)]
-    struct ManifestEnvelope {
-        #[serde(default)]
-        manifest: Option<CatalogIntegrityManifest>,
-    }
-    let f = File::open(&manifest_path)
+    let file = File::open(path)
         .map_err(|e| format!("CatalogIntegrityError: failed opening catalog.json: {e}"))?;
-    let env: ManifestEnvelope = serde_json::from_reader(BufReader::new(f))
+    let header: CatalogHeader = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| format!("CatalogIntegrityError: invalid catalog.json: {e}"))?;
-    let Some(manifest) = env.manifest else {
-        return Ok(None);
-    };
-    validate_hex_digest("catalog_search.jsonl", &manifest.catalog_search_jsonl.xxh3_128)?;
-    validate_hex_digest("catalog_summary.csv", &manifest.catalog_summary_csv.xxh3_128)?;
-    Ok(Some(manifest))
+    if let Some(manifest) = &header.manifest {
+        validate_hex_digest("catalog_search.jsonl", &manifest.catalog_search_jsonl.xxh3_128)?;
+        validate_hex_digest("catalog_summary.csv", &manifest.catalog_summary_csv.xxh3_128)?;
+    }
+    Ok(header)
+}
+
+fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
+    Ok(load_catalog_header(catalog_dir)?.manifest)
 }
 
 fn check_digest_match(
@@ -4530,9 +4536,11 @@ const MAX_CATALOG_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 /// an unbounded allocation before JSON parsing can reject it.
 const MAX_CATALOG_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
-fn open_verified_catalog_source(catalog_dir: &Path) -> Result<VerifiedCatalogSource, String> {
+fn open_verified_catalog_source(
+    catalog_dir: &Path,
+    manifest: Option<CatalogIntegrityManifest>,
+) -> Result<VerifiedCatalogSource, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let manifest = load_catalog_manifest(catalog_dir)?;
     let jsonl_path = catalog_dir.join("catalog_search.jsonl");
     let mut jsonl_file = File::open(&jsonl_path).map_err(|e| {
         if let Some(ref m) = manifest {
@@ -4861,13 +4869,27 @@ pub fn search_catalog_paged_rs(
     };
 
     let cat_path = Path::new(catalog_dir);
-    let (jsonl_path, source) = if cat_path.is_file() {
+    let (jsonl_path, source, mut degradation) = if cat_path.is_file() {
         let f = File::open(cat_path)
             .map_err(|e| format!("Failed opening {}: {e}", cat_path.display()))?;
-        (cat_path.to_path_buf(), VerifiedCatalogSource::UnverifiedFile(f))
+        (
+            cat_path.to_path_buf(),
+            VerifiedCatalogSource::UnverifiedFile(f),
+            cad_kernel::DegradationMeta::default(),
+        )
     } else {
-        let src = open_verified_catalog_source(cat_path)?;
-        (cat_path.join("catalog_search.jsonl"), src)
+        // Use the header read for this generation; do not re-open it after scanning.
+        let header = load_catalog_header(cat_path)?;
+        let src = open_verified_catalog_source(cat_path, header.manifest)?;
+        // Frame/graph warnings are unrelated to text search. Only inherit the file-count cap.
+        // Legacy or malformed optional coverage metadata must not break an otherwise valid index.
+        let reasons = header.degraded_reasons.as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw.get()).ok())
+            .unwrap_or_default();
+        let coverage = cad_kernel::DegradationMeta::from_reasons(
+            reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
+        );
+        (cat_path.join("catalog_search.jsonl"), src, coverage)
     };
 
     let mut total_drawings_searched = 0usize;
@@ -5056,7 +5078,6 @@ pub fn search_catalog_paged_rs(
 
     failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let failed_drawings = failed_files.len();
-    let mut degradation = cad_kernel::DegradationMeta::default();
     if failed_drawings > 0 {
         degradation.push(format!("search_failed_files({failed_drawings})"));
     }
@@ -6444,7 +6465,8 @@ mod tests {
         .unwrap();
 
         // Acquire verified immutable snapshot source.
-        let src = open_verified_catalog_source(&out_dir).unwrap();
+        let manifest = load_catalog_manifest(&out_dir).unwrap();
+        let src = open_verified_catalog_source(&out_dir, manifest).unwrap();
         let VerifiedCatalogSource::Snapshot { bytes, .. } = src else {
             panic!("expected Snapshot variant for small catalog");
         };
