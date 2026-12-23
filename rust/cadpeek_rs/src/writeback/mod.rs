@@ -393,6 +393,14 @@ pub(crate) fn publish_annotation(
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
+/// A decoded document cannot prove preservation of records absent from the IR.
+pub(crate) fn incomplete_source(probe: &crate::doc_loader::ProbeInfo) -> bool {
+    probe.skipped_records != 0
+        || probe.recovered_errors != 0
+        || probe.invalid_entities != 0
+        || probe.unknown_entities != 0
+}
+
 pub(crate) fn check_readback_invalid_policy(
     reread: &CadDocument,
     probe: &crate::doc_loader::ProbeInfo,

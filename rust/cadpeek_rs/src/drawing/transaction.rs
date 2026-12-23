@@ -53,12 +53,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
     let probe = &cached.probe;
     let original = &cached.doc;
-    if probe.skipped_records
-        + probe.recovered_errors
-        + probe.invalid_entities
-        + probe.unknown_entities
-        != 0
-    {
+    if crate::writeback::incomplete_source(probe) {
         return Err(crate::CadError::lossy_write_refused(
             "incomplete source document",
         ));

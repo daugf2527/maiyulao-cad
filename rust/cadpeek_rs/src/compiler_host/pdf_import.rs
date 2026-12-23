@@ -230,11 +230,9 @@ pub(super) fn save_doc_as_in_process(
     }
 
     let doc = &cached.doc;
-    if format == "dwg"
-        && src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"))
-        && doc.dwg_source_version == Some(doc.version)
-        && opts.is_none_or(Map::is_empty)
-    {
+    let native_dwg = format == "dwg"
+        && src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"));
+    if native_dwg && doc.dwg_source_version == Some(doc.version) && opts.is_none_or(Map::is_empty) {
         crate::writeback::publish_dwg_snapshot(
             src_path, target, opened.version, cached.probe.file_size_bytes,
         ).map_err(String::from)?;
@@ -245,6 +243,13 @@ pub(super) fn save_doc_as_in_process(
             "entity_count": doc.entities().count(),
             "write_mode": "byte_copy",
         }));
+    }
+    if native_dwg && crate::writeback::incomplete_source(&cached.probe) {
+        let probe = &cached.probe;
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "Incomplete DWG source (skipped={}, recovered={}, invalid={}, unknown={})",
+            probe.skipped_records, probe.recovered_errors, probe.invalid_entities, probe.unknown_entities
+        )).into());
     }
     let mut doc: CadDocument = (*cached.doc).clone();
     if is_pdf {

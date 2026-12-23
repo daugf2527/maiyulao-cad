@@ -83,3 +83,17 @@ fn dwg_table_style_only_allows_removal_of_stale_bit() {
     clean.horizontal_margin += 1.0;
     assert!(!dwg::same_style(Some(&before), Some(&object(clean))));
 }
+
+#[test]
+fn incomplete_dwg_source_blocks_reencoding_even_when_readback_would_match() {
+    use crate::doc_loader::ProbeInfo;
+    assert!(!incomplete_source(&ProbeInfo::default()));
+    for probe in [
+        ProbeInfo { skipped_records: 1, ..Default::default() },
+        ProbeInfo { recovered_errors: 1, ..Default::default() },
+        ProbeInfo { invalid_entities: 1, ..Default::default() },
+        ProbeInfo { unknown_entities: 1, ..Default::default() },
+    ] {
+        assert!(incomplete_source(&probe));
+    }
+}

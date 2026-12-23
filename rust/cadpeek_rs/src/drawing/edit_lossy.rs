@@ -596,12 +596,7 @@ fn check_source_lossiness(
         }
         return Ok(());
     }
-    if probe.skipped_records
-        + probe.recovered_errors
-        + probe.invalid_entities
-        + probe.unknown_entities
-        != 0
-    {
+    if crate::writeback::incomplete_source(probe) {
         return Err(CadError::lossy_write_refused(
             "source drawing contains unknown/recovered records; pass allow_lossy: true to opt in",
         ));
