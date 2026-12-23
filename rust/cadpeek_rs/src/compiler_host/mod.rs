@@ -35,6 +35,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
     "EditTransaction",
     "EntityRef",
+    "Path",
     "CoachError",
     "Sketch",
     "ConstructionIR",
@@ -61,6 +62,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "loadIR",
     "offsetPolygon",
     "booleanPolygons",
+    "path",
     "layoutLabels",
     "dts",
     "help",
@@ -85,6 +87,7 @@ const NATIVE_METHODS: &[&str] = &[
     "irLoad",
     "offsetPolygon",
     "booleanPolygons",
+    "cubicToBulges",
     "layoutLabels",
     "dts",
 ];
@@ -559,6 +562,9 @@ impl CadCompilerHost {
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
             "booleanPolygons" => geometry_ops::eval_boolean_polygons(args)
+                .map(HostReturn::Json)
+                .map_err(|e| e.to_string()),
+            "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
             "layoutLabels" => label_layout::eval_layout_labels(args)
@@ -1588,6 +1594,7 @@ mod tests {
             "EditTransaction",
             "DrawingDoc",
             "EntityRef",
+            "Path",
             "Sketch",
             "ConstructionIR",
         ] {
@@ -2043,6 +2050,42 @@ return { savedDxf, savedDwg, moved };
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr5_path_biarc_and_offset_bulge_preservation() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_pr5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const openPath = cad.path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]);
+let threwOpen = false;
+try {
+  new cad.Drawing({ units: "mm" }).hatch(openPath, { pattern: "SOLID" });
+} catch (e) {
+  threwOpen = e.code === "COACH_OPEN_HATCH_BOUNDARY";
+}
+const bp = openPath.toBulgePolyline({ maxError: 0.25 });
+const closedPath = cad.path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]).close();
+const d = new cad.Drawing({ units: "mm" });
+d.hatch(closedPath, { pattern: "ANSI31", scale: 2 });
+d.polyline(bp.points, { bulges: bp.bulges, closed: false });
+const saved = d.save("pr5.dxf");
+const off = cad.offsetPolygon([[0, 0], [100, 0], [100, 100]], 10, { closed: false });
+const hasBulge = off.bulge_contours && off.bulge_contours.length === 1 && off.bulge_contours[0].bulges.some(function (b) { return Math.abs(b) > 1e-4; });
+return { threwOpen, segCount: bp.bulges.length, maxBulge: Math.max.apply(null, bp.bulges.map(Math.abs)), readback: saved.readback_verified, hasBulge };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["result"]["threwOpen"], json!(true));
+        assert_eq!(out["result"]["readback"], json!(true));
+        assert_eq!(out["result"]["hasBulge"], json!(true));
+        let max_b = out["result"]["maxBulge"].as_f64().unwrap();
+        assert!(max_b <= std::f64::consts::FRAC_PI_8.tan() + 1e-6, "max bulge {max_b} > 90 deg cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -64,13 +64,142 @@ pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
             "offsetPolygon with closed=false requires at least 2 points",
         ));
     }
-    let contours = offset_open_polyline(&pts, delta)?;
+    let (contours, bulge_contours) = offset_open_polyline(&pts, delta)?;
     Ok(json!({
         "contours": contours,
+        "bulge_contours": bulge_contours,
         "polygons": [],
         "area": 0.0,
         "closed": false,
     }))
+}
+
+/// Entry point for `__cad_native.cubicToBulges(spec, maxError)`.
+pub(super) fn eval_cubic_to_bulges(args: &[Value]) -> Result<Value, CadError> {
+    use cad_kernel::curves::biarc::{arc_sweep_to_bulge, cubic_to_bulge_segments, quad_to_bulge_segments};
+    use kurbo::{CubicBez, Point};
+
+    let spec = args.first().and_then(Value::as_object).ok_or_else(|| {
+        CadError::invalid_args("cubicToBulges(spec, maxError) requires a path spec object")
+    })?;
+    let max_error = args
+        .get(1)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| {
+            CadError::invalid_args("cubicToBulges(spec, maxError) requires finite positive maxError")
+        })?;
+    let start = parse_xy(spec.get("start"), "start")?;
+    let closed = spec.get("closed").and_then(Value::as_bool).unwrap_or(false);
+    let segs = spec
+        .get("segments")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CadError::invalid_args("path spec requires segments array"))?;
+
+    let mut points = vec![start];
+    let mut bulges: Vec<f64> = Vec::new();
+    let mut cur = start;
+    for (idx, seg) in segs.iter().enumerate() {
+        let obj = seg.as_object().ok_or_else(|| {
+            CadError::invalid_args(format!("segments[{idx}] must be an object"))
+        })?;
+        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "line" => {
+                let end = parse_xy(obj.get("to"), "to")?;
+                bulges.push(0.0);
+                points.push(end);
+                cur = end;
+            }
+            "bulge" => {
+                let end = parse_xy(obj.get("to"), "to")?;
+                let b = obj.get("bulge").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| {
+                    CadError::invalid_args(format!("segments[{idx}].bulge must be finite"))
+                })?;
+                bulges.push(b);
+                points.push(end);
+                cur = end;
+            }
+            "arc" => {
+                let center = parse_xy(obj.get("center"), "center")?;
+                let radius = obj.get("radius").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| {
+                    CadError::invalid_args(format!("segments[{idx}].radius must be positive"))
+                })?;
+                let start_deg = obj.get("start_deg").and_then(Value::as_f64).ok_or_else(|| {
+                    CadError::invalid_args(format!("segments[{idx}].start_deg required"))
+                })?;
+                let end_deg = obj.get("end_deg").and_then(Value::as_f64).ok_or_else(|| {
+                    CadError::invalid_args(format!("segments[{idx}].end_deg required"))
+                })?;
+                let ccw = obj.get("ccw").and_then(Value::as_bool).unwrap_or(true);
+                let mut sweep = (end_deg - start_deg).to_radians();
+                if ccw && sweep <= 0.0 {
+                    sweep += std::f64::consts::TAU;
+                } else if !ccw && sweep >= 0.0 {
+                    sweep -= std::f64::consts::TAU;
+                }
+                let pieces = (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+                let step = sweep / (pieces as f64);
+                let a0 = start_deg.to_radians();
+                for p in 1..=pieces {
+                    let a = a0 + step * (p as f64);
+                    let end = [center[0] + radius * a.cos(), center[1] + radius * a.sin()];
+                    bulges.push(arc_sweep_to_bulge(step));
+                    points.push(end);
+                    cur = end;
+                }
+            }
+            "quad" => {
+                let ctrl = parse_xy(obj.get("ctrl"), "ctrl")?;
+                let end = parse_xy(obj.get("to"), "to")?;
+                let fitted = quad_to_bulge_segments(cur, ctrl, end, max_error)
+                    .map_err(CadError::invalid_args)?;
+                for f in fitted {
+                    bulges.push(f.bulge);
+                    points.push(f.end);
+                    cur = f.end;
+                }
+            }
+            "cubic" => {
+                let c1 = parse_xy(obj.get("c1"), "c1")?;
+                let c2 = parse_xy(obj.get("c2"), "c2")?;
+                let end = parse_xy(obj.get("to"), "to")?;
+                let cubic = CubicBez::new(
+                    Point::new(cur[0], cur[1]),
+                    Point::new(c1[0], c1[1]),
+                    Point::new(c2[0], c2[1]),
+                    Point::new(end[0], end[1]),
+                );
+                let fitted = cubic_to_bulge_segments(cubic, max_error)
+                    .map_err(CadError::invalid_args)?;
+                for f in fitted {
+                    bulges.push(f.bulge);
+                    points.push(f.end);
+                    cur = f.end;
+                }
+            }
+            other => {
+                return Err(CadError::invalid_args(format!(
+                    "unsupported path segment type '{other}' for toBulgePolyline"
+                )));
+            }
+        }
+    }
+    if closed && points.len() >= 2 && (points[points.len() - 1][0] - points[0][0]).hypot(points[points.len() - 1][1] - points[0][1]) <= max_error * 1e-6 {
+        points.pop();
+    } else {
+        bulges.push(0.0);
+    }
+    Ok(json!({ "points": points, "bulges": bulges, "closed": closed }))
+}
+
+fn parse_xy(val: Option<&Value>, label: &str) -> Result<[f64; 2], CadError> {
+    let arr = val.and_then(Value::as_array).filter(|a| a.len() >= 2).ok_or_else(|| {
+        CadError::invalid_args(format!("{label} must be [x, y]"))
+    })?;
+    let x = arr[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| CadError::invalid_args(format!("{label}[0] must be finite")))?;
+    let y = arr[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| CadError::invalid_args(format!("{label}[1] must be finite")))?;
+    Ok([x, y])
 }
 
 /// Entry point for `__cad_native.booleanPolygons(op, subject, clip)`.
@@ -276,7 +405,10 @@ fn is_point_pair(val: &Value) -> bool {
 ///
 /// Sign convention matches closed CCW outer normals and legacy `Drawing.offsetPolyline`:
 /// `delta > 0` offsets to the right of travel direction `(dy, -dx)`; `delta < 0` to the left.
-fn offset_open_polyline(pts: &[[f64; 2]], delta: f64) -> Result<Vec<Vec<[f64; 2]>>, CadError> {
+fn offset_open_polyline(
+    pts: &[[f64; 2]],
+    delta: f64,
+) -> Result<(Vec<Vec<[f64; 2]>>, Vec<Value>), CadError> {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -303,11 +435,13 @@ fn offset_open_polyline(pts: &[[f64; 2]], delta: f64) -> Result<Vec<Vec<[f64; 2]
         clean.push(lp);
     }
     if clean.len() < 2 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if delta.abs() <= eps {
         let world: Vec<[f64; 2]> = clean.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
-        return Ok(vec![world]);
+        let bulges = vec![0.0; world.len()];
+        let bc = json!({ "points": world, "bulges": bulges, "closed": false });
+        return Ok((vec![world], vec![bc]));
     }
 
     let mut pline = Polyline::new();
@@ -326,13 +460,25 @@ fn offset_open_polyline(pts: &[[f64; 2]], delta: f64) -> Result<Vec<Vec<[f64; 2]
         },
     );
     let mut contours = Vec::with_capacity(offsets.len());
+    let mut bulge_contours = Vec::with_capacity(offsets.len());
     for off in offsets {
+        if off.vertex_count() >= 2 {
+            let n = off.vertex_count();
+            let mut bpts = Vec::with_capacity(n);
+            let mut bvals = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = off.at(i);
+                bpts.push([v.x + ox, v.y + oy]);
+                bvals.push(if i + 1 < n { v.bulge } else { 0.0 });
+            }
+            bulge_contours.push(json!({ "points": bpts, "bulges": bvals, "closed": false }));
+        }
         let sampled = sample_cavalier_polyline(&off, [ox, oy]);
         if sampled.len() >= 2 {
             contours.push(sampled);
         }
     }
-    Ok(contours)
+    Ok((contours, bulge_contours))
 }
 
 fn sample_cavalier_polyline(pline: &Polyline<f64>, origin: [f64; 2]) -> Vec<[f64; 2]> {

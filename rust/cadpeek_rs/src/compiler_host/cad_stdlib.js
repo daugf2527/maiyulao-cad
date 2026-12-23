@@ -833,9 +833,50 @@ class Drawing {
     return useControl ? this.splineControl(points, o) : this.splineFit(points, o);
   }
 
+  stroke(pathObj, opts) {
+    if (!__isPath(pathObj)) {
+      throw new CoachError("COACH_INVALID_PATH", "stroke requires a cad.path(...) instance");
+    }
+    const o = opts || {};
+    const onlyLineBulge = pathObj._segments.every(function (s) { return s.type === "line" || s.type === "bulge"; });
+    if (onlyLineBulge) {
+      const pts = [pathObj._start];
+      const bulges = [];
+      for (let i = 0; i < pathObj._segments.length; i++) {
+        const s = pathObj._segments[i];
+        bulges.push(s.type === "bulge" ? s.bulge : 0);
+        pts.push(s.to);
+      }
+      if (pathObj._closed && pts.length >= 2) {
+        pts.pop();
+      } else {
+        bulges.push(0);
+      }
+      return this.polyline(pts, Object.assign({}, o, { closed: pathObj._closed, bulges: bulges }));
+    }
+    const edges = pathObj.toEdges().edges;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (e.type === "line") {
+        this.line(e.from[0], e.from[1], e.to[0], e.to[1], o);
+      } else if (e.type === "arc") {
+        this.arc(e.center[0], e.center[1], e.radius, e.start_deg, e.end_deg, o);
+      } else if (e.type === "spline") {
+        this.splineControl(e.control_points, Object.assign({}, o, { degree: e.degree, knots: e.knots, closed: false }));
+      }
+    }
+    return this;
+  }
+
   hatch(boundary, opts) {
     const o = opts || {};
     const self = this;
+    if (boundary && __isPath(boundary)) {
+      if (!boundary.isClosed()) {
+        throw new CoachError("COACH_OPEN_HATCH_BOUNDARY", "cannot hatch an open Path; call .close() first");
+      }
+      return this.hatch(boundary.toEdges(), o);
+    }
     function toRefKey(r) {
       if (typeof r === "string" && r.length > 0) return r;
       if (r && typeof r === "object" && typeof r.id === "string" && r.id.length > 0) return r.id;
@@ -1530,6 +1571,8 @@ class EditTransaction {
   spline(points, opts) { return this._collect(function (t) { t.spline(points, opts); }); }
   splineFit(fitPoints, opts) { return this._collect(function (t) { t.splineFit(fitPoints, opts); }); }
   splineControl(controlPoints, opts) { return this._collect(function (t) { t.splineControl(controlPoints, opts); }); }
+  stroke(pathObj, opts) { return this._collect(function (t) { t.stroke(pathObj, opts); }); }
+
   hatch(boundary, opts) { return this._collect(function (t) { t.hatch(boundary, opts); }); }
   polyline(points, opts) { return this._collect(function (t) { t.polyline(points, opts); }); }
   point(x, y, opts) { return this._collect(function (t) { t.point(x, y, opts); }); }
@@ -2089,10 +2132,189 @@ class ConstructionIR {
   close() { return this._h.dispose(); }
 }
 
+class Path {
+  constructor(startPt) {
+    const s = __checkPt(startPt, "path.start");
+    this._start = s;
+    this._cur = s;
+    this._segments = [];
+    this._closed = false;
+  }
+
+  _requireOpen() {
+    if (this._closed) {
+      throw new CoachError("COACH_PATH_CLOSED", "cannot append segments after Path.close()");
+    }
+  }
+
+  lineTo(pt) {
+    this._requireOpen();
+    const to = __checkPt(pt, "path.lineTo");
+    this._segments.push({ type: "line", to: to });
+    this._cur = to;
+    return this;
+  }
+
+  bulgeTo(pt, bulge) {
+    this._requireOpen();
+    const to = __checkPt(pt, "path.bulgeTo");
+    if (!__isFiniteNum(bulge)) {
+      throw new CoachError("COACH_INVALID_BULGE", "path.bulgeTo requires finite bulge");
+    }
+    this._segments.push({ type: "bulge", to: to, bulge: bulge });
+    this._cur = to;
+    return this;
+  }
+
+  arcTo(center, radius, startDeg, endDeg, ccw) {
+    this._requireOpen();
+    const c = __checkPt(center, "path.arcTo.center");
+    if (!__isFiniteNum(radius) || radius <= 0 || !__isFiniteNum(startDeg) || !__isFiniteNum(endDeg)) {
+      throw new CoachError("COACH_INVALID_ARC", "path.arcTo requires positive radius and finite angles");
+    }
+    const isCcw = ccw !== false;
+    const rad = endDeg * Math.PI / 180;
+    const end = [c[0] + radius * Math.cos(rad), c[1] + radius * Math.sin(rad)];
+    this._segments.push({ type: "arc", center: c, radius: radius, start_deg: startDeg, end_deg: endDeg, ccw: isCcw });
+    this._cur = end;
+    return this;
+  }
+
+  quadTo(ctrl, endPt) {
+    this._requireOpen();
+    const c = __checkPt(ctrl, "path.quadTo.ctrl");
+    const to = __checkPt(endPt, "path.quadTo.to");
+    this._segments.push({ type: "quad", ctrl: c, to: to });
+    this._cur = to;
+    return this;
+  }
+
+  cubicTo(c1, c2, endPt) {
+    this._requireOpen();
+    const p1 = __checkPt(c1, "path.cubicTo.c1");
+    const p2 = __checkPt(c2, "path.cubicTo.c2");
+    const to = __checkPt(endPt, "path.cubicTo.to");
+    this._segments.push({ type: "cubic", c1: p1, c2: p2, to: to });
+    this._cur = to;
+    return this;
+  }
+
+  close() {
+    if (this._closed) return this;
+    if (this._segments.length === 0) {
+      throw new CoachError("COACH_EMPTY_PATH", "cannot close an empty Path");
+    }
+    const dx = this._cur[0] - this._start[0];
+    const dy = this._cur[1] - this._start[1];
+    if (dx * dx + dy * dy > 1e-18) {
+      this._segments.push({ type: "line", to: [this._start[0], this._start[1]] });
+      this._cur = [this._start[0], this._start[1]];
+    }
+    this._closed = true;
+    return this;
+  }
+
+  isClosed() {
+    return this._closed;
+  }
+
+  toEdges() {
+    const edges = [];
+    let cur = this._start;
+    for (let i = 0; i < this._segments.length; i++) {
+      const s = this._segments[i];
+      if (s.type === "line") {
+        edges.push({ type: "line", from: cur, to: s.to });
+      } else if (s.type === "arc") {
+        edges.push({ type: "arc", center: s.center, radius: s.radius, start_deg: s.start_deg, end_deg: s.end_deg, ccw: s.ccw });
+      } else if (s.type === "bulge") {
+        if (Math.abs(s.bulge) <= 1e-12) {
+          edges.push({ type: "line", from: cur, to: s.to });
+        } else {
+          const dx = s.to[0] - cur[0];
+          const dy = s.to[1] - cur[1];
+          const d = Math.hypot(dx, dy);
+          const sweep = 4 * Math.atan(s.bulge);
+          const half = sweep * 0.5;
+          const r = (d * 0.5) / Math.abs(Math.sin(half));
+          const ap = (d * 0.5) / Math.tan(half);
+          const cx = 0.5 * (cur[0] + s.to[0]) - (dy / d) * ap;
+          const cy = 0.5 * (cur[1] + s.to[1]) + (dx / d) * ap;
+          const a0 = Math.atan2(cur[1] - cy, cur[0] - cx) * 180 / Math.PI;
+          const a1 = Math.atan2(s.to[1] - cy, s.to[0] - cx) * 180 / Math.PI;
+          edges.push({ type: "arc", center: [cx, cy], radius: r, start_deg: a0, end_deg: a1, ccw: s.bulge > 0 });
+        }
+      } else if (s.type === "quad") {
+        edges.push({ type: "spline", degree: 2, control_points: [cur, s.ctrl, s.to], knots: [0, 0, 0, 1, 1, 1], closed: false });
+      } else if (s.type === "cubic") {
+        edges.push({ type: "spline", degree: 3, control_points: [cur, s.c1, s.c2, s.to], knots: [0, 0, 0, 0, 1, 1, 1, 1], closed: false });
+      }
+      cur = s.to;
+    }
+    return { edges: edges };
+  }
+
+  toBulgePolyline(opts) {
+    const o = opts || {};
+    if (!__isFiniteNum(o.maxError) || o.maxError <= 0) {
+      throw new CoachError("COACH_INVALID_TOLERANCE", "Path.toBulgePolyline requires explicit positive { maxError }");
+    }
+    return __native.cubicToBulges({ start: this._start, segments: this._segments, closed: this._closed }, o.maxError);
+  }
+
+  toPolygon(opts) {
+    const o = opts || {};
+    if (!__isFiniteNum(o.maxSagitta) || o.maxSagitta <= 0) {
+      throw new CoachError("COACH_INVALID_TOLERANCE", "Path.toPolygon requires explicit positive { maxSagitta }");
+    }
+    const tol = o.maxSagitta;
+    const bp = this.toBulgePolyline({ maxError: tol });
+    const out = [];
+    const n = bp.points.length;
+    const segCount = bp.closed ? n : n - 1;
+    for (let i = 0; i < segCount; i++) {
+      const p0 = bp.points[i];
+      const p1 = bp.points[(i + 1) % n];
+      const b = bp.bulges[i] || 0;
+      out.push(p0);
+      if (Math.abs(b) > 1e-12) {
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const chord = Math.hypot(dx, dy);
+        if (chord > 1e-12) {
+          const sweep = 4 * Math.atan(b);
+          const half = sweep * 0.5;
+          const r = (chord * 0.5) / Math.abs(Math.sin(half));
+          const ratio = tol / r;
+          const maxStep = ratio >= 1 ? Math.abs(sweep) : 2 * Math.acos(1 - ratio);
+          const steps = Math.max(1, Math.ceil(Math.abs(sweep) / Math.max(maxStep, 1e-6)));
+          if (steps > 1) {
+            const ap = (chord * 0.5) / Math.tan(half);
+            const cx = 0.5 * (p0[0] + p1[0]) - (dy / chord) * ap;
+            const cy = 0.5 * (p0[1] + p1[1]) + (dx / chord) * ap;
+            const a0 = Math.atan2(p0[1] - cy, p0[0] - cx);
+            for (let s = 1; s < steps; s++) {
+              const a = a0 + sweep * (s / steps);
+              out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+            }
+          }
+        }
+      }
+    }
+    if (!bp.closed && n > 0) out.push(bp.points[n - 1]);
+    return out;
+  }
+}
+
+function __isPath(v) {
+  return v instanceof Path;
+}
+
 return {
   Drawing: Drawing,
   EditTransaction: EditTransaction,
   EntityRef: EntityRef,
+  Path: Path,
   CoachError: CoachError,
   Sketch: Sketch,
   ConstructionIR: ConstructionIR,
@@ -2123,6 +2345,7 @@ return {
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
+  path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },

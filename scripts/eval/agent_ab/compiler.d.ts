@@ -63,7 +63,7 @@ declare namespace cad {
   }
   interface BooleanPolygon { exterior: Pt[]; holes: Pt[][]; }
   type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | { polygons: BooleanPolygon[] };
-  interface OffsetPolygonResult { contours: Pt[][]; polygons: BooleanPolygon[]; area: number; closed: boolean; }
+  interface OffsetPolygonResult { contours: Pt[][]; bulge_contours?: Array<{ points: Pt[]; bulges: number[]; closed: boolean }>; polygons: BooleanPolygon[]; area: number; closed: boolean; }
   interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; }
 
   interface LabelLayoutInput {
@@ -193,7 +193,8 @@ declare namespace cad {
     spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
-    hatch(boundary: Pt[] | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number }> }; layer?: string; color?: number }): this;
+    hatch(boundary: Pt[] | Path | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number }> }; layer?: string; color?: number }): this;
+    stroke(path: Path, opts?: { layer?: string; color?: number; linetype?: string; lineweight?: number | string }): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
@@ -259,7 +260,8 @@ declare namespace cad {
     spline(points: PtLike[], opts?: Opts): this;
     splineFit(fitPoints: PtLike[], opts?: Opts): this;
     splineControl(controlPoints: PtLike[], opts?: Opts): this;
-    hatch(boundary: Pt[] | object, opts?: Opts): this;
+    hatch(boundary: Pt[] | Path | object, opts?: Opts): this;
+    stroke(path: Path, opts?: Opts): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
@@ -391,6 +393,20 @@ declare namespace cad {
     dispose(): Result;
   }
 
+  class Path {
+    constructor(startPt: PtLike);
+    lineTo(pt: PtLike): this;
+    bulgeTo(pt: PtLike, bulge: number): this;
+    arcTo(center: PtLike, radius: number, startDeg: number, endDeg: number, ccw?: boolean): this;
+    quadTo(ctrl: PtLike, endPt: PtLike): this;
+    cubicTo(c1: PtLike, c2: PtLike, endPt: PtLike): this;
+    close(): this;
+    isClosed(): boolean;
+    toEdges(): { edges: object[] };
+    toBulgePolyline(opts: { maxError: number }): { points: Pt[]; bulges: number[]; closed: boolean };
+    toPolygon(opts: { maxSagitta: number }): Pt[];
+  }
+
   class CoachError extends Error { code: string; detail?: any; }
 
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
@@ -419,6 +435,8 @@ declare namespace cad {
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
   /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
+  /** Single-contour exact path builder (line, bulge, arc, quad/cubic Bezier). */
+  function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */

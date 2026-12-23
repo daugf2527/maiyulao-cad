@@ -19,6 +19,7 @@
 use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
+pub mod biarc;
 pub mod bulge;
 pub mod policy;
 pub mod shallow;
