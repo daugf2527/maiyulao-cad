@@ -60,8 +60,10 @@ impl Records {
                 let parent = reader
                     .type_code_at(offset(reader, owner)?)
                     .map_err(describe)?;
-                if parent == OBJ_POLYLINE_3D && self.polyline_ends.insert(owner, h).is_some() {
-                    return Err(format!("multiple SEQENDs on 3D polyline {owner:X}"));
+                if matches!(parent, OBJ_POLYLINE_3D | OBJ_POLYLINE_MESH)
+                    && self.polyline_ends.insert(owner, h).is_some()
+                {
+                    return Err(format!("multiple SEQENDs on polyline or mesh {owner:X}"));
                 }
                 if matches!(parent, OBJ_INSERT | OBJ_MINSERT)
                     && self.ends.insert(owner, h).is_some()
@@ -101,22 +103,30 @@ impl Records {
             return Err("LAYER inventory mismatch".into());
         }
         for entity in doc.entities() {
-            if let acadrust::EntityType::Polyline3D(p) = entity {
-                let owner = p.common.handle.value();
-                let end = self.polyline_ends.remove(&owner);
-                if let Some(h) = p.seqend_handle.filter(|h| !h.is_null()) {
-                    if end != Some(h.value()) {
-                        return Err(format!("3D polyline {owner:X} lost SEQEND {h}"));
-                    }
-                } else if source && end.is_some() {
-                    return Err(format!(
-                        "unaccounted SEQEND on source 3D polyline {owner:X}"
-                    ));
-                }
+            let marker = match entity {
+                acadrust::EntityType::Polyline3D(p) => p.seqend_handle,
+                acadrust::EntityType::PolygonMesh(m) => m.seqend_handle,
+                _ => continue,
+            };
+            let owner = entity.common().handle.value();
+            let end = self.polyline_ends.remove(&owner);
+            let expected = marker.filter(|h| !h.is_null()).map(|h| h.value());
+            // Only a new sequence without an assigned handle can acquire one at staging.
+            let matches = if source || expected.is_some() {
+                end == expected
+            } else {
+                end.is_some()
+            };
+            if !matches {
+                return Err(format!(
+                    "SEQEND mismatch on polyline or mesh {owner:X}: raw {end:?}, model {expected:?}"
+                ));
             }
         }
         if let Some((owner, h)) = self.polyline_ends.first_key_value() {
-            return Err(format!("unaccounted SEQEND {h:X} on 3D polyline {owner:X}"));
+            return Err(format!(
+                "unaccounted SEQEND {h:X} on polyline or mesh {owner:X}"
+            ));
         }
         // The encoder may allocate new child handles only where the
         // caller supplied none. Preserve every explicit child identity.

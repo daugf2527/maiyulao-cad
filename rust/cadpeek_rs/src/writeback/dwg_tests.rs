@@ -170,3 +170,41 @@ fn native_3d_polyline_marker_cannot_be_renumbered() {
     }
     assert!(inventory::source(&src, &loaded).is_err());
 }
+
+#[test]
+fn native_mesh_marker_cannot_be_renumbered_or_forgotten() {
+    use acadrust::entities::polygon_mesh::{PolygonMesh, PolygonMeshVertex};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("mesh.dwg");
+    let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+    let mut mesh = PolygonMesh::new();
+    mesh.m_vertex_count = 2;
+    mesh.n_vertex_count = 2;
+    mesh.vertices = [
+        Vector3::ZERO,
+        Vector3::UNIT_X,
+        Vector3::UNIT_Y,
+        Vector3::UNIT_X + Vector3::UNIT_Y,
+    ]
+    .into_iter()
+    .map(PolygonMeshVertex::at)
+    .collect();
+    let h = doc.add_entity(EntityType::PolygonMesh(mesh)).unwrap();
+    fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
+    let mut loaded = acadrust::DwgReader::from_file(&src)
+        .unwrap()
+        .read()
+        .unwrap();
+    inventory::source(&src, &loaded).unwrap();
+    inventory::staged(&src, &loaded).unwrap();
+    let replacement = loaded.allocate_handle();
+    for marker in [Some(replacement), None] {
+        if let Some(EntityType::PolygonMesh(m)) = loaded.get_entity_mut(h) {
+            m.seqend_handle = marker;
+        }
+        assert!(inventory::source(&src, &loaded).is_err());
+        if marker.is_some() {
+            assert!(inventory::staged(&src, &loaded).is_err());
+        }
+    }
+}
