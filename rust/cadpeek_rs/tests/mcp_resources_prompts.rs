@@ -58,16 +58,8 @@ const PROMPTS: [(&str, &[(&str, bool)]); 6] = [
     ("diagnose-setup", &[]),
 ];
 
-/// 默认（core）profile 的 7 个核心工具
-const CORE_TOOLS: [&str; 7] = [
-    "cad_inspect",
-    "cad_query",
-    "cad_measure",
-    "cad_render",
-    "cad_audit",
-    "cad_diff",
-    "cad_annotate",
-];
+/// prompt 调用示例校验用的默认（compiler）profile 工具列表
+const DEFAULT_COMPILER_TOOLS: [&str; 1] = ["cad_eval"];
 
 /// diagnose-setup 让 agent 读取的 `maiyulao-cad doctor --json` 顶层键
 const DOCTOR_KEYS: [&str; 3] = ["version", "runtime", "cjk_font_detected"];
@@ -261,8 +253,16 @@ struct McpSession {
 impl McpSession {
     /// 在封闭环境上再设置 env 后启动
     fn spawn(env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_args(&["mcp", "--profile", "core"], env)
+    }
+
+    fn spawn_default(env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_args(&["mcp"], env)
+    }
+
+    fn spawn_with_args(args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = hermetic_cmd()
-            .args(["mcp", "--profile", "core"])
+            .args(args)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -823,14 +823,14 @@ fn prompts_capability_and_list() {
     }
 }
 
-/// 从 core profile 的 tools/list 取各工具 inputSchema；每个 prompt 以示例参数调用 prompts/get（参数值带引号与
-/// 反斜杠，路径不存在——prompts/get 不读文件），文本中含 "Call " 的行都必须匹配
+/// 从默认 compiler profile 的 tools/list 取各工具 inputSchema；每个 prompt 以示例参数调用 prompts/get
+/// （参数值带引号与反斜杠，路径不存在——prompts/get 不读文件），文本中含 "Call " 的行都必须匹配
 /// `Call (cad_[a-z_]+) with (\{.*\})$`：工具在 tools/list 中，JSON 可解析且通过 check_call_arguments；
-/// 6 个 prompt 合计引用的工具恰为 7 个核心工具
+/// 6 个 prompt 合计引用的工具恰为默认暴露的 `cad_eval`
 #[test]
 fn prompts_reference_real_tools_and_arguments() {
     let call_line = Regex::new(r"Call (cad_[a-z_]+) with (\{.*\})$").expect("call line regex");
-    let mut session = McpSession::spawn(&[]);
+    let mut session = McpSession::spawn_default(&[]);
     let listed = session.call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let tools = result_of(&listed, "tools/list")["tools"]
         .as_array()
@@ -849,15 +849,15 @@ fn prompts_reference_real_tools_and_arguments() {
                 .iter()
                 .find(|t| t.get("name") == Some(&json!(tool)))
                 .and_then(|t| t.get("inputSchema"))
-                .unwrap_or_else(|| panic!("{name}: {tool} is not in the core tools/list"));
+                .unwrap_or_else(|| panic!("{name}: {tool} is not in the default tools/list"));
             let arguments: Value = serde_json::from_str(&captures[2])
                 .unwrap_or_else(|e| panic!("{name}: {tool} arguments are not JSON ({e}): {line}"));
             check_call_arguments(&arguments, schema, &format!("{name} {tool}"));
             referenced.insert(tool.to_owned());
         }
     }
-    let core: BTreeSet<String> = CORE_TOOLS.map(str::to_owned).into();
-    assert_eq!(referenced, core, "tools referenced by the prompts");
+    let expected: BTreeSet<String> = DEFAULT_COMPILER_TOOLS.map(str::to_owned).into();
+    assert_eq!(referenced, expected, "tools referenced by the prompts");
     assert!(session.finish().is_empty(), "unexpected extra MCP output");
 }
 

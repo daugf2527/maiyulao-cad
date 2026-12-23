@@ -130,7 +130,7 @@ const PROMPTS: [Prompt; 6] = [
                 text: "Write the edit to a new file using beginEdit() and protect(). The source drawing is never modified.",
                 call: Some((
                     "cad_eval",
-                    r#"{"code":"const doc = cad.open(\"<file>\", { layout: \"Model\", auto_rotate: false }); return doc.beginEdit().protect({ layers: [\"WALL\"] }).commit(\"edited.dwg\");"}"#,
+                    r#"{"code":"const doc = cad.open(\"<file>\", { layout: \"Model\", auto_rotate: false }); return doc.beginEdit().protect({ layers: [\"0\"] }).commit(\"edited.dwg\");"}"#,
                 )),
             },
             Step {
