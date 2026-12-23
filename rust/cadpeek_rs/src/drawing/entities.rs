@@ -391,22 +391,26 @@ pub(super) fn add_item(
             degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic,
         })?,
         Hatch {
-            points,
-            holes,
-            pattern,
-            pattern_scale,
-            pattern_angle,
-            origin,
+            points, bulges, holes, hole_bulges, edges, hole_edges,
+            pattern, pattern_scale, pattern_angle, origin, style, double, pattern_lines, gradient,
         } => {
-            let mut hatch = super::curves::hatch(points, holes)?;
+            let mut hatch = super::curves::hatch(super::curves::HatchSpec {
+                points, bulges, holes, hole_bulges, edges, hole_edges,
+            })?;
             if let EntityType::Hatch(h) = &mut hatch {
                 super::properties::pattern(
                     h,
                     doc.header.insertion_units,
-                    pattern.as_deref(),
-                    pattern_scale,
-                    pattern_angle,
-                    origin,
+                    super::properties::HatchStyleOpts {
+                        name: pattern.as_deref(),
+                        scale: pattern_scale,
+                        angle: pattern_angle,
+                        origin,
+                        style: style.as_deref(),
+                        double,
+                        custom_lines: pattern_lines.as_deref(),
+                        gradient: gradient.as_ref(),
+                    },
                 )?;
             }
             hatch

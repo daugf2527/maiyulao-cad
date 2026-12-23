@@ -78,6 +78,36 @@ pub(crate) fn same_spline_shape(
         })
 }
 
+fn same_hatch(x: &acadrust::entities::Hatch, y: &acadrust::entities::Hatch) -> bool {
+    x.is_associative == y.is_associative
+        && x.is_solid == y.is_solid
+        && x.style == y.style
+        && x.is_double == y.is_double
+        && x.gradient_color.enabled == y.gradient_color.enabled
+        && (!x.gradient_color.enabled
+            || (x.gradient_color.name == y.gradient_color.name
+                && close(x.gradient_color.angle, y.gradient_color.angle)
+                && close(x.gradient_color.shift, y.gradient_color.shift)
+                && paired(&x.gradient_color.colors, &y.gradient_color.colors, |u, v| {
+                    close(u.value, v.value) && u.color == v.color
+                })))
+        && near(x.normal, y.normal)
+        && close(x.elevation, y.elevation)
+        && paired(
+            crate::presentation::pattern_lines(x),
+            crate::presentation::pattern_lines(y),
+            |u, v| {
+                crate::presentation::pattern_line(u, |_, n| Readback(n))
+                    == crate::presentation::pattern_line(v, |_, n| Readback(n))
+            },
+        )
+        && paired(&x.paths, &y.paths, |u, v| {
+            u.flags == v.flags
+                && u.boundary_handles == v.boundary_handles
+                && paired(&u.edges, &v.edges, same_edge)
+        })
+}
+
 fn same_edge(a: &BoundaryEdge, b: &BoundaryEdge) -> bool {
     // DXF stores degrees and ASCII decimal coordinates, while the in-memory
     // parameters use binary f64 radians and coordinates.
@@ -465,20 +495,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && (0..x.row_count())
                     .all(|i| (0..x.column_count()).all(|j| x.cell_text(i, j) == y.cell_text(i, j)))
         }
-        (EntityType::Hatch(x), EntityType::Hatch(y)) => {
-            x.is_associative == y.is_associative
-                && near(x.normal, y.normal)
-                && close(x.elevation, y.elevation)
-                && paired(crate::presentation::pattern_lines(x), crate::presentation::pattern_lines(y), |u, v| {
-                    crate::presentation::pattern_line(u, |_, n| Readback(n))
-                        == crate::presentation::pattern_line(v, |_, n| Readback(n))
-                })
-                && paired(&x.paths, &y.paths, |u, v| {
-                    u.flags == v.flags
-                        && u.boundary_handles == v.boundary_handles
-                        && paired(&u.edges, &v.edges, same_edge)
-                })
-        }
+        (EntityType::Hatch(x), EntityType::Hatch(y)) => same_hatch(x, y),
         (EntityType::Spline(x), EntityType::Spline(y)) => {
             x.degree == y.degree
                 && x.flags.closed == y.flags.closed

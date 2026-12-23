@@ -13,6 +13,7 @@ pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
 pub mod geom2d;
+pub mod hatch_patterns;
 pub mod layer_table;
 pub mod mat2d;
 pub mod mtext;

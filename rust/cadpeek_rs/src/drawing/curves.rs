@@ -1,8 +1,14 @@
 //! Native curve and solid fill constructors.
-use super::{entities::point, schema::Point};
+use super::{
+    entities::point,
+    schema::{HatchEdgeSpec, Point},
+};
 use acadrust::{
     entities::{
-        hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge},
+        hatch::{
+            BoundaryEdge, BoundaryPath, BoundaryPathFlags, CircularArcEdge, EllipticArcEdge,
+            LineEdge, PolylineEdge, SplineEdge,
+        },
         Ellipse, Hatch, Spline,
     },
     EntityType, Vector2, Vector3,
@@ -225,47 +231,193 @@ pub(super) fn spline(spec: SplineSpec) -> Result<EntityType, String> {
     }
 }
 
-fn normalize_hatch_ring(raw: Vec<Point>) -> Vec<Point> {
-    let mut out: Vec<Point> = Vec::with_capacity(raw.len());
-    for pt in raw {
-        if out.last().copied() != Some(pt) {
-            out.push(pt);
-        }
-    }
-    while out.len() >= 2 && out.first() == out.last() {
-        out.pop();
-    }
-    out
+pub(super) struct HatchSpec {
+    pub(super) points: Option<Vec<Point>>,
+    pub(super) bulges: Option<Vec<f64>>,
+    pub(super) holes: Vec<Vec<Point>>,
+    pub(super) hole_bulges: Option<Vec<Vec<f64>>>,
+    pub(super) edges: Option<Vec<HatchEdgeSpec>>,
+    pub(super) hole_edges: Vec<Vec<HatchEdgeSpec>>,
 }
 
-pub(super) fn hatch(points: Vec<Point>, holes: Vec<Vec<Point>>) -> Result<EntityType, String> {
-    let points = normalize_hatch_ring(points);
-    let holes: Vec<Vec<Point>> = holes.into_iter().map(normalize_hatch_ring).collect();
-    if holes.len() > 256
-        || points.len() + holes.iter().map(Vec::len).sum::<usize>() > 4096
-        || std::iter::once(&points)
-            .chain(&holes)
-            .any(|r| r.len() < 3)
-    {
-        return Err("invalid hatch ring or too many vertices".into());
+fn normalize_ring_with_bulges(
+    raw_pts: Vec<Point>,
+    raw_bulges: Option<Vec<f64>>,
+) -> Result<(Vec<Point>, Vec<f64>), String> {
+    let bulges = match raw_bulges {
+        Some(bs) => {
+            if bs.len() != raw_pts.len() || bs.iter().any(|b| !b.is_finite()) {
+                return Err("hatch bulges must be finite and match ring vertex count".into());
+            }
+            bs
+        }
+        None => vec![0.0; raw_pts.len()],
+    };
+    let mut out_pts: Vec<Point> = Vec::with_capacity(raw_pts.len());
+    let mut out_b: Vec<f64> = Vec::with_capacity(raw_pts.len());
+    for (pt, b) in raw_pts.into_iter().zip(bulges) {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            return Err("hatch ring coordinates must be finite".into());
+        }
+        if out_pts.last().copied() != Some(pt) {
+            out_pts.push(pt);
+            out_b.push(b);
+        } else if let Some(prev) = out_b.last_mut() {
+            *prev = b;
+        }
     }
-    let polygon = Polygon::new(
-        LineString::from(points.clone()),
-        holes.iter().cloned().map(LineString::from).collect(),
-    );
-    if !polygon.is_valid() {
-        return Err("invalid hatch polygon or hole".into());
+    while out_pts.len() >= 2 && out_pts.first() == out_pts.last() {
+        out_pts.pop();
+        out_b.pop();
     }
+    Ok((out_pts, out_b))
+}
+
+fn build_boundary_edge(spec: HatchEdgeSpec) -> Result<BoundaryEdge, String> {
+    match spec {
+        HatchEdgeSpec::Line { from, to } => {
+            if !from[0].is_finite() || !from[1].is_finite() || !to[0].is_finite() || !to[1].is_finite() || from == to {
+                return Err("invalid hatch line edge".into());
+            }
+            Ok(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(from[0], from[1]),
+                end: Vector2::new(to[0], to[1]),
+            }))
+        }
+        HatchEdgeSpec::Arc { center, radius, start_deg, end_deg, ccw } => {
+            if !radius.is_finite() || radius <= 0.0 || !start_deg.is_finite() || !end_deg.is_finite() {
+                return Err("invalid hatch arc edge".into());
+            }
+            Ok(BoundaryEdge::CircularArc(CircularArcEdge {
+                center: Vector2::new(center[0], center[1]),
+                radius,
+                start_angle: start_deg.to_radians(),
+                end_angle: end_deg.to_radians(),
+                counter_clockwise: ccw,
+            }))
+        }
+        HatchEdgeSpec::Ellipse {
+            center, major_axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter, ccw,
+        } => {
+            let EntityType::Ellipse(el) = ellipse(EllipseSpec {
+                center, axis: major_axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter,
+            })? else {
+                return Err("internal ellipse edge conversion error".into());
+            };
+            Ok(BoundaryEdge::EllipticArc(EllipticArcEdge {
+                center: Vector2::new(el.center.x, el.center.y),
+                major_axis_endpoint: Vector2::new(el.major_axis.x, el.major_axis.y),
+                minor_axis_ratio: el.minor_axis_ratio,
+                start_angle: el.start_parameter,
+                end_angle: el.end_parameter,
+                counter_clockwise: ccw,
+            }))
+        }
+        HatchEdgeSpec::Spline {
+            degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed,
+        } => {
+            let EntityType::Spline(sp) = spline(SplineSpec {
+                degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic: false,
+            })? else {
+                return Err("internal spline edge conversion error".into());
+            };
+            let rational = sp.flags.rational;
+            let cps: Vec<Vector3> = sp
+                .control_points
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| Vector3::new(p.x, p.y, sp.weights.get(i).copied().unwrap_or(1.0)))
+                .collect();
+            Ok(BoundaryEdge::Spline(SplineEdge {
+                degree: sp.degree,
+                rational,
+                periodic: sp.flags.periodic,
+                knots: sp.knots,
+                control_points: cps,
+                fit_points: Vec::new(),
+                start_tangent: Vector2::ZERO,
+                end_tangent: Vector2::ZERO,
+            }))
+        }
+    }
+}
+
+pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
     let mut hatch = Hatch::solid();
-    for (i, ring) in std::iter::once(points).chain(holes).enumerate() {
-        let mut flags = BoundaryPathFlags::POLYLINE;
-        flags.set_external(i == 0);
-        let mut path = BoundaryPath::with_flags(flags);
-        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
-            ring.into_iter().map(|[x, y]| Vector2::new(x, y)).collect(),
-            true,
-        )));
-        hatch.add_path(path);
+    match (spec.points, spec.edges) {
+        (Some(_), Some(_)) => return Err("hatch accepts either points or edges, not both".into()),
+        (None, None) => return Err("hatch requires either points or edges".into()),
+        (Some(raw_pts), None) => {
+            if !spec.hole_edges.is_empty() {
+                return Err("use edges for hatch outer loop when hole_edges are provided".into());
+            }
+            let (outer_pts, outer_b) = normalize_ring_with_bulges(raw_pts, spec.bulges)?;
+            let hb_vec = spec.hole_bulges.unwrap_or_default();
+            if !hb_vec.is_empty() && hb_vec.len() != spec.holes.len() {
+                return Err("hole_bulges length must match holes length".into());
+            }
+            let mut holes = Vec::with_capacity(spec.holes.len());
+            for (i, h) in spec.holes.into_iter().enumerate() {
+                holes.push(normalize_ring_with_bulges(h, hb_vec.get(i).cloned())?);
+            }
+            let total_verts = outer_pts.len() + holes.iter().map(|(p, _)| p.len()).sum::<usize>();
+            let has_bulge = outer_b.iter().any(|&b| b != 0.0)
+                || holes.iter().any(|(_, bs)| bs.iter().any(|&b| b != 0.0));
+            let min_verts = if has_bulge { 2 } else { 3 };
+            if holes.len() > 256
+                || total_verts > 4096
+                || std::iter::once(&outer_pts)
+                    .chain(holes.iter().map(|(p, _)| p))
+                    .any(|r| r.len() < min_verts)
+            {
+                return Err("invalid hatch ring or too many vertices".into());
+            }
+            if !has_bulge {
+                let polygon = Polygon::new(
+                    LineString::from(outer_pts.clone()),
+                    holes.iter().map(|(h, _)| LineString::from(h.clone())).collect(),
+                );
+                if !polygon.is_valid() {
+                    return Err("invalid hatch polygon or hole".into());
+                }
+            }
+            for (i, (ring, bs)) in std::iter::once((outer_pts, outer_b)).chain(holes).enumerate() {
+                let mut flags = BoundaryPathFlags::POLYLINE;
+                flags.set_external(i == 0);
+                let mut path = BoundaryPath::with_flags(flags);
+                let verts: Vec<Vector3> = ring
+                    .into_iter()
+                    .zip(bs)
+                    .map(|([x, y], b)| Vector3::new(x, y, b))
+                    .collect();
+                path.add_edge(BoundaryEdge::Polyline(PolylineEdge {
+                    vertices: verts,
+                    is_closed: true,
+                }));
+                hatch.add_path(path);
+            }
+        }
+        (None, Some(outer_edges)) => {
+            if outer_edges.is_empty() || spec.hole_edges.len() > 256 || !spec.holes.is_empty() {
+                return Err("invalid hatch edge boundary or mixed holes/hole_edges".into());
+            }
+            let total_edges = outer_edges.len() + spec.hole_edges.iter().map(Vec::len).sum::<usize>();
+            if total_edges > 4096 {
+                return Err("hatch edge boundary exceeds 4096 edges".into());
+            }
+            for (i, loop_edges) in std::iter::once(outer_edges).chain(spec.hole_edges).enumerate() {
+                if loop_edges.is_empty() {
+                    return Err("hatch edge loop must not be empty".into());
+                }
+                let mut flags = BoundaryPathFlags::DEFAULT;
+                flags.set_external(i == 0);
+                let mut path = BoundaryPath::with_flags(flags);
+                for edge_spec in loop_edges {
+                    path.add_edge(build_boundary_edge(edge_spec)?);
+                }
+                hatch.add_path(path);
+            }
+        }
     }
     Ok(EntityType::Hatch(Box::new(hatch)))
 }

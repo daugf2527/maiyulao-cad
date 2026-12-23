@@ -300,8 +300,17 @@ pub(super) fn weight(item: &Item) -> usize {
             control_points.as_ref().map_or(0, Vec::len).saturating_mul(8)
                 + fit_points.as_ref().map_or(0, Vec::len).saturating_mul(24)
         }
-        Shape::Hatch { points, holes, .. } => {
-            points.len() + holes.iter().map(Vec::len).sum::<usize>()
+        Shape::Hatch {
+            points,
+            holes,
+            edges,
+            hole_edges,
+            ..
+        } => {
+            points.as_ref().map_or(0, Vec::len)
+                + holes.iter().map(Vec::len).sum::<usize>()
+                + edges.as_ref().map_or(0, Vec::len).saturating_mul(4)
+                + hole_edges.iter().map(Vec::len).sum::<usize>().saturating_mul(4)
         }
         Shape::Mtext { value, .. } => value.len(),
         _ => 1,

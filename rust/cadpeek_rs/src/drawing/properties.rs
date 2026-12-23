@@ -1,10 +1,10 @@
 use super::{
     entities::{positive, valid_name},
-    schema::{LineTypeSpec, Point},
+    schema::{HatchGradientSpec, HatchLineSpec, LineTypeSpec, Point},
 };
 use acadrust::{
     entities::{
-        hatch::{Hatch, HatchPattern, HatchPatternLine},
+        hatch::{Hatch, HatchGradientPattern, HatchPattern, HatchPatternLine, HatchStyleType},
         TextHorizontalAlignment as H, TextVerticalAlignment as V,
     },
     tables::{LineType, LineTypeElement},
@@ -142,36 +142,116 @@ pub(super) fn justify(t: &mut Text, j: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) struct HatchStyleOpts<'a> {
+    pub(super) name: Option<&'a str>,
+    pub(super) scale: Option<f64>,
+    pub(super) angle: Option<f64>,
+    pub(super) origin: Option<Point>,
+    pub(super) style: Option<&'a str>,
+    pub(super) double: Option<bool>,
+    pub(super) custom_lines: Option<&'a [HatchLineSpec]>,
+    pub(super) gradient: Option<&'a HatchGradientSpec>,
+}
+
 pub(super) fn pattern(
     h: &mut Hatch,
     units: i16,
-    name: Option<&str>,
-    scale: Option<f64>,
-    angle: Option<f64>,
-    origin: Option<Point>,
+    opts: HatchStyleOpts<'_>,
 ) -> Result<(), String> {
-    match name.unwrap_or("SOLID").to_ascii_uppercase().as_str() {
-        "SOLID" if scale.is_none() && angle.is_none() && origin.is_none() => return Ok(()),
-        "ANSI31" => {}
-        _ => return Err("expected SOLID without pattern options, or ANSI31".into()),
+    if let Some(style_str) = opts.style {
+        h.style = match style_str.trim().to_ascii_lowercase().as_str() {
+            "normal" => HatchStyleType::Normal,
+            "outer" => HatchStyleType::Outer,
+            "ignore" => HatchStyleType::Ignore,
+            other => return Err(format!("invalid hatch style '{other}'; expected normal, outer, or ignore")),
+        };
     }
-    // ANSI31 starts at 45 degrees; DXF pattern_angle is an additional rotation.
-    let pitch = if matches!(units, 1 | 2) { 0.125 } else { 3.175 };
-    let d = pitch * std::f64::consts::FRAC_1_SQRT_2;
-    let mut pat = HatchPattern::new("ANSI31");
-    pat.add_line(HatchPatternLine {
-        angle: std::f64::consts::FRAC_PI_4,
-        base_point: Vector2::ZERO,
-        offset: Vector2::new(-d, d),
-        dash_lengths: vec![],
-    });
+    if let Some(grad) = opts.gradient {
+        if opts.custom_lines.is_some() || opts.name.is_some_and(|n| !n.eq_ignore_ascii_case("SOLID")) {
+            return Err("gradient hatch cannot be combined with a line pattern".into());
+        }
+        if !grad.angle_deg.is_finite() || !grad.shift.is_finite() || !(0.0..=1.0).contains(&grad.shift) || grad.colors.is_empty() || grad.colors.len() > 8 {
+            return Err("invalid hatch gradient parameters".into());
+        }
+        let grad_name = grad.name.trim().to_ascii_uppercase();
+        if !matches!(grad_name.as_str(), "LINEAR" | "CYLINDER" | "SPHERICAL" | "HEMISPHERICAL" | "INVSPHERICAL" | "CURVED" | "INVCURVED" | "INVCYLINDER" | "INVHEMISPHERICAL") {
+            return Err(format!("unsupported hatch gradient name '{grad_name}'"));
+        }
+        let mut gp = HatchGradientPattern::new();
+        gp.enabled = true;
+        gp.name = grad_name;
+        gp.angle = grad.angle_deg.rem_euclid(360.0).to_radians();
+        gp.shift = grad.shift;
+        gp.is_single_color = grad.colors.len() == 1;
+        for entry in &grad.colors {
+            if !entry.pos.is_finite() || !(0.0..=1.0).contains(&entry.pos) || entry.aci == 0 {
+                return Err("gradient color entry requires 0..1 pos and ACI 1..255".into());
+            }
+            gp.add_color(entry.pos, Color::from_index(entry.aci.into()));
+        }
+        h.is_solid = true;
+        h.gradient_color = gp;
+        return Ok(());
+    }
+    if let Some(lines) = opts.custom_lines {
+        if lines.is_empty() || lines.len() > 64 {
+            return Err("custom hatch pattern_lines must contain 1..64 lines".into());
+        }
+        let mut pat = HatchPattern::new(opts.name.unwrap_or("USER"));
+        let sc = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
+        let extra = opts.angle.unwrap_or(0.0).rem_euclid(360.0).to_radians();
+        let (cea, sea) = (extra.cos(), extra.sin());
+        for line in lines {
+            if !line.angle_deg.is_finite() || !line.offset[0].is_finite() || !line.offset[1].is_finite() || line.dashes.iter().any(|d| !d.is_finite()) {
+                return Err("custom hatch pattern line has non-finite values".into());
+            }
+            let [bx0, by0] = line.base.unwrap_or([0.0, 0.0]);
+            if !bx0.is_finite() || !by0.is_finite() {
+                return Err("custom hatch base point must be finite".into());
+            }
+            let ang = line.angle_deg.to_radians() + extra;
+            let [ox0, oy0] = line.offset;
+            pat.add_line(HatchPatternLine {
+                angle: ang,
+                base_point: Vector2::new((bx0 * cea - by0 * sea) * sc, (bx0 * sea + by0 * cea) * sc),
+                offset: Vector2::new((ox0 * cea - oy0 * sea) * sc, (ox0 * sea + oy0 * cea) * sc),
+                dash_lengths: line.dashes.iter().map(|&d| d * sc).collect(),
+            });
+        }
+        h.is_solid = false;
+        h.is_double = opts.double.unwrap_or(false);
+        h.pattern = pat;
+        h.set_pattern_scale(sc);
+        h.set_pattern_angle(extra);
+        if opts.origin.is_some_and(|[x, y]| !h.set_pattern_origin(Vector2::new(x, y))) {
+            return Err("invalid hatch pattern origin".into());
+        }
+        return Ok(());
+    }
+    let name_upper = opts.name.unwrap_or("SOLID").trim().to_ascii_uppercase();
+    if name_upper == "SOLID" && opts.scale.is_none() && opts.angle.is_none() && opts.origin.is_none() {
+        return Ok(());
+    }
+    let user_scale = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
+    let eff_scale = if matches!(units, 1 | 2) {
+        user_scale / 25.4
+    } else {
+        user_scale
+    };
+    let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, eff_scale, 0.0)
+        .ok_or_else(|| format!("unknown hatch pattern '{name_upper}'; pass SOLID, a standard acad.pat name, or pattern_lines"))?;
+    let mut pat = HatchPattern::new(name_upper);
+    for pl in pat_lines {
+        pat.add_line(pl);
+    }
     h.is_solid = false;
+    h.is_double = opts.double.unwrap_or(false);
     h.pattern = pat;
-    h.set_pattern_scale(positive(scale.unwrap_or(1.), "pattern_scale")?);
-    h.set_pattern_angle(angle.unwrap_or(0.).rem_euclid(360.).to_radians());
+    h.set_pattern_scale(user_scale);
+    h.set_pattern_angle(opts.angle.unwrap_or(0.0).rem_euclid(360.0).to_radians());
     // Keep an explicitly supplied origin (including [0, 0]) in native
     // HATCH metadata as well as applying it to the pattern-line geometry.
-    if origin.is_some_and(|[x, y]| !h.set_pattern_origin(Vector2::new(x, y))) {
+    if opts.origin.is_some_and(|[x, y]| !h.set_pattern_origin(Vector2::new(x, y))) {
         return Err("invalid hatch pattern origin".into());
     }
     Ok(())

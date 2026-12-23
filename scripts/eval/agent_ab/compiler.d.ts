@@ -193,6 +193,7 @@ declare namespace cad {
     spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
+    hatch(boundary: Pt[] | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number }> }; layer?: string; color?: number }): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
@@ -258,6 +259,7 @@ declare namespace cad {
     spline(points: PtLike[], opts?: Opts): this;
     splineFit(fitPoints: PtLike[], opts?: Opts): this;
     splineControl(controlPoints: PtLike[], opts?: Opts): this;
+    hatch(boundary: Pt[] | object, opts?: Opts): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;

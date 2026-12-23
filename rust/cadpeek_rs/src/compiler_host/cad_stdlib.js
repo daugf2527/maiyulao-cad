@@ -833,6 +833,74 @@ class Drawing {
     return useControl ? this.splineControl(points, o) : this.splineFit(points, o);
   }
 
+  hatch(boundary, opts) {
+    const o = opts || {};
+    const self = this;
+    function applyStyle(ent) {
+      if (o.pattern) ent.pattern = String(o.pattern);
+      if (__isFiniteNum(o.scale)) ent.pattern_scale = o.scale;
+      if (__isFiniteNum(o.pattern_scale)) ent.pattern_scale = o.pattern_scale;
+      if (__isFiniteNum(o.angleDeg)) ent.pattern_angle = o.angleDeg;
+      if (__isFiniteNum(o.pattern_angle)) ent.pattern_angle = o.pattern_angle;
+      if (o.origin) ent.origin = __checkPt(o.origin, "hatch.origin");
+      if (o.style) ent.style = String(o.style);
+      if (typeof o.double === "boolean") ent.double = o.double;
+      const lines = o.customLines || o.pattern_lines;
+      if (Array.isArray(lines)) ent.pattern_lines = lines;
+      if (o.gradient) ent.gradient = o.gradient;
+      return self._applyCommon(ent, o);
+    }
+    if (boundary && typeof boundary === "object" && !Array.isArray(boundary)) {
+      if (Array.isArray(boundary.polygons)) {
+        for (let i = 0; i < boundary.polygons.length; i++) {
+          const poly = boundary.polygons[i];
+          this._pushEntity(applyStyle({
+            type: "hatch",
+            points: poly.exterior,
+            holes: Array.isArray(poly.holes) ? poly.holes : [],
+          }));
+        }
+        return this;
+      }
+      if (Array.isArray(boundary.exterior)) {
+        const holes = Array.isArray(boundary.holes) ? boundary.holes : [];
+        const extra = Array.isArray(o.holes) ? o.holes : [];
+        this._pushEntity(applyStyle({
+          type: "hatch",
+          points: boundary.exterior,
+          holes: holes.concat(extra),
+        }));
+        return this;
+      }
+      if (Array.isArray(boundary.edges)) {
+        const ent = { type: "hatch", edges: boundary.edges };
+        const he = boundary.hole_edges || o.hole_edges || o.holeEdges;
+        if (Array.isArray(he)) ent.hole_edges = he;
+        this._pushEntity(applyStyle(ent));
+        return this;
+      }
+      if (Array.isArray(boundary.points)) {
+        const ent = { type: "hatch", points: boundary.points };
+        if (Array.isArray(boundary.bulges)) ent.bulges = boundary.bulges;
+        const holes = boundary.holes || o.holes;
+        if (Array.isArray(holes)) ent.holes = holes;
+        const hb = boundary.hole_bulges || o.hole_bulges || o.holeBulges;
+        if (Array.isArray(hb)) ent.hole_bulges = hb;
+        this._pushEntity(applyStyle(ent));
+        return this;
+      }
+    }
+    if (!Array.isArray(boundary) || boundary.length < 2) {
+      throw new CoachError("COACH_INVALID_HATCH", "hatch requires a point ring, { points, bulges? }, { edges }, or booleanPolygons result");
+    }
+    const ent = { type: "hatch", points: boundary };
+    if (Array.isArray(o.bulges)) ent.bulges = o.bulges;
+    if (Array.isArray(o.holes)) ent.holes = o.holes;
+    if (Array.isArray(o.hole_bulges || o.holeBulges)) ent.hole_bulges = o.hole_bulges || o.holeBulges;
+    this._pushEntity(applyStyle(ent));
+    return this;
+  }
+
   point(x, y, opts) {
     let at;
     let o;
@@ -1435,6 +1503,7 @@ class EditTransaction {
   spline(points, opts) { return this._collect(function (t) { t.spline(points, opts); }); }
   splineFit(fitPoints, opts) { return this._collect(function (t) { t.splineFit(fitPoints, opts); }); }
   splineControl(controlPoints, opts) { return this._collect(function (t) { t.splineControl(controlPoints, opts); }); }
+  hatch(boundary, opts) { return this._collect(function (t) { t.hatch(boundary, opts); }); }
   polyline(points, opts) { return this._collect(function (t) { t.polyline(points, opts); }); }
   point(x, y, opts) { return this._collect(function (t) { t.point(x, y, opts); }); }
   wipeout(points, opts) { return this._collect(function (t) { t.wipeout(points, opts); }); }

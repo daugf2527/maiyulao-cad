@@ -180,13 +180,22 @@ pub(super) enum Shape {
         periodic: bool,
     },
     Hatch {
-        points: Vec<Point>,
+        points: Option<Vec<Point>>,
+        bulges: Option<Vec<f64>>,
         #[serde(default)]
         holes: Vec<Vec<Point>>,
+        hole_bulges: Option<Vec<Vec<f64>>>,
+        edges: Option<Vec<HatchEdgeSpec>>,
+        #[serde(default)]
+        hole_edges: Vec<Vec<HatchEdgeSpec>>,
         pattern: Option<String>,
         pattern_scale: Option<f64>,
         pattern_angle: Option<f64>,
         origin: Option<Point>,
+        style: Option<String>,
+        double: Option<bool>,
+        pattern_lines: Option<Vec<HatchLineSpec>>,
+        gradient: Option<HatchGradientSpec>,
     },
     Mtext {
         at: Point,
@@ -236,6 +245,79 @@ pub(super) enum Shape {
         #[serde(default)]
         offset: f64,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum HatchEdgeSpec {
+    Line {
+        from: Point,
+        to: Point,
+    },
+    Arc {
+        center: Point,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        #[serde(default = "default_true")]
+        ccw: bool,
+    },
+    Ellipse {
+        center: Point,
+        major_axis: Point,
+        ratio: f64,
+        start_angle_deg: Option<f64>,
+        end_angle_deg: Option<f64>,
+        start_parameter: Option<f64>,
+        end_parameter: Option<f64>,
+        #[serde(default = "default_true")]
+        ccw: bool,
+    },
+    Spline {
+        degree: Option<i32>,
+        control_points: Option<Vec<Point>>,
+        knots: Option<Vec<f64>>,
+        weights: Option<Vec<f64>>,
+        fit_points: Option<Vec<Point>>,
+        start_tangent: Option<Point>,
+        end_tangent: Option<Point>,
+        parameterization: Option<String>,
+        #[serde(default)]
+        closed: bool,
+    },
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HatchLineSpec {
+    pub(super) angle_deg: f64,
+    #[serde(default)]
+    pub(super) base: Option<Point>,
+    pub(super) offset: Point,
+    #[serde(default)]
+    pub(super) dashes: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HatchGradientColorSpec {
+    pub(super) pos: f64,
+    pub(super) aci: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HatchGradientSpec {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) angle_deg: f64,
+    #[serde(default)]
+    pub(super) shift: f64,
+    pub(super) colors: Vec<HatchGradientColorSpec>,
 }
 
 #[derive(Deserialize, Clone, Copy, Default)]

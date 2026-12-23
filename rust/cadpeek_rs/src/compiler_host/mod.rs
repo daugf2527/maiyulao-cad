@@ -1907,4 +1907,59 @@ return {{ rDxf, rDwg }};
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pr4_hatch_bulge_edgepath_builtin_patterns_boolean_and_gradient_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_pr4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+function makeDoc() {
+  const d = new cad.Drawing({ units: "mm" });
+  d.layer("H", { color: 8 });
+  // 1. Bulge ring hatch (two-vertex closed circle via bulge=1,1) with AR-CONC built-in pattern
+  d.hatch(
+    { points: [[0, 0], [100, 0]], bulges: [1, 1] },
+    { pattern: "AR-CONC", scale: 2, angleDeg: 15, style: "outer", layer: "H" }
+  );
+  // 2. Mixed EdgePath (line + arc + ellipse + spline) with BRICK pattern
+  d.hatch(
+    {
+      edges: [
+        { type: "line", from: [200, 0], to: [300, 0] },
+        { type: "arc", center: [300, 50], radius: 50, start_deg: 270, end_deg: 90, ccw: true },
+        { type: "spline", fit_points: [[300, 100], [250, 120], [200, 100]], closed: false },
+        { type: "line", from: [200, 100], to: [200, 0] },
+      ],
+    },
+    { pattern: "BRICK", scale: 1, double: false, layer: "H" }
+  );
+  // 3. Direct chaining from cad.booleanPolygons() difference (square minus hole)
+  const diff = cad.booleanPolygons(
+    "difference",
+    [[400, 0], [500, 0], [500, 100], [400, 100]],
+    [[425, 25], [475, 25], [475, 75], [425, 75]]
+  );
+  d.hatch(diff, { pattern: "SOLID", layer: "H" });
+  // 4. Gradient hatch
+  d.hatch(
+    [[600, 0], [700, 0], [700, 100], [600, 100]],
+    { gradient: { name: "LINEAR", angle_deg: 45, shift: 0.5, colors: [{ pos: 0, aci: 1 }, { pos: 1, aci: 5 }] }, layer: "H" }
+  );
+  return d;
+}
+const rDxf = makeDoc().save("pr4.dxf");
+const rDwg = makeDoc().save("pr4.dwg");
+const meas = cad.measure("pr4.dxf", { loops: true });
+return { rDxf, rDwg, diffLoopCount: meas.loop_count };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["result"]["rDxf"]["readback_verified"], json!(true));
+        assert_eq!(out["result"]["rDwg"]["readback_verified"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
