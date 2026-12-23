@@ -3,6 +3,7 @@
 
 mod construction_ir;
 mod decompiler;
+mod decompiler_ext;
 mod doc_handle;
 mod drawing_session;
 mod geometry_audit;
@@ -2086,6 +2087,66 @@ return { threwOpen, segCount: bp.bulges.length, maxBulge: Math.max.apply(null, b
         assert_eq!(out["result"]["hasBulge"], json!(true));
         let max_b = out["result"]["maxBulge"].as_f64().unwrap();
         assert!(max_b <= std::f64::consts::FRAC_PI_8.tan() + 1e-6, "max bulge {max_b} > 90 deg cap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr6_decompiler_and_ir_preserve_new_entities_and_bulges() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_pr6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.point(5, 10);
+d.polyline([[0, 0], [50, 0], [50, 50]], { closed: false, bulges: [0.5, 0, 0] });
+d.ellipse([100, 50], 40, 20, { startAngleDeg: 20, endAngleDeg: 140 });
+d.splineFit([[0, 100], [40, 120], [80, 100], [40, 80]], { closed: true });
+d.hatch({ points: [[200, 0], [260, 0]], bulges: [1, 1] }, { pattern: "SOLID" });
+d.wipeout([[300, 0], [340, 0], [340, 30], [300, 30]]);
+d.leader([[350, 0], [380, 20], [410, 20]]);
+d.multileader([[420, 0]], [460, 20], "NOTE", { height: 5 });
+d.table([500, 50], [["A", "B"], ["1", "2"]], { row_height: 8, column_widths: [20, 15] });
+d.angularDim([0, 200], [40, 200], [0, 240], { offset: 20 });
+d.save("pr6.dxf");
+
+const doc = cad.open("pr6.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let dec = &out["result"];
+        assert_eq!(
+            dec["loss_report"]["skipped_count"],
+            json!(0),
+            "unexpected skipped entities: {}",
+            dec["loss_report"]
+        );
+        let raw_entities = dec["entities"].as_array().expect("entities array");
+        let lifted = construction_ir::lift_entities_to_ir(raw_entities, "mm");
+        let nodes = lifted["nodes"].as_object().expect("ir nodes");
+        assert!(nodes.len() >= 9, "expected >= 9 lifted nodes, got {}", nodes.len());
+        let has_bulge_node = nodes.values().any(|n| {
+            n["spec"]["type"] == "polyline"
+                && n["spec"]["bulges"]
+                    .as_array()
+                    .is_some_and(|bs| bs.iter().any(|b| b.as_f64().unwrap_or(0.0).abs() > 0.1))
+        });
+        assert!(has_bulge_node, "expected lifted polyline node to preserve bulges");
+        let has_ellipse_node = nodes.values().any(|n| n["spec"]["type"] == "ellipse");
+        let has_hatch_node = nodes.values().any(|n| n["spec"]["type"] == "hatch");
+        assert!(has_ellipse_node && has_hatch_node, "expected lifted ellipse and hatch nodes");
+
+        // Replay decompiled JS code end-to-end and verify clean readback!
+        let code = dec["code"].as_str().expect("decompiled code");
+        let replay_code = format!("{code}\nreturn d.save(\"pr6-replay.dxf\").readback_verified;");
+        let replayed =
+            eval_cad_script(&replay_code, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
+        assert_eq!(replayed["result"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

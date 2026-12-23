@@ -83,7 +83,7 @@ pub(super) fn quantize_for_fmt(v: f64) -> Option<f64> {
     Some(if r.abs() < 1e-9 { 0.0 } else { r })
 }
 
-fn fmt_num(v: f64) -> String {
+pub(super) fn fmt_num(v: f64) -> String {
     let Some(r) = quantize_for_fmt(v) else {
         return "0".to_owned();
     };
@@ -106,7 +106,7 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn js_str(s: &str) -> String {
+pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
@@ -575,6 +575,9 @@ pub(super) fn decompile_dimension_entity(
             );
             true
         }
+        acadrust::entities::Dimension::Angular3Pt(da) => {
+            super::decompiler_ext::decompile_angular_3pt_dim(da, handle, layer, entities_json, code)
+        }
         _ => false,
     }
 }
@@ -778,15 +781,26 @@ fn emit_single_entity(
                 ctx.skip("Dimension(unsupported)");
             }
         }
-        other => emit_insert_or_skip(
+        other => match super::decompiler_ext::try_emit_extended(
             other,
-            &EntityMeta {
-                handle: &handle,
-                raw_layer,
-            },
-            ctx,
-            target,
-        ),
+            &handle,
+            raw_layer,
+            &safe_layer,
+            entities_json,
+            code,
+        ) {
+            Ok(true) => ctx.emitted_count += 1,
+            Err(reason) => ctx.skip(reason),
+            Ok(false) => emit_insert_or_skip(
+                other,
+                &EntityMeta {
+                    handle: &handle,
+                    raw_layer,
+                },
+                ctx,
+                target,
+            ),
+        },
     }
 }
 

@@ -1545,6 +1545,11 @@ fn eval_primitive_node(
         "lineardim" | "linear_dim" | "dimension" => eval_prim_linear_dim(obj, params)?,
         "radialdim" | "radial_dim" => eval_prim_radial_dim(obj, "radius", params)?,
         "diameterdim" | "diameter_dim" => eval_prim_radial_dim(obj, "diameter", params)?,
+        "ellipse" | "spline" | "hatch" | "wipeout" | "leader" | "multileader" | "table" => {
+            let mut m = obj.clone();
+            m.insert("type".into(), json!(ty));
+            m
+        }
         _ => {
             return Err(format!(
                 "COACH_IR_UNSUPPORTED_PRIMITIVE: unsupported primitive type '{raw_ty}' in node '{}'",
@@ -2726,7 +2731,13 @@ fn lift_single_entity(raw: &Value) -> Option<(Option<String>, Value)> {
                 return None;
             }
             let closed = obj.get("closed").and_then(Value::as_bool).unwrap_or(false);
-            json!({ "type": "polyline", "points": pts, "closed": closed })
+            let mut spec = json!({ "type": "polyline", "points": pts, "closed": closed });
+            if let Some(bulges) = obj.get("bulges").and_then(Value::as_array) {
+                if bulges.len() == pts.len() {
+                    spec["bulges"] = json!(bulges);
+                }
+            }
+            spec
         }
         "TEXT" => {
             let at = obj
@@ -2764,6 +2775,14 @@ fn lift_single_entity(raw: &Value) -> Option<(Option<String>, Value)> {
         "POINT" => {
             let at = obj.get("at").or_else(|| obj.get("center")).and_then(read_json_xy)?;
             json!({ "type": "point", "at": at })
+        }
+        "ELLIPSE" | "SPLINE" | "HATCH" | "WIPEOUT" | "LEADER" | "MULTILEADER" | "TABLE" => {
+            let mut m = obj.clone();
+            m.remove("handle");
+            m.remove("handle_hex");
+            m.remove("layer");
+            m.insert("type".into(), json!(ty.to_ascii_lowercase()));
+            Value::Object(m)
         }
         _ => return None,
     };
