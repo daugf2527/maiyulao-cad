@@ -151,10 +151,20 @@ struct RawPathEntity {
     geom: RawGeom,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     lineweight_mm: Option<f64>,
     dashed: bool,
     is_fill_only: bool,
     stream_seq: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PathDrawStyle {
+    rgb: Option<[u8; 3]>,
+    alpha: u8,
+    lineweight_mm: Option<f64>,
+    dashed: bool,
+    is_fill_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +181,7 @@ struct RawGlyph {
     adv_mm: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     stream_seq: usize,
 }
 
@@ -186,6 +197,7 @@ struct RawTextEntity {
     angle_rad: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     stream_seq: usize,
 }
 
@@ -226,6 +238,7 @@ impl GlyphRunSig {
 struct RoundDotKey {
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     x_bits: u64,
     y_bits: u64,
     d_bits: u64,
@@ -237,10 +250,11 @@ impl RoundDotKey {
         if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
     }
 
-    fn new(layer: &str, rgb: Option<[u8; 3]>, center: [f64; 2], diameter: f64) -> Self {
+    fn new(layer: &str, rgb: Option<[u8; 3]>, alpha: u8, center: [f64; 2], diameter: f64) -> Self {
         Self {
             layer: layer.to_string(),
             rgb,
+            alpha,
             x_bits: Self::norm_bits(center[0]),
             y_bits: Self::norm_bits(center[1]),
             d_bits: Self::norm_bits(diameter),
@@ -255,6 +269,7 @@ impl RoundDotKey {
 struct ExactLineKey {
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     lw_bits: Option<u64>,
     dashed: bool,
     p0_bits: [u64; 2],
@@ -262,15 +277,8 @@ struct ExactLineKey {
 }
 
 impl ExactLineKey {
-    fn new(
-        layer: &str,
-        rgb: Option<[u8; 3]>,
-        lineweight_mm: Option<f64>,
-        dashed: bool,
-        p0: [f64; 2],
-        p1: [f64; 2],
-    ) -> Self {
-        let (a, b) = if !dashed
+    fn new(layer: &str, style: PathDrawStyle, p0: [f64; 2], p1: [f64; 2]) -> Self {
+        let (a, b) = if !style.dashed
             && p1[0]
                 .total_cmp(&p0[0])
                 .then_with(|| p1[1].total_cmp(&p0[1]))
@@ -282,9 +290,10 @@ impl ExactLineKey {
         };
         Self {
             layer: layer.to_string(),
-            rgb,
-            lw_bits: lineweight_mm.map(RoundDotKey::norm_bits),
-            dashed,
+            rgb: style.rgb,
+            alpha: style.alpha,
+            lw_bits: style.lineweight_mm.map(RoundDotKey::norm_bits),
+            dashed: style.dashed,
             p0_bits: [RoundDotKey::norm_bits(a[0]), RoundDotKey::norm_bits(a[1])],
             p1_bits: [RoundDotKey::norm_bits(b[0]), RoundDotKey::norm_bits(b[1])],
         }
@@ -299,6 +308,7 @@ struct PdfVectorCollector<'b> {
     prop_ocg_names: HashMap<Vec<u8>, String>,
     ocg_stack: Vec<Option<String>>,
     clip_stack: Vec<Rect>,
+    opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
     seen_round_dots: HashMap<RoundDotKey, usize>,
     seen_lines: HashMap<ExactLineKey, usize>,
@@ -345,6 +355,7 @@ impl<'b> PdfVectorCollector<'b> {
             prop_ocg_names,
             ocg_stack: Vec::new(),
             clip_stack: Vec::new(),
+            opacity_stack: Vec::new(),
             paths: Vec::new(),
             seen_round_dots: HashMap::new(),
             seen_lines: HashMap::new(),
@@ -433,19 +444,17 @@ impl<'b> PdfVectorCollector<'b> {
         acc
     }
 
-    fn push_geom(
-        &mut self,
-        geom: RawGeom,
-        rgb: Option<[u8; 3]>,
-        lineweight_mm: Option<f64>,
-        dashed: bool,
-        is_fill_only: bool,
-    ) {
+    #[inline]
+    fn current_opacity(&self) -> f32 {
+        *self.opacity_stack.last().unwrap_or(&1.0)
+    }
+
+    fn push_geom(&mut self, geom: RawGeom, style: PathDrawStyle) {
         let layer = self.current_layer();
         let geom_bb = raw_geom_bbox(&geom);
         let dedup_key = match &geom {
             RawGeom::RoundDot { center, diameter } => {
-                let key = RoundDotKey::new(&layer, rgb, *center, *diameter);
+                let key = RoundDotKey::new(&layer, style.rgb, style.alpha, *center, *diameter);
                 if let Some(&prev_seq) = self.seen_round_dots.get(&key) {
                     if !self.is_occluded_since(prev_seq, geom_bb) {
                         return;
@@ -454,7 +463,7 @@ impl<'b> PdfVectorCollector<'b> {
                 Some((Some(key), None))
             }
             RawGeom::Line { p0, p1 } => {
-                let key = ExactLineKey::new(&layer, rgb, lineweight_mm, dashed, *p0, *p1);
+                let key = ExactLineKey::new(&layer, style, *p0, *p1);
                 if let Some(&prev_seq) = self.seen_lines.get(&key) {
                     if !self.is_occluded_since(prev_seq, geom_bb) {
                         return;
@@ -476,7 +485,7 @@ impl<'b> PdfVectorCollector<'b> {
             if let Some(k) = line_key {
                 self.seen_lines.insert(k, seq);
             }
-        } else if matches!(geom, RawGeom::SolidHatch { .. }) {
+        } else if matches!(geom, RawGeom::SolidHatch { .. }) && style.alpha == 255 {
             if let Some(bb) = geom_bb {
                 self.occluders.push((seq, bb));
             }
@@ -485,12 +494,32 @@ impl<'b> PdfVectorCollector<'b> {
         self.paths.push(RawPathEntity {
             geom,
             layer,
-            rgb,
-            lineweight_mm,
-            dashed,
-            is_fill_only,
+            rgb: style.rgb,
+            alpha: style.alpha,
+            lineweight_mm: style.lineweight_mm,
+            dashed: style.dashed,
+            is_fill_only: style.is_fill_only,
             stream_seq: seq,
         });
+    }
+
+    fn resolve_glyph_paint(
+        &self,
+        paint: &Paint<'_>,
+        draw_mode: &DrawMode,
+    ) -> Option<(Option<[u8; 3]>, u8)> {
+        let rgba = paint_rgba(paint);
+        let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
+        let eff_alpha = if matches!(draw_mode, DrawMode::Invisible) {
+            255
+        } else {
+            let eff = combine_opacity_u8(rgba.map_or(255, |c| c[3]), self.current_opacity());
+            if eff == 0 {
+                return None;
+            }
+            eff
+        };
+        Some((rgb, eff_alpha))
     }
 
     /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
@@ -670,6 +699,18 @@ fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
         ResolvedPaint::Solid { rgb, alpha } => Some([rgb[0], rgb[1], rgb[2], alpha]),
         ResolvedPaint::UnsupportedShading | ResolvedPaint::UnsupportedTiling => None,
     }
+}
+
+#[inline]
+fn combine_opacity_u8(paint_alpha: u8, group_opacity: f32) -> u8 {
+    let g = if group_opacity.is_finite() {
+        group_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (((paint_alpha as f32) / 255.0) * g * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 fn affine_mean_scale(aff: Affine) -> f64 {
@@ -987,9 +1028,15 @@ impl Device<'_> for PdfVectorCollector<'_> {
             self.truncated_entities = true;
             return;
         }
-        let rgb = match resolve_paint(&props.paint) {
+        let (rgb, eff_alpha) = match resolve_paint(&props.paint) {
             ResolvedPaint::Solid { alpha: 0, .. } => return,
-            ResolvedPaint::Solid { rgb, .. } => Some(rgb),
+            ResolvedPaint::Solid { rgb, alpha } => {
+                let eff = combine_opacity_u8(alpha, self.current_opacity());
+                if eff == 0 {
+                    return;
+                }
+                (Some(rgb), eff)
+            }
             ResolvedPaint::UnsupportedShading => {
                 self.unsupported_shadings = self.unsupported_shadings.saturating_add(1);
                 return;
@@ -1016,7 +1063,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(g, rgb, None, false, true);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: None,
+                            dashed: false,
+                            is_fill_only: true,
+                        },
+                    );
                 }
             }
             DrawMode::Stroke(StrokeProps { line_width, line_cap, dash_array, .. }) => {
@@ -1034,7 +1090,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 };
                 for g in convert_subpaths(path, &ctx) {
                     let is_dot = matches!(g, RawGeom::RoundDot { .. });
-                    self.push_geom(g, rgb, if is_dot { None } else { lw_opt }, !is_dot && !dash_array.is_empty(), false);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: if is_dot { None } else { lw_opt },
+                            dashed: !is_dot && !dash_array.is_empty(),
+                            is_fill_only: false,
+                        },
+                    );
                 }
             }
             DrawMode::FillAndStroke(_, StrokeProps { line_width, line_cap, dash_array, .. }) => {
@@ -1049,7 +1114,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &fill_ctx) {
-                    self.push_geom(g, rgb, None, false, true);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: None,
+                            dashed: false,
+                            is_fill_only: true,
+                        },
+                    );
                 }
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
@@ -1065,7 +1139,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 };
                 for g in convert_subpaths(path, &stroke_ctx) {
                     let is_dot = matches!(g, RawGeom::RoundDot { .. });
-                    self.push_geom(g, rgb, if is_dot { None } else { lw_opt }, !is_dot && !dash_array.is_empty(), false);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: if is_dot { None } else { lw_opt },
+                            dashed: !is_dot && !dash_array.is_empty(),
+                            is_fill_only: false,
+                        },
+                    );
                 }
             }
         }
@@ -1086,15 +1169,24 @@ impl Device<'_> for PdfVectorCollector<'_> {
 
     fn push_transparency_group(
         &mut self,
-        _: f32,
+        opacity: f32,
         _: Option<SoftMask<'_>>,
         _: BlendMode,
         _: bool,
         _: bool,
     ) {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let next = (self.current_opacity() * clamped).clamp(0.0, 1.0);
+        self.opacity_stack.push(next);
     }
 
-    fn pop_transparency_group(&mut self) {}
+    fn pop_transparency_group(&mut self) {
+        self.opacity_stack.pop();
+    }
 
     fn draw_glyph_run(
         &mut self,
@@ -1121,7 +1213,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 self.last_fill_glyph_run = None;
             }
         }
-        let rgb = paint_rgba(&props.paint).map(|c| [c[0], c[1], c[2]]);
+        let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
+            return;
+        };
         let layer = self.current_layer();
         let clip = self.current_clip();
 
@@ -1232,6 +1326,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 adv_mm,
                 layer: layer.clone(),
                 rgb,
+                alpha: eff_alpha,
                 stream_seq: seq,
             });
         }
@@ -1364,7 +1459,12 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
                 let dy = gj.y_mm - gi.y_mm;
                 let along = (dx * gi.ux + dy * gi.uy).abs();
                 let perp = (-dx * gi.uy + dy * gi.ux).abs();
-                if da <= 0.12 && h_ratio <= 1.25 && along <= tol_base * 0.35 && perp <= gi.height_mm * 0.25 {
+                if da <= 0.12
+                    && h_ratio <= 1.25
+                    && along <= tol_base * 0.35
+                    && perp <= gi.height_mm * 0.25
+                    && gj.alpha == gi.alpha
+                {
                     drop_flags[idx_j] = true;
                 }
             }
@@ -1412,6 +1512,7 @@ struct TextRunAcc {
     width_factor: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
     stream_seq: usize,
 }
 
@@ -1432,6 +1533,7 @@ impl TextRunAcc {
             width_factor: g.width_factor,
             layer: g.layer.clone(),
             rgb: g.rgb,
+            alpha: g.alpha,
             stream_seq: g.stream_seq,
         }
     }
@@ -1468,6 +1570,7 @@ impl TextRunAcc {
             angle_rad: self.angle,
             layer: self.layer,
             rgb: self.rgb,
+            alpha: self.alpha,
             stream_seq: self.stream_seq,
         });
     }
@@ -1503,7 +1606,8 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 && gap >= -adv_ref * 0.25
                 && gap <= acc.height * 1.1
                 && g.layer == acc.layer
-                && g.rgb == acc.rgb;
+                && g.rgb == acc.rgb
+                && g.alpha == acc.alpha;
             if same_line {
                 let is_space = g.text.chars().all(|c| c.is_whitespace());
                 if !is_space
@@ -1567,9 +1671,12 @@ fn apply_path_style(entity: &mut EntityType, rp: &RawPathEntity) {
     if rp.dashed {
         c.linetype = "DASHED".to_string();
     }
+    if rp.alpha < 255 {
+        c.transparency = acadrust::types::Transparency::Explicit(255u8.saturating_sub(rp.alpha));
+    }
 }
 
-fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>) {
+fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>, alpha: u8) {
     let c = entity.common_mut();
     c.layer = layer.to_string();
     if let Some(rgb) = rgb {
@@ -1578,6 +1685,9 @@ fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>) 
         } else {
             c.color = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
         }
+    }
+    if alpha < 255 {
+        c.transparency = acadrust::types::Transparency::Explicit(255u8.saturating_sub(alpha));
     }
 }
 
@@ -1881,7 +1991,7 @@ fn append_decoded_page_to_doc(
         .with_rotation(rt.angle_rad.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
-        apply_text_style(&mut ent, &rt.layer, rt.rgb);
+        apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
         add_ent(doc, ent, seq);
     }
     order
@@ -3109,5 +3219,74 @@ q 0.03 0 0 0.03 0 0 cm 1 J 24 w 1000 1000 m 1000 1000 l S Q\n";
         let expect_four = 4.0 * PT_TO_MM * 0.5;
         assert!((widths[0] - expect_micro).abs() < 1e-6, "got {}, want {expect_micro}", widths[0]);
         assert!((widths[1] - expect_four).abs() < 1e-6, "got {}, want {expect_four}", widths[1]);
+    }
+
+    #[test]
+    fn pdf_extgstate_and_transparency_group_alpha_propagate_to_cad_entities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_path = dir.path().join("alpha_watermark.pdf");
+        let form_stream = "0 0 0 rg BT /F1 12 Tf 20 80 Td (GROUP) Tj ET";
+        let page_stream = "\
+q /GS20 gs 0 0 0 rg 0 0 0 RG BT /F1 24 Tf 10 20 Td (DRAFT) Tj ET 10 10 m 80 10 l S Q\n\
+q /GS50 gs /Fm1 Do Q\n\
+q /GS0 gs 0 0 0 rg 0 0 0 RG BT /F1 12 Tf 10 120 Td (HIDDEN_VIS) Tj ET 10 110 m 80 110 l S 3 Tr BT /F1 12 Tf 10 140 Td (SHX_3TR) Tj ET Q\n\
+q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> /ExtGState << /GS20 6 0 R /GS50 7 0 R /GS0 8 0 R >> /XObject << /Fm1 9 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{page_stream}\nendstream", page_stream.len()),
+            "<< /Type /ExtGState /ca 0.2 /CA 0.2 >>".to_string(),
+            "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>".to_string(),
+            "<< /Type /ExtGState /ca 0.0 /CA 0.0 >>".to_string(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /Type /Group /S /Transparency /I true >> /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n{form_stream}\nendstream",
+                form_stream.len()
+            ),
+        ];
+        let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let mut offsets = vec![0usize];
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in offsets.iter().skip(1) {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", objs.len() + 1).as_bytes(),
+        );
+        std::fs::write(&pdf_path, pdf).expect("write pdf");
+
+        let out = load_single_pdf_page_for_export(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export alpha_watermark.pdf");
+
+        let mut texts = std::collections::HashMap::new();
+        let mut line_tr = Vec::new();
+        for e in out.doc.entities() {
+            match e {
+                EntityType::Text(t) => {
+                    texts.insert(t.value.clone(), t.common.transparency);
+                }
+                EntityType::Line(l) => {
+                    line_tr.push(l.common.transparency);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(texts.get("DRAFT"), Some(&acadrust::types::Transparency::Explicit(204)));
+        assert_eq!(texts.get("GROUP"), Some(&acadrust::types::Transparency::Explicit(127)));
+        assert_eq!(texts.get("OPAQUE"), Some(&acadrust::types::Transparency::ByLayer));
+        assert!(!texts.contains_key("HIDDEN_VIS"), "visible alpha=0 text must be dropped");
+        assert_eq!(texts.get("SHX_3TR"), Some(&acadrust::types::Transparency::ByLayer), "3 Tr searchable text must survive");
+        assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
     }
 }
