@@ -4454,6 +4454,15 @@ fn load_catalog_header(catalog_dir: &Path) -> Result<CatalogHeader, String> {
     Ok(header)
 }
 
+fn catalog_coverage_from_header(header: &CatalogHeader) -> cad_kernel::DegradationMeta {
+    let reasons = header.degraded_reasons.as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw.get()).ok())
+        .unwrap_or_default();
+    cad_kernel::DegradationMeta::from_reasons(
+        reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
+    )
+}
+
 fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
     Ok(load_catalog_header(catalog_dir)?.manifest)
 }
@@ -4881,14 +4890,7 @@ pub fn search_catalog_paged_rs(
         // Use the header read for this generation; do not re-open it after scanning.
         let header = load_catalog_header(cat_path)?;
         let src = open_verified_catalog_source(cat_path, header.manifest)?;
-        // Frame/graph warnings are unrelated to text search. Only inherit the file-count cap.
-        // Legacy or malformed optional coverage metadata must not break an otherwise valid index.
-        let reasons = header.degraded_reasons.as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw.get()).ok())
-            .unwrap_or_default();
-        let coverage = cad_kernel::DegradationMeta::from_reasons(
-            reasons.into_iter().filter(|reason| reason.starts_with("max_files_truncated(")),
-        );
+        let coverage = catalog_coverage_from_header(&header);
         (cat_path.join("catalog_search.jsonl"), src, coverage)
     };
 
