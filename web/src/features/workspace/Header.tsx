@@ -1,0 +1,84 @@
+import type { ReactNode } from 'react'
+import { FolderOpenIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
+import type { Theme } from '../../lib/types'
+import { Logo, Wordmark } from '../../ui/Brand'
+import { IconButton, ThemeButton } from '../../ui/Buttons'
+import { LanguageMenu } from '../../ui/LanguageMenu'
+
+type Props = {
+  fileName: string
+  sheet: string | undefined
+  sheets: string[]
+  theme: Theme
+  layersOpen: boolean
+  panelOpen: boolean
+  tabs: ReactNode
+  search: ReactNode
+  exportMenu: ReactNode
+  onOpen: () => void
+  onSheet: (name: string) => void
+  onTheme: () => void
+  onHelp: () => void
+  onLayers: () => void
+  onPanel: () => void
+}
+
+export function Header(props: Props) {
+  const { fileName, sheet, sheets, theme, layersOpen, panelOpen, tabs, search, exportMenu } = props
+  return (
+    <header className="relative z-20 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-bar px-2.5">
+      {/* On a wide screen the open sidebar already shows the brand. */}
+      <div
+        className={`grid shrink-0 transition-[grid-template-columns,margin,opacity,visibility] duration-300 ease-fluid ${
+          layersOpen ? 'grid-cols-[1fr] lg:invisible lg:-mr-1.5 lg:grid-cols-[0fr] lg:opacity-0' : 'grid-cols-[1fr]'
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+          <IconButton
+            label={layersOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+            aria-expanded={layersOpen}
+            className="group size-9"
+            onClick={props.onLayers}
+          >
+            {layersOpen ? (
+              <PanelLeftCloseIcon className="size-4" />
+            ) : (
+              <>
+                <span className="group-hover:hidden group-focus-visible:hidden"><Logo size={28} /></span>
+                <PanelLeftOpenIcon className="hidden size-4 group-hover:block group-focus-visible:block" />
+              </>
+            )}
+          </IconButton>
+          <span className="mr-1 max-md:hidden"><Wordmark /></span>
+        </span>
+      </div>
+      <button type="button" className="control min-w-0 shrink px-2" title={`${fileName}. Open another drawing`} onClick={props.onOpen}>
+        <FolderOpenIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="max-w-44 truncate text-ink">{fileName}</span>
+      </button>
+      {sheets.length > 1 && (
+        <select
+          aria-label="Sheet"
+          className="control field-sizing-content max-w-36 px-2 text-ink max-sm:w-20 max-sm:shrink-0"
+          value={sheet ?? ''}
+          onChange={(e) => props.onSheet(e.target.value)}
+        >
+          {sheets.map((name) => <option key={name}>{name}</option>)}
+        </select>
+      )}
+      <div className="mx-auto max-lg:hidden">{tabs}</div>
+      <div className="ml-auto flex items-center gap-1.5 max-md:shrink-0 md:min-w-0 lg:ml-0">
+        <div className="min-w-0 max-md:hidden">{search}</div>
+        <IconButton label="Mouse and keys (?)" aria-haspopup="dialog" className="max-md:hidden" onClick={props.onHelp}>
+          <KeyboardIcon className="size-3.5" />
+        </IconButton>
+        <LanguageMenu />
+        <ThemeButton theme={theme} onClick={props.onTheme} />
+        <IconButton label={panelOpen ? 'Hide details' : 'Show details'} aria-expanded={panelOpen} onClick={props.onPanel}>
+          <PanelRightIcon className="size-3.5" />
+        </IconButton>
+        {exportMenu}
+      </div>
+    </header>
+  )
+}

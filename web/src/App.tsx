@@ -1,122 +1,134 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+import { useMutation } from '@tanstack/react-query'
+import { StartScreen } from './features/start/StartScreen'
+import { Workspace } from './features/workspace/Workspace'
+import { api } from './lib/api'
+import type { Doc, Theme } from './lib/types'
+import { Logo } from './ui/Brand'
 
-function App() {
-  const [count, setCount] = useState(0)
+type Role = 'main' | 'before'
+type Toast = { id: number; message: string; bad: boolean }
 
-  return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+const firstTheme = (): Theme => {
+  const saved = localStorage.getItem('maiyulao-theme')
+  if (saved === 'light' || saved === 'dark') return saved
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
-export default App
+export default function App() {
+  const [theme, setTheme] = useState(firstTheme)
+  const [doc, setDoc] = useState<Doc | null>(null)
+  const [before, setBefore] = useState<Doc | null>(null)
+  const [toast, setToast] = useState<Toast | null>(null)
+  const [dropping, setDropping] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const role = useRef<Role>('main')
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+  }, [theme])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), toast.bad ? 7000 : 3500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const notify = useCallback((message: string, bad = false) => setToast({ id: Date.now(), message, bad }), [])
+
+  const open = useMutation({
+    mutationFn: async ({ source, as }: { source: File | string; as: Role }) => {
+      const next = await (typeof source === 'string' ? api.openSample(source) : api.openFile(source))
+      // Read it once now, so a broken file is reported before the current drawing is replaced.
+      await api.inspect(next.id, 'auto')
+      return { next, as }
+    },
+    onSuccess: ({ next, as }) => {
+      if (as === 'before') {
+        setBefore(next)
+        return
+      }
+      setDoc(next)
+      setBefore(null)
+    },
+    onError: (error) => doc && notify(error.message, true),
+  })
+
+  const choose = (as: Role) => {
+    role.current = as
+    fileInput.current?.click()
+  }
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    localStorage.setItem('maiyulao-theme', next)
+    setTheme(next)
+  }
+  const onDrop = (event: DragEvent) => {
+    event.preventDefault()
+    setDropping(false)
+    const file = event.dataTransfer.files[0]
+    if (file) open.mutate({ source: file, as: 'main' })
+  }
+
+  return (
+    <div
+      className="relative h-full"
+      onDragOver={(event) => {
+        event.preventDefault()
+        if (event.dataTransfer.types.includes('Files')) setDropping(true)
+      }}
+      onDragLeave={(event) => !event.currentTarget.contains(event.relatedTarget as Node | null) && setDropping(false)}
+      onDrop={onDrop}
+    >
+      <input
+        ref={fileInput}
+        type="file"
+        accept=".dwg,.dxf"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if (file) open.mutate({ source: file, as: role.current })
+        }}
+      />
+      {doc ? (
+        <Workspace
+          key={doc.id}
+          doc={doc}
+          before={before}
+          theme={theme}
+          opening={open.isPending}
+          notify={notify}
+          onTheme={toggleTheme}
+          onOpen={() => choose('main')}
+          onOpenBefore={() => choose('before')}
+          onClearBefore={() => setBefore(null)}
+        />
+      ) : (
+        <StartScreen
+          theme={theme}
+          opening={open.isPending}
+          error={open.error}
+          onTheme={toggleTheme}
+          onChoose={() => choose('main')}
+          onSample={(name) => open.mutate({ source: name, as: 'main' })}
+        />
+      )}
+      {dropping && (
+        <div className="pointer-events-none absolute inset-3 z-40 grid place-items-center rounded-xl border-2 border-dashed border-accent bg-accent-soft">
+          <p className="floating rounded-lg px-5 py-3 font-semibold text-ink">Drop to open this drawing</p>
+        </div>
+      )}
+      {toast && (
+        <div
+          key={toast.id}
+          role={toast.bad ? 'alert' : 'status'}
+          className="floating rise absolute bottom-16 left-1/2 z-40 flex max-w-[90vw] -translate-x-1/2 items-center gap-3 rounded-lg px-3 py-2"
+        >
+          <Logo size={22} />
+          <p className="font-medium text-ink">{toast.message}</p>
+        </div>
+      )}
+    </div>
+  )
+}

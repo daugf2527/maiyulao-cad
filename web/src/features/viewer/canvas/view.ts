@@ -1,0 +1,65 @@
+import type { Box, Drawing, Point } from '../../../../shared/types.ts'
+
+/** What part of the drawing is on screen: top-left corner in drawing pixels, and zoom. */
+export type View = { x: number; y: number; k: number }
+export type Size = { width: number; height: number }
+export type Sheet = Pick<Drawing, 'bbox' | 'width' | 'height'>
+
+const span = (value: number) => (Math.abs(value) > 0 ? value : 1)
+
+export function worldToSheet(sheet: Sheet, p: Point): Point {
+  const [xmin, ymin, xmax, ymax] = sheet.bbox
+  return {
+    x: ((p.x - xmin) / span(xmax - xmin)) * sheet.width,
+    y: ((ymax - p.y) / span(ymax - ymin)) * sheet.height,
+  }
+}
+
+export function sheetToWorld(sheet: Sheet, p: Point): Point {
+  const [xmin, ymin, xmax, ymax] = sheet.bbox
+  return {
+    x: xmin + (p.x / sheet.width) * (xmax - xmin),
+    y: ymax - (p.y / sheet.height) * (ymax - ymin),
+  }
+}
+
+export const toScreen = (view: View, p: Point): Point => ({ x: (p.x - view.x) * view.k, y: (p.y - view.y) * view.k })
+export const fromScreen = (view: View, p: Point): Point => ({ x: p.x / view.k + view.x, y: p.y / view.k + view.y })
+
+/** Zooms around a screen point, so whatever is under the pointer stays there. */
+export function zoomAt(view: View, at: Point, factor: number, limits: [number, number]): View {
+  const k = Math.min(limits[1], Math.max(limits[0], view.k * factor))
+  const fixed = fromScreen(view, at)
+  return { k, x: fixed.x - at.x / k, y: fixed.y - at.y / k }
+}
+
+export function fitRect(rect: { x: number; y: number; width: number; height: number }, screen: Size, pad: number): View {
+  const k = Math.min(
+    Math.max(1, screen.width - pad * 2) / Math.max(rect.width, 1e-6),
+    Math.max(1, screen.height - pad * 2) / Math.max(rect.height, 1e-6),
+  )
+  return {
+    k,
+    x: rect.x + rect.width / 2 - screen.width / 2 / k,
+    y: rect.y + rect.height / 2 - screen.height / 2 / k,
+  }
+}
+
+export function boxToSheet(sheet: Sheet, box: Box) {
+  const a = worldToSheet(sheet, { x: box[0], y: box[3] })
+  const b = worldToSheet(sheet, { x: box[2], y: box[1] })
+  return { x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y }
+}
+
+/** Keeps the same place on screen when another version with a different size is shown. */
+export function carryView(from: Sheet, to: Sheet, view: View, screen: Size): View {
+  const center = fromScreen(view, { x: screen.width / 2, y: screen.height / 2 })
+  const next = worldToSheet(to, sheetToWorld(from, center))
+  const scale = (sheet: Sheet) => sheet.width / span(sheet.bbox[2] - sheet.bbox[0])
+  const k = (view.k * scale(from)) / scale(to)
+  return { k, x: next.x - screen.width / 2 / k, y: next.y - screen.height / 2 / k }
+}
+
+
+/** How much of the drawing one screen pixel covers. */
+export const worldPerPixel = (sheet: Sheet, view: View) => span(sheet.bbox[2] - sheet.bbox[0]) / sheet.width / view.k
