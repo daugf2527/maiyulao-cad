@@ -153,6 +153,7 @@ struct RawGlyph {
     uy: f64,
     angle_rad: f64,
     height_mm: f64,
+    cap_ratio: Option<f64>,
     width_factor: f64,
     adv_mm: f64,
     layer: String,
@@ -188,6 +189,7 @@ struct PdfVectorCollector<'b> {
     raster_area_mm2: f64,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
+    font_cap_ratios: HashMap<u128, f64>,
 }
 
 impl<'b> PdfVectorCollector<'b> {
@@ -223,6 +225,7 @@ impl<'b> PdfVectorCollector<'b> {
             raster_area_mm2: 0.0,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
+            font_cap_ratios: HashMap::new(),
         }
     }
 
@@ -821,6 +824,31 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
                 None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
             };
+            let cap_ratio = match &**g {
+                Glyph::Outline(og) => {
+                    let fk = og.identifier().font_key();
+                    if let Some(&cached) = self.font_cap_ratios.get(&fk) {
+                        Some(cached)
+                    } else if let Some(ch) = text_str.chars().next().filter(|_| text_str.chars().count() == 1) {
+                        let is_cap_ref = matches!(ch, 'A'..='P' | 'R'..='Z' | '0'..='9') && ch != 'J';
+                        if is_cap_ref {
+                            let bb = og.outline().bounding_box();
+                            let ratio = bb.height() / UNITS_PER_EM_F64;
+                            if ratio.is_finite() && (0.45..=0.95).contains(&ratio) {
+                                self.font_cap_ratios.insert(fk, ratio);
+                                Some(ratio)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Glyph::Type3(_) => None,
+            };
             self.glyphs.push(RawGlyph {
                 text: text_str,
                 x_mm: origin.x,
@@ -829,6 +857,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 uy,
                 angle_rad,
                 height_mm,
+                cap_ratio,
                 width_factor,
                 adv_mm,
                 layer: layer.clone(),
@@ -837,9 +866,17 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
     }
 
-    fn draw_image(&mut self, _: Image<'_, '_>, props: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
         self.raster_images = self.raster_images.saturating_add(1);
-        let area = crate::pdf_guard::unit_square_intersection_area(props.transform, self.page_bbox_mm);
+        let clip_rect = self
+            .current_clip()
+            .map_or(self.page_bbox_mm, |c| c.intersect(self.page_bbox_mm));
+        let area = crate::pdf_guard::image_rect_intersection_area(
+            props.transform,
+            image.width() as f64,
+            image.height() as f64,
+            clip_rect,
+        );
         self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
     }
 
@@ -903,6 +940,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     let mut uy = 0.0_f64;
     let mut angle = 0.0_f64;
     let mut height = 1.0_f64;
+    let mut cap_ratio: Option<f64> = None;
     let mut width_factor = 1.0_f64;
     let mut layer = String::new();
     let mut rgb: Option<[u8; 3]> = None;
@@ -918,6 +956,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                  ux: f64,
                  uy: f64,
                  height: f64,
+                 cap_ratio: Option<f64>,
                  width_factor: f64,
                  angle: f64,
                  layer: &str,
@@ -928,15 +967,19 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
             let end_y = prev_y + uy * prev_adv;
             let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
             let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
-            let eff_wf = width_factor;
+            // Convert PDF em-box size to CAD cap-height using the font's measured uppercase
+            // glyph outline ratio when available; otherwise invert the renderer's single
+            // source-of-truth `EM_PER_HEIGHT` contract so CJK/Type3 runs round-trip at 1:1 em.
+            let cap_scale = cap_ratio.unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
+            let cad_height_mm = (height * cap_scale).max(0.05);
             out.push(RawTextEntity {
                 text: trimmed.to_string(),
                 x_mm: start_x,
                 y_mm: start_y,
                 cx_mm: cx,
                 cy_mm: cy,
-                height_mm: height,
-                width_factor: eff_wf,
+                height_mm: cad_height_mm,
+                width_factor,
                 angle_rad: angle,
                 layer: layer.to_string(),
                 rgb,
@@ -977,11 +1020,14 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 prev_x = g.x_mm;
                 prev_y = g.y_mm;
                 prev_adv = g.adv_mm;
+                if cap_ratio.is_none() {
+                    cap_ratio = g.cap_ratio;
+                }
                 continue;
             }
             flush(
                 &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                width_factor, angle, &layer, rgb,
+                cap_ratio, width_factor, angle, &layer, rgb,
             );
         }
 
@@ -1000,6 +1046,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
         uy = g.uy;
         angle = g.angle_rad;
         height = g.height_mm;
+        cap_ratio = g.cap_ratio;
         width_factor = g.width_factor;
         layer = g.layer.clone();
         rgb = g.rgb;
@@ -1008,7 +1055,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if active {
         flush(
             &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            width_factor, angle, &layer, rgb,
+            cap_ratio, width_factor, angle, &layer, rgb,
         );
     }
     out

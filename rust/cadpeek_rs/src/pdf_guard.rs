@@ -349,13 +349,23 @@ pub(crate) fn clip_polygon_rect(pts: &[[f64; 2]], rect: Rect) -> Vec<[f64; 2]> {
     if p.len() >= 3 { p } else { Vec::new() }
 }
 
-/// Compute clipped area of the transformed unit image square `[0, 1]^2` inside `page_bbox`.
-pub(crate) fn unit_square_intersection_area(aff: Affine, page_bbox: Rect) -> f64 {
+/// Compute clipped area of the transformed image pixel rectangle `[0, img_w] x [0, img_h]`
+/// inside `clip_rect`. In `hayro-interpret 0.10`, `ImageDrawProps::transform` maps image pixel
+/// coordinates (not the unit square `[0, 1]^2`) into page space (`x_object/image.rs:145-153`).
+pub(crate) fn image_rect_intersection_area(
+    aff: Affine,
+    img_w: f64,
+    img_h: f64,
+    clip_rect: Rect,
+) -> f64 {
+    if !img_w.is_finite() || !img_h.is_finite() || img_w <= 0.0 || img_h <= 0.0 {
+        return 0.0;
+    }
     let quad: [[f64; 2]; 4] = [
         Point::new(0.0, 0.0),
-        Point::new(1.0, 0.0),
-        Point::new(1.0, 1.0),
-        Point::new(0.0, 1.0),
+        Point::new(img_w, 0.0),
+        Point::new(img_w, img_h),
+        Point::new(0.0, img_h),
     ]
     .map(|p| {
         let t = aff * p;
@@ -364,7 +374,7 @@ pub(crate) fn unit_square_intersection_area(aff: Affine, page_bbox: Rect) -> f64
     if quad.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
         return 0.0;
     }
-    let clipped = clip_polygon_rect(&quad, page_bbox);
+    let clipped = clip_polygon_rect(&quad, clip_rect);
     if clipped.len() < 3 {
         return 0.0;
     }
@@ -427,9 +437,11 @@ mod tests {
         assert_eq!(poly.len(), 4);
         assert!(poly.iter().all(|p| p[0] >= 10.0 - 1e-9 && p[0] <= 30.0 + 1e-9));
 
-        // 100x100 image shifted so half falls outside [0,0..100,100] -> area = 5000.
+        // Real multi-pixel image (4367x3214, matching `hayro-interpret` pixel-space CTM):
+        // shifted so half falls outside [0,0..100,100] -> clipped area must equal 5000 (not ~1e-3!).
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let aff = Affine::translate((50.0, 0.0)) * Affine::scale(100.0);
-        assert!((unit_square_intersection_area(aff, page) - 5000.0).abs() < 1e-6);
+        let aff = Affine::new([100.0 / 4367.0, 0.0, 0.0, -100.0 / 3214.0, 50.0, 100.0]);
+        let area = image_rect_intersection_area(aff, 4367.0, 3214.0, page);
+        assert!((area - 5000.0).abs() < 1e-4, "expected 5000.0, got {area}");
     }
 }
