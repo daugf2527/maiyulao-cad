@@ -323,6 +323,7 @@ fn is_ttf_text_primitive(emitter: &RasterEmitter<'_, '_>, pt: &PositionedTextDat
 struct PendingTtfText<'a> {
     data: &'a PositionedTextData,
     rgb: (u8, u8, u8),
+    alpha: u8,
     clip_id: Option<u32>,
 }
 
@@ -487,7 +488,7 @@ impl<'a> VelloDriver<'a> {
         }
         self.flush_vectors_to_pixmap(emitter)?;
         for item in self.pending_ttf.drain(..) {
-            emitter.emit_ttf_text(item.data, item.rgb, item.clip_id);
+            emitter.emit_ttf_text(item.data, (item.rgb, item.alpha), item.clip_id);
         }
         Ok(())
     }
@@ -905,12 +906,13 @@ impl<'a> VelloDriver<'a> {
         &mut self,
         emitter: &mut RasterEmitter<'_, '_>,
         pt: &'a PositionedTextData,
-        rgb: (u8, u8, u8),
+        style: &StyleEntry,
         clip_id: Option<u32>,
     ) {
-        if pt.text.is_empty() {
+        if pt.text.is_empty() || style.alpha == 0 {
             return;
         }
+        let rgb = emitter.canvas.lut.resolve_resolved(style.color);
         let h_abs = pt.height_world.abs();
         if !pt.primary_font.is_empty() || !pt.big_font.is_empty() {
             let expanded: Option<String> = (pt.text.contains('\t') || pt.text.contains('\r'))
@@ -927,7 +929,8 @@ impl<'a> VelloDriver<'a> {
                     * emitter.canvas.proj.px_scale()
                     * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
                 if em_px < emitter.canvas.min_text_px_h {
-                    let placement = crate::render::TextPlacement::from_rich(pt);
+                    let mut placement = crate::render::TextPlacement::from_rich(pt);
+                    placement.alpha = style.alpha;
                     if let Some((p0, p1, bar_w_px, alpha)) =
                         crate::render::compute_text_greeking_bar(
                             &placement,
@@ -962,7 +965,7 @@ impl<'a> VelloDriver<'a> {
                 );
                 let opts = VelloStrokeOpts {
                     rgb,
-                    alpha: 255,
+                    alpha: style.alpha,
                     width,
                     dash: None,
                     force_butt_cap: false,
@@ -1010,7 +1013,8 @@ impl<'a> VelloDriver<'a> {
                         .chars()
                         .map(|ch| font.advance_width(ch, 1.0) as f64)
                         .sum::<f64>();
-                let placement = crate::render::TextPlacement::from_rich(pt);
+                let mut placement = crate::render::TextPlacement::from_rich(pt);
+                placement.alpha = style.alpha;
                 if let Some((p0, p1, bar_w_px, alpha)) = crate::render::compute_text_greeking_bar(
                     &placement,
                     est_w,
@@ -1036,6 +1040,7 @@ impl<'a> VelloDriver<'a> {
         self.pending_ttf.push(PendingTtfText {
             data: pt,
             rgb,
+            alpha: style.alpha,
             clip_id,
         });
     }
@@ -1208,8 +1213,7 @@ impl<'a> VelloDriver<'a> {
                 self.emit_point_marker(emitter, *pos, style, stroke_alpha);
             }
             RichPrimitive::PositionedText(pt_data) => {
-                let rgb = emitter.canvas.lut.resolve_resolved(style.color);
-                self.emit_positioned_text(emitter, pt_data.as_ref(), rgb, clip_id);
+                self.emit_positioned_text(emitter, pt_data.as_ref(), style, clip_id);
             }
         }
         Ok(())
