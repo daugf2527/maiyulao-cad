@@ -144,6 +144,30 @@ const f = new Flange({ outerR: 120, boreR: 40, boltCount: 8 });
 }
 
 #[test]
+fn flat_map_reads_each_returned_array_before_the_next_call() {
+    let script = r#"
+const point = [0, 0];
+const reused = [1, 2].flatMap((x) => { point[0] = x; point[1] = x * 10; return point; });
+const nested = [1, 2].flatMap((x) => [[x], x]);
+const scalars = [1, 2].flatMap((x) => x * 2);
+const dropped = [1, 2, 3].flatMap((x) => (x === 2 ? [] : [x]));
+const sparse = [1, , 3];
+let calls = 0;
+const holes = sparse.flatMap((x) => { calls++; return [x, , x]; });
+const args = [7].flatMap(function (x, i, all) { return [x, i, all.length, this.k]; }, { k: "k" });
+({ reused, nested, scalars, dropped, holes, calls, args })
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("flatMap script");
+    assert_eq!(out.value["reused"], json!([1, 10, 2, 20]));
+    assert_eq!(out.value["nested"], json!([[1], 1, [2], 2]));
+    assert_eq!(out.value["scalars"], json!([2, 4]));
+    assert_eq!(out.value["dropped"], json!([1, 3]));
+    assert_eq!(out.value["holes"], json!([1, 1, 3, 3]));
+    assert_eq!(out.value["calls"], json!(2));
+    assert_eq!(out.value["args"], json!([7, 0, 1, "k"]));
+}
+
+#[test]
 fn supports_for_of_destructuring_hofs_object_json_regex_and_deterministic_builtins() {
     let vm = CadVm::new(CadVmConfig {
         random_seed: 42,

@@ -33,7 +33,12 @@ function $$find(a, f, thisArg) { const n = a.length; for (let i = 0; i < n; i++)
 function $$findIndex(a, f, thisArg) { const n = a.length; for (let i = 0; i < n; i++) if (f.call(thisArg, a[i], i, a)) return i; return -1; }
 function $$findLast(a, f, thisArg) { for (let i = a.length - 1; i >= 0; i--) { const value = a[i]; if (f.call(thisArg, value, i, a)) return value; } }
 function $$findLastIndex(a, f, thisArg) { for (let i = a.length - 1; i >= 0; i--) if (f.call(thisArg, a[i], i, a)) return i; return -1; }
-function $$flatMap(a, f, thisArg) { return $$map(a, f, thisArg).flat(1); }
+function $$flatMap(a, f, thisArg) {
+  // Copy each returned array at once: the callback may reuse and change it on the next call.
+  const n = a.length; const parts = [];
+  for (let i = 0; i < n; i++) if ($$has(a, i)) { const value = f.call(thisArg, a[i], i, a); parts.push(Array.isArray(value) ? value.slice() : value); }
+  return parts.flat(1);
+}
 function $$reduce(a, f, initial, supplied) {
   const n = a.length; let i = 0; let result = initial;
   if (!supplied) { while (i < n && !$$has(a, i)) i++; if (i >= n) throw new TypeError('Reduce of empty array with no initial value'); result = a[i]; i++; }
