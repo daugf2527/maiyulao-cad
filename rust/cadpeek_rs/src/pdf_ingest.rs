@@ -32,7 +32,7 @@ use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::Pdf;
-use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Point, Rect, Shape};
+use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps,
@@ -138,6 +138,12 @@ enum RawGeom {
     SolidHatch {
         loops: Vec<Vec<[f64; 2]>>,
     },
+    /// Zero-length stroked subpath with `Cap::Round` and positive line width
+    /// (ISO 32000-2 §8.5.3.2): rendered as an exact filled circle (AutoCAD `DONUT`).
+    RoundDot {
+        center: [f64; 2],
+        diameter: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +222,75 @@ impl GlyphRunSig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RoundDotKey {
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    x_bits: u64,
+    y_bits: u64,
+    d_bits: u64,
+}
+
+impl RoundDotKey {
+    #[inline]
+    fn norm_bits(v: f64) -> u64 {
+        if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+    }
+
+    fn new(layer: &str, rgb: Option<[u8; 3]>, center: [f64; 2], diameter: f64) -> Self {
+        Self {
+            layer: layer.to_string(),
+            rgb,
+            x_bits: Self::norm_bits(center[0]),
+            y_bits: Self::norm_bits(center[1]),
+            d_bits: Self::norm_bits(diameter),
+        }
+    }
+}
+
+/// Bit-exact deduplication key for coincident `LINE` segments between opaque occluders
+/// (`SolidHatch` / `RasterImage`). Solid lines canonicalize endpoint order; dashed lines
+/// preserve `(p0, p1)` direction because dash phase starts at `p0`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExactLineKey {
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    lw_bits: Option<u64>,
+    dashed: bool,
+    p0_bits: [u64; 2],
+    p1_bits: [u64; 2],
+}
+
+impl ExactLineKey {
+    fn new(
+        layer: &str,
+        rgb: Option<[u8; 3]>,
+        lineweight_mm: Option<f64>,
+        dashed: bool,
+        p0: [f64; 2],
+        p1: [f64; 2],
+    ) -> Self {
+        let (a, b) = if !dashed
+            && p1[0]
+                .total_cmp(&p0[0])
+                .then_with(|| p1[1].total_cmp(&p0[1]))
+                .is_lt()
+        {
+            (p1, p0)
+        } else {
+            (p0, p1)
+        };
+        Self {
+            layer: layer.to_string(),
+            rgb,
+            lw_bits: lineweight_mm.map(RoundDotKey::norm_bits),
+            dashed,
+            p0_bits: [RoundDotKey::norm_bits(a[0]), RoundDotKey::norm_bits(a[1])],
+            p1_bits: [RoundDotKey::norm_bits(b[0]), RoundDotKey::norm_bits(b[1])],
+        }
+    }
+}
+
 struct PdfVectorCollector<'b> {
     page_bbox_mm: Rect,
     page_area_mm2: f64,
@@ -225,6 +300,9 @@ struct PdfVectorCollector<'b> {
     ocg_stack: Vec<Option<String>>,
     clip_stack: Vec<Rect>,
     paths: Vec<RawPathEntity>,
+    seen_round_dots: HashMap<RoundDotKey, usize>,
+    seen_lines: HashMap<ExactLineKey, usize>,
+    occluders: Vec<(usize, Rect)>,
     glyphs: Vec<RawGlyph>,
     images: Vec<crate::pdf_images::RawRasterImage>,
     capture_images: bool,
@@ -268,6 +346,9 @@ impl<'b> PdfVectorCollector<'b> {
             ocg_stack: Vec::new(),
             clip_stack: Vec::new(),
             paths: Vec::new(),
+            seen_round_dots: HashMap::new(),
+            seen_lines: HashMap::new(),
+            occluders: Vec::new(),
             glyphs: Vec::new(),
             images: Vec::new(),
             capture_images: false,
@@ -360,21 +441,97 @@ impl<'b> PdfVectorCollector<'b> {
         dashed: bool,
         is_fill_only: bool,
     ) {
+        let layer = self.current_layer();
+        let geom_bb = raw_geom_bbox(&geom);
+        let dedup_key = match &geom {
+            RawGeom::RoundDot { center, diameter } => {
+                let key = RoundDotKey::new(&layer, rgb, *center, *diameter);
+                if let Some(&prev_seq) = self.seen_round_dots.get(&key) {
+                    if !self.is_occluded_since(prev_seq, geom_bb) {
+                        return;
+                    }
+                }
+                Some((Some(key), None))
+            }
+            RawGeom::Line { p0, p1 } => {
+                let key = ExactLineKey::new(&layer, rgb, lineweight_mm, dashed, *p0, *p1);
+                if let Some(&prev_seq) = self.seen_lines.get(&key) {
+                    if !self.is_occluded_since(prev_seq, geom_bb) {
+                        return;
+                    }
+                }
+                Some((None, Some(key)))
+            }
+            _ => None,
+        };
         if !self.try_claim_entity() {
             return;
         }
         let seq = self.next_stream_seq;
         self.next_stream_seq = self.next_stream_seq.saturating_add(1);
+        if let Some((dot_key, line_key)) = dedup_key {
+            if let Some(k) = dot_key {
+                self.seen_round_dots.insert(k, seq);
+            }
+            if let Some(k) = line_key {
+                self.seen_lines.insert(k, seq);
+            }
+        } else if matches!(geom, RawGeom::SolidHatch { .. }) {
+            if let Some(bb) = geom_bb {
+                self.occluders.push((seq, bb));
+            }
+        }
         self.short_strokes = self.short_strokes.saturating_add(count_glyph_sized_strokes(&geom));
         self.paths.push(RawPathEntity {
             geom,
-            layer: self.current_layer(),
+            layer,
             rgb,
             lineweight_mm,
             dashed,
             is_fill_only,
             stream_seq: seq,
         });
+    }
+
+    /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
+    fn is_occluded_since(&self, prev_seq: usize, bb: Option<Rect>) -> bool {
+        let Some(bb) = bb else {
+            return true;
+        };
+        self.occluders
+            .iter()
+            .rev()
+            .take_while(|(occ_seq, _)| *occ_seq > prev_seq)
+            .any(|(_, occ)| {
+                bb.x0 <= occ.x1 && bb.x1 >= occ.x0 && bb.y0 <= occ.y1 && bb.y1 >= occ.y0
+            })
+    }
+}
+
+fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
+    match geom {
+        RawGeom::Line { p0, p1 } => {
+            Some(Rect::new(p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])))
+        }
+        RawGeom::RoundDot { center, diameter } => {
+            let r = diameter * 0.5;
+            Some(Rect::new(center[0] - r, center[1] - r, center[0] + r, center[1] + r))
+        }
+        RawGeom::SolidHatch { loops } => {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for lp in loops {
+                for p in lp {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+            }
+            (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+                .then_some(Rect::new(x0, y0, x1, y1))
+        }
+        _ => None,
     }
 }
 
@@ -428,7 +585,10 @@ fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
             }
             count
         }
-        RawGeom::Ellipse { .. } | RawGeom::Spline { .. } | RawGeom::SolidHatch { .. } => 0,
+        RawGeom::Ellipse { .. }
+        | RawGeom::Spline { .. }
+        | RawGeom::SolidHatch { .. }
+        | RawGeom::RoundDot { .. } => 0,
     }
 }
 
@@ -524,16 +684,41 @@ struct SubpathCtx {
     is_white_fill: bool,
     page_area_mm2: f64,
     curve_mode: PdfCurveMode,
+    line_cap: Cap,
+    stroke_width_mm: Option<f64>,
 }
 
-fn split_transformed_subpaths(path: &BezPath, transform: Affine) -> Vec<Vec<PathEl>> {
-    let mut subpaths: Vec<Vec<PathEl>> = Vec::new();
-    let mut cur: Vec<PathEl> = Vec::new();
+/// Detect a zero-length PDF subpath in **pre-CTM user space**, including the exact
+/// `p.x += 0.0001` nudge injected by `hayro-interpret` (`src/interpret/mod.rs:297`) when
+/// `LineTo` matches `last_point`.
+fn zero_length_subpath_anchor(raw_sp: &[PathEl]) -> Option<Point> {
+    let PathEl::MoveTo(p0) = *raw_sp.first()? else {
+        return None;
+    };
+    if raw_sp.len() < 2 {
+        return None;
+    }
+    let nudged_x = p0.x + 0.0001;
+    let all_at_anchor = raw_sp[1..].iter().all(|el| match *el {
+        PathEl::ClosePath => true,
+        PathEl::LineTo(p) => (p.x == p0.x || p.x == nudged_x) && p.y == p0.y,
+        _ => false,
+    });
+    all_at_anchor.then_some(p0)
+}
+
+fn split_raw_and_transformed_subpaths(
+    path: &BezPath,
+    transform: Affine,
+) -> Vec<(Vec<PathEl>, Vec<PathEl>)> {
+    let mut subpaths: Vec<(Vec<PathEl>, Vec<PathEl>)> = Vec::new();
+    let mut cur_raw: Vec<PathEl> = Vec::new();
+    let mut cur_tr: Vec<PathEl> = Vec::new();
     for el in path.elements() {
         let tel = match *el {
             PathEl::MoveTo(p) => {
-                if !cur.is_empty() {
-                    subpaths.push(std::mem::take(&mut cur));
+                if !cur_raw.is_empty() {
+                    subpaths.push((std::mem::take(&mut cur_raw), std::mem::take(&mut cur_tr)));
                 }
                 PathEl::MoveTo(transform * p)
             }
@@ -544,10 +729,11 @@ fn split_transformed_subpaths(path: &BezPath, transform: Affine) -> Vec<Vec<Path
             }
             PathEl::ClosePath => PathEl::ClosePath,
         };
-        cur.push(tel);
+        cur_raw.push(*el);
+        cur_tr.push(tel);
     }
-    if !cur.is_empty() {
-        subpaths.push(cur);
+    if !cur_raw.is_empty() {
+        subpaths.push((cur_raw, cur_tr));
     }
     subpaths
 }
@@ -607,11 +793,11 @@ fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
 }
 
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
-    let subpaths = split_transformed_subpaths(path, ctx.transform);
+    let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if ctx.is_fill_only {
         let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
-        for sp in subpaths {
-            if sp.len() < 2 {
+        for (raw_sp, sp) in subpaths {
+            if sp.len() < 2 || zero_length_subpath_anchor(&raw_sp).is_some() {
                 continue;
             }
             let bez = BezPath::from_vec(sp);
@@ -636,9 +822,21 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             if let Some(rect) = ctx.clip {
                 pts = crate::pdf_guard::clip_polygon_rect(&pts, rect);
+            } else {
+                pts = crate::pdf_guard::dedup_closed_polygon(pts);
             }
             if pts.len() >= 3 {
-                loops.push(pts);
+                let area2 = (0..pts.len())
+                    .map(|i| {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % pts.len()];
+                        a[0] * b[1] - b[0] * a[1]
+                    })
+                    .sum::<f64>()
+                    .abs();
+                if area2 > 0.0 {
+                    loops.push(pts);
+                }
             }
         }
         return if loops.is_empty() {
@@ -649,8 +847,28 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     }
 
     let mut out = Vec::new();
-    for sp in subpaths {
+    for (raw_sp, sp) in subpaths {
         if sp.len() < 2 {
+            continue;
+        }
+        // ISO 32000-2 §8.5.3.2: zero-length stroked subpaths produce output only for round caps
+        // (filled circle of diameter `line_width`); butt and projecting square caps emit nothing.
+        if let Some(p0) = zero_length_subpath_anchor(&raw_sp) {
+            if ctx.line_cap == Cap::Round {
+                if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                    let c_pt = ctx.transform * p0;
+                    let r = d * 0.5;
+                    let in_clip = ctx.clip.is_none_or(|c| {
+                        c_pt.x + r >= c.x0 && c_pt.x - r <= c.x1 && c_pt.y + r >= c.y0 && c_pt.y - r <= c.y1
+                    });
+                    if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
+                        out.push(RawGeom::RoundDot {
+                            center: [c_pt.x, c_pt.y],
+                            diameter: d,
+                        });
+                    }
+                }
+            }
             continue;
         }
         let bez = BezPath::from_vec(sp.clone());
@@ -794,12 +1012,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: is_white,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: Cap::Butt,
+                    stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &ctx) {
                     self.push_geom(g, rgb, None, false, true);
                 }
             }
-            DrawMode::Stroke(StrokeProps { line_width, dash_array, .. }) => {
+            DrawMode::Stroke(StrokeProps { line_width, line_cap, dash_array, .. }) => {
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
                 let ctx = SubpathCtx {
@@ -809,12 +1029,15 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: false,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: *line_cap,
+                    stroke_width_mm: lw_opt,
                 };
                 for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
+                    self.push_geom(g, rgb, if is_dot { None } else { lw_opt }, !is_dot && !dash_array.is_empty(), false);
                 }
             }
-            DrawMode::FillAndStroke(_, StrokeProps { line_width, dash_array, .. }) => {
+            DrawMode::FillAndStroke(_, StrokeProps { line_width, line_cap, dash_array, .. }) => {
                 let fill_ctx = SubpathCtx {
                     transform: props.transform,
                     clip,
@@ -822,6 +1045,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: is_white,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: Cap::Butt,
+                    stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &fill_ctx) {
                     self.push_geom(g, rgb, None, false, true);
@@ -835,9 +1060,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: false,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: *line_cap,
+                    stroke_width_mm: lw_opt,
                 };
                 for g in convert_subpaths(path, &stroke_ctx) {
-                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
+                    self.push_geom(g, rgb, if is_dot { None } else { lw_opt }, !is_dot && !dash_array.is_empty(), false);
                 }
             }
         }
@@ -1034,6 +1262,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
             ) {
                 Some(mut ri) => {
                     ri.stream_seq = seq;
+                    self.seen_round_dots.clear();
+                    self.seen_lines.clear();
+                    self.occluders.clear();
                     self.images.push(ri);
                 }
                 None => self.skipped_raster_images = self.skipped_raster_images.saturating_add(1),
@@ -1567,6 +1798,18 @@ fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
                 hatch.add_path(bp);
             }
             EntityType::Hatch(Box::new(hatch))
+        }
+        RawGeom::RoundDot { center, diameter } => {
+            let r_mid = (diameter * 0.25) * coord_scale;
+            let w = (diameter * 0.5) * coord_scale;
+            let cx = center[0] * coord_scale;
+            let cy = center[1] * coord_scale;
+            let mut poly = LwPolyline::new();
+            poly.add_point_with_bulge(Vector2::new(cx - r_mid, cy), 1.0);
+            poly.add_point_with_bulge(Vector2::new(cx + r_mid, cy), 1.0);
+            poly.is_closed = true;
+            poly.constant_width = w;
+            EntityType::LwPolyline(poly)
         }
     }
 }
@@ -2801,5 +3044,70 @@ BT /F1 0.25 Tf 0 Tr 1 0 0 1 100 100 Tm (A) Tj 1 0 0 1 102 100 Tm (B) Tj ET\n";
             out.doc.objects.get(&reactor_h),
             Some(acadrust::objects::ObjectType::ImageDefinitionReactor(_))
         ));
+    }
+
+    #[test]
+    fn pr8_zero_length_strokes_obey_iso32000_line_cap_and_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("iso_dots.pdf");
+        // 1) Butt cap (0 J) & square cap (2 J) zero-length strokes -> no output.
+        // 2) Round cap (1 J) with 0 w -> no output.
+        // 3) Round cap (1 J) with 4 w repeated twice -> deduplicated into 1 DONUT LwPolyline.
+        // 4) Micro-scale `0.03 cm` round cap with 24 w -> exact scaled DONUT diameter.
+        // 5) Real non-zero stroke -> preserved as LINE.
+        let stream = "\
+0 J 4 w 10 10 m 10 10 l S\n\
+2 J 4 w 20 10 m 20 10 l S\n\
+1 J 0 w 30 10 m 30 10 l S\n\
+1 J 4 w 40 10 m 40 10 l S\n\
+1 J 4 w 40 10 m 40 10 l S\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+0 J 1 w 55 10 m 50 10 l S\n\
+1 1 1 rg 180 180 5 5 re f\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+1 1 1 rg 45 5 15 15 re f\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+q 0.03 0 0 0.03 0 0 cm 1 J 24 w 1000 1000 m 1000 1000 l S Q\n";
+        std::fs::write(
+            &pdf_path,
+            build_minimal_pdf(200.0, 200.0, 0, stream, None, false),
+        )
+        .unwrap();
+
+        let out = load_single_pdf_page_for_export(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export iso_dots.pdf");
+
+        let mut lines = 0usize;
+        let mut donuts: Vec<(f64, bool, usize)> = Vec::new();
+        for e in out.doc.entities() {
+            match e {
+                EntityType::Line(_) => lines += 1,
+                EntityType::LwPolyline(p) => {
+                    assert!(
+                        p.vertices.iter().all(|v| (v.bulge - 1.0).abs() < 1e-12),
+                        "expected DONUT bulge == 1.0"
+                    );
+                    donuts.push((p.constant_width, p.is_closed, p.vertices.len()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(lines, 2, "reversed dup collapses, line after opaque fill stays");
+        assert_eq!(donuts.len(), 2, "expected 2 deduped DONUT dots, got {donuts:?}");
+        for &(cw, closed, vlen) in &donuts {
+            assert!(closed && vlen == 2, "expected closed 2-vertex DONUT");
+            assert!(cw > 0.0);
+        }
+        let mut widths: Vec<f64> = donuts.iter().map(|d| d.0).collect();
+        widths.sort_by(f64::total_cmp);
+        let expect_micro = 24.0 * 0.03 * PT_TO_MM * 0.5;
+        let expect_four = 4.0 * PT_TO_MM * 0.5;
+        assert!((widths[0] - expect_micro).abs() < 1e-6, "got {}, want {expect_micro}", widths[0]);
+        assert!((widths[1] - expect_four).abs() < 1e-6, "got {}, want {expect_four}", widths[1]);
     }
 }
