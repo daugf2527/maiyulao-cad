@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowRightIcon, MinusIcon, PencilIcon, PlusIcon, UploadIcon } from 'lucide-react'
-import * as fmt from '../../lib/format'
+import { useI18n } from '../../i18n/useI18n'
+import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Change, ChangeStatus, Diff, Doc, Side } from '../../lib/types'
 import { SaveButton } from '../../ui/Buttons'
@@ -28,50 +29,51 @@ const ICONS = { added: PlusIcon, removed: MinusIcon, modified: PencilIcon }
 const TONES: Record<ChangeStatus, string> = {
   added: 'bg-good-soft text-good', removed: 'bg-bad-soft text-bad', modified: 'bg-warn-soft text-warn',
 }
-const WORDS: Record<ChangeStatus, string> = { added: 'added', removed: 'removed', modified: 'changed' }
 
 export function ComparePanel(props: Props) {
   return props.before ? <Comparison {...props} before={props.before} /> : <ChooseOlder {...props} />
 }
 
 function ChooseOlder({ doc, opening, onChoose }: Props) {
+  const { t } = useI18n()
   return (
     <div className="flex flex-col items-start gap-3 p-3">
       <div>
-        <h2 className="font-semibold text-ink">See what changed</h2>
+        <h2 className="font-semibold text-ink">{t.compare.title}</h2>
         <p className="mt-1 text-xs text-muted">
-          Choose the older version of {doc.name}. Every added, changed and removed part will be listed here.
+          {t.compare.intro(doc.name)}
         </p>
       </div>
       <button type="button" className="control outlined w-full" disabled={opening} onClick={onChoose}>
         <UploadIcon className="size-3.5" aria-hidden="true" />
-        {opening ? 'Opening…' : 'Choose older version'}
+        {opening ? t.compare.opening : t.compare.choose}
       </button>
     </div>
   )
 }
 
 function Comparison({ doc, before, layout, side, onClear, onSide, ...list }: Props & { before: Doc }) {
+  const { t } = useI18n()
   const diff = useQuery(queries.diff(before.id, doc.id, layout))
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-col gap-3 p-3 pb-1.5">
         <p className="flex min-w-0 items-center gap-2 text-xs">
           <span className="truncate text-muted" title={before.name}>{before.name}</span>
-          <ArrowRightIcon className="size-3.5 shrink-0 text-muted" aria-label="compared with" />
+          <ArrowRightIcon className="size-3.5 shrink-0 text-muted" aria-label={t.compare.comparedWith} />
           <span className="truncate font-medium text-ink" title={doc.name}>{doc.name}</span>
           <button type="button" className="ml-auto shrink-0 text-accent-ink hover:underline" onClick={onClear}>
-            Change
+            {t.compare.change}
           </button>
         </p>
         <Segments
-          label="Version shown"
-          items={[{ id: 'before', label: 'Before' }, { id: 'after', label: 'After' }]}
+          label={t.compare.shown}
+          items={[{ id: 'before', label: t.compare.before }, { id: 'after', label: t.compare.after }]}
           value={side}
           onChange={onSide}
         />
       </div>
-      <Loaded query={diff} title="Comparing versions">
+      <Loaded query={diff} title={t.compare.loading}>
         {(data) => <ChangeList diff={data} {...list} />}
       </Loaded>
     </div>
@@ -79,22 +81,23 @@ function Comparison({ doc, before, layout, side, onClear, onSide, ...list }: Pro
 }
 
 function ChangeList({ diff, active, saving, onChange, onSave }: Pick<Props, 'active' | 'saving' | 'onChange' | 'onSave'> & { diff: Diff }) {
+  const { t, fmt } = useI18n()
   const [limit, setLimit] = useState(PAGE)
   return (
     <>
       <p className="flex gap-4 px-3 py-1.5 text-xs">
-        <span className="text-good">{fmt.count(diff.added)} added</span>
-        <span className="text-warn">{fmt.count(diff.modified)} changed</span>
-        <span className="text-bad">{fmt.count(diff.removed)} removed</span>
+        <span className="text-good">{t.compare.added(diff.added)}</span>
+        <span className="text-warn">{t.compare.modified(diff.modified)}</span>
+        <span className="text-bad">{t.compare.removed(diff.removed)}</span>
       </p>
       <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-3 py-1">
-        {diff.changes.length === 0 && <PanelHint>These two versions look the same on this sheet.</PanelHint>}
+        {diff.changes.length === 0 && <PanelHint>{t.compare.same}</PanelHint>}
         {diff.changes.slice(0, limit).map((change, i) => {
           const Icon = ICONS[change.status]
-          const selected = fmt.changeKey(change) === active
+          const selected = changeKey(change) === active
           return (
             <button
-              key={`${fmt.changeKey(change)}-${i}`}
+              key={`${changeKey(change)}-${i}`}
               type="button"
               aria-pressed={selected}
               disabled={!change.bbox}
@@ -106,10 +109,10 @@ function ChangeList({ diff, active, saving, onChange, onSave }: Pick<Props, 'act
               </span>
               <span className="min-w-0">
                 <span className="block truncate font-medium text-ink">
-                  {fmt.entityName(change.entity_type)} {WORDS[change.status]}
+                  {t.compare.item[change.status](fmt.entityName(change.entity_type))}
                 </span>
                 <span className="block truncate text-xs text-muted">
-                  {change.status === 'modified' ? fmt.changeDetail(change.detail) : `Layer ${change.layer}`}
+                  {change.status === 'modified' ? fmt.changeDetail(change.detail) : t.compare.onLayer(change.layer)}
                 </span>
               </span>
             </button>
@@ -117,11 +120,11 @@ function ChangeList({ diff, active, saving, onChange, onSave }: Pick<Props, 'act
         })}
         {diff.changes.length > limit && (
           <button type="button" className="control outlined shrink-0" onClick={() => setLimit(limit + PAGE)}>
-            Show more
+            {t.common.showMore}
           </button>
         )}
       </div>
-      <SaveButton saving={saving} onClick={onSave}>Save a redline PDF</SaveButton>
+      <SaveButton saving={saving} onClick={onSave}>{t.compare.save}</SaveButton>
     </>
   )
 }

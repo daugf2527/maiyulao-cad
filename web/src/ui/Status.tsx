@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react'
 import type { UseQueryResult } from '@tanstack/react-query'
 import { AlertTriangleIcon } from 'lucide-react'
-import { ApiError, friendly } from '../lib/api'
+import { useI18n } from '../i18n/useI18n'
+import { errorText } from '../lib/api'
 import { LoadingLogo } from './Brand'
 
 /** The loading logo. In a flex column, such as a panel, it sits in the middle of the free space. */
@@ -16,13 +17,13 @@ export function Working({ title, detail }: { title: string; detail?: string }) {
 }
 
 export function Problem({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const message = error instanceof ApiError ? friendly(error) : 'Something went wrong. Please try again.'
+  const { t } = useI18n()
   return (
     <div role="alert" className="m-4 flex flex-col items-start gap-3 rounded-xl bg-bad-soft p-4 text-xs">
-      <p className="text-ink">{message}</p>
+      <p className="text-ink">{errorText(error, t)}</p>
       {onRetry && (
         <button type="button" className="control outlined px-2.5" onClick={onRetry}>
-          Try again
+          {t.common.tryAgain}
         </button>
       )}
     </div>

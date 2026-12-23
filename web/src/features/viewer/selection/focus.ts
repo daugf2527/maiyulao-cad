@@ -1,6 +1,6 @@
 import type { Vec } from '../../../../shared/types'
 import { boxAround } from '../../../lib/box'
-import * as fmt from '../../../lib/format'
+import { changeKey } from '../../../lib/format'
 import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types'
 import type { Mark } from './Highlights'
 import { outline } from './hitTest'
@@ -30,14 +30,14 @@ function changeMarks(diff: Diff, side: Side, active: string | null): Mark[] {
   const absent = side === 'before' ? 'added' : 'removed'
   return diff.changes.flatMap((change, i) => {
     if (!change.bbox || change.status === absent) return []
-    const key = fmt.changeKey(change)
+    const key = changeKey(change)
     return [{ key: `${key}-${i}`, box: change.bbox, tone: CHANGE_TONES[change.status], dashed: key !== active }]
   })
 }
 
 /** Everything to point out on the drawing for the open tab and the current focus. */
 export function marksFor({ focus, tab, side, diff, issues, instances, issueSize }: Shown): Mark[] {
-  if (tab === 'compare' && diff) return changeMarks(diff, side, focus?.kind === 'change' ? fmt.changeKey(focus.change) : null)
+  if (tab === 'compare' && diff) return changeMarks(diff, side, focus?.kind === 'change' ? changeKey(focus.change) : null)
   if (focus?.kind === 'block') {
     return (instances?.instances ?? []).flatMap((item, i) =>
       item.bbox && (item.canonical_block === focus.name || item.block_name === focus.name)

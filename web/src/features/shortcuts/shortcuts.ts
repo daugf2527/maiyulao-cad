@@ -1,3 +1,4 @@
+import type { Messages } from '../../i18n/en'
 import { keysFor, type Os } from '../../lib/platform'
 
 /** `keys` are pressed together. `then` is what to do with the mouse, or after the keys. */
@@ -6,38 +7,38 @@ type Group = { title: string; items: Shortcut[] }
 
 export const OS_NAMES: Record<Os, string> = { mac: 'Mac', windows: 'Windows', linux: 'Linux' }
 
-export function shortcutsFor(os: Os): Group[] {
+export function shortcutsFor(os: Os, words: Messages['shortcuts']): Group[] {
   const keys = keysFor(os)
   return [
     {
-      title: 'Look around',
+      title: words.lookAround,
       items: [
-        { action: 'Zoom at the pointer', then: os === 'mac' ? 'Scroll, or slide two fingers' : 'Scroll' },
-        { action: 'Move the drawing', then: 'Hold the wheel and drag' },
-        { action: 'Move without a wheel', keys: ['H'], then: 'then drag' },
-        { action: 'Fit the drawing', keys: ['F'], then: 'or double-click the wheel' },
+        { action: words.zoom, then: os === 'mac' ? words.scrollMac : words.scroll },
+        { action: words.move, then: words.holdWheel },
+        { action: words.moveNoWheel, keys: ['H'], then: words.thenDrag },
+        { action: words.fit, keys: ['F'], then: words.orWheel },
       ],
     },
     {
-      title: 'Tools',
+      title: words.tools,
       items: [
-        { action: 'Select', keys: ['V'] },
-        { action: 'Select what is fully inside', keys: ['V'], then: 'then drag right' },
-        { action: 'Also select what the box touches', keys: ['V'], then: 'then drag left' },
-        { action: 'Measure', keys: ['M'] },
-        { action: 'Object snap on or off', keys: keys.snap },
-        { action: 'Add a note', keys: ['N'], then: 'then click' },
-        { action: 'Finish a note', keys: keys.finish },
+        { action: words.select, keys: ['V'] },
+        { action: words.inside, keys: ['V'], then: words.dragRight },
+        { action: words.touching, keys: ['V'], then: words.dragLeft },
+        { action: words.measure, keys: ['M'] },
+        { action: words.snap, keys: keys.snap },
+        { action: words.note, keys: ['N'], then: words.thenClick },
+        { action: words.finishNote, keys: keys.finish },
       ],
     },
     {
-      title: 'Page',
+      title: words.page,
       items: [
-        { action: 'Search', keys: keys.search },
-        { action: 'Cancel', keys: keys.cancel },
-        { action: 'Resize a panel', then: 'Drag its edge' },
-        { action: 'Reset a panel', then: 'Double-click its edge' },
-        { action: 'Show this list', keys: ['?'] },
+        { action: words.search, keys: keys.search },
+        { action: words.cancel, keys: keys.cancel },
+        { action: words.resize, then: words.dragEdge },
+        { action: words.reset, then: words.doubleClickEdge },
+        { action: words.help, keys: ['?'] },
       ],
     },
   ]

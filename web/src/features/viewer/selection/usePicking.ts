@@ -1,8 +1,8 @@
 import { useMutation } from '@tanstack/react-query'
 import type { Box, Point } from '../../../../shared/types'
-import { api } from '../../../lib/api'
+import { useI18n } from '../../../i18n/useI18n'
+import { api, errorText } from '../../../lib/api'
 import { boxAround, boxSize, contains } from '../../../lib/box'
-import * as fmt from '../../../lib/format'
 import type { Focus } from './focus'
 import { touches } from './hitTest'
 
@@ -16,7 +16,8 @@ type Options = {
 
 /** Asks the CLI what is under the pointer or inside a box, and selects it. */
 export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
-  const onError = (error: Error) => notify(error.message, true)
+  const { t } = useI18n()
+  const onError = (error: Error) => notify(errorText(error, t), true)
 
   const point = useMutation({
     mutationFn: ({ at, reach }: { at: Point; reach: number }) => api.at(docId, sheet!, boxAround(at, reach)),
@@ -37,7 +38,7 @@ export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
     onSuccess: ({ entities, units, truncated, returned }, { box, crossing }) => {
       const taken = entities.filter((e) => !hidden.has(e.layer) && (crossing ? touches(box, e) : contains(box, e.bbox)))
       onFocus(taken.length > 0 ? { kind: 'entities', entities: taken, units } : null)
-      if (truncated) notify(`Only the first ${fmt.count(returned)} objects were read. Try a smaller area.`)
+      if (truncated) notify(t.selection.truncated(returned))
     },
     onError,
   })

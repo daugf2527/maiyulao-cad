@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import type { Box, ExportKind } from '../../../shared/types'
-import { api } from '../../lib/api'
+import { useI18n } from '../../i18n/useI18n'
+import { api, errorText } from '../../lib/api'
 import { boxAround } from '../../lib/box'
-import * as fmt from '../../lib/format'
+import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Doc, Side, Tab, Theme, Tool } from '../../lib/types'
 import { Segments } from '../../ui/Segments'
@@ -46,6 +47,7 @@ const isWide = () => window.matchMedia('(min-width: 1024px)').matches
 
 /** One open drawing. It joins the viewer and the panels; the work itself is in their own folders. */
 export function Workspace({ doc, before, theme, opening, notify, ...actions }: Props) {
+  const { t } = useI18n()
   const viewer = useRef<ViewerHandle>(null)
   const [tab, setTab] = useState<Tab>('takeoff')
   const [side, setSide] = useState<Side>('after')
@@ -71,8 +73,8 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
 
   const save = useMutation({
     mutationFn: (job: () => Promise<string>) => job(),
-    onSuccess: (name) => notify(`Saved ${name}`),
-    onError: (error) => notify(error.message, true),
+    onSuccess: (name) => notify(t.common.saved(name)),
+    onError: (error) => notify(errorText(error, t), true),
   })
   const exportFile = (kind: ExportKind) =>
     save.mutate(() => api.export(doc.id, { kind, layout, notes: notes.written, includeAudit: false }))
@@ -118,12 +120,12 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
 
   const tabs = (className?: string) => (
     <Segments
-      label="Panels"
+      label={t.panels.label}
       items={[
-        { id: 'takeoff', label: 'Takeoff' },
-        { id: 'check', label: 'Check', badge: sheet.issues.length },
-        { id: 'compare', label: 'Compare', badge: sheet.diff?.total_changes },
-        { id: 'info', label: 'Info' },
+        { id: 'takeoff', label: t.panels.takeoff },
+        { id: 'check', label: t.panels.check, badge: sheet.issues.length },
+        { id: 'compare', label: t.panels.compare, badge: sheet.diff?.total_changes },
+        { id: 'info', label: t.panels.info },
       ]}
       value={tab}
       onChange={changeTab}
@@ -201,7 +203,7 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
               />
             ) : (
               <div className="grid size-full place-items-center bg-canvas">
-                {sheet.error ? <Problem error={sheet.error} onRetry={sheet.retry} /> : <Working title="Drawing the sheet" />}
+                {sheet.error ? <Problem error={sheet.error} onRetry={sheet.retry} /> : <Working title={t.viewer.drawingSheet} />}
               </div>
             )}
 
@@ -217,7 +219,7 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
                 />
               ) : snapping && !snap.data ? (
                 <p role="status" className="floating rounded-md px-2.5 py-1.5 text-xs text-muted">
-                  {snap.isError ? 'Object snap does not work on this sheet.' : 'Getting snap points…'}
+                  {snap.isError ? t.viewer.noSnap : t.viewer.gettingSnap}
                 </p>
               ) : (
                 focus?.kind === 'entities' && (
@@ -245,7 +247,7 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
           <DetailsPanel open={panelOpen}>
             {tabs('mx-2 mt-2 shrink-0 lg:hidden')}
             <div key={tab} className="swap flex min-h-0 flex-1 flex-col">
-              {!ready && !sheet.error && <Working title="Reading the drawing" />}
+              {!ready && !sheet.error && <Working title={t.start.reading} />}
               {ready && tab === 'takeoff' && (
                 <TakeoffPanel
                   key={`${doc.id}/${layout}`}
@@ -273,7 +275,7 @@ export function Workspace({ doc, before, theme, opening, notify, ...actions }: P
                   before={before}
                   layout={layout}
                   side={side}
-                  active={focus?.kind === 'change' ? fmt.changeKey(focus.change) : null}
+                  active={focus?.kind === 'change' ? changeKey(focus.change) : null}
                   opening={opening}
                   saving={save.isPending}
                   onChoose={actions.onOpenBefore}

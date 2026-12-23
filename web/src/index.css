@@ -126,6 +126,10 @@
     scrollbar-width: thin;
     scrollbar-color: var(--line) transparent;
   }
+  /* Chinese letters are full squares, so pulling them together makes them hard to read. */
+  :lang(zh) {
+    letter-spacing: normal;
+  }
   button:not(:disabled) {
     cursor: pointer;
   }

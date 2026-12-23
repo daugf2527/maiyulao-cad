@@ -1,6 +1,6 @@
 # Maiyulao CAD web UI
 
-A local page for opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawings stay on your computer.
+A local page for opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawings stay on your computer. The page is in English and Simplified Chinese.
 
 ## Start
 

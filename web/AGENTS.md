@@ -6,6 +6,22 @@ These rules cover `web/` only. The rules in the repository's main `AGENTS.md` st
 
 A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The CLI does all the CAD work. The page never parses a DWG or DXF itself, and files never leave the computer.
 
+## Every word in every language
+
+**Very important. This is part of every feature, not a later step.** The page works in English and Simplified Chinese. A feature is not done until all of its text is in both.
+
+- Never write text for people inside a component. Add it to `src/i18n/en.ts` and `src/i18n/zh-CN.ts`, then use `const { t } = useI18n()` and `t.layers.title`.
+- This covers labels, tooltips, placeholders, messages, errors, screen reader names and loading text.
+- Put values in with a function, such as `(n) => ...`. Never join pieces of a sentence, because the word order differs.
+- Get lengths, areas, units and object names from `fmt` in `useI18n()`.
+- The CLI writes English. Translate it by its code or fixed wording, as `findings`, `errors` and `changes` do. Show the CLI's own words when a code is new.
+- Never translate what comes from the drawing: layer names, block names, text and file names.
+- Use AutoCAD's own Chinese words: 图层, 图块, 布局, 对象捕捉, 多段线, 标注.
+
+Three checks help. The build fails when a language misses a key. The lint fails on text written straight into a component. The tests fail when Chinese text is still English. They cannot see text inside code, such as `notify('Saved')` or `open ? 'Hide' : 'Show'`, so look for those yourself.
+
+To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages.ts`.
+
 ## Where things go
 
 | Folder | What belongs there |
@@ -15,9 +31,10 @@ A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The C
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `measure/`, `selection/`, `notes/` |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
+| `src/i18n/` | All text on the page, one file for each language |
 | `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
 | `src/lib/` | Code without React parts that several features use: API, queries, formatting, types |
-| `src/assets/brand/` | The original logo, wordmark and loading animation. Do not redraw them |
+| `src/assets/brand/` | The original logo, the name in each language, and the loading animation. Do not redraw them |
 
 Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 
@@ -25,7 +42,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 
 - Look in `src/ui/`, `src/lib/` and `shared/` first. If two features need the same thing, move it there instead of copying it.
 - Ask the server only through `src/lib/queries.ts`, so the same question is asked once.
-- Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths, areas and counts with `lib/format.ts`.
+- Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths and areas with `fmt` from `useI18n()`.
 - Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
 
 ## Code
@@ -53,4 +70,4 @@ npm test
 npm run build
 ```
 
-Then open the page and try the change in light mode, dark mode and at phone width.
+Then open the page and try the change in English and Chinese, in light mode and dark mode, and at phone width.

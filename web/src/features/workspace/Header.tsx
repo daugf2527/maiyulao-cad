@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { FolderOpenIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
+import { useI18n } from '../../i18n/useI18n'
 import type { Theme } from '../../lib/types'
 import { Logo, Wordmark } from '../../ui/Brand'
 import { IconButton, ThemeButton } from '../../ui/Buttons'
@@ -24,6 +25,7 @@ type Props = {
 }
 
 export function Header(props: Props) {
+  const { t } = useI18n()
   const { fileName, sheet, sheets, theme, layersOpen, panelOpen, tabs, search, exportMenu } = props
   return (
     <header className="relative z-20 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-bar px-2.5">
@@ -35,7 +37,7 @@ export function Header(props: Props) {
       >
         <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
           <IconButton
-            label={layersOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+            label={layersOpen ? t.header.collapseSidebar : t.header.expandSidebar}
             aria-expanded={layersOpen}
             className="group size-9"
             onClick={props.onLayers}
@@ -52,13 +54,13 @@ export function Header(props: Props) {
           <span className="mr-1 max-md:hidden"><Wordmark /></span>
         </span>
       </div>
-      <button type="button" className="control min-w-0 shrink px-2" title={`${fileName}. Open another drawing`} onClick={props.onOpen}>
+      <button type="button" className="control min-w-0 shrink px-2" title={t.header.openAnother(fileName)} onClick={props.onOpen}>
         <FolderOpenIcon className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="max-w-44 truncate text-ink">{fileName}</span>
       </button>
       {sheets.length > 1 && (
         <select
-          aria-label="Sheet"
+          aria-label={t.header.sheet}
           className="control field-sizing-content max-w-36 px-2 text-ink max-sm:w-20 max-sm:shrink-0"
           value={sheet ?? ''}
           onChange={(e) => props.onSheet(e.target.value)}
@@ -69,12 +71,12 @@ export function Header(props: Props) {
       <div className="mx-auto max-lg:hidden">{tabs}</div>
       <div className="ml-auto flex items-center gap-1.5 max-md:shrink-0 md:min-w-0 lg:ml-0">
         <div className="min-w-0 max-md:hidden">{search}</div>
-        <IconButton label="Mouse and keys (?)" aria-haspopup="dialog" className="max-md:hidden" onClick={props.onHelp}>
+        <IconButton label={t.header.help} aria-haspopup="dialog" className="max-md:hidden" onClick={props.onHelp}>
           <KeyboardIcon className="size-3.5" />
         </IconButton>
         <LanguageMenu />
         <ThemeButton theme={theme} onClick={props.onTheme} />
-        <IconButton label={panelOpen ? 'Hide details' : 'Show details'} aria-expanded={panelOpen} onClick={props.onPanel}>
+        <IconButton label={panelOpen ? t.header.hideDetails : t.header.showDetails} aria-expanded={panelOpen} onClick={props.onPanel}>
           <PanelRightIcon className="size-3.5" />
         </IconButton>
         {exportMenu}

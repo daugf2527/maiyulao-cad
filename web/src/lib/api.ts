@@ -1,4 +1,6 @@
 import type { Box, Drawing, ExportKind, NoteText, SnapGeometry } from '../../shared/types'
+import type { Messages } from '../i18n/en'
+import { lookUp } from './format'
 import type { AtPoint, Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Rooms, Search, Theme } from './types'
 
 export class ApiError extends Error {
@@ -9,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-const helperDown = () => new ApiError('HELPER_DOWN', 'The app is not running. Start it with "npm run dev".')
+const helperDown = () => new ApiError('HELPER_DOWN', 'The local helper did not answer.')
 
 async function call(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
@@ -74,9 +76,8 @@ export const api = {
     }),
 }
 
-export function friendly(error: ApiError): string {
-  if (error.code === 'EMPTY_DRAWING') return 'This sheet is empty. Try another sheet or another file.'
-  if (error.code === 'PARSE_ERROR') return 'This file could not be read. It may be damaged, or not a real DWG or DXF.'
-  if (error.code === 'CLI_MISSING') return 'The CAD program is not installed. Install maiyulao-cad, then try again.'
-  return error.message
+/** What to tell the person about any error, in their language. */
+export function errorText(error: unknown, t: Messages): string {
+  if (!(error instanceof ApiError)) return t.unknownError
+  return lookUp(t.errors, error.code) ?? t.otherError(error.message)
 }

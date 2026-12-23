@@ -1,28 +1,30 @@
 import { DownloadIcon } from 'lucide-react'
 import type { ExportKind } from '../../../shared/types'
+import { useI18n } from '../../i18n/useI18n'
 import { Menu } from '../../ui/Menu'
 
 type Item = { kind: ExportKind; name: string; detail: string }
-const FILES: Item[] = [
-  { kind: 'pdf', name: 'PDF', detail: 'This sheet, with sharp lines' },
-  { kind: 'pdf-all', name: 'PDF of every sheet', detail: 'One file with all pages' },
-  { kind: 'svg', name: 'SVG', detail: 'For editing in design apps' },
-  { kind: 'png', name: 'PNG image', detail: 'Up to 4096 pixels' },
-]
-const LISTS: Item[] = [
-  { kind: 'csv-blocks', name: 'Block counts', detail: 'CSV, opens in Excel' },
-  { kind: 'csv-layers', name: 'Lengths and areas', detail: 'CSV, opens in Excel' },
-]
-
 export function ExportMenu({ notes, saving, onExport }: {
   notes: number
   saving: boolean
   onExport: (kind: ExportKind) => void
 }) {
-  const why = notes > 0 ? `Includes your ${notes === 1 ? 'note' : `${notes} notes`}` : 'Add a note first'
+  const { t } = useI18n()
+  const words = t.export
+  const files: Item[] = [
+    { kind: 'pdf', name: words.pdf, detail: words.pdfDetail },
+    { kind: 'pdf-all', name: words.pdfAll, detail: words.pdfAllDetail },
+    { kind: 'svg', name: words.svg, detail: words.svgDetail },
+    { kind: 'png', name: words.png, detail: words.pngDetail },
+  ]
+  const lists: Item[] = [
+    { kind: 'csv-blocks', name: words.csvBlocks, detail: words.csvDetail },
+    { kind: 'csv-layers', name: words.csvLayers, detail: words.csvDetail },
+  ]
+  const why = notes > 0 ? words.withNotes(notes) : words.needsNote
   const copies: Item[] = [
-    { kind: 'notes-dwg', name: 'DWG with my notes', detail: why },
-    { kind: 'notes-dxf', name: 'DXF with my notes', detail: why },
+    { kind: 'notes-dwg', name: words.dwg, detail: why },
+    { kind: 'notes-dxf', name: words.dxf, detail: why },
   ]
   const group = (close: () => void, title: string, items: Item[], disabled = false) => (
     <div role="group" aria-label={title} className="border-line py-1 not-last:border-b">
@@ -49,21 +51,21 @@ export function ExportMenu({ notes, saving, onExport }: {
   )
   return (
     <Menu
-      label={saving ? 'Saving' : 'Export'}
+      label={saving ? words.saving : words.button}
       buttonClass="primary max-sm:px-2"
       disabled={saving}
       button={
         <>
           <DownloadIcon className="size-3.5" aria-hidden="true" />
-          <span className="max-sm:hidden">{saving ? 'Saving…' : 'Export'}</span>
+          <span className="max-sm:hidden">{saving ? t.common.saving : words.button}</span>
         </>
       }
     >
       {(close) => (
         <>
-          {group(close, 'Drawing', FILES)}
-          {group(close, 'Takeoff list', LISTS)}
-          {group(close, 'Copy of the drawing', copies, notes === 0)}
+          {group(close, words.drawing, files)}
+          {group(close, words.lists, lists)}
+          {group(close, words.copies, copies, notes === 0)}
         </>
       )}
     </Menu>

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { StartScreen } from './features/start/StartScreen'
 import { Workspace } from './features/workspace/Workspace'
-import { api } from './lib/api'
+import { useI18n } from './i18n/useI18n'
+import { api, errorText } from './lib/api'
 import type { Doc, Theme } from './lib/types'
 import { Logo } from './ui/Brand'
 
@@ -16,6 +17,7 @@ const firstTheme = (): Theme => {
 }
 
 export default function App() {
+  const { t } = useI18n()
   const [theme, setTheme] = useState(firstTheme)
   const [doc, setDoc] = useState<Doc | null>(null)
   const [before, setBefore] = useState<Doc | null>(null)
@@ -51,7 +53,7 @@ export default function App() {
       setDoc(next)
       setBefore(null)
     },
-    onError: (error) => doc && notify(error.message, true),
+    onError: (error) => doc && notify(errorText(error, t), true),
   })
 
   const choose = (as: Role) => {
@@ -116,7 +118,7 @@ export default function App() {
       )}
       {dropping && (
         <div className="pointer-events-none absolute inset-3 z-40 grid place-items-center rounded-xl border-2 border-dashed border-accent bg-accent-soft">
-          <p className="floating rounded-lg px-5 py-3 font-semibold text-ink">Drop to open this drawing</p>
+          <p className="floating rounded-lg px-5 py-3 font-semibold text-ink">{t.page.dropToOpen}</p>
         </div>
       )}
       {toast && (

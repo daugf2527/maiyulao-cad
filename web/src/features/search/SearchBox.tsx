@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { BoxIcon, LayersIcon, SearchIcon, TypeIcon } from 'lucide-react'
-import * as fmt from '../../lib/format'
+import { useI18n } from '../../i18n/useI18n'
+import { oneLine } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Entity, LayerGroup } from '../../lib/types'
 
@@ -17,6 +18,7 @@ type Props = {
 type Result = { key: string; name: string; detail: string; Icon: typeof BoxIcon; run: () => void }
 
 export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLayer }: Props) {
+  const { t } = useI18n()
   const input = useRef<HTMLInputElement>(null)
   const [value, setValue] = useState('')
   const [text, setText] = useState('')
@@ -45,13 +47,13 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
   const results: Result[] = text
     ? [
         ...blocks.filter((b) => has(b.block)).slice(0, 5).map((b) => ({
-          key: `b-${b.block}`, name: b.block, detail: fmt.plural(b.count, 'block'), Icon: BoxIcon, run: () => onBlock(b.block),
+          key: `b-${b.block}`, name: b.block, detail: t.search.blocks(b.count), Icon: BoxIcon, run: () => onBlock(b.block),
         })),
         ...layers.filter((l) => has(l.layer)).slice(0, 5).map((l) => ({
-          key: `l-${l.layer}`, name: l.layer, detail: 'Show only this layer', Icon: LayersIcon, run: () => onLayer(l.layer),
+          key: `l-${l.layer}`, name: l.layer, detail: t.search.onlyLayer, Icon: LayersIcon, run: () => onLayer(l.layer),
         })),
         ...(found.data?.hits ?? []).map((hit, i) => ({
-          key: `t-${hit.handle_hex}-${i}`, name: fmt.oneLine(hit.text ?? ''), detail: `Text on ${hit.layer}`, Icon: TypeIcon, run: () => onText(hit),
+          key: `t-${hit.handle_hex}-${i}`, name: oneLine(hit.text ?? ''), detail: t.search.textOn(hit.layer), Icon: TypeIcon, run: () => onText(hit),
         })),
       ]
     : []
@@ -80,12 +82,12 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
         <input
           ref={input}
           role="combobox"
-          aria-label="Find text, blocks or layers"
+          aria-label={t.search.label}
           aria-expanded={open && text.length > 0}
           aria-controls="search-results"
           aria-activedescendant={open && results[cursor] ? `result-${cursor}` : undefined}
           value={value}
-          placeholder="Find text, blocks or layers"
+          placeholder={t.search.label}
           className="w-full min-w-0 bg-transparent text-ink outline-none placeholder:text-muted"
           onFocus={() => setOpen(true)}
           onChange={(e) => {
@@ -100,7 +102,7 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
         <div
           id="search-results"
           role="listbox"
-          aria-label="Results"
+          aria-label={t.search.results}
           className="floating pop absolute top-8 right-0 z-30 max-h-96 w-80 max-w-[90vw] overflow-y-auto rounded-xl p-1"
         >
           {results.map((result, i) => (
@@ -124,7 +126,7 @@ export function SearchBox({ docId, layout, layers, blocks, onText, onBlock, onLa
           ))}
           {results.length === 0 && (
             <p className="px-2.5 py-3 text-xs text-muted">
-              {found.isError ? 'Search did not work. Please try again.' : found.isPending ? 'Searching…' : `Nothing found for “${text}”.`}
+              {found.isError ? t.search.failed : found.isPending ? t.search.searching : t.search.nothing(text)}
             </p>
           )}
         </div>

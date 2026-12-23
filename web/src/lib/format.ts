@@ -1,4 +1,5 @@
-import type { Change, Units } from './types'
+import type { Messages } from '../i18n/en.ts'
+import type { Change, Units } from './types.ts'
 
 const SHORT: Record<string, string> = {
   millimeters: 'mm', centimeters: 'cm', meters: 'm', kilometers: 'km', inches: 'in', feet: 'ft',
@@ -8,17 +9,8 @@ const number = (value: number, digits = 2) =>
   value.toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 
 export const count = (value: number) => value.toLocaleString('en')
+/** For English only. Chinese has no plural. */
 export const plural = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`
-export const unitName = (name?: string) => SHORT[name?.toLowerCase() ?? ''] ?? 'units'
-
-/** Drawings without a known unit are shown in plain "units". We never guess metres. */
-export function length(value: number, units?: Units): string {
-  return units?.to_meters ? `${number(value * units.to_meters)} m` : `${number(value)} units`
-}
-
-export function area(value: number, units?: Units): string {
-  return units?.to_meters ? `${number(value * units.to_meters ** 2)} m²` : `${number(value)} units²`
-}
 
 /** A size exactly as the drawing measures it, without rounding noise. */
 export const size = (value: number, unit: string) => `${Number(value.toFixed(3))} ${unit}`
@@ -28,19 +20,40 @@ export const fileSize = (bytes: number) =>
 
 export const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 
-const ENTITY: Record<string, string> = {
-  LINE: 'Line', LWPOLYLINE: 'Polyline', POLYLINE: 'Polyline', ARC: 'Arc', CIRCLE: 'Circle', ELLIPSE: 'Ellipse',
-  SPLINE: 'Curve', TEXT: 'Text', MTEXT: 'Text', ATTRIB: 'Block text', INSERT: 'Block', HATCH: 'Fill',
-  DIMENSION: 'Dimension', POINT: 'Point', ACAD_TABLE: 'Table', LEADER: 'Leader', MULTILEADER: 'Leader',
-  SOLID: 'Solid', VIEWPORT: 'Viewport', IMAGE: 'Image', WIPEOUT: 'Mask',
-}
-export const entityName = (type: string) =>
-  ENTITY[type] ?? type.charAt(0) + type.slice(1).toLowerCase().replaceAll('_', ' ')
-
 export const changeKey = (change: Change) => `${change.status}-${change.handle}-${change.bbox?.join() ?? ''}`
 
-/** Turns the CLI's "text: '8000' -> '8500'" into "Text: 8000 → 8500". */
-export const changeDetail = (detail: string) => {
-  const plain = detail.replace(/'([^']*)' -> '([^']*)'/g, '$1 → $2').replaceAll(' -> ', ' → ')
-  return plain.charAt(0).toUpperCase() + plain.slice(1)
+const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+/** Looks a code from the CLI up in one part of the messages. The CLI may send codes we do not know yet. */
+export const lookUp = <T>(part: Record<string, T>, code: string): T | undefined =>
+  Object.hasOwn(part, code) ? part[code] : undefined
+
+/** Values that contain words, in one language. Get it from `useI18n()`. */
+export function formatFor(t: Messages) {
+  const unknown = t.units.unknown
+  return {
+    unitName: (name?: string) => SHORT[name?.toLowerCase() ?? ''] ?? unknown,
+
+    /** Drawings without a known unit are shown in plain "units". We never guess metres. */
+    length: (value: number, units?: Units) =>
+      units?.to_meters ? `${number(value * units.to_meters)} m` : `${number(value)} ${unknown}`,
+
+    area: (value: number, units?: Units) =>
+      units?.to_meters ? `${number(value * units.to_meters ** 2)} m²` : `${number(value)} ${unknown}²`,
+
+    entityName: (type: string) => lookUp(t.entities, type) ?? sentence(type.toLowerCase().replaceAll('_', ' ')),
+
+    /** Reads the CLI's "text: '8000' -> '8500'". The wording comes from `diff_impl_opts` in `topology.rs`. */
+    changeDetail: (detail: string): string => {
+      const moved = /^(text|layer): '([^]*)' -> '([^]*)'$/.exec(detail)
+      if (moved) return t.changes[moved[1] as 'text' | 'layer'](moved[2]!, moved[3]!)
+      if (detail === 'geometry shifted/resized') return t.changes.shape
+      const words = lookUp(t.changes, detail.replace(/ changed$/, ''))
+      return typeof words === 'string' ? words : sentence(detail)
+    },
+
+    finding: (finding: { code: string; count: number; message: string }) =>
+      lookUp<(n: number) => string>(t.findings, finding.code)?.(finding.count) ?? finding.message,
+  }
 }
+export type Format = ReturnType<typeof formatFor>

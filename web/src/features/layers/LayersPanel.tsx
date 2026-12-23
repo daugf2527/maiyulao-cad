@@ -1,4 +1,5 @@
 import { EyeIcon, EyeOffIcon } from 'lucide-react'
+import { useI18n } from '../../i18n/useI18n'
 import { count } from '../../lib/format'
 import type { LayerGroup } from '../../lib/types'
 
@@ -12,17 +13,18 @@ type Props = {
 }
 
 export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHideAll }: Props) {
+  const { t } = useI18n()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="flex h-9 shrink-0 items-center gap-1.5 px-5">
-        <h2 className="text-xs font-medium text-muted">Layers</h2>
+        <h2 className="text-xs font-medium text-muted">{t.layers.title}</h2>
         <span className="font-mono text-xs text-muted/70 tabular-nums">{layers.length}</span>
         <button
           type="button"
           className="ml-auto text-xs text-muted hover:text-ink"
           onClick={hidden.size > 0 ? onShowAll : onHideAll}
         >
-          {hidden.size > 0 ? 'Show all' : 'Hide all'}
+          {hidden.size > 0 ? t.layers.showAll : t.layers.hideAll}
         </button>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
@@ -33,7 +35,7 @@ export function LayersPanel({ layers, colors, hidden, onToggle, onShowAll, onHid
               key={layer}
               type="button"
               aria-pressed={!off}
-              aria-label={`${layer}, ${off ? 'hidden' : 'shown'}`}
+              aria-label={t.layers.state(layer, off)}
               className={`group row px-2 py-1 ${off ? 'opacity-50' : ''}`}
               onClick={() => onToggle(layer)}
             >

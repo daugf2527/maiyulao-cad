@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from 'react'
 import type { Box, Drawing, Point, SnapGeometry, Vec } from '../../../shared/types'
+import { useI18n } from '../../i18n/useI18n'
 import type { Tool, Units } from '../../lib/types'
 import { Crosshair } from './canvas/Crosshair'
 import { useGestures } from './canvas/useGestures'
@@ -39,6 +40,7 @@ const TOUCH_REACH = 22
 
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
+  const { t } = useI18n()
   const { ref, drawing, svg, hidden, tool, units, marks, room, notes, snap, onZoom } = props
   const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
@@ -90,7 +92,7 @@ export function Viewer(props: Props) {
       }}
       onMouseDown={(event) => event.button === 1 && event.preventDefault()}
       role="img"
-      aria-label="Drawing. Scroll to zoom and drag the wheel button to move."
+      aria-label={t.viewer.label}
     >
       <div ref={hostRef} className="drawing pointer-events-none absolute inset-0 origin-top-left" />
       {view && (
