@@ -2,7 +2,7 @@ import { useEffect, useImperativeHandle, useRef, type Ref } from 'react'
 import type { Box, Drawing, Point, SnapGeometry, Vec } from '../../../shared/types'
 import { useI18n } from '../../i18n/useI18n'
 import type { Tool, Units } from '../../lib/types'
-import { Crosshair } from './canvas/Crosshair'
+import { Crosshair } from '../../ui/Crosshair'
 import { useGestures } from './canvas/useGestures'
 import { usePaint } from './canvas/usePaint'
 import { useViewport } from './canvas/useViewport'
@@ -106,7 +106,7 @@ export function Viewer(props: Props) {
           <NotePins notes={notes.notes} place={place} onOpen={notes.show} />
         </>
       )}
-      <Crosshair ref={crossRef} screenWidth={screen.width} canSelect={tool === 'select'} hidden={cursor !== 'none'} />
+      <Crosshair ref={crossRef} arm={Math.max(44, Math.round(screen.width * 0.05))} canSelect={tool === 'select'} hidden={cursor !== 'none'} />
       <p
         ref={readoutRef}
         className="pointer-events-none absolute bottom-3 left-3 font-mono text-[11px] text-muted tabular-nums max-lg:hidden"

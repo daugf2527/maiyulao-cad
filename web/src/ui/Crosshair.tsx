@@ -3,13 +3,13 @@ import type { Ref } from 'react'
 const PICK_BOX = 4
 
 /** AutoCAD's cursor: a crosshair, with a small pick box in the middle when it can select. */
-export function Crosshair({ ref, screenWidth, canSelect, hidden }: {
+export function Crosshair({ ref, arm, canSelect, hidden = false }: {
   ref: Ref<SVGSVGElement>
-  screenWidth: number
+  /** The length of each line, from the middle, in pixels. */
+  arm: number
   canSelect: boolean
-  hidden: boolean
+  hidden?: boolean
 }) {
-  const arm = Math.max(44, Math.round(screenWidth * 0.05))
   const box = canSelect ? PICK_BOX : 0
   return (
     <svg

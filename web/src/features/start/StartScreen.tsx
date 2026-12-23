@@ -7,6 +7,7 @@ import { Logo, Wordmark } from '../../ui/Brand'
 import { ThemeButton } from '../../ui/Buttons'
 import { LanguageMenu } from '../../ui/LanguageMenu'
 import { Problem, Working } from '../../ui/Status'
+import { GridStage } from './GridStage'
 
 type Props = {
   theme: Theme
@@ -21,12 +22,12 @@ export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample
   const { t } = useI18n()
   const samples = useQuery(queries.samples())
   return (
-    <main className="relative grid h-full place-items-center overflow-y-auto bg-canvas p-4">
+    <GridStage>
       <div className="absolute top-4 right-4 z-10 flex gap-1.5">
         <LanguageMenu />
         <ThemeButton theme={theme} onClick={onTheme} />
       </div>
-      <section className="floating rise w-full max-w-sm rounded-xl p-5">
+      <section className="floating lit-card rise relative w-full max-w-sm rounded-xl p-5">
         {opening ? (
           <Working title={t.start.reading} detail={t.start.readingDetail} />
         ) : (
@@ -68,6 +69,6 @@ export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample
           </>
         )}
       </section>
-    </main>
+    </GridStage>
   )
 }
