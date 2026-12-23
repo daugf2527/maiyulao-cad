@@ -20,6 +20,7 @@ pub mod room_reconcile;
 pub mod takeoff_defaults;
 pub mod tarch;
 pub mod tarch_binary;
+pub mod tarch_tch;
 pub mod titleblock;
 
 /// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in

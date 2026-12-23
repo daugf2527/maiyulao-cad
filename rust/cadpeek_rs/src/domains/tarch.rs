@@ -565,8 +565,11 @@ pub fn decode_binary_tarch_entity_scaled(
         return None;
     };
     let raw = u.raw_dwg_data.as_ref()?;
-    let mut decoded =
-        decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale)?;
+    let payload_start = u
+        .dwg_source_version
+        .and_then(|v| crate::domains::tarch_tch::common_payload_start(raw, u.dwg_handle_bits, v));
+    let mut decoded = crate::domains::tarch_tch::decode_entity(&u.dxf_name, raw, dim_scale, payload_start)
+        .or_else(|| decode_binary_tarch_fields(&u.dxf_name, raw, u.common.entity_mode, dim_scale))?;
     decoded.handle = format!("{:X}", u.common.handle.value());
     decoded.layer = u.common.layer.clone();
     Some(decoded)
@@ -652,6 +655,30 @@ fn dimension2_stream_entity(
 /// class name, never on the host application's entity representation, so the same
 /// code path serves both the kernel hook adapter and the `CustomObjectEnabler` plugin
 /// interface. Handle and layer are left empty; the caller stamps them on.
+/// AC1018 inline-generation classes whose stream-less payload carries a plain
+/// position triple the generic scanner can recover. Validated on the 科技馆 T8
+/// corpus (anchor-in-bbox rate): TEXT 76-99%, OPENING 70-84%, ARROW 100%,
+/// COLUMN 100%, DIMENSION2 98-100%, SHEET 90% (67/74). Classes not listed here
+/// (WALL, ELEVATION, MTEXT, DRAWINGNAME, ...) store parameter values at that bit
+/// offset instead of a world coordinate and must not decode from triples alone.
+const INLINE_POSITION_TRIPLE_CLASSES: &[&str] = &[
+    "TCH_TEXT",
+    "TCH_OPENING",
+    "TCH_ARROW",
+    "TCH_COLUMN",
+    "TCH_DIMENSION2",
+    "TCH_SHEET",
+];
+
+/// AC1018 inline generation has no trailing string stream; only the classes
+/// validated as position-triple layouts may take the stream-less path.
+fn inline_triple_class_allowed(dxf_name: &str, triple_count: usize) -> bool {
+    triple_count > 0
+        && INLINE_POSITION_TRIPLE_CLASSES
+            .iter()
+            .any(|c| dxf_name.eq_ignore_ascii_case(c))
+}
+
 pub fn decode_binary_tarch_fields(
     dxf_name: &str,
     raw: &[u8],
@@ -659,6 +686,7 @@ pub fn decode_binary_tarch_fields(
     dim_scale: f64,
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
+    if let Some(dec) = crate::domains::tarch_tch::decode_entity(dxf_name, raw, dim_scale, None) { return Some(dec); } // ACadSharp Tangent-reader port first
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
     // TCH_DIMENSION2 is decoded before the string-content guard below because
     // its measurements are binary fields, not stream text. The trailing-stream
@@ -721,7 +749,8 @@ pub fn decode_binary_tarch_fields(
     } else {
         payload.stream.as_ref().map(|s| s.start_bit)
     };
-    if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
+    if (payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty()))
+        && !inline_triple_class_allowed(dxf_name, payload.point_triples.len())
     {
         return None;
     }
@@ -1908,6 +1937,34 @@ mod tests {
                 .and_then(|v| v.as_deref()),
             Some("消防")
         );
+    }
+
+    #[test]
+    fn test_streamless_inline_triple_text_decodes() {
+        // AC1018 inline generation: a bare position triple, no string stream.
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        raw.bit_double(12345.25);
+        raw.bit_double(6789.5);
+        raw.bit_double(0.0);
+        let dec = decode_binary_tarch_fields("TCH_TEXT", &raw.bytes, Some(2), 1.0)
+            .expect("streamless TCH_TEXT triple should decode");
+        assert_eq!(dec.kind, TarchEntityKind::Text);
+        assert_eq!(dec.center, Some([12345.25, 6789.5]));
+        assert_eq!(dec.decoded_from, "dwg_binary_payload");
+    }
+
+    #[test]
+    fn test_streamless_inline_triple_unvalidated_class_stays_rejected() {
+        // TCH_WALL stores parameters (not a coordinate) at the same bit offset;
+        // its inline layout is not validated, so a stream-less payload must not
+        // decode from triples alone.
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        raw.bit_double(2.0);
+        raw.bit_double(5.25);
+        raw.bit_double(0.0);
+        assert!(decode_binary_tarch_fields("TCH_WALL", &raw.bytes, Some(2), 1.0).is_none());
     }
 
     #[test]
