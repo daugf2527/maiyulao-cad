@@ -53,6 +53,20 @@ fn parse_curve_mode(opts: Option<&Map<String, Value>>) -> Result<PdfCurveMode, S
     }
 }
 
+fn parse_recover_mode(opts: Option<&Map<String, Value>>) -> Result<bool, String> {
+    let Some(raw) = opts.and_then(|o| o.get("mode")) else {
+        return Ok(false);
+    };
+    if raw.is_null() {
+        return Ok(false);
+    }
+    match raw.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s.is_empty() || s == "visual" => Ok(false),
+        Some(ref s) if s == "recover" => Ok(true),
+        _ => Err("InvalidArgs: importPdf mode must be 'visual' or 'recover'".to_owned()),
+    }
+}
+
 fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
     opts.and_then(|o| {
         o.get("allowPartialHybrid")
@@ -99,9 +113,10 @@ pub(super) fn import_pdf_in_process(
     let page = parse_page_1based(opts)?;
     let scale_mode = parse_scale_mode(opts)?;
     let curve_mode = parse_curve_mode(opts)?;
+    let recover = parse_recover_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
-    let outcome = load_single_pdf_page_for_export(pdf_path, page, scale_mode, curve_mode)
+    let mut outcome = load_single_pdf_page_for_export(pdf_path, page, scale_mode, curve_mode)
         .map_err(|e| e.to_string())?;
     let is_hybrid_stamp_only =
         outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
@@ -137,6 +152,20 @@ pub(super) fn import_pdf_in_process(
         ));
     }
 
+    let recover_report = if recover {
+        Some(crate::cad_recover::merge_collinear_dashed_lines(&mut outcome.doc))
+    } else {
+        None
+    };
+    let stroked_text_rois = if outcome.stroked_text_suspected {
+        crate::cad_recover::cluster_stroked_text_rois(
+            &outcome.doc,
+            outcome.scale_ratio.unwrap_or(1.0),
+        )
+    } else {
+        Vec::new()
+    };
+
     let doc = outcome.doc;
     let is_dwg = format == "dwg";
     publish_document_checked(
@@ -165,6 +194,9 @@ pub(super) fn import_pdf_in_process(
         "raster_coverage_ratio": outcome.raster_coverage_ratio,
         "has_raster_underlay": outcome.has_raster_underlay,
         "stroked_text_suspected": outcome.stroked_text_suspected,
+        "stroked_text_rois": stroked_text_rois,
+        "recover_report": recover_report,
+        "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,
         "truncated_entities": outcome.truncated_entities,
     }))

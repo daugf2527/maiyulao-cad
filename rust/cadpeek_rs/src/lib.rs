@@ -11,6 +11,7 @@ pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
 pub(crate) use cad_runtime::memory_budget;
 pub mod cad_protocol;
+pub(crate) mod cad_recover;
 pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
 #[cfg(feature = "cli")]
