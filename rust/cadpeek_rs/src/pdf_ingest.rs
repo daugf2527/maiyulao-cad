@@ -19,8 +19,10 @@ use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge};
 use acadrust::entities::{
-    Arc as CadArc, Circle as CadCircle, Line as CadLine, LwPolyline, Text as CadText,
+    Arc as CadArc, Circle as CadCircle, Ellipse as CadEllipse, Hatch as CadHatch,
+    HatchStyleType, Line as CadLine, LwPolyline, Spline as CadSpline, Text as CadText,
 };
 use acadrust::tables::{Layer, LineType};
 use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
@@ -38,6 +40,11 @@ use hayro_interpret::{
 use rayon::prelude::*;
 
 use crate::error_classify::CadError;
+use crate::pdf_curves::{
+    bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
+    fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
+    BIARC_MAX_ERROR_PAPER_MM,
+};
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -95,6 +102,11 @@ enum RawGeom {
         pts: Vec<[f64; 2]>,
         closed: bool,
     },
+    BulgePolyline {
+        pts: Vec<[f64; 2]>,
+        bulges: Vec<f64>,
+        closed: bool,
+    },
     Circle {
         center: [f64; 2],
         radius: f64,
@@ -104,6 +116,21 @@ enum RawGeom {
         radius: f64,
         start_rad: f64,
         end_rad: f64,
+    },
+    Ellipse {
+        center: [f64; 2],
+        major_axis: [f64; 2],
+        ratio: f64,
+        start_param: f64,
+        end_param: f64,
+    },
+    Spline {
+        control_points: Vec<[f64; 2]>,
+        knots: Vec<f64>,
+        closed: bool,
+    },
+    SolidHatch {
+        loops: Vec<Vec<[f64; 2]>>,
     },
 }
 
@@ -160,6 +187,7 @@ struct PdfVectorCollector<'b> {
     raster_images: usize,
     raster_area_mm2: f64,
     truncated_entities: bool,
+    curve_mode: PdfCurveMode,
 }
 
 impl<'b> PdfVectorCollector<'b> {
@@ -194,6 +222,7 @@ impl<'b> PdfVectorCollector<'b> {
             raster_images: 0,
             raster_area_mm2: 0.0,
             truncated_entities: false,
+            curve_mode: PdfCurveMode::Native,
         }
     }
 
@@ -321,6 +350,23 @@ fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
             let arc_len = radius * sweep;
             usize::from((GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&arc_len))
         }
+        RawGeom::BulgePolyline { pts, closed, .. } => {
+            let mut count = 0usize;
+            for w in pts.windows(2) {
+                let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                if (GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&len) {
+                    count += 1;
+                }
+            }
+            if *closed && pts.len() >= 3 {
+                let len = (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]);
+                if (GLYPH_STROKE_MIN_MM..=GLYPH_STROKE_MAX_MM).contains(&len) {
+                    count += 1;
+                }
+            }
+            count
+        }
+        RawGeom::Ellipse { .. } | RawGeom::Spline { .. } | RawGeom::SolidHatch { .. } => 0,
     }
 }
 
@@ -387,15 +433,16 @@ fn affine_mean_scale(aff: Affine) -> f64 {
     0.5 * (a.hypot(b) + c.hypot(d))
 }
 
-/// Split a transformed `BezPath` into subpaths and emit CAD `Line`, `LwPolyline`, `Circle`, or `Arc`.
-fn convert_subpaths(
-    path: &BezPath,
+struct SubpathCtx {
     transform: Affine,
     clip: Option<Rect>,
     is_fill_only: bool,
     is_white_fill: bool,
     page_area_mm2: f64,
-) -> Vec<RawGeom> {
+    curve_mode: PdfCurveMode,
+}
+
+fn split_transformed_subpaths(path: &BezPath, transform: Affine) -> Vec<Vec<PathEl>> {
     let mut subpaths: Vec<Vec<PathEl>> = Vec::new();
     let mut cur: Vec<PathEl> = Vec::new();
     for el in path.elements() {
@@ -418,6 +465,84 @@ fn convert_subpaths(
     if !cur.is_empty() {
         subpaths.push(cur);
     }
+    subpaths
+}
+
+fn fitted_to_raw(c: FittedCurve) -> RawGeom {
+    match c {
+        FittedCurve::Circle { center, radius } => RawGeom::Circle { center, radius },
+        FittedCurve::Arc { center, radius, start_rad, end_rad } => {
+            RawGeom::Arc { center, radius, start_rad, end_rad }
+        }
+        FittedCurve::Ellipse { center, major_axis, ratio, start_param, end_param } => {
+            RawGeom::Ellipse { center, major_axis, ratio, start_param, end_param }
+        }
+        FittedCurve::Spline { control_points, knots, closed } => {
+            RawGeom::Spline { control_points, knots, closed }
+        }
+        FittedCurve::BulgePolyline { pts, bulges, closed } => {
+            RawGeom::BulgePolyline { pts, bulges, closed }
+        }
+    }
+}
+
+fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    let mut pts = Vec::new();
+    kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+            let pt = [p.x, p.y];
+            if pts
+                .last()
+                .is_none_or(|prev: &[f64; 2]| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+            {
+                pts.push(pt);
+            }
+        }
+        _ => {}
+    });
+    pts
+}
+
+fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
+    let subpaths = split_transformed_subpaths(path, ctx.transform);
+    if ctx.is_fill_only {
+        let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+        for sp in subpaths {
+            if sp.len() < 2 {
+                continue;
+            }
+            let bez = BezPath::from_vec(sp);
+            let bb = bez.bounding_box();
+            if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
+                || bb.width().max(bb.height()) < 1e-4
+            {
+                continue;
+            }
+            if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
+                continue;
+            }
+            let mut pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            if pts.len() >= 3 {
+                let first = pts[0];
+                if let Some(&last) = pts.last() {
+                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+                        pts.pop();
+                    }
+                }
+            }
+            if let Some(rect) = ctx.clip {
+                pts = crate::pdf_guard::clip_polygon_rect(&pts, rect);
+            }
+            if pts.len() >= 3 {
+                loops.push(pts);
+            }
+        }
+        return if loops.is_empty() {
+            Vec::new()
+        } else {
+            vec![RawGeom::SolidHatch { loops }]
+        };
+    }
 
     let mut out = Vec::new();
     for sp in subpaths {
@@ -426,26 +551,20 @@ fn convert_subpaths(
         }
         let bez = BezPath::from_vec(sp.clone());
         let bb = bez.bounding_box();
-        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite() {
+        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
+            || bb.width().max(bb.height()) < 1e-4
+        {
             continue;
         }
-        if bb.width().max(bb.height()) < 1e-4 {
-            continue;
-        }
-        // Skip full-page white background fill rectangles so they never become bogus outer rooms.
-        if is_fill_only && is_white_fill && (bb.width() * bb.height()) >= page_area_mm2 * 0.70 {
-            continue;
-        }
-        if let Some(c) = clip {
+        if let Some(c) = ctx.clip {
             if bb.x1 < c.x0 - 0.5 || bb.x0 > c.x1 + 0.5 || bb.y1 < c.y0 - 0.5 || bb.y0 > c.y1 + 0.5
             {
                 continue;
             }
         }
-        let clipped_inside = clip.is_none_or(|c| {
+        let clipped_inside = ctx.clip.is_none_or(|c| {
             bb.x0 >= c.x0 && bb.x1 <= c.x1 && bb.y0 >= c.y0 && bb.y1 <= c.y1
         });
-
         let has_curves = sp
             .iter()
             .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
@@ -453,44 +572,28 @@ fn convert_subpaths(
 
         if has_curves {
             if clipped_inside {
-                if let Some(geom) = try_fit_circle_or_arc(&sp, &bez, explicit_closed) {
-                    out.push(geom);
+                if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
+                    .or_else(|| fit_ellipse_exact(&sp, &bez, explicit_closed))
+                {
+                    out.push(fitted_to_raw(c));
+                    continue;
+                }
+                let general = match ctx.curve_mode {
+                    PdfCurveMode::Native => bez_to_clamped_cubic_spline(&sp, explicit_closed),
+                    PdfCurveMode::Biarc => {
+                        bez_to_biarc_polyline(&sp, explicit_closed, BIARC_MAX_ERROR_PAPER_MM)
+                    }
+                };
+                if let Some(c) = general {
+                    out.push(fitted_to_raw(c));
                     continue;
                 }
             }
-            let mut pts: Vec<[f64; 2]> = Vec::new();
-            kurbo::flatten(bez.elements().iter().copied(), FLATTEN_TOL_PAPER_MM, |el| {
-                match el {
-                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
-                        let pt = [p.x, p.y];
-                        if pts
-                            .last()
-                            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
-                        {
-                            pts.push(pt);
-                        }
-                    }
-                    _ => {}
-                }
-            });
-            emit_points_clipped(&mut out, pts, explicit_closed || is_fill_only, clip);
+            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         } else {
-            let mut pts: Vec<[f64; 2]> = Vec::with_capacity(sp.len());
-            for el in &sp {
-                match *el {
-                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
-                        let pt = [p.x, p.y];
-                        if pts
-                            .last()
-                            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
-                        {
-                            pts.push(pt);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            emit_points_clipped(&mut out, pts, explicit_closed || is_fill_only, clip);
+            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         }
     }
     out
@@ -556,129 +659,6 @@ fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool)
     }
 }
 
-/// Detect exact circles and circular arcs encoded as cubic/quadratic Bézier splines in PDF.
-/// CAD PDF exporters routinely encode circles (smoke detectors, downlights, columns) and 90°
-/// door-swing arcs as 1–4 cubic Bézier segments.
-fn try_fit_circle_or_arc(
-    sp: &[PathEl],
-    bez: &BezPath,
-    explicit_closed: bool,
-) -> Option<RawGeom> {
-    let mut curve_count = 0usize;
-    let mut line_count = 0usize;
-    for el in sp {
-        match el {
-            PathEl::CurveTo(..) | PathEl::QuadTo(..) => curve_count += 1,
-            PathEl::LineTo(_) => line_count += 1,
-            _ => {}
-        }
-    }
-    if curve_count == 0 || curve_count > 12 || line_count > 1 {
-        return None;
-    }
-    // Sample points along the flattened path.
-    let mut pts: Vec<[f64; 2]> = Vec::new();
-    kurbo::flatten(bez.elements().iter().copied(), 0.02, |el| match el {
-        PathEl::MoveTo(p) | PathEl::LineTo(p) => {
-            let pt = [p.x, p.y];
-            if pts
-                .last()
-                .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
-            {
-                pts.push(pt);
-            }
-        }
-        _ => {}
-    });
-    if pts.len() < 5 {
-        return None;
-    }
-
-    let first = pts[0];
-    let last = *pts.last()?;
-    let closed_ends = (first[0] - last[0]).hypot(first[1] - last[1]) <= 0.05;
-    let is_closed = explicit_closed || closed_ends;
-
-    // Fit circle from 3 well-separated points (start, mid, 2/3 or end).
-    let (p1, p2, p3) = if is_closed {
-        let n = pts.len();
-        (pts[0], pts[n / 3], pts[(2 * n) / 3])
-    } else {
-        (pts[0], pts[pts.len() / 2], last)
-    };
-    let (cx, cy, r) = circumcircle(p1, p2, p3)?;
-    if !r.is_finite() || r < 0.05 || r > 1e6 {
-        return None;
-    }
-
-    // Refine center/radius check against every sampled point (relative tolerance <= 1.2%).
-    let max_dev = pts
-        .iter()
-        .map(|p| ((p[0] - cx).hypot(p[1] - cy) - r).abs())
-        .fold(0.0_f64, f64::max);
-    if max_dev > (r * 0.012).max(0.015) {
-        return None;
-    }
-
-    // Compute signed cumulative angle sweep along sampled points.
-    let mut sweep = 0.0_f64;
-    let mut prev_ang = (pts[0][1] - cy).atan2(pts[0][0] - cx);
-    for p in pts.iter().skip(1) {
-        let ang = (p[1] - cy).atan2(p[0] - cx);
-        let mut da = ang - prev_ang;
-        while da > PI {
-            da -= TAU;
-        }
-        while da < -PI {
-            da += TAU;
-        }
-        sweep += da;
-        prev_ang = ang;
-    }
-
-    if is_closed && sweep.abs() >= 340.0_f64.to_radians() {
-        return Some(RawGeom::Circle {
-            center: [cx, cy],
-            radius: r,
-        });
-    }
-
-    if !is_closed && line_count == 0 && sweep.abs() >= 10.0_f64.to_radians() && sweep.abs() < 355.0_f64.to_radians() {
-        let a0 = (pts[0][1] - cy).atan2(pts[0][0] - cx).rem_euclid(TAU);
-        let a1 = (last[1] - cy).atan2(last[0] - cx).rem_euclid(TAU);
-        // DXF/acadrust Arc is always counter-clockwise from start_rad to end_rad.
-        let (start_rad, end_rad) = if sweep > 0.0 { (a0, a1) } else { (a1, a0) };
-        return Some(RawGeom::Arc {
-            center: [cx, cy],
-            radius: r,
-            start_rad,
-            end_rad,
-        });
-    }
-
-    None
-}
-
-fn circumcircle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Option<(f64, f64, f64)> {
-    let ax = p1[0];
-    let ay = p1[1];
-    let bx = p2[0];
-    let by = p2[1];
-    let cx = p3[0];
-    let cy = p3[1];
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-    if d.abs() < 1e-9 {
-        return None;
-    }
-    let a2 = ax * ax + ay * ay;
-    let b2 = bx * bx + by * by;
-    let c2 = cx * cx + cy * cy;
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
-    let r = (ux - ax).hypot(uy - ay);
-    Some((ux, uy, r))
-}
-
 impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
         if self.is_budget_exhausted() {
@@ -691,45 +671,66 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
         let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
         let is_white = rgb.is_some_and(crate::pdf_guard::is_near_white_rgb);
+        let clip = self.current_clip();
 
-        let (is_fill_only, lineweight_mm, dashed) = match draw_mode {
-            DrawMode::Invisible => return,
+        match draw_mode {
+            DrawMode::Invisible => {}
             DrawMode::Fill(_) => {
-                // Solid-filled architectural walls / symbols: assign 0.50mm paper weight for dark
-                // solid fills so downstream wall/symbol detectors treat filled walls cleanly.
                 let lw = if is_white { None } else { Some(0.50) };
-                (true, lw, false)
+                let ctx = SubpathCtx {
+                    transform: props.transform,
+                    clip,
+                    is_fill_only: true,
+                    is_white_fill: is_white,
+                    page_area_mm2: self.page_area_mm2,
+                    curve_mode: self.curve_mode,
+                };
+                for g in convert_subpaths(path, &ctx) {
+                    self.push_geom(g, rgb, lw, false, true);
+                }
             }
-            DrawMode::Stroke(StrokeProps {
-                line_width,
-                dash_array,
-                ..
-            })
-            | DrawMode::FillAndStroke(
-                _,
-                StrokeProps {
-                    line_width,
-                    dash_array,
-                    ..
-                },
-            ) => {
+            DrawMode::Stroke(StrokeProps { line_width, dash_array, .. }) => {
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
-                (false, lw_opt, !dash_array.is_empty())
+                let ctx = SubpathCtx {
+                    transform: props.transform,
+                    clip,
+                    is_fill_only: false,
+                    is_white_fill: false,
+                    page_area_mm2: self.page_area_mm2,
+                    curve_mode: self.curve_mode,
+                };
+                for g in convert_subpaths(path, &ctx) {
+                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                }
             }
-        };
-
-        let clip = self.current_clip();
-        let geoms = convert_subpaths(
-            path,
-            props.transform,
-            clip,
-            is_fill_only,
-            is_white,
-            self.page_area_mm2,
-        );
-        for g in geoms {
-            self.push_geom(g, rgb, lineweight_mm, dashed, is_fill_only);
+            DrawMode::FillAndStroke(_, StrokeProps { line_width, dash_array, .. }) => {
+                let fill_lw = if is_white { None } else { Some(0.50) };
+                let fill_ctx = SubpathCtx {
+                    transform: props.transform,
+                    clip,
+                    is_fill_only: true,
+                    is_white_fill: is_white,
+                    page_area_mm2: self.page_area_mm2,
+                    curve_mode: self.curve_mode,
+                };
+                for g in convert_subpaths(path, &fill_ctx) {
+                    self.push_geom(g, rgb, fill_lw, false, true);
+                }
+                let lw = (*line_width as f64) * affine_mean_scale(props.transform);
+                let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
+                let stroke_ctx = SubpathCtx {
+                    transform: props.transform,
+                    clip,
+                    is_fill_only: false,
+                    is_white_fill: false,
+                    page_area_mm2: self.page_area_mm2,
+                    curve_mode: self.curve_mode,
+                };
+                for g in convert_subpaths(path, &stroke_ctx) {
+                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                }
+            }
         }
     }
 
@@ -1102,14 +1103,19 @@ fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
     Ok((pdf, ver))
 }
 
+struct PdfDecodeOpts<'a> {
+    page_idx: usize,
+    page_entity_budget: usize,
+    shared_budget: Option<&'a AtomicUsize>,
+    settings: &'a InterpreterSettings,
+    curve_mode: PdfCurveMode,
+}
+
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
 fn decode_single_pdf_page(
     pdf: &Pdf,
     page: &Page<'_>,
-    page_idx: usize,
-    page_entity_budget: usize,
-    shared_budget: Option<&AtomicUsize>,
-    settings: &InterpreterSettings,
+    opts: &PdfDecodeOpts<'_>,
 ) -> Result<DecodedPdfPage, CadError> {
     crate::pdf_guard::preflight_page_q_depth(page)?;
     let user_unit = read_page_user_unit(page);
@@ -1125,10 +1131,15 @@ fn decode_single_pdf_page(
         page_bbox_mm,
         &page_cache,
         pdf.xref(),
-        settings.clone(),
+        opts.settings.clone(),
     );
-    let mut collector =
-        PdfVectorCollector::new(page_bbox_mm, page, page_entity_budget, shared_budget);
+    let mut collector = PdfVectorCollector::new(
+        page_bbox_mm,
+        page,
+        opts.page_entity_budget,
+        opts.shared_budget,
+    );
+    collector.curve_mode = opts.curve_mode;
     interpret_page(page, &mut context, &mut collector);
 
     let texts = merge_glyphs_into_texts(&collector.glyphs);
@@ -1144,7 +1155,7 @@ fn decode_single_pdf_page(
     let scale = resolve_pdf_paper_scale(&scale_inputs);
 
     Ok(DecodedPdfPage {
-        page_idx,
+        page_idx: opts.page_idx,
         paths: collector.paths,
         texts,
         short_strokes: collector.short_strokes,
@@ -1176,6 +1187,86 @@ fn is_stroked_text_suspected(
         return ratio < STROKED_TEXT_MAX_RATIO;
     }
     false
+}
+
+fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
+    match geom {
+        RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
+            Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
+            Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
+        )),
+        RawGeom::Polyline { pts, closed } => {
+            let mut poly = LwPolyline::from_points(
+                pts.into_iter()
+                    .map(|pt| Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale))
+                    .collect(),
+            );
+            poly.is_closed = closed;
+            EntityType::LwPolyline(poly)
+        }
+        RawGeom::BulgePolyline { pts, bulges, closed } => {
+            let mut poly = LwPolyline::new();
+            for (pt, b) in pts.into_iter().zip(bulges) {
+                poly.add_point_with_bulge(Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale), b);
+            }
+            poly.is_closed = closed;
+            EntityType::LwPolyline(poly)
+        }
+        RawGeom::Circle { center, radius } => EntityType::Circle(CadCircle::from_center_radius(
+            Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+            radius * coord_scale,
+        )),
+        RawGeom::Arc { center, radius, start_rad, end_rad } => {
+            EntityType::Arc(CadArc::from_center_radius_angles(
+                Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                radius * coord_scale,
+                start_rad,
+                end_rad,
+            ))
+        }
+        RawGeom::Ellipse { center, major_axis, ratio, start_param, end_param } => {
+            let mut el = CadEllipse::from_center_axes(
+                Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
+                Vector3::new(major_axis[0] * coord_scale, major_axis[1] * coord_scale, 0.0),
+                ratio,
+            );
+            el.start_parameter = start_param;
+            el.end_parameter = end_param;
+            EntityType::Ellipse(el)
+        }
+        RawGeom::Spline { control_points, knots, closed } => {
+            let mut sp = CadSpline::new();
+            sp.degree = 3;
+            sp.flags.planar = true;
+            sp.flags.closed = closed;
+            sp.control_points = control_points
+                .into_iter()
+                .map(|p| Vector3::new(p[0] * coord_scale, p[1] * coord_scale, 0.0))
+                .collect();
+            sp.knots = knots;
+            EntityType::Spline(sp)
+        }
+        RawGeom::SolidHatch { loops } => {
+            let mut hatch = CadHatch::solid();
+            hatch.style = HatchStyleType::Normal;
+            let external_flags = classify_loop_external_flags(&loops);
+            for (lp, is_ext) in loops.into_iter().zip(external_flags) {
+                let mut flags = BoundaryPathFlags::POLYLINE;
+                flags.set_external(is_ext);
+                let mut bp = BoundaryPath::with_flags(flags);
+                let verts: Vec<Vector3> = lp
+                    .into_iter()
+                    .map(|p| Vector3::new(p[0] * coord_scale, p[1] * coord_scale, 0.0))
+                    .collect();
+                bp.add_edge(BoundaryEdge::Polyline(PolylineEdge {
+                    vertices: verts,
+                    is_closed: true,
+                }));
+                hatch.add_path(bp);
+            }
+            EntityType::Hatch(Box::new(hatch))
+        }
+    }
 }
 
 fn append_decoded_page_to_doc(
@@ -1219,38 +1310,7 @@ fn append_decoded_page_to_doc(
         if rp.dashed {
             *has_dashed = true;
         }
-        let mut ent = match rp.geom.clone() {
-            RawGeom::Line { p0, p1 } => EntityType::Line(CadLine::from_points(
-                Vector3::new(p0[0] * coord_scale, p0[1] * coord_scale, 0.0),
-                Vector3::new(p1[0] * coord_scale, p1[1] * coord_scale, 0.0),
-            )),
-            RawGeom::Polyline { pts, closed } => {
-                let mut poly = LwPolyline::from_points(
-                    pts.into_iter()
-                        .map(|pt| Vector2::new(pt[0] * coord_scale, pt[1] * coord_scale))
-                        .collect(),
-                );
-                poly.is_closed = closed;
-                EntityType::LwPolyline(poly)
-            }
-            RawGeom::Circle { center, radius } => EntityType::Circle(
-                CadCircle::from_center_radius(
-                    Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
-                    radius * coord_scale,
-                ),
-            ),
-            RawGeom::Arc {
-                center,
-                radius,
-                start_rad,
-                end_rad,
-            } => EntityType::Arc(CadArc::from_center_radius_angles(
-                Vector3::new(center[0] * coord_scale, center[1] * coord_scale, 0.0),
-                radius * coord_scale,
-                start_rad,
-                end_rad,
-            )),
-        };
+        let mut ent = build_cad_entity_from_raw(rp.geom.clone(), coord_scale);
         apply_path_style(&mut ent, &rp);
         add_ent(doc, ent);
     }
@@ -1331,10 +1391,13 @@ fn decode_all_pdf_pages_parallel(
                         decode_single_pdf_page(
                             pdf,
                             &pages[idx],
-                            idx,
-                            entity_budget,
-                            Some(&shared_budget),
-                            settings,
+                            &PdfDecodeOpts {
+                                page_idx: idx,
+                                page_entity_budget: entity_budget,
+                                shared_budget: Some(&shared_budget),
+                                settings,
+                                curve_mode: PdfCurveMode::Native,
+                            },
                         )
                     })
                     .collect()
@@ -1422,10 +1485,13 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                 let decoded = decode_single_pdf_page(
                     &pdf,
                     page,
-                    target_idx,
-                    entity_budget,
-                    None,
-                    &settings,
+                    &PdfDecodeOpts {
+                        page_idx: target_idx,
+                        page_entity_budget: entity_budget,
+                        shared_budget: None,
+                        settings: &settings,
+                        curve_mode: PdfCurveMode::Native,
+                    },
                 )?;
                 single.max_raster_coverage_ratio =
                     (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
@@ -1497,6 +1563,7 @@ pub(crate) fn load_single_pdf_page_for_export(
     path: &Path,
     page_1based: usize,
     scale_mode: PdfScaleMode,
+    curve_mode: PdfCurveMode,
 ) -> Result<PdfExportOutcome, CadError> {
     let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
     let pages = pdf.pages();
@@ -1518,10 +1585,13 @@ pub(crate) fn load_single_pdf_page_for_export(
     let decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
-        page_idx,
-        entity_budget,
-        None,
-        &settings,
+        &PdfDecodeOpts {
+            page_idx,
+            page_entity_budget: entity_budget,
+            shared_budget: None,
+            settings: &settings,
+            curve_mode,
+        },
     )?;
 
     let raster_coverage_ratio =
@@ -2089,16 +2159,21 @@ mod tests {
             build_minimal_pdf(mm_to_pt(150.0), mm_to_pt(150.0), 0, &style_stream, None, false),
         )
         .unwrap();
-        let st = load_single_pdf_page_for_export(&style_path, 1, PdfScaleMode::Paper)
-            .expect("export style/clip PDF");
+        let st = load_single_pdf_page_for_export(
+            &style_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export style/clip PDF");
         assert_eq!(st.doc.header.insertion_units, 0);
         let mut saw_white_fill = false;
         let mut saw_aci7_text = false;
         let mut saw_clipped_line = false;
         for e in st.doc.entities() {
             match e {
-                EntityType::LwPolyline(p) if p.is_closed => {
-                    assert_ne!(p.common.color.index(), Some(7), "white mask must not be ACI 7");
+                EntityType::Hatch(h) if h.is_solid => {
+                    assert_ne!(h.common.color.index(), Some(7), "white mask must not be ACI 7");
                     saw_white_fill = true;
                 }
                 EntityType::Text(t) if t.value == "TAG" => {
@@ -2115,5 +2190,65 @@ mod tests {
             }
         }
         assert!(saw_white_fill && saw_aci7_text && saw_clipped_line);
+    }
+
+    #[test]
+    fn pr2_compound_solid_hatch_fill_and_stroke_and_bezier_curves() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Plate with inner hole (`f`) -> 1 SOLID HATCH with 2 loops (outer external, hole non-external),
+        //    plus FillAndStroke (`B`) -> BOTH a SOLID HATCH and stroked boundary!
+        let hatch_stream = format!(
+            "0 0 0 rg {:.2} {:.2} {:.2} {:.2} re {:.2} {:.2} {:.2} {:.2} re f*\n\
+             0 0 0 rg 1 0 0 RG 0.5 w {:.2} {:.2} {:.2} {:.2} re B\n",
+            mm_to_pt(10.0), mm_to_pt(10.0), mm_to_pt(40.0), mm_to_pt(40.0),
+            mm_to_pt(20.0), mm_to_pt(20.0), mm_to_pt(20.0), mm_to_pt(20.0),
+            mm_to_pt(60.0), mm_to_pt(10.0), mm_to_pt(20.0), mm_to_pt(20.0),
+        );
+        let h_path = dir.path().join("hatch_hole.pdf");
+        std::fs::write(&h_path, build_minimal_pdf(mm_to_pt(120.0), mm_to_pt(80.0), 0, &hatch_stream, None, false)).unwrap();
+        let h_out = load_single_pdf_page_for_export(&h_path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export compound hatch PDF");
+        let hatches: Vec<_> = h_out.doc.entities().filter_map(|e| match e {
+            EntityType::Hatch(h) if h.is_solid => Some(h),
+            _ => None,
+        }).collect();
+        assert_eq!(hatches.len(), 2, "expected 1 holed hatch + 1 FillAndStroke hatch");
+        assert!(hatches.iter().any(|h| h.paths.len() == 2 && h.paths[0].flags.is_external() && !h.paths[1].flags.is_external()));
+        assert!(h_out.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(_))), "expected stroke outline from B");
+
+        // 2. Rotated kappa-4 ellipse + general S-curve cubic Bézier in Native vs Biarc mode.
+        const K: f64 = 0.552_284_749_830_793_6;
+        let rx = mm_to_pt(20.0);
+        let ry = mm_to_pt(10.0);
+        let cx = mm_to_pt(40.0);
+        let cy = mm_to_pt(40.0);
+        let curve_stream = format!(
+            "0 0 0 RG 0.5 w\n\
+             {:.3} {:.3} m {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c \
+             {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c \
+             {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c \
+             {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c h S\n\
+             {:.3} {:.3} m {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c S\n",
+            cx + rx, cy,
+            cx + rx, cy + ry * K, cx + rx * K, cy + ry, cx, cy + ry,
+            cx - rx * K, cy + ry, cx - rx, cy + ry * K, cx - rx, cy,
+            cx - rx, cy - ry * K, cx - rx * K, cy - ry, cx, cy - ry,
+            cx + rx * K, cy - ry, cx + rx, cy - ry * K, cx + rx, cy,
+            mm_to_pt(10.0), mm_to_pt(10.0), mm_to_pt(20.0), mm_to_pt(30.0),
+            mm_to_pt(35.0), mm_to_pt(-5.0), mm_to_pt(50.0), mm_to_pt(15.0),
+        );
+        let c_path = dir.path().join("curves.pdf");
+        std::fs::write(&c_path, build_minimal_pdf(mm_to_pt(100.0), mm_to_pt(80.0), 0, &curve_stream, None, false)).unwrap();
+
+        let nat = load_single_pdf_page_for_export(&c_path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export native curves");
+        assert!(nat.doc.entities().any(|e| matches!(e, EntityType::Ellipse(el) if (el.minor_axis_ratio - 0.5).abs() < 0.01)));
+        assert!(nat.doc.entities().any(|e| matches!(e, EntityType::Spline(sp) if sp.degree == 3 && sp.control_points.len() == 4)));
+
+        let bia = load_single_pdf_page_for_export(&c_path, 1, PdfScaleMode::Paper, PdfCurveMode::Biarc)
+            .expect("export biarc curves");
+        assert!(bia.doc.entities().any(|e| matches!(e, EntityType::Ellipse(_))));
+        assert!(bia.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(p) if p.vertices.iter().any(|v| v.bulge.abs() > 1e-4))));
     }
 }

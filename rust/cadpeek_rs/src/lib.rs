@@ -39,6 +39,7 @@ pub mod health_annotate;
 pub mod json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
+pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;
 pub(crate) mod pdf_ingest;

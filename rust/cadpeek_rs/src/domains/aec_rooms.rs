@@ -690,6 +690,75 @@ fn pair_below_heavy_pen_cutoff(cutoff: Option<f64>, si: &RawSeg, sj: &RawSeg) ->
         || sj.lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
 }
 
+struct HatchSegSink<'a> {
+    all_segs: &'a mut Vec<RawSeg>,
+    col_segs: &'a mut Vec<([f64; 2], [f64; 2])>,
+    island_polys: &'a mut Vec<(Vec<[f64; 2]>, bool)>,
+    excluded_table_bboxes: &'a [[f64; 4]],
+}
+
+struct HatchSegParams {
+    role: EntityRole,
+    w_min: f64,
+    min_island_area_cad: f64,
+    max_island_area_cad: f64,
+    in_small_repeated_block: bool,
+}
+
+fn push_solid_hatch_wall_segs(
+    e: &crate::scene_ir::SceneEntity,
+    sink: &mut HatchSegSink<'_>,
+    params: &HatchSegParams,
+) {
+    if matches!(params.role, EntityRole::AxisGridline | EntityRole::NonWall) {
+        return;
+    }
+    let Some(hgeom) = e.hatch.as_deref().filter(|h| h.pattern.is_solid) else {
+        return;
+    };
+    let is_wall_ly = params.role == EntityRole::ExplicitWall;
+    let is_col = params.role == EntityRole::ColumnObstacle;
+    if !is_wall_ly && !is_col && params.in_small_repeated_block {
+        return;
+    }
+    for lp in &hgeom.boundary_loops {
+        if !lp.closed || lp.points.len() < 3 {
+            continue;
+        }
+        if lp.area >= params.min_island_area_cad
+            && lp.area <= params.max_island_area_cad
+            && (is_wall_ly || is_col)
+        {
+            sink.island_polys.push((lp.points.clone(), is_col));
+        }
+        let n = lp.points.len();
+        for i in 0..n {
+            let a = lp.points[i];
+            let b = lp.points[(i + 1) % n];
+            if is_col {
+                if (b[0] - a[0]).hypot(b[1] - a[1]) >= params.w_min * 0.25 {
+                    sink.col_segs.push((a, b));
+                }
+            } else if (is_wall_ly
+                || !is_segment_in_excluded_box(a, b, sink.excluded_table_bboxes))
+                && (b[0] - a[0]).hypot(b[1] - a[1]) >= params.w_min * 0.4
+            {
+                sink.all_segs.push(RawSeg {
+                    a,
+                    b,
+                    layer: e.layer.clone(),
+                    handle_hex: e.handle_hex.clone(),
+                    lineweight_mm: e.lineweight_mm,
+                    in_small_repeated_block: params.in_small_repeated_block,
+                    is_wall_layer: is_wall_ly,
+                    from_line: false,
+                    curved_wall: false,
+                });
+            }
+        }
+    }
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     file_str: &str,
@@ -950,6 +1019,8 @@ fn extract_rooms_on_layers_with_budget(
             }
             continue;
         }
+
+        if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";

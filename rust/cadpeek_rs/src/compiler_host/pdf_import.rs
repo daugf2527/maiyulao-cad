@@ -6,6 +6,7 @@ use std::path::Path;
 use acadrust::{CadDocument, DxfVersion};
 use serde_json::{json, Map, Value};
 
+use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
 use crate::writeback::{publish_document_checked, PublishMode};
 
@@ -36,6 +37,20 @@ fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, S
         }
     }
     Err("InvalidArgs: importPdf scale must be 'auto', 'paper', or a positive finite number".to_owned())
+}
+
+fn parse_curve_mode(opts: Option<&Map<String, Value>>) -> Result<PdfCurveMode, String> {
+    let Some(raw) = opts.and_then(|o| o.get("curveMode").or_else(|| o.get("curve_mode"))) else {
+        return Ok(PdfCurveMode::Native);
+    };
+    if raw.is_null() {
+        return Ok(PdfCurveMode::Native);
+    }
+    match raw.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s.is_empty() || s == "native" => Ok(PdfCurveMode::Native),
+        Some(ref s) if s == "biarc" => Ok(PdfCurveMode::Biarc),
+        _ => Err("InvalidArgs: importPdf curveMode must be 'native' or 'biarc'".to_owned()),
+    }
 }
 
 fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
@@ -83,9 +98,10 @@ pub(super) fn import_pdf_in_process(
     let (target, format) = crate::drawing::new_target(&out_str)?;
     let page = parse_page_1based(opts)?;
     let scale_mode = parse_scale_mode(opts)?;
+    let curve_mode = parse_curve_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
-    let outcome = load_single_pdf_page_for_export(pdf_path, page, scale_mode)
+    let outcome = load_single_pdf_page_for_export(pdf_path, page, scale_mode, curve_mode)
         .map_err(|e| e.to_string())?;
     let is_hybrid_stamp_only =
         outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
