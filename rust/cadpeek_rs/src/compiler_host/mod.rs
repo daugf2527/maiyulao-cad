@@ -1806,4 +1806,105 @@ return { saved, editedOk: edited.executed };
         assert_eq!(out["result"]["editedOk"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pr3_elliptic_arcs_c2_closed_spline_fit_and_rational_nurbs_circle_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_pr3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let script = format!(
+            r#"
+const d = new cad.Drawing({{ units: "mm" }});
+// 1. Elliptic arc (major=100, minor=50, non-axis geometric angles 30..135 deg)
+d.ellipse([0, 0], 100, 50, {{ startAngleDeg: 30, endAngleDeg: 135, layer: "EL" }});
+// 2. Closed C2 periodic splineFit (must materialize as Scenario 1 clamped NURBS, empty fit_points)
+d.splineFit([[0, 0], [100, 0], [100, 100], [0, 100]], {{ closed: true, parameterization: "chord", layer: "SP" }});
+// 3. Exact rational degree-2 NURBS circle (radius=10, 9 control points)
+const w = {s:.16};
+d.splineControl(
+  [[10,0],[10,10],[0,10],[-10,10],[-10,0],[-10,-10],[0,-10],[10,-10],[10,0]],
+  {{
+    degree: 2,
+    knots: [0,0,0, 1,1, 2,2, 3,3, 4,4,4],
+    weights: [1, w, 1, w, 1, w, 1, w, 1],
+    closed: true,
+    layer: "NR",
+  }}
+);
+const rDxf = d.save("pr3.dxf");
+
+const d2 = new cad.Drawing({{ units: "mm" }});
+d2.ellipse([0, 0], [100, 0], 0.5, {{ startAngleDeg: 30, endAngleDeg: 135 }});
+d2.splineFit([[0, 0], [100, 0], [100, 100], [0, 100]], {{ closed: true }});
+d2.splineControl(
+  [[10,0],[10,10],[0,10],[-10,10],[-10,0],[-10,-10],[0,-10],[10,-10],[10,0]],
+  {{
+    degree: 2,
+    knots: [0,0,0, 1,1, 2,2, 3,3, 4,4,4],
+    weights: [1, w, 1, w, 1, w, 1, w, 1],
+    closed: true,
+  }}
+);
+const rDwg = d2.save("pr3.dwg");
+return {{ rDxf, rDwg }};
+"#
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["result"]["rDxf"]["readback_verified"], json!(true));
+        assert_eq!(out["result"]["rDwg"]["readback_verified"], json!(true));
+
+        // Verify exact C2 Scenario 1 materialization and elliptic-arc endpoint angle on readback.
+        for file in ["pr3.dxf", "pr3.dwg"] {
+            let loaded = crate::doc_loader::load_cad_doc(&dir.join(file))
+                .unwrap_or_else(|e| panic!("load {file}: {e}"));
+            let mut saw_ell = false;
+            let mut saw_fit = false;
+            let mut saw_rat = false;
+            for ent in loaded.0.entities() {
+                match ent {
+                    acadrust::EntityType::Ellipse(el) => {
+                        let t0 = el.start_parameter;
+                        let t1 = el.end_parameter;
+                        let p0x = el.center.x + el.major_axis.x * t0.cos() - el.major_axis.y * el.minor_axis_ratio * t0.sin();
+                        let p0y = el.center.y + el.major_axis.y * t0.cos() + el.major_axis.x * el.minor_axis_ratio * t0.sin();
+                        let p1x = el.center.x + el.major_axis.x * t1.cos() - el.major_axis.y * el.minor_axis_ratio * t1.sin();
+                        let p1y = el.center.y + el.major_axis.y * t1.cos() + el.major_axis.x * el.minor_axis_ratio * t1.sin();
+                        let deg0 = p0y.atan2(p0x).to_degrees().rem_euclid(360.0);
+                        let deg1 = p1y.atan2(p1x).to_degrees().rem_euclid(360.0);
+                        assert!((deg0 - 30.0).abs() < 1e-8 && (deg1 - 135.0).abs() < 1e-8, "{file}: {deg0}, {deg1}");
+                        saw_ell = true;
+                    }
+                    acadrust::EntityType::Spline(sp) if sp.degree == 3 => {
+                        assert!(sp.fit_points.is_empty(), "{file}: fit_points must stay empty");
+                        assert!(sp.flags.closed, "{file}: closed flag lost");
+                        assert_eq!(sp.control_points.len() + 4, sp.knots.len());
+                        // Square has equal chord lengths, so C1 & C2 continuity at seam match directly.
+                        let cp = &sp.control_points;
+                        let n = cp.len();
+                        assert!((cp[0].x - cp[n - 1].x).abs() < 1e-9 && (cp[0].y - cp[n - 1].y).abs() < 1e-9);
+                        let t_start = (cp[1].x - cp[0].x, cp[1].y - cp[0].y);
+                        let t_end = (cp[n - 1].x - cp[n - 2].x, cp[n - 1].y - cp[n - 2].y);
+                        assert!((t_start.0 - t_end.0).abs() < 1e-8 && (t_start.1 - t_end.1).abs() < 1e-8, "{file}: C1 seam mismatch {t_start:?} vs {t_end:?}");
+                        let d2_start = (cp[0].x - 2.0 * cp[1].x + cp[2].x, cp[0].y - 2.0 * cp[1].y + cp[2].y);
+                        let d2_end = (cp[n - 3].x - 2.0 * cp[n - 2].x + cp[n - 1].x, cp[n - 3].y - 2.0 * cp[n - 2].y + cp[n - 1].y);
+                        assert!((d2_start.0 - d2_end.0).abs() < 1e-8 && (d2_start.1 - d2_end.1).abs() < 1e-8, "{file}: C2 seam mismatch {d2_start:?} vs {d2_end:?}");
+                        saw_fit = true;
+                    }
+                    acadrust::EntityType::Spline(sp) if sp.degree == 2 => {
+                        assert!(sp.flags.rational, "{file}: rational flag lost");
+                        assert_eq!(sp.weights.len(), 9);
+                        saw_rat = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_ell && saw_fit && saw_rat, "{file}: {saw_ell},{saw_fit},{saw_rat}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

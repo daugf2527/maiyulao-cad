@@ -189,6 +189,10 @@ declare namespace cad {
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
     arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
+    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number; layer?: string; color?: number; linetype?: string }): this;
+    spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
+    splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
+    splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
@@ -250,6 +254,10 @@ declare namespace cad {
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
     arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
+    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: Opts): this;
+    spline(points: PtLike[], opts?: Opts): this;
+    splineFit(fitPoints: PtLike[], opts?: Opts): this;
+    splineControl(controlPoints: PtLike[], opts?: Opts): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;

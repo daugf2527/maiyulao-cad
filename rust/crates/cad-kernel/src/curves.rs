@@ -1051,6 +1051,77 @@ fn fit_points(
     Ok((pts, is_periodic))
 }
 
+/// Materialized clamped cubic B-spline (Scenario 1 control points + clamped knots).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClampedCubicNurbs {
+    pub control_points: Vec<Vector3>,
+    pub knots: Vec<f64>,
+    pub closed: bool,
+}
+
+/// Interpolate planar/3D fit points with a $C^2$ cubic spline and materialize it as a
+/// clamped cubic B-spline (multiplicity-3 interior knots, multiplicity-4 clamped ends)
+/// with empty `fit_points`. Reuses the exact Thomas / Sherman-Morrison solvers used for
+/// CAD readback conservation, avoiding DWG Scenario 2 and `acadrust#234` fit-point pitfalls.
+pub fn fit_cubic_to_clamped_nurbs(
+    raw_fit_points: &[Vector3],
+    closed: bool,
+    start_tangent: Option<Vector3>,
+    end_tangent: Option<Vector3>,
+    parameterization: i32,
+) -> CurveResult<ClampedCubicNurbs> {
+    if raw_fit_points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
+        return Err("spline_invalid_fit");
+    }
+    let mut cleaned: Vec<Vector3> = Vec::with_capacity(raw_fit_points.len() + 1);
+    for &p in raw_fit_points {
+        if cleaned.last().copied() != Some(p) {
+            cleaned.push(p);
+        }
+    }
+    if closed && cleaned.len() >= 2 && cleaned.first() == cleaned.last() {
+        cleaned.pop();
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if cleaned.len() < min_pts {
+        return Err("spline_invalid_fit");
+    }
+    let (pts, is_periodic) = fit_points(&cleaned, closed, start_tangent, end_tangent)?;
+    if pts.windows(2).any(|w| {
+        let d = w[1] - w[0];
+        d.x.hypot(d.y).hypot(d.z) <= 0.0
+    }) {
+        return Err("spline_invalid_fit");
+    }
+    let mut control_points = Vec::with_capacity(3 * pts.len());
+    let mut knots = Vec::with_capacity(3 * pts.len() + 4);
+    let mut last_hi = 0.0;
+    fit_cubics(
+        &pts,
+        is_periodic,
+        start_tangent,
+        end_tangent,
+        parameterization,
+        |i, [a, c1, c2, b], [lo, hi], _| {
+            if i == 0 {
+                control_points.extend_from_slice(&[a, c1, c2, b]);
+                knots.extend_from_slice(&[lo, lo, lo, lo, hi, hi, hi]);
+            } else {
+                control_points.extend_from_slice(&[c1, c2, b]);
+                knots.extend_from_slice(&[hi, hi, hi]);
+            }
+            last_hi = hi;
+            Ok(())
+        },
+    )?;
+    knots.push(last_hi);
+    Ok(ClampedCubicNurbs {
+        control_points,
+        knots,
+        closed,
+    })
+}
+
 fn fit_cubics(
     pts: &[Vector3],
     is_periodic: bool,

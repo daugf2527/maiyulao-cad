@@ -381,14 +381,15 @@ pub(super) fn add_item(
             insert_entity(reference)
         }
         Ellipse {
-            center,
-            major_axis,
-            ratio,
-        } => super::curves::ellipse(center, major_axis, ratio)?,
+            center, major_axis: axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter,
+        } => super::curves::ellipse(super::curves::EllipseSpec {
+            center, axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter,
+        })?,
         Spline {
-            degree,
-            control_points,
-        } => super::curves::spline(degree, control_points)?,
+            degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic,
+        } => super::curves::spline(super::curves::SplineSpec {
+            degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic,
+        })?,
         Hatch {
             points,
             holes,

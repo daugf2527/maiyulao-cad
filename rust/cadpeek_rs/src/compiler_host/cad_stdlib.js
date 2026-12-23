@@ -750,6 +750,89 @@ class Drawing {
     return this;
   }
 
+  ellipse(center, rxOrMajor, ryOrRatio, opts) {
+    const c = __checkPt(center, "ellipse.center");
+    let majorAxis;
+    let ratio;
+    let o;
+    let swapped = false;
+    if (Array.isArray(rxOrMajor)) {
+      majorAxis = __checkPt(rxOrMajor, "ellipse.major_axis");
+      ratio = __checkPos(ryOrRatio, "ellipse.ratio");
+      o = opts || {};
+    } else {
+      let rx = __checkPos(rxOrMajor, "ellipse.rx");
+      let ry = __checkPos(ryOrRatio, "ellipse.ry");
+      o = opts || {};
+      let rotDeg = __isFiniteNum(o.rotationDeg) ? o.rotationDeg : __isFiniteNum(o.rotation_deg) ? o.rotation_deg : 0;
+      if (ry > rx) {
+        const tmp = rx; rx = ry; ry = tmp;
+        rotDeg += 90;
+        swapped = true;
+      }
+      const rad = (rotDeg * Math.PI) / 180;
+      majorAxis = [rx * Math.cos(rad), rx * Math.sin(rad)];
+      ratio = ry / rx;
+    }
+    const ent = { type: "ellipse", center: c, major_axis: majorAxis, ratio: ratio };
+    const sDeg = o.startAngleDeg !== undefined ? o.startAngleDeg : o.start_angle_deg;
+    const eDeg = o.endAngleDeg !== undefined ? o.endAngleDeg : o.end_angle_deg;
+    const sRad = o.startParamRad !== undefined ? o.startParamRad : o.start_parameter;
+    const eRad = o.endParamRad !== undefined ? o.endParamRad : o.end_parameter;
+    if (sDeg !== undefined || eDeg !== undefined) {
+      if (sRad !== undefined || eRad !== undefined) {
+        throw new CoachError("COACH_AMBIGUOUS_ELLIPSE_ANGLE", "Pass either startAngleDeg/endAngleDeg or startParamRad/endParamRad, not both");
+      }
+      const shift = swapped ? -90 : 0;
+      ent.start_angle_deg = sDeg + shift;
+      ent.end_angle_deg = eDeg + shift;
+    } else if (sRad !== undefined || eRad !== undefined) {
+      ent.start_parameter = sRad;
+      ent.end_parameter = eRad;
+    }
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  splineFit(fitPoints, opts) {
+    const o = opts || {};
+    if (!Array.isArray(fitPoints) || fitPoints.length < 2) {
+      throw new CoachError("COACH_INVALID_SPLINE", "splineFit requires at least 2 fit points");
+    }
+    const clean = fitPoints.map(function (p, i) { return __checkPt(p, "splineFit.points[" + i + "]"); });
+    const ent = { type: "spline", fit_points: clean, closed: o.closed === true };
+    if (o.startTangent || o.start_tangent) ent.start_tangent = __checkPt(o.startTangent || o.start_tangent, "splineFit.startTangent");
+    if (o.endTangent || o.end_tangent) ent.end_tangent = __checkPt(o.endTangent || o.end_tangent, "splineFit.endTangent");
+    if (o.parameterization) ent.parameterization = String(o.parameterization);
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  splineControl(controlPoints, opts) {
+    const o = opts || {};
+    if (!Array.isArray(controlPoints) || controlPoints.length < 2) {
+      throw new CoachError("COACH_INVALID_SPLINE", "splineControl requires at least 2 control points");
+    }
+    const clean = controlPoints.map(function (p, i) { return __checkPt(p, "splineControl.points[" + i + "]"); });
+    const ent = {
+      type: "spline",
+      degree: __isFiniteNum(o.degree) ? Math.floor(o.degree) : 3,
+      control_points: clean,
+      closed: o.closed === true,
+      periodic: o.periodic === true,
+    };
+    if (Array.isArray(o.knots)) ent.knots = o.knots;
+    if (Array.isArray(o.weights)) ent.weights = o.weights;
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  spline(points, opts) {
+    const o = opts || {};
+    const useControl = o.mode === "control" || o.degree !== undefined || Array.isArray(o.knots) || Array.isArray(o.weights);
+    return useControl ? this.splineControl(points, o) : this.splineFit(points, o);
+  }
+
   point(x, y, opts) {
     let at;
     let o;
@@ -1348,6 +1431,10 @@ class EditTransaction {
   circle(cx, cy, r, opts) { return this._collect(function (t) { t.circle(cx, cy, r, opts); }); }
   arc(cx, cy, r, startDeg, endDeg, opts) { return this._collect(function (t) { t.arc(cx, cy, r, startDeg, endDeg, opts); }); }
   rect(x, y, w, h, opts) { return this._collect(function (t) { t.rect(x, y, w, h, opts); }); }
+  ellipse(center, rxOrMajor, ryOrRatio, opts) { return this._collect(function (t) { t.ellipse(center, rxOrMajor, ryOrRatio, opts); }); }
+  spline(points, opts) { return this._collect(function (t) { t.spline(points, opts); }); }
+  splineFit(fitPoints, opts) { return this._collect(function (t) { t.splineFit(fitPoints, opts); }); }
+  splineControl(controlPoints, opts) { return this._collect(function (t) { t.splineControl(controlPoints, opts); }); }
   polyline(points, opts) { return this._collect(function (t) { t.polyline(points, opts); }); }
   point(x, y, opts) { return this._collect(function (t) { t.point(x, y, opts); }); }
   wipeout(points, opts) { return this._collect(function (t) { t.wipeout(points, opts); }); }

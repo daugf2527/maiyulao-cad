@@ -160,10 +160,24 @@ pub(super) enum Shape {
         center: Point,
         major_axis: Point,
         ratio: f64,
+        start_angle_deg: Option<f64>,
+        end_angle_deg: Option<f64>,
+        start_parameter: Option<f64>,
+        end_parameter: Option<f64>,
     },
     Spline {
-        degree: i32,
-        control_points: Vec<Point>,
+        degree: Option<i32>,
+        control_points: Option<Vec<Point>>,
+        knots: Option<Vec<f64>>,
+        weights: Option<Vec<f64>>,
+        fit_points: Option<Vec<Point>>,
+        start_tangent: Option<Point>,
+        end_tangent: Option<Point>,
+        parameterization: Option<String>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        periodic: bool,
     },
     Hatch {
         points: Vec<Point>,

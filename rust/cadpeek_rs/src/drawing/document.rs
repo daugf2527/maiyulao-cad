@@ -292,7 +292,14 @@ pub(super) fn weight(item: &Item) -> usize {
         Shape::Multileader { points, value, .. } => points.len() * 3 + value.len(),
         Shape::Table { cells, .. } => cells.iter().flatten().map(|s| s.len() + 2).sum(),
         Shape::Dimension { .. } => 10,
-        Shape::Spline { control_points, .. } => control_points.len() * 8,
+        Shape::Spline {
+            control_points,
+            fit_points,
+            ..
+        } => {
+            control_points.as_ref().map_or(0, Vec::len).saturating_mul(8)
+                + fit_points.as_ref().map_or(0, Vec::len).saturating_mul(24)
+        }
         Shape::Hatch { points, holes, .. } => {
             points.len() + holes.iter().map(Vec::len).sum::<usize>()
         }
