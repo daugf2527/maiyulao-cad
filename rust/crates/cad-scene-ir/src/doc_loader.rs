@@ -1031,25 +1031,14 @@ fn extract_dynamic_block_true_name(xdata: &acadrust::xdata::ExtendedData) -> Opt
     None
 }
 
-fn canonicalize_dynamic_space_name(raw: &str) -> String {
+fn dynamic_space_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("*MODEL_SPACE") {
-        "*Model_Space".to_string()
-    } else if trimmed.eq_ignore_ascii_case("*PAPER_SPACE") {
-        "*Paper_Space".to_string()
-    } else if let Some(rest) = trimmed
-        .to_ascii_uppercase()
-        .strip_prefix("*PAPER_SPACE")
-    {
-        format!("*Paper_Space{}", &trimmed[trimmed.len() - rest.len()..])
-    } else {
-        trimmed.to_string()
+    if trimmed.eq_ignore_ascii_case("*Model_Space") {
+        return Some("*Model_Space".to_owned());
     }
-}
-
-fn is_space_block_name(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")
+    let upper = trimmed.to_ascii_uppercase();
+    let suffix = upper.strip_prefix("*PAPER_SPACE")?;
+    suffix.bytes().all(|c| c.is_ascii_digit()).then(|| format!("*Paper_Space{suffix}"))
 }
 
 /// Returns `true` when an entity with finite coordinates represents degenerate conic geometry
@@ -1083,7 +1072,7 @@ pub fn entity_is_degenerate_dropped(e: &EntityType) -> bool {
 
 /// Resolve R14/legacy dynamic-block `BLOCK_RECORD` owner indirection (`*U` carrying
 /// `1001 ACDBDYNAMICBLOCKTRUENAME2 / 1000 *MODEL_SPACE` or `*PAPER_SPACE*`) so entities whose
-/// `330` owner handle targets the indirect record are losslessly attached to their true space/block.
+/// `330` owner handle targets the indirect record are losslessly attached to their layout space.
 /// Returns the count of entities that still failed to resolve into a valid space/block record.
 fn reconcile_block_record_owners(
     doc: &mut CadDocument,
@@ -1116,16 +1105,13 @@ fn reconcile_block_record_owners(
 
     let mut indir_map: HashMap<Handle, String> = HashMap::new();
     for (src_h, raw_name) in raw_true_names {
-        let canon = canonicalize_dynamic_space_name(&raw_name);
-        if canon.is_empty() {
+        // An effective dynamic block name describes the authoring definition.
+        // Moving an anonymous instance's members there empties live INSERTs.
+        let Some(canon) = dynamic_space_name(&raw_name) else {
             continue;
-        }
+        };
         if let Some(existing) = doc.block_records.get(&canon) {
-            if existing.handle != src_h {
-                indir_map.insert(src_h, existing.name.clone());
-            } else {
-                indir_map.insert(src_h, existing.name.clone());
-            }
+            indir_map.insert(src_h, existing.name.clone());
         } else {
             let new_h = doc.allocate_handle();
             let mut br = acadrust::tables::BlockRecord::new(canon.clone());
@@ -1263,7 +1249,7 @@ fn reconcile_block_record_owners(
     let mut owned_in_any_br: HashSet<Handle> = HashSet::new();
     let mut owned_in_space_br: HashSet<Handle> = HashSet::new();
     for br in doc.block_records.iter() {
-        let is_space = is_space_block_name(&br.name);
+        let is_space = dynamic_space_name(&br.name).is_some();
         for &eh in &br.entity_handles {
             owned_in_any_br.insert(eh);
             if is_space {
@@ -2953,6 +2939,29 @@ mod tests {
             err_msg.contains("ResourceLimitExceeded") && err_msg.contains("DXF file size"),
             "unexpected preflight error: {err_msg}"
         );
+    }
+
+    #[test]
+    fn dynamic_true_name_never_moves_members_to_an_authoring_definition() {
+        use acadrust::tables::BlockRecord;
+        for name in ["Door", "*Paper_SpaceExtra", "*Model_SpaceX"] {
+            let mut doc = CadDocument::new();
+            let mut record = BlockRecord::new("*U2");
+            record.flags.anonymous = true;
+            let owner = doc.allocate_handle();
+            record.handle = owner;
+            doc.block_records.add(record).unwrap();
+            let mut circle = acadrust::entities::Circle::new();
+            circle.common.owner_handle = owner;
+            let member = doc.add_entity(EntityType::Circle(circle)).unwrap();
+            let mut pf = DxfPreflightInfo::default();
+            pf.dynamic_block_true_names.insert(owner.value(), name.into());
+            reconcile_block_record_owners(&mut doc, Some(&pf));
+            assert!(doc.block_records.get(name).is_none());
+            assert_eq!(doc.get_entity(member).unwrap().common().owner_handle, owner);
+            assert_eq!(doc.block_records.get("*U2").unwrap().entity_handles, vec![member]);
+        }
+        assert_eq!(dynamic_space_name("*PAPER_SPACE12").as_deref(), Some("*Paper_Space12"));
     }
 
     #[test]
