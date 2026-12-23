@@ -190,7 +190,17 @@ fn compute_optional_clip_boundary(ri: &RawRasterImage) -> Option<ClipBoundary> {
         ri.transform * Point::new(w, h),
         ri.transform * Point::new(0.0, h),
     ];
-    let eps = 1e-4;
+    let img_span = (img_corners_world[2].x - img_corners_world[0].x)
+        .hypot(img_corners_world[2].y - img_corners_world[0].y)
+        .max(
+            (img_corners_world[3].x - img_corners_world[1].x)
+                .hypot(img_corners_world[3].y - img_corners_world[1].y),
+        );
+    let eps = if img_span.is_finite() && img_span > 0.0 {
+        img_span * 1e-6
+    } else {
+        0.0
+    };
     let clip_covers_image = img_corners_world.iter().all(|p| {
         p.x >= clip.x0 - eps && p.x <= clip.x1 + eps && p.y >= clip.y0 - eps && p.y <= clip.y1 + eps
     });
@@ -394,4 +404,40 @@ pub(crate) fn write_sidecar_images_and_attach(
         report.sidecar_dir = Some(sidecar_abs_dir.to_string_lossy().into_owned());
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_boundary_eps_scales_with_image_span() {
+        // Tiny micro-scale image (0.001 x 0.001 mm) inset by 5e-5 mm:
+        // must produce a clip boundary (old absolute `eps = 1e-4` would miss it).
+        let micro = RawRasterImage {
+            hash_hex: "0".repeat(32),
+            width: 10,
+            height: 10,
+            rgba: vec![255; 10 * 10 * 4],
+            transform: Affine::scale(0.0001),
+            clip_rect: Some(Rect::new(5e-5, 0.0, 0.001, 0.001)),
+            layer: "0".to_string(),
+            stream_seq: 0,
+        };
+        assert!(compute_optional_clip_boundary(&micro).is_some());
+
+        // Large 100 x 100 mm image whose clip matches within `img_span * 1e-6` (~1.4e-4 mm):
+        // treated as fully covering -> no spurious clip boundary.
+        let full = RawRasterImage {
+            hash_hex: "1".repeat(32),
+            width: 100,
+            height: 100,
+            rgba: vec![255; 100 * 100 * 4],
+            transform: Affine::IDENTITY,
+            clip_rect: Some(Rect::new(5e-5, 0.0, 100.0, 100.0)),
+            layer: "0".to_string(),
+            stream_seq: 0,
+        };
+        assert!(compute_optional_clip_boundary(&full).is_none());
+    }
 }
