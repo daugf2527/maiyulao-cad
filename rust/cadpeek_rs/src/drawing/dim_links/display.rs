@@ -258,6 +258,8 @@ fn length(
         .get(&base.style_name)
         .ok_or("missing style")?;
     let style = doc.dim_style_in_effect(style, &base.common.extended_data);
+    let closed = parts.iter().any(|e| matches!(e, EntityType::Solid(_)));
+    let horizontal = style.dimtih && (old.axis.y != 0. || new.axis.y != 0.);
     if !rigid {
         if style.dimalt
             || style.dimtol
@@ -269,7 +271,7 @@ fn length(
             || !style.dimlfac.is_finite()
             || !near(old.tips[1], def)
             || !crate::writeback::close(dim.measurement() * style.dimlfac, base.actual_measurement)
-            || (style.dimtih && new.axis.y != 0.)
+            || (horizontal && (!closed || style.dimtad != 0 || style.dimtvp != 0.))
         {
             return Err("unsupported or stale dimension style".into());
         }
@@ -298,8 +300,22 @@ fn length(
     } else {
         dim.set_definition_point(new.tips[1]);
         dim.base_mut().actual_measurement = dim.measurement() * style.dimlfac;
-        if parts.iter().any(|e| matches!(e, EntityType::Solid(_))) {
-            return solid::refresh(doc, &before, dim, parts);
+        if closed {
+            // DIMTIH keeps inside text horizontal even when one witness
+            // rotates the dimension. Only the native block builder handles
+            // the break in the bar. Never rotate that text with the frame.
+            solid::refresh(doc, &before, dim, parts)?;
+            if horizontal
+                && !parts.iter().any(|e| {
+                    matches!(e, EntityType::MText(t)
+                if near(t.insertion_point, new.middle())
+                    && near(Vector3::new(t.rotation.cos(), t.rotation.sin(), 0.), Vector3::UNIT_X)
+                    && t.dwg_x_direction.is_none_or(|v| near(v, Vector3::UNIT_X)))
+                })
+            {
+                return Err("expected centered horizontal DIMTIH text".into());
+            }
+            return Ok(());
         }
         let label = formatted(doc, dim)?;
         let ink = if dim.base().text_override().is_some_and(|s| s != "<>") {

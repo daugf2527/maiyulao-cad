@@ -220,6 +220,10 @@ before the next operation. No policy is inferred from coincident geometry.
   A linear or aligned dimension can refer to two of those LINEs. Its
   measurement and display block update once using both final endpoints.
   A dimension attached only to a fixed endpoint keeps its display.
+  For closed arrows with automatically centered DIMTIH text, moving one
+  endpoint can tilt the dimension while the text remains horizontal.
+  The original display block must match the native layout, and the rebuilt
+  block must retain the same member types and handles.
   Declare the union of changed LINEs, all affected HATCHes and each
   changed Model dimension in `expected_changes.modified`. Omit unchanged dimensions and nested
   display block members.
