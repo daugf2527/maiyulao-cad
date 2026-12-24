@@ -162,6 +162,84 @@ fn query_hatch_exports_pattern_metadata_and_classified_boundary_loops() {
     assert!(row_no.get("hatch_paths").is_none());
 }
 
+fn ring_area(ring: &Value) -> f64 {
+    let pts: Vec<[f64; 2]> = serde_json::from_value(ring.clone()).expect("ring of points");
+    assert_eq!(pts.first(), pts.last(), "a GeoJSON ring is closed");
+    pts.windows(2)
+        .map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1])
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+/// GeoJSON reads the first ring of a polygon as its outline and all others as holes in it, so a
+/// region of the same HATCH that lies elsewhere, or inside a hole, needs a polygon of its own.
+#[test]
+fn geojson_writes_separate_hatch_regions_as_separate_polygons() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let path = dir.path().join("regions.dxf");
+    let square = |x: f64, y: f64, size: f64| {
+        let mut loop_path = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        loop_path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            vec![
+                Vector2::new(x, y),
+                Vector2::new(x + size, y),
+                Vector2::new(x + size, y + size),
+                Vector2::new(x, y + size),
+            ],
+            true,
+        )));
+        loop_path
+    };
+    let outer = || square(0.0, 0.0, 10000.0);
+    let hole = || square(2000.0, 2000.0, 5000.0);
+    let mut doc = CadDocument::new();
+    for loops in [
+        // The separate region comes first and the outline of the hole last.
+        vec![square(20000.0, 0.0, 3000.0), square(4000.0, 4000.0, 1000.0), hole(), outer()],
+        vec![outer(), hole()],
+        vec![outer()],
+    ] {
+        let mut hatch = Hatch::new();
+        hatch.is_solid = true;
+        hatch.style = HatchStyleType::Normal;
+        hatch.pattern = HatchPattern::new("SOLID");
+        for boundary in loops {
+            hatch.add_path(boundary);
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+    }
+    DxfWriter::new(&doc).write_to_file(&path).expect("write dxf");
+
+    let out = dir.path().join("web");
+    run_cli(&[
+        "render", path.to_str().unwrap(), "--layout", "Model", "--no-rotate", "--tiles",
+        "--format", "geojson", "-o", out.to_str().unwrap(), "--json",
+    ]);
+    let text = std::fs::read_to_string(out.join("features.geojson")).expect("features.geojson");
+    let geojson: Value = serde_json::from_str(&text).expect("valid GeoJSON");
+    let geometries: Vec<&Value> = geojson["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|f| &f["geometry"])
+        .collect();
+    let areas = |polygon: &Value| -> Vec<f64> {
+        polygon.as_array().expect("rings").iter().map(ring_area).collect()
+    };
+
+    assert_eq!(geometries.len(), 3, "{text}");
+    assert_eq!(geometries[0]["type"], "MultiPolygon");
+    let regions: Vec<Vec<f64>> =
+        geometries[0]["coordinates"].as_array().unwrap().iter().map(areas).collect();
+    assert_eq!(regions, vec![vec![9e6], vec![1e6], vec![1e8, 2.5e7]]);
+    assert_eq!(geometries[1]["type"], "Polygon");
+    assert_eq!(areas(&geometries[1]["coordinates"]), vec![1e8, 2.5e7]);
+    assert_eq!(geometries[2]["type"], "Polygon");
+    assert_eq!(areas(&geometries[2]["coordinates"]), vec![1e8]);
+}
+
 #[test]
 fn create_hatch_normalizes_closed_and_consecutive_duplicate_vertices() {
     let dir = tempfile::tempdir().expect("tempdir");

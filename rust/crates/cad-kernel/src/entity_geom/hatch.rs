@@ -212,7 +212,8 @@ pub struct HatchGeometry {
     pub boundary_loops: Vec<HatchBoundaryLoop>,
 }
 
-fn loop_bbox(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
+/// Bounding box of the finite points of a contour.
+pub fn loop_bbox(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -228,7 +229,8 @@ fn loop_bbox(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     (min_x.is_finite() && min_y.is_finite()).then_some([min_x, min_y, max_x, max_y])
 }
 
-fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
+/// Whether `inner` lies in `outer`, with a tolerance relative to the size of `outer`.
+pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
     let diag = (outer[2] - outer[0]).hypot(outer[3] - outer[1]);
     let eps = (diag * 1e-6).max(1e-9);
     inner[0] >= outer[0] - eps
@@ -237,7 +239,8 @@ fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
         && inner[3] <= outer[3] + eps
 }
 
-fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
+/// A point to test the contour with: its vertex mean when that is inside, else a vertex.
+pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
     if pts.is_empty() {
         return None;
     }
