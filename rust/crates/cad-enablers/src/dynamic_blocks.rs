@@ -8,7 +8,6 @@
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
@@ -20,7 +19,6 @@ use acadrust::objects::{
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Typed value for an extracted dynamic block parameter.
@@ -446,6 +444,21 @@ pub fn group_dynamic_bom_variants(doc: &CadDocument) -> Vec<DynamicBomVariant> {
     group_dynamic_bom_variants_from_entities(doc, doc.model_space_entities())
 }
 
+/// Split a `<BASE>_<SEQ>` attribute tag (`SEQ` 2 to 4 digits, `BASE` non-empty and on one
+/// line) into its parts; the zero-regex form of `^(.+?)_(\d{2,4})$` (#279). Digits are ASCII
+/// and full-width.
+fn split_seq_suffix(tag: &str) -> Option<(&str, &str)> {
+    let underscore = tag.rfind('_')?;
+    let (base, seq) = (&tag[..underscore], &tag[underscore + 1..]);
+    let is_digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let digits = seq.chars().count();
+    let ok = !base.is_empty()
+        && !base.contains('\n')
+        && (2..=4).contains(&digits)
+        && seq.chars().all(is_digit);
+    ok.then_some((base, seq))
+}
+
 /// Merge pre-R2018 multiline attributes (`ACAD_MLATT` in extension dictionary or
 /// XData, or sequential `<TAG>`, `<TAG>_001`, `<TAG>_002` attributes) as well as
 /// R2018+ `embedded_mtext` attributes into a clean `TAG -> value` map stitched with `\n`.
@@ -459,11 +472,6 @@ pub fn merge_legacy_multiline_attribs(
     attribs: &[AttributeEntity],
     doc: &CadDocument,
 ) -> BTreeMap<String, String> {
-    static SEQ_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let seq_re = SEQ_RE
-        .get_or_init(|| Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").ok())
-        .as_ref();
-
     // Pass 1: record unsuffixed tags, ACAD_MLATT markers, and 3-digit `_001` chains.
     let mut unsuffixed_tags: HashSet<String> = HashSet::new();
     let mut canonical_tag: HashMap<String, String> = HashMap::new();
@@ -476,12 +484,7 @@ pub fn merge_legacy_multiline_attribs(
         let has_mlatt = attrib_has_acad_mlatt(attrib, doc);
         attrib_mlatt.push(has_mlatt);
 
-        if let Some(caps) = seq_re.and_then(|re| re.captures(tag_trimmed)) {
-            let base = caps
-                .name("base")
-                .map(|m| m.as_str())
-                .unwrap_or(tag_trimmed);
-            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+        if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
             let base_upper = base.to_ascii_uppercase();
             if has_mlatt {
                 mlatt_bases.insert(base_upper.clone());
@@ -523,9 +526,7 @@ pub fn merge_legacy_multiline_attribs(
         let raw_text = extract_single_attrib_text(attrib, doc);
         let tag_trimmed = attrib.tag.trim();
 
-        if let Some(caps) = seq_re.and_then(|re| re.captures(tag_trimmed)) {
-            let base = caps.name("base").map(|m| m.as_str()).unwrap_or(tag_trimmed);
-            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+        if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
             let seq: u32 = seq_str.parse::<u32>().unwrap_or(0);
             let base_upper = base.to_ascii_uppercase();
 

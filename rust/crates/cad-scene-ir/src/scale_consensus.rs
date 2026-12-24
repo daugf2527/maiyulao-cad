@@ -23,8 +23,8 @@
 //!    demanding ≥3 agreeing overrides across ≥2 distinct lengths with ≥2× runner-up dominance
 //!    (inspired by `ajflow/pdf2takeoff`, Apache-2.0).
 
-use regex::Regex;
-use std::sync::OnceLock;
+mod scale_lex;
+
 
 use crate::scene_ir::SceneEntity;
 use crate::{
@@ -129,22 +129,18 @@ fn unit_str_to_m(u: &str) -> Option<f64> {
 }
 
 fn parse_scale_tick_token(raw: &str) -> Option<(f64, Option<f64>)> {
-    static TICK_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let s = raw.trim();
     if s.is_empty() || s.len() > 20 {
         return None;
     }
-    let re = TICK_RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)^(\d+(?:\.\d+)?)\s*(mm|cm|dm|km|m|ft|毫米|厘米|分米|千米|公里|米)?$").ok()
-        })
-        .as_ref()?;
-    let caps = re.captures(s)?;
-    let val: f64 = caps.get(1)?.as_str().parse().ok()?;
+    const TICK_UNITS: [&str; 12] =
+        ["mm", "cm", "dm", "km", "m", "ft", "毫米", "厘米", "分米", "千米", "公里", "米"];
+    let (number, unit) = scale_lex::scale_tick(s, &TICK_UNITS)?;
+    let val: f64 = number.parse().ok()?;
     if !val.is_finite() || val < 0.0 || val > 100_000.0 {
         return None;
     }
-    let unit = caps.get(2).and_then(|m| unit_str_to_m(m.as_str()));
+    let unit = unit.and_then(unit_str_to_m);
     Some((val, unit))
 }
 
@@ -180,75 +176,47 @@ fn parse_pure_positive_number(raw: &str) -> Option<f64> {
 }
 
 fn parse_nts_cue(raw: &str) -> bool {
-    static NTS_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = NTS_RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)(?:\b(?:n\.?\s*t\.?\s*s\.?|not\s+to\s+scale)\b|无比例|不按比例)").ok()
-        })
-        .as_ref();
-    re.is_some_and(|r| r.is_match(raw))
+    raw.contains("无比例") || raw.contains("不按比例") || scale_lex::has_nts_cue(raw)
 }
 
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
-    static RATIO_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    if let Some(re) = RATIO_RE
-        .get_or_init(|| Regex::new(r"(?:^|[^0-9])1\s*[:：]\s*(\d{1,5})(?:[^0-9]|$)").ok())
-        .as_ref()
-    {
-        for caps in re.captures_iter(raw) {
-            if let Some(m) = caps.get(1) {
-                if let Ok(denom) = m.as_str().parse::<f64>() {
-                    if PREFERRED_SCALE_DENOMS
-                        .iter()
-                        .any(|&p| (denom - p).abs() <= 1e-6)
-                    {
-                        out.push(denom);
-                    }
-                }
+    for m in scale_lex::printed_ratio_denominators(raw) {
+        if let Ok(denom) = m.parse::<f64>() {
+            if PREFERRED_SCALE_DENOMS
+                .iter()
+                .any(|&p| (denom - p).abs() <= 1e-6)
+            {
+                out.push(denom);
             }
         }
     }
 
     // Imperial architectural (`1/8" = 1'-0"`, `1-1/2" = 1'-0"`, `3" = 1'-0"`) and
     // engineering (`1" = 20'`, `1" = 100'-0"`) printed scale notations.
-    static IMPERIAL_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    if let Some(re) = IMPERIAL_RE
-        .get_or_init(|| {
-            Regex::new(
-                r#"(?i)(?:(\d+)\s*[- ]\s*)?(\d+)(?:\s*/\s*(\d+))?\s*(?:"|''|\u{201D}|\u{2033}|in\.?)\s*=\s*(\d+(?:\.\d+)?)\s*(?:'|\u{2019}|\u{2032}|ft\.?)(?:\s*-\s*0(?:\s*(?:"|''|\u{201D}|\u{2033}|in\.?))?)?"#,
-            )
-            .ok()
-        })
-        .as_ref()
-    {
-        for caps in re.captures_iter(raw) {
-            let whole = caps
-                .get(1)
-                .and_then(|m| m.as_str().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let num: f64 = match caps.get(2).and_then(|m| m.as_str().parse::<f64>().ok()) {
-                Some(v) if v > 0.0 => v,
-                _ => continue,
-            };
-            let inches_on_paper = match caps.get(3).and_then(|m| m.as_str().parse::<f64>().ok()) {
-                Some(den) if den > 0.0 => whole + num / den,
-                None => whole + num,
-                _ => continue,
-            };
-            let feet_real: f64 = match caps.get(4).and_then(|m| m.as_str().parse::<f64>().ok()) {
-                Some(v) if v > 0.0 => v,
-                _ => continue,
-            };
-            let denom = (feet_real * 12.0) / inches_on_paper;
-            if denom.is_finite() && denom >= 1.0 && denom <= 10_000.0 {
-                if let Some(&snapped) = PREFERRED_SCALE_DENOMS
-                    .iter()
-                    .find(|&&p| (denom - p).abs() / p <= 1e-4)
-                {
-                    out.push(snapped);
-                } else {
-                    out.push(denom);
-                }
+    for (whole, num, den, feet) in scale_lex::imperial_scales(raw) {
+        let whole = whole.and_then(|m| m.parse::<f64>().ok()).unwrap_or(0.0);
+        let num: f64 = match num.parse::<f64>().ok() {
+            Some(v) if v > 0.0 => v,
+            _ => continue,
+        };
+        let inches_on_paper = match den.and_then(|m| m.parse::<f64>().ok()) {
+            Some(den) if den > 0.0 => whole + num / den,
+            None => whole + num,
+            _ => continue,
+        };
+        let feet_real: f64 = match feet.parse::<f64>().ok() {
+            Some(v) if v > 0.0 => v,
+            _ => continue,
+        };
+        let denom = (feet_real * 12.0) / inches_on_paper;
+        if denom.is_finite() && denom >= 1.0 && denom <= 10_000.0 {
+            if let Some(&snapped) = PREFERRED_SCALE_DENOMS
+                .iter()
+                .find(|&&p| (denom - p).abs() / p <= 1e-4)
+            {
+                out.push(snapped);
+            } else {
+                out.push(denom);
             }
         }
     }

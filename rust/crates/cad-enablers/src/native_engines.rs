@@ -6,7 +6,6 @@
 //! - `GeoData` CRS/EPSG/north-direction/design-point & Map 3D `ObjectData` extraction
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use acadrust::audit::{AuditIssue, AuditLocation, AuditReport, AuditSeverity};
 use acadrust::count::{self, BlockInstance};
@@ -18,8 +17,9 @@ use acadrust::objects::{
 use acadrust::sheet_set::SheetSetDatabase;
 use acadrust::types::Handle;
 use acadrust::CadDocument;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+mod crs_lex;
 
 /// Configurable host context for `acadrust::fields` (`DIESEL`, `AcVar`, `AcSm`).
 #[derive(Debug, Clone)]
@@ -1289,31 +1289,14 @@ fn extract_epsg_code(definition: &str) -> Option<u32> {
     if definition.trim().is_empty() {
         return None;
     }
-    static RE_EPSG_KV: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_EPSG_XML: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_EPSG_WKT: OnceLock<Option<Regex>> = OnceLock::new();
-
-    let regexes = [
-        RE_EPSG_KV
-            .get_or_init(|| Regex::new(r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#).ok())
-            .as_ref(),
-        RE_EPSG_XML
-            .get_or_init(|| Regex::new(r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#).ok())
-            .as_ref(),
-        RE_EPSG_WKT
-            .get_or_init(|| {
-                Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#).ok()
-            })
-            .as_ref(),
+    let lexers: [fn(&str) -> Option<&str>; 3] = [
+        crs_lex::epsg_key_value,
+        crs_lex::epsg_xml,
+        crs_lex::epsg_wkt_authority,
     ];
-    for re in regexes.into_iter().flatten() {
-        if let Some(caps) = re.captures(definition) {
-            if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                return Some(code);
-            }
-        }
-    }
-    None
+    lexers
+        .into_iter()
+        .find_map(|lex| lex(definition).and_then(|code| code.parse::<u32>().ok()))
 }
 
 #[derive(Default)]
@@ -1329,60 +1312,19 @@ fn parse_crs_metadata(def: &str) -> ParsedCrsMeta {
     if def.trim().is_empty() {
         return ParsedCrsMeta::default();
     }
-    static RE_CS_ID: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_NAME: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_DATUM: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_PROJ: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_UNIT: OnceLock<Option<Regex>> = OnceLock::new();
-    static RE_WKT_NAME: OnceLock<Option<Regex>> = OnceLock::new();
-
-    let cap1 = |re: Option<&Regex>| -> Option<String> {
-        re?
-            .captures(def)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty())
+    let clean = |raw: Option<&str>| -> Option<String> {
+        raw.map(|m| m.trim().to_string()).filter(|s| !s.is_empty())
     };
-    let crs_id = cap1(
-        RE_CS_ID
-            .get_or_init(|| {
-                Regex::new(r#"(?i)<(?:Projected|Geographic)CoordinateSystem\s+[^>]*id="([^"]+)""#)
-                    .ok()
-            })
-            .as_ref(),
-    );
-    let crs_name = cap1(
-        RE_NAME
-            .get_or_init(|| Regex::new(r#"(?i)<Name>\s*([^<]+?)\s*</Name>"#).ok())
-            .as_ref(),
-    )
-    .or_else(|| {
-        cap1(
-            RE_WKT_NAME
-                .get_or_init(|| Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
-                .as_ref(),
-        )
-    });
-    let datum_id = cap1(
-        RE_DATUM
-            .get_or_init(|| Regex::new(r#"(?i)<DatumId>\s*([^<]+?)\s*</DatumId>"#).ok())
-            .as_ref(),
-    );
-    let projection = cap1(
-        RE_PROJ
-            .get_or_init(|| {
-                Regex::new(r#"(?i)<(?:Projection|OperationMethodId)>\s*([^<]+?)\s*</(?:Projection|OperationMethodId)>"#)
-                    .ok()
-            })
-            .as_ref(),
-    );
-    let crs_units = cap1(
-        RE_UNIT
-            .get_or_init(|| {
-                Regex::new(r#"(?i)<(?:Unit|LinearUnit)>\s*([^<]+?)\s*</(?:Unit|LinearUnit)>"#).ok()
-            })
-            .as_ref(),
-    );
+    let crs_id = clean(crs_lex::coordinate_system_id(def));
+    let crs_name = clean(crs_lex::tag_text(def, &["Name"], &["Name"]))
+        .or_else(|| clean(crs_lex::wkt_cs_name(def)));
+    let datum_id = clean(crs_lex::tag_text(def, &["DatumId"], &["DatumId"]));
+    let projection = clean(crs_lex::tag_text(
+        def,
+        &["Projection", "OperationMethodId"],
+        &["Projection", "OperationMethodId"],
+    ));
+    let crs_units = clean(crs_lex::tag_text(def, &["Unit", "LinearUnit"], &["Unit", "LinearUnit"]));
 
     ParsedCrsMeta {
         crs_id,
