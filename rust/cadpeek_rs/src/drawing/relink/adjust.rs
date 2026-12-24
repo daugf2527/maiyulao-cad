@@ -39,7 +39,18 @@ pub(in crate::drawing) fn apply(
         return Err("reconnect requires a nonzero LINE move".into());
     }
     let target = handle(&m.handle_hex)?;
-    let drivers = drivers(doc, target, &m.continuation_handles)?;
+    let receipt = move_support(doc, batch, target, m.delta, &m.continuation_handles)?;
+    Ok((receipt, vec![target], 1))
+}
+
+pub(in crate::drawing) fn move_support(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    target: Handle,
+    delta: [f64; 2],
+    continuation: &[String],
+) -> Result<Value, String> {
+    let drivers = drivers(doc, target, continuation)?;
     let owners: BTreeSet<_> = drivers.keys().copied().collect();
     let mut connected = Connections::default();
     // Solve every loop against the same original LINEs. Each loop writes
@@ -47,13 +58,13 @@ pub(in crate::drawing) fn apply(
     let mut proposals = BTreeMap::new();
     for (&id, &target) in &drivers {
         crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
-        let changes = hatch_loop::reconnect(doc, id, target, m.delta).map_err(|e| e.to_string())?;
+        let changes = hatch_loop::reconnect(doc, id, target, delta).map_err(|e| e.to_string())?;
         let mut local = BTreeSet::new();
         for (h, line) in changes {
             if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
                 return Err("conflicting HATCH support positions".into());
             }
-            if h != target && !m.continuation_handles.is_empty() {
+            if h != target && !continuation.is_empty() {
                 connected.walls.entry(h).or_default().insert(target);
             }
             batch.retired_links.insert((id, h), "HATCH boundary");
@@ -62,7 +73,7 @@ pub(in crate::drawing) fn apply(
             return Err("expected the moved edge and its two neighbours".into());
         }
     }
-    connected.verify(doc, target, m.continuation_handles.len())?;
+    connected.verify(doc, target, continuation.len())?;
     let inputs: Vec<_> = proposals.keys().copied().collect();
     let mut links = Links::collect_incident(doc, &inputs)?;
     if links.hatches != owners {
@@ -87,10 +98,10 @@ pub(in crate::drawing) fn apply(
         batch.modified.insert(id);
     }
     let mut receipt = json!({"op":"move","on_association":"reconnect","handle_hex":hex(target),
-        "delta":m.delta,"associations":owners.iter().copied().map(hex).collect::<Vec<_>>(),
+        "delta":delta,"associations":owners.iter().copied().map(hex).collect::<Vec<_>>(),
         "changed_supports":links.lines.iter().copied().map(hex).collect::<Vec<_>>()});
-    if !m.continuation_handles.is_empty() {
-        receipt["continuation_handles"] = json!(m.continuation_handles);
+    if !continuation.is_empty() {
+        receipt["continuation_handles"] = json!(continuation);
     }
     if !links.dimensions.is_empty() {
         receipt["dimension_associations"] = json!(links
@@ -102,7 +113,7 @@ pub(in crate::drawing) fn apply(
     }
     batch.relink = Some(links);
     batch.associations_updated = true;
-    Ok((receipt, vec![target], 1))
+    Ok(receipt)
 }
 
 fn owning_hatches(doc: &CadDocument, target: Handle) -> Result<BTreeSet<Handle>, String> {

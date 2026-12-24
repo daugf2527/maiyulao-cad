@@ -1,48 +1,117 @@
-//! A single straight cutting edge leaves exactly one retained segment.
-//! This preserves the Start/End identities, without treating the edit as a move.
-use super::{handle, line, Batch, CadDocument, Command, EntityType, Handle};
+//! Only an outer interval can be removed without changing support identity.
+//! A named neighbour may drive a hatch to the independently computed endpoint.
+use super::{cut, handle, line, Batch, CadDocument, Command, EntityType, Handle};
 use crate::drawing::{dim_links, relink};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(super) struct Support {
+    h: Handle,
+    before: kurbo::Line,
+    reconnect: Option<(Handle, EntityType)>,
+    cutters: BTreeSet<Handle>,
+}
 
 pub(super) fn prepare(
     doc: &CadDocument,
     batch: &mut Batch,
     cmd: &Command,
-) -> Result<(Handle, kurbo::Line), String> {
-    let (key, edge) = match cmd {
+    driver: Option<Value>,
+) -> Result<Support, String> {
+    let (key, edges) = match cmd {
         Command::Trim {
             handle_hex,
             against,
             ..
-        } => {
-            let [edge] = against.as_slice() else {
-                return Err("preserve needs one straight cutting edge".into());
-            };
-            (handle_hex, edge)
-        }
-        Command::Extend { handle_hex, to, .. } => (handle_hex, to),
+        } => (handle_hex, against.as_slice()),
+        Command::Extend { handle_hex, to, .. } => (handle_hex, std::slice::from_ref(to)),
         _ => return Err("expected trim or extend".into()),
     };
+    cut::check_cutters(edges)?;
     let h = handle(key)?;
-    let boundary = batch.source(doc, edge)?;
-    line(boundary)?;
-    if boundary.common().handle == h {
-        return Err("cannot cut a line against itself".into());
+    let mut cutters = BTreeSet::new();
+    for edge in edges {
+        let boundary = batch.source(doc, edge)?;
+        line(boundary)?;
+        let id = boundary.common().handle;
+        if id == h || !cutters.insert(id) {
+            return Err("expected distinct cutting edges separate from target".into());
+        }
     }
-    // Validate the ordinary LINE constraints on a private copy. Keep the
-    // actual support and every reciprocal reactor intact throughout the cut.
-    let (_, original) = relink::source(doc, h)?;
-    let ids = &doc.get_entity(h).ok_or("missing LINE")?.common().reactors;
+    let (_, before) = relink::source(doc, h)?;
+    let entity = doc.get_entity(h).ok_or("missing LINE")?;
+    let ids = &entity.common().reactors;
     if ids.is_empty() {
         return Err("preserve needs a dimensioned LINE".into());
     }
-    for &id in ids {
-        if !dim_links::references(doc, id, h) {
-            return Err("expected only direct DIMASSOC endpoints".into());
+    let reconnect = if let Some(raw) = driver {
+        let id = batch.reference(raw.as_str().ok_or("expected reconnect_handle string")?)?;
+        if id == h
+            || !ids
+                .iter()
+                .any(|&r| matches!(doc.get_entity(r), Some(EntityType::Hatch(_))))
+        {
+            return Err("expected a different driver on an associated HATCH".into());
         }
-        relink::endpoints::validate(doc, id)?;
-    }
+        Some((id, entity.clone()))
+    } else {
+        for &id in ids {
+            if !dim_links::references(doc, id, h) {
+                return Err("expected only direct DIMASSOC endpoints".into());
+            }
+            relink::endpoints::validate(doc, id)?;
+        }
+        None
+    };
     batch.endpoint_edit = Some(h);
-    Ok((h, original))
+    Ok(Support {
+        h,
+        before,
+        reconnect,
+        cutters,
+    })
+}
+
+impl Support {
+    pub(super) fn finish(
+        self,
+        doc: &mut CadDocument,
+        batch: &mut Batch,
+        handles: &[Handle],
+        result: &mut Value,
+    ) -> Result<(), String> {
+        let h = self.h;
+        let after = line(doc.get_entity(h).ok_or("lost endpoint support")?)?;
+        let before = self.before;
+        if handles != [h] || (before.p0 == after.p0) == (before.p1 == after.p1) {
+            return Err("expected exactly one changed LINE endpoint".into());
+        }
+        let Some((driver, original)) = self.reconnect else {
+            return Ok(());
+        };
+        let (old, new) = if before.p0 == after.p0 {
+            (before.p1, after.p1)
+        } else {
+            (before.p0, after.p0)
+        };
+        let (_, wall) = relink::source(doc, driver)?;
+        if ![wall.p0, wall.p1].contains(&old) {
+            return Err("driver must meet the edited endpoint".into());
+        }
+        // Solve on the intact loop. A successful wall move alone does not
+        // prove it reached this support, or that it left the cutters fixed.
+        *doc.get_entity_mut(h).ok_or("lost cut target")? = original;
+        let delta = new - old;
+        let receipt = relink::move_support(doc, batch, driver, [delta.x, delta.y], &[])?;
+        if !batch.reconnected.contains(&h)
+            || !batch.reconnected.is_disjoint(&self.cutters)
+            || line(doc.get_entity(h).ok_or("lost reconnected LINE")?)? != after
+        {
+            return Err("reconnect must match the cut exactly and leave all cutters fixed".into());
+        }
+        result["reconnect"] = receipt;
+        Ok(())
+    }
 }
 
 pub(super) fn target<'a>(

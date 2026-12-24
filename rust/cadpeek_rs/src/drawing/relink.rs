@@ -15,7 +15,7 @@ pub(super) mod endpoints;
 mod adjust;
 mod rebind;
 mod repair;
-pub(super) use adjust::apply as adjust;
+pub(super) use adjust::{apply as adjust, move_support};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

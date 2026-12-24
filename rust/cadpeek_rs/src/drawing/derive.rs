@@ -189,6 +189,7 @@ pub(super) fn apply(
     single_edit: bool,
 ) -> Result<(Value, Vec<Handle>, usize), String> {
     let preserve = raw["on_association"] == "preserve";
+    let mut driver = None;
     if preserve {
         if !single_edit {
             return Err("preserve requires a single edit".into());
@@ -196,9 +197,9 @@ pub(super) fn apply(
         if !matches!(raw["op"].as_str(), Some("trim" | "extend")) {
             return super::relink::apply(doc, batch, raw);
         }
-        raw.as_object_mut()
-            .ok_or("expected operation")?
-            .remove("on_association");
+        let fields = raw.as_object_mut().ok_or("expected operation")?;
+        fields.remove("on_association");
+        driver = fields.remove("reconnect_handle");
     }
     let mut result = json!({"op":raw["op"]});
     if let Some(v) = raw.get("handle_hex") {
@@ -207,7 +208,7 @@ pub(super) fn apply(
     let cmd: Command = serde_json::from_value(raw).map_err(|e| e.to_string())?;
     let support = if preserve {
         result["on_association"] = json!("preserve");
-        Some(endpoint::prepare(doc, batch, &cmd)?)
+        Some(endpoint::prepare(doc, batch, &cmd, driver)?)
     } else {
         None
     };
@@ -305,6 +306,9 @@ pub(super) fn apply(
             let path = Path::new(source)?;
             let interval =
                 cut::trim_interval(doc, batch, &path, against, P::new(pick[0], pick[1]))?;
+            if preserve && interval.0 > 0. && interval.1 < 1. {
+                return Err("preserve cannot remove an interior interval".into());
+            }
             cut::split(doc, batch, h, &path, interval, &mut result)?
         }
         Command::Extend {
@@ -554,11 +558,8 @@ pub(super) fn apply(
             vec![h]
         }
     };
-    if let Some((h, before)) = support {
-        let after = line(doc.get_entity(h).ok_or("lost endpoint support")?)?;
-        if handles != [h] || (before.p0 == after.p0) == (before.p1 == after.p1) {
-            return Err("expected exactly one changed LINE endpoint".into());
-        }
+    if let Some(support) = support {
+        support.finish(doc, batch, &handles, &mut result)?;
     }
     result["result_handles"] = json!(handles.iter().copied().map(hex).collect::<Vec<_>>());
     Ok((result, handles, existing))

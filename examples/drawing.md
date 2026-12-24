@@ -277,10 +277,12 @@ saved output again before starting the next transaction.
   ```
 
 * `trim` and `extend` with `preserve` retain a dimensioned LINE and change
-  one endpoint against a single straight cutter. Linear or aligned
-  dimensions attached directly to that endpoint follow it. Dimensions
-  attached only to the fixed end keep their original display. A LINE that
-  also supports a hatch is rejected. Here the two cutters cross the
+  one endpoint. For `trim`, supply distinct straight cutters in any order.
+  Every cutter must intersect the target. Pick an outer interval to remove.
+  A pick on a cut or between two cuts is rejected. For `extend`, specify
+  one straight limit. Linear or aligned dimensions attached directly to
+  the edited endpoint follow it. Dimensions attached only to the fixed
+  end keep their original display. Here the two cutters cross the
   horizontal target at x = 75 and x = 100 respectively.
 
   ```json
@@ -289,6 +291,25 @@ saved output again before starting the next transaction.
 
   ```json
   {"op":"extend","handle_hex":"32","to":"46","end":"end","on_association":"preserve"}
+  ```
+
+  If the LINE also supports a hatch, supply `reconnect_handle` to
+  authorize moving the adjacent wall that meets the edited endpoint.
+  This moves the wall parallel to itself and adjusts its neighbours using
+  the same rules as `move` with `reconnect`. All cutters must stay fixed.
+  The reconnected LINE must exactly match the independent cut or extension.
+  Include all changed supports, hatches and dimensions in the declaration.
+
+  For example, LINE `33` runs from (0, 0) to (100, 0). With cutters at
+  x = 25 and x = 75, pick (10, 0) to move the left wall `32` to x = 25.
+  After reopening, extend back to limit `6A` at x = 0.
+
+  ```json
+  {"op":"trim","handle_hex":"33","against":["68","69"],"pick":[10,0],"on_association":"preserve","reconnect_handle":"32"}
+  ```
+
+  ```json
+  {"op":"extend","handle_hex":"33","to":"6A","end":"start","on_association":"preserve","reconnect_handle":"32"}
   ```
 
 * `delete` with `rebind` transfers supported hatch and direct endpoint

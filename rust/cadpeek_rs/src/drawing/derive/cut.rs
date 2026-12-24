@@ -64,6 +64,13 @@ fn slice(source: &EntityType, path: &Path, from: f64, to: f64) -> Result<EntityT
     segment(source, Line::new(first.at(from), first.at(to)))
 }
 
+pub(super) fn check_cutters(against: &[String]) -> Result<(), String> {
+    if against.is_empty() || against.len() > 1024 {
+        return Err("expected 1..1024 cutting edges".into());
+    }
+    Ok(())
+}
+
 pub(super) fn trim_interval(
     doc: &CadDocument,
     batch: &Batch,
@@ -71,9 +78,7 @@ pub(super) fn trim_interval(
     against: Vec<String>,
     pick: Point,
 ) -> Result<(f64, f64), String> {
-    if against.is_empty() || against.len() > 1024 {
-        return Err("expected 1..1024 cutting edges".into());
-    }
+    check_cutters(&against)?;
     let n = path.spans.len() as f64;
     let mut cuts = if path.closed { vec![] } else { vec![0., n] };
     for key in against {

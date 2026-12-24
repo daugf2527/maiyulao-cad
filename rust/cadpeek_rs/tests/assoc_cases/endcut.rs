@@ -274,3 +274,110 @@ fn closed_world_uses_the_changed_endpoint_even_with_a_reversed_duplicate() {
         assert_eq!(input.get_entity(id), read.get_entity(id));
     }
 }
+
+#[test]
+fn multiple_cutters_retain_only_the_segment_opposite_an_outer_pick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, h, label) = pair();
+    let near = edge(&mut doc, 25.);
+    let far = edge(&mut doc, 75.);
+    let miss = edge(&mut doc, 120.);
+    let src = dir.path().join("input.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let request = |a: &str, b: &str, pick: f64| {
+        let mut op = trim(h, a, pick);
+        op["against"] = json!([a, b]);
+        json!([op])
+    };
+    for (i, (a, b, pick, x, y)) in [
+        (&near, &far, 10., 25., 100.),
+        (&far, &near, 10., 25., 100.),
+        (&near, &far, 90., 0., 75.),
+        (&far, &near, 90., 0., 75.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = dir.path().join(format!("{i}.dwg"));
+        let receipt = edit(&src, &out, request(a, b, pick)).unwrap();
+        assert_eq!(receipt["changes"][0]["removed_length"], 25.);
+        let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Line(l)) = read.get_entity(h) else {
+            panic!()
+        };
+        assert_eq!((l.start.x, l.end.x), (x, y));
+        let Some(EntityType::Dimension(d)) = read.get_entity(label) else {
+            panic!()
+        };
+        assert_eq!(d.measurement(), 75.);
+        assert_eq!(d.base().actual_measurement, 75.);
+    }
+    let out = dir.path().join("reject.dwg");
+    for ops in [
+        request(&near, &miss, 10.),
+        request(&far, &far, 90.),
+        request(&near, &far, 50.),
+        request(&near, &far, 75.),
+    ] {
+        assert!(edit(&src, &out, ops).is_err());
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn explicit_hatch_driver_matches_direct_wall_move_and_restores_after_extend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, lines, _, _) = super::chain::box_with_dimensions();
+    let near = edge(&mut doc, 25.);
+    let far = edge(&mut doc, 75.);
+    let stop = edge(&mut doc, 0.);
+    let src = dir.path().join("input.dwg");
+    let direct = dir.path().join("direct.dwg");
+    let cut = dir.path().join("cut.dwg");
+    let back = dir.path().join("back.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let hx = |h: Handle| format!("{:X}", h.value());
+    let mut op = trim(lines[1], &near, 10.);
+    op["against"] = json!([far, near]);
+    op["reconnect_handle"] = json!(hx(lines[0]));
+    let mut undo = extend(lines[1], &stop, "start");
+    undo["reconnect_handle"] = json!(hx(lines[0]));
+    let mut wall = move_line(lines[0], [25., 0.]);
+    wall["on_association"] = json!("reconnect");
+    edit(&src, &direct, json!([wall])).unwrap();
+    let result = edit(&src, &cut, json!([op])).unwrap();
+    assert_eq!(
+        result["changes"][0]["reconnect"]["handle_hex"],
+        hx(lines[0])
+    );
+    edit(&cut, &back, json!([undo])).unwrap();
+    for (expected, actual) in [(&direct, &cut), (&src, &back)] {
+        let a = DwgReader::from_file(expected).unwrap().read().unwrap();
+        let b = DwgReader::from_file(actual).unwrap().read().unwrap();
+        assert_eq!(a.entities().count(), b.entities().count());
+        for e in a.entities() {
+            assert_eq!(b.get_entity(e.common().handle), Some(e));
+        }
+        for (id, obj) in &a.objects {
+            if matches!(obj, ObjectType::Associative(_)) {
+                assert_eq!(b.objects.get(id), Some(obj));
+            }
+        }
+    }
+    let once = dir.path().join("once.dwg");
+    let result = edit(&src, &once, json!([op, undo])).unwrap();
+    assert_eq!(result["impact"]["modified"], json!([]));
+    let original = std::fs::read(&src).unwrap();
+    let reject = dir.path().join("reject.dwg");
+    let mut moving_cutter = op.clone();
+    moving_cutter["against"] = json!([near, hx(lines[0])]);
+    let mut wrong = op.clone();
+    wrong["reconnect_handle"] = json!(hx(lines[2]));
+    let mut crossed = op.clone();
+    crossed["against"] = json!([far]);
+    for invalid in [moving_cutter, wrong, crossed, trim(lines[1], &near, 10.)] {
+        assert!(edit(&src, &reject, json!([invalid])).is_err());
+        assert!(!reject.exists());
+        assert_eq!(original, std::fs::read(&src).unwrap());
+    }
+}
