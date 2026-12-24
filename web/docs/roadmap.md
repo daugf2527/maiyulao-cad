@@ -118,34 +118,56 @@ What does not work yet:
 | Changes on layout sheets | [#494](https://github.com/daugf2527/maiyulao-cad/issues/494) |
 | Polylines with a width, and text inside tables | Not asked yet |
 
-### 7. AI assistant
+### 7. AI
 
-An AI answers with real numbers from the CLI, shows objects on the drawing, and draws changes live. People use an AI program that they already have and are signed in to. The page never asks for an API key and never stores one.
+There are two ways to work with an AI. Both use an AI program that people already have and are signed in to. The page never asks for an API key and never stores one.
 
-**How it works**
+| | Simple viewer | Full web UI |
+|---|---|---|
+| For | People who work in Claude Code or Codex | People who draw in the page |
+| The AI | Starts in their own terminal and uses the CLI's own tool for AI, `maiyulao-cad mcp` | A chat beside the drawing |
+| The page | Only shows the drawing | Everything: draw, change, measure and export |
 
-1. The helper offers tools over the Model Context Protocol (MCP): look at the open drawing, show objects, and draw.
-2. An AI program connects to it and decides which tool to use next. You can start that program yourself, such as Claude Code in a terminal. Later the page can also start it for you.
-3. The AI looks at the drawing through the CLI's own tool for AI, `maiyulao-cad mcp`. That tool can only open files in the folder of the open drawing.
-4. To change something, the AI hands its steps to the page, with the same commands that people use. A second cursor with the AI's name draws them live, inside a marked region. This is a draft, and the CLI makes it in a copy of the drawing. Your drawing only changes when you press Keep.
+**7a. Simple viewer**
 
-**7a. Connect**
+It is this same page without the tools for editing, so there is no second viewer to look after. The AI saves a drawing in a folder, and the page shows it.
 
-- [ ] Claude Code and Codex connect to the open page with one command
-- [ ] Only programs on this computer that have the page's key can connect
+- [ ] Start the page on a folder with one command
+- [ ] Show the newest drawing in the folder by itself, each time the AI saves
+- [ ] New and changed parts appear at once, with an orange glow that fades
+- [ ] Keep your zoom and position when a new version arrives
+- [ ] Only read drawings in that folder, and never change them
+
+**7b. Chat in the page**
+
+The page starts your AI program and shows the chat beside the drawing. The helper gives it tools over the Model Context Protocol (MCP), so there is nothing to connect yourself. A program is only listed after a test shows that its own tools for files and commands are off.
+
+| Program | How the helper talks to it |
+|---|---|
+| Claude Code | Its Agent SDK or command line. Read Anthropic's sign-in rules for other apps first |
+| Codex | Its own app server. Its ChatGPT sign-in is not allowed for a hosted or commercial service |
+| OpenCode, also with a DeepSeek key | Agent Client Protocol (ACP) |
+| DeepSeek Harness (`dsh`) | ACP. It is a developer preview, so it may still change |
+
+- [ ] The AI answers questions about the open drawing with real numbers from the CLI
+- [ ] The AI selects objects and zooms to them
 - [ ] Say before the first use that names, texts and numbers from the drawing go to the AI company
-- [ ] The AI answers questions about the open drawing, selects objects and zooms to them
+- [ ] Claude Code
+- [ ] Codex
+- [ ] ACP, with OpenCode and DeepSeek Harness
 
-**7b. Draw live**
+**7c. Live building**
+
+The AI hands its steps to the page, which draws them live as a draft. The CLI makes the draft in a copy of the drawing. Your drawing only changes when you press Keep.
 
 - [ ] A cursor for the AI, with its name, that moves and draws each step as it comes
 - [ ] A region around the place where it draws. The view zooms to it, and lets go when you zoom or pan yourself
 - [ ] New shapes: lines, polylines, rectangles, circles, arcs and text
-- [ ] Changes to objects: move, copy, rotate, erase and the other commands
+- [ ] Changes to objects: move, copy, rotate, erase and change properties
 - [ ] Stop at any time, then Keep or Undo. What is kept is one undo step
 - [ ] Zoom and pan while the AI draws. Your own changes wait until it is done or stopped
 
-**7c. A team of agents**
+**7d. A team of agents**
 
 One agent draws what the parts share, such as the outer walls. Then each agent draws its own region at the same time, each with its own cursor.
 
@@ -155,25 +177,17 @@ One agent draws what the parts share, such as the outer walls. Then each agent d
 - [ ] Keep or Undo for each region. Each kept region is one undo step
 - [ ] A click on an agent zooms to its region
 
-**7d. Chat in the page**
+**7e. Live building in the simple viewer**
 
-The page starts your AI program and shows the chat beside the drawing. It uses the same tools as 7a to 7c. A program is only listed after a test shows that its own tools for files and commands are off.
+The viewer only gets saved files, so it plays back what is new after each save. It uses the cursor from 7c.
 
-| Program | How the helper talks to it |
-|---|---|
-| Claude Code | Its Agent SDK or command line. Read Anthropic's sign-in rules for other apps first |
-| Codex | Its own app server. Its ChatGPT sign-in is not allowed for a hosted or commercial service |
-| OpenCode, also with a DeepSeek key | Agent Client Protocol (ACP) |
-| DeepSeek Harness (`dsh`) | ACP. It is a developer preview, so it may still change |
-
-- [ ] Claude Code
-- [ ] Codex
-- [ ] ACP, with OpenCode and DeepSeek Harness
+- [ ] Draw the new parts one by one, with a moving cursor
+- [ ] Show the files of several agents together, each with its own cursor, name and colour
 
 **It must stay light**
 
 - Without an AI, no code for it is loaded and no AI program runs. What the page starts stops after 5 minutes without a message.
-- The drawing stays at 60 frames a second while the AI draws and while an answer comes in.
+- The drawing stays at 60 frames a second while the AI draws, while an answer comes in, and while new parts glow.
 - The AI's cursor moves without React, as yours does. New shapes that follow each other go to the CLI as one edit, because each edit of a large drawing takes 2 to 3 seconds.
 - The cursor never makes the AI slower. When steps wait, it moves faster.
 - The AI gets a short summary of the drawing and asks for more. It never gets the whole drawing.
