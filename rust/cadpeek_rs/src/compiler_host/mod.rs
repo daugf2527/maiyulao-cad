@@ -1742,12 +1742,15 @@ mod tests {
         );
         let mut entities_json = Vec::new();
         let mut code = String::new();
-        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &mut entities_json, &mut code));
-        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &mut entities_json, &mut code));
+        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", Some(1), &mut entities_json, &mut code));
+        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", None, &mut entities_json, &mut code));
         assert!(code.contains("mode: \"radius\""));
         assert!(code.contains("from: [10, 20], to: [15, 20]"));
+        assert!(code.contains("color: 1"));
         assert!(code.contains("mode: \"diameter\""));
         assert!(code.contains("from: [30, 0], to: [40, 0]"));
+        assert_eq!(entities_json[0]["color"], json!(1));
+        assert!(entities_json[1].get("color").is_none());
     }
 
     #[test]
@@ -2366,6 +2369,163 @@ return dec;
             eval_cad_script(&replay_code, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
         assert_eq!(replayed["result"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.layer("LOGO", { color: 152 });
+d.layer("MIX", { color: 7 });
+
+// Bureau 14 single-layer LOGO regression: 2 blue (152) + 2 red (242) solid hatches on layer LOGO (152)
+d.hatch([[0, 0], [20, 0], [20, 20], [0, 20]], { layer: "LOGO", pattern: "SOLID", color: 152 });
+d.hatch([[25, 0], [45, 0], [45, 20], [25, 20]], { layer: "LOGO", pattern: "SOLID", color: 242 });
+d.hatch([[50, 0], [70, 0], [70, 20], [50, 20]], { layer: "LOGO", pattern: "SOLID", color: 152 });
+d.hatch([[75, 0], [95, 0], [95, 20], [75, 20]], { layer: "LOGO", pattern: "SOLID", color: 242 });
+
+// Control ByLayer line (no explicit color -> must NOT gain color field)
+d.line(0, 40, 50, 40, { layer: "MIX" });
+
+// Distinct entity-level ACI overrides across every supported primitive
+d.line(0, 50, 50, 50, { layer: "MIX", color: 1 });
+d.circle(25, 80, 12, { layer: "MIX", color: 2 });
+d.arc(75, 80, 12, 0, 180, { layer: "MIX", color: 3 });
+d.polyline([[0, 100], [40, 100], [40, 120]], { layer: "MIX", closed: false, color: 4 });
+d.polyline([[60, 100], [100, 100], [100, 120]], { layer: "MIX", closed: false, bulges: [0.5, 0, 0], color: 5 });
+d.text(0, 140, "COLOR_TXT", { layer: "MIX", height: 5, color: 6 });
+d.mtext(60, 140, "COLOR_MTXT", { layer: "MIX", height: 5, width: 40, color: 30 });
+d.point(120, 40, { layer: "MIX", color: 40 });
+d.wipeout([[130, 40], [160, 40], [160, 60], [130, 60]], { layer: "MIX", color: 50 });
+d.ellipse([180, 80], 20, 10, { layer: "MIX", startAngleDeg: 0, endAngleDeg: 270, color: 60 });
+d.splineFit([[130, 100], [150, 120], [170, 100], [190, 120]], { layer: "MIX", closed: false, color: 70 });
+d.hatch([[130, 140], [170, 140], [170, 165], [130, 165]], { layer: "MIX", pattern: "ANSI31", scale: 4, color: 80 });
+d.leader([[210, 40], [230, 60], [250, 60]], { layer: "MIX", color: 90 });
+d.multileader([[210, 90]], [240, 110], "ML_CLR", { layer: "MIX", height: 4, color: 100 });
+d.table([210, 165], [["K", "V"], ["A", "1"]], { layer: "MIX", row_height: 8, column_widths: [15, 15], color: 110 });
+d.linearDim([0, 180], [50, 180], { layer: "MIX", offset: 12, color: 120 });
+d.alignedDim([60, 180], [100, 200], { layer: "MIX", offset: 12, color: 130 });
+d.radialDim([140, 200], [160, 200], { layer: "MIX", offset: 8, color: 140 });
+d.diameterDim([190, 200], [210, 200], { layer: "MIX", offset: 8, color: 150 });
+d.angularDim([240, 190], [270, 190], [240, 220], { layer: "MIX", offset: 15, color: 160 });
+
+d.block("COLOR_BLK", (b) => {
+  b.line(0, 0, 10, 0, { layer: "MIX", color: 200 });
+  b.text(0, 4, "BLK_T", { layer: "MIX", height: 3, color: 210 });
+});
+d.insert("COLOR_BLK", 280, 40, { layer: "MIX", color: 220 });
+d.save("color_src.dxf");
+
+const doc = cad.open("color_src.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let dec = &out["result"];
+        assert_eq!(dec["loss_report"]["skipped_count"], json!(0), "{}", dec["loss_report"]);
+        let ents = dec["entities"].as_array().expect("entities array");
+
+        // Control ByLayer line must omit explicit entity color
+        let bylayer_lines: Vec<&Value> = ents
+            .iter()
+            .filter(|e| {
+                e["type"] == "line"
+                    && e["from"]
+                        .as_array()
+                        .is_some_and(|a| {
+                            a.len() == 2
+                                && a[0].as_f64().is_some_and(|x| x.abs() < 1e-6)
+                                && a[1].as_f64().is_some_and(|y| (y - 40.0).abs() < 1e-6)
+                        })
+            })
+            .collect();
+        assert_eq!(bylayer_lines.len(), 1, "expected control ByLayer line in {ents:?}");
+        assert!(bylayer_lines[0].get("color").is_none(), "ByLayer line must omit color: {}", bylayer_lines[0]);
+
+        // Verify JSON entities carry explicit ACI colors
+        let mut logo_json_colors: Vec<u64> = ents
+            .iter()
+            .filter(|e| e["type"] == "hatch" && e["layer"] == "LOGO")
+            .filter_map(|e| e["color"].as_u64())
+            .collect();
+        logo_json_colors.sort();
+        assert_eq!(logo_json_colors, vec![152, 152, 242, 242]);
+
+        let expected_present = [
+            1, 2, 3, 4, 5, 6, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 220,
+        ];
+        for c in expected_present {
+            assert!(
+                ents.iter().any(|e| e["color"].as_u64() == Some(c)),
+                "missing color {c} in decompiled JSON entities"
+            );
+        }
+
+        // Replay decompiled JS code into a brand-new Drawing, save DXF, reopen, verify all colors survived
+        let code = dec["code"].as_str().expect("decompiled code");
+        assert!(code.contains("color: 200") && code.contains("color: 210"), "block children colors missing in code:\n{code}");
+        let replay = format!(
+            r#"{code}
+d.save("color_replay.dxf");
+const r = cad.open("color_replay.dxf", {{ layout: "Model", auto_rotate: false }});
+const logoColors = r.entities({{ type: "HATCH", layer: "LOGO" }}).map(e => e.color).sort((a, b) => a - b);
+const allColors = r.entities({{ include_hidden: true }}).map(e => e.color);
+const blkKids = r.entities({{ expand_blocks: true, include_hidden: true }}).map(e => e.color);
+const dec2 = r.decompile();
+const insertColors = dec2.entities.filter(e => e.type === "insert").map(e => e.color);
+r.close();
+return {{ logoColors, allColors, blkKids, insertColors }};"#
+        );
+        let rep_out = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
+        let res = &rep_out["result"];
+        assert_eq!(res["logoColors"], json!([152, 152, 242, 242]), "LOGO hatch colors lost on replay!");
+        assert_eq!(res["insertColors"], json!([220]), "INSERT color lost across double decompile roundtrip!");
+        let all_colors: Vec<i64> = res["allColors"]
+            .as_array()
+            .expect("allColors")
+            .iter()
+            .filter_map(Value::as_i64)
+            .collect();
+        for c in [1, 2, 3, 4, 5, 6, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160] {
+            assert!(all_colors.contains(&c), "replayed DXF lost entity color {c}; got {all_colors:?}");
+        }
+        let blk_colors: Vec<i64> = res["blkKids"]
+            .as_array()
+            .expect("blkKids")
+            .iter()
+            .filter_map(Value::as_i64)
+            .collect();
+        for c in [200, 210] {
+            assert!(blk_colors.contains(&c), "replayed block child lost color {c}; got {blk_colors:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_entity_aci_filters_non_explicit_colors() {
+        let mut c = acadrust::entities::EntityCommon::default();
+        c.color = acadrust::Color::ByLayer;
+        assert_eq!(decompiler::explicit_entity_aci(&c), None);
+        c.color = acadrust::Color::ByBlock;
+        assert_eq!(decompiler::explicit_entity_aci(&c), None);
+        c.color = acadrust::Color::None;
+        assert_eq!(decompiler::explicit_entity_aci(&c), None);
+        c.color = acadrust::Color::Index(0);
+        assert_eq!(decompiler::explicit_entity_aci(&c), None);
+        c.color = acadrust::Color::Rgb { r: 255, g: 0, b: 0 };
+        assert_eq!(decompiler::explicit_entity_aci(&c), None);
+        c.color = acadrust::Color::Index(242);
+        assert_eq!(decompiler::explicit_entity_aci(&c), Some(242));
+        assert_eq!(decompiler::fmt_color_opt(None), "");
+        assert_eq!(decompiler::fmt_color_opt(Some(242)), ", color: 242");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
 use crate::render::{
-    load_cached_doc, load_font, resolve_linetype_dash_vector,
+    clamp_wide_stroke_mul, load_cached_doc, load_font, resolve_linetype_dash_vector,
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
@@ -1610,8 +1610,7 @@ impl<'a> SvgEmitter<'a> {
                     .max(6.0);
                     let eff_lw = if is_wide {
                         let cw_px = (*constant_width_world * self.vp.scale) as f32;
-                        (cw_px / self.base_stroke_w.max(0.2))
-                            .clamp(base_lw * *width_mul, max_mul)
+                        clamp_wide_stroke_mul(cw_px / self.base_stroke_w.max(0.2), base_lw * *width_mul, max_mul)
                     } else {
                         base_lw * *width_mul
                     };

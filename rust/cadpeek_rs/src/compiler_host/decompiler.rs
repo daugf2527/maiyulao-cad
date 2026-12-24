@@ -42,6 +42,30 @@ struct EmitTarget<'a> {
 struct EntityMeta<'a> {
     handle: &'a str,
     raw_layer: &'a str,
+    color: Option<u8>,
+}
+
+/// Explicit entity-level ACI override (`1..=255`). `ByLayer`, `ByBlock`, `None`, and RGB return `None`.
+pub(super) fn explicit_entity_aci(c: &acadrust::entities::EntityCommon) -> Option<u8> {
+    match c.color {
+        acadrust::Color::Index(idx) if idx >= 1 => Some(idx),
+        _ => None,
+    }
+}
+
+/// Format an optional explicit ACI color suffix for JS option object literals.
+pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
+    match color {
+        Some(c) => format!(", color: {c}"),
+        None => String::new(),
+    }
+}
+
+/// Attach an explicit ACI color field to a serialized entity JSON record when present.
+pub(super) fn apply_json_color(rec: &mut Value, color: Option<u8>) {
+    if let Some(c) = color {
+        rec["color"] = json!(c);
+    }
 }
 
 struct EmitCtx {
@@ -217,7 +241,8 @@ fn emit_curve_js(
     layer: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let layer_opt = format!("{{ layer: {} }}", js_str(layer));
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
+    let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
             let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
@@ -312,7 +337,7 @@ fn emit_curve_js(
                 let bulges_js: Vec<String> = nbulges.iter().map(|b| fmt_num(*b)).collect();
                 let _ = writeln!(
                     code,
-                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}, bulges: [{}] }});",
+                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}, bulges: [{}]{color_opt} }});",
                     pts_js.join(", "),
                     js_str(layer),
                     bulges_js.join(", ")
@@ -320,7 +345,7 @@ fn emit_curve_js(
             } else {
                 let _ = writeln!(
                     code,
-                    "{target}.polyline([{}], {{ layer: {}, closed: {closed} }});",
+                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}{color_opt} }});",
                     pts_js.join(", "),
                     js_str(layer)
                 );
@@ -332,22 +357,22 @@ fn emit_curve_js(
 }
 
 fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
-    match e {
-        EntityType::Line(l) => Some(json!({
+    let mut ent = match e {
+        EntityType::Line(l) => json!({
             "handle": handle,
             "type": "line",
             "layer": layer,
             "from": [l.start.x, l.start.y],
             "to": [l.end.x, l.end.y],
-        })),
-        EntityType::Circle(ci) => Some(json!({
+        }),
+        EntityType::Circle(ci) => json!({
             "handle": handle,
             "type": "circle",
             "layer": layer,
             "center": [ci.center.x, ci.center.y],
             "radius": ci.radius,
-        })),
-        EntityType::Arc(ar) => Some(json!({
+        }),
+        EntityType::Arc(ar) => json!({
             "handle": handle,
             "type": "arc",
             "layer": layer,
@@ -355,7 +380,7 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
             "radius": ar.radius,
             "start_deg": ar.start_angle.to_degrees(),
             "end_deg": ar.end_angle.to_degrees(),
-        })),
+        }),
         EntityType::LwPolyline(lp) => {
             let pts: Vec<[f64; 2]> = lp
                 .vertices
@@ -373,13 +398,16 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
             if bulges.iter().any(|b| b.abs() > 1e-12) {
                 ent["bulges"] = json!(bulges);
             }
-            Some(ent)
+            ent
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    apply_json_color(&mut ent, explicit_entity_aci(e.common()));
+    Some(ent)
 }
 
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -392,7 +420,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
             let _ = writeln!(
                 code,
-                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {} }});",
+                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),
@@ -417,7 +445,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             };
             let _ = writeln!(
                 code,
-                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {} }});",
+                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),
@@ -431,152 +459,171 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
     }
 }
 
+struct DimEmitCtx<'a> {
+    handle: &'a str,
+    layer: &'a str,
+    color: Option<u8>,
+    entities_json: &'a mut Vec<Value>,
+    code: &'a mut String,
+}
+
+fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
+    let color_opt = fmt_color_opt(ctx.color);
+    let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
+    let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
+        rot_deg.to_radians()
+    } else {
+        0.0
+    };
+    let (ux, uy) = (theta.cos(), theta.sin());
+    let (dx, dy) = (dl.second_point.x - dl.first_point.x, dl.second_point.y - dl.first_point.y);
+    let span = dx.hypot(dy);
+    let proj = dx * ux + dy * uy;
+    let (nx, ny) = (-uy, ux);
+    let sep = (dl.definition_point.x - dl.second_point.x) * nx
+        + (dl.definition_point.y - dl.second_point.y) * ny;
+    let mut rec = json!({
+        "handle": ctx.handle,
+        "type": "dimension",
+        "subtype": "linear",
+        "layer": ctx.layer,
+        "from": [dl.first_point.x, dl.first_point.y],
+        "to": [dl.second_point.x, dl.second_point.y],
+        "rotation_deg": rot_deg,
+        "dim_line_point": [dl.definition_point.x, dl.definition_point.y],
+    });
+    apply_json_color(&mut rec, ctx.color);
+    ctx.entities_json.push(rec);
+    if !span.is_finite()
+        || !proj.is_finite()
+        || proj.abs() <= 1e-6 * span.max(1.0)
+        || !sep.is_finite()
+        || sep.abs() <= 1e-6
+    {
+        return false;
+    }
+    let _ = writeln!(
+        ctx.code,
+        "d.raw({{ type: \"dimension\", mode: \"linear\", layer: {}, from: [{}, {}], to: [{}, {}], rotation_deg: {}, dim_line_point: [{}, {}]{color_opt} }});",
+        js_str(ctx.layer),
+        fmt_num(dl.first_point.x),
+        fmt_num(dl.first_point.y),
+        fmt_num(dl.second_point.x),
+        fmt_num(dl.second_point.y),
+        fmt_num(rot_deg),
+        fmt_num(dl.definition_point.x),
+        fmt_num(dl.definition_point.y),
+    );
+    true
+}
+
+fn emit_aligned_dim(da: &acadrust::entities::DimensionAligned, ctx: &mut DimEmitCtx<'_>) -> bool {
+    let color_opt = fmt_color_opt(ctx.color);
+    let (dx, dy) = (da.second_point.x - da.first_point.x, da.second_point.y - da.first_point.y);
+    let len = dx.hypot(dy);
+    let mut rec = json!({
+        "handle": ctx.handle,
+        "type": "dimension",
+        "subtype": "aligned",
+        "layer": ctx.layer,
+        "from": [da.first_point.x, da.first_point.y],
+        "to": [da.second_point.x, da.second_point.y],
+        "dim_line_point": [da.definition_point.x, da.definition_point.y],
+    });
+    apply_json_color(&mut rec, ctx.color);
+    ctx.entities_json.push(rec);
+    if !len.is_finite() || len <= 1e-9 {
+        return false;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (px, py) = (da.definition_point.x - da.second_point.x, da.definition_point.y - da.second_point.y);
+    let perp = (px - (px * ux + py * uy) * ux).hypot(py - (px * ux + py * uy) * uy);
+    if !perp.is_finite() || perp <= 1e-6 {
+        return false;
+    }
+    let _ = writeln!(
+        ctx.code,
+        "d.raw({{ type: \"dimension\", mode: \"aligned\", layer: {}, from: [{}, {}], to: [{}, {}], dim_line_point: [{}, {}]{color_opt} }});",
+        js_str(ctx.layer),
+        fmt_num(da.first_point.x),
+        fmt_num(da.first_point.y),
+        fmt_num(da.second_point.x),
+        fmt_num(da.second_point.y),
+        fmt_num(da.definition_point.x),
+        fmt_num(da.definition_point.y),
+    );
+    true
+}
+
+fn emit_radial_dim(
+    mode: &str,
+    pts: (acadrust::Vector3, acadrust::Vector3),
+    leader_len: f64,
+    ctx: &mut DimEmitCtx<'_>,
+) -> bool {
+    let (center, target) = pts;
+    let offset = leader_len.max(0.0);
+    let color_opt = fmt_color_opt(ctx.color);
+    let mut rec = json!({
+        "handle": ctx.handle,
+        "type": "dimension",
+        "subtype": mode,
+        "layer": ctx.layer,
+        "from": [center.x, center.y],
+        "to": [target.x, target.y],
+        "offset": offset,
+    });
+    apply_json_color(&mut rec, ctx.color);
+    ctx.entities_json.push(rec);
+    if (target.x - center.x).hypot(target.y - center.y) <= 1e-9 {
+        return false;
+    }
+    let _ = writeln!(
+        ctx.code,
+        "d.raw({{ type: \"dimension\", mode: \"{mode}\", layer: {}, from: [{}, {}], to: [{}, {}], offset: {}{color_opt} }});",
+        js_str(ctx.layer),
+        fmt_num(center.x),
+        fmt_num(center.y),
+        fmt_num(target.x),
+        fmt_num(target.y),
+        fmt_num(offset),
+    );
+    true
+}
+
 pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
     layer: &str,
+    color: Option<u8>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
 ) -> bool {
+    let mut ctx = DimEmitCtx {
+        handle,
+        layer,
+        color,
+        entities_json,
+        code,
+    };
     match d {
-        acadrust::entities::Dimension::Linear(dl) => {
-            let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
-            let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
-                rot_deg.to_radians()
-            } else {
-                0.0
-            };
-            let (ux, uy) = (theta.cos(), theta.sin());
-            let (dx, dy) = (dl.second_point.x - dl.first_point.x, dl.second_point.y - dl.first_point.y);
-            let span = dx.hypot(dy);
-            let proj = dx * ux + dy * uy;
-            let (nx, ny) = (-uy, ux);
-            let sep = (dl.definition_point.x - dl.second_point.x) * nx
-                + (dl.definition_point.y - dl.second_point.y) * ny;
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "dimension",
-                "subtype": "linear",
-                "layer": layer,
-                "from": [dl.first_point.x, dl.first_point.y],
-                "to": [dl.second_point.x, dl.second_point.y],
-                "rotation_deg": rot_deg,
-                "dim_line_point": [dl.definition_point.x, dl.definition_point.y],
-            }));
-            if !span.is_finite()
-                || !proj.is_finite()
-                || proj.abs() <= 1e-6 * span.max(1.0)
-                || !sep.is_finite()
-                || sep.abs() <= 1e-6
-            {
-                return false;
-            }
-            let _ = writeln!(
-                code,
-                "d.raw({{ type: \"dimension\", mode: \"linear\", layer: {}, from: [{}, {}], to: [{}, {}], rotation_deg: {}, dim_line_point: [{}, {}] }});",
-                js_str(layer),
-                fmt_num(dl.first_point.x),
-                fmt_num(dl.first_point.y),
-                fmt_num(dl.second_point.x),
-                fmt_num(dl.second_point.y),
-                fmt_num(rot_deg),
-                fmt_num(dl.definition_point.x),
-                fmt_num(dl.definition_point.y),
-            );
-            true
-        }
-        acadrust::entities::Dimension::Aligned(da) => {
-            let (dx, dy) = (da.second_point.x - da.first_point.x, da.second_point.y - da.first_point.y);
-            let len = dx.hypot(dy);
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "dimension",
-                "subtype": "aligned",
-                "layer": layer,
-                "from": [da.first_point.x, da.first_point.y],
-                "to": [da.second_point.x, da.second_point.y],
-                "dim_line_point": [da.definition_point.x, da.definition_point.y],
-            }));
-            if !len.is_finite() || len <= 1e-9 {
-                return false;
-            }
-            let (ux, uy) = (dx / len, dy / len);
-            let (px, py) = (da.definition_point.x - da.second_point.x, da.definition_point.y - da.second_point.y);
-            let perp = (px - (px * ux + py * uy) * ux).hypot(py - (px * ux + py * uy) * uy);
-            if !perp.is_finite() || perp <= 1e-6 {
-                return false;
-            }
-            let _ = writeln!(
-                code,
-                "d.raw({{ type: \"dimension\", mode: \"aligned\", layer: {}, from: [{}, {}], to: [{}, {}], dim_line_point: [{}, {}] }});",
-                js_str(layer),
-                fmt_num(da.first_point.x),
-                fmt_num(da.first_point.y),
-                fmt_num(da.second_point.x),
-                fmt_num(da.second_point.y),
-                fmt_num(da.definition_point.x),
-                fmt_num(da.definition_point.y),
-            );
-            true
-        }
+        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, &mut ctx),
+        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, &mut ctx),
         acadrust::entities::Dimension::Radius(dr) => {
-            let center = dr.angle_vertex;
-            let on_arc = dr.definition_point;
-            let offset = dr.leader_length.max(0.0);
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "dimension",
-                "subtype": "radius",
-                "layer": layer,
-                "from": [center.x, center.y],
-                "to": [on_arc.x, on_arc.y],
-                "offset": offset,
-            }));
-            if (on_arc.x - center.x).hypot(on_arc.y - center.y) <= 1e-9 {
-                return false;
-            }
-            let _ = writeln!(
-                code,
-                "d.raw({{ type: \"dimension\", mode: \"radius\", layer: {}, from: [{}, {}], to: [{}, {}], offset: {} }});",
-                js_str(layer),
-                fmt_num(center.x),
-                fmt_num(center.y),
-                fmt_num(on_arc.x),
-                fmt_num(on_arc.y),
-                fmt_num(offset),
-            );
-            true
+            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, &mut ctx)
         }
         acadrust::entities::Dimension::Diameter(dd) => {
-            let center = dd.center();
-            let chord_pt = dd.angle_vertex;
-            let offset = dd.leader_length.max(0.0);
-            entities_json.push(json!({
-                "handle": handle,
-                "type": "dimension",
-                "subtype": "diameter",
-                "layer": layer,
-                "from": [center.x, center.y],
-                "to": [chord_pt.x, chord_pt.y],
-                "offset": offset,
-            }));
-            if (chord_pt.x - center.x).hypot(chord_pt.y - center.y) <= 1e-9 {
-                return false;
-            }
-            let _ = writeln!(
-                code,
-                "d.raw({{ type: \"dimension\", mode: \"diameter\", layer: {}, from: [{}, {}], to: [{}, {}], offset: {} }});",
-                js_str(layer),
-                fmt_num(center.x),
-                fmt_num(center.y),
-                fmt_num(chord_pt.x),
-                fmt_num(chord_pt.y),
-                fmt_num(offset),
-            );
-            true
+            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, &mut ctx)
         }
         acadrust::entities::Dimension::Angular3Pt(da) => {
-            super::decompiler_ext::decompile_angular_3pt_dim(da, handle, layer, entities_json, code)
+            super::decompiler_ext::decompile_angular_3pt_dim(
+                da,
+                ctx.handle,
+                ctx.layer,
+                ctx.color,
+                ctx.entities_json,
+                ctx.code,
+            )
         }
         _ => false,
     }
@@ -723,6 +770,7 @@ fn emit_single_entity(
     let handle = format!("{:X}", c.handle.value());
     let raw_layer = scene.layers.canonical_name(&c.layer);
     let safe_layer = ctx.safe_layer(raw_layer);
+    let color = explicit_entity_aci(c);
     if ctx.emitted_count >= MAX_EMITTED_ENTITIES {
         ctx.skip("entity_cap_exceeded");
         return;
@@ -744,11 +792,13 @@ fn emit_single_entity(
         EntityType::Text(t) => {
             if let Some(list) = entities_json.as_mut() {
                 let (x, y) = crate::text_anchor_ocs(t);
-                list.push(json!({
+                let mut rec = json!({
                     "handle": handle, "type": "text", "layer": raw_layer,
                     "at": [x, y], "value": t.value, "height": t.height,
                     "rotation_deg": t.rotation.to_degrees(),
-                }));
+                });
+                apply_json_color(&mut rec, color);
+                list.push(rec);
             }
             match emit_text_js(e, "d", &safe_layer, code) {
                 Ok(true) => ctx.emitted_count += 1,
@@ -757,12 +807,14 @@ fn emit_single_entity(
         }
         EntityType::MText(m) => {
             if let Some(list) = entities_json.as_mut() {
-                list.push(json!({
+                let mut rec = json!({
                     "handle": handle, "type": "mtext", "layer": raw_layer,
                     "at": [m.insertion_point.x, m.insertion_point.y],
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
                     "rotation_deg": m.rotation.to_degrees(),
-                }));
+                });
+                apply_json_color(&mut rec, color);
+                list.push(rec);
             }
             match emit_text_js(e, "d", &safe_layer, code) {
                 Ok(true) => ctx.emitted_count += 1,
@@ -771,7 +823,14 @@ fn emit_single_entity(
         }
         EntityType::Dimension(d) => {
             let mut tmp = Vec::new();
-            let ok = decompile_dimension_entity(d.as_ref(), &handle, &safe_layer, &mut tmp, code);
+            let ok = decompile_dimension_entity(
+                d.as_ref(),
+                &handle,
+                &safe_layer,
+                color,
+                &mut tmp,
+                code,
+            );
             if let Some(list) = entities_json.as_mut() {
                 list.extend(tmp);
             }
@@ -786,6 +845,7 @@ fn emit_single_entity(
             &handle,
             raw_layer,
             &safe_layer,
+            color,
             entities_json,
             code,
         ) {
@@ -796,6 +856,7 @@ fn emit_single_entity(
                 &EntityMeta {
                     handle: &handle,
                     raw_layer,
+                    color,
                 },
                 ctx,
                 target,
@@ -810,7 +871,8 @@ fn emit_insert_or_skip(
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
 ) {
-    let (handle, raw_layer) = (meta.handle, meta.raw_layer);
+    let (handle, raw_layer, color) = (meta.handle, meta.raw_layer, meta.color);
+    let color_opt = fmt_color_opt(color);
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {
@@ -825,13 +887,15 @@ fn emit_insert_or_skip(
     }
     let (sx, sy) = (ins.x_scale(), ins.y_scale());
     if let Some(list) = entities_json.as_mut() {
-        list.push(json!({
+        let mut rec = json!({
             "handle": handle, "type": "insert", "layer": raw_layer,
             "block": ins.block_name,
             "at": [ins.insert_point.x, ins.insert_point.y],
             "rotation_deg": ins.rotation.to_degrees(),
             "scale_x": sx, "scale_y": sy, "attributes": attrs,
-        }));
+        });
+        apply_json_color(&mut rec, color);
+        list.push(rec);
     }
     let Some(safe_blk) = ctx.block_map.get(&ins.block_name.to_ascii_lowercase()) else {
         ctx.skip("Insert(unresolved_block)");
@@ -850,7 +914,7 @@ fn emit_insert_or_skip(
     let safe_layer = ctx.safe_layer(raw_layer);
     let _ = writeln!(
         code,
-        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {} }});",
+        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{color_opt} }});",
         js_str(safe_blk),
         fmt_num(ins.insert_point.x),
         fmt_num(ins.insert_point.y),
