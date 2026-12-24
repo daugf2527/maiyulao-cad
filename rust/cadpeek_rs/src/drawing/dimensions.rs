@@ -363,7 +363,7 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     let Some(style) = doc.dim_styles.get(&base.style_name) else {
         return parts;
     };
-    let size = style.dimasz * style.dimscale;
+    let size = style.dimasz * dimension_scale(style);
     let tick = style.dimtsz * style.dimscale;
     let head = |tip: Vector3, toward: Vector3| {
         let u = (toward - tip).normalize() * size;
@@ -881,4 +881,21 @@ mod tests {
         );
         assert_near(text_middle(&doc, h, 250.0), [70.0, 80.0], "given point");
     }
+    #[test]
+    fn dimension_scale_matches_native_zero_and_nonfinite_defaults() {
+        let mut style = CadDocument::new().dim_styles.get("Standard").unwrap().clone();
+        for (raw, expected) in [
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (-2.5, 2.5),
+            (2.5, 2.5),
+        ] {
+            style.dimscale = raw;
+            assert_eq!(dimension_scale(&style), expected, "DIMSCALE {raw:?}");
+        }
+    }
+
 }
