@@ -674,7 +674,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             ));
         }
         if let Some(txt) = ent.text.as_deref() {
-            if !txt.trim().is_empty() {
+            if !ent.occluded_by_wipeout && !txt.trim().is_empty() {
                 let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
                 let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
                 text_items.push((cx, cy, txt.trim(), ent.space.eq_ignore_ascii_case(&raw_layout)));
