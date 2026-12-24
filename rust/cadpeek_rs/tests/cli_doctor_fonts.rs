@@ -133,6 +133,26 @@ fn doctor_json_prefers_maiyulao_shx_dir() {
     assert!(dirs[1..].iter().all(|d| d["source"] == "default"));
 }
 
+/// 主名 MAIYULAO_SHX_DIR 为空或纯空白时视为未设置：env_var、env_value 与目录来源一致地取旧名 CADPEEK_SHX_DIR；
+/// 两个名字都为空白时与都未设置的输出相同。
+#[test]
+fn doctor_json_skips_blank_maiyulao_shx_dir() {
+    let tmp = hermetic_tempdir();
+    let old = tmp.path().join("old");
+    std::fs::create_dir(&old).expect("mkdir");
+    std::fs::write(old.join("romans.shx"), b"x").expect("write");
+    let old = old.to_str().expect("utf-8 path");
+    let shx = |env: &[(&str, &str)]| run_json(tmp.path(), &["doctor", "--json"], env)["fonts"]["shx"].take();
+    let legacy_only = shx(&[("CADPEEK_SHX_DIR", old)]);
+    assert_eq!((&legacy_only["env_var"], &legacy_only["env_value"]), (&"CADPEEK_SHX_DIR".into(), &old.into()));
+    assert_eq!(legacy_only["search_dirs"][0]["shx_files"], serde_json::json!(["romans.shx"]));
+    let unset = shx(&[]);
+    for blank in ["", "  "] {
+        assert_eq!(shx(&[("MAIYULAO_SHX_DIR", blank), ("CADPEEK_SHX_DIR", old)]), legacy_only, "{blank:?}");
+        assert_eq!(shx(&[("MAIYULAO_SHX_DIR", blank), ("CADPEEK_SHX_DIR", blank)]), unset, "{blank:?}");
+    }
+}
+
 /// MAIYULAO_CAD_FONT 指向一个存在的字体文件时，fonts.ttf 报告该文件且来源为 env:MAIYULAO_CAD_FONT。
 /// 用系统里任意一个已知路径的字体；本机没有任何候选字体时跳过。
 #[test]
