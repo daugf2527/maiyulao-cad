@@ -31,15 +31,26 @@ fn validate_region(before: &Polygon, after: &Polygon, seeds: &[Vector2]) -> Resu
     if order.is_none() || order != after.exterior().winding_order() {
         return Err(invalid("reversed HATCH loop"));
     }
+    validate_seeds(Some(before), after, seeds)
+}
+
+pub(in crate::drawing) fn validate_seeds(
+    before: Option<&Polygon>,
+    after: &Polygon,
+    seeds: &[Vector2],
+) -> Result<(), CadError> {
+    crate::drawing::path::check_pairs(after.exterior().0.len(), seeds.len())
+        .map_err(CadError::invalid_args)?;
     // Some edge-defined hatches carry a placeholder outside the region.
     // Preserve that classification too. A seed on the boundary is ambiguous.
     for seed in seeds {
         let p = geo::Point::new(seed.x, seed.y);
         if !seed.x.is_finite()
             || !seed.y.is_finite()
-            || before.exterior().intersects(&p)
             || after.exterior().intersects(&p)
-            || before.contains(&p) != after.contains(&p)
+            || before.is_some_and(|old| {
+                old.exterior().intersects(&p) || old.contains(&p) != after.contains(&p)
+            })
         {
             return Err(invalid("seed crossed HATCH boundary"));
         }
@@ -56,13 +67,23 @@ fn shifted(p: Point, offset: Vec2) -> Result<Point, CadError> {
 }
 
 fn corner(moved: Line, adjacent: Line) -> Result<Point, CadError> {
+    // kurbo evaluates the intersection on its second argument. When a
+    // component cancels near zero, evaluate on the other support as well.
+    // Either candidate must pass the same two incidence predicates.
+    let valid = |&p: &Point| p.is_finite() && incident(moved, p) && incident(adjacent, p);
     moved
         .crossing_point(adjacent)
-        .filter(|&p| p.is_finite() && incident(moved, p) && incident(adjacent, p))
+        .filter(valid)
+        .or_else(|| adjacent.crossing_point(moved).filter(valid))
         .ok_or_else(|| invalid("no unique finite HATCH corner"))
 }
 
-fn oriented(doc: &CadDocument, h: Handle, old: Line, new: Line) -> Result<Line, CadError> {
+pub(super) fn oriented(
+    doc: &CadDocument,
+    h: Handle,
+    old: Line,
+    new: Line,
+) -> Result<Line, CadError> {
     let direction = (old.p1 - old.p0).dot(new.p1 - new.p0);
     if !direction.is_finite() || direction <= 0. || !new.length().is_finite() {
         return Err(invalid("collapsed or reversed HATCH support"));
@@ -93,6 +114,60 @@ fn write(path: &mut BoundaryPath, edges: &[Line]) {
     }
 }
 
+pub(super) fn corners(
+    old: Line,
+    prev: Line,
+    next: Line,
+    delta: [f64; 2],
+) -> Result<[Point; 2], CadError> {
+    let offset = Vec2::new(delta[0], delta[1]);
+    let moved = Line::new(shifted(old.p0, offset)?, shifted(old.p1, offset)?);
+    let direction = old.p1 - old.p0;
+    let side = RobustKernel::orient2d(
+        [0., 0.].into(),
+        [direction.x, direction.y].into(),
+        delta.into(),
+    );
+    if side == Orientation::Collinear {
+        return Err(invalid("reconnect requires a transverse displacement"));
+    }
+    let a = corner(moved, prev.reversed())?;
+    let b = corner(moved, next)?;
+    // A near-tangential offset can vanish on the original world grid.
+    for p in [a, b] {
+        if RobustKernel::orient2d(
+            snap::coords(old.p0).into(),
+            snap::coords(old.p1).into(),
+            snap::coords(p).into(),
+        ) != side
+        {
+            return Err(invalid("lost transverse HATCH displacement"));
+        }
+    }
+    Ok([a, b])
+}
+
+fn mixed(path: &BoundaryPath) -> bool {
+    path.edges
+        .iter()
+        .any(|edge| matches!(edge, BoundaryEdge::CircularArc(_)))
+}
+
+pub(in crate::drawing) fn verify_reconnected(
+    doc: &CadDocument,
+    id: Handle,
+    target: Handle,
+) -> Result<(), CadError> {
+    let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+        return Err(invalid("missing HATCH"));
+    };
+    if fill.paths.first().is_some_and(mixed) {
+        super::arc_reconnect::verify(doc, id, target)
+    } else {
+        super::repartition::verify_line_paths(doc, id, target).map(|_| ())
+    }
+}
+
 pub(in crate::drawing) fn reconnect(
     doc: &mut CadDocument,
     id: Handle,
@@ -106,6 +181,9 @@ pub(in crate::drawing) fn reconnect(
         return Err(invalid("reconnect requires a single HATCH loop"));
     };
     validate_path(path)?;
+    if mixed(path) {
+        return super::arc_reconnect::reconnect(doc, id, target, delta);
+    }
     let mut edges = segments(path)?;
     let handles = ordered(doc, path, &edges, None)?;
     let i = handles
@@ -114,36 +192,13 @@ pub(in crate::drawing) fn reconnect(
         .ok_or_else(|| invalid("missing moved HATCH support"))?;
     let old = edges[i];
     let before = region(&edges, old)?;
-    let offset = Vec2::new(delta[0], delta[1]);
-    let moved = Line::new(shifted(old.p0, offset)?, shifted(old.p1, offset)?);
-    let direction = old.p1 - old.p0;
-    let side = RobustKernel::orient2d(
-        [0., 0.].into(),
-        [direction.x, direction.y].into(),
-        delta.into(),
-    );
-    if side == Orientation::Collinear {
-        return Err(invalid("reconnect requires a transverse displacement"));
-    }
     // A valid simple ring has at least three edges. Keep both endpoints
     // of every unrelated segment, even at a one-ULP junction.
     let prev = (i + edges.len() - 1) % edges.len();
     let next = (i + 1) % edges.len();
     let indices = [i, prev, next];
     let original = indices.map(|j| edges[j]);
-    let a = corner(moved, edges[prev].reversed())?;
-    let b = corner(moved, edges[next])?;
-    // A near-tangential offset can vanish on the original world grid.
-    for p in [a, b] {
-        if RobustKernel::orient2d(
-            snap::coords(old.p0).into(),
-            snap::coords(old.p1).into(),
-            snap::coords(p).into(),
-        ) != side
-        {
-            return Err(invalid("lost transverse HATCH displacement"));
-        }
-    }
+    let [a, b] = corners(old, edges[prev], edges[next], delta)?;
     edges[prev].p1 = a;
     edges[i] = Line::new(a, b);
     edges[next].p0 = b;

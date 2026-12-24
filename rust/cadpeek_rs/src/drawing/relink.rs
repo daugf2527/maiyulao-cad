@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
 mod rebind;
+mod repair;
 pub(super) use adjust::apply as adjust;
 
 #[derive(Deserialize)]
@@ -27,7 +28,6 @@ enum Edit {
 pub(super) struct Links {
     lines: Vec<Handle>,
     replacement: Option<(Handle, Handle)>,
-    reconnect: bool,
     hatches: BTreeSet<Handle>,
     dimensions: BTreeSet<Handle>,
 }
@@ -69,10 +69,6 @@ fn interior(line: Line, p: Point) -> Result<(), String> {
 }
 
 impl Links {
-    pub(super) fn reconnected_lines(&self) -> impl Iterator<Item = Handle> + '_ {
-        self.lines.iter().copied().filter(|_| self.reconnect)
-    }
-
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps = HashSet::new();
         for &id in &self.dimensions {
@@ -90,7 +86,6 @@ impl Links {
         let mut links = Self {
             lines: Vec::new(),
             replacement: None,
-            reconnect: false,
             hatches: BTreeSet::new(),
             dimensions: BTreeSet::new(),
         };

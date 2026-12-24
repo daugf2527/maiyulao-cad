@@ -1,13 +1,14 @@
 //! Rebuild only proven partial HATCH translations. Preserve path encoding,
 //! order, support references, valid seeds and pattern origin.
 mod circles;
-mod lines;
+pub(super) mod lines;
 mod mixed;
 
+mod arc_reconnect;
 mod reconnect;
 mod repartition;
-pub(super) use reconnect::reconnect;
-pub(super) use repartition::{repartition, verify_line_paths};
+pub(super) use reconnect::{reconnect, validate_seeds, verify_reconnected};
+pub(super) use repartition::{ordered, repartition, segments, verify_line_paths};
 pub(super) use lines::verify_supports;
 
 use super::{

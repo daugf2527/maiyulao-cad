@@ -99,6 +99,12 @@ pub(super) fn witnesses(dim: &Dimension) -> Result<Vec<Vector3>, String> {
     }
 }
 
+// A reconnected LINE has already passed the same direct-endpoint guard
+// as a trim/extend. Unlike a translation, its two ends can move differently.
+fn endpoint_change(batch: &Batch, h: Handle) -> bool {
+    batch.endpoint_edit == Some(h) || batch.reconnected.contains(&h)
+}
+
 fn solve(
     original: &CadDocument,
     doc: &CadDocument,
@@ -140,7 +146,7 @@ fn solve(
             }
             if batch.modified.contains(&h) {
                 if batch.touch_count(h) != 1
-                    || (batch.endpoint_edit != Some(h)
+                    || (!endpoint_change(batch, h)
                         && !matches!(batch.similarities.get(&h), Some(Similarity::Translate(_))))
                 {
                     return Err("expected one LINE move or validated endpoint edit".into());
@@ -169,7 +175,14 @@ pub(super) fn propagate(
 ) -> Result<(), CadError> {
     let mut ids = BTreeSet::new();
     let mut joints = BTreeSet::new();
-    for &h in batch.similarities.keys().chain(batch.endpoint_edit.iter()) {
+    // Collect by association, not by support. Both witnesses can be driven
+    // by different edges in the same loop. Resolve them once on the final shape.
+    for &h in batch
+        .similarities
+        .keys()
+        .chain(batch.endpoint_edit.iter())
+        .chain(&batch.reconnected)
+    {
         if let Some(link) = joint::link(original, h) {
             joints.insert(link);
         }
@@ -221,7 +234,9 @@ pub(super) fn propagate(
         }
         // A dimension may reference only the fixed end. Do not regenerate
         // its display, or report a write to an unchanged dimension.
-        if batch.endpoint_edit.is_some() && witnesses(dim).map_err(err)? == points {
+        if moved.iter().any(|&s| endpoint_change(batch, s))
+            && witnesses(dim).map_err(err)? == points
+        {
             batch
                 .dimension_edges
                 .extend(moved.into_iter().map(|s| (id, s)));
@@ -281,7 +296,7 @@ pub(super) fn verify(
         if let Some(link) = joint::link(original, h).filter(|link| link.dim == h) {
             link.verify(original, read, batch)?;
         }
-        if batch.endpoint_edit == Some(h) {
+        if endpoint_change(batch, h) {
             super::relink::endpoints::validate(read, id).map_err(CadError::lossy_write_refused)?;
         }
         let unchanged = original.objects.get(&id) == read.objects.get(&id);

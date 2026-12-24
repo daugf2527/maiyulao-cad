@@ -52,7 +52,7 @@ pub(super) fn polygon(v: &[P]) -> Result<Polygon, CadError> {
 // The saved intersection can be rounded to an adjacent floating-point
 // coordinate. Test the support against the enclosure of that stored point.
 // This tests the infinite support only. Check finite segment bounds separately.
-pub(super) fn incident(l: Line, p: P) -> bool {
+pub(in crate::drawing) fn incident(l: Line, p: P) -> bool {
     let mut left = false;
     let mut right = false;
     for x in [p.x.next_down(), p.x.next_up()] {

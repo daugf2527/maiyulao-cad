@@ -24,7 +24,7 @@ impl Resolved {
     ) -> Result<(), CadError> {
         if let Some(links) = &batch.relink {
             self.supports.references = links.reference_changes(original, read)?;
-            self.supports.reconnected.extend(links.reconnected_lines());
+            self.supports.reconnected.clone_from(&batch.reconnected);
         }
         let Some(h) = batch.endpoint_edit else {
             return Ok(());

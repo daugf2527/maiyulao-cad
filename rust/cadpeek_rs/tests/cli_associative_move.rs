@@ -300,3 +300,15 @@ mod endcut;
 
 #[path = "assoc_cases/rebind.rs"]
 mod rebind;
+
+#[path = "assoc_cases/arc_reconnect.rs"]
+mod arc_reconnect;
+
+#[path = "assoc_cases/repair.rs"]
+mod repair;
+
+#[path = "assoc_cases/chain.rs"]
+mod chain;
+
+#[path = "assoc_cases/savepoints.rs"]
+mod savepoints;

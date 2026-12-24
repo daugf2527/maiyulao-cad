@@ -406,9 +406,13 @@ pub(super) fn reconcile_and_propagate(
     working: &mut CadDocument,
     batch: &mut Batch,
 ) -> Result<(), crate::CadError> {
-    // A single exact subdivision/reunion rewrites references in place.
-    // It has no similarity transform or displaced dimension witness.
+    // Explicit edits have already rebuilt their hatch paths. A reconnect
+    // can also change witnesses on either neighbouring LINE. Resolve the
+    // union of their dimensions once against the final three segments.
     if batch.relink.is_some() {
+        if !batch.reconnected.is_empty() {
+            super::dim_links::propagate(original, working, batch)?;
+        }
         return Ok(());
     }
     super::dim_links::propagate(original, working, batch)?;

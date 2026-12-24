@@ -20,7 +20,7 @@ fn edge(a: Point, b: Point) -> [[u64; 2]; 2] {
     k
 }
 
-pub(super) fn ordered(
+pub(in crate::drawing) fn ordered(
     doc: &CadDocument,
     path: &BoundaryPath,
     edges: &[Line],
@@ -59,7 +59,7 @@ pub(super) fn ordered(
     Ok(handles)
 }
 
-pub(super) fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
+pub(in crate::drawing) fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
     if let [BoundaryEdge::Polyline(_)] = path.edges.as_slice() {
         return Ok(pairs(&vertices(path)?)
             .map(|(&a, &b)| Line::new(a, b))
@@ -99,12 +99,12 @@ pub(in crate::drawing) fn verify_line_paths(
     doc: &CadDocument,
     id: Handle,
     target: Handle,
-) -> Result<(), CadError> {
+) -> Result<geo::Polygon, CadError> {
     super::verify_supports(doc, id)?;
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(CadError::invalid_args("missing HATCH"));
     };
-    let mut matched = false;
+    let mut matched = None;
     for path in &fill.paths {
         if !path.boundary_handles.contains(&target) {
             continue;
@@ -116,16 +116,11 @@ pub(in crate::drawing) fn verify_line_paths(
             .zip(&edges)
             .find_map(|(&h, &l)| (h == target).then_some(l))
             .ok_or_else(|| CadError::invalid_args("missing HATCH support"))?;
-        region(&edges, line)?;
-        if matched {
+        if matched.replace(region(&edges, line)?).is_some() {
             return Err(CadError::invalid_args("repeated HATCH support"));
         }
-        matched = true;
     }
-    if !matched {
-        return Err(CadError::invalid_args("missing HATCH boundary reference"));
-    }
-    Ok(())
+    matched.ok_or_else(|| CadError::invalid_args("missing HATCH boundary reference"))
 }
 
 fn rewrite(doc: &CadDocument, path: &mut BoundaryPath, p: Partition) -> Result<(), CadError> {

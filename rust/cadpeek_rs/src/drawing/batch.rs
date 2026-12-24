@@ -7,7 +7,7 @@ use super::{
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
@@ -92,6 +92,7 @@ pub(super) struct Batch {
     pub detach: super::erase::Detachment,
     pub retired_links: HashMap<(Handle, Handle), &'static str>,
     pub relink: Option<super::relink::Links>,
+    pub reconnected: BTreeSet<Handle>,
     pub endpoint_edit: Option<Handle>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
@@ -438,8 +439,12 @@ impl Batch {
                     return Err("create requires a previous id".into());
                 }
                 let (mut change, outputs, existing) =
-                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect")) {
-                        super::relink::adjust(doc, self, raw, single_edit)?
+                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair")) {
+                        let result = super::relink::adjust(doc, self, raw, single_edit)?;
+                        for &h in &self.reconnected {
+                            *self.touch_counts.entry(h).or_insert(0) += 1;
+                        }
+                        result
                     } else if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
                         let before_mod = self.modified.clone();
                         let (receipt, h) = super::parameters::apply(doc, self, raw)?;

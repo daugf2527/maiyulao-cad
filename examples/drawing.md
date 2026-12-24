@@ -200,13 +200,36 @@ before the next operation. No policy is inferred from coincident geometry.
 * `move` with `reconnect` offsets the infinite support line and intersects it
   with the two neighbouring supports. The two new corners can slide along
   the moved line. A tangential offset alone is rejected. The other ends of
-  the neighbours stay fixed. Declare all three LINEs and the HATCH as
-  modified. This requires one simple straight loop with one distinct LINE
-  per edge. Shared driving links, ambiguous corners, seed crossings,
-  reversed edges, open inputs and self-intersections fail before publication.
+  the neighbours stay fixed. The target and both neighbours must be
+  LINEs on one simple loop with a distinct support per edge. The other
+  edges can include fixed native counterclockwise ARCs of at most 180°.
+  An ARC adjacent to the target, shared driving hatches, ambiguous corners,
+  seed crossings, reversed edges, open paths and self-intersections are
+  rejected.
+
+  Direct endpoint associations on the three LINEs are resolved together.
+  A linear or aligned dimension can refer to two of those LINEs. Its
+  measurement and display block update once using both final endpoints.
+  A dimension attached only to a fixed endpoint keeps its display.
+  Declare the three LINEs, the HATCH and each changed Model dimension in
+  `expected_changes.modified`. Omit unchanged dimensions and nested
+  display block members.
 
   ```json
   {"op":"move","etype":"LINE","handle_hex":"2F","delta":[0,10],"on_association":"reconnect"}
+  ```
+
+* `repair_hatch` with `repair` closes one explicitly open, planar,
+  straight-edged HATCH path. Supply every distinct LINE in traversal
+  order. The final LINE extends forward on its own axis to the free end
+  of the first LINE. Only the final LINE and the HATCH belong in
+  `expected_changes.modified`. The original support links must agree in
+  both directions. Extra gaps, retraction, other driving associations,
+  self-intersection and a seed on the resulting boundary are rejected.
+  Reopen the repaired output before a subsequent move.
+
+  ```json
+  {"op":"repair_hatch","handle_hex":"36","on_association":"repair","boundary_handles":["32","33","34","35"]}
   ```
 
 * `trim` and `extend` with `preserve` retain a dimensioned LINE and change
@@ -233,6 +256,14 @@ before the next operation. No policy is inferred from coincident geometry.
   ```json
   {"op":"delete","etype":"LINE","handle_hex":"2F","on_association":"rebind","replacement_handle_hex":"79"}
   ```
+
+### Resume from an earlier drawing
+
+Keep each successful DWG under a separate name. To resume from an earlier
+version, reopen that file, obtain its snapshot, and publish to a new path.
+A stale snapshot, a failed change assertion or an existing destination
+leaves the saved drawings intact. The caller manages this version history.
+The edit API does not maintain a persistent undo stack.
 
 ## Number six doors independently
 
