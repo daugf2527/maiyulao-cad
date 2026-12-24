@@ -1589,6 +1589,14 @@ fn analyze_source_for_overlay(
     let layer_states = build_layer_states(source_doc);
     let (analysis_layout, _br_h, ents, _) =
         resolve_active_layout(source_doc, layout_arg, &layer_states)?;
+    // An XREF shows the model space of its file only: sheet coordinates would land somewhere in it.
+    if !analysis_layout.eq_ignore_ascii_case("Model") {
+        let name = crate::decode_ctx::DocDecodeCtx::from_doc(source_doc, Some(in_p))
+            .decode_text(&analysis_layout, "");
+        return Err(crate::CadError::invalid_args(format!(
+            "overlay references the model space of the drawing and cannot place notes on paper layout '{name}'; use layout Model with model coordinates, or annotate a copy without overlay"
+        )));
+    }
     let ucs_deg = if opts.auto_rotate {
         detect_ucs_deg(source_doc, &analysis_layout, &ents, &layer_states)
     } else {
