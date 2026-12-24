@@ -89,6 +89,7 @@ fn empty_legacy_decoded(
         object_scale: None,
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
