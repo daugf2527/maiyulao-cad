@@ -478,7 +478,27 @@ pub(super) fn entity_to_rich_json(
     if !e.points.is_empty() && e.points.len() <= 512 {
         map.insert("vertices".into(), json!(e.points));
     }
-    if let Some(raw) = doc.get_entity(acadrust::Handle::new(e.handle)) {
+    let is_expanded_child = !e.block_path.is_empty() || e.source_document_id != 0;
+    if is_expanded_child {
+        // Expanded INSERT / XREF children reference block-local definition handles in
+        // `doc.get_entity`, so reading raw coordinates leaks un-transformed (un-mirrored /
+        // un-scaled / un-translated) geometry. Derive world coordinates from `SceneEntity`
+        // (`points` / `bbox`), which already carry the full INSERT transform.
+        match e.etype.as_str() {
+            "LINE" if e.points.len() >= 2 => {
+                map.insert("start".into(), json!(e.points[0]));
+                map.insert("end".into(), json!(e.points[e.points.len() - 1]));
+            }
+            "CIRCLE" => {
+                let cx = (e.bbox[0] + e.bbox[2]) * 0.5;
+                let cy = (e.bbox[1] + e.bbox[3]) * 0.5;
+                let r = ((e.bbox[2] - e.bbox[0]).max(e.bbox[3] - e.bbox[1])) * 0.5;
+                map.insert("center".into(), json!([cx, cy]));
+                map.insert("radius".into(), json!(r));
+            }
+            _ => {}
+        }
+    } else if let Some(raw) = doc.get_entity(acadrust::Handle::new(e.handle)) {
         match raw {
             EntityType::Line(l) => {
                 map.insert("start".into(), json!([l.start.x, l.start.y]));
@@ -766,5 +786,79 @@ mod tests {
         let out = find_duplicate_segments(&segs, Some(0.5), None);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["count"], json!(5_000));
+    }
+
+    #[test]
+    fn entity_to_rich_json_uses_world_coords_for_mirrored_insert_children() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut ln = acadrust::entities::Line::new();
+        ln.start = acadrust::Vector3::new(10.0, 20.0, 0.0);
+        ln.end = acadrust::Vector3::new(30.0, 40.0, 0.0);
+        let ln_handle = doc.add_entity(acadrust::entities::EntityType::Line(ln)).unwrap();
+
+        let mut cir = acadrust::entities::Circle::new();
+        cir.center = acadrust::Vector3::new(10.0, 0.0, 0.0);
+        cir.radius = 5.0;
+        let cir_handle = doc.add_entity(acadrust::entities::EntityType::Circle(cir)).unwrap();
+
+        let mut arc = acadrust::entities::Arc::new();
+        arc.center = acadrust::Vector3::new(10.0, 0.0, 0.0);
+        arc.radius = 5.0;
+        let arc_handle = doc.add_entity(acadrust::entities::EntityType::Arc(arc)).unwrap();
+
+        let sc = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .unwrap();
+        // Simulated negative-scale mirrored + translated INSERT children.
+        let line_ent = SceneEntity {
+            handle: ln_handle.value(),
+            handle_hex: format!("{:X}", ln_handle.value()),
+            etype: "LINE".into(),
+            block_path: std::sync::Arc::from(vec!["MIRROR_BLK".to_owned()]),
+            points: vec![[990.0, 20.0], [970.0, 40.0]],
+            bbox: [970.0, 20.0, 990.0, 40.0],
+            ..Default::default()
+        };
+        let line_json = entity_to_rich_json(&line_ent, &doc, &sc);
+        assert_eq!(line_json["start"], json!([990.0, 20.0]));
+        assert_eq!(line_json["end"], json!([970.0, 40.0]));
+
+        let cir_ent = SceneEntity {
+            handle: cir_handle.value(),
+            handle_hex: format!("{:X}", cir_handle.value()),
+            etype: "CIRCLE".into(),
+            block_path: std::sync::Arc::from(vec!["MIRROR_BLK".to_owned()]),
+            bbox: [970.0, -10.0, 990.0, 10.0],
+            ..Default::default()
+        };
+        let cir_json = entity_to_rich_json(&cir_ent, &doc, &sc);
+        assert_eq!(cir_json["center"], json!([980.0, 0.0]));
+        assert_eq!(cir_json["radius"], json!(10.0));
+
+        // Un-transformed local ARC center/radius/angles must NOT leak onto expanded children.
+        let arc_ent = SceneEntity {
+            handle: arc_handle.value(),
+            handle_hex: format!("{:X}", arc_handle.value()),
+            etype: "ARC".into(),
+            block_path: std::sync::Arc::from(vec!["MIRROR_BLK".to_owned()]),
+            points: vec![[980.0, 10.0], [970.0, 0.0]],
+            bbox: [970.0, 0.0, 980.0, 10.0],
+            ..Default::default()
+        };
+        let arc_json = entity_to_rich_json(&arc_ent, &doc, &sc);
+        assert!(arc_json.get("center").is_none());
+        assert!(arc_json.get("start_angle").is_none());
+
+        // Top-level (non-expanded) LINE still reads exact raw coordinates.
+        let top_line = SceneEntity {
+            handle: ln_handle.value(),
+            handle_hex: format!("{:X}", ln_handle.value()),
+            etype: "LINE".into(),
+            points: vec![[10.0, 20.0], [30.0, 40.0]],
+            bbox: [10.0, 20.0, 30.0, 40.0],
+            ..Default::default()
+        };
+        let top_json = entity_to_rich_json(&top_line, &doc, &sc);
+        assert_eq!(top_json["start"], json!([10.0, 20.0]));
+        assert_eq!(top_json["end"], json!([30.0, 40.0]));
     }
 }
