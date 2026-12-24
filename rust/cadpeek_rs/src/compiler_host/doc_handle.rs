@@ -522,7 +522,7 @@ impl OpenDocHandle {
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
                 self.dispatch_in_view(args.get(1).and_then(Value::as_object), |o| {
-                    super::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
+                    super::render_call::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
                 })
             }
             "saveAs" => {

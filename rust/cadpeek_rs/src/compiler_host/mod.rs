@@ -11,6 +11,7 @@ mod geometry_ops;
 mod label_layout;
 mod log_guard;
 mod pdf_import;
+mod render_call;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -491,7 +492,7 @@ impl CadCompilerHost {
                 let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
                 let pi = self.resolve_str(raw_in)?;
                 let po = self.resolve_str(raw_out)?;
-                call_render_in_process(&pi, &po, args.get(2).and_then(Value::as_object))
+                render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "schema" => {
@@ -1460,98 +1461,6 @@ pub(super) fn call_diff_in_process(
         "color",
     )?;
     serde_json::to_value(out).map_err(|e| e.to_string())
-}
-
-pub(super) fn call_render_in_process(
-    path: &str,
-    out_path: &str,
-    opts: Option<&Map<String, Value>>,
-) -> Result<Value, String> {
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let theme = opts
-        .and_then(|o| o.get("theme"))
-        .and_then(Value::as_str)
-        .unwrap_or("color");
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?
-        .map(|[a, b, c, d]| (a, b, c, d));
-    let ext = Path::new(out_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "pdf" {
-        let out = crate::pdf_export::export_pdf_options(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            None,
-            None,
-            false,
-            None,
-            false,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else if ext == "svg" {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1600);
-        let out = crate::svg_labels::export_svg_with_font(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            None,
-            None,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1200);
-        let max_kb = opts
-            .and_then(|o| o.get("max_kb"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(100);
-        let (out, _labels) = crate::render::render_file_with_labels_opts(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            max_kb,
-            None,
-            None,
-            false,
-            &[],
-            None,
-            None,
-            None,
-            false,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    }
 }
 
 pub(super) fn call_note_in_process(

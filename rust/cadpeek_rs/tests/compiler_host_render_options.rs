@@ -1,0 +1,138 @@
+#![cfg(all(feature = "cli", feature = "agent-compiler"))]
+//! `cad.render` and `doc.render` draw with the options they are given. The skill renders with
+//! `{ grid: true }` and the review prompt renders a finding with `{ source: sourceRef }`.
+
+use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
+use _rust_core::scene_ir::source::{run, Action};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// `plan.dxf` has one wall and one axis line, each on a layer of its own.
+fn drawing() -> tempfile::TempDir {
+    let ws = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(ws.path().join(".git")).expect("create .git boundary");
+    eval(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.layer("WALL", { color: 1 }).layer("AXIS", { color: 3 });
+d.line(0, 0, 100, 0, { layer: "WALL" });
+d.line(0, 80, 100, 80, { layer: "AXIS" });
+return d.save("plan.dxf").ok;
+"#,
+    );
+    ws
+}
+
+fn eval(ws: &Path, script: &str) -> Value {
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.to_path_buf()),
+        filename: "render_options.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("script failed: {e}"));
+    out["result"].clone()
+}
+
+fn bytes(ws: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(ws.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+}
+
+#[test]
+fn grid_layer_and_norm_change_the_picture() {
+    let ws = drawing();
+    let got = eval(
+        ws.path(),
+        r#"
+const width = (r) => r.bbox[2] - r.bbox[0];
+const full = cad.render("plan.dxf", "full.png");
+cad.render("plan.dxf", "again.png");
+cad.render("plan.dxf", "grid.png", { grid: true });
+cad.open("plan.dxf").render("doc_grid.png", { grid: true });
+const wall = cad.render("plan.dxf", "wall.png", { layer: "WALL", bbox: full.bbox });
+const both = cad.render("plan.dxf", "both.png", { bbox: full.bbox });
+const corner = cad.render("plan.dxf", "corner.png", { norm: [0, 0, 0.5, 0.5] });
+return {
+  one_layer_is_less: wall.drawn_primitives < both.drawn_primitives,
+  norm_is_a_part: width(corner) < 0.8 * width(full),
+};
+"#,
+    );
+    assert_eq!(got, json!({ "one_layer_is_less": true, "norm_is_a_part": true }));
+    let full = bytes(ws.path(), "full.png");
+    assert_eq!(full, bytes(ws.path(), "again.png"));
+    assert_ne!(full, bytes(ws.path(), "grid.png"));
+    assert_eq!(bytes(ws.path(), "grid.png"), bytes(ws.path(), "doc_grid.png"));
+}
+
+#[test]
+fn source_draws_that_item_alone() {
+    let ws = drawing();
+    let handle = eval(
+        ws.path(),
+        r#"return cad.query("plan.dxf", { layer: "WALL" }).entities[0].handle_hex;"#,
+    );
+    let file = ws.path().join("plan.dxf");
+    let rows = run(
+        file.to_str().expect("utf-8 path"),
+        "auto",
+        true,
+        handle.as_str().expect("hex handle"),
+        Action::Query { offset: 0, limit: 1 },
+    )
+    .expect("find the wall");
+    let source = rows["entities"][0]["source_ref"].as_str().expect("source_ref");
+    let got = eval(
+        ws.path(),
+        &format!(
+            r#"
+const attempt = (opts) => {{
+  try {{ cad.render("plan.dxf", "refused.png", opts); return "rendered"; }} catch (e) {{ return String(e.message || e); }}
+}};
+return {{
+  by_path: cad.render("plan.dxf", "item.png", {{ source: "{source}" }}).entity.source_ref,
+  by_doc: cad.open("plan.dxf").render("doc_item.png", {{ source: "{source}" }}).entity.layer,
+  with_grid: attempt({{ source: "{source}", grid: true }}),
+  not_a_ref: attempt({{ source: 7 }}),
+}};
+"#
+        ),
+    );
+    assert_eq!(got["by_path"], source);
+    assert_eq!(got["by_doc"], "WALL");
+    assert_eq!(bytes(ws.path(), "item.png"), bytes(ws.path(), "doc_item.png"));
+    for refused in ["with_grid", "not_a_ref"] {
+        assert!(
+            got[refused].as_str().is_some_and(|m| m.contains("source")),
+            "{refused}: {got}"
+        );
+    }
+    assert!(!ws.path().join("refused.png").exists());
+}
+
+#[test]
+fn an_option_that_would_be_ignored_is_refused() {
+    let ws = drawing();
+    let got = eval(
+        ws.path(),
+        r#"
+const attempt = (out, opts) => {
+  try { cad.render("plan.dxf", out, opts); return "rendered"; } catch (e) { return String(e.message || e); }
+};
+return {
+  plot: attempt("plot.pdf", { plot: true }),
+  ctb: attempt("ctb.png", { ctb: "office.ctb" }),
+  labels_json: attempt("labels.png", { labels_json: "labels.json" }),
+  grid: attempt("grid.svg", { grid: true }),
+  off: attempt("off.png", { plot: false, tiles: null, grid: false }),
+};
+"#,
+    );
+    for name in ["plot", "ctb", "labels_json", "grid"] {
+        assert!(got[name].as_str().is_some_and(|m| m.contains(name)), "{name}: {got}");
+    }
+    assert_eq!(got["off"], "rendered");
+    for name in ["plot.pdf", "ctb.png", "labels.png", "grid.svg"] {
+        assert!(!ws.path().join(name).exists(), "{name} was written");
+    }
+}
