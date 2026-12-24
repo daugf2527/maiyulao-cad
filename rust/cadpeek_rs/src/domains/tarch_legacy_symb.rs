@@ -21,15 +21,16 @@
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy::read_tdb_empty_markers;
+use crate::domains::tarch_legacy_mleader::{
+    consume_t6_prefix, open_after_scale, skip_inline_props_s4, skip_tdb_after_46, skip_tdb_empty,
+    LEGACY_TAG_06, LEGACY_TAG_08, LEGACY_TAG_T5, LEGACY_TAG_T6, LEGACY_TAG_T8,
+    MAX_ABS_SITE_COORD, POST_03, SLOT_EMPTY, SLOT_PROPS, T6_BRANCH_OMIT_DATUM, TDB_AFTER_46_TAG,
+};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
-const LEGACY_TAG_T5: u64 = 0x02;
-const LEGACY_TAG_T6: u64 = 0x03;
-const LEGACY_TAG_T8: u64 = 0x05;
-const LEGACY_TAG_06: u64 = 0x06;
 const OBJECT_SCALE_OFFSET: i64 = 8;
 const RUPTURE_T5_OFFSET: i64 = 82;
 const RUPTURE_T6_OFFSET: i64 = 84;
@@ -37,18 +38,14 @@ const RUPTURE_T8_OFFSET: i64 = 94;
 const RUPTURE_TAG06_POST: u64 = 0x01;
 const SYMB_SLOT_OFFSET: i64 = 80;
 const SYMB_EMPTY_SLOT: u64 = 0x08;
-const SYMB_PROPS_OFFSET: i64 = 88;
 const COORD_TAG06_POST: u64 = 0x03;
-const T6_BRANCH_OFFSET: i64 = 74;
-const T6_BRANCH_OMIT_DATUM: u64 = 0b100000;
-const T6_BRANCH_WITH_DATUM: u64 = 0b001000;
-const T6_OMIT_OFFSET: i64 = 82;
-const T6_WITH_OFFSET: i64 = 80;
+const T5_HEADER_BYTE: u64 = 0x01;
+const COORD_T5_F1: u64 = 0x01;
+const COORD_T5_F2: u64 = 0x30;
 const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_PAPER_HEIGHT: f64 = 1.0e5;
 const MAX_MODEL_HEIGHT: f64 = 1.0e7;
 const MAX_ABS_COORD: f64 = 1.0e8;
-const MAX_ABS_SITE_COORD: f64 = 1.0e9;
 const MIN_SEG_LEN: f64 = 1.0e-3;
 const MAX_TV_LEN: i64 = 256;
 
@@ -202,38 +199,85 @@ pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyR
     ))
 }
 
-/// Decode an `AC1018` `TArch 6` (`tag == 0x03`) `TCH_INDEXPOINTER` record.
-pub fn read_t6_index_pointer(raw: &[u8], payload_start: i64) -> Option<TchLegacyIndexPointer> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T6 {
-        return None;
-    }
-    let object_scale = read_object_scale(raw, payload_start)?;
-    let branch =
-        TchBitReader::new(raw, payload_start.checked_add(T6_BRANCH_OFFSET)?).read_bits(6)?;
-    let mut r = match branch {
-        T6_BRANCH_OMIT_DATUM => TchBitReader::new(raw, payload_start.checked_add(T6_OMIT_OFFSET)?),
-        T6_BRANCH_WITH_DATUM => {
-            let mut dr = TchBitReader::new(raw, payload_start.checked_add(T6_WITH_OFFSET)?);
-            let (datum, _) = dr.read_bit_double_strict()?;
-            if !datum.is_finite() {
+/// Decode a legacy `TCH_INDEXPOINTER` record (`AC1015 0x05`, `AC1018 0x02|0x03|0x05|0x06`).
+pub fn read_legacy_index_pointer(
+    raw: &[u8],
+    payload_start: i64,
+) -> Option<(TchLegacyIndexPointer, u64)> {
+    let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
+    let (paper_height, flag_bits) = match tag {
+        LEGACY_TAG_T5 => {
+            if r.read_bits(8)? != T5_HEADER_BYTE {
                 return None;
             }
-            dr
+            let (ph, _) = r.read_bit_double_strict()?;
+            (ph, 16)
+        }
+        LEGACY_TAG_T6 => {
+            consume_t6_prefix(&mut r)?;
+            let (ph, _) = r.read_bit_double_strict()?;
+            let (d3, _) = r.read_bit_double_strict()?;
+            if !d3.is_finite() {
+                return None;
+            }
+            (ph, 16)
+        }
+        LEGACY_TAG_T8 => {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+                return None;
+            }
+            match r.read_bits(8)? {
+                SLOT_EMPTY => {
+                    let _fl6 = r.read_bits(6)?;
+                }
+                SLOT_PROPS => {
+                    skip_inline_props_s4(&mut r, false)?;
+                    if r.read_bits(8)? != POST_03 {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            let (ph, _) = r.read_bit_double_strict()?;
+            let (d3, _) = r.read_bit_double_strict()?;
+            if !d3.is_finite() {
+                return None;
+            }
+            (ph, 26)
+        }
+        LEGACY_TAG_06 => {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+                return None;
+            }
+            let slot_pos = r.position;
+            if r.read_bits(8)? == SLOT_PROPS {
+                skip_inline_props_s4(&mut r, false)?;
+                if r.read_bits(8)? != TDB_AFTER_46_TAG {
+                    return None;
+                }
+                skip_tdb_after_46(&mut r)?;
+            } else {
+                r.position = slot_pos;
+                skip_tdb_empty(raw, &mut r)?;
+            }
+            if r.read_bits(8)? != POST_03 {
+                return None;
+            }
+            let (ph, _) = r.read_bit_double_strict()?;
+            let (d3, _) = r.read_bit_double_strict()?;
+            if !d3.is_finite() {
+                return None;
+            }
+            (ph, 26)
         }
         _ => return None,
     };
-    let (d1, _) = r.read_bit_double_strict()?;
-    let (paper_height, _) = r.read_bit_double_strict()?;
-    let (d3, _) = r.read_bit_double_strict()?;
-    if !d1.is_finite()
-        || !d3.is_finite()
-        || !(paper_height.is_finite() && paper_height > 0.0 && paper_height <= MAX_PAPER_HEIGHT)
-    {
+    if !(paper_height.is_finite() && paper_height > 0.0 && paper_height <= MAX_PAPER_HEIGHT) {
         return None;
     }
-    let _flags = r.read_bits(16)?;
-    let center = read_raw_2d(&mut r, MAX_ABS_COORD)?;
-    let tail = read_raw_2d(&mut r, MAX_ABS_COORD)?;
+    let _flags = r.read_bits(flag_bits)?;
+    let center = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let tail = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
     let (paper_radius, _) = r.read_bit_double_strict()?;
     let (angle_rad, _) = r.read_bit_double_strict()?;
     let (offset, _) = r.read_bit_double_strict()?;
@@ -245,47 +289,80 @@ pub fn read_t6_index_pointer(raw: &[u8], payload_start: i64) -> Option<TchLegacy
     }
     let detail_no = read_gb18030_optional_tv(&mut r)?;
     let sheet_no = read_gb18030_optional_tv(&mut r)?;
-    Some(TchLegacyIndexPointer {
-        center,
-        tail,
-        object_scale,
-        paper_height,
-        paper_radius,
-        angle_rad,
-        detail_no,
-        sheet_no,
-    })
+    Some((
+        TchLegacyIndexPointer {
+            center,
+            tail,
+            object_scale,
+            paper_height,
+            paper_radius,
+            angle_rad,
+            detail_no,
+            sheet_no,
+        },
+        tag,
+    ))
 }
 
-/// Decode a legacy `TCH_COORD` survey coordinate marker (`tag ∈ {0x05, 0x06}`).
+/// Decode a legacy `TCH_COORD` survey coordinate marker (`tag ∈ {0x02, 0x05, 0x06, 0x08}`).
 pub fn read_legacy_coord(raw: &[u8], payload_start: i64) -> Option<(TchLegacyCoord, u64)> {
-    if payload_start < 0 {
-        return None;
+    let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
+    if tag == LEGACY_TAG_T5 {
+        if r.read_bits(8)? != T5_HEADER_BYTE {
+            return None;
+        }
+        let (paper_height, _) = r.read_bit_double_strict()?;
+        if !(paper_height.is_finite() && paper_height > 0.0 && paper_height <= MAX_PAPER_HEIGHT)
+            || r.read_bits(8)? != COORD_T5_F1
+            || r.read_bits(8)? != COORD_T5_F2
+        {
+            return None;
+        }
+        let justify = r.read_bits(8)? as u8;
+        if justify > 3 {
+            return None;
+        }
+        let p0 = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+        let p1 = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+        return Some((
+            TchLegacyCoord {
+                points: [p0, p1, p1],
+                object_scale,
+                paper_height,
+                justify,
+            },
+            tag,
+        ));
     }
-    let tag = TchBitReader::new(raw, payload_start).read_bits(8)?;
-    let object_scale = read_object_scale(raw, payload_start)?;
-    let mut r = match tag {
+    match tag {
         LEGACY_TAG_T8 => {
-            if TchBitReader::new(raw, payload_start.checked_add(SYMB_SLOT_OFFSET)?)
-                .read_bits(8)?
-                != SYMB_EMPTY_SLOT
-            {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM || r.read_bits(8)? != SLOT_EMPTY {
                 return None;
             }
-            let mut hr = TchBitReader::new(raw, payload_start.checked_add(SYMB_PROPS_OFFSET)?);
-            let _flags = hr.read_bits(6)?;
-            hr
+            let _flags = r.read_bits(6)?;
         }
         LEGACY_TAG_06 => {
-            let after = read_tdb_empty_markers(raw, payload_start.checked_add(SYMB_SLOT_OFFSET)?)?;
-            let mut hr = TchBitReader::new(raw, after);
-            if hr.read_bits(8)? != COORD_TAG06_POST {
+            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
                 return None;
             }
-            hr
+            skip_tdb_empty(raw, &mut r)?;
+            if r.read_bits(8)? != COORD_TAG06_POST {
+                return None;
+            }
+        }
+        LEGACY_TAG_08 => {
+            let (rot_rad, _) = r.read_bit_double_strict()?;
+            if !rot_rad.is_finite() || r.read_bits(4)? != 0 {
+                return None;
+            }
+            skip_tdb_empty(raw, &mut r)?;
+            let _guid = read_gb18030_optional_tv(&mut r)?;
+            if r.read_bits(8)? != COORD_TAG06_POST {
+                return None;
+            }
         }
         _ => return None,
-    };
+    }
     let (paper_height, _) = r.read_bit_double_strict()?;
     let (d3, _) = r.read_bit_double_strict()?;
     if !d3.is_finite()
@@ -312,6 +389,17 @@ pub fn read_legacy_coord(raw: &[u8], payload_start: i64) -> Option<(TchLegacyCoo
     ))
 }
 
+fn index_pointer_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
+    match (version, tag) {
+        (DxfVersion::AC1015, LEGACY_TAG_T8) => Some("tch_ac1015_t8_indexpointer"),
+        (DxfVersion::AC1018, LEGACY_TAG_T5) => Some("tch_ac1018_t5_indexpointer"),
+        (DxfVersion::AC1018, LEGACY_TAG_T6) => Some("tch_ac1018_t6_indexpointer"),
+        (DxfVersion::AC1018, LEGACY_TAG_T8) => Some("tch_ac1018_t8_indexpointer"),
+        (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_indexpointer"),
+        _ => None,
+    }
+}
+
 fn rupture_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
     match (version, tag) {
         (DxfVersion::AC1015, LEGACY_TAG_T8) => Some("tch_ac1015_t8_rupture"),
@@ -326,8 +414,10 @@ fn rupture_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
 
 fn coord_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
     match (version, tag) {
+        (DxfVersion::AC1018, LEGACY_TAG_T5) => Some("tch_ac1018_t5_coord"),
         (DxfVersion::AC1018, LEGACY_TAG_T8) => Some("tch_ac1018_t8_coord"),
         (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_coord"),
+        (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_coord"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_coord"),
         _ => None,
     }
@@ -359,15 +449,13 @@ pub fn decode_legacy_symbol(
         return Some(dec);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_INDEXPOINTER") {
-        if version != DxfVersion::AC1018 {
-            return None;
-        }
-        let ptr = read_t6_index_pointer(raw, payload_start)?;
+        let (ptr, tag) = read_legacy_index_pointer(raw, payload_start)?;
+        let source = index_pointer_source(version, tag)?;
         let model_height = ptr.paper_height * ptr.object_scale;
         if !(model_height.is_finite() && model_height > 0.0 && model_height < MAX_MODEL_HEIGHT) {
             return None;
         }
-        let mut dec = empty_symbol(dxf_name, "tch_ac1018_t6_indexpointer");
+        let mut dec = empty_symbol(dxf_name, source);
         dec.center = Some(ptr.center);
         dec.start = Some(ptr.center);
         dec.end = Some(ptr.tail);
@@ -406,7 +494,13 @@ pub fn decode_legacy_symbol(
         dec.start = Some(coord.points[0]);
         dec.end = Some(coord.points[2]);
         dec.center = Some(coord.points[0]);
-        dec.points = coord.points.to_vec();
+        dec.points = if tag == LEGACY_TAG_T5 {
+            dec.properties
+                .insert("p0_p1_semantics".to_string(), Some("unverified".to_string()));
+            coord.points[..2].to_vec()
+        } else {
+            coord.points.to_vec()
+        };
         dec.height = Some(model_height);
         dec.object_scale = Some(coord.object_scale);
         dec.object_scale_source = Some("inline_object_scale".to_string());
@@ -534,9 +628,8 @@ mod tests {
         wi.push_zeros(ps as usize);
         wi.push_u8(LEGACY_TAG_T6 as u8);
         wi.push_bit_double(100.0);
-        wi.push_zeros((ps + T6_BRANCH_OFFSET - wi.bits.len() as i64) as usize);
         wi.push_bits(T6_BRANCH_OMIT_DATUM, 6);
-        wi.push_zeros((ps + T6_OMIT_OFFSET - wi.bits.len() as i64) as usize);
+        wi.push_bits(0, 2);
         wi.push_bit_double(0.0);
         wi.push_bit_double(3.5);
         wi.push_bit_double(0.0);
@@ -563,7 +656,7 @@ mod tests {
             wc.push_zeros(ps as usize);
             wc.push_u8(tag as u8);
             wc.push_bit_double(0.5);
-            wc.push_zeros((ps + SYMB_SLOT_OFFSET - wc.bits.len() as i64) as usize);
+            wc.push_bits(T6_BRANCH_OMIT_DATUM, 6);
             if tag == LEGACY_TAG_T8 {
                 wc.push_u8(SYMB_EMPTY_SLOT as u8);
                 wc.push_bits(0x03, 6);
