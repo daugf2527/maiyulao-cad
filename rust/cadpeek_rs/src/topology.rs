@@ -1570,6 +1570,22 @@ fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::Splin
     })
 }
 
+/// Whether a turn and a change of scale move no point of a block reference by more than `tol`.
+/// The angle or the ratio alone cannot tell: 0.2° move the far end of a 50 m block by 175 mm.
+fn block_turn_and_scale_within_tol(
+    ea: &DiffEnt, eb: &DiffEnt, turn_deg: f64, scales: [(f64, f64); 2], tol: f64,
+) -> bool {
+    let reach = [ea, eb].into_iter().fold(0.0_f64, |reach, e| {
+        let ((x, y), (x0, y0, x1, y1)) = (e.anchor_xy, e.bbox);
+        reach.max((x0 - x).abs().max((x1 - x).abs()).hypot((y0 - y).abs().max((y1 - y).abs())))
+    });
+    let moved = |(a, b): (f64, f64)| {
+        let largest = a.abs().max(b.abs());
+        if largest > 0.0 { (a - b).abs() / largest * reach } else { 0.0 }
+    };
+    turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
@@ -1775,6 +1791,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 && (sxa - sxb).abs() <= 1e-3 * sxa.abs().max(1.0)
                 && (sya - syb).abs() <= 1e-3 * sya.abs().max(1.0)
                 && rd <= 0.25
+                && block_turn_and_scale_within_tol(ea, eb, rd, [(*sxa, *sxb), (*sya, *syb)], tol)
                 && (ea.anchor_xy.0 - eb.anchor_xy.0).hypot(ea.anchor_xy.1 - eb.anchor_xy.1) <= tol
         }
         (DiffGeom::Other, DiffGeom::Other) => {
