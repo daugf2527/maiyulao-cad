@@ -12,6 +12,7 @@ mod hatch_loop;
 mod document;
 pub(crate) mod edit_lossy;
 mod entities;
+mod erase;
 mod evidence;
 mod expected;
 mod field_aliases;

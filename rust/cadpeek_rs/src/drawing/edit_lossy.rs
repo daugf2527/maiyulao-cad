@@ -264,7 +264,7 @@ fn check_prewrite_protect(
         .filter(|s| !s.is_empty())
         .collect();
     let prot_handles = parse_protect_handles(protect)?;
-    for &h in batch.modified.iter().chain(batch.deleted.iter()) {
+    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.detach.objects) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
                 "COACH_PROTECTED_GEOMETRY_MODIFIED: edit modifies protected handle {:X}",
@@ -707,6 +707,7 @@ fn verify_stage_readback(
     }
     super::transforms::verify_actions(&ctx.batch.actions, original, read)?;
     associative::verify_readback(original, read, ctx.batch)?;
+    super::erase::verify(working, read, ctx.batch)?;
     evidence::verify(original, working, read, ctx.batch, ctx.assertions)
         .map_err(CadError::invalid_args)
 }
@@ -804,6 +805,7 @@ fn build_edit_response(
         "associations_updated": batch.associations_updated,
         "executed": true,
     });
+    super::erase::report(&batch, &mut response);
     if req.include_entities && batch.created_count() <= MAX_RETURN_ITEMS {
         response["entities"] = batch.entities(working);
     } else {
@@ -866,14 +868,7 @@ fn prepare_working_for_stage(
     args: StagePrepArgs<'_>,
     degraded_reasons: &mut Vec<String>,
 ) -> Result<writeback::PreflightOutcome, CadError> {
-    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
-    writeback::check_references_typed(
-        original,
-        &batch.deleted,
-        &batch.modified,
-        &propagated_hatches,
-        &batch.dimension_edges,
-    )?;
+    super::erase::check_references(original, batch)?;
     // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
     // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
     verify_untouched_cow(original, working, batch, args.added_blocks)?;
@@ -1067,6 +1062,7 @@ pub(crate) fn edit_extended_with_cached(
     )?;
     let ops_count =
         apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
+    super::erase::reconcile(original, &mut working, &mut batch, dwg && !req.allow_lossy)?;
     associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {

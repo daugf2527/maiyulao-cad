@@ -88,6 +88,8 @@ pub(super) struct Batch {
     pub annotation_labels: HashSet<Handle>,
     pub driven_measurements: HashMap<Handle,f64>,
     pub dimension_edges: HashSet<(Handle, Handle)>,
+    pub detached_hatches: HashSet<Handle>,
+    pub detach: super::erase::Detachment,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -393,6 +395,7 @@ impl Batch {
         editing: bool,
     ) -> Result<(), String> {
         self.editing = editing;
+        let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
         let base = self.created.len();
         for (i, mut raw) in ops.into_iter().enumerate() {
@@ -457,6 +460,9 @@ impl Batch {
                         let op: Operation =
                             serde_json::from_value(raw).map_err(|e| e.to_string())?;
                         let action = Change::resolve(doc, op, &mut seen)?;
+                        if action.detach_target().is_some() && !single_edit {
+                            return Err("detach requires a single delete operation".into());
+                        }
                         if let Some(h) = action.deletion() {
                             self.deleted.insert(h);
                         }

@@ -99,3 +99,17 @@ export MAIYULAO_DIMENSION_FONTS='{"Example CAD Family":"/opt/fonts/Example.ttf"}
 ```
 
 此选项只用于支撑线移动后需要重新排版的线性、对齐标注。对上置居中的单行十进制数字，根据指定字体中大写 A 和数字的字形边界更新显示块 MTEXT 的宽高，按缩放后的 DIMGAP 和半个实测字高设置文字中心。图纸里的字体定义保持原值。手工覆盖的文字、SHX 字体、缺字、无效映射或原间距与已存文字高度不符时，仍保留原间距。普通渲染用的 `MAIYULAO_CAD_FONT` 不控制编辑排版。
+
+## 显式删除关联支撑对象
+
+普通 `delete` 会拒绝删除受保护的支撑对象。若要保留当前标注或填充的外观，并明确解除其关联，可在严格 DWG 编辑中单独提交一次删除。
+
+```js
+const edit = cad.open("source.dwg").beginEdit();
+edit.delete("1A2", { on_association: "detach" });
+return edit.commit("out.dwg", { allow_lossy: false });
+```
+
+请将 `1A2` 替换为支撑对象句柄。支持独立标注的唯一支撑线，或双向引用完整且不与其他填充共用的边界。标注会移除专用关联记录和空出的扩展字典。填充保留全部路径及图案，并解除所有边界与填充之间的关联，后续移动其他边界时填充保持原状。
+
+提交结果的 `detached_association` 列出保留对象句柄、类型及移除的记录句柄。若保留对象、其他边界或关联记录已受保护，整笔事务拒绝写出。可以先传 `dry_run: true` 核对影响。

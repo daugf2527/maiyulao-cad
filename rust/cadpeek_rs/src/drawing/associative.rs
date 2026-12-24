@@ -5,7 +5,7 @@
 //! reciprocal `{ACAD_REACTORS -> hatch_handle}` link.
 //!
 //! Safety & conservation rules:
-//! 1. Never strip `is_associative`, `boundary_handles`, or `{ACAD_REACTORS}`.
+//! 1. Propagation never strips `is_associative`, `boundary_handles`, or `{ACAD_REACTORS}`.
 //! 2. Require exact reciprocity (`ReactorsPointingTo(H) == BoundaryHandlesOf(H)`),
 //!    unlocked layers, top-level `*Model_Space` ownership, planar XY geometry, and
 //!    zero external parameter / `AssocDependency` drivers on `H` or its boundaries.
@@ -13,8 +13,9 @@
 //!    positive `scale`): every boundary entity in `B(H)` must receive the exact
 //!    same similarity transform, except for partial boundary translations that
 //!    preserve verified loop topology in hatch_loop. Other partial edits,
-//!    mismatched transforms, copies, deletions, trims, splits, or endpoint-only
+//!    mismatched transforms, copies, ordinary deletions, trims, splits, or endpoint-only
 //!    `set` edits are refused before publication.
+//!    Explicit single-support detachment is verified separately in erase.
 //! 4. Automatically propagate that identical similarity transform once to `H`
 //!    (or verify a matching explicit transform on `H` without double-applying),
 //!    record `H` in `batch.modified` + `batch.propagated_hatches`, set
@@ -377,6 +378,9 @@ pub(super) fn reconcile_and_propagate(
     }
 
     for h_hatch in affected_hatches {
+        if batch.detached_hatches.contains(&h_hatch) {
+            continue;
+        }
         let Some(boundaries) = index.verified_boundaries(original, h_hatch) else {
             return Err(crate::CadError::invalid_args(format!(
                 "associative HATCH {:X} has non-reciprocal, locked or externally constrained boundary links",

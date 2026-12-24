@@ -44,6 +44,8 @@ pub(super) enum Operation {
         factor: f64,
     },
     Delete {
+        #[serde(default)]
+        on_association: super::erase::Policy,
         handle_hex: String,
         etype: String,
         block: Option<String>,
@@ -88,6 +90,7 @@ impl Operation {
                 ..
             }
             | Delete {
+                on_association: _,
                 handle_hex,
                 etype,
                 block,
@@ -431,6 +434,13 @@ fn validate_attributes(doc: &CadDocument, e: &EntityType) -> Result<(), String> 
 }
 
 impl Change {
+    pub(super) fn detach_target(&self) -> Option<Handle> {
+        matches!(
+            self.action,
+            Operation::Delete { on_association: super::erase::Policy::Detach, .. }
+        ).then_some(self.handle)
+    }
+
     pub(super) fn deletion(&self) -> Option<Handle> {
         matches!(self.action, Operation::Delete { .. }).then_some(self.handle)
     }
@@ -474,7 +484,14 @@ impl Change {
             }
             _ => false,
         };
-        if ((translation || matches!(action, Operation::Delete { .. }))
+        if matches!(action, Operation::Delete { on_association: super::erase::Policy::Detach, .. }) {
+            // Defer only the one proven reciprocal link. No owner, shape,
+            // dictionary or layer check is relaxed for the deletion.
+            super::erase::reactor(doc, handle)?;
+            let mut independent = (*before).clone();
+            independent.common_mut().reactors.clear();
+            validate(doc, &independent, etype, block)?;
+        } else if ((translation || matches!(action, Operation::Delete { .. }))
             && block.is_none()
             && direct)
             || translation && etype == "INSERT" && static_hatch_reference(doc, &before, block)

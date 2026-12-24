@@ -1678,10 +1678,16 @@ class EditTransaction {
     return this;
   }
 
-  delete(targets) {
+  delete(targets, options) {
+    const policy = options && options.on_association;
+    if (options !== undefined && (!options || Object.keys(options).length !== 1 ||
+        (policy !== "detach" && policy !== "reject"))) {
+      throw new CoachError("COACH_INVALID_ARGUMENT", "delete expects {on_association: 'detach' | 'reject'}");
+    }
     const items = __normalizeTargets(targets);
     for (let i = 0; i < items.length; i++) {
       const op = { op: "delete", handle_hex: items[i].handle_hex };
+      if (policy) op.on_association = policy;
       if (items[i].etype) op.etype = items[i].etype;
       if (items[i].block) op.block = items[i].block;
       this._ops.push(op);
