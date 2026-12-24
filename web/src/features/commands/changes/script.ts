@@ -1,13 +1,15 @@
-import type { Entity, Point } from '../../../../shared/types.ts'
+import type { DimStyle, Entity, HatchPattern, Justify, Point, Shape } from '../../../../shared/types.ts'
 import type { Curve, CurveFinder } from '../../../lib/curves.ts'
 import type { Edit } from '../../../lib/types.ts'
 import type { Option } from '../options.ts'
-import type { Outcome, Problem } from './ending.ts'
+import type { Addition, Outcome } from './ending.ts'
 
 export type ChangePrompt =
   | 'base' | 'second' | 'first' | 'angle' | 'refAngle' | 'newAngle' | 'factor' | 'refLength' | 'newLength' | 'mirrorFirst' | 'mirrorSecond'
   | 'eraseSource' | 'arrayKind' | 'rows' | 'columns' | 'rowGap' | 'columnGap' | 'otherCorner' | 'arrayCenter' | 'items' | 'fillAngle'
   | 'offsetDistance' | 'offsetObject' | 'offsetSide' | 'offsetThrough' | 'trimObject' | 'extendObject' | 'breakObject' | 'breakFirst' | 'breakSecond'
+  | 'ellipseFirst' | 'ellipseSecond' | 'ellipseEnd' | 'ellipseOther' | 'center' | 'sizeFirst' | 'sizeSecond' | 'sizeLine' | 'sizeRound' | 'sizeSide' | 'sizeSideOther'
+  | 'leaderFirst' | 'leaderNext' | 'textLine' | 'hatchInside' | 'hatchPattern' | 'hatchScale' | 'hatchAngle'
   | 'filletRadius' | 'chamferFirst' | 'chamferSecond' | 'roundFirst' | 'roundSecond' | 'cutFirst' | 'cutSecond'
 
 /** One object that was clicked, and where. */
@@ -17,22 +19,34 @@ export type Answer =
   | { kind: 'number'; value: number }
   | { kind: 'option'; id: Option }
   | { kind: 'pick'; pick: Picked }
+  | { kind: 'text'; value: string }
+/** A line of text that is typed in its own place. */
+export type Write = { at: Point; height: number; justify: Justify }
 
 export type Question = {
   prompt: ChangePrompt
   /** What a click on the drawing answers. */
-  click?: Exclude<Answer['kind'], 'number' | 'option'>
+  click?: 'point' | 'pick'
   /** Which typed numbers fit. */
   number?: (value: number) => boolean
   options?: Option[]
   /** What Enter answers. Without it, Enter ends the command. */
   offer?: Answer
-  /** Sizes in use that the prompt mentions, such as the radius. */
-  values?: number[]
+  /** What is in use and the prompt mentions, such as the radius. */
+  values?: (number | HatchPattern)[]
   /** The point that a distance and an angle count from. */
   from?: Point
   /** What the change would be so far, while the last details are asked. */
   shows?: Edit
+  /** The same for a command that adds something. */
+  draws?: Shape[]
+  write?: Write
+  /** The point is anywhere inside an area, so nothing pulls it toward a line. */
+  inside?: boolean
+  /** No line from the last point to the pointer. */
+  bare?: boolean
+  /** Undo takes back the last answer. */
+  steps?: boolean
   /** True while the chosen objects themselves follow the pointer, and not a copy. */
   lifts?: boolean
   /** A command that goes on after a change starts again here. */
@@ -50,11 +64,23 @@ export type Settings = {
   rows: number
   columns: number
   items: number
+  /** Without a scale, one is worked out that suits the first area. */
+  hatch: { pattern: HatchPattern; scale: number | null; angle: number }
 }
-export const FIRST_SETTINGS: Settings = { offset: null, radius: 0, angle: null, factor: null, distances: [0, 0], rows: 3, columns: 4, items: 6 }
+export const FIRST_SETTINGS: Settings = {
+  offset: null, radius: 0, angle: null, factor: null, distances: [0, 0], rows: 3, columns: 4, items: 6, hatch: { pattern: 'ANSI31', scale: null, angle: 0 },
+}
 
-export type Context = { selection: Entity[]; finder: CurveFinder | null }
-export type Ending = Outcome & { again?: boolean }
+export type Context = {
+  selection: Entity[]
+  finder: CurveFinder | null
+  /** The style and the text height that new sizes and texts get. */
+  dimStyle: DimStyle
+  textHeight: number
+  /** How many millimetres the CLI takes one drawing unit for when it scales a pattern. */
+  patternUnit: number
+}
+export type Ending = (Outcome | Addition) & { again?: boolean }
 /**
  * A command, written as the questions that it asks. It is run again from the start with all answers for every
  * preview, so it must not keep anything outside itself. It may change `settings`, which is its own copy.
@@ -89,14 +115,16 @@ export function run(script: Script, answers: Answer[], context: Context, setting
     : { question: step.value, ending: null, settings: own, picked, kept }
 }
 
-export function fits({ click, number, options }: Question, answer: Answer): boolean {
+export function fits({ click, number, options, write }: Question, answer: Answer): boolean {
   if (answer.kind === 'number') return number?.(answer.value) ?? false
+  if (answer.kind === 'text') return write !== undefined
   return answer.kind === 'option' ? (options?.includes(answer.id) ?? false) : answer.kind === click
 }
 
 /** What one more answer would do. A problem means that the answer does not work, so the question stays. */
-export function preview(script: Script, answers: Answer[], context: Context, settings: Settings): Edit | Problem | null {
+export function preview(script: Script, answers: Answer[], context: Context, settings: Settings): Ending | null {
   const { question, ending } = run(script, answers, context, settings)
-  if (question) return question.shows ?? null
-  return ending && ('edit' in ending ? ending.edit : ending.problem)
+  return question ? shownBy(question) : ending
 }
+/** What a question shows before it is answered. */
+export const shownBy = ({ shows, draws }: Question): Ending | null => (shows ? { edit: shows } : draws ? { draw: draws } : null)

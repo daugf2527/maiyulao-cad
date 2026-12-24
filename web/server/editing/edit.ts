@@ -78,7 +78,6 @@ export function editDoc(doc: StoredDoc, { action, targets }: EditRequest, asker:
     case 'add':
       return changeTogether(doc, additions(action), asker)
     case 'offset':
-    case 'trim':
     case 'extend':
     case 'break':
     case 'join':

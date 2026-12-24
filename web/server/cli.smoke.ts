@@ -94,6 +94,35 @@ test('a drawing is read, changed, compared and saved', { timeout: 90_000 }, asyn
   assert.equal(left.length, 3, left.join(', '))
 })
 
+test('a pattern has the lines it should have, and a corner is trimmed', { timeout: 60_000 }, async () => {
+  const doc = await open('title_block-iso.dwg')
+  const edit = async (id: string, action: object, targets: object[] = []) => (await (await post(`/docs/${id}/edit`, { action, targets })).json()) as EditResult
+  // Next to the sheet, but not so far that the picture leaves small parts out.
+  const [x, y] = [1000, 0]
+  const square = [[x, y], [x + 100, y], [x + 100, y + 100], [x, y + 100]]
+  const fill = { type: 'hatch', points: square, bulges: [0, 0, 0, 0], holes: [], hole_bulges: [], pattern: 'ANSI31', pattern_scale: 4, pattern_angle: 0 }
+  const lines = [{ type: 'line', from: [x + 0.3, y + 200.1], to: [x + 90.3, y + 260.1] }, { type: 'line', from: [x + 10.3, y + 256.7], to: [x + 70.3, y + 196.7] }]
+  const made = await edit(doc.id, { op: 'add', layer: '0', shapes: [fill, ...lines] })
+
+  const { svg } = await get<Drawing>(`/docs/${made.doc.id}/drawing?layout=Model`)
+  const strokes = Math.max(...[...svg.matchAll(/ d="([^"]*)"/g)].map(([, d]) => (/^(M[\d.\s-]+L[\d.\s-]+)+$/.test(d!) ? d!.split('M').length - 1 : 0)))
+  // The lines of ANSI31 are 3.175 apart, times 4, along a diagonal of 141.4. When this fails, look at `once` in operations.ts.
+  assert.ok(strokes >= 10 && strokes <= 12, `${strokes} lines`)
+
+  const near = async (id: string) => (await get<{ entities: Entity[] }>(`/docs/${id}/at?layout=Model&bbox=${x},${y + 190},${x + 100},${y + 270}`)).entities.filter(({ etype }) => etype === 'LINE')
+  const [one, two] = (await near(made.doc.id)).sort((a, b) => a.bbox[0] - b.bbox[0])
+  const meet = [x + 40.26, y + 226.74]
+  const cut = (line: Entity, [dx, dy]: number[], pick: number[]) =>
+    ({ op: 'trim', handle_hex: line.handle_hex, across: [[meet[0]! - dx!, meet[1]! - dy!], [meet[0]! + dx!, meet[1]! + dy!]], pick })
+  const cuts = [cut(one!, [-0.002, 0.003], [x + 87.3, y + 258.1]), cut(two!, [0.002, 0.002], [x + 67.3, y + 199.7])]
+  const { doc: trimmed, skipped } = await edit(made.doc.id, { op: 'cuts', cuts }, [one!, two!].map(({ handle_hex, etype }) => ({ handle_hex, etype })))
+  assert.deepEqual(skipped, [])
+  const rest = await near(trimmed.id)
+  // Both lines end at the crossing, and the helper lines are gone.
+  assert.equal(rest.length, 2)
+  assert.ok(rest.every(({ bbox }) => Math.abs(bbox[2] - meet[0]!) < 0.01))
+})
+
 test('every drawing is deleted when the program is stopped', { timeout: 20_000, skip: process.platform === 'win32' && 'Windows has no SIGTERM' }, async () => {
   assert.ok(readdirSync(temp).some((name) => name.startsWith('maiyulao-web-')))
   // Several commands are in the middle of their work, and would write into the folder again.

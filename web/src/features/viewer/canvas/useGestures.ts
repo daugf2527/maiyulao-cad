@@ -10,6 +10,8 @@ const RIGHT_BUTTON = 2
 type Options = {
   /** True when dragging draws a selection box instead of moving the drawing. */
   selects: boolean
+  /** True when dragging draws a line over what to change. */
+  strokes: boolean
   limits: [number, number]
   setView: Dispatch<SetStateAction<View | null>>
   toWorld: (at: Point) => Point | null
@@ -17,6 +19,9 @@ type Options = {
   onMove: (at: Point, world: Point | null, press: Press) => void
   onClick: (world: Point, press: Press) => void
   onWindow: (box: Box, crossing: boolean, press: Press) => void
+  onStroke: (world: Point, press: Press) => void
+  /** `done` is false when the browser took the pointer away. */
+  onStrokeEnd: (press: Press, done: boolean) => void
 }
 export type Press = { touch: boolean; shift: boolean }
 const pressOf = (event: PointerEvent): Press => ({ touch: event.pointerType === 'touch', shift: event.shiftKey })
@@ -29,11 +34,11 @@ const pointOf = (event: PointerEvent): Point => {
 
 /** Turns mouse, pen and finger input into moving, zooming, clicking and box selection. */
 export function useGestures(options: Options) {
-  const { selects, limits, setView, toWorld, onFit, onMove, onClick, onWindow } = options
+  const { selects, strokes, limits, setView, toWorld, onFit, onMove, onClick, onWindow } = options
   const [dragging, setDragging] = useState(false)
   const [area, setArea] = useState<Area | null>(null)
   const pointers = useRef(new Map<number, Point>())
-  const press = useRef<{ start: Point; moved: boolean; selecting: boolean } | null>(null)
+  const press = useRef<{ start: Point; moved: boolean; selecting: boolean; stroking: boolean } | null>(null)
   /** True for a box that was started with a click. It follows the pointer until the next click. */
   const stretching = useRef(false)
   const lastWheelClick = useRef(0)
@@ -60,11 +65,9 @@ export function useGestures(options: Options) {
     event.currentTarget.setPointerCapture(event.pointerId)
     const at = pointOf(event)
     pointers.current.set(event.pointerId, at)
-    press.current = {
-      start: at,
-      moved: pointers.current.size > 1,
-      selecting: selects && event.button === 0 && event.pointerType !== 'touch',
-    }
+    // One finger always moves the drawing.
+    const draws = event.button === 0 && event.pointerType !== 'touch'
+    press.current = { start: at, moved: pointers.current.size > 1, selecting: selects && draws, stroking: strokes && draws }
   }
 
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -82,9 +85,15 @@ export function useGestures(options: Options) {
       pinch(last, at, other)
       return
     }
-    const { start, moved, selecting } = press.current
+    const { start, moved, selecting, stroking } = press.current
     if (!moved && Math.hypot(at.x - start.x, at.y - start.y) < CLICK_SLOP) return
     press.current.moved = true
+    if (stroking) {
+      const from = moved ? null : toWorld(start)
+      if (from) options.onStroke(from, pressOf(event))
+      if (world) options.onStroke(world, pressOf(event))
+      return
+    }
     if (selecting) {
       const from = toWorld(start)
       if (from && world) setArea((a) => ({ from: a?.from ?? from, to: world }))
@@ -99,12 +108,17 @@ export function useGestures(options: Options) {
     const released = event.type === 'pointerup'
     const clicked = released && press.current?.moved === false && event.button === 0
     const boxed = released && press.current?.selecting === true && (press.current.moved || stretching.current)
+    const stroked = press.current?.stroking === true && press.current.moved
     const start = press.current?.start
     const how = pressOf(event)
     pointers.current.delete(event.pointerId)
     if (pointers.current.size > 0) return
     press.current = null
     setDragging(false)
+    if (stroked) {
+      options.onStrokeEnd(how, released)
+      return
+    }
     // Moving the drawing with the wheel button does not end a box that was started with a click.
     if (stretching.current && !boxed) return
     stretching.current = false

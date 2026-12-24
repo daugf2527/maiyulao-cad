@@ -57,3 +57,26 @@ test('a backslash that was typed is not a code', () => {
   assert.equal(plainText('one^Jtwo^Ithree 2^ 3'), 'one\ntwo three 2^3')
   assert.equal(plainText('a\\S1/2;'), null)
 })
+
+test('reads the dimension styles with their scale, and which one is in use', () => {
+  const { dimStyles, dimStyle } = read(
+    [0, 'SECTION'], [2, 'HEADER'], [9, '$DIMSTYLE'], [2, 'Plan 100'], [0, 'ENDSEC'],
+    [0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [105, '1F'], [2, 'Plan 100'], [40, '100.0'], [41, '2.5'], [140, '3.5'], [271, '     0'], [278, '    44'],
+    [0, 'DIMSTYLE'], [2, 'Annotative'], [40, '0.0'], [41, '2.5'], [140, '2.5'], [271, '2'], [0, 'ENDTAB'],
+  )
+  assert.equal(dimStyle, 'Plan 100')
+  assert.deepEqual(dimStyles, [{ name: 'Plan 100', height: 350, decimals: 0, comma: true }, { name: 'Annotative', height: 2.5, decimals: 2, comma: false }])
+})
+
+test('a damaged number of decimals stays within what can be written', () => {
+  const decimals = (value: string) => read([0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [2, 'A'], [140, '1'], [271, value], [0, 'ENDTAB']).dimStyles[0]?.decimals
+  assert.deepEqual(['-1', '3', '30000', 'x'].map(decimals), [0, 3, 8, 0])
+})
+
+test('the texts of a block belong to the block, without those that never change', () => {
+  const field = (handle: string, tag: string, value: string, flags = 0): [number, string][] =>
+    [...object('ATTRIB', handle, [100, 'AcDbText'], [1, value], [100, 'AcDbAttribute'], [2, tag], [70, `     ${flags}`])]
+  assert.deepEqual(entities(...object('INSERT', 'A', [62, '1'], [100, 'AcDbBlockReference'], [2, 'TITLE']), ...field('B', 'DATE', '2026'), ...field('C', 'LOGO', 'x', 2), ...field('D', 'NOTE', '', 8), [0, 'SEQEND'], [5, 'E']), {
+    A: { color: 1, fields: [{ tag: 'DATE', value: '2026' }, { tag: 'NOTE', value: '' }] },
+  })
+})

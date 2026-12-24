@@ -12,6 +12,7 @@ const REASONS: [pattern: RegExp, code: string][] = [
   [/locked (or missing )?layer/, 'EDIT_LOCKED'],
   [/protected extension dictionary|expected a static XY INSERT|source XDATA|vertex identifiers or variable widths/, 'EDIT_PROTECTED'],
   [/set requires a change/, 'EDIT_SAME'],
+  [/single-line attributes|constant attribute|attribute (tag|dictionary|reactor)/, 'EDIT_BLOCK_TEXT'],
   // CLI 12.0 only changes TEXT. The page sends no wrong characters, so the second one is about MTEXT too.
   [/value requires TEXT$|expected 1\.\.255 printable/, 'EDIT_OLD'],
   [/unsupported XY entity|value requires TEXT|dimension set accepts|placement requires LINE|expected XY LINE|expected LINE|degenerate curve segment/, 'EDIT_KIND'],

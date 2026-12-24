@@ -53,7 +53,8 @@ export function CommandLine({ name, prompt, options, typed, offers, cursor, ente
           {options.map((option) => (
             <button key={option.keys} type="button" className="control outlined px-2" onClick={() => onOption(option.keys)}>
               {option.name}
-              <span className="font-mono text-accent-ink">{option.keys}{option.isOffer && ` ${ENTER}`}</span>
+              {/* A pattern is typed as it is called, so its name is enough. */}
+              <span className="font-mono text-accent-ink empty:hidden">{option.keys !== option.name && option.keys}{option.isOffer && ` ${ENTER}`}</span>
             </button>
           ))}
           {typed && (

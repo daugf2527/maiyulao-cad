@@ -60,12 +60,7 @@ Most of this came with step 1. Each new command adds its own names and prompts.
 
 While a command runs, only its own answers work, so press Esc before typing another command. Short names of AutoCAD commands that are not here, such as `S` for Stretch, do not start a different command.
 
-Not here yet:
-
-- Trimming many lines at once by dragging over them
-- Width in polylines, and justify in text
-- Commands that the CLI does not have, such as Stretch and Explode
-- Commands that the CLI could already do, such as Hatch, Ellipse, Dimension and Leader
+More commands follow in step 6.
 
 ### 5. Properties
 
@@ -75,10 +70,123 @@ Not here yet:
 
 The card of the selected objects works like AutoCAD's Quick Properties. The layer menu at the top also shows and changes the layer of what is selected. As in AutoCAD, line weights are only visible when the drawing says so or after `LW`.
 
-Not here yet:
+New objects follow their layer, until you choose something else after `PR`.
 
-- A colour or line type for new objects. They follow the layer
-- Text inside blocks and tables
+### 6. More AutoCAD commands
+
+This comes before the AI, because the AI draws with the same commands.
+
+**6a. The CLI can already do these**
+
+- [x] Dimension: linear, aligned, radius, diameter and angular
+- [x] Hatch, with a solid fill or a pattern
+- [x] Ellipse
+- [x] Leader, with and without text
+- [x] Justify for new text
+- [x] A colour, line type and line weight for new objects
+- [x] Change the texts that belong to a block, such as those in a title block
+- [x] Trim and extend many lines at once by dragging over them
+
+| Command | Type | What to know |
+|---|---|---|
+| Dimension | `DIM`, `DLI`, `DAL`, `DRA`, `DDI`, `DAN` | `DIM` measures between two points. Its options do the other kinds |
+| Hatch | `H` | Click inside a closed area. The options change the pattern, scale and angle |
+| Ellipse | `EL` | |
+| Leader | `LE` | Press Enter after the last point to type the text |
+| New objects | `PR` with nothing selected | Also chooses the dimension style |
+| Texts of a block | Select the block, then `ED` or a double-click | |
+
+What does not work yet:
+
+- The edges of a hatch can be lines, polylines, arcs and circles, but not ellipses or splines.
+- A hatch lies on top of what is already there. The CLI cannot send it to the back yet. Asked for in [#509](https://github.com/daugf2527/maiyulao-cad/issues/509).
+- A hatch does not follow its outline when that changes. The CLI can link the two since 12.3.0 ([#505](https://github.com/daugf2527/maiyulao-cad/issues/505)), and the page can follow. It still refuses to move only some of the outlines, which is asked for in [#542](https://github.com/daugf2527/maiyulao-cad/issues/542).
+- The text of a dimension is as high as its style says. Many drawings only have a style with very small text, and the CLI cannot add one yet. The page says so. Asked for in [#508](https://github.com/daugf2527/maiyulao-cad/issues/508).
+- The page works out where the text of a dimension goes, because the CLI puts it on the line when the style has a scale. Reported in [#507](https://github.com/daugf2527/maiyulao-cad/issues/507).
+- The CLI counts the scale of a hatch pattern twice. The page makes up for it, so the lines are as far apart as they should be, but the file then says the square root of the scale. Reported in [#541](https://github.com/daugf2527/maiyulao-cad/issues/541).
+- A fill can have up to 4,096 points and 256 holes. The page says so when an area has more, or when finding it takes too long.
+- A block text with several lines, or in a dynamic block, cannot be changed.
+
+**6b. The CLI must learn these first**
+
+| Command | Asked for in |
+|---|---|
+| Stretch | [#495](https://github.com/daugf2527/maiyulao-cad/issues/495) |
+| Explode | [#496](https://github.com/daugf2527/maiyulao-cad/issues/496) |
+| Fillet and chamfer for polylines and arcs | [#488](https://github.com/daugf2527/maiyulao-cad/issues/488) |
+| Offset with sharp corners | [#489](https://github.com/daugf2527/maiyulao-cad/issues/489) |
+| Changes on layout sheets | [#494](https://github.com/daugf2527/maiyulao-cad/issues/494) |
+| Polylines with a width, and text inside tables | Not asked yet |
+
+### 7. AI assistant
+
+An AI answers with real numbers from the CLI, shows objects on the drawing, and draws changes live. People use an AI program that they already have and are signed in to. The page never asks for an API key and never stores one.
+
+**How it works**
+
+1. The helper offers tools over the Model Context Protocol (MCP): look at the open drawing, show objects, and draw.
+2. An AI program connects to it and decides which tool to use next. You can start that program yourself, such as Claude Code in a terminal. Later the page can also start it for you.
+3. The AI looks at the drawing through the CLI's own tool for AI, `maiyulao-cad mcp`. That tool can only open files in the folder of the open drawing.
+4. To change something, the AI hands its steps to the page, with the same commands that people use. A second cursor with the AI's name draws them live, inside a marked region. This is a draft, and the CLI makes it in a copy of the drawing. Your drawing only changes when you press Keep.
+
+**7a. Connect**
+
+- [ ] Claude Code and Codex connect to the open page with one command
+- [ ] Only programs on this computer that have the page's key can connect
+- [ ] Say before the first use that names, texts and numbers from the drawing go to the AI company
+- [ ] The AI answers questions about the open drawing, selects objects and zooms to them
+
+**7b. Draw live**
+
+- [ ] A cursor for the AI, with its name, that moves and draws each step as it comes
+- [ ] A region around the place where it draws. The view zooms to it, and lets go when you zoom or pan yourself
+- [ ] New shapes: lines, polylines, rectangles, circles, arcs and text
+- [ ] Changes to objects: move, copy, rotate, erase and the other commands
+- [ ] Stop at any time, then Keep or Undo. What is kept is one undo step
+- [ ] Zoom and pan while the AI draws. Your own changes wait until it is done or stopped
+
+**7c. A team of agents**
+
+One agent draws what the parts share, such as the outer walls. Then each agent draws its own region at the same time, each with its own cursor.
+
+- [ ] Show the regions on the drawing first, and start only after a yes, because every agent uses up part of your AI plan
+- [ ] Up to 4 agents
+- [ ] An agent can only change things inside its own region, and regions never overlap
+- [ ] Keep or Undo for each region. Each kept region is one undo step
+- [ ] A click on an agent zooms to its region
+
+**7d. Chat in the page**
+
+The page starts your AI program and shows the chat beside the drawing. It uses the same tools as 7a to 7c. A program is only listed after a test shows that its own tools for files and commands are off.
+
+| Program | How the helper talks to it |
+|---|---|
+| Claude Code | Its Agent SDK or command line. Read Anthropic's sign-in rules for other apps first |
+| Codex | Its own app server. Its ChatGPT sign-in is not allowed for a hosted or commercial service |
+| OpenCode, also with a DeepSeek key | Agent Client Protocol (ACP) |
+| DeepSeek Harness (`dsh`) | ACP. It is a developer preview, so it may still change |
+
+- [ ] Claude Code
+- [ ] Codex
+- [ ] ACP, with OpenCode and DeepSeek Harness
+
+**It must stay light**
+
+- Without an AI, no code for it is loaded and no AI program runs. What the page starts stops after 5 minutes without a message.
+- The drawing stays at 60 frames a second while the AI draws and while an answer comes in.
+- The AI's cursor moves without React, as yours does. New shapes that follow each other go to the CLI as one edit, because each edit of a large drawing takes 2 to 3 seconds.
+- The cursor never makes the AI slower. When steps wait, it moves faster.
+- The AI gets a short summary of the drawing and asks for more. It never gets the whole drawing.
+
+### 8. A folder for your work
+
+Now the helper keeps its copies in a temporary folder and deletes them when it stops. A saved drawing goes to the browser's downloads.
+
+- [ ] A folder for drawings and exports. The first choice is `Maiyulao CAD` in Documents, and you can choose another one
+- [ ] Save writes there, and never over the original without asking
+- [ ] Recent drawings on the start page
+- [ ] Unsaved work comes back after a crash
+- [ ] The copies for undo stay in the temporary folder, so Documents only has files that you want
 
 ## Where the tools are
 
@@ -96,26 +204,26 @@ These are left out because they have little use here: annotation scale, isometri
 
 ## Known limits
 
-These come from the CLI. They were measured with version 12.0.0 on the 15 drawings in `tests/fixtures/public_dwgs/`, in December 2026.
+Nearly all of these come from the CLI itself. Only the trouble with older files is partly in its library, `acadrust`. They were measured with version 12.0.0 on the 15 drawings in `tests/fixtures/public_dwgs/`, in December 2026.
 
 | Limit | Measured |
 |---|---|
-| Some files cannot be edited: those with external references, and some older versions | A new line was accepted in 12 of 15 drawings |
-| Some objects are protected, such as those linked to a dimension or a hatch | 129 of 209 objects could be moved, trying up to 25 in each drawing. Asked for in [#443](https://github.com/daugf2527/maiyulao-cad/issues/443) |
+| Some files cannot be edited: those with external references, and some older versions | A new line was accepted in 12 of 15 drawings. Asked for in [#449](https://github.com/daugf2527/maiyulao-cad/issues/449) |
+| Some objects are protected, such as those linked to a dimension or a hatch | 129 of 209 objects could be moved, trying up to 25 in each drawing. Asked for in [#443](https://github.com/daugf2527/maiyulao-cad/issues/443). A change of only the layer or colour is refused too: [#486](https://github.com/daugf2527/maiyulao-cad/issues/486) |
 | Erasing is refused in many drawings, because their drawing order points to the object | All 497 objects in `blocks_and_tables_-_metric.dwg` were refused, and the lines tried in `canteen.dwg`. Fixed in the CLI after 12.2.0 ([#440](https://github.com/daugf2527/maiyulao-cad/issues/440)) |
 | One edit changes up to 1,024 objects | The CLI's own limit. Raised after 12.2.0 ([#442](https://github.com/daugf2527/maiyulao-cad/issues/442)). The page can follow when that version is out |
 | A refusal names only one protected object | The helper tries smaller groups to find the rest. Asked for in [#441](https://github.com/daugf2527/maiyulao-cad/issues/441) |
-| Other changes are refused for the same reasons, and for objects with extra data from other programs | Rotate worked for 31 of 64 objects, mirror 25 of 64, offset 23 of 64 and break 21 of 55, in 8 drawings |
+| Other changes are refused for the same reasons, and for objects with extra data from other programs | Rotate worked for 31 of 64 objects, mirror 25 of 64, offset 23 of 64 and break 21 of 55, in 8 drawings. For mirror, extra data is the most common reason. Asked for in [#487](https://github.com/daugf2527/maiyulao-cad/issues/487) |
 | Text cannot be mirrored, and cannot be copied around a point | The CLI mirrors only lines, arcs, circles, polylines and plain blocks. Asked for in [#453](https://github.com/daugf2527/maiyulao-cad/issues/453) |
-| Fillet and chamfer only take two straight lines on one layer | Polylines and arcs are refused. A fillet with radius 0 also joins lines on different layers |
-| Offsetting a polyline outwards makes round corners | AutoCAD makes sharp ones |
-| Lines inside a block cannot cut other lines, and cannot be cut | They belong to the block |
-| The CLI gives a layer's colour only as one of AutoCAD's 255 numbers | A layer with its own RGB colour is white in the layer lists and in the preview. The finished object has the right colour |
+| Fillet and chamfer only take two straight lines on one layer | Polylines and arcs are refused. A fillet with radius 0 also joins lines on different layers. Asked for in [#488](https://github.com/daugf2527/maiyulao-cad/issues/488) |
+| Offsetting a polyline outwards makes round corners | AutoCAD makes sharp ones. Asked for in [#489](https://github.com/daugf2527/maiyulao-cad/issues/489) |
+| Lines inside a block cannot cut other lines, and cannot be cut | They belong to the block. Asked for in [#490](https://github.com/daugf2527/maiyulao-cad/issues/490), for cutting only |
+| The CLI gives a layer's colour only as one of AutoCAD's 255 numbers | A layer with its own RGB colour is white in the layer lists and in the preview. The finished object has the right colour. Asked for in [#491](https://github.com/daugf2527/maiyulao-cad/issues/491) |
 | A colour or line weight cannot go back to By layer | The CLI only takes a number for them. Undo does work, and a line type can go back. Asked for in [#450](https://github.com/daugf2527/maiyulao-cad/issues/450) |
-| Only line types that are already in the drawing can be chosen | The CLI does not load new ones |
+| Only line types that are already in the drawing can be chosen | The CLI does not load new ones. Asked for in [#492](https://github.com/daugf2527/maiyulao-cad/issues/492) |
 | Text with several lines needs CLI 12.2 | Version 12.0.0 only changes text of one line. It works in 12.2.0 |
-| Changing a text with several lines removes the fonts and colours inside it | The CLI writes plain text. The page says so first |
+| Changing a text with several lines removes the fonts and colours inside it | The CLI writes plain text. The page says so first. Asked for in [#493](https://github.com/daugf2527/maiyulao-cad/issues/493) |
 | The CLI does not tell an object's own colour, line type and line weight | The helper reads them from the DXF copy that the CLI writes. That took 1.2 seconds for `canteen.dwg`, and nothing waits for it. Asked for in [#452](https://github.com/daugf2527/maiyulao-cad/issues/452) |
 | Large drawings take longer | An edit and redraw took about 0.1 seconds for a 57 KB file, and 2 to 3 seconds for a 2.5 MB file |
 
-Only objects in Model can be edited. Layout sheets are for viewing.
+Only objects in Model can be edited. Layout sheets are for viewing. Asked for in [#494](https://github.com/daugf2527/maiyulao-cad/issues/494).

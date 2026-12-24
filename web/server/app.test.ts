@@ -98,6 +98,6 @@ test('lists have a limit', async () => {
   const polyline = { type: 'polyline', points, bulges: points.map(() => 0), closed: false }
   assert.equal(await edit({ op: 'add', layer: '0', shapes: [polyline] }), 'BAD_EDIT')
   assert.equal(await edit({ op: 'delete' }, Array.from({ length: MAX_TARGETS + 1 }, () => line)), 'EDIT_TOO_MANY')
-  const against = Array.from({ length: MAX_TARGETS + 1 }, () => '1F')
-  assert.equal(await edit({ op: 'trim', against, pick: [0, 0] }, [line]), 'BAD_EDIT')
+  const cuts = Array.from({ length: MAX_TARGETS + 1 }, () => ({ op: 'delete', handle_hex: '1F' }))
+  assert.equal(await edit({ op: 'cuts', cuts }, [line]), 'EDIT_TOO_MANY')
 })

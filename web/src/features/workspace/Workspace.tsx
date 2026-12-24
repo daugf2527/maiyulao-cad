@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import type { Box, Entity, ExportKind, Settings } from '../../../shared/types'
+import { SlidersHorizontalIcon } from 'lucide-react'
+import type { Box, Entity, ExportKind, HatchPattern, Settings } from '../../../shared/types'
 import type { Messages } from '../../i18n/en'
 import { useI18n } from '../../i18n/useI18n'
 import { api, errorText } from '../../lib/api'
 import { boxAround, boxSize } from '../../../shared/box'
-import type { CommandId } from '../../lib/commands'
+import { shortName, type CommandId } from '../../lib/commands'
 import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import { snapOf } from '../../lib/shapes'
-import type { Doc, Notify, Side, Tab, Theme } from '../../lib/types'
+import type { AddTool, Doc, Notify, Side, Tab, Theme, Units } from '../../lib/types'
+import { IconButton } from '../../ui/Buttons'
 import { Segments } from '../../ui/Segments'
 import { Problem, Working } from '../../ui/Status'
 import { CheckPanel } from '../check/CheckPanel'
@@ -28,9 +31,12 @@ import { InfoPanel } from '../info/InfoPanel'
 import { LayerMenu } from '../layers/LayerMenu'
 import { LayersPanel } from '../layers/LayersPanel'
 import { useCurrentLayer } from '../layers/useCurrentLayer'
+import { BlockTexts } from '../properties/BlockTexts'
 import { BY_LAYER, shared, type Look } from '../properties/look'
+import { NewLookCard } from '../properties/NewLookCard'
 import { PropertyRows } from '../properties/PropertyRows'
 import { TextField } from '../properties/TextField'
+import { useNewLook } from '../properties/useNewLook'
 import { SearchBox } from '../search/SearchBox'
 import { ShortcutsDialog } from '../shortcuts/ShortcutsDialog'
 import { TakeoffPanel } from '../takeoff/TakeoffPanel'
@@ -68,14 +74,18 @@ type Props = {
 }
 
 const NONE: Entity[] = []
+/** Text this many times smaller than the other text in a drawing is hard to see. */
+const MUCH_SMALLER = 4
+/** The CLI takes such a drawing for one in inches when it scales a pattern (`pattern` in properties.rs). */
+const inInches = (units?: Units) => units?.name === 'inches' || units?.name === 'feet'
 const isWide = () => window.matchMedia('(min-width: 1024px)').matches
 
 /** Without the last digits, which are only rounding. */
 const numberText = (value: number) => `${Number(value.toPrecision(10))}`
-/** Some prompts mention the sizes in use, such as the radius. */
-function promptText({ prompts }: Messages, id: Exclude<keyof Messages['prompts'], 'objects'>, values: number[]): string {
+/** Some prompts mention what is in use, such as the radius or the pattern. */
+function promptText({ prompts, options }: Messages, id: Exclude<keyof Messages['prompts'], 'objects'>, values: (number | HatchPattern)[]): string {
   const prompt = prompts[id]
-  const [first = '', second = ''] = values.map(numberText)
+  const [first = '', second = ''] = values.map((value) => (typeof value === 'number' ? numberText(value) : options[value]))
   return typeof prompt === 'string' ? prompt : prompt(first, second)
 }
 
@@ -90,6 +100,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const [layersOpen, setLayersOpen] = useState(isWide)
   const [helpOpen, setHelpOpen] = useState(false)
   const [panelOpen, setPanelOpen] = useState(isWide)
+  /** The card for new objects. */
+  const [newOpen, setNewOpen] = useState(false)
 
   const shownSide = tab === 'compare' && before ? side : 'after'
   const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before' })
@@ -113,6 +125,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const properties = useProperties({
     docId: sheet.detailsId, ready: sheet.snap.data !== undefined, selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
   })
+  const newLook = useNewLook({ layer: layer.name, dimStyles: properties.dimStyles, dimStyle: properties.dimStyle })
   const aids = useAids(properties.showWeights)
   const cardRef = useRef<HTMLDivElement>(null)
   /** The objects of the last change, for Previous at “Select objects”. */
@@ -123,6 +136,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     if (why) notify(why, { bad: true })
     return why === null
   }
+  const textHeight = usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0)
   const command = useCommand({
     selection,
     finder,
@@ -134,8 +148,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       if (edit.action.op !== 'copy') clearSelection()
     },
     onProblem: (problem) => notify(t.errors[problem], { bad: true }),
-    onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, shapes } }, NONE),
-    textHeight: usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0),
+    onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, ...newLook.own, shapes } }, NONE),
+    textHeight,
+    dimStyle: newLook.dimStyle,
+    patternUnit: inInches(sheet.units) ? 25.4 : 1,
     onClear: clearSelection,
     onZoom: (to) => {
       viewer.current?.dropArea()
@@ -151,7 +167,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       if (!found) notify(t.edit.noPrevious)
     },
   })
-  const needsLines = command.mode === 'pick' || (command.mode === 'point' && aids.on.has('snap'))
+  const needsLines = command.mode === 'pick' || (command.mode === 'point' && (command.inside || aids.on.has('snap')))
   const fresh = useMemo(() => {
     const drawing = editing.pending.flatMap(({ edit: { action } }) => (action.op === 'add' && !added.includes(action) ? [action] : []))
     return snapOf([...added, ...drawing, { layer: layer.name, shapes: command.shapes }])
@@ -204,7 +220,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     if (targets.length === 0) return
     if (settings.layer !== undefined) showLayer(settings.layer)
     lastChosen.current = targets.map((entity) => entity.handle_hex)
-    if (settings.value !== undefined) rewritten.current = lastChosen.current
+    if (settings.value !== undefined || settings.attributes) rewritten.current = lastChosen.current
     sheet.setLayout(layout)
     editing.change({ action: { op: 'set', ...settings }, targets }, NONE)
   }
@@ -212,13 +228,22 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     typeof look.color === 'string'
       ? softenColor(look.color, theme)
       : look.color ? aciColor(look.color === BY_LAYER.color ? layer.colorOf(look.layer) : look.color, theme) : 'var(--muted)'
-  /** Puts the keyboard in the card of the selected objects. */
-  const goToCard = (part: string, hint: string) => {
+  const newColor = colorOf(newLook.look)
+  /** Puts the keyboard in the card. Returns false when that part is not there. */
+  const goToCard = (part: string) => {
     const target = cardRef.current?.querySelector<HTMLElement>(part)
-    if (target) target.focus()
-    else if (canEdit()) notify(hint)
+    target?.focus()
+    return target != null
   }
-  const editText = () => goToCard('textarea', t.edit.selectText)
+  const editText = () => {
+    if (canEdit() && !goToCard('textarea')) notify(t.edit.selectText)
+  }
+  const openProperties = () => {
+    if (!canEdit()) return
+    // The card must be on the page before it can take the keyboard.
+    if (selection.length === 0) flushSync(() => setNewOpen(true))
+    goToCard('[aria-haspopup]')
+  }
 
   const travel = (go: () => void) => {
     command.stop()
@@ -232,13 +257,28 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     if (ready) sheet.setLayout(layout)
     command.start(tool)
   }
+  const startSize = (tool: AddTool) => () => {
+    start(tool)()
+    const { name, height } = newLook.dimStyle
+    // Many drawings only have a style for paper size, and the CLI cannot make a new one yet.
+    if (editable && height * MUCH_SMALLER < textHeight) notify(t.edit.smallSize(name, numberText(height)))
+  }
   const commands: Record<CommandId, () => void> = {
     line: start('line'),
     polyline: start('polyline'),
     rectangle: start('rectangle'),
     circle: start('circle'),
     arc: start('arc'),
+    ellipse: start('ellipse'),
+    hatch: start('hatch'),
     text: start('text'),
+    dimension: startSize('dimension'),
+    dimLinear: startSize('dimLinear'),
+    dimAligned: startSize('dimAligned'),
+    dimRadius: startSize('dimRadius'),
+    dimDiameter: startSize('dimDiameter'),
+    dimAngular: startSize('dimAngular'),
+    leader: start('leader'),
     move: start('move'),
     copy: start('copy'),
     rotate: start('rotate'),
@@ -266,7 +306,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     gridSnap: () => aids.toggle('gridSnap'),
     ortho: () => aids.toggle('ortho'),
     lineWeights: () => aids.toggle('lineWeights'),
-    properties: () => goToCard('[aria-haspopup]', t.edit.selectFirst),
+    properties: openProperties,
     textEdit: editText,
     help: () => setHelpOpen(true),
   }
@@ -279,7 +319,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     onCancel: () => {
       // Like AutoCAD, Escape first puts away what is half done, and only then the selection.
       if (viewer.current?.dropArea()) return
-      if (command.tool === 'select') setFocus(null)
+      if (command.tool === 'select') {
+        setFocus(null)
+        setNewOpen(false)
+      }
       notes.close()
       command.stop()
     },
@@ -321,17 +364,15 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     />
   )
 
+  const setLayer = (name: string) => {
+    layer.setName(name)
+    showLayer(name)
+  }
+  const choices = {
+    layers: layer.choices.map(({ name }) => name), lineTypes: properties.lineTypes, theme, paint, paintLook: colorOf,
+  }
   const rows = editable && selection.length > 0 && (
-    <PropertyRows
-      looks={properties.looks}
-      loading={properties.loading}
-      layers={layer.choices.map(({ name }) => name)}
-      lineTypes={properties.lineTypes}
-      theme={theme}
-      paint={paint}
-      paintLook={colorOf}
-      onSet={change}
-    />
+    <PropertyRows {...choices} looks={properties.looks} loading={properties.loading} onSet={change} />
   )
 
   return (
@@ -390,20 +431,25 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <ToolStrip tool={command.tool} editable={editable} onSelect={select} onRun={line.run}>
               {editable && (
-                // As in AutoCAD, it shows and changes the layer of the selected objects when there are any.
-                <LayerMenu
-                  label={selection.length > 0 ? t.layers.ofSelection : t.layers.current(layer.name)}
-                  value={selection.length > 0 ? shared(properties.looks, 'layer') : layer.name}
-                  choices={layer.choices.map(({ name }) => name)}
-                  paint={paint}
-                  onChange={(name) => {
-                    if (selection.length > 0) change({ layer: name })
-                    else {
-                      layer.setName(name)
-                      showLayer(name)
-                    }
-                  }}
-                />
+                <div className="flex items-center gap-1">
+                  <IconButton
+                    label={selection.length > 0 ? t.commands.properties : t.properties.forNew}
+                    typed={shortName('properties')}
+                    aria-pressed={newOpen && selection.length === 0}
+                    onClick={() => (newOpen && selection.length === 0 ? setNewOpen(false) : line.run('properties'))}
+                  >
+                    {/* Orange while new objects do not simply follow their layer, so nobody is surprised by it. */}
+                    <SlidersHorizontalIcon className={`size-3.5 ${Object.keys(newLook.own).length > 0 ? 'text-accent-ink' : ''}`} />
+                  </IconButton>
+                  {/* As in AutoCAD, it shows and changes the layer of the selected objects when there are any. */}
+                  <LayerMenu
+                    label={selection.length > 0 ? t.layers.ofSelection : t.layers.current(layer.name)}
+                    value={selection.length > 0 ? shared(properties.looks, 'layer') : layer.name}
+                    choices={choices.layers}
+                    paint={paint}
+                    onChange={(name) => (selection.length > 0 ? change({ layer: name }) : setLayer(name))}
+                  />
+                </div>
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
@@ -424,8 +470,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   selection={selection}
                   leaving={command.lifting}
                   pending={editing.pending}
-                  paint={paint}
-                  writing={command.writing && { ...command.writing, color: paint(layer.name) }}
+                  paint={({ layer: on, color = BY_LAYER.color }) => colorOf({ ...newLook.look, layer: on, color })}
+                  dimStyles={properties.dimStyles}
+                  writing={command.writing && { ...command.writing, color: newColor }}
                   points={{
                     from: command.from,
                     to: command.to,
@@ -438,16 +485,18 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                     drawn: command.drawn
                       ? {
                           preview: command.drawn,
-                          color: paint(layer.name),
-                          ruler: command.tool === 'circle' || command.tool === 'arc' || command.tool === 'text',
+                          color: newColor,
+                          ruler: command.ruler,
                           boxed: command.tool === 'rectangle',
                         }
                       : undefined,
+                    inside: command.inside,
                     onPoint: command.point,
                   }}
                   picks={{
                     finder,
                     preview: command.changedBy,
+                    fence: command.fence,
                     onPick: command.pick,
                     onMiss: (why) => notify(why === 'changing' ? t.edit.stillChanging : t.edit.noLine),
                   }}
@@ -455,7 +504,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onPickPoint={picking.pickPoint}
                   onPickArea={picking.pickArea}
                   onZoomArea={command.zoomTo}
-                  onDoubleClick={() => properties.text && editText()}
+                  onDoubleClick={() => (properties.text || properties.fields.length > 0) && editText()}
                   onZoom={setZoom}
                   onRightClick={command.tool === 'select' ? undefined : command.enter}
                 />
@@ -486,19 +535,32 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   <p role="status" className="floating rounded-md px-2.5 py-1.5 text-xs text-muted">
                     {sheet.snap.isError ? t.viewer.noLines : t.viewer.gettingLines}
                   </p>
+                ) : focus?.kind === 'entities' ? (
+                  focus.entities.length === 1 ? (
+                    <EntityCard
+                      entity={focus.entities[0]!}
+                      text={
+                        properties.text ? <TextField key={properties.text.handle} {...properties.text} onChange={(value) => change({ value })} />
+                        : properties.fields.length > 0 && (
+                          <BlockTexts key={focus.entities[0]!.handle_hex} fields={properties.fields} onChange={(tag, value) => change({ attributes: { [tag]: value } })} />
+                        )
+                      }
+                      rows={rows}
+                      units={focus.units}
+                      onClose={clearSelection}
+                    />
+                  ) : (
+                    <GroupCard entities={focus.entities} rows={rows} units={focus.units} onClose={clearSelection} />
+                  )
                 ) : (
-                  focus?.kind === 'entities' && (
-                    focus.entities.length === 1 ? (
-                      <EntityCard
-                        entity={focus.entities[0]!}
-                        text={properties.text && <TextField key={properties.text.handle} {...properties.text} onChange={(value) => change({ value })} />}
-                        rows={rows}
-                        units={focus.units}
-                        onClose={clearSelection}
-                      />
-                    ) : (
-                      <GroupCard entities={focus.entities} rows={rows} units={focus.units} onClose={clearSelection} />
-                    )
+                  newOpen && editable && (
+                    <NewLookCard
+                      {...choices}
+                      look={newLook}
+                      dimStyles={properties.dimStyles}
+                      onSet={(settings) => (settings.layer === undefined ? newLook.set(settings) : setLayer(settings.layer))}
+                      onClose={() => setNewOpen(false)}
+                    />
                   )
                 )}
               </div>

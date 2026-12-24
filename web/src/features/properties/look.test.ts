@@ -37,3 +37,12 @@ test('an object that already has the value is left out of the change', () => {
   assert.equal(differs(byLayer, { layer: 'Walls', color: 1 }), true)
   assert.equal(differs({ ...byLayer, weight: null }, { lineweight: 25 }), true)
 })
+
+test('each text of a block changes on its own', () => {
+  const set = settingsOf([
+    { handles: ['A'], settings: { attributes: { DATE: '1 May', SCALE: '1:50' } } },
+    { handles: ['A'], settings: { attributes: { DATE: '2 May' } } },
+    { handles: ['A'], settings: { color: 1 } },
+  ])
+  assert.deepEqual(set.get('A'), { attributes: { DATE: '2 May', SCALE: '1:50' }, color: 1 })
+})

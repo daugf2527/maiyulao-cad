@@ -13,7 +13,12 @@ export type Look = { layer: string; color: number | string | null; lineType: str
 export function settingsOf(steps: SetStep[]): Map<string, Settings> {
   const all = new Map<string, Settings>()
   for (const { handles, settings } of steps) {
-    for (const handle of handles) all.set(handle, { ...all.get(handle), ...settings })
+    for (const handle of handles) {
+      const before = all.get(handle)
+      // Each text of a block changes on its own.
+      const attributes = settings.attributes && { ...before?.attributes, ...settings.attributes }
+      all.set(handle, { ...before, ...settings, ...(attributes && { attributes }) })
+    }
   }
   return all
 }

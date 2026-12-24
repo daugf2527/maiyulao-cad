@@ -1,26 +1,65 @@
-import type { Point, Shape } from '../../../../shared/types'
-import { edgesOf } from '../../../lib/shapes'
+import type { DimStyle, Point, Shape, Vec } from '../../../../shared/types'
+import { dimensionText } from '../../../lib/dimensions'
+import { edgesOf, ringOf } from '../../../lib/shapes'
 import { edgePath } from './edgePath'
-import { fontSize } from './textSize'
+import { fontSize, placeOf } from './textSize'
 
 type Place = (p: Point) => Point
-type Props = { shapes: Shape[]; color: string; place: Place }
+type Props = {
+  shapes: Shape[]
+  color: string
+  place: Place
+  /** How the drawing writes its sizes. */
+  dimStyles: DimStyle[]
+}
 
-/** Shapes that the picture does not have yet, in the colour of their layer. The CLI's own picture replaces them. */
-export const NewShapes = ({ shapes, color, place }: Props) => (
+const ANCHORS = { 0: 'start', 0.5: 'middle', 1: 'end' } as const
+
+/** Shapes that the picture does not have yet, in their own colour. The CLI's own picture replaces them. */
+export const NewShapes = ({ shapes, color, place, dimStyles }: Props) => (
   <g stroke={color} strokeWidth={1.5} fill="none" strokeLinecap="round" data-new-shapes={shapes.length}>
-    {shapes.map((shape, i) =>
-      shape.type === 'text' ? <NewText key={i} text={shape} color={color} place={place} /> : <path key={i} d={edgePath(edgesOf(shape), place)} />,
-    )}
+    {shapes.map((shape, i) => {
+      if (shape.type === 'text') return <NewText key={i} text={shape} color={color} place={place} />
+      if (shape.type === 'hatch') return <Fill key={i} fill={shape} color={color} place={place} />
+      const style = shape.type === 'dimension' ? dimStyles.find(({ name }) => name === shape.style) : undefined
+      return (
+        <g key={i}>
+          <path d={edgePath(edgesOf(shape), place)} />
+          {shape.type === 'dimension' && style && <NewText text={sizeText(shape, style)} color={color} place={place} />}
+          {shape.type === 'leader' && <circle cx={place(pointOf(shape.points[0]!)).x} cy={place(pointOf(shape.points[0]!)).y} r={3} fill={color} stroke="none" />}
+        </g>
+      )
+    })}
   </g>
 )
 
-function NewText({ text, color, place }: { text: Extract<Shape, { type: 'text' }>; color: string; place: Place }) {
-  const [x, y] = text.at
-  const at = place({ x, y })
+const pointOf = ([x, y]: Vec): Point => ({ x, y })
+type TextShape = Extract<Shape, { type: 'text' }>
+
+function sizeText(size: Extract<Shape, { type: 'dimension' }>, style: DimStyle): TextShape {
+  const { value, turn } = dimensionText(size, style)
+  return { type: 'text', at: size.text_middle_point, value, height: style.height, rotation_deg: turn, justify: 'MC' }
+}
+
+function NewText({ text, color, place }: { text: TextShape; color: string; place: Place }) {
+  const at = place(pointOf(text.at))
+  const { across, down } = placeOf(text.justify)
   return (
-    <text transform={`translate(${at.x} ${at.y}) rotate(${-text.rotation_deg})`} fontSize={fontSize(text.height, place)} fill={color} stroke="none">
+    <text
+      transform={`translate(${at.x} ${at.y}) rotate(${-text.rotation_deg})`}
+      y={place({ x: 0, y: 0 }).y - place({ x: 0, y: text.height * down }).y}
+      textAnchor={ANCHORS[across as keyof typeof ANCHORS]}
+      fontSize={fontSize(text.height, place)}
+      fill={color}
+      stroke="none"
+    >
       {text.value}
     </text>
   )
+}
+
+/** The area of a fill. Its pattern comes with the CLI's picture. */
+function Fill({ fill, color, place }: { fill: Extract<Shape, { type: 'hatch' }>; color: string; place: Place }) {
+  const rings = [ringOf(fill.points, fill.bulges, true), ...fill.holes.map((points, i) => ringOf(points, fill.hole_bulges[i]!, true))]
+  return <path d={rings.map((ring) => `${edgePath(ring, place)}Z`).join('')} fill={color} fillOpacity={fill.pattern === 'SOLID' ? 0.6 : 0.2} fillRule="evenodd" />
 }

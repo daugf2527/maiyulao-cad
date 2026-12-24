@@ -14,7 +14,20 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
   return [
     {
       title: words.draw,
-      items: [command('line'), command('polyline'), command('rectangle'), command('circle'), command('arc'), command('text')],
+      items: [command('line'), command('polyline'), command('rectangle'), command('circle'), command('arc'), command('ellipse'), command('hatch')],
+    },
+    {
+      title: words.annotate,
+      items: [
+        command('text'),
+        command('dimension'),
+        command('dimLinear'),
+        command('dimAligned'),
+        command('dimRadius'),
+        command('dimDiameter'),
+        command('dimAngular'),
+        command('leader'),
+      ],
     },
     {
       title: words.modify,

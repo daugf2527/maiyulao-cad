@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { HATCH_PATTERNS } from '../../shared/types.ts'
 import { formatFor } from '../lib/format.ts'
 import { en } from './en.ts'
 import { LANGUAGES, pickLanguage } from './languages.ts'
@@ -22,7 +23,7 @@ test('every language has text for every message', () => {
 })
 
 test('no English was left behind in the Chinese text', () => {
-  const sameInBoth = new Set(['export.pdf', 'export.svg', 'tools.withKeys'])
+  const sameInBoth = new Set(['export.pdf', 'export.svg', 'tools.withKeys', ...HATCH_PATTERNS.filter((name) => name.startsWith('ANSI')).map((name) => `options.${name}`)])
   const left = texts(zhCN).filter(([path, text]) => !sameInBoth.has(path) && !/\p{Script=Han}/u.test(text))
   assert.deepEqual(left, [])
 })

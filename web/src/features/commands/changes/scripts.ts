@@ -2,58 +2,24 @@ import { boxOfAll } from '../../../../shared/box.ts'
 import { MAX_CELLS, type ChangeAction, type Point, type Vec } from '../../../../shared/types.ts'
 import { toPoint, toVec } from '../../../lib/edges.ts'
 import { angle, distance } from '../../../lib/points.ts'
-import type { ChangeTool, Edit } from '../../../lib/types.ts'
+import type { Edit, ScriptTool } from '../../../lib/types.ts'
 import type { Option } from '../options.ts'
+import { dimension, radial, angular, straight } from '../objects/dimension.ts'
+import { ellipse } from '../objects/ellipse.ts'
+import { hatch } from '../objects/hatch.ts'
+import { leader } from '../objects/leader.ts'
+import { askNumber, askOption, askPick, askPoint, askSize, isAny, isPositive, offering, optionOf, wrongKind, type Asking } from './ask.ts'
 import { corner } from './corner.ts'
 import { breakUp, extend, trim } from './cutting.ts'
 import type { Outcome } from './ending.ts'
 import { join } from './join.ts'
 import { offset } from './offset.ts'
-import { FIRST_SETTINGS, type Answer, type Context, type Ending, type Picked, type Question, type Script, type Settings } from './script.ts'
+import { FIRST_SETTINGS, type Context, type Ending, type Picked, type Question, type Script, type Settings } from './script.ts'
 
-type Asking<T> = Generator<Question, T, Answer>
-
-const isPositive = (value: number) => value > 0
 const isSize = (value: number) => value >= 0
-const isAny = () => true
 const isCount = (value: number) => Number.isInteger(value) && value >= 1 && value <= MAX_CELLS
-const optionOf = (id: Option): Answer => ({ kind: 'option', id })
-/** Enter takes this value. */
-const offering = (value: number): Pick<Question, 'offer'> => ({ offer: { kind: 'number', value } })
 const minus = (a: Point, b: Point): Vec => [a.x - b.x, a.y - b.y]
 const make = (action: ChangeAction): { edit: Edit } => ({ edit: { action } })
-
-/** `fits` in script.ts lets only the kinds through that a question asks for. */
-const wrongKind = (answer: Answer) => new TypeError(`This question does not take a ${answer.kind}.`)
-
-function* askPoint(question: Question): Asking<Point> {
-  const answer = yield { ...question, click: 'point' }
-  if (answer.kind !== 'point') throw wrongKind(answer)
-  return answer.at
-}
-function* askPick(question: Question): Asking<Picked> {
-  const answer = yield { ...question, click: 'pick' }
-  if (answer.kind !== 'pick') throw wrongKind(answer)
-  return answer.pick
-}
-function* askNumber(question: Question): Asking<number> {
-  const answer = yield question
-  if (answer.kind !== 'number') throw wrongKind(answer)
-  return answer.value
-}
-function* askOption(question: Question): Asking<Option> {
-  const answer = yield question
-  if (answer.kind !== 'option') throw wrongKind(answer)
-  return answer.id
-}
-/** A size that is typed or shown on the drawing: with one point, counted from `from`, or else with two. */
-function* askSize(question: Question, read: (from: Point, to: Point) => number): Asking<number | Option> {
-  const answer = yield { number: isPositive, ...question, click: 'point' }
-  if (answer.kind === 'number') return answer.value
-  if (answer.kind === 'option') return answer.id
-  if (answer.kind !== 'point') throw wrongKind(answer)
-  return read(question.from ?? answer.at, question.from ? answer.at : yield* askPoint({ prompt: 'second', from: answer.at }))
-}
 
 /** Any point of the chosen objects that is not the centre itself. A copy is placed by it. */
 function handleOf({ selection }: Context, center: Vec): Vec {
@@ -236,8 +202,8 @@ const rounding = (kind: 'fillet' | 'chamfer'): Script =>
 const atOnce = (change: (context: Context) => Outcome): Script =>
   (context) => ({ next: () => ({ done: true, value: change(context) }) })
 
-/** Every command that changes objects, as the questions it asks. The order is AutoCAD's. */
-export const SCRIPTS: Record<ChangeTool, Script> = {
+/** Every command that changes objects, or adds one that `draft.ts` does not draw, as the questions it asks. The order is AutoCAD's. */
+export const SCRIPTS: Record<ScriptTool, Script> = {
   move,
   copy,
   rotate: around('rotate'),
@@ -252,6 +218,18 @@ export const SCRIPTS: Record<ChangeTool, Script> = {
   break: breakScript,
   fillet: rounding('fillet'),
   chamfer: rounding('chamfer'),
+  ellipse,
+  hatch,
+  leader,
+  dimension,
+  dimLinear: (context) => straight('linear', context),
+  dimAligned: (context) => straight('aligned', context),
+  dimRadius: (context) => radial('radius', context),
+  dimDiameter: (context) => radial('diameter', context),
+  dimAngular: angular,
 }
 /** These work on the objects that are chosen first. The others ask for one object after another. */
-export const NEEDS_SELECTION: ReadonlySet<ChangeTool> = new Set(['move', 'copy', 'rotate', 'scale', 'mirror', 'array', 'erase', 'join'])
+export const NEEDS_SELECTION: ReadonlySet<ScriptTool> = new Set(['move', 'copy', 'rotate', 'scale', 'mirror', 'array', 'erase', 'join'])
+const CHANGES_ONE: ReadonlySet<ScriptTool> = new Set(['offset', 'trim', 'extend', 'break', 'fillet', 'chamfer'])
+/** These add something new, and leave everything else as it is. */
+export const isAdding = (tool: ScriptTool) => !NEEDS_SELECTION.has(tool) && !CHANGES_ONE.has(tool)
