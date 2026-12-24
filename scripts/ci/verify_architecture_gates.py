@@ -1322,7 +1322,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/domains/mcad.rs", "extract_pmi_from_scene_with_harvester"): 710,
     ("rust/cadpeek_rs/src/domains/mod.rs", "compute_audit_domain_payload"): 445,
     ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
-    ("rust/cadpeek_rs/src/domains/project_lexicon.rs", "extract_schedule_definitions"): 178,
     ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_tarch_entities"): 157,
