@@ -285,11 +285,6 @@ fn bridge_binary_acis_to_sat(ent: &EntityType, sat_doc: &acadrust::SatDocument) 
             c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
             Some(EntityType::Solid3D(c))
         }
-        EntityType::Region(r) if r.acis_data.is_binary => {
-            let mut c = r.clone();
-            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
-            Some(EntityType::Region(c))
-        }
         EntityType::Surface(s) if s.acis_data.is_binary => {
             let mut c = s.as_ref().clone();
             c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
@@ -394,6 +389,9 @@ pub fn expand_checked(
                     ent.explode()
                 }
             }
+            (_, EntityType::Region(region)) => {
+                sat.as_ref().map(|sat| region::unplaced_curves(region, sat)).unwrap_or_default()
+            }
             _ => ent.explode(),
         };
         if top.is_empty() {
@@ -464,6 +462,7 @@ pub fn expand_checked(
     res.unwrap_or_default()
 }
 
+mod region;
 mod shared;
 mod surface_cache;
 pub use shared::{expand_shared, with_shared_expansions, Expansion};
