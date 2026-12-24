@@ -79,14 +79,14 @@ pub struct TchLegacyCoord {
     pub justify: u8,
 }
 
-fn read_object_scale(raw: &[u8], payload_start: i64) -> Option<f64> {
+pub(crate) fn read_object_scale(raw: &[u8], payload_start: i64) -> Option<f64> {
     let (scale, _) =
         TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
             .read_bit_double_strict()?;
     (scale.is_finite() && scale > 0.0 && scale <= MAX_OBJECT_SCALE).then_some(scale)
 }
 
-fn read_raw_2d(r: &mut TchBitReader<'_>, max_abs: f64) -> Option<[f64; 2]> {
+pub(crate) fn read_raw_2d(r: &mut TchBitReader<'_>, max_abs: f64) -> Option<[f64; 2]> {
     let x = r.read_raw_double()?;
     let y = r.read_raw_double()?;
     if !x.is_finite() || !y.is_finite() || x.abs() > max_abs || y.abs() > max_abs {
@@ -95,7 +95,7 @@ fn read_raw_2d(r: &mut TchBitReader<'_>, max_abs: f64) -> Option<[f64; 2]> {
     Some([x, y])
 }
 
-fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
+pub(crate) fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
     let len = r.read_bit_short()?;
     if len == 0 {
         return Some(None);
@@ -117,11 +117,15 @@ fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> 
     Some((!clean.is_empty()).then(|| clean.to_string()))
 }
 
-fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntity {
+pub(crate) fn empty_tarch_entity(
+    dxf_name: &str,
+    kind: TarchEntityKind,
+    decoded_from: &'static str,
+) -> TarchDecodedEntity {
     TarchDecodedEntity {
         handle: String::new(),
         dxf_class: dxf_name.to_string(),
-        kind: TarchEntityKind::Symbol,
+        kind,
         layer: String::new(),
         has_proxy_graphics: false,
         decoded_from,
@@ -147,6 +151,10 @@ fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntit
         detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
+}
+
+fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntity {
+    empty_tarch_entity(dxf_name, TarchEntityKind::Symbol, decoded_from)
 }
 
 /// Decode a legacy `TCH_RUPTURE` breakline segment (`tag ∈ {0x02, 0x03, 0x05, 0x06}`).
