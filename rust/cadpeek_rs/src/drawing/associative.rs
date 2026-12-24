@@ -165,13 +165,14 @@ pub(super) fn local_associative_hatch_boundaries(
             }
             let be = doc.get_entity(bh)?;
             let bc = be.common();
+            let joint = super::dim_links::joint::link(doc, bh).filter(|l| l.hatch == hatch_id);
             if bc.owner_handle != model
                 || doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked())
-                || bc.xdictionary_handle.is_some()
                 || !bc.reactors.contains(&hatch_id)
-                || !is_planar_xy_boundary_entity(be)
+                || joint.is_none() && (bc.xdictionary_handle.is_some() || !is_planar_xy_boundary_entity(be))
                 || bc.reactors.iter().any(|&r| {
                     !is_reciprocal_group(doc, r, bh)
+                        && !joint.is_some_and(|link| link.id == r)
                         && !matches!(doc.get_entity(r), Some(EntityType::Hatch(_)))
                 })
             {
@@ -268,7 +269,8 @@ impl AssociativeHatchIndex {
                     return Ok(());
                 }
                 if kind == "parameter"
-                    || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+                    || (matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+                        && !super::dim_links::joint::link(doc, target).is_some_and(|link| link.id == owner))
                     || (kind == "HATCH boundary"
                         && matches!(doc.get_entity(target), Some(EntityType::Hatch(_))))
                 {
@@ -397,6 +399,9 @@ pub(super) fn reconcile_and_propagate(
         if boundaries.iter().any(|h| !batch.modified.contains(h))
             && boundaries.iter().any(|h| batch.modified.contains(h))
         {
+            if boundaries.iter().any(|&h| matches!(original.get_entity(h), Some(EntityType::Dimension(_)))) {
+                return Err(crate::CadError::invalid_args("DIMENSION text island requires a whole HATCH move"));
+            }
             let paths = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
                 .map_err(|err| match err {
                     crate::CadError::InvalidArgs(why) => crate::CadError::invalid_args(format!(

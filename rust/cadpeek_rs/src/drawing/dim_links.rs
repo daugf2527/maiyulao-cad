@@ -2,6 +2,7 @@
 //! edges solved here are exemptions from the incoming-reference guard.
 mod display;
 mod ink;
+pub(super) mod joint;
 use super::{associative::Similarity, batch::Batch, dimensions::label_association, snap};
 use crate::{writeback::near, CadError};
 use acadrust::{
@@ -16,6 +17,10 @@ use kurbo::ParamCurve;
 use std::collections::BTreeSet;
 
 pub(super) fn data(doc: &CadDocument, id: Handle) -> Option<&AssocDimensionAssociation> {
+    raw_data(doc, id).filter(|d| label_association(doc, d.dimension) == Some(id))
+}
+
+fn raw_data(doc: &CadDocument, id: Handle) -> Option<&AssocDimensionAssociation> {
     let ObjectType::Associative(obj) = doc.objects.get(&id)? else {
         return None;
     };
@@ -27,7 +32,7 @@ pub(super) fn data(doc: &CadDocument, id: Handle) -> Option<&AssocDimensionAssoc
         && obj.xdictionary_handle.is_none()
         && !d.trans_space
         && d.rotated_type == 0
-        && label_association(doc, d.dimension) == Some(id))
+        && crate::drawing::dimensions::association_entry(doc, d.dimension) == Some(id))
     .then_some(d)
 }
 
@@ -162,7 +167,11 @@ pub(super) fn propagate(
     batch: &mut Batch,
 ) -> Result<(), CadError> {
     let mut ids = BTreeSet::new();
+    let mut joints = BTreeSet::new();
     for &h in batch.similarities.keys() {
+        if let Some(link) = joint::link(original, h) {
+            joints.insert(link);
+        }
         if let Some(EntityType::Line(l)) = original.get_entity(h) {
             ids.extend(
                 l.common
@@ -173,7 +182,7 @@ pub(super) fn propagate(
             );
         }
     }
-    if ids.is_empty() {
+    if ids.is_empty() && joints.is_empty() {
         return Ok(());
     }
     // A private display block must have exactly one reference. Index once
@@ -187,6 +196,9 @@ pub(super) fn propagate(
         if let Some(name) = name.filter(|n| n.starts_with('*')) {
             *uses.entry(name.to_ascii_uppercase()).or_insert(0_usize) += 1;
         }
+    }
+    for link in joints {
+        link.propagate(original, doc, batch, &uses)?;
     }
     let fonts = cad_runtime::runtime_config::RuntimeConfig::dimension_fonts_from_env();
     for id in ids {
@@ -256,8 +268,12 @@ pub(super) fn verify(
         }
     }
     for &(id, h) in &batch.dimension_edges {
+        if let Some(link) = joint::link(original, h).filter(|link| link.dim == h) {
+            link.verify(original, read, batch)?;
+        }
         let unchanged = original.objects.get(&id) == read.objects.get(&id);
-        let linked = label_association(read, h) == Some(id)
+        let linked = joint::link(read, h).is_some_and(|link| link.id == id)
+            || label_association(read, h) == Some(id)
             || references(read, id, h)
                 && read
                     .get_entity(h)

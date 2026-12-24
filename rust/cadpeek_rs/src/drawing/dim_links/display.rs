@@ -8,7 +8,11 @@ use crate::drawing::dimensions::label_content;
 use kurbo::Line;
 use std::f64::consts::TAU;
 
-fn members(doc: &CadDocument, dim: &Dimension) -> Result<Vec<Handle>, String> {
+pub(super) fn members(
+    doc: &CadDocument,
+    dim: &Dimension,
+    rigid: bool,
+) -> Result<Vec<Handle>, String> {
     let base = dim.base();
     let owner = doc
         .block_records
@@ -23,7 +27,7 @@ fn members(doc: &CadDocument, dim: &Dimension) -> Result<Vec<Handle>, String> {
         || base.insertion_point != Vector3::ZERO
         || base.insertion_rotation != 0.
         || base.insertion_scale != Vector3::new(1., 1., 1.)
-        || base.text_user_positioned
+        || !rigid && base.text_user_positioned
         || base.text_rotation != 0.
         || base.horizontal_direction != 0.
         || dim.definition_point().z != 0.
@@ -51,7 +55,11 @@ fn members(doc: &CadDocument, dim: &Dimension) -> Result<Vec<Handle>, String> {
         match e {
             EntityType::MText(t)
                 if t.normal == Vector3::UNIT_Z
-                    && near(t.insertion_point, base.text_middle_point)
+                    && (if rigid {
+                        t.insertion_point.z == 0.
+                    } else {
+                        near(t.insertion_point, base.text_middle_point)
+                    })
                     && !t.value.contains("%<")
                     && t.column_data.column_type == 0 =>
             {
@@ -367,7 +375,7 @@ pub(super) fn refresh(
     let Some(EntityType::Dimension(src)) = doc.get_entity(h) else {
         return Err("missing dimension".into());
     };
-    let ids = members(doc, src)?;
+    let ids = members(doc, src, false)?;
     let mut dim = src.clone();
     let mut parts = ids
         .iter()

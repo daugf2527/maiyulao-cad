@@ -472,6 +472,12 @@ pub(super) fn styles(
 // A DIMASSOC may point to an edited label's dimension, never to geometry
 // being changed. Require both links and the exact private dictionary entry.
 pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> {
+    let id = association_entry(doc, h)?;
+    let c = doc.get_entity(h)?.common();
+    (c.reactors.is_empty() || c.reactors == [id]).then_some(id)
+}
+
+pub(super) fn association_entry(doc: &CadDocument, h: Handle) -> Option<Handle> {
     use acadrust::objects::{AssociativeData, ObjectType};
     let c = doc.get_entity(h)?.common();
 
@@ -480,9 +486,6 @@ pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> 
         return None;
     };
     let id = dict.get("ACAD_DIMASSOC")?;
-    if !c.reactors.is_empty() && c.reactors != [id] {
-        return None;
-    }
     let ObjectType::Associative(assoc) = doc.objects.get(&id)? else {
         return None;
     };

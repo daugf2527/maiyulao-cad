@@ -244,6 +244,17 @@ pub(super) fn verify_actions(
     for op in actions {
         op.verify(read).map_err(crate::CadError::lossy_write_refused)?;
         let Some(id) = op.before.common().xdictionary_handle else { continue };
+        if matches!(op.before.as_ref(), EntityType::Dimension(_)) {
+            if original.objects.get(&id) != read.objects.get(&id)
+                || read.get_entity(op.handle).and_then(|e| e.common().xdictionary_handle) != Some(id)
+            {
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "extension dictionary {id} changed on moved dimension"
+                )));
+            }
+            owned.insert(id, op.handle);
+            continue;
+        }
         let before = empty_insert_dictionary(original, &op.before);
         let saved = read.get_entity(op.handle).and_then(|e| empty_insert_dictionary(read, e));
         if before.is_none() || before != saved {
@@ -475,6 +486,9 @@ impl Change {
             action,
             Operation::Move { .. } | Operation::MoveInsert { .. }
         );
+        let joint = super::dim_links::joint::link(doc, handle).filter(|_| {
+            translation && block.is_none() && etype == before.as_entity().entity_type()
+        });
         let direct = match before.as_ref() {
             EntityType::Line(l) if etype == "LINE" => {
                 l.start.z.is_finite() && l.end.z.is_finite() && l.normal == Vector3::UNIT_Z
@@ -491,6 +505,12 @@ impl Change {
             let mut independent = (*before).clone();
             independent.common_mut().reactors.clear();
             validate(doc, &independent, etype, block)?;
+        } else if let Some(link) = joint {
+            // The boundary check covers owner, layers, dictionary and both
+            // reactors. The whole batch must still move as a rigid component.
+            if !super::associative::allows_boundary_reactor_locally(doc, handle, link.hatch) {
+                return Err("protected DIMASSOC or HATCH component".into());
+            }
         } else if ((translation || matches!(action, Operation::Delete { .. }))
             && block.is_none()
             && direct)
@@ -522,7 +542,10 @@ impl Change {
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
-        if matches!(old, EntityType::Hatch(_)) {
+        if let (EntityType::Dimension(_), Move { delta, .. }) = (old, &self.action) {
+            next.translate(point(*delta));
+            next.common_mut().raw_record = None;
+        } else if matches!(old, EntityType::Hatch(_)) {
             let translation = match self.action {
                 MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. } => Some(delta),
                 _ => None,

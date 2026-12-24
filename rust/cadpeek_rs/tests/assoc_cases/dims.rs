@@ -134,3 +134,117 @@ fn ink_requires_exact_family_and_complete_glyph_coverage() {
         }
     }
 }
+
+fn angular_island() -> (CadDocument, [Handle; 4]) {
+    use acadrust::{
+        entities::{
+            hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, LineEdge, PolylineEdge},
+            DimensionAngular2Ln, Hatch, LwPolyline,
+        },
+        Vector2,
+    };
+    let mut doc = CadDocument::new();
+    let points = [(0., 0.), (0., 80.), (80., 80.), (80., 0.)].map(|(x, y)| Vector2::new(x, y));
+    let mut path = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+    path.flags.set_external(true);
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+        points.to_vec(),
+        true,
+    )));
+    let [support, rest] = [
+        points[..2].to_vec(),
+        vec![points[1], points[2], points[3], points[0]],
+    ]
+    .map(|vs| {
+        doc.add_entity(EntityType::LwPolyline(LwPolyline::from_points(vs)))
+            .unwrap()
+    });
+    path.boundary_handles = vec![support, rest];
+    let mut d = DimensionAngular2Ln::new(
+        Vector3::ZERO,
+        Vector3::new(80., 0., 0.),
+        Vector3::new(0., 80., 0.),
+    );
+    d.base.definition_point = d.definition_point;
+    d.dimension_arc = Vector3::new(20., 20., 0.);
+    let dim = doc
+        .add_entity(EntityType::Dimension(Box::new(Dimension::Angular2Ln(d))))
+        .unwrap();
+    doc.build_dimension_block(dim).unwrap();
+    let assoc = doc.associate_dimension_vertex(dim, 2, support, 0).unwrap();
+    doc.associate_dimension_vertex(dim, 3, support, 1).unwrap();
+    let EntityType::Dimension(label) = doc.get_entity_mut(dim).unwrap() else {
+        panic!()
+    };
+    label.base_mut().common.reactors.push(assoc);
+    label.base_mut().text_user_positioned = true;
+    let p = label.base().text_middle_point;
+    label.base_mut().text_middle_point.x += 1.;
+    let corners =
+        [(-8., -6.), (8., -6.), (8., 6.), (-8., 6.)].map(|(x, y)| Vector2::new(p.x + x, p.y + y));
+    let mut island = BoundaryPath::with_flags(BoundaryPathFlags::TEXTBOX);
+    for (start, end) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+        island.add_edge(BoundaryEdge::Line(LineEdge { start, end }));
+    }
+    island.boundary_handles = vec![dim];
+    let mut hatch = Hatch::solid();
+    hatch.is_associative = true;
+    hatch.add_path(path);
+    hatch.add_path(island);
+    let fill = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    for h in [support, rest, dim] {
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(fill);
+    }
+    (doc, [support, rest, dim, fill])
+}
+
+#[test]
+fn angular_island_requires_one_rigid_move_and_preserves_both_links() {
+    let dir = support::hermetic_tempdir();
+    let (mut doc, [support, rest, dim, fill]) = angular_island();
+    let src = dir.path().join("angular.dwg");
+    let out = dir.path().join("moved.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let op = |h: Handle, dx: f64| json!({"op":"move","handle_hex":format!("{:X}",h.value()),"etype":if h==dim {"DIMENSION_ANGULAR_2LINE"}else{"LWPOLYLINE"},"delta":[dx,0.]});
+    let all = |dx| json!([op(dim, dx), op(rest, dx), op(support, dx)]);
+    for bad in [
+        json!([op(dim, 5.)]),
+        json!([op(rest, 5.)]),
+        json!([op(dim, 5.), op(support, 5.)]),
+        json!([op(support, 5.), op(rest, 5.), op(dim, 6.)]),
+    ] {
+        assert!(super::edit(&src, &out, bad).is_err());
+        assert!(!out.exists());
+    }
+    let result = super::edit(&src, &out, all(5.)).unwrap();
+    assert_eq!(result["associations_updated"], true);
+    let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let EntityType::Hatch(h) = read.get_entity(fill).unwrap() else {
+        panic!()
+    };
+    assert!(h.is_associative);
+    assert_eq!(h.paths[0].boundary_handles, [support, rest]);
+    assert_eq!(h.paths[1].boundary_handles, [dim]);
+    let EntityType::Dimension(d) = read.get_entity(dim).unwrap() else {
+        panic!()
+    };
+    assert!(d.base().text_user_positioned);
+    assert_eq!(d.definition_point(), Vector3::new(5., 80., 0.));
+    super::edit(&out, &dir.path().join("returned.dwg"), all(-5.)).unwrap();
+    let EntityType::Dimension(dim) = doc.get_entity_mut(dim).unwrap() else {
+        panic!()
+    };
+    let Dimension::Angular2Ln(d) = dim.as_mut() else {
+        panic!()
+    };
+    d.angle_vertex.x += 1.;
+    let stale = dir.path().join("stale.dwg");
+    DwgWriter::write_to_file(&stale, &doc).unwrap();
+    let blocked = dir.path().join("blocked.dwg");
+    assert!(super::edit(&stale, &blocked, all(5.)).is_err());
+    assert!(!blocked.exists());
+}
