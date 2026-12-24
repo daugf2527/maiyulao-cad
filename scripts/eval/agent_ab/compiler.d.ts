@@ -255,6 +255,7 @@ declare namespace cad {
   class EditTransaction {
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
+    /** `layout` in the spec names an existing sheet. Without it the object goes to Model. */
     add(entitySpec: object): this;
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;

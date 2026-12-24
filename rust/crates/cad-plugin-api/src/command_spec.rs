@@ -823,7 +823,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
     flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
-    flg("dependencies","--dependencies",None,ArgType::String,false,None,&[],"Direct incoming/outgoing native references and transform restrictions for a top-level Model entity handle. No filters. Use edit.dry_run to verify a specific operation."),
+    flg("dependencies","--dependencies",None,ArgType::String,false,None,&[],"Direct incoming/outgoing native references and transform restrictions for a top-level entity handle of Model or a sheet. No filters. Use edit.dry_run to verify a specific operation."),
     flg("like_bbox", "--like-bbox", None, ArgType::Bbox, false, None, &[], "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol"),
     flg("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1] for like_bbox matching"),
     flg("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x) when matching like_bbox"),
@@ -964,7 +964,7 @@ macro_rules! linetypes_schema {
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
-        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
+        "description":"Ordered XY commands on Model or a sheet. One operation uses objects of one layout. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
             "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete","draw_order"]},
             "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
@@ -978,6 +978,7 @@ macro_rules! operations_schema {
             "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
             "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
             "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
+            "layout":{"type":"string","description":"add in an edit only: name of an existing sheet for the new object. Default Model. Other operations stay on the layout of their source."},
             "layer":{"type":"string"},"color":{"type":["integer","string"],"description":"1..255, ByLayer or ByBlock"},"linetype":{"type":"string"},
             "lineweight":{"type":["integer","string"],"description":"50, 0.50mm, ByLayer, ByBlock or Default"},"text_override":{"type":"string"},"offset":{"type":"number"},
             "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
@@ -1068,16 +1069,16 @@ const EDIT_SCHEMA: &str = concat!(r#"{
         "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
         "dry_run":{"type":"boolean","default":false,"description":"Stage and verify the actual file without publishing. Supply a new same-format out path."},
         "max_operations":{"type":"integer","minimum":1,"maximum":500000,"default":10000,"description":"Per-request operation budget. Defaults to 10000; use a smaller value to fail fast. The hard limit is 500000."},
-        "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
+        "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model and sheet entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
             "items":{"oneOf":[
                 {"type":"object","additionalProperties":false,"required":["type","handles"],"properties":{
-                    "type":{"const":"changed_handles"},"handles":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Exact union of added, removed and modified top-level Model handles."}}},
+                    "type":{"const":"changed_handles"},"handles":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Exact union of added, removed and modified top-level handles of Model and the sheets."}}},
                 {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
                     "type":{"enum":["length","radius"]},"handle_hex":{"type":"string"},"expected":{"type":"number"},"tolerance":{"type":"number","minimum":0}}},
                 {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
                     "type":{"const":"position"},"handle_hex":{"type":"string"},"point":{"enum":["origin","start","end"],"default":"origin","description":"XY insertion point or circle/arc center (origin), or LINE start/end."},"expected":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tolerance":{"type":"number","minimum":0}}}
             ]}},
-        "expected_changes":{"type":"object","additionalProperties":false,"properties":{"modified":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"added":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"removed":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"description":"Closed-world check: after staging, added and removed must equal the staged-minus-source and source-minus-staged top-level Model handle sets, and modified must equal the handles both the readback and diff report as modified (handles or batch IDs); otherwise nothing is published (EXPECTED_CHANGES_MISMATCH). Edits diff cannot confirm (draw_order, invisible-layer entities, moves within tolerance, unresolved curves, more than 500 modified entities) are refused with CLOSED_WORLD_UNVERIFIED; omit expected_changes for them."},
+        "expected_changes":{"type":"object","additionalProperties":false,"properties":{"modified":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"added":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"removed":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"description":"Closed-world check: after staging, added and removed must equal the staged-minus-source and source-minus-staged top-level handle sets of Model and the sheets, and modified must equal the handles both the readback and diff report as modified (handles or batch IDs); otherwise nothing is published (EXPECTED_CHANGES_MISMATCH). Edits diff cannot confirm (draw_order, invisible-layer entities, moves within tolerance, unresolved curves, more than 500 modified entities) are refused with CLOSED_WORLD_UNVERIFIED; omit expected_changes for them."},
         "dimension_styles":"#,dimension_styles_schema!(),r#",
         "linetypes":"#,linetypes_schema!(),r#",
         "operations":"#,operations_schema!(),r#"
@@ -1087,7 +1088,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
 const ANNOTATE_ARGS: &[ArgSpec] = &[
     ArgSpec {
         mcp_schema_json: Some(EDIT_SCHEMA),
-        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Edit Model entities with optional dry_run and readback assertions. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. Only explicit supported links propagate.")
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Edit Model or sheet entities with optional dry_run and readback assertions. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. Only explicit supported links propagate.")
     },
     pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
     ArgSpec {
@@ -1244,7 +1245,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "annotate",
         mcp_tool_name: "cad_annotate",
         verb: VerbKind::Annotate,
-        summary: "Create a .dxf or .dwg (create + out), edit Model entities (file + edit + out) or annotate a copy (file + out)",
+        summary: "Create a .dxf or .dwg (create + out), edit Model or sheet entities (file + edit + out) or annotate a copy (file + out)",
         output_kind: "dxf|dwg+json",
         args: ANNOTATE_ARGS,
         json_output_keys: &[

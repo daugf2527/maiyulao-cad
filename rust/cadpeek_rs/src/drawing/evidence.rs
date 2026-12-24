@@ -2,6 +2,7 @@
 //! drawings is not evidence of identity.
 use super::{
     batch::{hex, Batch},
+    layout_space,
     path::Path,
     schema::Point,
 };
@@ -107,7 +108,7 @@ impl Assertion {
         doc: &CadDocument,
         changed: &BTreeSet<Handle>,
     ) -> Result<(), String> {
-        let entity = |key: &str| batch.source(doc, key);
+        let entity = |key: &str| batch.on_layout(doc, key).map(|(e, _)| e);
         let (actual, expected, tolerance) = match self {
             Self::ChangedHandles { handles } => {
                 let expected = handles
@@ -215,11 +216,11 @@ pub(super) fn verify(
     batch: &Batch,
     assertions: &[Assertion],
 ) -> Result<(Value, BTreeSet<Handle>), String> {
-    let model = original
-        .block_records
-        .get("*Model_Space")
-        .ok_or("missing Model")?
-        .handle;
+    let model = layout_space::model(original).ok_or("missing Model")?;
+    // The object, unless it is part of a block.
+    let on_layout = |doc: &CadDocument, h: Handle| {
+        doc.get_entity(h).and_then(|e| layout_space::of(doc, e))
+    };
     verify_linetypes(working, read, batch)?;
     super::draw_order::verify(working, read, batch)?;
     let mut modified = Vec::new();
@@ -230,7 +231,7 @@ pub(super) fn verify(
         let Some(before) = original.get_entity(h) else {
             continue;
         };
-        if before.common().owner_handle != model {
+        if layout_space::of(original, before).is_none() {
             continue;
         }
         match read.get_entity(h) {
@@ -245,11 +246,10 @@ pub(super) fn verify(
         }
         changed.insert(h);
     }
-    for e in read.entities() {
-        let c = e.common();
-        if c.owner_handle == model && original.get_entity(c.handle).is_none() {
-            added.push(c.handle);
-            changed.insert(c.handle);
+    for h in layout_space::handles(read) {
+        if original.get_entity(h).is_none() {
+            added.push(h);
+            changed.insert(h);
         }
     }
     for (i, assertion) in assertions.iter().enumerate() {
@@ -262,16 +262,28 @@ pub(super) fn verify(
         ids.sort_unstable();
         ids.into_iter().map(hex).collect::<Vec<_>>()
     };
+    let sheet = |h: Handle| {
+        on_layout(read, h).or_else(|| on_layout(original, h)).filter(|space| *space != model)
+    };
+    let scope = if changed.iter().any(|&h| sheet(h).is_some()) {
+        "top_level_layouts"
+    } else {
+        "top_level_model"
+    };
     let details: Vec<_> = changed
         .iter()
         .take(128)
         .map(|&h| {
-            json!({"handle_hex":hex(h),"before":original.get_entity(h).map(facts),
-               "after":read.get_entity(h).map(facts)})
+            let mut row = json!({"handle_hex":hex(h),"before":original.get_entity(h).map(facts),
+               "after":read.get_entity(h).map(facts)});
+            if let Some(space) = sheet(h) {
+                row["layout"] = json!(layout_space::name(read, space));
+            }
+            row
         })
         .collect();
     Ok((
-        json!({"scope":"top_level_model","basis":"transaction_readback",
+        json!({"scope":scope,"basis":"transaction_readback",
         "added":handles(added),"removed":handles(removed),"modified":handles(modified),
         "details_truncated":details.len()<changed.len(),"details":details}),
         modified_set,

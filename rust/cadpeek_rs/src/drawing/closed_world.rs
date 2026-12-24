@@ -1,8 +1,11 @@
-//! Closed-world check: require the declared top-level Model handle sets. added
-//! and removed come from the source and staged handle sets; modified comes from
+//! Closed-world check: require the declared handle sets of Model and the
+//! sheets. added and removed come from the source and staged handle sets; modified comes from
 //! the readback and must agree with diff. diff shares the reader with the
 //! writer, so this is an invariant, not an independent oracle.
-use super::batch::{handle, hex, Batch};
+use super::{
+    batch::{handle, hex, Batch},
+    layout_space,
+};
 use acadrust::Handle;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -76,27 +79,12 @@ impl Resolved {
     }
 }
 
-/// Handles of the top-level Model entities of `doc`.
-pub(super) fn model_handles(
-    doc: &acadrust::CadDocument,
-) -> Result<BTreeSet<Handle>, crate::CadError> {
-    let model = doc
-        .block_records
-        .get("*Model_Space")
-        .ok_or_else(|| crate::CadError::runtime("missing Model"))?
-        .handle;
-    Ok(doc
-        .entities()
-        .filter(|e| e.common().owner_handle == model)
-        .map(|e| e.common().handle)
-        .collect())
-}
-
 fn listed(set: &BTreeSet<Handle>) -> Vec<String> {
     set.iter().copied().map(hex).collect()
 }
 
 /// diff facts the closed-world check relies on.
+#[derive(Default)]
 struct DiffEvidence {
     /// file_b handles of listed `modified` items.
     modified: Vec<String>,
@@ -111,6 +99,17 @@ struct DiffEvidence {
 }
 
 impl DiffEvidence {
+    /// Every layout is compared on its own: diff only looks at one.
+    fn add(&mut self, other: Self) {
+        self.modified.extend(other.modified);
+        self.moved.extend(other.moved);
+        self.modified_total += other.modified_total;
+        self.listed_changes += other.listed_changes;
+        self.total_changes += other.total_changes;
+        self.representation_only += other.representation_only;
+        self.unresolved += other.unresolved;
+    }
+
     fn new(outcome: &crate::topology::DiffOutcome) -> Self {
         let listed = |status: &'static str| outcome.changes.iter().filter(move |c| c.status == status);
         let removed: BTreeSet<&String> = listed("removed")
@@ -131,34 +130,65 @@ impl DiffEvidence {
     }
 }
 
+/// What an edit left in the staged file, collected while it was read back.
+#[derive(Default)]
+pub(super) struct Staged {
+    /// Objects on Model and the sheets, in the source and in the staged file.
+    pub source: BTreeSet<Handle>,
+    pub staged: BTreeSet<Handle>,
+    pub modified: BTreeSet<Handle>,
+    /// Model, and each sheet that the edit changed.
+    pub layouts: Vec<String>,
+}
+
+impl Staged {
+    pub(super) fn before(
+        original: &acadrust::CadDocument,
+        working: &acadrust::CadDocument,
+        batch: &Batch,
+    ) -> Self {
+        let model = layout_space::model(original);
+        let sheets = layout_space::touched(original, working, batch);
+        let sheets = sheets.into_keys().filter(|space| Some(*space) != model);
+        Self {
+            source: layout_space::handles(original),
+            layouts: std::iter::once("Model".to_owned())
+                .chain(sheets.map(|space| layout_space::name(original, space)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn read(&mut self, read: &acadrust::CadDocument, modified: BTreeSet<Handle>) {
+        self.staged = layout_space::handles(read);
+        self.modified = modified;
+    }
+}
+
 pub(super) fn compare(
     source: &str,
     staged: &std::path::Path,
-    source_model: &BTreeSet<Handle>,
-    staged_model: &BTreeSet<Handle>,
-    readback_modified: &BTreeSet<Handle>,
+    facts: &Staged,
     expected: &Resolved,
 ) -> Result<Value, crate::CadError> {
     let staged_str = staged
         .to_str()
         .ok_or_else(|| crate::CadError::closed_world_unverified("staging path is not UTF-8"))?;
-    let outcome = crate::topology::diff_impl_opts(
-        source, staged_str, /* layout */ "Model",
-        /* auto_rotate: compare native coordinates */ false,
-        /* tol: diff's scale-adaptive default */ None, /* redline_pdf */ None,
-        /* redline_jpg */ None, /* auto_align: a staged copy is never realigned */ false,
-    )
-    .map_err(|e| crate::CadError::closed_world_unverified(format!("diff failed: {e}")))?;
-    judge(
-        source_model,
-        staged_model,
-        readback_modified,
-        &DiffEvidence::new(&outcome),
-        expected,
-    )
+    let mut evidence = DiffEvidence::default();
+    for layout in &facts.layouts {
+        let outcome = crate::topology::diff_impl_opts(
+            source, staged_str, layout,
+            /* auto_rotate: compare native coordinates */ false,
+            /* tol: diff's scale-adaptive default */ None, /* redline_pdf */ None,
+            /* redline_jpg */ None, /* auto_align: a staged copy is never realigned */ false,
+        )
+        .map_err(|e| crate::CadError::closed_world_unverified(format!("diff failed: {e}")))?;
+        evidence.add(DiffEvidence::new(&outcome));
+    }
+    judge(&facts.source, &facts.staged, &facts.modified, &evidence, expected)
 }
 
-/// added/removed are the top-level Model handle-set differences; diff pairs
+/// added/removed are the handle-set differences of Model and the sheets; diff pairs
 /// entities by geometry and cannot tell them. modified is the readback's set and
 /// must agree with what diff reports on shared handles. Whether the edit can be
 /// confirmed is decided before the declaration is compared.

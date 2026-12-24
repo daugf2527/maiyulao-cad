@@ -575,12 +575,7 @@ pub(super) fn update(
         return Err("expected linear dimension".into());
     };
     let c = &d.base.common;
-    if c.owner_handle
-        != doc
-            .block_records
-            .get("*Model_Space")
-            .ok_or("missing model")?
-            .handle
+    if super::layout_space::of(doc, &src).is_none()
         || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
         || c.xdictionary_handle.is_some()
         || !c.reactors.is_empty()
@@ -588,7 +583,7 @@ pub(super) fn update(
         || d.first_point.z != 0.
         || d.second_point.z != 0.
     {
-        return Err("expected independent XY model dimension".into());
+        return Err("expected an independent XY dimension of Model or a sheet".into());
     }
     let name = &d.base.block_name;
     let b = doc
