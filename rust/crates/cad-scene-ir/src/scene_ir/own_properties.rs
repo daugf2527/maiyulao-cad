@@ -1,5 +1,6 @@
 //! Color, linetype and lineweight as stored on an object, before ByLayer and ByBlock are
-//! resolved. The values are spelled the way `annotate --edit` reads them.
+//! resolved. What `annotate --edit` can set is spelled the way it reads it. It cannot set RGB and
+//! color book colors, `None`, or lineweights that are not standard ones.
 use super::*;
 use acadrust::types::LineWeight;
 use acadrust::{Color, DxfVersion};
@@ -16,7 +17,7 @@ impl From<Color> for OwnColor {
     fn from(color: Color) -> Self {
         match color {
             Color::ByLayer => Self::Named("ByLayer"),
-            Color::ByBlock => Self::Named("ByBlock"),
+            Color::ByBlock | Color::Index(0) => Self::Named("ByBlock"),
             Color::None => Self::Named("None"),
             Color::Index(index) => Self::Index(index),
             Color::Rgb { r, g, b } => Self::Rgb([r, g, b]),
@@ -46,6 +47,9 @@ impl From<LineWeight> for OwnLineweight {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct OwnProperties<'a> {
     pub color: OwnColor,
+    /// The color book entry, such as `RAL CLASSIC$RAL 3000`. `color` is then its RGB or ACI value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_name: Option<&'a str>,
     pub linetype: &'a str,
     pub lineweight: OwnLineweight,
 }
@@ -60,9 +64,10 @@ pub struct DrawingProperties {
 
 impl DrawingProperties {
     pub(super) fn of(doc: &CadDocument) -> Self {
-        let names = doc.line_types.iter().map(|l| linetype(doc, &l.name).to_owned());
+        let mut seen = HashSet::new();
+        let names = doc.line_types.iter().map(|l| linetype(doc, &l.name));
         Self {
-            linetypes: names.collect(),
+            linetypes: names.filter(|name| seen.insert(*name)).map(str::to_owned).collect(),
             lineweight_display: doc.header.lineweight_display,
         }
     }
@@ -91,11 +96,12 @@ pub(super) fn read_own<'a>(
         Some(entity) => entity.common(),
         None => attribute(doc, handle, path)?,
     };
-    // R13 and R14 drawings have no lineweights. The DWG reader reports 0 for them.
-    let has_weight = !matches!(doc.version, DxfVersion::AC1012 | DxfVersion::AC1014);
+    // Drawings before AutoCAD 2000 have no lineweights. The DWG reader reports 0 for R13 and R14.
+    let has_weight = doc.version > DxfVersion::AC1014;
     let weight = if has_weight { common.line_weight } else { LineWeight::ByLayer };
     Some(OwnProperties {
         color: common.color.into(),
+        color_name: common.color_name.as_deref().filter(|name| !name.is_empty()),
         linetype: linetype(doc, &common.linetype),
         lineweight: weight.into(),
     })

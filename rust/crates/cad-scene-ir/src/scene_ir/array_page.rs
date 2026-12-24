@@ -312,7 +312,8 @@ impl<'a> QueryPage<'a> {
     }
 
     /// Report the color, linetype and lineweight stored on the object of each row. `file` and
-    /// `layout` are those the page was loaded with.
+    /// `layout` are those the page was loaded with. Fails with `InputChanged` when the drawing is
+    /// no longer the one the rows were read from.
     pub fn with_properties(
         mut self,
         file: &str,
@@ -321,6 +322,7 @@ impl<'a> QueryPage<'a> {
     ) -> Result<Self, String> {
         if include {
             let (doc, ..) = crate::doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+            crate::cache_version::verify_request_snapshot_version(Path::new(file), self.scene.doc_id())?;
             self.properties = Some(doc);
         }
         Ok(self)

@@ -139,8 +139,11 @@ To read the values a `set` changes, add `--include-properties` to `query`
 (MCP and Python: `include_properties`). Each row then has
 `"own": {"color": "ByLayer", "linetype": "ByLayer", "lineweight": 50}`: what the
 object named by `handle_hex` stores, while `aci` and `rgb` stay the resolved
-color. `set` accepts the same values, except an RGB color (`[r, g, b]`), which it
-cannot write. Objects of an external reference have no `own`.
+color. `set` takes `"ByLayer"`, `"ByBlock"`, ACI numbers, linetype names and
+standard lineweights back as they are. `own` can also hold values that `set` cannot
+write: an RGB color (`[r, g, b]`), a color book color (its RGB or ACI value, with the
+entry in `color_name`), the color `"None"`, and a lineweight that is not a standard
+one. Objects of an external reference have no `own`.
 `drawing_properties` lists the linetypes of the drawing and says whether it shows
 lineweights (`$LWDISPLAY`).
 

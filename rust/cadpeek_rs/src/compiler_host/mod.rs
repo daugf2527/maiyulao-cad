@@ -464,8 +464,7 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_query_in_process(&p, args.get(1).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
@@ -1179,6 +1178,12 @@ pub(super) fn call_inspect_in_process(
         include_entities,
     )?;
     serde_json::to_value(out).map_err(|e| e.to_string())
+}
+
+/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
+fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+    let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
+    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
 }
 
 pub(super) fn call_query_in_process(

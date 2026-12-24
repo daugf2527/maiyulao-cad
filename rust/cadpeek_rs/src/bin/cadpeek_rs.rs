@@ -3346,7 +3346,7 @@ fn run() -> Result<(), CadError> {
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, eff_limit), false,
                     )?
-                    .with_properties(&file, &layout, include_properties)?;
+                    .with_properties(&file, &layout, include_properties && json)?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(
@@ -3424,7 +3424,7 @@ fn run() -> Result<(), CadError> {
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, limit), true,
                     )?
-                    .with_properties(&file, &layout, include_properties)?;
+                    .with_properties(&file, &layout, include_properties && json)?;
                     if json {
                         let res = page.instances()?;
                         let blocks = if include_blocks {
@@ -3469,7 +3469,7 @@ fn run() -> Result<(), CadError> {
                         },
                         _rust_core::scene_ir::PageCursor::new(offset, limit), false,
                     )?
-                    .with_properties(&file, &layout, include_properties)?;
+                    .with_properties(&file, &layout, include_properties && json)?;
                     let res = page.entities(include_points, include_occluded)?;
                     if json {
                         print_query_entities_page(

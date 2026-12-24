@@ -5,6 +5,8 @@ use acadrust::{
     entities::EntityCommon, types::LineWeight, CadDocument, Color, DwgReader, DwgWriter, DxfReader,
     DxfWriter, EntityType, Handle,
 };
+use _rust_core::command_dispatch::{pyo3_query_json, Pyo3QueryOpts};
+use _rust_core::scene_ir::{PageCursor, QueryPage, SceneQueryFilter};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -112,7 +114,21 @@ fn stored(doc: &CadDocument, common: &EntityCommon) -> Value {
         LineWeight::Value(n) => json!(n),
         named => json!(named.to_string()),
     };
-    json!({"color": color, "linetype": linetype, "lineweight": lineweight})
+    let mut own = json!({"color": color, "linetype": linetype, "lineweight": lineweight});
+    if let Some(name) = &common.color_name {
+        own["color_name"] = json!(name);
+    }
+    own
+}
+
+/// Give the lowest line of `plan` this color.
+fn paint(file: &Path, color: Color, color_name: Option<&str>) {
+    let first = lines(&query(file, &[]))[0]["handle"].as_u64().unwrap();
+    let mut doc = read(file);
+    let common = doc.get_entity_mut(Handle::new(first)).unwrap().common_mut();
+    common.color = color;
+    common.color_name = color_name.map(str::to_owned);
+    write(file, &doc);
 }
 
 #[test]
@@ -162,6 +178,35 @@ fn an_rgb_color_and_the_lineweight_switch_are_read_from_the_drawing() {
             assert_eq!(body["drawing_properties"]["lineweight_display"], json!(shown), "{ext}");
         }
     }
+}
+
+#[test]
+fn a_color_book_color_reports_its_entry() {
+    let dir = hermetic_tempdir();
+    let file = plan(dir.path(), "dxf");
+    paint(&file, Color::Rgb { r: 175, g: 43, b: 30 }, Some("RAL CLASSIC$RAL 3000"));
+    let body = query(&file, &["--include-properties"]);
+    let rows = lines(&body);
+    assert_eq!(rows[0]["own"]["color"], json!([175, 43, 30]), "{body}");
+    assert_eq!(rows[0]["own"]["color_name"], "RAL CLASSIC$RAL 3000", "{body}");
+    assert!(rows[1]["own"].get("color_name").is_none(), "{body}");
+}
+
+/// Another program can save the drawing between reading its rows and reading the stored values.
+#[test]
+fn the_values_are_never_taken_from_another_version_of_the_drawing() {
+    let dir = hermetic_tempdir();
+    let file = plan(dir.path(), "dxf");
+    let path = path_str(&file);
+    let filter = SceneQueryFilter::default();
+    let load = || {
+        QueryPage::load_with_opts(path, "auto", false, &filter, PageCursor::new(0, 0), false).unwrap()
+    };
+    assert!(load().with_properties(path, "auto", true).is_ok());
+    let page = load();
+    paint(&file, Color::Rgb { r: 12, g: 34, b: 56 }, None);
+    let error = page.with_properties(path, "auto", true).err().expect("the drawing has changed");
+    assert!(error.contains("InputChanged"), "{error}");
 }
 
 #[test]
@@ -264,6 +309,21 @@ fn real_drawings_report_what_the_file_stores() {
     assert!(stored.iter().all(|own| own["lineweight"] == "ByLayer"), "{stored:?}");
 }
 
+/// Lineweights came with AutoCAD 2000. A weight in an older file has no meaning.
+#[test]
+fn an_r12_drawing_has_no_lineweights() {
+    let dir = hermetic_tempdir();
+    let file = dir.path().join("r12.dxf");
+    let pairs = [
+        "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009", "0", "ENDSEC", "0", "SECTION", "2",
+        "ENTITIES", "0", "LINE", "8", "0", "62", "2", "370", "50", "10", "0", "20", "0", "11", "9", "21",
+        "9", "0", "ENDSEC", "0", "EOF", "",
+    ];
+    std::fs::write(&file, pairs.join("\n")).unwrap();
+    let body = query(&file, &["--include-properties"]);
+    assert_eq!(rows(&body, "entities")[0]["own"], own(2, "ByLayer", "ByLayer"), "{body}");
+}
+
 /// Handles repeat between a drawing and its external references.
 #[test]
 fn objects_of_an_external_reference_have_no_own_values() {
@@ -305,6 +365,37 @@ fn requests_without_rows_of_one_layout_are_refused() {
         assert!(!ok, "{flags:?}: {body}");
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("include_properties"), "{flags:?}: {body}");
+    }
+
+    let base = Pyo3QueryOpts {
+        path: path_str(&file),
+        layout: "auto",
+        bbox: None,
+        layers: &[],
+        types: &[],
+        block_name: None,
+        include_points: false,
+        limit: 200,
+        auto_rotate: true,
+        offset: 0,
+        include_occluded: false,
+        source: None,
+        count_only: false,
+        group_by: None,
+        suggest_links: None,
+        dependencies: None,
+        include_blocks: false,
+        include_properties: true,
+    };
+    assert!(pyo3_query_json(&base).is_ok());
+    for opts in [
+        Pyo3QueryOpts { count_only: true, ..base },
+        Pyo3QueryOpts { group_by: Some("layer"), ..base },
+        Pyo3QueryOpts { layout: "all", ..base },
+        Pyo3QueryOpts { path: path_str(dir.path()), ..base },
+    ] {
+        let error = String::from(pyo3_query_json(&opts).expect_err("needs the rows of one layout"));
+        assert!(error.contains("`include_properties` needs the rows of one layout"), "{error}");
     }
 }
 
