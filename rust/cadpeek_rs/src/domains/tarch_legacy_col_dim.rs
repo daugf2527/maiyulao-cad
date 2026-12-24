@@ -36,6 +36,9 @@ const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
 const LEGACY_TAG_06: u64 = 0x06;
 const OBJECT_SCALE_OFFSET: i64 = 8;
+const COL_T6_HDR74: u64 = 0x20;
+const COL_T6_HDR80: u64 = 0x10;
+const COL_T6_Y_OFF: i64 = 152;
 const COL_T8_HDR_OFFSET: i64 = 80;
 const COL_T8_Y_OFF: i64 = 178;
 const COL_TAG06_SUBTYPE: u64 = 0x01;
@@ -143,6 +146,20 @@ fn read_column_polygon(raw: &[u8], base: i64, y_off: i64) -> Option<TchLegacyCol
         height,
         flags,
     })
+}
+
+/// Decode an `AC1018` `TArch 6` (`tag == 0x03`, `ps+74: 0x20`, `ps+80: 0x10`) `TCH_COLUMN`.
+pub fn read_t6_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T6 {
+        return None;
+    }
+    if TchBitReader::new(raw, payload_start.checked_add(74)?).read_bits(6)? != COL_T6_HDR74
+        || TchBitReader::new(raw, payload_start.checked_add(COL_T8_HDR_OFFSET)?).read_bits(6)?
+            != COL_T6_HDR80
+    {
+        return None;
+    }
+    read_column_polygon(raw, payload_start, COL_T6_Y_OFF)
 }
 
 /// Decode an `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
@@ -323,7 +340,9 @@ pub fn decode_legacy_col_or_dim(
     if dxf_name.eq_ignore_ascii_case("TCH_COLUMN") {
         let (col, source) = match version {
             DxfVersion::AC1018 => {
-                if let Some(c) = read_t8_column(raw, payload_start) {
+                if let Some(c) = read_t6_column(raw, payload_start) {
+                    (c, "tch_ac1018_t6_column")
+                } else if let Some(c) = read_t8_column(raw, payload_start) {
                     (c, "tch_ac1018_t8_column")
                 } else {
                     (read_tag06_column(raw, payload_start)?, "tch_ac1018_tag06_column")
@@ -444,6 +463,18 @@ mod tests {
         w.push_raw_double(h);
     }
 
+    fn build_t6_col(hdr74: u64, hdr80: u64, verts: &[(f64, f64, f64)], h: f64) -> (Vec<u8>, i64) {
+        let mut w = BitWriter::new();
+        let ps = 8i64;
+        w.push_zeros(ps as usize);
+        w.push_u8(LEGACY_TAG_T6 as u8);
+        w.push_zeros((ps + 74 - w.bits.len() as i64) as usize);
+        w.push_bits(hdr74, 6);
+        w.push_bits(hdr80, 6);
+        write_col_poly(&mut w, ps, COL_T6_Y_OFF, verts, h);
+        (w.into_bytes(), ps)
+    }
+
     fn build_t8_col(b6: u64, verts: &[(f64, f64, f64)], h: f64) -> (Vec<u8>, i64) {
         let mut w = BitWriter::new();
         let ps = 8i64;
@@ -544,6 +575,22 @@ mod tests {
         assert!(read_t8_column(&bad_b6, pb).is_none());
         let (bad_sub, ps) = build_tag06_col(0x02, 0x02, &rect);
         assert!(read_tag06_column(&bad_sub, ps).is_none());
+
+        let t6_verts = [
+            (10_700.0, 15_900.0, 0.0),
+            (10_300.0, 15_900.0, 0.0),
+            (10_300.0, 15_500.0, 0.0),
+            (10_700.0, 15_500.0, 0.0),
+        ];
+        let (r_t6, p_t6) = build_t6_col(COL_T6_HDR74, COL_T6_HDR80, &t6_verts, 3000.0);
+        let d_t6 = decode_legacy_col_or_dim("TCH_COLUMN", &r_t6, p_t6, DxfVersion::AC1018)
+            .expect("t6 col");
+        assert_eq!(d_t6.decoded_from, "tch_ac1018_t6_column");
+        assert_eq!(d_t6.center, Some([10_500.0, 15_700.0]));
+        assert_eq!((d_t6.width, d_t6.thickness, d_t6.height), (Some(400.0), Some(400.0), Some(3000.0)));
+        let (bad_t6, pb_t6) = build_t6_col(0x1f, COL_T6_HDR80, &t6_verts, 3000.0);
+        assert!(read_t6_column(&bad_t6, pb_t6).is_none());
+        assert!(decode_legacy_col_or_dim("TCH_COLUMN", &r_t6, p_t6, DxfVersion::AC1021).is_none());
     }
 
     #[test]

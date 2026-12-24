@@ -1,14 +1,14 @@
-//! Deterministic `AC1018` `TArch 6` (`tag == 0x03`) `TCH_ELEVATION` decoder.
+//! Deterministic legacy `TCH_ELEVATION` decoder (`AC1015` `tag == 0x05`; `AC1018` `tag ∈ {0x02, 0x03, 0x05, 0x06}`).
 //!
 //! Strictly anchored at precomputed `payload_start = common_payload_start(raw, handle_bits, version)`
-//! (`O(1)` time, zero bit-scans, zero heuristics) and validated `1,931 / 1,931` (`1,917` labeled
-//! + `14` empty-label symbols) with `0` failures across real drawings:
-//! - `payload_start + 8`: strict `BitDouble` `object_scale` (`0 < s <= 1e6`).
-//! - `payload_start + 74`: 6-bit branch selector:
-//!   - `0b100000`: omit optional datum, continue at `payload_start + 82`.
-//!   - `0b001000`: read optional datum `BitDouble` at `payload_start + 80`.
-//! - Three strict `BitDouble`s `(offset_flag, paper_text_height, extra_flag)`, `16`-bit
-//!   display/orientation flags, raw 64-bit LE `(x, y)`, and GB18030 `TV` elevation label.
+//! (`O(1)` time, zero bit-scans, zero heuristics) and validated against paired `_t3.dwg` ground truth:
+//! - `AC1018`, `tag == 0x02` (`TArch 5`, `292/292`): `ps+74` prefix `0x01 + 48b(0) + {0x03,0x05}` or `0x10`,
+//!   then `26b sym_flags`, raw LE `(x, y)`, and GB18030 `TV` label (no inline `paper_height`).
+//! - `AC1018`, `tag == 0x03` (`TArch 6`, `1,931/1,931`): `ps+74` 6-bit branch (`0b100000` / `0b001000`).
+//! - `AC1015 | AC1018`, `tag == 0x05` (`TArch 8`): `slot == 0x04` (`cnt == 1`, `vt ∈ {0, 6}`) or
+//!   `slot == 0x08` (empty props, `6b == 0x03`, `96/96`).
+//! - `AC1018`, `tag == 0x06` (`305/307`): `slot == 0x04` (`cnt == 1`, `vt == 0`), `2b == 0b01`,
+//!   25-byte `TDBXDATAMAP_BLOCK_BEGIN_\0`, `TV(TDBXDATAMAP_BLOCK_END_\0)`, `u8 == 0x03`.
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
@@ -17,8 +17,10 @@ use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
+const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
+const LEGACY_TAG_06: u64 = 0x06;
 const OBJECT_SCALE_OFFSET: i64 = 8;
 const BRANCH_HDR_OFFSET: i64 = 74;
 const BRANCH_OMIT_DATUM: u64 = 0b100000;
@@ -27,9 +29,15 @@ const OMIT_DATUM_NEXT_OFFSET: i64 = 82;
 const WITH_DATUM_OFFSET: i64 = 80;
 const T8_ELEV_SLOT_OFFSET: i64 = 80;
 const T8_ELEV_PROP_SLOT: u64 = 0x04;
+const T8_ELEV_EMPTY_SLOT: u64 = 0x08;
+const T8_ELEV_EMPTY_FLAGS: u64 = 0x03;
 const T8_ELEV_PROPS_OFFSET: i64 = 88;
 const T8_ELEV_VT_EMPTY: i64 = 0;
 const T8_ELEV_VT_EXT: i64 = 6;
+const TAG06_TDB_PRE_BITS: u64 = 0b01;
+const TAG06_POST_BYTE: u64 = 0x03;
+const TDB_BEGIN_Z: &[u8] = b"TDBXDATAMAP_BLOCK_BEGIN_\0";
+const TDB_END_Z: &[u8] = b"TDBXDATAMAP_BLOCK_END_\0";
 const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_PAPER_HEIGHT: f64 = 1.0e5;
 const MAX_MODEL_HEIGHT: f64 = 1.0e7;
@@ -40,8 +48,8 @@ const MAX_ELEV_TV_LEN: i64 = 256;
 pub struct TchLegacyElevation {
     pub position: [f64; 2],
     pub object_scale: f64,
-    pub paper_height: f64,
-    pub flags: u16,
+    pub paper_height: Option<f64>,
+    pub flags: u32,
     pub label: Option<String>,
 }
 
@@ -113,34 +121,32 @@ pub fn read_t6_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
     Some(TchLegacyElevation {
         position: [x, y],
         object_scale,
-        paper_height,
-        flags,
+        paper_height: Some(paper_height),
+        flags: flags as u32,
         label,
     })
 }
 
-/// Decode an `AC1018` `TArch 8` (`tag == 0x05`, `slot == 0x04`, single-entry
-/// property block with `vt ∈ {0, 6}`) `TCH_ELEVATION` record.
-pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
-        return None;
-    }
-    let (object_scale, _) =
+fn read_object_scale(raw: &[u8], payload_start: i64) -> Option<f64> {
+    let (scale, _) =
         TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
             .read_bit_double_strict()?;
-    if !(object_scale.is_finite() && object_scale > 0.0 && object_scale <= MAX_OBJECT_SCALE) {
-        return None;
+    (scale.is_finite() && scale > 0.0 && scale <= MAX_OBJECT_SCALE).then_some(scale)
+}
+
+fn read_bytes_exact(r: &mut TchBitReader<'_>, count: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(r.read_bits(8)? as u8);
     }
-    if TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?).read_bits(8)?
-        != T8_ELEV_PROP_SLOT
-    {
-        return None;
-    }
-    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
+    Some(out)
+}
+
+fn read_t8_elev_prop_header(r: &mut TchBitReader<'_>) -> Option<(i64, u32)> {
     if r.read_bits(6)? != 1 {
         return None;
     }
-    let _prop_key = read_gb18030_optional_tv(&mut r)?;
+    let _prop_key = read_gb18030_optional_tv(r)?;
     let vt = r.read_bit_short()?;
     let tail_bits = match vt {
         T8_ELEV_VT_EXT => {
@@ -153,7 +159,15 @@ pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
         }
         _ => return None,
     };
-    let flags = r.read_bits(tail_bits)? as u16;
+    let flags = r.read_bits(tail_bits)? as u32;
+    Some((vt, flags))
+}
+
+fn read_t8_elev_tail(
+    r: &mut TchBitReader<'_>,
+    object_scale: f64,
+    flags: u32,
+) -> Option<TchLegacyElevation> {
     let (paper_height, _) = r.read_bit_double_strict()?;
     let (d3, _) = r.read_bit_double_strict()?;
     if !d3.is_finite()
@@ -167,14 +181,113 @@ pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
     if !x.is_finite() || !y.is_finite() || x.abs() > MAX_ABS_COORD || y.abs() > MAX_ABS_COORD {
         return None;
     }
+    let label = read_gb18030_optional_tv(r)?;
+    Some(TchLegacyElevation {
+        position: [x, y],
+        object_scale,
+        paper_height: Some(paper_height),
+        flags,
+        label,
+    })
+}
+
+/// Decode an `AC1018` `TArch 5` (`tag == 0x02`) `TCH_ELEVATION` record.
+///
+/// `TArch 5` carries no inline `paper_height` field, so `paper_height` stays `None`
+/// (zero magic default).
+pub fn read_t5_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T5 {
+        return None;
+    }
+    let object_scale = read_object_scale(raw, payload_start)?;
+    let hdr_pos = payload_start.checked_add(BRANCH_HDR_OFFSET)?;
+    let b0 = TchBitReader::new(raw, hdr_pos).read_bits(8)?;
+    let mut r = match b0 {
+        0x01 => {
+            let mut hr = TchBitReader::new(raw, hdr_pos.checked_add(8)?);
+            if hr.read_bits(48)? != 0 {
+                return None;
+            }
+            let h2 = hr.read_bits(8)?;
+            if !matches!(h2, 0x03 | 0x05) {
+                return None;
+            }
+            hr
+        }
+        0x10 => TchBitReader::new(raw, hdr_pos),
+        _ => return None,
+    };
+    let flags = r.read_bits(26)? as u32;
+    let x = r.read_raw_double()?;
+    let y = r.read_raw_double()?;
+    if !x.is_finite() || !y.is_finite() || x.abs() > MAX_ABS_COORD || y.abs() > MAX_ABS_COORD {
+        return None;
+    }
     let label = read_gb18030_optional_tv(&mut r)?;
     Some(TchLegacyElevation {
         position: [x, y],
         object_scale,
-        paper_height,
+        paper_height: None,
         flags,
         label,
     })
+}
+
+/// Decode an `AC1015` / `AC1018` `TArch 8` (`tag == 0x05`) `TCH_ELEVATION` record.
+///
+/// Supports `slot == 0x04` (single-entry property block with `vt ∈ {0, 6}`) and
+/// `slot == 0x08` (empty property block, `6b == 0x03`).
+pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+        return None;
+    }
+    let object_scale = read_object_scale(raw, payload_start)?;
+    let slot = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?)
+        .read_bits(8)?;
+    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
+    let flags = match slot {
+        T8_ELEV_PROP_SLOT => read_t8_elev_prop_header(&mut r)?.1,
+        T8_ELEV_EMPTY_SLOT => {
+            let f = r.read_bits(6)?;
+            if f != T8_ELEV_EMPTY_FLAGS {
+                return None;
+            }
+            f as u32
+        }
+        _ => return None,
+    };
+    read_t8_elev_tail(&mut r, object_scale, flags)
+}
+
+/// Decode an `AC1018` `tag == 0x06` `TCH_ELEVATION` record carrying an empty `TDBXDATAMAP`.
+pub fn read_tag06_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_06 {
+        return None;
+    }
+    let object_scale = read_object_scale(raw, payload_start)?;
+    if TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?).read_bits(8)?
+        != T8_ELEV_PROP_SLOT
+    {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
+    let (vt, flags) = read_t8_elev_prop_header(&mut r)?;
+    if vt != T8_ELEV_VT_EMPTY || r.read_bits(2)? != TAG06_TDB_PRE_BITS {
+        return None;
+    }
+    if read_bytes_exact(&mut r, TDB_BEGIN_Z.len())?.as_slice() != TDB_BEGIN_Z {
+        return None;
+    }
+    let end_len = r.read_bit_short()?;
+    if end_len != TDB_END_Z.len() as i64
+        || read_bytes_exact(&mut r, end_len as usize)?.as_slice() != TDB_END_Z
+    {
+        return None;
+    }
+    if r.read_bits(8)? != TAG06_POST_BYTE {
+        return None;
+    }
+    read_t8_elev_tail(&mut r, object_scale, flags)
 }
 
 fn elev_to_decoded(
@@ -182,10 +295,16 @@ fn elev_to_decoded(
     elev: TchLegacyElevation,
     source: &'static str,
 ) -> Option<TarchDecodedEntity> {
-    let model_height = elev.paper_height * elev.object_scale;
-    if !(model_height.is_finite() && model_height > 0.0 && model_height < MAX_MODEL_HEIGHT) {
-        return None;
-    }
+    let height = match elev.paper_height {
+        Some(ph) => {
+            let mh = ph * elev.object_scale;
+            if !(mh.is_finite() && mh > 0.0 && mh < MAX_MODEL_HEIGHT) {
+                return None;
+            }
+            Some(mh)
+        }
+        None => None,
+    };
     let mut properties = BTreeMap::new();
     properties.insert("elev_flags".to_string(), Some(format!("0x{:04x}", elev.flags)));
     Some(TarchDecodedEntity {
@@ -200,7 +319,7 @@ fn elev_to_decoded(
         end: None,
         center: Some(elev.position),
         width: None,
-        height: Some(model_height),
+        height,
         thickness: None,
         rotation_deg: None,
         label: elev.label,
@@ -219,7 +338,7 @@ fn elev_to_decoded(
     })
 }
 
-/// Entry point gated strictly to `AC1018` `TCH_ELEVATION` records using a
+/// Entry point gated strictly to legacy `AC1015` / `AC1018` `TCH_ELEVATION` records using a
 /// precomputed `payload_start`.
 pub fn decode_legacy_elevation(
     dxf_name: &str,
@@ -227,14 +346,28 @@ pub fn decode_legacy_elevation(
     payload_start: i64,
     version: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
-    if version != DxfVersion::AC1018 || !dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+    if !dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
         return None;
     }
-    if let Some(elev) = read_t6_elevation(raw, payload_start) {
-        return elev_to_decoded(dxf_name, elev, "tch_ac1018_t6_elevation");
+    match version {
+        DxfVersion::AC1015 => {
+            let elev = read_t8_elevation(raw, payload_start)?;
+            elev_to_decoded(dxf_name, elev, "tch_ac1015_t8_elevation")
+        }
+        DxfVersion::AC1018 => {
+            if let Some(elev) = read_t5_elevation(raw, payload_start) {
+                elev_to_decoded(dxf_name, elev, "tch_ac1018_t5_elevation")
+            } else if let Some(elev) = read_t6_elevation(raw, payload_start) {
+                elev_to_decoded(dxf_name, elev, "tch_ac1018_t6_elevation")
+            } else if let Some(elev) = read_t8_elevation(raw, payload_start) {
+                elev_to_decoded(dxf_name, elev, "tch_ac1018_t8_elevation")
+            } else {
+                let elev = read_tag06_elevation(raw, payload_start)?;
+                elev_to_decoded(dxf_name, elev, "tch_ac1018_tag06_elevation")
+            }
+        }
+        _ => None,
     }
-    let elev = read_t8_elevation(raw, payload_start)?;
-    elev_to_decoded(dxf_name, elev, "tch_ac1018_t8_elevation")
 }
 
 #[cfg(test)]
@@ -412,5 +545,108 @@ mod tests {
         }
         let (bad_vt, pb) = build_t8(99, b"9.908\0");
         assert!(read_t8_elevation(&bad_vt, pb).is_none());
+    }
+
+    #[test]
+    fn decodes_t5_tag06_and_slot08_elevations_and_rejects_bad_headers() {
+        let mut w_t5 = BitWriter::new();
+        let ps = 8i64;
+        w_t5.push_zeros(ps as usize);
+        w_t5.push_u8(LEGACY_TAG_T5 as u8);
+        w_t5.push_bit_double(100.0);
+        w_t5.push_zeros((ps + BRANCH_HDR_OFFSET - w_t5.bits.len() as i64) as usize);
+        w_t5.push_u8(0x01);
+        w_t5.push_zeros(48);
+        w_t5.push_u8(0x03);
+        w_t5.push_bits(0x0400106, 26);
+        w_t5.push_raw_double(798_007.6385);
+        w_t5.push_raw_double(109_318.2297);
+        w_t5.push_tv(b"0.00000\0");
+        let dec_t5 = decode_legacy_elevation("TCH_ELEVATION", &w_t5.into_bytes(), ps, DxfVersion::AC1018)
+            .expect("t5 0x01 elev");
+        assert_eq!(dec_t5.decoded_from, "tch_ac1018_t5_elevation");
+        assert_eq!(dec_t5.height, None);
+        assert_eq!(dec_t5.label.as_deref(), Some("0.00000"));
+        assert_eq!(dec_t5.center, Some([798_007.6385, 109_318.2297]));
+
+        let mut w_t5_short = BitWriter::new();
+        w_t5_short.push_zeros(ps as usize);
+        w_t5_short.push_u8(LEGACY_TAG_T5 as u8);
+        w_t5_short.push_bit_double(1.0);
+        w_t5_short.push_zeros((ps + BRANCH_HDR_OFFSET - w_t5_short.bits.len() as i64) as usize);
+        w_t5_short.push_bits(0x0400131, 26);
+        w_t5_short.push_raw_double(261.24);
+        w_t5_short.push_raw_double(370.45);
+        w_t5_short.push_tv(b"36.7\0");
+        let dec_s = decode_legacy_elevation(
+            "TCH_ELEVATION",
+            &w_t5_short.into_bytes(),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("t5 0x10 elev");
+        assert_eq!(dec_s.label.as_deref(), Some("36.7"));
+        assert_eq!(dec_s.height, None);
+
+        let build_s8 = |fl: u64| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_zeros((ps + T8_ELEV_SLOT_OFFSET - w.bits.len() as i64) as usize);
+            w.push_u8(T8_ELEV_EMPTY_SLOT as u8);
+            w.push_bits(fl, 6);
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            w.push_bits(0, 26);
+            w.push_raw_double(1_164_750.02);
+            w.push_raw_double(224_948.58);
+            w.push_tv(b"3.6\0");
+            w.into_bytes()
+        };
+        let dec_15 = decode_legacy_elevation("TCH_ELEVATION", &build_s8(0x03), ps, DxfVersion::AC1015)
+            .expect("ac1015 slot=0x08");
+        assert_eq!(dec_15.decoded_from, "tch_ac1015_t8_elevation");
+        assert_eq!(dec_15.height, Some(350.0));
+        assert!(read_t8_elevation(&build_s8(0x02), ps).is_none());
+
+        let build_tag06 = |post: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(150.0);
+            w.push_zeros((ps + T8_ELEV_SLOT_OFFSET - w.bits.len() as i64) as usize);
+            w.push_u8(T8_ELEV_PROP_SLOT as u8);
+            w.push_bits(1, 6);
+            w.push_tv(b"k\0");
+            w.push_bit_short(0);
+            w.push_bit_short(0);
+            w.push_bits(0x46, 7);
+            w.push_bits(TAG06_TDB_PRE_BITS, 2);
+            for &b in TDB_BEGIN_Z {
+                w.push_u8(b);
+            }
+            w.push_tv(TDB_END_Z);
+            w.push_u8(post);
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            w.push_bits(0, 26);
+            w.push_raw_double(4_450_035.585);
+            w.push_raw_double(260_696.793);
+            w.push_tv(b"-5.900\0");
+            w.into_bytes()
+        };
+        let dec_06 = decode_legacy_elevation(
+            "TCH_ELEVATION",
+            &build_tag06(TAG06_POST_BYTE as u8),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("tag06 elev");
+        assert_eq!(dec_06.decoded_from, "tch_ac1018_tag06_elevation");
+        assert_eq!(dec_06.height, Some(525.0));
+        assert_eq!(dec_06.label.as_deref(), Some("-5.900"));
+        assert!(read_tag06_elevation(&build_tag06(0x04), ps).is_none());
+        assert!(decode_legacy_elevation("TCH_ELEVATION", &build_tag06(0x03), ps, DxfVersion::AC1021).is_none());
     }
 }

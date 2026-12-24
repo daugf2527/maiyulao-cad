@@ -1368,7 +1368,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_linear_or_polyline"): 192,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_misc_or_proxy"): 287,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_ole2frame_fallback"): 309,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tarch_dxf_fallback"): 173,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_text_or_attrib"): 320,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tolerance_entity"): 332,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "normalize_layout"): 465,
