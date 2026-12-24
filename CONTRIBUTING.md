@@ -12,13 +12,14 @@ Before writing code, review:
 
 ## Workflow & Engineering Rules
 
-1. Fork the repository or create a feature branch from `main` (direct pushes to `main` are restricted).
-2. Keep changes focused and compliant with the automated P2 architecture gates:
+1. **Claim an issue first / 先认领 Issue**: Before starting work on an issue, check its **Assignees** and leave a brief claim comment in the issue thread to avoid duplicate PRs.（开始处理某个 Issue 前，请先查看 **Assignees**，并在 Issue 评论区简短留言认领，以避免重复提交 PR。）
+2. Fork the repository or create a feature branch from `main` (direct pushes to `main` are restricted).
+3. Keep changes focused and compliant with the automated P2 architecture gates:
    - Keep core kernel modules (`cad-kernel`, `scene_ir`, `rich_ir`, `topology`, `protocol`) domain-agnostic, zero-lexicon, and scale-adaptive.
    - Keep Python (`src/cadpeek/__init__.py`) as a thin PyO3 JSON forwarding layer (`<= 200` lines).
    - Never add broad `#![allow(clippy::all)]`/`#![allow(warnings)]`, production `.unwrap()`/`.expect()`/`panic!()`, new `thread_local!`, new `partial_cmp().unwrap_or()`, new `#[allow(clippy::too_many_arguments)]`, new `>150`-line functions, or scattered `std::env::var`.
    - Include a minimal, synthetic in-memory `acadrust` regression test for every bug fix.
-3. **License (`AGPL-3.0-only`) & Public Fixture Policy**: Starting from `v12.0.0`, `maiyulao-cad` is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain MIT-licensed (contact via GitHub Issues for closed-source commercial integration or private commercial licensing). Public test fixtures in `tests/fixtures/` MUST strictly come from permissive/public sources (e.g. `ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, official Autodesk samples). Never commit `libredwg`/third-party GPL fixtures, proprietary/customer drawings, or personal filesystem paths.
+4. **License (`AGPL-3.0-only`) & Public Fixture Policy**: Starting from `v12.0.0`, `maiyulao-cad` is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain MIT-licensed (contact via GitHub Issues for closed-source commercial integration or private commercial licensing). Public test fixtures in `tests/fixtures/` MUST strictly come from permissive/public sources (e.g. `ACadSharp`, `mlightcad/cad-data`, `GDAL autotest`, official Autodesk samples). Never commit `libredwg`/third-party GPL fixtures, proprietary/customer drawings, or personal filesystem paths.
 
 ## Verification & Dual-Track CI/CD (Local Fast-Check + Cloud Full-Matrix)
 
