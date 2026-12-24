@@ -19,6 +19,7 @@
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
+use crate::domains::tarch_legacy::read_tdb_empty_markers;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
@@ -27,13 +28,22 @@ use std::collections::BTreeMap;
 const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
+const LEGACY_TAG_06: u64 = 0x06;
 const T6_TEXT_HDR4: u64 = 0x02;
+const TAG06_TEXT_SUBTYPE: u64 = 0x02;
 const OBJECT_SCALE_OFFSET: i64 = 8;
+#[cfg(test)]
 const T5_TEXT_OFFSET: i64 = 82;
+#[cfg(test)]
 const T6_HDR4_OFFSET: i64 = 80;
+#[cfg(test)]
 const T6_TEXT_OFFSET: i64 = 84;
+#[cfg(test)]
 const T8_HDR_OFFSET: i64 = 80;
+#[cfg(test)]
 const T8_TEXT_OFFSET: i64 = 94;
+#[cfg(test)]
+const TAG06_TDB_OFFSET: i64 = 80;
 const MAX_TEXT_TV_LEN: i64 = 16_384;
 const MAX_ABS_COORD: f64 = 1.0e8;
 const MAX_ABS_Z: f64 = 1.0e6;
@@ -68,7 +78,9 @@ fn read_gb18030_tv(r: &mut TchBitReader<'_>) -> Option<String> {
         bytes.push(r.read_bits(8)? as u8);
     }
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || !crate::domains::tarch_legacy_symb::is_valid_gb18030_text_bytes(trimmed)
+    {
         return None;
     }
     let decoded = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
@@ -111,35 +123,55 @@ fn read_text_at(raw: &[u8], payload_start: i64, start_bit: i64) -> Option<TchLeg
 
 /// Decode a `TArch 5` (`tag == 0x02`) plaintext `TCH_TEXT` / `TCH_MTEXT`.
 pub fn read_t5_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T5 {
+    let (r, tag, _scale) = crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T5 {
         return None;
     }
-    read_text_at(raw, payload_start, payload_start.checked_add(T5_TEXT_OFFSET)?)
+    read_text_at(raw, payload_start, r.position.checked_add(8)?)
 }
 
 /// Decode a `TArch 6` (`tag == 0x03`, `hdr4 == 0x02`) plaintext `TCH_TEXT` / `TCH_MTEXT`.
 pub fn read_t6_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T6 {
+    let (mut r, tag, _scale) = crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T6 {
         return None;
     }
-    let hdr4 = TchBitReader::new(raw, payload_start.checked_add(T6_HDR4_OFFSET)?).read_bits(4)?;
-    if hdr4 != T6_TEXT_HDR4 {
+    let _fl6 = r.read_bits(6)?;
+    if r.read_bits(4)? != T6_TEXT_HDR4 {
         return None;
     }
-    read_text_at(raw, payload_start, payload_start.checked_add(T6_TEXT_OFFSET)?)
+    read_text_at(raw, payload_start, r.position)
 }
 
 /// Decode a `TArch 8` (`tag == 0x05`, `0x0808 | 0x0809 | 0x080a`) plaintext
 /// `TCH_TEXT` / `TCH_MTEXT`.
 pub fn read_t8_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+    let (mut r, tag, _scale) = crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T8 {
         return None;
     }
-    let hdr = TchBitReader::new(raw, payload_start.checked_add(T8_HDR_OFFSET)?).read_bits(16)?;
+    let _fl6 = r.read_bits(6)?;
+    let hdr = r.read_bits(16)?;
     if !matches!(hdr, 0x0808 | 0x0809 | 0x080a) {
         return None;
     }
-    read_text_at(raw, payload_start, payload_start.checked_add(T8_TEXT_OFFSET)?)
+    read_text_at(raw, payload_start, r.position.checked_sub(2)?)
+}
+
+/// Decode an `AC1018` `tag == 0x06` plaintext `TCH_TEXT` / `TCH_MTEXT` after an
+/// empty `TDBXDATAMAP` header (`6-bit 0x02` + BEGIN/END TVs + `8-bit 0x02`).
+pub fn read_tag06_tdb_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
+    let (mut r, tag, _scale) = crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_06 {
+        return None;
+    }
+    let _fl6 = r.read_bits(6)?;
+    let after_tdb = read_tdb_empty_markers(raw, r.position)?;
+    let mut tr = TchBitReader::new(raw, after_tdb);
+    if tr.read_bits(8)? != TAG06_TEXT_SUBTYPE {
+        return None;
+    }
+    read_text_at(raw, payload_start, tr.position)
 }
 
 fn text_to_decoded(
@@ -207,8 +239,10 @@ pub fn decode_legacy_text(
                 (t, "tch_ac1018_t5_text")
             } else if let Some(t) = read_t6_text(raw, payload_start) {
                 (t, "tch_ac1018_t6_text")
+            } else if let Some(t) = read_t8_text(raw, payload_start) {
+                (t, "tch_ac1018_t8_text")
             } else {
-                (read_t8_text(raw, payload_start)?, "tch_ac1018_t8_text")
+                (read_tag06_tdb_text(raw, payload_start)?, "tch_ac1018_tag06_text")
             }
         }
         _ => return None,
@@ -425,5 +459,70 @@ mod tests {
         assert!(read_t8_text(&[], 0).is_none());
         assert!(decode_legacy_text("TCH_TEXT", &blank, pb, DxfVersion::AC1021).is_none());
         assert!(decode_legacy_text("TCH_WALL", &blank, pb, DxfVersion::AC1018).is_none());
+    }
+
+    #[test]
+    fn decodes_tag06_tdb_text_and_rejects_bad_subtype_or_empty_tv() {
+        let build = |subtype: u8, payload: &[u8]| -> (Vec<u8>, i64) {
+            let mut w = BitWriter::new();
+            let ps = 8i64;
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_zeros((ps + TAG06_TDB_OFFSET - w.bits.len() as i64) as usize);
+            w.push_bits(0x02, 6);
+            w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
+            w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+            w.push_u8(subtype);
+            w.push_tv(payload);
+            w.push_bit_double(13_381.5);
+            w.push_bit_double(8_109.25);
+            w.push_bit_double(0.0);
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            (w.into_bytes(), ps)
+        };
+        let (ok, ps) = build(TAG06_TEXT_SUBTYPE as u8, &[0xb4, 0xa2, 0xb2, 0xd8, 0xca, 0xd2, 0x00]); // "储藏室\0"
+        let dec = decode_legacy_text("TCH_TEXT", &ok, ps, DxfVersion::AC1018).expect("tag06 text");
+        assert_eq!(dec.label.as_deref(), Some("储藏室"));
+        assert_eq!(dec.height, Some(350.0));
+        assert_eq!(dec.decoded_from, "tch_ac1018_tag06_text");
+
+        let (bad_sub, ps_s) = build(0x01, b"OK\0");
+        assert!(read_tag06_tdb_text(&bad_sub, ps_s).is_none());
+
+        // Regression [P0-1]: unit-scale (2-bit BD 1.0) T5 text aligns sequentially without
+        // corrupting coordinates or allowing interior NUL bytes into GB18030 strings.
+        let mut wu = BitWriter::new();
+        wu.push_zeros(8);
+        wu.push_u8(LEGACY_TAG_T5 as u8);
+        wu.push_bit_double(1.0);
+        wu.push_u8(0x02);
+        wu.push_tv(b"P=18\r\n\0");
+        wu.push_bit_double(173.406);
+        wu.push_bit_double(144.564);
+        wu.push_bit_double(0.0);
+        wu.push_bit_double(3.0);
+        wu.push_bit_double(0.0);
+        let u = decode_legacy_text("TCH_MTEXT", &wu.into_bytes(), 8, DxfVersion::AC1018)
+            .expect("unit-scale t5 mtext");
+        assert_eq!(u.center, Some([173.406, 144.564]));
+        assert_eq!(u.height, Some(3.0));
+        assert_eq!(u.label.as_deref(), Some("P=18\r\n"));
+
+        let mut wnul = BitWriter::new();
+        wnul.push_zeros(8);
+        wnul.push_u8(LEGACY_TAG_T5 as u8);
+        wnul.push_bit_double(100.0);
+        wnul.push_u8(0x02);
+        wnul.push_tv(b"\0\0BAD\0");
+        wnul.push_bit_double(1.0);
+        wnul.push_bit_double(2.0);
+        wnul.push_bit_double(0.0);
+        wnul.push_bit_double(3.0);
+        assert!(read_t5_text(&wnul.into_bytes(), 8).is_none());
+
+        let (empty_tv, ps_e) = build(TAG06_TEXT_SUBTYPE as u8, b"");
+        assert!(read_tag06_tdb_text(&empty_tv, ps_e).is_none());
     }
 }
