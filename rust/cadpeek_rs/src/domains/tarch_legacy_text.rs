@@ -32,11 +32,17 @@ const LEGACY_TAG_06: u64 = 0x06;
 const T6_TEXT_HDR4: u64 = 0x02;
 const TAG06_TEXT_SUBTYPE: u64 = 0x02;
 const OBJECT_SCALE_OFFSET: i64 = 8;
+#[cfg(test)]
 const T5_TEXT_OFFSET: i64 = 82;
+#[cfg(test)]
 const T6_HDR4_OFFSET: i64 = 80;
+#[cfg(test)]
 const T6_TEXT_OFFSET: i64 = 84;
+#[cfg(test)]
 const T8_HDR_OFFSET: i64 = 80;
+#[cfg(test)]
 const T8_TEXT_OFFSET: i64 = 94;
+#[cfg(test)]
 const TAG06_TDB_OFFSET: i64 = 80;
 const MAX_TEXT_TV_LEN: i64 = 16_384;
 const MAX_ABS_COORD: f64 = 1.0e8;

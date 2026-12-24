@@ -31,10 +31,14 @@ use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 const RUPTURE_T5_OFFSET: i64 = 82;
+#[cfg(test)]
 const RUPTURE_T6_OFFSET: i64 = 84;
+#[cfg(test)]
 const RUPTURE_T8_OFFSET: i64 = 94;
 const RUPTURE_TAG06_POST: u64 = 0x01;
+#[cfg(test)]
 const SYMB_SLOT_OFFSET: i64 = 80;
 const SYMB_EMPTY_SLOT: u64 = 0x08;
 const COORD_TAG06_POST: u64 = 0x03;

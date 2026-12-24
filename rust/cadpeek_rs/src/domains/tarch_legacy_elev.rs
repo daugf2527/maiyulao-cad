@@ -21,9 +21,11 @@ const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
 const LEGACY_TAG_06: u64 = 0x06;
+#[cfg(test)]
 const BRANCH_HDR_OFFSET: i64 = 74;
 const BRANCH_OMIT_DATUM: u64 = 0b100000;
 const BRANCH_WITH_DATUM: u64 = 0b001000;
+#[cfg(test)]
 const T8_ELEV_SLOT_OFFSET: i64 = 80;
 const T8_ELEV_PROP_SLOT: u64 = 0x04;
 const T8_ELEV_EMPTY_SLOT: u64 = 0x08;

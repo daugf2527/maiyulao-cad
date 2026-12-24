@@ -46,9 +46,13 @@ const COL_TAG06_Y_OFF: i64 = 70;
 const COL_ARC_SEGMENTS: usize = 16;
 const MAX_COL_VERTS: i64 = 256;
 const MAX_COL_HEIGHT: f64 = 5.0e4;
+#[cfg(test)]
 const DIM_T5_OFFSET: i64 = 82;
+#[cfg(test)]
 const DIM_T6_OFFSET: i64 = 84;
+#[cfg(test)]
 const DIM_T8_SLOT_OFFSET: i64 = 80;
+#[cfg(test)]
 const DIM_T8_OFFSET: i64 = 94;
 const DIM_T8_EMPTY_SLOT: u64 = 0x08;
 const MAX_DIM_SEGS: u64 = 128;
